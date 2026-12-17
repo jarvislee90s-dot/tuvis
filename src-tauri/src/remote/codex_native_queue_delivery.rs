@@ -68,7 +68,7 @@ use crate::remote::codex_native_queue::{
     NQ_PACKAGE_CLI_UNVERIFIED, NQ_SCOPE_INVALID, NQ_TICKET_EXPIRED,
 };
 use crate::services::codex_desktop_ipc::types::ControlRoute;
-use crate::services::codex_desktop_uia_support::FormalWatermark;
+use crate::services::codex_formal_history::FormalWatermark;
 
 // Task 2（设计 §1/§3）：父端与隔离读者的窄 DTO 转换与 typed 调用面。
 // 父端**只**造 `ReaderCall`、核 `ReaderSuccess` 变体；不实现 SQL、不持有句柄。

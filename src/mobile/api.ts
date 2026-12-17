@@ -135,13 +135,6 @@ export async function fetchPairStatus(): Promise<PairStatusResult> {
     if (body.kind === "empty") return { state: "unsupported" }; // 旧后端 fallback 空体 403
     if (body.kind === "json") {
       if (body.value.error === "pairing_invalid") return { state: "unpaired" };
-      if (body.value.error === "uia_device_pending_approval") {
-        return {
-          state: "paired",
-          approved: false,
-          hostId: typeof body.value.hostId === "string" ? body.value.hostId : null,
-        };
-      }
     }
     // 非 JSON / 非约定错误码：状态未知，不能当旧后端回落。
     return { state: "unknown" };
@@ -1522,7 +1515,7 @@ export interface SendInfo {
    *  客户端据此**不再**用 Desktop IPC 的投影状态（`codexState.stale` /
    *  `availability`）判"桌面端未连接"——那是另一条通道的结论，
    *  在直写/队列通道下既不适用也不该阻断发送。 */
-  route?: "desktop_ax" | "desktop_uia" | "desktop_ipc" | "desktop_native_queue";
+  route?: "desktop_ax" | "desktop_ipc" | "desktop_native_queue";
   injectable: boolean;
   reasonCode?: string;
   reason?: string;
@@ -1889,43 +1882,6 @@ export type SendResult =
       desktopMayHoldUnsent?: boolean;
       desktopViewMayHaveChanged?: boolean;
       needsMacConfirmation?: boolean;
-    }
-  /** **Windows UIA 直写回执**（默认关闭的开发候选）。
-   *
-   * 与 macOS AX **刻意分开的通道**：Windows 上没有侧栏选中态、也没有线程 ID，
-   * 身份由「内容区指纹 == rollout 尾部」证明，证据面与 AX 不可互换（见
-   * `ControlRoute::DesktopUia` 文档）。四档同样互不替代：
-   *
-   * | status | 含义 | 草稿 | 能否自动重试 |
-   * | --- | --- | --- | --- |
-   * | `desktop_uia_observed` | 受限候选复合核对：绑定编辑器消耗精确稿件 + 目标正式历史恰增一条精确匹配的用户消息 + 旁路线无标记 | **可清** | — |
-   * | `desktop_uia_delivered` | 严格协议级归因（当前 Windows UIA 尚无该来源） | **可清** | — |
-   * | `desktop_uia_not_touched` | 明确一次桌面写入都没做 | **保留** | 可（用户手动再发） |
-   * | `desktop_uia_touched_not_submitted` | 可能改了编辑区，明确没提交 | **保留** | **不可**（需到电脑上处理） |
-   * | `desktop_uia_maybe_submitted` | 已调用发送，结果未确认 | **保留** | **绝不可**（可能已发） |
-   *
-   * 失败原因支持「目标无法核实」与「桌面草稿已存在」，不只显示笼统的「版本不支持」。
-   */
-  | {
-      status:
-        | "desktop_uia_delivered"
-        | "desktop_uia_observed"
-        | "desktop_uia_in_progress"
-        | "desktop_uia_not_touched"
-        | "desktop_uia_touched_not_submitted"
-        | "desktop_uia_maybe_submitted"
-        | "desktop_uia_candidate_disabled";
-      route: "desktop_uia";
-      actionId: string;
-      phase?: string;
-      reasonCode?: string;
-      draftMayBeKept?: boolean;
-      desktopMayHoldUnsent?: boolean;
-      desktopViewMayHaveChanged?: boolean;
-      /** F0：发送过程可能把 Codex 窗口置前一次（独立副作用事实）。 */
-      desktopMayHaveBeenForegrounded?: boolean;
-      foregroundAttempts?: number;
-      needsDesktopConfirmation?: boolean;
     }
   /** **Windows 官方 Codex App 原生队列回执**（独立 `desktop_native_queue` 路由）。
    *

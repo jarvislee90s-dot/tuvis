@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use crate::monitor::codex_thread_parser::is_codex_app_thread_source;
 use crate::remote::codex_native_queue_reader::protocol;
-use crate::services::codex_desktop_uia_support::{
+use crate::services::codex_formal_history::{
     self, FormalAppendError, FormalTurnAppendLimitError, FormalTurnEvent, FormalWatermark,
 };
 
@@ -1825,7 +1825,7 @@ impl<'a> Session<'a> {
             return Err(binding_mismatch(ReaderStage::Rollout));
         };
         self.diag.rollout_sample_reads += 1;
-        let snapshot = codex_desktop_uia_support::read_exact_formal_snapshot_from_file(
+        let snapshot = codex_formal_history::read_exact_formal_snapshot_from_file(
             &mut rollout.pin.handle,
             rollout.id,
             self.scope.thread_id,
@@ -1892,7 +1892,7 @@ impl<'a> Session<'a> {
             return Err(binding_mismatch(ReaderStage::Rollout));
         };
         self.diag.rollout_sample_reads += 1;
-        let append = codex_desktop_uia_support::read_formal_turn_append_from_file_limited(
+        let append = codex_formal_history::read_formal_turn_append_from_file_limited(
             &mut rollout.pin.handle,
             &baseline,
             protocol::MAX_APPEND_EVENTS,

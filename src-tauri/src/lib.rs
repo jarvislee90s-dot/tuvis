@@ -27,64 +27,6 @@ fn greet(name: &str) -> String {
 ///
 /// 这些命令只存在于候选桌面的 Tauri 命令面；移动 HTTP 路由没有对应入口，手机
 /// 无法触达。运行期还要求候选开关、两条批准原线程作用域与桌面本机批准设备
-/// 同时成立。`prepare` 输入是**本机验收者明确批准的测试正文**，只用于精确摘要
-/// 与稿一致核对，不保存正文。
-#[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-mod uia_w4_commands {
-    fn candidate_gate() -> Result<(), String> {
-        if !crate::remote::codex_uia_send::candidate_enabled() {
-            return Err("uia_candidate_disabled".into());
-        }
-        if !matches!(
-            crate::remote::codex_uia_scope::policy(),
-            crate::remote::codex_uia_scope::UiaScopePolicy::Active(_)
-        ) {
-            return Err("uia_scope_invalid".into());
-        }
-        if crate::remote::codex_uia_scope::approved_device().is_none() {
-            return Err("uia_device_unapproved".into());
-        }
-        Ok(())
-    }
-
-    #[tauri::command]
-    pub async fn codex_uia_w4_start() -> Result<String, String> {
-        candidate_gate()?;
-        match crate::remote::install_uia_w4_coordinator() {
-            Ok(()) => Ok("started".into()),
-            Err(error @ "uia_w4_already_started") => Ok(error.into()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    #[tauri::command]
-    pub async fn codex_uia_w4_prepare(
-        action_id: String,
-        approved_phone_text: String,
-    ) -> Result<String, String> {
-        candidate_gate()?;
-        let outcome = crate::remote::codex_uia_send::w4::prepare_action_local(
-            &action_id,
-            &approved_phone_text,
-        )
-        .await;
-        Ok(format!("{outcome:?}"))
-    }
-
-    #[tauri::command]
-    pub async fn codex_uia_w4_status() -> Result<serde_json::Value, String> {
-        candidate_gate()?;
-        Ok(crate::remote::codex_uia_send::w4::status_local())
-    }
-
-    #[tauri::command]
-    pub async fn codex_uia_w4_clear() -> Result<String, String> {
-        candidate_gate()?;
-        let outcome = crate::remote::codex_uia_send::w4::clear_local().await;
-        Ok(format!("{outcome:?}"))
-    }
-}
-
 /// 应用进程本次运行的稳定标识（进程内恒定、跨进程重启必变；首调时刻的纳秒时间戳）。
 /// 桌宠「物理坠落」按应用重启归位（2026-10-13 用户裁决）：前端启动时拿它比对
 /// localStorage 的运行标记，不一致 ⇒ 新一轮运行 ⇒ gravity 重置为关（会话内可再开）。
@@ -364,10 +306,9 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
     use remote::windows_codex_dev_runtime as dev;
 
     let identifier = context.config().identifier.as_str();
-    // M1 / UIA / 旧 Mac 候选有各自的启动守卫；M2 profile 不得越过它们的分流，
+    // M1 / 旧 Mac 候选有各自的启动守卫；M2 profile 不得越过它们的分流，
     // 否则一个已声明但损坏的 M2 profile 会阻断旧候选。
-    if identifier == candidate_guard::WINDOWS_UIA_IDENTIFIER
-        || identifier == candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
+    if identifier == candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
         || identifier == candidate_guard::CANDIDATE_IDENTIFIER
     {
         return false;
@@ -676,26 +617,6 @@ pub fn run() {
         )
         .unwrap_or_else(|e| candidate_guard::exit_as_candidate(e));
     }
-    #[cfg(windows)]
-    let windows_uia_startup = candidate_guard::verify_windows_uia_startup(
-        &context.config().identifier,
-        dirs::home_dir,
-        remote::codex_uia_scope::candidate_startup_preflight,
-    )
-    .unwrap_or_else(|error| candidate_guard::exit_as_candidate(error));
-    // 保留 windows_uia_startup（含独占锁）直到 app.run 返回或进程退出。
-    #[cfg(windows)]
-    let windows_uia_root = windows_uia_startup
-        .as_ref()
-        .map(|startup| startup.root.clone());
-    #[cfg(not(windows))]
-    let windows_uia_root: Option<std::path::PathBuf> = {
-        if context.config().identifier == candidate_guard::WINDOWS_UIA_IDENTIFIER {
-            candidate_guard::exit_as_candidate("windows_uia_candidate_requires_windows");
-        }
-        None
-    };
-    let windows_uia_candidate = windows_uia_root.is_some();
     #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
     let native_queue_root = native_queue_startup
         .as_ref()
@@ -703,26 +624,13 @@ pub fn run() {
     #[cfg(not(all(windows, feature = "native-queue-phase1-candidate")))]
     let native_queue_root: Option<std::path::PathBuf> = None;
     let native_queue_candidate = native_queue_root.is_some();
-    let isolated_candidate = windows_uia_candidate || native_queue_candidate;
-    let candidate_isolated_root = windows_uia_root
-        .clone()
-        .or_else(|| native_queue_root.clone());
+    let isolated_candidate = native_queue_candidate;
+    let candidate_isolated_root = native_queue_root.clone();
     #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
     let mut native_queue_listener = if native_queue_candidate {
         Some(
             tauri::async_runtime::block_on(
                 crate::remote::server::bind_windows_native_queue_candidate_listener(),
-            )
-            .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error)),
-        )
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let mut windows_uia_listener = if windows_uia_candidate {
-        Some(
-            tauri::async_runtime::block_on(
-                crate::remote::server::bind_windows_uia_candidate_listener(),
             )
             .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error)),
         )
@@ -764,16 +672,10 @@ pub fn run() {
         None if native_queue_candidate => {
             candidate_guard::exit_as_candidate("windows_native_queue_candidate_log_open_failed")
         }
-        None if windows_uia_candidate => {
-            candidate_guard::exit_as_candidate("windows_uia_candidate_log_open_failed")
-        }
         None => builder.try_init(), // 日用保留 stderr 回落。
     };
     if native_queue_candidate && logger_init.is_err() {
         candidate_guard::exit_as_candidate("windows_native_queue_candidate_log_init_failed");
-    }
-    if windows_uia_candidate && logger_init.is_err() {
-        candidate_guard::exit_as_candidate("windows_uia_candidate_log_init_failed");
     }
     if let Some(error) = remote::candidate_read_scope::fixed_invalid_error(candidate_policy) {
         log::error!("候选读取范围配置非法，读链按全拒策略运行: {error}");
@@ -874,26 +776,11 @@ pub fn run() {
             // 只有 Windows debug 的 F0 探针环境会跳过，macOS 不消费该变量。
             #[cfg(debug_assertions)]
             if !isolated_candidate
-                && candidate_guard::should_open_debug_devtools(
-                    cfg!(windows),
-                    cfg!(windows) && std::env::var_os("TUVIS_CODEX_UIA_F0_PROBE").is_some(),
-                )
+                && candidate_guard::should_open_debug_devtools(cfg!(windows), false)
             {
                 if let Some(window) = app.get_webview_window("main") {
                     window.open_devtools();
                 }
-            }
-            // Windows UIA F0 受限开发探针（默认不启用）：仅 debug 构建且显式设置
-            // `TUVIS_CODEX_UIA_F0_PROBE=<秒>` 时，在**本 Tuvis 进程**内安排一次
-            // 后台任务。不开放远程入口；探针只做枚举/单次置前/回查，不深链、
-            // 不填字、不提交。延时只是让用户切走焦点，调用前仍会核实 Tuvis 真后台。
-            #[cfg(all(windows, debug_assertions))]
-            if let Ok(raw) = std::env::var("TUVIS_CODEX_UIA_F0_PROBE") {
-                let delay = raw.parse::<u64>().unwrap_or(10).clamp(1, 120);
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(delay));
-                    crate::services::codex_desktop_uia_windows::real::run_f0_probe_and_report();
-                });
             }
             // macOS AX 通道：可选地在启动时**主动请求**辅助功能权限。
             //
@@ -975,36 +862,6 @@ pub fn run() {
                     candidate_guard::exit_as_candidate(
                         "windows_native_queue_candidate_listener_not_live",
                     );
-                }
-                return Ok(());
-            }
-            #[cfg(windows)]
-            if windows_uia_candidate {
-                // 保留桌面命令依赖的状态，但不连接 ZCode、不恢复日用后台任务。
-                app.manage(tauri::async_runtime::block_on(async {
-                    crate::remote::install_zcode_hub()
-                }));
-                // 启动副作用之前已独占监听端口，这里只交付已保有的句柄。
-                let listener = windows_uia_listener
-                    .take()
-                    .expect("candidate listener was reserved before initialization");
-                if let Err(error) = tauri::async_runtime::block_on(async move {
-                    crate::remote::server::serve_windows_uia_candidate_listener(listener)
-                }) {
-                    log::error!("windows_uia_candidate_listener_failed: {error}");
-                    candidate_guard::exit_as_candidate(&error);
-                }
-                if crate::remote::server::windows_uia_candidate_listening_port()
-                    != candidate_guard::windows_uia_candidate_port()
-                {
-                    log::error!("windows_uia_candidate_listener_not_live");
-                    candidate_guard::exit_as_candidate("windows_uia_candidate_listener_not_live");
-                }
-                // T4 4.4：候选宿主启动时接 W4 协调器（同一 RemoteState ActionStore）。
-                // 失败只关闭 W4 本机验收入口，不影响候选宿主与手机发送链路。
-                #[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-                if let Err(error) = crate::remote::install_uia_w4_coordinator() {
-                    log::error!("uia_w4_start_failed:{error}");
                 }
                 return Ok(());
             }
@@ -1422,16 +1279,6 @@ pub fn run() {
         // generate_handler 对条目上的 cfg 属性生效；手机侧无对应 HTTP 入口）。
         #[cfg(all(feature = "zcode-bridge-evidence", debug_assertions))]
         commands::zcode_remote::zcode_control_arm_evidence,
-        // T4 4.4：W4 本机准备/清稿/启动入口。只在 Windows debug 候选特性下
-        // 编入；移动 HTTP 路由没有对应入口。
-        #[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-        uia_w4_commands::codex_uia_w4_start,
-        #[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-        uia_w4_commands::codex_uia_w4_prepare,
-        #[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-        uia_w4_commands::codex_uia_w4_status,
-        #[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-        uia_w4_commands::codex_uia_w4_clear,
     ]);
 
     // 仅 release 构建注册 updater（评审 I3 修正，2026-10-08）：
@@ -1446,32 +1293,11 @@ pub fn run() {
     // 改为 build + run 回调：RunEvent::Exit 时停对外通道（M5 A5 隧道双通道 stop_all +
     // §C1 tailscale::stop_all；kill_on_drop 兜不住进程级退出）与电源锁（caffeinate
     // kill / 执行状态清除 + 磁盘代设还原），不留孤儿进程、不失电源锁
-    // 架构裁决 D（2026-12-03）：Windows UIA 候选为通过 `protocol-asset` 编译门
-    // 而启用 assetProtocol；build 前核对合并后配置确为「enable=true + 字面空数组
-    // scope」，并仅为候选注册固定 403 的 asset 处理器，覆盖 Tauri 内置文件读取
-    // 实现。日用构建与其它候选不注册。
-    let builder = if windows_uia_candidate {
-        if !candidate_asset_protocol_is_deny_all(
-            CANDIDATE_ASSET_PROTOCOL_PROOF,
-            candidate_guard::WINDOWS_UIA_IDENTIFIER,
-            context.config(),
-        ) {
-            candidate_guard::exit_as_candidate(
-                "windows_uia_candidate_asset_protocol_must_be_enabled_with_empty_scope",
-            );
-        }
-        builder.register_uri_scheme_protocol("asset", |_context, request| {
-            candidate_asset_protocol_response(request)
-        })
-    } else {
-        builder
-    };
-
     let app = builder
         .build(context)
         .expect("error while building tauri application");
     app.run(move |_app, event| {
-        if matches!(event, tauri::RunEvent::Exit) && !windows_uia_candidate {
+        if matches!(event, tauri::RunEvent::Exit) {
             exit_cleanup();
         }
     });
@@ -1505,147 +1331,6 @@ pub(crate) fn exit_cleanup() {
     let killed = crate::inject::headless::runner::shutdown_inflight();
     if killed > 0 {
         log::info!("退出：已终结 {killed} 个在飞无头进程树");
-    }
-}
-
-#[cfg(all(windows, test, debug_assertions))]
-mod windows_uia_startup_io_tests {
-    use super::*;
-    use std::{fs, io::Write, path::PathBuf, process::Command};
-
-    // 每个场景在独立的 Rust 测试进程，避免 DB OnceCell、锁和环境污染其它用例。
-    // 只调用启动守卫、日志写入和真实 SQLite/配对存储，不运行 Tauri 或监听器。
-    #[test]
-    fn windows_uia_candidate_io_isolated() {
-        const CASE: &str = "TUVIS_TEST_WINDOWS_UIA_IO_CASE";
-        const DAILY: &str = "TUVIS_TEST_WINDOWS_UIA_DAILY_ROOT";
-        const THREADS: &str =
-            "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002";
-        if let Ok(case) = std::env::var(CASE) {
-            let daily = PathBuf::from(std::env::var_os(DAILY).unwrap());
-            let result = candidate_guard::verify_windows_uia_startup_with_args(
-                candidate_guard::WINDOWS_UIA_IDENTIFIER,
-                || Some(daily),
-                remote::codex_uia_scope::candidate_startup_preflight,
-                false,
-            );
-            if case != "good" {
-                let expected = match case.as_str() {
-                    "legacy" => "windows_uia_candidate_inherited_legacy_root",
-                    "daily" => "windows_uia_candidate_unsafe_root",
-                    "scope" => "uia_scope_invalid",
-                    _ => panic!("unknown fixture case"),
-                };
-                assert!(matches!(result, Err(error) if error == expected));
-                assert_eq!(candidate_guard::windows_uia_candidate_port(), None);
-                return;
-            }
-            let startup = result.unwrap().unwrap();
-            assert_eq!(candidate_guard::windows_uia_candidate_port(), Some(19420));
-            assert_eq!(startup.root, database::connection::app_data_home());
-            let data = startup.root.join(".tuvis");
-            let logfile = data.join("logs").join("mam.log");
-            writeln!(open_startup_log(&startup.root).unwrap(), "isolation log").unwrap();
-            append_startup_panic(&logfile, "isolation panic");
-            database::init();
-            let pairing = remote::pairing::DeviceStore::global();
-            pairing.with(|conn| {
-                let mode: String = conn
-                    .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-                    .unwrap();
-                assert_eq!(mode, "wal");
-                let device = remote::pairing::NewDevice {
-                    id: "00000000000000000000000000000001".into(),
-                    name: "isolation phone".into(),
-                    ua: "candidate-io-test".into(),
-                    origin_ip: "127.0.0.1".into(),
-                    via: "lan".into(),
-                    paired_at: 1,
-                };
-                assert_eq!(
-                    remote::pairing::persist_device(conn, &device).unwrap(),
-                    device.id
-                );
-                assert_eq!(remote::pairing::device_count(conn), 1);
-            });
-            for name in ["tuvis.db", "tuvis.db-wal", "tuvis.db-shm"] {
-                assert!(data.join(name).is_file(), "missing: {name}");
-            }
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let daily = tmp.path().join("daily");
-        let root = tmp.path().join("candidate");
-        let legacy = tmp.path().join("legacy");
-        fs::create_dir_all(daily.join(".tuvis").join("logs")).unwrap();
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&legacy).unwrap();
-        fs::write(
-            root.join(".tuvis-windows-uia-candidate-owner"),
-            candidate_guard::WINDOWS_UIA_IDENTIFIER,
-        )
-        .unwrap();
-        let daily_db = daily.join(".tuvis").join("tuvis.db");
-        let daily_log = daily.join(".tuvis").join("logs").join("mam.log");
-        fs::write(&daily_db, "daily-db-sentinel").unwrap();
-        fs::write(&daily_log, "daily-log-sentinel").unwrap();
-        for (case, target) in [
-            ("legacy", &root),
-            ("daily", &daily),
-            ("scope", &root),
-            ("good", &root),
-        ] {
-            let executable = std::env::current_exe().unwrap();
-            let mut child = Command::new(executable);
-            child
-                .args([
-                    "--exact",
-                    "windows_uia_startup_io_tests::windows_uia_candidate_io_isolated",
-                ])
-                .env(CASE, case)
-                .env(DAILY, &daily)
-                .env("TUVIS_HOME", target)
-                .env("TUVIS_WINDOWS_UIA_CANDIDATE_PORT", "19420")
-                .env("TUVIS_CODEX_UIA_SEND", "1")
-                .env(
-                    "TUVIS_CODEX_UIA_THREADS",
-                    if case == "scope" { "bad" } else { THREADS },
-                )
-                .env_remove("TUVIS_CODEX_UIA_F0_PROBE")
-                .env_remove("TUVIS_CANDIDATE_ROOT");
-            if case == "legacy" {
-                child.env("TUVIS_CANDIDATE_ROOT", &legacy);
-            }
-            let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{case}: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{case}: child did not run"
-            );
-            assert_eq!(fs::read_to_string(&daily_db).unwrap(), "daily-db-sentinel");
-            assert_eq!(
-                fs::read_to_string(&daily_log).unwrap(),
-                "daily-log-sentinel"
-            );
-            assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
-            if case != "good" {
-                assert!(!root.join(".tuvis").exists());
-            }
-        }
-        let data = root.join(".tuvis");
-        let log = fs::read_to_string(data.join("logs").join("mam.log")).unwrap();
-        assert!(log.contains("isolation log") && log.contains("[PANIC] isolation panic"));
-        let conn = rusqlite::Connection::open(data.join("tuvis.db")).unwrap();
-        assert_eq!(remote::pairing::device_count(&conn), 1);
-        assert_eq!(
-            remote::pairing::device_name(&conn, "00000000000000000000000000000001"),
-            "isolation phone"
-        );
     }
 }
 
@@ -1783,23 +1468,12 @@ mod candidate_asset_protocol_tests {
     /// 类型化配置无法区分「显式写出」与「来自默认值」，所以这里直接查源码 JSON。
     #[test]
     fn candidate_overlays_declare_explicit_deny_all_asset_protocol() {
-        for (path, identifier) in [
-            (
-                "../../scripts/tauri.windows-uia-candidate.conf.json",
-                "com.jarvis.tuvis.windows-uia-candidate",
-            ),
-            (
-                "../../scripts/tauri.windows-codex-native-dev.conf.json",
-                "com.jarvis.tuvis.windows-codex-native-dev",
-            ),
-        ] {
+        for (path, identifier) in [(
+            "../../scripts/tauri.windows-codex-native-dev.conf.json",
+            "com.jarvis.tuvis.windows-codex-native-dev",
+        )] {
             // 只为断言「显式声明」；文件内容由 cargo 的 include_str! 固定在编译期。
-            let raw = match identifier {
-                "com.jarvis.tuvis.windows-uia-candidate" => {
-                    include_str!("../../scripts/tauri.windows-uia-candidate.conf.json")
-                }
-                _ => include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json"),
-            };
+            let raw = include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json");
             let overlay: serde_json::Value = serde_json::from_str(raw).unwrap();
             assert_eq!(overlay["identifier"], serde_json::json!(identifier), "{path}");
             let asset = overlay["app"]["security"]["assetProtocol"].clone();
@@ -1812,10 +1486,7 @@ mod candidate_asset_protocol_tests {
     /// 非候选构建 → 证明为 None 且守卫对任何候选都拒绝。
     #[test]
     fn candidate_asset_protocol_proof_matches_this_build() {
-        let candidates = [
-            "com.jarvis.tuvis.windows-uia-candidate",
-            "com.jarvis.tuvis.windows-codex-native-dev",
-        ];
+        let candidates = ["com.jarvis.tuvis.windows-codex-native-dev"];
         let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
         let runtime_identifier = context.config().identifier.clone();
         let is_candidate = candidates.contains(&runtime_identifier.as_str());

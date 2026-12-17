@@ -167,7 +167,7 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
@@ -1634,7 +1634,6 @@ fn ordinary_dev_native_send_p0_7_startup_eligibility_requires_all_three() {
     // ② 编了普通入口但 identifier 是 M1 / UIA / Mac 候选 / 专用 dev ⇒ 不资格。
     for identifier in [
         crate::candidate_guard::CANDIDATE_IDENTIFIER,
-        crate::candidate_guard::WINDOWS_UIA_IDENTIFIER,
         crate::candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER,
         crate::candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
     ] {
@@ -1888,7 +1887,6 @@ fn ordinary_dev_native_send_p0_7_startup_matrix_never_touches_store() {
     use crate::remote::ordinary_dev_native_send::{startup_install_if_eligible, StartupInstallOutcome};
     use crate::candidate_guard::{
         CANDIDATE_IDENTIFIER, WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER, WINDOWS_NATIVE_QUEUE_IDENTIFIER,
-        WINDOWS_UIA_IDENTIFIER,
     };
     let ordinary_id = "com.jarvis.tuvis";
     let rejected = StartupInstallOutcome {
@@ -1905,7 +1903,6 @@ fn ordinary_dev_native_send_p0_7_startup_matrix_never_touches_store() {
     // ② 候选/专用 identifier ⇒ 不装、不碰 Store。
     for identifier in [
         CANDIDATE_IDENTIFIER,
-        WINDOWS_UIA_IDENTIFIER,
         WINDOWS_NATIVE_QUEUE_IDENTIFIER,
         WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
     ] {

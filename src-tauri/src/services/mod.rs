@@ -10,17 +10,8 @@ pub mod codex_desktop_ax_macos;
 pub mod codex_desktop_ax_sample;
 pub mod codex_desktop_ax_sender;
 pub mod codex_desktop_ipc;
-// 独立 Windows UIA 四帧结构档案（schema tuvis.readonly.ab-structure-observation.v1）
-// 的只读适配与离线复算：滚动/内容重复性/角色/历史四分项，零桌面、零正文
-pub mod codex_desktop_uia_ab_structure;
-// Windows 原线程身份判据（纯函数，零 I/O）：主内容区不暴露线程 ID，只能由索引 +
-// session_meta + 跳转后内容区三方互证，见模块文档
-pub mod codex_desktop_uia_proof;
-// Windows 候选的只读数据源（本地 codex 索引与 rollout）：只读、不改库、不碰桌面
-pub mod codex_desktop_uia_support;
-// Windows UIA 提供方（深链单次定位 / 只读采样 / 单次填入与提交）：契约 + 纯转换 +
-// 假提供方测试；真实 UIA 实现在同文件的 windows 段
-pub mod codex_desktop_uia_windows;
+// Codex rollout 正式历史与回合状态只读原语
+pub mod codex_formal_history;
 pub mod codex_desktop_window;
 // DSH Desktop 远控控制面（T01：契约样本、领域 DTO 与错误边界）
 pub(crate) mod codex_question_skip;

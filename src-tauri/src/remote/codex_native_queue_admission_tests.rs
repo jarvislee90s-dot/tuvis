@@ -392,7 +392,7 @@ struct Env {
 }
 impl Env {
     fn new() -> Self {
-        let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
@@ -2851,7 +2851,7 @@ struct NqLocatorCase {
 }
 impl NqLocatorCase {
     fn new() -> Self {
-        let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let home = tempfile::tempdir().unwrap();
@@ -3131,7 +3131,7 @@ fn codex_native_queue_admission_green_busy_idle_uses_bound_databases_only() {
         )
         .unwrap();
     identity::reset_opened_files();
-    let idle = crate::services::codex_desktop_uia_support::latest_turn_running_bound(
+    let idle = crate::services::codex_formal_history::latest_turn_running_bound(
         &case.codex_home.join("state_5.sqlite"),
         Some(&case.history_db),
         THREAD_A,
@@ -3304,7 +3304,7 @@ async fn codex_native_queue_admission_red_delivered_then_pointer_drift_no_wrong_
 /// `resolve_with_roots` 这一层的「原始根组件先核验」边界。
 #[test]
 fn codex_native_queue_admission_green_locator_codex_root_junction_rejected() {
-    let _lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+    let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let home = tempfile::tempdir().unwrap();

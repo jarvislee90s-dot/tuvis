@@ -192,22 +192,12 @@ mod codex_native_queue_delivery_tests;
 // 与 37 项历史基线分列（不同过滤名），不改既有断言。
 #[cfg(all(test, windows, debug_assertions))]
 mod ordinary_dev_native_send_reader_process_tests;
-#[cfg(test)]
-mod codex_uia_chain_tests;
-pub mod codex_uia_send;
-// Windows UIA 候选的**服务端作用域**：恰好两条批准原线程 + 旁路线来源。
-// 与 `candidate_read_scope`（macOS 候选脚本）并列，不复用其 macOS 绑定。
-pub mod codex_uia_scope;
 pub mod console_capability;
 pub mod console_lifecycle;
 pub mod console_mount;
 pub mod console_upstream;
 pub mod content;
 pub mod dsh_subagent_source;
-// T5 5.4：同候选回环宿主（仅 Windows + `uia-e2e` 测试特性编译）。它复用真实
-// 候选 router/静态资源/编排，只替换桌面依赖束；不是候选 exe，不读真实配对库。
-#[cfg(all(windows, feature = "uia-e2e"))]
-pub mod e2e_host;
 pub mod events;
 pub mod files;
 pub mod gate;
@@ -1587,24 +1577,6 @@ pub(crate) fn state_for_test() -> std::sync::Arc<server::RemoteState> {
 pub(crate) fn pairing_device_store() -> Option<pairing::DeviceStore> {
     let _ = &*STATE;
     Some(STATE.store.clone())
-}
-
-/// T4 4.4：候选宿主启动时把 W4 协调器接到**同一** `RemoteState` 的 ActionStore。
-///
-/// 只在 `uia-w4-candidate`（Windows debug 候选）编译；不启动 UIA、不触桌面。
-/// 非候选进程（未设 `TUVIS_CODEX_UIA_SEND=1` 或作用域非法）会得到
-/// `NotCandidate`，调用方仅记日志，不影响启动。
-#[cfg(all(windows, debug_assertions, feature = "uia-w4-candidate"))]
-pub(crate) fn install_uia_w4_coordinator() -> Result<(), &'static str> {
-    let _ = &*STATE;
-    let store = STATE.codex_control.router.store().clone();
-    crate::remote::codex_uia_send::w4::start_local(store).map_err(|error| match error {
-        crate::remote::codex_uia_send::w4::StartError::NotCandidate => "uia_w4_not_candidate",
-        crate::remote::codex_uia_send::w4::StartError::AlreadyStarted => "uia_w4_already_started",
-        crate::remote::codex_uia_send::w4::StartError::WorkerUnavailable => {
-            "uia_w4_worker_unavailable"
-        }
-    })
 }
 
 /// NQ 生产候选的 A 专用会话源（Task 1）：只经已建立运行态的定位器返回批准线程 A，
@@ -5120,14 +5092,8 @@ where
 }
 
 #[cfg(windows)]
-const WINDOWS_UIA_TOGGLE_DISABLED: &str =
-    "UIA_CANDIDATE_TOGGLE_DISABLED: The Windows UIA listener is managed by the candidate process. Exit the candidate to stop it.";
-
-/// 候选分流不能以监听存活为门，否则启动中或监听退出后会误入日用服务。
-#[cfg(windows)]
-fn windows_uia_candidate_mode() -> bool {
-    codex_uia_scope::blocks_attachment_upload()
-}
+const CANDIDATE_TOGGLE_DISABLED: &str =
+    "CANDIDATE_TOGGLE_DISABLED: The Windows candidate listener is managed by the candidate process. Exit the candidate to stop it.";
 
 /// 开关远程接入（前端设置页 invoke）：写设置 SSOT 后启停服务器（失败回滚见 toggle_core）。
 /// M5 A4 吊销收窄：关闭走 stop_server_explicit_close（停服务 + 隧道全停，不吊销——2026-09-18 裁决）；开启分支
@@ -5135,12 +5101,6 @@ fn windows_uia_candidate_mode() -> bool {
 /// （关闭 = 全停，重开按各卡状态恢复——用户裁决）
 #[tauri::command]
 pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
-    // UIA 候选与原生队列候选各自独立判断：前者与 NQ 家族无关（UIA 作用域
-    // 在普通构建里也存在），后者只在 NQ 家族编入时才有代码可询。
-    #[cfg(windows)]
-    if windows_uia_candidate_mode() {
-        return Err(WINDOWS_UIA_TOGGLE_DISABLED.into());
-    }
     #[cfg(all(
         windows,
         debug_assertions,
@@ -5152,7 +5112,7 @@ pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
         )
     ))]
     if codex_native_queue::candidate_enabled() {
-        return Err(WINDOWS_UIA_TOGGLE_DISABLED.into());
+        return Err(CANDIDATE_TOGGLE_DISABLED.into());
     }
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let revision = AtomicU64::new(0);
@@ -5416,15 +5376,6 @@ pub fn remote_status() -> serde_json::Value {
         return windows_uia_candidate_status_payload(
             server::windows_native_queue_candidate_listening_port(),
             local_lan_ips,
-            || (max_devices_from_kv(), pin::get_pin()),
-        );
-    }
-    #[cfg(windows)]
-    if windows_uia_candidate_mode() {
-        return windows_uia_candidate_status_payload(
-            server::windows_uia_candidate_listening_port(),
-            local_lan_ips,
-            // 与候选 HTTP /pair/pin 同进程同库；启动守卫在监听前已核验、初始化隔离根。
             || (max_devices_from_kv(), pin::get_pin()),
         );
     }
@@ -5991,10 +5942,6 @@ fn set_pin_core(
 /// （重置密码 = 全部设备下线）；同值幂等不吊销；非法 PIN Err 且不落 KV
 #[tauri::command]
 pub fn remote_set_pin(pin: String) -> Result<(), String> {
-    #[cfg(windows)]
-    if windows_uia_candidate_mode() && server::windows_uia_candidate_listening_port().is_none() {
-        return Err("UIA_CANDIDATE_LISTENER_UNAVAILABLE".into());
-    }
     let old = pin::get_pin();
     let outcome = set_pin_core(&pin, old, pin::set_pin, revoke_all_and_disconnect)?;
     match outcome {
@@ -6187,10 +6134,6 @@ where
 /// 失败回滚口径见 toggle_channel_core
 #[tauri::command]
 pub async fn remote_toggle_channel(channel: String, on: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    if windows_uia_candidate_mode() {
-        return Err(WINDOWS_UIA_TOGGLE_DISABLED.into());
-    }
     let kind = ChannelKind::parse(&channel)?;
     let lan_revision = if kind == ChannelKind::Lan {
         use std::sync::atomic::Ordering::SeqCst;
@@ -6591,13 +6534,6 @@ fn tray_url_from(
 
 /// 托盘快照（system_tray 消费；与 remote_status 同源不复制聚合——直调各单点）
 pub fn tray_display() -> (bool, String) {
-    #[cfg(windows)]
-    if windows_uia_candidate_mode() {
-        return server::windows_uia_candidate_listening_port().map_or_else(
-            || (false, String::new()),
-            |port| (true, display_url_for("0.0.0.0", port, local_lan_ips())),
-        );
-    }
     let (bind, port) = bind_and_port().unwrap_or(("127.0.0.1".to_string(), DEFAULT_PORT));
     let enabled = status_enabled(
         crate::database::dao::settings::get_setting(KEY_ENABLED)
@@ -10939,7 +10875,7 @@ mod nq_a_only_source_tests {
 
     impl NqEnv {
         fn new() -> Self {
-            let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+            let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let root = tempfile::tempdir().expect("隔离根");
@@ -11161,7 +11097,7 @@ mod ordinary_dev_production_startup_tests {
 
     #[tokio::test]
     async fn ordinary_dev_native_send_production_startup_recovers_before_serve_on() {
-        let _lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();

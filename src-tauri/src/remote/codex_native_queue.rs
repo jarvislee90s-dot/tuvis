@@ -453,21 +453,7 @@ pub fn dual_candidate_conflict() -> bool {
     if !candidate_enabled() {
         return false;
     }
-    if super::codex_uia_scope::blocks_attachment_upload() {
-        return true;
-    }
-    if std::env::var_os("TUVIS_CODEX_UIA_SEND")
-        .is_some_and(|value| value != std::ffi::OsString::from("0"))
-    {
-        return true;
-    }
-    [
-        "TUVIS_CODEX_UIA_THREADS",
-        "TUVIS_CODEX_UIA_A_ONLY",
-        "TUVIS_WINDOWS_UIA_CANDIDATE_PORT",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some())
+    false
 }
 
 /// 配对分区摘要（不暴露设备 ID；契约 §2.2 域分离 SHA-256）。
@@ -910,8 +896,7 @@ pub(crate) async fn nq_ipc_send_admission(
     if let Some(facts) = test_ipc_admission() {
         return facts;
     }
-    let (verified, nq_allowed) =
-        super::codex_uia_send::candidate_ipc_send_admission_read_only(st, key).await;
+    let (verified, nq_allowed) = candidate_ipc_send_admission_read_only(st, key).await;
     NativeQueueIpcAdmissionFacts {
         verified,
         stale: !verified && !nq_allowed,
@@ -925,6 +910,31 @@ pub(crate) async fn nq_ipc_send_admission(
 }
 
 /// IPC 投影结论是否允许 Native Queue 继续（未取证但也没有新鲜忙/未决意图）。
+#[cfg(windows)]
+async fn candidate_ipc_send_admission_read_only(
+    st: &crate::remote::server::RemoteState,
+    key: &crate::services::codex_desktop_ipc::types::ThreadKey,
+) -> (bool, bool) {
+    use crate::services::codex_desktop_ipc::capability::{CodexOperation, EvidenceSource};
+    let ipc = st
+        .codex_control
+        .adapter
+        .projection_read_only_for_admission(key)
+        .await;
+    if ipc.stale {
+        return (false, true);
+    }
+    let verified = ipc
+        .effective_operations
+        .operations
+        .get(&CodexOperation::Send)
+        .is_some_and(|status| status.allowed && status.evidence != EvidenceSource::None);
+    (
+        verified,
+        !verified && ipc.pending.is_empty() && ipc.runtime_status != "active",
+    )
+}
+
 #[cfg(windows)]
 fn ipc_projection_allows_nq(facts: &NativeQueueIpcAdmissionFacts) -> bool {
     !facts.stale && facts.pending_empty && facts.runtime_status != "active"
@@ -1428,7 +1438,7 @@ pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
         {
             let bound =
                 crate::remote::codex_native_queue_identity::bound_verified_locator(thread_id)?;
-            return crate::services::codex_desktop_uia_support::latest_turn_running_on_conns(
+            return crate::services::codex_formal_history::latest_turn_running_on_conns(
                 bound.state.conn(),
                 bound.history.as_ref().map(|history| history.conn()),
                 thread_id,
@@ -1509,7 +1519,7 @@ pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
             };
             #[cfg(all(windows, test))]
             crate::remote::codex_native_queue_identity::note_content_queried_file(&rollout.path);
-            return crate::services::codex_desktop_uia_support::read_exact_formal_snapshot_from_file(
+            return crate::services::codex_formal_history::read_exact_formal_snapshot_from_file(
                 &mut rollout.file,
                 rollout.file_id,
                 thread_id,
@@ -3888,3 +3898,6 @@ pub(crate) fn reset_test_state() {
     FORMAL_HISTORY_READS.store(0, std::sync::atomic::Ordering::SeqCst);
     IPC_RESOLUTION_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
+
+#[cfg(test)]
+pub(crate) static CANDIDATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

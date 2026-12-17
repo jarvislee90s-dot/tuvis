@@ -812,10 +812,6 @@ function uiaSendTicket(info: SendInfo | null): { actionId: string; actionTicket:
   return { actionId: info.actionId, actionTicket: info.actionTicket };
 }
 
-function isUiaRoute(info: SendInfo | null): boolean {
-  return info?.route === "desktop_uia";
-}
-
 function isAxRoute(info: SendInfo | null): boolean {
   return info?.route === "desktop_ax";
 }
@@ -952,17 +948,6 @@ function digestDshSend(value: string): string {
   ).join("");
 }
 
-export function desktopUiaStatusCopy(info: SendInfo): string {
-  const label = i18n.t("mobile.codex.adapt.uiaEligibility");
-  if (info.injectable && info.actionTicket && info.pairingScope && info.hostId) {
-    return `${label} · ${i18n.t("mobile.codex.adapt.uiaCanAttempt")}`;
-  }
-  const reason = info.injectable
-    ? i18n.t("mobile.codex.adapt.uiaTicketUnavailable")
-    : (info.reasonCode ?? i18n.t("mobile.codex.ops.blocked"));
-  return `${label} · ${reason}`;
-}
-
 export default function MessageComposer({
   session,
   recentUserMessages,
@@ -1048,7 +1033,6 @@ export default function MessageComposer({
     codexDisconnectedRef.current = codexDisconnected;
     if (
       !isAxRoute(sendInfo) &&
-      !isUiaRoute(sendInfo) &&
       !isNativeQueueRoute(sendInfo) &&
       !m2WindowsTextQualified(sendInfo)
     ) {
@@ -1648,8 +1632,6 @@ export default function MessageComposer({
     void fetchCodexAction(
       anchor.actionId,
       controller.signal,
-      undefined,
-      undefined,
       anchor.threadId,
       anchor.actionTicket || undefined
     )
@@ -1816,8 +1798,6 @@ export default function MessageComposer({
       void fetchCodexAction(
         anchor.actionId,
         controller.signal,
-        undefined,
-        undefined,
         anchor.threadId,
         anchor.actionTicket || undefined
       )
@@ -1847,8 +1827,6 @@ export default function MessageComposer({
     void fetchCodexAction(
       anchor.actionId,
       controller.signal,
-      undefined,
-      undefined,
       anchor.threadId,
       anchor.actionTicket || undefined
     )
@@ -1954,7 +1932,7 @@ export default function MessageComposer({
     };
     nqDiscoveryPendingRef.current = true;
     setNqDiscoveryPending(true);
-    void fetchCodexAction(undefined, controller.signal, undefined, undefined, session.id)
+    void fetchCodexAction(undefined, controller.signal, session.id)
       .then((view) => {
         if (controller.signal.aborted || unmountedRef.current) return;
         if (nqDiscoverySeqRef.current !== requestSeq) return;
@@ -2067,8 +2045,6 @@ export default function MessageComposer({
       void fetchCodexAction(
         anchor.actionId,
         myController.signal,
-        undefined,
-        undefined,
         anchor.threadId,
         anchor.actionTicket || undefined
       )
@@ -3312,7 +3288,7 @@ export default function MessageComposer({
       (nqReceipt.variant === "queued" || nqReceipt.variant === "observed")
     );
   const injectable =
-    (axRoute || isUiaRoute(sendInfo) || nqRoute || m2NativeReady || !codexDisconnected) &&
+    (axRoute || nqRoute || m2NativeReady || !codexDisconnected) &&
     sendInfo !== null &&
     sendInfo.injectable &&
     !nqAnchorBlocksSend &&
@@ -3399,7 +3375,7 @@ export default function MessageComposer({
     }) => {
       const body = text.trim();
       const directWriteRoute =
-        isAxRoute(sendInfo) || isUiaRoute(sendInfo) || isNativeQueueRoute(sendInfo);
+        isAxRoute(sendInfo) || isNativeQueueRoute(sendInfo);
       const m2Qualified = m2WindowsTextQualified(sendInfo);
       if (
         !body ||
@@ -3868,7 +3844,6 @@ export default function MessageComposer({
         if (replacesUnknownGuard) receipts.setUnknown(null);
         const nativeQueueRoute = isNativeQueueRoute(sendInfo);
         const nqTicket = nativeQueueRoute ? uiaSendTicket(sendInfo) : null;
-        const uiaTicket = isUiaRoute(sendInfo) ? uiaSendTicket(sendInfo) : null;
         const m2CompatTicket =
           sendInfo?.codexWindowsText?.presentation === "ipc_compat"
             ? uiaSendTicket(sendInfo)
@@ -4063,7 +4038,7 @@ export default function MessageComposer({
           agentType: tool ?? "",
           instanceId: session.dshInstanceId,
           codexRoute: sendInfo.route,
-          actionTicket: uiaTicket?.actionTicket ?? m2CompatTicket?.actionTicket,
+          actionTicket: m2CompatTicket?.actionTicket,
         });
         // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
         // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）。
@@ -5231,15 +5206,10 @@ export default function MessageComposer({
   const attachmentUnavailable =
     !nqLocalPathAttachments &&
     (sendInfo?.attachmentUnavailableReasonCode === "DSH_ATTACHMENT_MACOS_UNSAFE" ||
-      sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
       sendInfo?.textOnly === true ||
-      isUiaRoute(sendInfo) ||
       isNativeQueueRoute(sendInfo));
   const attachmentUnavailableCopy = attachmentUnavailable
-    ? sendInfo?.attachmentUnavailableReasonCode === "uia_text_only" ||
-      sendInfo?.textOnly === true ||
-      isUiaRoute(sendInfo) ||
-      isNativeQueueRoute(sendInfo)
+    ? sendInfo?.textOnly === true || isNativeQueueRoute(sendInfo)
       ? i18n.t("errors.uiaTextOnly")
       : i18n.t("errors.dshAttachmentMacosUnsafe")
     : null;

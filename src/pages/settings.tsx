@@ -67,7 +67,6 @@ import { loadActiveName } from "@/components/pet/petRuntime";
 import { useEnabledToolsQuery } from "@/lib/query/queries/tools";
 import { usePresetHealthQuery } from "@/lib/query/queries/health";
 import { RemoteSection } from "@/components/settings/RemoteSection";
-import { CodexUiaW4Panel } from "@/components/settings/CodexUiaW4Panel";
 import { AuditLogSection } from "@/components/settings/AuditLogSection";
 import { SignalHealthSection } from "@/components/settings/SignalHealthSection";
 import { DataManagementSection } from "@/components/settings/DataManagementSection";
@@ -1104,14 +1103,7 @@ export default function SettingsPage() {
           {/* T5：信号健康度（hook 通道自查 + codex 信任门引导）。2026-10-13 用户裁决
               从「远程接入」块挪入本块——健康度检查对象是各 CLI 工具，与体检同块 */}
           {visibleIds.has("signal") && <SignalHealthSection />}
-          {visibleIds.has("remote") && (
-            <>
-              <RemoteSection />
-              {/* T6：W4 本机验收控制面板。命令仅在 Windows 候选构建编入；组件自带
-                  启动门禁，命令未注册/非候选时整块不渲染（普通构建零可见变化）。 */}
-              <CodexUiaW4Panel />
-            </>
-          )}
+          {visibleIds.has("remote") && <RemoteSection />}
           {/* M7 W5：注入审计桌面查看入口（与 RemoteSection 同级独立分区） */}
           {visibleIds.has("audit") && <AuditLogSection />}
           {/* 2026-09-20：数据管理首版（移动端附件占用列出/清理，C5） */}

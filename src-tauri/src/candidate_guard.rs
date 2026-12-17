@@ -30,7 +30,6 @@ compile_error!("native-queue-phase1-candidate 仅允许 debug 证据构建（rel
 pub const CANDIDATE_IDENTIFIER: &str = "com.jarvis.tuvis.candidate";
 
 /// 与 Windows 专用 Tauri 配置及 `-Start` 启动器同源。
-pub(crate) const WINDOWS_UIA_IDENTIFIER: &str = "com.jarvis.tuvis.windows-uia-candidate";
 
 /// 不可伪造的原生队列启动许可；只能由候选启动守卫成功或回环宿主测试入口签发。
 #[derive(Debug)]
@@ -284,14 +283,6 @@ pub fn verify_candidate_startup(
     Ok(())
 }
 
-/// 已通过启动守卫的固定端口，仅表示配置已验证，不表示监听存活。
-pub fn windows_uia_candidate_port() -> Option<u16> {
-    #[cfg(windows)]
-    return windows_uia::PORT.get().copied();
-    #[cfg(not(windows))]
-    None
-}
-
 /// 原生队列候选已通过守卫的固定端口（启动器固定 19430）；仅表示配置已验证，
 /// 不表示监听存活。
 #[cfg(windows)]
@@ -314,16 +305,8 @@ fn f0_probe_only_suppresses_windows_devtools() {
     assert!(should_open_debug_devtools(true, false));
 }
 
-/// 测试宿主（`uia_candidate_e2e`）第一次写盘前的隔离根校验/创建入口。
 #[cfg(windows)]
-pub(crate) use windows_uia::ensure_isolated_e2e_root;
-/// 守卫阶段预留的候选监听句柄（`server` 在 serve 前取走）。
-#[cfg(windows)]
-pub(crate) use windows_uia::take_reserved_listener as take_windows_uia_candidate_listener;
-#[cfg(windows)]
-pub(crate) use windows_uia::verify_windows_uia_startup;
-#[cfg(all(windows, test, debug_assertions))]
-pub(crate) use windows_uia::verify_windows_uia_startup_with_args;
+pub(crate) use windows_candidate_common::ensure_isolated_e2e_root;
 
 /// 原生队列守卫阶段预留的监听句柄，由 NQ server 取走。
 #[cfg(windows)]
@@ -370,172 +353,25 @@ pub(crate) use windows_codex_native_dev::WindowsCodexNativeDevStartup;
 pub(crate) use windows_codex_native_dev::take_reserved_listener as take_windows_codex_native_dev_listener;
 
 #[cfg(windows)]
-mod windows_uia {
+mod windows_candidate_common {
     use std::ffi::c_void;
-    use std::ffi::OsStr;
     use std::fs::{self, Metadata, OpenOptions};
-    use std::io::Read;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Component, Path, PathBuf, Prefix};
-    use std::sync::OnceLock;
 
-    use super::WINDOWS_UIA_IDENTIFIER;
     const WINDOWS_UIA_OWNER_MARKER: &str = ".tuvis-windows-uia-candidate-owner";
-    const PORT_ENV: &str = "TUVIS_WINDOWS_UIA_CANDIDATE_PORT";
     const REPARSE_POINT: u32 = 0x400;
-    pub(super) static PORT: OnceLock<u16> = OnceLock::new();
-
-    fn candidate_requested(port: bool, send: Option<&OsStr>, threads: bool) -> bool {
-        port || match send {
-            Some(value) => value != "0",
-            None => threads,
-        }
-    }
-
-    fn windows_uia_build(id: &str, debug: bool, candidate_env: bool) -> Result<bool, &'static str> {
-        match (id == WINDOWS_UIA_IDENTIFIER, debug, candidate_env) {
-            (true, true, _) => Ok(true),
-            (true, false, _) => Err("windows_uia_candidate_requires_debug"),
-            (false, _, true) => Err("windows_uia_candidate_wrong_identifier"),
-            (false, _, false) => Ok(false),
-        }
-    }
-
-    fn windows_uia_port_from(raw: Option<&str>) -> Result<u16, &'static str> {
-        raw.filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|&n| n != 0 && n != 9420)
-            .ok_or("windows_uia_candidate_invalid_port")
-    }
 
     pub(super) fn ordinary(meta: &Metadata) -> bool {
         meta.file_attributes() & REPARSE_POINT == 0
     }
 
     pub(super) fn path_key(path: &Path) -> PathBuf {
-        // canonicalize 已统一卷名和分隔符；Windows 普通目录不区分大小写。
         PathBuf::from(path.to_string_lossy().to_lowercase())
     }
 
-    fn verify_windows_uia_root(root: &Path, daily_home: &Path) -> Result<PathBuf, &'static str> {
-        const INVALID: &str = "windows_uia_candidate_unsafe_root";
-        if !root.is_absolute()
-            || !matches!(root.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-            || root.components().any(|c| c == Component::ParentDir)
-        {
-            return Err(INVALID);
-        }
-        // app_data_home 等现有调用还会使用原路径，不能允许原路径经链接或 junction。
-        for part in root.ancestors().filter(|p| p.has_root()) {
-            let meta = fs::symlink_metadata(part).map_err(|_| INVALID)?;
-            if !meta.is_dir() || !ordinary(&meta) {
-                return Err(INVALID);
-            }
-        }
-        let root = fs::canonicalize(root).map_err(|_| INVALID)?;
-        let daily_home = fs::canonicalize(daily_home).map_err(|_| INVALID)?;
-        let daily_data = daily_home.join(".tuvis");
-        let resolved_daily_data = match fs::symlink_metadata(&daily_data) {
-            Ok(_) => fs::canonicalize(&daily_data).map_err(|_| INVALID)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => daily_data.clone(),
-            Err(_) => return Err(INVALID),
-        };
-        let candidate_key = path_key(&root);
-        let overlaps_data = |p: &Path| {
-            let key = path_key(p);
-            candidate_key.starts_with(&key) || key.starts_with(&candidate_key)
-        };
-        if path_key(&daily_home).starts_with(&candidate_key)
-            || overlaps_data(&daily_data)
-            || overlaps_data(&resolved_daily_data)
-        {
-            return Err(INVALID);
-        }
-
-        const MARKER: &str = "windows_uia_candidate_invalid_owner_marker";
-        let marker = root.join(WINDOWS_UIA_OWNER_MARKER);
-        let meta = fs::symlink_metadata(&marker).map_err(|_| MARKER)?;
-        if !ordinary(&meta) || !meta.is_file() {
-            return Err(MARKER);
-        }
-        let mut value = String::new();
-        fs::File::open(marker)
-            .map_err(|_| MARKER)?
-            .take((WINDOWS_UIA_IDENTIFIER.len() + 3) as u64)
-            .read_to_string(&mut value)
-            .map_err(|_| MARKER)?;
-        let value = value
-            .strip_suffix("\r\n")
-            .or_else(|| value.strip_suffix('\n'))
-            .unwrap_or(&value);
-        if value != WINDOWS_UIA_IDENTIFIER {
-            return Err(MARKER);
-        }
-        // 数据库、SQLite sidecar、日志与配对库所在树不得指回其它实例。
-        let data = root.join(".tuvis");
-        match fs::symlink_metadata(&data) {
-            Ok(meta) if ordinary(&meta) && meta.is_dir() => verify_data_tree(data)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            _ => return Err(INVALID),
-        }
-        Ok(root)
-    }
-
-    fn verify_data_tree(data: PathBuf) -> Result<(), &'static str> {
-        const UNSAFE_DATA: &str = "windows_uia_candidate_unsafe_data_tree";
-        for (name, is_dir) in [
-            ("logs", true),
-            ("tuvis.db", false),
-            ("tuvis.db-wal", false),
-            ("tuvis.db-shm", false),
-            ("tuvis.db-journal", false),
-            ("codex-uia-approved-device", false),
-            ("logs/mam.log", false),
-            ("logs/mam.log.old", false),
-        ] {
-            match fs::symlink_metadata(data.join(name)) {
-                Ok(meta)
-                    if ordinary(&meta)
-                        && (if is_dir {
-                            meta.is_dir()
-                        } else {
-                            meta.is_file()
-                        }) =>
-                {
-                    ()
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return Err(UNSAFE_DATA),
-            }
-        }
-        let mut dirs = vec![data];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).map_err(|_| UNSAFE_DATA)? {
-                let path = entry.map_err(|_| UNSAFE_DATA)?.path();
-                let meta = fs::symlink_metadata(&path).map_err(|_| UNSAFE_DATA)?;
-                if !ordinary(&meta) {
-                    return Err(UNSAFE_DATA);
-                }
-                if meta.is_dir() {
-                    dirs.push(path);
-                } else if !meta.is_file() || !has_one_link(&path) {
-                    return Err(UNSAFE_DATA);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// 测试宿主（`uia_candidate_e2e`）第一次写盘前的隔离根校验/创建。
-    ///
-    /// 与产品候选守卫的差别（如实声明）：
-    /// * 测试宿主只需要「不在日用主目录/日用 `.tuvis` 内、路径组件无联接」；
-    ///   它没有候选归属标记，也不接受 `TUVIS_CODEX_UIA_THREADS` 之外的本机批准；
-    /// * 不存在时按调用方显式给出的临时根创建（`-CheckOnly` 的合成宿主会建
-    ///   `<temp>/tuvis-uia-e2e-*`），已存在时只校验形状，**不**接管目录内容。
-    ///
-    /// 返回 canonicalize 后的根；任何失败返回 `e2e_root_*` 拒绝码。
+    #[allow(dead_code)]
     pub(crate) fn ensure_isolated_e2e_root(
         root: &Path,
         daily_home: Option<PathBuf>,
@@ -543,9 +379,6 @@ mod windows_uia {
         ensure_isolated_e2e_root_with(root, daily_home, false)
     }
 
-    /// 参数化版本：`reject_uia_root` 为真时额外拒绝落在 UIA 候选根形状
-    /// （路径含 `win-uia-candidate` 组件、根内有 UIA 归属标记或 UIA 批准设备
-    /// 文件）内的测试根。既有 UIA 测试宿主调用上面的包装（行为不变）。
     pub(super) fn ensure_isolated_e2e_root_with(
         root: &Path,
         daily_home: Option<PathBuf>,
@@ -570,7 +403,6 @@ mod windows_uia {
         }
         let daily_home = daily_home.ok_or(UNSAFE)?;
         let daily_home = fs::canonicalize(&daily_home).map_err(|_| UNSAFE)?;
-        // 已存在的组件必须是普通目录（拒绝联接/符号链接逃逸）。
         for part in root.ancestors().filter(|p| p.has_root()) {
             match fs::symlink_metadata(part) {
                 Ok(meta) if meta.is_dir() && ordinary(&meta) => (),
@@ -589,7 +421,6 @@ mod windows_uia {
             }
         }
         let candidate_key = path_key(&root);
-        // 测试根不得等于/覆盖日用主目录，也不得与日用 .tuvis 互相包含。
         if path_key(&daily_home).starts_with(&candidate_key) {
             return Err(UNSAFE);
         }
@@ -643,7 +474,6 @@ mod windows_uia {
             return false;
         };
         let mut info = FileStandardInfo::default();
-        // SAFETY: 句柄在调用期间有效，缓冲区大小和布局与 FILE_STANDARD_INFO 一致。
         let result = unsafe {
             GetFileInformationByHandleEx(
                 file.as_raw_handle(),
@@ -660,15 +490,6 @@ mod windows_uia {
     }
 
     impl WindowsUiaLease {
-        fn acquire(name: &str) -> Result<Self, &'static str> {
-            Self::acquire_with_codes(
-                name,
-                "windows_uia_candidate_instance_lock_failed",
-                "windows_uia_candidate_instance_already_running",
-            )
-        }
-
-        /// 同一 Win32 互斥体实现，按候选模式返回各自的拒绝码（原生队列复用）。
         pub(super) fn acquire_with_codes(
             name: &str,
             lock_failed: &'static str,
@@ -676,7 +497,6 @@ mod windows_uia {
         ) -> Result<Self, &'static str> {
             const ALREADY_EXISTS: u32 = 183;
             let name: Vec<_> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            // SAFETY: 使用默认安全属性、以 NUL 结尾的 UTF-16 名称，不取得线程所有权。
             let (handle, error) = unsafe {
                 let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
                 (handle, GetLastError())
@@ -684,378 +504,11 @@ mod windows_uia {
             if handle.is_null() {
                 return Err(lock_failed);
             }
-            // SAFETY: 非空 CreateMutexW 返回独占管理权的句柄，OwnedHandle 负责关闭。
             let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
             if error == ALREADY_EXISTS {
                 return Err(already_running);
             }
             Ok(Self { _handle: handle })
-        }
-    }
-
-    pub(crate) struct WindowsUiaStartup {
-        pub root: PathBuf,
-        _lease: WindowsUiaLease,
-    }
-
-    /// 守卫阶段已绑定、尚未交给服务任务的监听句柄。
-    ///
-    /// 正式启动顺序（任务 5）：`verify_windows_uia_startup` 在**任何日志/建库/扫描
-    /// 之前**调用，因此端口冲突在这里就失败，不会先落 DB 再发现端口被占。句柄一直
-    /// 保持到 `server::start_windows_uia_candidate` 取走转成 tokio listener；重复
-    /// 取得返回错误，不接管已有实例。
-    static RESERVED_LISTENER: std::sync::Mutex<Option<std::net::TcpListener>> =
-        std::sync::Mutex::new(None);
-
-    fn reserve_listener(port: u16) -> Result<(), &'static str> {
-        let listener =
-            std::net::TcpListener::bind(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
-                .map_err(|_| "windows_uia_candidate_port_occupied")?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| "windows_uia_candidate_port_occupied")?;
-        let mut slot = RESERVED_LISTENER.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return Err("windows_uia_candidate_listener_already_reserved");
-        }
-        *slot = Some(listener);
-        Ok(())
-    }
-
-    /// 取走守卫阶段预留的监听句柄（`server` 在 serve 前调用）。
-    pub(crate) fn take_reserved_listener() -> Option<std::net::TcpListener> {
-        RESERVED_LISTENER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    /// 测试/诊断用：只核对端口是否已被本进程守卫预留。
-    #[cfg(test)]
-    pub(crate) fn reserved_listener_present() -> bool {
-        RESERVED_LISTENER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    }
-
-    pub(crate) fn verify_windows_uia_startup(
-        identifier: &str,
-        daily_home: impl FnOnce() -> Option<PathBuf>,
-        scope_preflight: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<Option<WindowsUiaStartup>, &'static str> {
-        verify_windows_uia_startup_with_args(
-            identifier,
-            daily_home,
-            scope_preflight,
-            std::env::args_os().nth(1).is_some(),
-        )
-    }
-
-    pub(crate) fn verify_windows_uia_startup_with_args(
-        identifier: &str,
-        daily_home: impl FnOnce() -> Option<PathBuf>,
-        scope_preflight: impl FnOnce() -> Result<(), &'static str>,
-        unexpected_args: bool,
-    ) -> Result<Option<WindowsUiaStartup>, &'static str> {
-        let candidate_env = candidate_requested(
-            std::env::var_os(PORT_ENV).is_some(),
-            std::env::var_os("TUVIS_CODEX_UIA_SEND").as_deref(),
-            std::env::var_os("TUVIS_CODEX_UIA_THREADS").is_some(),
-        );
-        if !windows_uia_build(identifier, cfg!(debug_assertions), candidate_env)? {
-            return Ok(None);
-        }
-        // 旧 Mac 协议会在 DB 初始化时以此变量写 ready 标记，即使它指向其它根。
-        if std::env::var_os("TUVIS_CANDIDATE_ROOT").is_some() {
-            return Err("windows_uia_candidate_inherited_legacy_root");
-        }
-        // 启动器通过环境注入，不允许混入自启、开发探针或其它命令行参数。
-        if unexpected_args || std::env::var_os("TUVIS_CODEX_UIA_F0_PROBE").is_some() {
-            return Err("windows_uia_candidate_unexpected_launch_parameters");
-        }
-        let port = windows_uia_port_from(std::env::var(PORT_ENV).ok().as_deref())?;
-        let home = daily_home().ok_or("windows_uia_candidate_daily_home_unknown")?;
-        let root = std::env::var_os("TUVIS_HOME").ok_or("windows_uia_candidate_missing_root")?;
-        // Tauri 单实例插件晚于本应用日志/建库。先锁候选身份，不转发给先到实例。
-        let lease =
-            WindowsUiaLease::acquire(r"Global\com.jarvis.tuvis.windows-uia-candidate-startup")?;
-        let root = verify_windows_uia_root(Path::new(&root), &home)?;
-        // 监听句柄先于日志/建库/扫描副作用：端口被占即在此失败，不先落 DB。
-        // 句柄保持到 server 开始 serve（同一进程、同一候选实例）。
-        reserve_listener(port)?;
-        // DB、扫描统计和 T1 已按进程 TUVIS_HOME 解析，日志/panic 使用同一个已校验真路径。
-        // 只在 Windows 启动单线程阶段改写本进程环境，不影响父进程或日用实例。
-        std::env::set_var("TUVIS_HOME", &root);
-        scope_preflight().map_err(|error| {
-            // 预约失败时释放句柄，避免卡死后续启动尝试。
-            let _ = take_reserved_listener();
-            error
-        })?;
-        PORT.set(port)
-            .map_err(|_| "windows_uia_candidate_already_initialized")?;
-        Ok(Some(WindowsUiaStartup {
-            root,
-            _lease: lease,
-        }))
-    }
-
-    #[cfg(test)]
-    mod windows_uia_tests {
-        use super::super::CANDIDATE_IDENTIFIER;
-        use super::*;
-        use std::{fs, path::PathBuf};
-
-        struct Fixture(PathBuf);
-
-        impl Fixture {
-            fn new() -> Self {
-                static NEXT: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let base =
-                    std::env::temp_dir().join(format!("tuvis-guard-{}-{seq}", std::process::id()));
-                fs::create_dir(&base).unwrap();
-                let f = Self(base);
-                fs::create_dir_all(f.daily().join(".tuvis")).unwrap();
-                fs::create_dir_all(f.root().join(".tuvis/logs")).unwrap();
-                fs::write(
-                    f.root().join(WINDOWS_UIA_OWNER_MARKER),
-                    WINDOWS_UIA_IDENTIFIER,
-                )
-                .unwrap();
-                f
-            }
-
-            fn daily(&self) -> PathBuf {
-                self.0.join("daily")
-            }
-
-            fn root(&self) -> PathBuf {
-                self.daily().join("candidate")
-            }
-        }
-
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        #[test]
-        fn windows_uia_build_identity_fails_closed_without_affecting_plain_launches() {
-            let normal_id = "com.jarvis.tuvis";
-            let no_candidate_env = false;
-            assert_eq!(
-                windows_uia_build(normal_id, true, no_candidate_env),
-                Ok(false)
-            );
-            assert_eq!(
-                windows_uia_build(CANDIDATE_IDENTIFIER, true, no_candidate_env),
-                Ok(false)
-            );
-            assert!(windows_uia_build(normal_id, true, true).is_err());
-            assert!(windows_uia_build(WINDOWS_UIA_IDENTIFIER, false, true).is_err());
-            assert_eq!(
-                windows_uia_build(WINDOWS_UIA_IDENTIFIER, true, true),
-                Ok(true)
-            );
-        }
-
-        #[test]
-        fn windows_uia_send_zero_is_not_a_candidate_start_request() {
-            use std::ffi::OsStr;
-            assert!(!candidate_requested(false, Some(OsStr::new("0")), false));
-            assert!(!candidate_requested(false, Some(OsStr::new("0")), true));
-            assert!(candidate_requested(true, Some(OsStr::new("0")), false));
-            assert!(candidate_requested(false, Some(OsStr::new("1")), false));
-            assert!(candidate_requested(false, Some(OsStr::new("off?")), false));
-        }
-
-        #[test]
-        fn windows_uia_static_preflight_accepts_an_owned_root_without_writing() {
-            let f = Fixture::new();
-            assert_eq!(
-                verify_windows_uia_root(&f.root(), &f.daily()).unwrap(),
-                fs::canonicalize(f.root()).unwrap()
-            );
-            assert!(!f.root().join(".tuvis/tuvis.db").exists());
-            assert!(!f.root().join(".tuvis/logs/mam.log").exists());
-        }
-
-        #[test]
-        fn windows_uia_rejection_precedes_day_to_day_initialization() {
-            let lib = include_str!("lib.rs");
-            let guard = lib
-                .find("candidate_guard::verify_windows_uia_startup(")
-                .unwrap();
-            for anchor in [
-                "env_logger::Builder::from_env",
-                "database::init();",
-                "monitor::hooks::register_all_hooks();",
-                "tauri_plugin_single_instance::init",
-                "crate::remote::restore_on_launch();",
-            ] {
-                assert!(guard < lib.find(anchor).unwrap(), "{anchor}");
-            }
-            let before_log = &lib[guard..lib.find("env_logger::Builder::from_env").unwrap()];
-            assert!(before_log.contains("remote::codex_uia_scope::candidate_startup_preflight"));
-            assert!(before_log
-                .contains(".unwrap_or_else(|error| candidate_guard::exit_as_candidate(error));"));
-            let bind = lib
-                .find("crate::remote::server::bind_windows_uia_candidate_listener()")
-                .unwrap();
-            let database = lib.find("database::init();").unwrap();
-            let scan = lib.find("crate::adapter::scan_bus::start(").unwrap();
-            let serve = lib
-                .find("crate::remote::server::serve_windows_uia_candidate_listener(listener)")
-                .unwrap();
-            let restore = lib.find("crate::remote::restore_on_launch();").unwrap();
-            assert!(
-                guard < bind
-                    && bind < database
-                    && database < scan
-                    && scan < serve
-                    && serve < restore
-            );
-            assert!(lib[bind..database].contains("candidate_guard::exit_as_candidate(&error)"));
-            assert!(lib[serve..restore].contains("windows_uia_candidate_listening_port()"));
-            assert!(lib[serve..restore].contains("return Ok(());"));
-        }
-
-        #[test]
-        fn windows_uia_port_must_be_explicit_and_not_the_daily_default() {
-            for raw in [
-                None,
-                Some(""),
-                Some("0"),
-                Some("9420"),
-                Some("+9421"),
-                Some(" 9421"),
-                Some("65536"),
-            ] {
-                assert!(windows_uia_port_from(raw).is_err(), "{raw:?}");
-            }
-            assert_eq!(windows_uia_port_from(Some("19420")), Ok(19420));
-        }
-
-        #[test]
-        fn windows_uia_root_requires_owned_distinct_directory() {
-            let f = Fixture::new();
-            let root = f.root();
-            for path in [
-                f.daily(),
-                f.daily().join(".tuvis"),
-                f.0.clone(),
-                root.join("missing"),
-                PathBuf::from("relative"),
-                root.join("../candidate"),
-            ] {
-                assert!(
-                    verify_windows_uia_root(&path, &f.daily()).is_err(),
-                    "{path:?}"
-                );
-            }
-            assert!(verify_windows_uia_root(&root, &f.daily()).is_ok());
-            fs::write(root.join(WINDOWS_UIA_OWNER_MARKER), "wrong-owner").unwrap();
-            assert!(verify_windows_uia_root(&root, &f.daily()).is_err());
-            fs::remove_file(root.join(WINDOWS_UIA_OWNER_MARKER)).unwrap();
-            assert!(verify_windows_uia_root(&root, &f.daily()).is_err());
-        }
-
-        #[test]
-        fn windows_uia_root_rejects_hard_linked_database_and_log() {
-            let f = Fixture::new();
-            let daily_db = f.daily().join(".tuvis/tuvis.db");
-            fs::write(&daily_db, "daily").unwrap();
-            for path in [
-                f.root().join(".tuvis/tuvis.db"),
-                f.root().join(".tuvis/logs/mam.log"),
-            ] {
-                fs::hard_link(&daily_db, &path).unwrap();
-                assert!(verify_windows_uia_root(&f.root(), &f.daily()).is_err());
-                fs::remove_file(path).unwrap();
-            }
-            assert_eq!(fs::read_to_string(daily_db).unwrap(), "daily");
-        }
-
-        #[test]
-        fn windows_uia_root_rejects_junction_to_daily_logs() {
-            let f = Fixture::new();
-            let daily_logs = f.daily().join(".tuvis").join("logs");
-            let candidate_logs = f.root().join(".tuvis").join("logs");
-            fs::create_dir(&daily_logs).unwrap();
-            fs::remove_dir(&candidate_logs).unwrap();
-            let result = std::process::Command::new("cmd.exe")
-                .args(["/D", "/C", "mklink", "/J"])
-                .args([&candidate_logs, &daily_logs])
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{:?}", result);
-            let rejected = verify_windows_uia_root(&f.root(), &f.daily());
-            fs::remove_dir(candidate_logs).unwrap();
-            assert!(rejected.is_err());
-        }
-
-        #[test]
-        fn windows_uia_root_rejects_wrong_database_and_log_object_types() {
-            let f = Fixture::new();
-            let db = f.root().join(".tuvis/tuvis.db");
-            fs::create_dir(&db).unwrap();
-            assert!(verify_windows_uia_root(&f.root(), &f.daily()).is_err());
-            fs::remove_dir(db).unwrap();
-            let logs = f.root().join(".tuvis/logs");
-            fs::remove_dir(&logs).unwrap();
-            fs::write(&logs, "not a directory").unwrap();
-            assert!(verify_windows_uia_root(&f.root(), &f.daily()).is_err());
-        }
-
-        #[test]
-        fn windows_uia_instance_refuses_a_duplicate_and_releases_its_lease() {
-            let name = format!("tuvis-windows-uia-guard-test-{}", std::process::id());
-            let guard = WindowsUiaLease::acquire(&name).unwrap();
-            assert!(WindowsUiaLease::acquire(&name).is_err());
-            drop(guard);
-            assert!(WindowsUiaLease::acquire(&name).is_ok());
-        }
-
-        #[test]
-        fn windows_uia_reserved_listener_refuses_an_occupied_port() {
-            // 守卫预留绑定的是 0.0.0.0；本机实测「先占 127.0.0.1:port」不会阻止
-            // 通配绑定（specific 与 wildcard 可共存），所以占用句柄也必须绑
-            // 通配地址，才是「端口已被占」的真实前置条件。
-            let occupied =
-                std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-            let port = occupied.local_addr().unwrap().port();
-            let result = reserve_listener(port);
-            if result.is_ok() {
-                // 防御：万一平台允许重复绑定，先释放全局槽，不污染其它测试。
-                let _ = take_reserved_listener();
-            }
-            assert_eq!(result, Err("windows_uia_candidate_port_occupied"));
-            assert!(!reserved_listener_present());
-        }
-
-        #[test]
-        fn windows_uia_e2e_root_requires_isolated_plain_directory() {
-            let f = Fixture::new();
-            let temp_base = f.0.join("e2e");
-            std::fs::create_dir_all(&temp_base).unwrap();
-            // 普通临时根：接受并创建。
-            let accepted = temp_base.join("host-a");
-            assert_eq!(
-                ensure_isolated_e2e_root(&accepted, Some(f.daily())).unwrap(),
-                fs::canonicalize(&accepted).unwrap()
-            );
-            assert!(accepted.is_dir());
-            // 日用主目录与日用 .tuvis 都拒绝。
-            assert!(ensure_isolated_e2e_root(&f.daily(), Some(f.daily())).is_err());
-            assert!(ensure_isolated_e2e_root(&f.daily().join(".tuvis"), Some(f.daily())).is_err());
-            // 相对路径拒绝。
-            assert!(
-                ensure_isolated_e2e_root(std::path::Path::new("relative"), Some(f.daily()))
-                    .is_err()
-            );
         }
     }
 }
@@ -1076,7 +529,7 @@ mod windows_native_queue {
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::sync::OnceLock;
 
-    use super::windows_uia::{has_one_link, ordinary, path_key, WindowsUiaLease};
+    use super::windows_candidate_common::{has_one_link, ordinary, path_key, WindowsUiaLease};
     use super::WINDOWS_NATIVE_QUEUE_IDENTIFIER;
 
     pub(super) const OWNER_MARKER: &str = ".tuvis-windows-native-queue-candidate-owner";
@@ -1418,7 +871,7 @@ mod windows_native_queue {
     pub fn ensure_isolated_native_queue_e2e_root(        root: &Path,
         daily_home: Option<PathBuf>,
     ) -> Result<PathBuf, &'static str> {
-        let root = super::windows_uia::ensure_isolated_e2e_root_with(root, daily_home, true)?;
+        let root = super::windows_candidate_common::ensure_isolated_e2e_root_with(root, daily_home, true)?;
         if root
             .components()
             .any(|c| c.as_os_str() == "win-native-queue-artifacts")
@@ -1537,10 +990,10 @@ mod windows_native_queue {
                 WINDOWS_NATIVE_QUEUE_IDENTIFIER,
                 "com.jarvis.tuvis.windows-native-queue-candidate"
             );
-            assert!(!super::super::WINDOWS_UIA_IDENTIFIER.is_empty());
+            assert!(!"com.jarvis.tuvis.windows-uia-candidate".is_empty());
             assert_ne!(
                 WINDOWS_NATIVE_QUEUE_IDENTIFIER,
-                super::super::WINDOWS_UIA_IDENTIFIER
+                "com.jarvis.tuvis.windows-uia-candidate"
             );
             assert!(!WINDOWS_NATIVE_QUEUE_IDENTIFIER.contains("windows-uia-candidate"));
         }
@@ -1683,7 +1136,7 @@ mod windows_native_queue {
             let f = Fixture::new();
             // 根内出现 UIA 归属标记。
             let uia_marker = f.root().join(UIA_OWNER_MARKER);
-            fs::write(&uia_marker, super::super::WINDOWS_UIA_IDENTIFIER).unwrap();
+            fs::write(&uia_marker, "com.jarvis.tuvis.windows-uia-candidate").unwrap();
             assert_eq!(
                 verify_native_queue_root(&f.root(), &f.daily()),
                 Err("windows_native_queue_candidate_uia_root_overlap")
@@ -1877,7 +1330,7 @@ mod windows_codex_native_dev {
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::sync::Mutex;
 
-    use super::windows_uia::{ordinary, path_key, WindowsUiaLease};
+    use super::windows_candidate_common::{ordinary, path_key, WindowsUiaLease};
     use super::{ScopedDevStartupPermit, WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER};
     use crate::remote::windows_codex_dev_runtime::BuildAssembly;
 
@@ -2346,7 +1799,7 @@ mod windows_codex_native_dev {
             );
             assert_ne!(
                 WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
-                super::super::WINDOWS_UIA_IDENTIFIER
+                "com.jarvis.tuvis.windows-uia-candidate"
             );
             assert_ne!(
                 WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,

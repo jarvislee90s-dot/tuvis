@@ -293,7 +293,6 @@ pub(crate) fn startup_eligible(
     ordinary_feature_compiled
         && !isolated_candidate
         && identifier != crate::candidate_guard::CANDIDATE_IDENTIFIER
-        && identifier != crate::candidate_guard::WINDOWS_UIA_IDENTIFIER
         && identifier != crate::candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
         && identifier != crate::candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER
 }

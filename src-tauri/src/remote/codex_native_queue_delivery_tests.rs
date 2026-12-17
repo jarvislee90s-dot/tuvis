@@ -130,7 +130,7 @@ struct Env {
 }
 impl Env {
     fn new() -> Self {
-        let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
@@ -500,7 +500,7 @@ async fn codex_native_queue_delivery_first_post_freezes_and_queues_once() {
     let (j, _) = approved(&f).await;
     let v = issue(&f, &j).await;
     let before = std::fs::read(&f.rollout).unwrap();
-    let watermark = crate::services::codex_desktop_uia_support::read_exact_formal_fixture(
+    let watermark = crate::services::codex_formal_history::read_exact_formal_fixture(
         &f.rollout, THREAD_A, None,
     )
     .unwrap()
@@ -518,7 +518,7 @@ async fn codex_native_queue_delivery_first_post_freezes_and_queues_once() {
             |r| r.get(0),
         )
         .unwrap();
-    let frozen: crate::services::codex_desktop_uia_support::FormalWatermark =
+    let frozen: crate::services::codex_formal_history::FormalWatermark =
         serde_json::from_str(&stored).unwrap();
     assert_eq!(frozen, watermark);
 }
@@ -2336,7 +2336,7 @@ use super::codex_native_queue_reader::protocol::{
 use super::codex_native_queue_reader::reader_client::{
     ReaderCall, ReaderClient, ReaderClientError, ReaderOperation,
 };
-use crate::services::codex_desktop_uia_support::{
+use crate::services::codex_formal_history::{
     read_formal_turn_append_at, FormalTurnEvent, FormalWatermark,
 };
 /// 脚本读者的可观测轨迹：按 op 记录调用次数与顺序。
@@ -2429,7 +2429,7 @@ impl ScriptReader {
 
     /// 当前 rollout 的完整正式水位（同 `CaptureWatermarkA` 语义）。
     fn capture_watermark(&self, thread_id: &str) -> Option<Watermark> {
-        let snapshot = crate::services::codex_desktop_uia_support::read_exact_formal_snapshot_at(
+        let snapshot = crate::services::codex_formal_history::read_exact_formal_snapshot_at(
             &self.rollout,
             thread_id,
         )
@@ -2473,7 +2473,7 @@ impl ScriptReader {
         watermark: &Watermark,
         stored_user_end: Option<u64>,
     ) -> Result<AppendEvidence, ReaderClientError> {
-        use crate::services::codex_desktop_uia_support::FormalAppendError;
+        use crate::services::codex_formal_history::FormalAppendError;
         use super::codex_native_queue_reader::protocol::{ReaderError, ReaderErrorCode, ReaderStage};
         let baseline = protocol_to_formal(watermark).ok_or_else(|| {
             ReaderClientError::InvalidCall(ReaderError::new(
@@ -2954,7 +2954,7 @@ fn codex_native_queue_t2_settlement_guard_drop_settles_unknown_once() {
          VALUES ('t2-guard-action', 'd', 'g', 'p', 'c', 'cp', 'rp', ?1, 'about_to_spawn', 1, \
          NULL, NULL, NULL, NULL, NULL, NULL, ?2, ?2)",
         rusqlite::params![
-            serde_json::to_string(&crate::services::codex_desktop_uia_support::FormalWatermark {
+            serde_json::to_string(&crate::services::codex_formal_history::FormalWatermark {
                 file_identity: (7, 11),
                 file_created: 13,
                 session_meta_id: THREAD_A.to_string(),
@@ -3030,7 +3030,7 @@ fn codex_native_queue_t2_disarmed_settlement_guard_does_not_write() {
          VALUES ('t2-disarm-action', 'd', 'g', 'p', 'c', 'cp', 'rp', ?1, 'queued_waiting', 1, \
          'qmsg_1', 0, NULL, NULL, NULL, 'nq_queued_waiting', ?2, ?2)",
         rusqlite::params![
-            serde_json::to_string(&crate::services::codex_desktop_uia_support::FormalWatermark {
+            serde_json::to_string(&crate::services::codex_formal_history::FormalWatermark {
                 file_identity: (7, 11),
                 file_created: 13,
                 session_meta_id: THREAD_A.to_string(),
@@ -3090,7 +3090,7 @@ fn codex_native_queue_t2_gate2_cancel_wins_before_cli_boundary() {
         std::path::Path::new("C:/synthetic/codex.exe"),
         THREAD_A,
         "synthetic",
-        &crate::services::codex_desktop_uia_support::FormalWatermark {
+        &crate::services::codex_formal_history::FormalWatermark {
             file_identity: (7, 11),
             file_created: 13,
             session_meta_id: THREAD_A.to_string(),
@@ -3137,7 +3137,7 @@ fn codex_native_queue_t2_gate1_wait_is_bounded_and_rejects_on_timeout() {
         BlockingReader,
     )));
     let control = delivery::DeliveryControl::new();
-    let watermark = crate::services::codex_desktop_uia_support::FormalWatermark {
+    let watermark = crate::services::codex_formal_history::FormalWatermark {
         file_identity: (7, 11),
         file_created: 13,
         session_meta_id: THREAD_A.to_string(),
@@ -3259,7 +3259,7 @@ fn codex_native_queue_t2_cancel_during_gate2_wait_discards_success_and_skips_cli
         std::path::Path::new("C:/synthetic/codex.exe"),
         THREAD_A,
         "synthetic",
-        &crate::services::codex_desktop_uia_support::FormalWatermark {
+        &crate::services::codex_formal_history::FormalWatermark {
             file_identity: (7, 11),
             file_created: 13,
             session_meta_id: THREAD_A.to_string(),

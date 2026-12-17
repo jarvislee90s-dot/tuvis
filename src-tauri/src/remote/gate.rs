@@ -244,11 +244,7 @@ pub(crate) fn device_cookie_name() -> &'static str {
     if super::codex_native_queue::candidate_enabled() {
         return super::codex_native_queue::DEVICE_COOKIE_NAME;
     }
-    if super::codex_uia_scope::blocks_attachment_upload() {
-        WINDOWS_UIA_COOKIE_NAME
-    } else {
-        COOKIE_NAME
-    }
+    COOKIE_NAME
 }
 
 /// 从 Cookie 头解析设备 id；无 / 空值 → None
@@ -409,9 +405,6 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
         )
     )))]
     let native_queue_candidate = false;
-    #[cfg(windows)]
-    let candidate =
-        crate::remote::codex_uia_scope::blocks_attachment_upload() && !native_queue_candidate;
     // T1c-1（复审 P0-2）/ T1d-1（复审 R3-P0）/ 第五轮复审 P0：NQ 候选的最前置门
     // （双开 → 隔离根 → 实际打开库绑定）与 nest 外的裸前缀 `/m/api/v1/` 入口
     // 共用同一实现；拒绝统一 503、整库零写、零 CLI。
@@ -426,10 +419,6 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     let pair_status_route =
         req.method() == axum::http::Method::GET && req.uri().path() == "/pair/status";
     if req.uri().path() == "/pair/pin" && req.method() == axum::http::Method::POST {
-        #[cfg(windows)]
-        if candidate && crate::remote::codex_uia_scope::candidate_data_root_isolated().is_err() {
-            return unauthorized_for(req.uri().path());
-        }
         return next.run(req).await; // PIN 即凭据的换 cookie 入口放行
     }
     let path = req.uri().path().to_owned();
@@ -445,10 +434,6 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     if native_queue_candidate && !windows_native_queue_route_allowed(req.method(), &path) {
         return unauthorized_for(&path);
     }
-    #[cfg(windows)]
-    if candidate && !windows_uia_route_allowed(req.method(), &path) {
-        return unauthorized_for(&path);
-    }
     let Some(device) = extract_device(req.headers()) else {
         if pair_status_route {
             return pairing_invalid_for(&path);
@@ -459,8 +444,8 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     if native_queue_candidate {
         // 只读投影路由（GET /codex/thread*）只放行批准线程 A；agent 也必须是
         // codex（`candidate_scope_allows_session` 已按 NQ 作用域判定）。
-        if windows_uia_thread_route(req.uri().path())
-            && !windows_uia_thread_query_allowed(req.uri())
+        if windows_native_queue_thread_route(req.uri().path())
+            && !windows_native_queue_thread_query_allowed(req.uri())
         {
             return unauthorized_for(req.uri().path());
         }
@@ -481,38 +466,11 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             }
         }
     }
-    #[cfg(windows)]
-    if candidate {
-        // 只读投影路由（GET /codex/thread*）只放行 A/B 原线程：请求里的
-        // `session_id` 必须同时通过候选读取作用域与 UIA 两条批准线程。
-        // 未批准设备/其他线程仍由下方 approved 判定或这里直接拒绝。
-        if windows_uia_thread_route(req.uri().path())
-            && !windows_uia_thread_query_allowed(req.uri())
-        {
-            return unauthorized_for(req.uri().path());
-        }
-        // adapt-status 的查询参数是 camelCase `sessionId`（与 thread 族不同）。
-        if req.uri().path() == "/codex/adapt-status" {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-            struct ApprovedAdaptQuery {
-                session_id: String,
-            }
-            let allowed = axum::extract::Query::<ApprovedAdaptQuery>::try_from_uri(req.uri())
-                .ok()
-                .is_some_and(|axum::extract::Query(query)| {
-                    super::api::candidate_scope_allows_session("codex", &query.session_id)
-                });
-            if !allowed {
-                return unauthorized_for(req.uri().path());
-            }
-        }
-    }
     let now = chrono::Utc::now().timestamp_millis();
     // 候选「已配对、待本机批准」与「设备失效」必须可区分（T1 1.1/T2 2.1）：
     // 先验设备行是否存在且有效，再判本机批准身份。设备失效仍是原空体 403
     // （状态查询路由给结构化 `pairing_invalid`）；有效但未批准的业务路由返回
-    // 结构化 403（`uia_device_pending_approval` / `nq_device_pending_approval`），
+    // 结构化 403（`nq_device_pending_approval`），
     // 唯一例外是 GET /pair/status——它只读该设备自身的等待状态，不取业务数据。
     #[cfg(all(
         windows,
@@ -529,9 +487,7 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             || crate::remote::codex_native_queue::approved_device().as_deref()
                 == Some(device.as_str())
     } else {
-        !candidate
-            || pair_status_route
-            || crate::remote::codex_uia_scope::approved_device().as_deref() == Some(device.as_str())
+        true
     };
     #[cfg(all(
         windows,
@@ -546,9 +502,7 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             )
         ))
     ))]
-    let approved = !candidate
-        || pair_status_route
-        || crate::remote::codex_uia_scope::approved_device().as_deref() == Some(device.as_str());
+    let approved = true;
     #[cfg(not(windows))]
     let approved = true;
     // 有效判定与滑动续期合并进**同一个** with 闭包（`with` 持锁不可重入，且两段之间
@@ -638,35 +592,9 @@ fn windows_native_queue_route_allowed(method: &axum::http::Method, path: &str) -
     }
 }
 
-/// UIA 候选模式下放行的 GET/POST 路由（相对 nest 前缀的路径；行为逐字保留）。
+/// 是否需要把请求里的 `session_id` 收窄到候选批准的原线程。
 #[cfg(windows)]
-fn windows_uia_route_allowed(method: &axum::http::Method, path: &str) -> bool {
-    use axum::http::Method;
-    match *method {
-        Method::GET => matches!(
-            path,
-            "/sessions"
-                | "/host"
-                | "/ui-config"
-                | "/channel"
-                | "/events"
-                | "/session-messages"
-                | "/session-send-info"
-                | "/pair/status"
-                | "/codex/action"
-                | "/codex/adapt-status"
-                | "/codex/thread"
-                | "/codex/thread/messages"
-                | "/codex/thread/events"
-        ),
-        Method::POST => path == "/session-send",
-        _ => false,
-    }
-}
-
-/// 是否需要把请求里的 `session_id` 收窄到候选批准的两条原线程。
-#[cfg(windows)]
-fn windows_uia_thread_route(path: &str) -> bool {
+fn windows_native_queue_thread_route(path: &str) -> bool {
     matches!(
         path,
         "/codex/thread" | "/codex/thread/messages" | "/codex/thread/events"
@@ -676,7 +604,7 @@ fn windows_uia_thread_route(path: &str) -> bool {
 /// thread 族的查询参数是 snake_case `session_id`（历史分页还带 history_token /
 /// before_id / limit——这里只取 session_id，其余字段忽略）。
 #[cfg(windows)]
-fn windows_uia_thread_query_allowed(uri: &axum::http::Uri) -> bool {
+fn windows_native_queue_thread_query_allowed(uri: &axum::http::Uri) -> bool {
     #[derive(serde::Deserialize)]
     struct ThreadSessionQuery {
         session_id: Option<String>,
@@ -710,12 +638,8 @@ fn pending_approval_for(path: &str, native_queue_candidate: bool) -> Response {
             crate::remote::codex_native_queue::HOST_ID,
         )
     } else {
-        (
-            "uia_device_pending_approval",
-            super::codex_uia_scope::HOST_ID,
-        )
+        ("nq_device_pending_approval", "windows-native-queue-candidate")
     };
-    // 家族未编入时 `native_queue_candidate` 恒 false；这里不再引用 NQ 常量。
     #[cfg(not(all(
         windows,
         debug_assertions,
@@ -728,7 +652,7 @@ fn pending_approval_for(path: &str, native_queue_candidate: bool) -> Response {
     )))]
     let (error, host_id) = {
         let _ = native_queue_candidate;
-        ("uia_device_pending_approval", super::codex_uia_scope::HOST_ID)
+        ("nq_device_pending_approval", "windows-native-queue-candidate")
     };
     let mut response = super::api::json_no_store(
         axum::http::StatusCode::FORBIDDEN,

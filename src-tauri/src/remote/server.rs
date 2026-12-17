@@ -1842,14 +1842,14 @@ pub(crate) enum EventsMount {
     /// 测试宿主显式选择不挂 `/events`（手机端按既有降级路径轮询）。
     #[allow(dead_code)]
     Disabled,
-    #[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+    #[cfg(all(windows, feature = "native-queue-e2e"))]
     Synthetic(SyntheticEventsSource),
 }
 
 /// 合成事件源：快照帧与跃迁订阅都由测试宿主注入。
 ///
 /// `snapshot` 返回**完整**快照帧（已含 version），因此本层不再读 scan_bus。
-#[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+#[cfg(all(windows, feature = "native-queue-e2e"))]
 #[derive(Clone)]
 pub(crate) struct SyntheticEventsSource {
     snapshot: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
@@ -1862,7 +1862,7 @@ pub(crate) struct SyntheticEventsSource {
     frame_filter: Option<Arc<dyn Fn(&super::watcher::TransitionEvent) -> bool + Send + Sync>>,
 }
 
-#[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+#[cfg(all(windows, feature = "native-queue-e2e"))]
 impl SyntheticEventsSource {
     pub(crate) fn new(
         snapshot: impl Fn() -> serde_json::Value + Send + Sync + 'static,
@@ -1904,7 +1904,7 @@ impl SyntheticEventsSource {
 
 /// 合成 `/events` 处理器：与生产端点同一 gate/连接注册形状，只替换快照与跃迁
 /// 来源；不调用 `scan_bus`，不触发真实会话扫描。
-#[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+#[cfg(all(windows, feature = "native-queue-e2e"))]
 async fn synthetic_events(
     st: Arc<RemoteState>,
     headers: axum::http::HeaderMap,
@@ -2096,7 +2096,7 @@ fn api_router_with_events(
     let api = match mount {
         EventsMount::Production => api.route("/events", get(api::events_with_owner)),
         EventsMount::Disabled => api,
-        #[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+        #[cfg(all(windows, feature = "native-queue-e2e"))]
         EventsMount::Synthetic(source) => api.route("/events", get(source.events_handler())),
     };
     api
@@ -2424,7 +2424,7 @@ fn router_with_candidate_scope_events(
 /// 在两次失败后改走 `/sessions` 轮询。两者都不触发真实会话扫描。
 ///
 /// 仅 `uia-e2e` 测试进程编译；不影响候选/发行默认路径。
-#[cfg(all(windows, any(feature = "uia-e2e", feature = "native-queue-e2e")))]
+#[cfg(all(windows, feature = "native-queue-e2e"))]
 pub(crate) fn e2e_candidate_router(
     state: Arc<RemoteState>,
     synthetic_events: Option<SyntheticEventsSource>,
@@ -2697,106 +2697,6 @@ async fn mac_p1_fixture_file(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     api::file_read_response(outcome)
-}
-
-#[cfg(windows)]
-static WINDOWS_UIA_LISTENER: std::sync::Mutex<Option<(u16, tokio::task::JoinHandle<()>)>> =
-    std::sync::Mutex::new(None);
-
-/// 实际绑定且服务任务仍在运行；不能用配置的端口冒充已启动。
-#[cfg(windows)]
-pub fn windows_uia_candidate_listening_port() -> Option<u16> {
-    let mut slot = WINDOWS_UIA_LISTENER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|(_, task)| task.is_finished()) {
-        *slot = None;
-    }
-    slot.as_ref().map(|(port, _)| *port)
-}
-
-/// 未实际监听完成的候选监听器（已 `bind`、尚未 spawn serve）。
-///
-/// 正式启动顺序要求：**先取得并保有监听句柄**，再做 DB/扫描等启动副作用；
-/// 因此这里把 `TcpListener` 从 `start_windows_uia_candidate` 拆出来，由启动器
-/// 先调用 [`bind_windows_uia_candidate_listener`] 取得本类型，确认无端口冲突后
-/// 才继续初始化，最后交给 [`serve_windows_uia_candidate_listener`] spawn。
-#[cfg(windows)]
-pub(crate) struct WindowsUiaCandidateListener {
-    listener: Option<tokio::net::TcpListener>,
-    port: u16,
-}
-
-#[cfg(windows)]
-impl WindowsUiaCandidateListener {
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-}
-
-/// 只做端口抢占与句柄保有：优先取守卫阶段已预留的监听句柄（同一候选进程），
-/// 没有预留时按配置端口自行绑定。失败即冲突/权限错误。
-///
-/// 预检与实际绑定之间仍有窗口，所以冲突判定以**本函数**为准；冲突时不碰
-/// 现有实例、不写 DB、不启动扫描。
-#[cfg(windows)]
-pub async fn bind_windows_uia_candidate_listener() -> Result<WindowsUiaCandidateListener, String> {
-    let port = crate::candidate_guard::windows_uia_candidate_port()
-        .ok_or_else(|| "UIA_CANDIDATE_STARTUP_NOT_VERIFIED".to_string())?;
-    super::codex_uia_scope::candidate_data_root_isolated().map_err(str::to_string)?;
-    let listener = match crate::candidate_guard::take_windows_uia_candidate_listener() {
-        Some(reserved) => reserved,
-        None => std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
-            .map_err(|e| format!("UIA_CANDIDATE_BIND_FAIL:{port}:{e}"))?,
-    };
-    let listener = tokio::net::TcpListener::from_std(listener)
-        .map_err(|e| format!("UIA_CANDIDATE_BIND_FAIL:{port}:{e}"))?;
-    Ok(WindowsUiaCandidateListener {
-        listener: Some(listener),
-        port,
-    })
-}
-
-/// 用已保有的监听句柄 serve；这是启动副作用链的**最后一步**。重复调用或
-/// 句柄已被取走返回错误（不接管已有实例）。
-#[cfg(windows)]
-pub fn serve_windows_uia_candidate_listener(
-    mut reserved: WindowsUiaCandidateListener,
-) -> Result<(), String> {
-    let listener = reserved
-        .listener
-        .take()
-        .ok_or_else(|| "UIA_CANDIDATE_LISTEN_ALREADY_STARTED".to_string())?;
-    let port = reserved.port;
-    let state = super::STATE.clone();
-    // 不挂同源控制台子树；只允许移动页面及其静态资源，API 另经方法/路径围栏。
-    let app = router(state)
-        .route("/m", get(mobile_index))
-        .fallback(static_fallback);
-    super::watcher::SessionWatcher::start();
-    let task = tokio::spawn(async move {
-        if let Err(error) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        {
-            log::error!("UIA_CANDIDATE_SERVE_FAIL:{error}");
-        }
-    });
-    *WINDOWS_UIA_LISTENER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some((port, task));
-    log::info!("UIA_CANDIDATE_LISTENING:{port}");
-    Ok(())
-}
-
-/// 单函数封装（向后兼容既有调用方）：先绑定，再 serve。返回 Ok 表示固定端口
-/// 已实际绑定；DB/扫描等副作用由调用方在 bind 之后、serve 之前自行完成。
-#[cfg(windows)]
-pub async fn start_windows_uia_candidate() -> Result<(), String> {
-    let reserved = bind_windows_uia_candidate_listener().await?;
-    serve_windows_uia_candidate_listener(reserved)
 }
 
 #[cfg(all(
@@ -3469,7 +3369,7 @@ async fn scoped_dev_pair_status(
         serde_json::json!({
             "paired": true,
             "approved": approved,
-            "hostId": super::codex_uia_scope::HOST_ID,
+            "hostId": "local",
             "candidateMode": "codex_native_dev",
         }),
     )
@@ -4382,10 +4282,6 @@ pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
 }
 
 pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
-    #[cfg(windows)]
-    if super::codex_uia_scope::blocks_attachment_upload() {
-        return Err("UIA_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
-    }
     #[cfg(all(
         windows,
         debug_assertions,
@@ -43544,442 +43440,6 @@ pub(crate) mod tests {
             "问答载荷照常下发（读侧完整链路不受门）：{body}"
         );
     }
-
-    // ==== 任务 5：测试宿主的合成 /events ====
-    //
-    // 只在 `uia-e2e` 特性下编译：合成源类型本身就是测试宿主专用。
-    // 断言三件事：① /events 首帧带注入的合成快照；② emit 之后能收到
-    // transition 帧；③ 断开连接后 /sessions 轮询仍能读回同一合成卡（原卡读回）。
-    // 全程不调用 scan_bus（`ensure_fresh`），不触发真实会话扫描。
-
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    fn synthetic_events_state() -> (
-        Arc<RemoteState>,
-        tokio::sync::broadcast::Sender<super::super::watcher::TransitionEvent>,
-    ) {
-        let state = crate::remote::e2e_host::synthetic_test_state();
-        let (tx, _) = tokio::sync::broadcast::channel(64);
-        (state, tx)
-    }
-
-    /// 激活 Windows UIA 候选作用域（恰好两条合成线程），供合成 `/events` 的
-    /// Active scope 回归使用。与 `codex_uia_send` 测试共用同一把进程级环境锁，
-    /// 避免并行用例看到对方的批准名单；Drop 时先还原环境、再释放锁。
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    struct UiaScopeEnv {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        root: tempfile::TempDir,
-        previous_home: Option<std::ffi::OsString>,
-        previous_send: Option<std::ffi::OsString>,
-        previous_threads: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    impl UiaScopeEnv {
-        fn enabled(device: &str) -> Self {
-            let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let root = tempfile::tempdir().expect("创建隔离数据根");
-            let tuvis = root.path().join(".tuvis");
-            std::fs::create_dir(&tuvis).expect("创建候选数据目录");
-            std::fs::write(tuvis.join("codex-uia-approved-device"), device)
-                .expect("写本机批准设备");
-            let previous_home = std::env::var_os("TUVIS_HOME");
-            let previous_send = std::env::var_os("TUVIS_CODEX_UIA_SEND");
-            let previous_threads = std::env::var_os("TUVIS_CODEX_UIA_THREADS");
-            std::env::set_var("TUVIS_HOME", root.path());
-            std::env::set_var("TUVIS_CODEX_UIA_SEND", "1");
-            std::env::set_var(
-                "TUVIS_CODEX_UIA_THREADS",
-                format!(
-                    "{},{}",
-                    crate::remote::e2e_host::THREAD_A,
-                    crate::remote::e2e_host::THREAD_B
-                ),
-            );
-            Self {
-                _lock: lock,
-                root,
-                previous_home,
-                previous_send,
-                previous_threads,
-            }
-        }
-    }
-
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    impl Drop for UiaScopeEnv {
-        fn drop(&mut self) {
-            for (key, previous) in [
-                ("TUVIS_HOME", &self.previous_home),
-                ("TUVIS_CODEX_UIA_SEND", &self.previous_send),
-                ("TUVIS_CODEX_UIA_THREADS", &self.previous_threads),
-            ] {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            let _ = &self.root;
-        }
-    }
-
-    /// 根因回归（Active UIA scope）：`blocks_attachment_upload()` 在候选开启时恒
-    /// true，旧实现把整批合成 transition 一起滤掉。合成源只按候选会话范围过滤，
-    /// 因此 Active 下首帧快照仍在、批准线程 A 的 transition 仍到达，范围外线程
-    /// （即便已进入同一广播通道）零帧。
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    #[tokio::test]
-    async fn synthetic_events_active_uia_scope_forwards_approved_transition_only() {
-        let env = UiaScopeEnv::enabled("ev");
-        assert!(
-            super::super::codex_uia_scope::blocks_attachment_upload(),
-            "前置：候选 scope 已激活（旧实现正是被这条保护整批滤空）"
-        );
-        let (state, transitions) = synthetic_events_state();
-        persist_named_device(&state, "ev", "测试设备");
-        let source = SyntheticEventsSource::new(
-            || {
-                serde_json::json!({
-                    "sessions": [{
-                        "id": crate::remote::e2e_host::THREAD_A,
-                        "agentType": "codex",
-                        "projectName": "E2E Thread A",
-                        "projectPath": "C:\\tmp\\tuvis-e2e-thread-a",
-                        "status": "idle",
-                        "lastActivityAt": "2026-12-03T00:00:00Z",
-                        "pid": 1,
-                        "cpuUsage": 0.0,
-                        "activeSubagentCount": 0,
-                        "form": "app",
-                        "jumpSupported": false,
-                        "unread": false
-                    }],
-                    "totalCount": 1,
-                    "waitingCount": 0,
-                    "version": 11
-                })
-            },
-            {
-                let transitions = transitions.clone();
-                move || transitions.subscribe()
-            },
-        );
-        let app = e2e_candidate_router(state, Some(source));
-        // Active scope 下 gate 只认候选 cookie 名与本机批准设备。
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/events",
-                Some("mam_uia_candidate_device=ev"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let mut body = r.into_body();
-        let first = next_frame(&mut body).await;
-        assert!(
-            first.starts_with("event: snapshot\n")
-                && first.contains("\"totalCount\":1")
-                && first.contains("\"version\":11"),
-            "Active scope 下首帧仍必须是合成快照: {first:?}"
-        );
-        // 范围外线程先入广播：若过滤失效，它会抢在 A 之前成为下一帧。
-        transitions
-            .send(super::super::watcher::TransitionEvent {
-                session_id: "0e2e0000-0000-4000-8000-0000000000c3".into(),
-                agent_type: "codex".into(),
-                from: "idle".into(),
-                to: "processing".into(),
-                project_name: "Out Of Scope".into(),
-                last_message: None,
-                flap_from_subagent_activity: false,
-                dsh_instance_id: None,
-                ts: 2,
-            })
-            .unwrap();
-        transitions
-            .send(super::super::watcher::TransitionEvent {
-                session_id: crate::remote::e2e_host::THREAD_A.into(),
-                agent_type: "codex".into(),
-                from: "idle".into(),
-                to: "processing".into(),
-                project_name: "E2E Thread A".into(),
-                last_message: None,
-                flap_from_subagent_activity: false,
-                dsh_instance_id: None,
-                ts: 3,
-            })
-            .unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut body))
-            .await
-            .expect("Active scope 下合成 transition 未在时限内到达（根因回归）");
-        assert!(
-            second.starts_with("event: transition\n"),
-            "第二条必须是合成跃迁: {second:?}"
-        );
-        assert!(
-            second.contains(&format!(
-                "\"sessionId\":\"{}\"",
-                crate::remote::e2e_host::THREAD_A
-            )) && second.contains("\"agentType\":\"codex\"")
-                && second.contains("\"to\":\"processing\""),
-            "批准线程 A 的 transition 必须转发（sessionId/agentType 同帧）: {second:?}"
-        );
-        assert!(
-            !second.contains("0e2e0000-0000-4000-8000-0000000000c3"),
-            "范围外线程必须零帧（不能抢在 A 之前到达）: {second:?}"
-        );
-        drop(env);
-    }
-
-    #[cfg(all(windows, feature = "uia-e2e"))]
-    #[tokio::test]
-    async fn synthetic_events_serves_snapshot_then_transition_and_session_poll() {
-        // 与 Active scope 回归串行：同一进程环境变量不能同时处于两套名单。
-        let _env_lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (state, transitions) = synthetic_events_state();
-        persist_named_device(&state, "ev", "测试设备");
-        let source = SyntheticEventsSource::new(
-            || {
-                serde_json::json!({
-                    "sessions": [{
-                        "id": "0e2e0000-0000-4000-8000-0000000000a1",
-                        "agentType": "codex",
-                        "projectName": "E2E Thread A",
-                        "projectPath": "C:\\tmp\\tuvis-e2e-thread-a",
-                        "status": "idle",
-                        "lastActivityAt": "2026-12-03T00:00:00Z",
-                        "pid": 1,
-                        "cpuUsage": 0.0,
-                        "activeSubagentCount": 0,
-                        "form": "app",
-                        "jumpSupported": false,
-                        "unread": false
-                    }],
-                    "totalCount": 1,
-                    "waitingCount": 0,
-                    "version": 7
-                })
-            },
-            {
-                let transitions = transitions.clone();
-                move || transitions.subscribe()
-            },
-        );
-        let app = e2e_candidate_router(state.clone(), Some(source));
-        let r = app
-            .clone()
-            .oneshot(req("GET", "/m/api/v1/events", Some("mam_device=ev"), None))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        assert_eq!(header(&r, "content-type"), "text/event-stream");
-        let mut body = r.into_body();
-        let first = next_frame(&mut body).await;
-        assert!(
-            first.starts_with("event: snapshot\n"),
-            "首帧必须是合成快照: {first:?}"
-        );
-        assert!(
-            first.contains("\"totalCount\":1") && first.contains("\"version\":7"),
-            "首帧必须是注入的合成快照（不读 scan_bus）: {first:?}"
-        );
-        // emit 一条合成跃迁 → 收到 transition 帧。
-        transitions
-            .send(super::super::watcher::TransitionEvent {
-                session_id: "0e2e0000-0000-4000-8000-0000000000a1".into(),
-                agent_type: "codex".into(),
-                from: "idle".into(),
-                to: "processing".into(),
-                project_name: "E2E Thread A".into(),
-                last_message: None,
-                flap_from_subagent_activity: false,
-                dsh_instance_id: None,
-                ts: 1,
-            })
-            .unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut body))
-            .await
-            .expect("合成 transition 未在时限内到达");
-        assert!(
-            second.starts_with("event: transition\n"),
-            "第二条必须是合成跃迁: {second:?}"
-        );
-        assert!(
-            second.contains("\"to\":\"processing\""),
-            "跃迁载荷来自注入事件: {second:?}"
-        );
-        // 断开 SSE（drop body）后，同一合成卡经 /sessions 轮询仍能读回。
-        drop(body);
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/sessions",
-                Some("mam_device=ev"),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("E2E Thread A") && body.contains("0e2e0000-0000-4000-8000-0000000000a1"),
-            "断开后轮询必须读到原卡: {body}"
-        );
-        let r = app.oneshot(req(
-            "GET",
-            "/m/api/v1/session-messages?agent_type=codex&session_id=0e2e0000-0000-4000-8000-0000000000a1",
-            Some("mam_device=ev"),
-            None,
-        )).await.unwrap();
-        assert_eq!(r.status(), 200);
-        let messages = body_string(r).await;
-        assert!(
-            messages.contains("E2E A 问一") && messages.contains("E2E A 答二"),
-            "必须读回原卡正式消息: {messages}"
-        );
-    }
-}
-
-/// 普通 Windows dev 原生投递整链（真 router + 真实临时账本 + 替身执行边界）。
-///
-/// 计划 `docs/engineering/plans/2026-12-10-codex-ordinary-dev-native-send.md`
-/// Task 2 RED 起；模块内容自身再带 `windows/debug_assertions` 门。
-#[cfg(all(test, windows, debug_assertions))]
-#[path = "server/ordinary_dev_native_send_tests.rs"]
-mod ordinary_dev_native_send_tests;
-
-/// 普通形态证据装载与契约形状（2026-12-13 审查缺陷红灯组；独立模块，不触旧夹具文件）。
-#[cfg(all(test, windows, debug_assertions))]
-#[path = "server/ordinary_dev_native_send_evidence_tests.rs"]
-mod ordinary_dev_native_send_evidence_tests;
-
-/// 普通形态对账与过期票审查缺陷红灯组（2026-12-13 任务三；独立模块，不触旧夹具文件）。
-#[cfg(all(test, windows, debug_assertions))]
-#[path = "server/ordinary_dev_native_send_reconcile_tests.rs"]
-mod ordinary_dev_native_send_reconcile_tests;
-
-#[cfg(test)]
-mod candidate_selfcheck_tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-
-    // 断言失败时也关闭监听，避免异步任务继续持有端口。
-    struct ServerTask(tokio::task::JoinHandle<()>);
-    impl Drop for ServerTask {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    async fn check_asset(
-        client: &reqwest::Client,
-        base: &str,
-        url: &str,
-        path: &str,
-        mobile: &serde_json::Map<String, serde_json::Value>,
-        content_type: &str,
-    ) -> Vec<u8> {
-        let expected = mobile
-            .get(path)
-            .and_then(|value| value.as_str())
-            .unwrap_or_else(|| panic!("manifest mobile 缺少 SHA-256: {path}"));
-        let response = client
-            .get(format!("{base}{url}"))
-            .send()
-            .await
-            .expect("HTTP 请求失败");
-        assert_eq!(response.status(), reqwest::StatusCode::OK, "{url}");
-        let actual_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        assert!(
-            actual_type.contains(content_type),
-            "{url} Content-Type={actual_type}"
-        );
-        let bytes = response.bytes().await.expect("读取 HTTP 正文失败").to_vec();
-        assert!(!bytes.is_empty(), "{url} 返回空正文");
-        let digest: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        println!(
-            "SELF_CHECK_URL={base}{url} BYTES={} SHA256={digest}",
-            bytes.len()
-        );
-        assert_eq!(
-            digest,
-            expected.to_ascii_lowercase(),
-            "{url} SHA-256 不匹配 {path}"
-        );
-        bytes
-    }
-
-    #[tokio::test]
-    #[ignore = "packaging selfcheck: run explicitly with TUVIS_UIA_CANDIDATE_MANIFEST"]
-    async fn candidate_loopback_assets_match_manifest() {
-        let manifest_path = std::env::var_os("TUVIS_UIA_CANDIDATE_MANIFEST")
-            .expect("必须设置 TUVIS_UIA_CANDIDATE_MANIFEST 指向 artifact.json");
-        let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(manifest_path).expect("无法读取候选 artifact.json"),
-        )
-        .expect("候选 artifact.json 不是有效 JSON");
-        let mobile = manifest
-            .get("mobile")
-            .and_then(|value| value.as_object())
-            .expect("候选 artifact.json 缺少 mobile 文件表");
-        println!(
-            "SELF_CHECK_BUILD_ID={} PROPOSED_PORT={}",
-            manifest["buildId"], manifest["proposedPort"]
-        );
-
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("无法绑定回环临时端口");
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = router(tests::test_state())
-            .route("/m", get(mobile_index))
-            .fallback(static_fallback);
-        let _server = ServerTask(tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .expect("回环服务失败");
-        }));
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let html = check_asset(&client, &base, "/m", "mobile.html", mobile, "text/html").await;
-        let html_text = std::str::from_utf8(&html).expect("mobile.html 不是 UTF-8");
-        let references: Vec<&str> = html_text
-            .split(['\"', '\''])
-            .filter(|part| part.starts_with("/m/assets/"))
-            .collect();
-        let js = references
-            .iter()
-            .copied()
-            .find(|url| url.ends_with(".js"))
-            .expect("mobile.html 缺少 /m/assets/ 入口 JS 引用");
-        let js_body = check_asset(&client, &base, js, &js[3..], mobile, "javascript").await;
-        assert_ne!(html, js_body, "入口 JS 返回了 HTML fallback");
-        let css = references
-            .iter()
-            .copied()
-            .find(|url| url.ends_with(".css"))
-            .expect("mobile.html 缺少 /m/assets/ CSS 引用");
-        let css_body = check_asset(&client, &base, css, &css[3..], mobile, "text/css").await;
-        assert_ne!(html, css_body, "CSS 返回了 HTML fallback");
-    }
 }
 
 // ==== Task 1：普通监听拒绝 NQ 的现有防护不得回退 ====
@@ -43992,16 +43452,11 @@ mod nq_task1_listener_tests {
     #[test]
     #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
     fn nq_task1_child_plain_listener_still_rejects_established_nq_runtime() {
-        let _lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+        let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().expect("隔离根");
-        // 子进程从父测试进程继承环境：先清掉 UIA 开关，否则 serve() 会先命中
-        // UIA 专用监听拒绝分支，测不到本用例要锁的 NQ 防护。
-        let old_uia = std::env::var_os("TUVIS_CODEX_UIA_SEND");
-        let old_uia_threads = std::env::var_os("TUVIS_CODEX_UIA_THREADS");
-        std::env::remove_var("TUVIS_CODEX_UIA_SEND");
-        std::env::remove_var("TUVIS_CODEX_UIA_THREADS");
+
         crate::remote::codex_native_queue_admission_tests::install_test_runtime(
             root.path().to_path_buf(),
             root.path(),
@@ -44018,14 +43473,7 @@ mod nq_task1_listener_tests {
             "普通监听仍必须在绑定端口前拒绝 NQ"
         );
         super::super::codex_native_queue_identity::install_test_native_queue_runtime(None);
-        match old_uia {
-            Some(v) => std::env::set_var("TUVIS_CODEX_UIA_SEND", v),
-            None => std::env::remove_var("TUVIS_CODEX_UIA_SEND"),
-        }
-        match old_uia_threads {
-            Some(v) => std::env::set_var("TUVIS_CODEX_UIA_THREADS", v),
-            None => std::env::remove_var("TUVIS_CODEX_UIA_THREADS"),
-        }
+
     }
 
     /// 源码级锁：NQ 专用 listener 不启动通用 SessionWatcher；普通/UIA 路径不变。

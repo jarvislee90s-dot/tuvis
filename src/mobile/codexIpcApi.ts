@@ -31,7 +31,7 @@ export type CodexActionState =
 
 /** 控制路由。`headless_compat` 仅普通消息可降级；审批/回答绝不降级为普通消息。 */
 export type ControlRoute =
-  "desktop_ipc" | "desktop_uia" | "desktop_native_queue" | "headless_compat" | "none";
+  "desktop_ipc" | "desktop_native_queue" | "headless_compat" | "none";
 
 /** 能力档位（spec F8）：用户看到的是实际能力。`read_only` = #172 解耦新增的只读档
  *  （读链已取证、写未开放；旧后端不会下发该值）。 */
@@ -178,11 +178,6 @@ export interface CodexActionView {
   route?: ControlRoute;
   status?: string;
   reasonCode?: string;
-  uiaDiscovered?: boolean;
-  uiaEditorMayHoldDraft?: boolean;
-  uiaNavigationMayHaveOccurred?: boolean;
-  /** F0：该动作可能已把 Codex 窗口置前（独立副作用事实，不与导航/改稿混用）。 */
-  uiaForegroundMayHaveOccurred?: boolean;
   actionId: string;
   state: CodexActionState;
   position: number | null;
@@ -1242,14 +1237,11 @@ export async function respondCodexPending(body: PendingResponseBody): Promise<Ac
 
 /** 查询动作状态（只读核对；404 = 其他设备的动作/不存在 → ApiError）。
  *  `signal`：可选取消信号（T1 自动轮询的单次 10s 时限/换锚取消用）。
- *  `uiaThreadId`/`uiaActionTicket`：Windows UIA 候选的批准线程与票据查询键。
  *  `nqThreadId`/`actionTicket`：Windows 原生队列的批准线程（`nq_thread_id`）与
- *  服务端签发票据（复用 `action_ticket`）；与 UIA 参数互斥使用，不传即不出现。 */
+ *  服务端签发票据（复用 `action_ticket`）；不传即不出现。 */
 export async function fetchCodexAction(
   actionId: string | undefined,
   signal?: AbortSignal,
-  uiaThreadId?: string,
-  uiaActionTicket?: string,
   nqThreadId?: string,
   actionTicket?: string
 ): Promise<CodexActionView> {
@@ -1257,8 +1249,6 @@ export async function fetchCodexAction(
   try {
     const params = new URLSearchParams();
     if (actionId !== undefined) params.set("action_id", actionId);
-    if (uiaThreadId !== undefined) params.set("uia_thread_id", uiaThreadId);
-    if (uiaActionTicket !== undefined) params.set("action_ticket", uiaActionTicket);
     if (nqThreadId !== undefined) params.set("nq_thread_id", nqThreadId);
     if (actionTicket !== undefined) params.set("action_ticket", actionTicket);
     r = await fetch(`${CODEX_ACTION_PATH}?${params}`, {

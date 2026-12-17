@@ -17,13 +17,6 @@ license = "MIT"
 default-run = "tuvis"
 
 [features]
-# 只读/只填探测二进制（`uia_smoke`）与底层 Clear/FinalGate 原语。
-uia-smoke = []
-# T4 4.4：Windows debug 候选的 W4 本机验收入口（`start_local`/`prepare_local`/
-# `clear_local`）与手机 POST 关联钩子。只在候选构建显式启用；普通/发行配置不
-# 编入准备/清稿入口。候选复用 `uia-smoke` 下的真实 provider Clear 原语，因此本
-# 特性蕴含 `uia-smoke`（两者都只在 debug 证据构建使用）。
-uia-w4-candidate = ["uia-smoke"]
 dsh-test-probes = []
 # helper bin 的构建门（默认关）：额外 bin 在 macOS universal 打包下会必然失败
 # （打包器要求额外 bin 存在于 universal 目录，2026-09-14 v0.4.0 tag 构建实证），
@@ -46,11 +39,6 @@ codex-ipc-e2e-stop = []
 zcode-bridge-evidence = []
 # B1 底层协调器回归专用；默认关闭，release 编译拒绝，不构成实例归属证明。
 opencode-coordinator-tests = []
-# T5 5.4 同候选回环宿主（测试专用，默认关）：只编译 e2e_host 与
-# `uia_candidate_e2e` 测试进程；不进入候选/发行特性组，也不改变生产默认路径。
-# 宿主用真实候选 router + 真实 /m 静态资源 + 临时配对库 + 脚本化桌面 provider
-# 在回环端口跑 W4/W1/W2；不启动真实 Codex、不读真实配对库。
-uia-e2e = []
 # T5 任务 5 窄集成回环自检（测试专用，默认关）：只为
 # `tests/candidate_loopback_selfcheck.rs` 暴露 `candidate_selfcheck_app()`，
 # 让候选启动器在独立测试目标里核对 /m 与入口资源，而不是编译整个 lib 测试目标
@@ -148,24 +136,6 @@ required-features = ["marker-helper"]
 name = "tuvis-hook-listener"
 path = "src/bin/tuvis-hook-listener.rs"
 required-features = ["hook-listener"]
-
-# 验证用冒烟二进制（只读/只填，非产品路径）。
-#
-# **必须显式 required-features**：`[[bin]]` 已声明，自动发现已关闭，但若这里
-# 不带门，`cargo build` 仍会构建这个能直接操作桌面的辅助程序，存在随发布产物
-# 一起分发的风险（复审 Critical-7）。只有 `--features uia-smoke` 才构建。
-[[bin]]
-name = "uia_smoke"
-path = "src/bin/uia_smoke.rs"
-required-features = ["uia-smoke"]
-
-# T5 5.4 测试宿主（非候选 exe、非产品路径）：真实候选 router + 脚本化桌面
-# provider，在回环端口供 Playwright 跑 W4/W1/W2。只有 `--features uia-e2e`
-# 才构建，发行与候选启动器都不会带上它。
-[[bin]]
-name = "uia_candidate_e2e"
-path = "src/bin/uia_candidate_e2e.rs"
-required-features = ["uia-e2e"]
 
 # T4 原生队列回环测试宿主（非候选 exe、非产品路径）：只装配本机回环健康面，
 # 不启动真实 Codex、不发送、不读真实配对库。只有 `--features native-queue-e2e`

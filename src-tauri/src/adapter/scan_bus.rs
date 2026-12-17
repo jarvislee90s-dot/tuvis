@@ -5253,7 +5253,7 @@ mod nq_desktop_snapshot_dispatch_tests {
 
     impl Fixture {
         fn new() -> Self {
-            let lock = crate::remote::codex_uia_send::tests::CANDIDATE_ENV_LOCK
+            let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let root = tempfile::tempdir().expect("隔离根");

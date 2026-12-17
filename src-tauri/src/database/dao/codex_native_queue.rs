@@ -38,7 +38,7 @@ use crate::database::dao::codex_actions::{
 };
 use crate::remote::codex_native_queue_delivery::{NativeQueueActionFacts, NativeQueuePhase};
 use crate::services::codex_desktop_ipc::types::{ActionReceipt, ControlRoute, Delivery};
-use crate::services::codex_desktop_uia_support::FormalWatermark;
+use crate::services::codex_formal_history::FormalWatermark;
 
 /// 重启中断收敛的原因码（契约 §5.3；只读核对入口据此投影 `unknown`）。
 pub(crate) const NQ_INTERRUPTED_IN_FLIGHT: &str = "nq_interrupted_in_flight";

@@ -15,7 +15,6 @@ import i18n from "@/i18n";
 import CodexDesktopDiagnostic from "@/components/CodexDesktopDiagnostic";
 import type { SendInfo } from "./api";
 import { codexAxStatusCopy } from "./codex-ax-status";
-import { desktopUiaStatusCopy } from "./MessageComposer";
 import {
   fetchCodexAdaptStatus,
   supportOf,
@@ -39,7 +38,6 @@ export interface CodexAdaptSheetProps {
    *  （不用独立 GET 的旧快照冒充）。 */
   effectiveOperations?: CodexEffectiveOperations;
   axSendInfo?: SendInfo | null;
-  uiaSendInfo?: SendInfo | null;
   /** Windows 原生队列候选：不展示 Desktop IPC 的观测/能力状态（≠ IPC 已连接）。 */
   nativeQueue?: boolean;
   /**
@@ -62,7 +60,6 @@ export default function CodexAdaptSheet({
   onClose,
   effectiveOperations,
   axSendInfo,
-  uiaSendInfo,
   nativeQueue = false,
   windowsText,
 }: CodexAdaptSheetProps) {
@@ -127,8 +124,7 @@ export default function CodexAdaptSheet({
 
   // M2 投影：显式传入优先；否则从本组件已收到的 send-info 快照取（同一份服务端
   // 投影，不另发请求）。三者皆无 = 该构建无此能力（如实不渲染）。
-  const windowsTextProjection =
-    windowsText ?? axSendInfo?.codexWindowsText ?? uiaSendInfo?.codexWindowsText;
+  const windowsTextProjection = windowsText ?? axSendInfo?.codexWindowsText;
 
   return (
     <div
@@ -192,20 +188,6 @@ export default function CodexAdaptSheet({
       {axSendInfo && (
         <p data-testid="codex-adapt-ax-send" className="mt-2 text-xs">
           {codexAxStatusCopy(axSendInfo)}
-        </p>
-      )}
-      {uiaSendInfo && (
-        <p
-          data-testid="codex-adapt-uia-send"
-          data-reason={uiaSendInfo.reasonCode}
-          className="mt-2 text-xs"
-        >
-          {desktopUiaStatusCopy(uiaSendInfo)}
-        </p>
-      )}
-      {uiaSendInfo?.injectable && (
-        <p data-testid="codex-adapt-uia-foreground-hint" className="mt-1 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.codex.composer.desktopUia_foregroundHint")}
         </p>
       )}
       {/* ============================================================
