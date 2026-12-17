@@ -455,11 +455,11 @@ function installFetch() {
           ...(routes.dshDuplicate && { duplicate: true }),
         });
       }
-      const payload =
-        typeof routes.send === "function"
-          ? routes.send(body)
-          : routes.send;
-      if (payload && String((payload as Record<string, unknown>).status).startsWith("desktop_uia_")) {
+      const payload = typeof routes.send === "function" ? routes.send(body) : routes.send;
+      if (
+        payload &&
+        String((payload as Record<string, unknown>).status).startsWith("desktop_uia_")
+      ) {
         if ("route" in payload && payload.route !== undefined) {
           expect(payload.route).toBe("desktop_uia");
         }

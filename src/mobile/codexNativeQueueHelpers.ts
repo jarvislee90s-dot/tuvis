@@ -6,12 +6,7 @@ import type { SendInfo } from "./api";
  *  `pending` = `about_to_spawn`（写前冻结事务已提交、CLI 尚在途）：既不是「已入队」，
  *  也不是未知终态——只表示「已提交、等待确认」。 */
 export type NativeQueueVariant =
-  | "pending"
-  | "queued"
-  | "observed"
-  | "replied"
-  | "not_sent"
-  | "unknown";
+  "pending" | "queued" | "observed" | "replied" | "not_sent" | "unknown";
 
 /** 非终态阶段的单调序：`pending` < `queued` < `observed`。 */
 export const NATIVE_QUEUE_RANK: Record<NativeQueueVariant, number> = {
@@ -114,9 +109,7 @@ function parseNativeQueueSettledEntry(raw: string | null): NativeQueueSettledTic
   }
 }
 
-export function readNativeQueueSettledTickets(
-  scopeKey: string | null
-): NativeQueueSettledTicket[] {
+export function readNativeQueueSettledTickets(scopeKey: string | null): NativeQueueSettledTicket[] {
   if (!scopeKey) return [];
   const tickets: NativeQueueSettledTicket[] = [];
   const seen = new Set<string>();

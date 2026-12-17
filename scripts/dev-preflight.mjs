@@ -55,14 +55,7 @@
 //   脚本与本文件都不能把环境错配变成远程写权。
 // =============================================================================
 import { execSync, spawn, spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -453,9 +446,7 @@ export function installLaunchDispatchForTest(stub) {
  */
 export function normalDevLaunchPlan(platform = process.platform) {
   const features =
-    platform === "win32"
-      ? "hook-listener,windows-codex-ordinary-native-dev"
-      : "hook-listener";
+    platform === "win32" ? "hook-listener,windows-codex-ordinary-native-dev" : "hook-listener";
   const argv = ["exec", "tauri", "dev", "--features", features];
   // Task 5 Step 6：Windows 普通入口启用**进程局部** runner overlay，让 Tauri
   // 派生的 cargo 经 `cmd.exe /c <垫片> run <flags>` 落到 `.tmp-cargo-lock/run.sh`

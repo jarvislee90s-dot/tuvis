@@ -289,9 +289,15 @@ describe("SessionDetail × Codex IPC：W6 原生助手整条复制", () => {
         })
       );
       const firstCopy = await screen.findByTestId("codex-assistant-copy-m-1");
+      expect(firstCopy.className).toContain("justify-start");
+      expect(within(firstCopy).getByTestId("copy-button").className).not.toContain("ui-button");
       expect(await screen.findByTestId("codex-assistant-copy-m-2")).toBeTruthy();
       expect(screen.getAllByTestId(/codex-assistant-copy-/)).toHaveLength(2);
       expect(within(firstCopy).getAllByTestId("copy-button")).toHaveLength(1);
+      const userCopy = await screen.findByTestId("codex-user-copy-u-1");
+      expect(userCopy.className).toContain("justify-end");
+      expect(within(userCopy).getByTestId("copy-button").className).not.toContain("ui-button");
+      expect(userCopy.closest('[class*="--user-bubble-bg"]')).toBeNull();
       expect(
         within(screen.getByTestId("codex-msg-u-1")).queryByTestId(/codex-assistant-copy-/)
       ).toBeNull();

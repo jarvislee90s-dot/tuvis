@@ -147,10 +147,7 @@ describe("普通 Windows dev 启动矩阵", () => {
     assert.equal(dispatch.length, 1);
     const entry = dispatch[0];
     assert.equal(entry.mode, "normal");
-    assert.equal(
-      entry.features,
-      "hook-listener,windows-codex-ordinary-native-dev"
-    );
+    assert.equal(entry.features, "hook-listener,windows-codex-ordinary-native-dev");
     // Windows：基础参数 + 一对 `-c <overlay>`；overlay 声明 build.runner
     // （cmd.exe + 垫片），由 Tauri 派生的 cargo 因此落到串行锁。
     assert.deepEqual(entry.argv.slice(0, 5), [
@@ -216,10 +213,7 @@ describe("显式专用入口", () => {
 
   it("非 Windows ⇒ 拒绝专用入口", () => {
     forcePlatform("darwin");
-    assert.throws(
-      () => runExplicitEntryForTest(),
-      /codex_native_dev_unsupported_platform/
-    );
+    assert.throws(() => runExplicitEntryForTest(), /codex_native_dev_unsupported_platform/);
     assert.deepEqual(dispatch, []);
   });
 });
@@ -267,10 +261,7 @@ describe("普通启动参数矩阵（P0-3）", () => {
       const overlayPath = entry.argv[base.length + 1];
       assert.ok(overlayPath && existsSync(overlayPath), "runner overlay 必须真实存在");
       const overlay = JSON.parse(readFileSync(overlayPath, "utf8"));
-      assert.ok(
-        overlay?.build?.runner?.cmd,
-        "overlay 必须声明 build.runner.cmd（委托串行垫片）"
-      );
+      assert.ok(overlay?.build?.runner?.cmd, "overlay 必须声明 build.runner.cmd（委托串行垫片）");
       const runnerArgs = overlay?.build?.runner?.args ?? [];
       assert.ok(
         runnerArgs.some((arg) => String(arg).includes("tauri-cargo-runner.cmd")),
@@ -285,10 +276,7 @@ describe("普通启动参数矩阵（P0-3）", () => {
       );
     }
     if (expectedFeatures === NON_WINDOWS_FEATURES) {
-      assert.ok(
-        !entry.argv.includes(WINDOWS_FEATURES),
-        "非 Windows argv 不得含 Windows 特性串"
-      );
+      assert.ok(!entry.argv.includes(WINDOWS_FEATURES), "非 Windows argv 不得含 Windows 特性串");
     }
     assert.equal(
       profileSourceReadCountForTest(),
@@ -359,20 +347,14 @@ describe("普通启动参数矩阵（P0-3）", () => {
 
   it("win32 显式专用入口 profile 缺失：抛错、零派发且不转 normal", () => {
     forcePlatform("win32");
-    assert.throws(
-      () => runExplicitEntryForTest(),
-      /codex_native_dev_profile_requested_but_absent/
-    );
+    assert.throws(() => runExplicitEntryForTest(), /codex_native_dev_profile_requested_but_absent/);
     assert.equal(dispatch.length, 0);
   });
 
   it("win32 显式专用入口 profile 损坏：抛错、零派发且不转 normal", () => {
     forcePlatform("win32");
     writeProfile("{ not json");
-    assert.throws(
-      () => runExplicitEntryForTest(),
-      /codex_native_dev_profile_malformed/
-    );
+    assert.throws(() => runExplicitEntryForTest(), /codex_native_dev_profile_malformed/);
     assert.equal(dispatch.length, 0);
   });
 });
@@ -397,9 +379,9 @@ describe("runner 垫片子命令归一化", () => {
     const source = readFileSync(SHIM, "utf8");
     assert.ok(source.includes("is_cargo_subcommand"), "必须有子命令判定函数");
     // 白名单是 `run|build|test|...` 形式，逐词只断言「出现在 case 行里」。
-    const caseLine = source
-      .split(String.fromCharCode(10))
-      .find((line) => line.includes("run|build|test|check")) ?? "";
+    const caseLine =
+      source.split(String.fromCharCode(10)).find((line) => line.includes("run|build|test|check")) ??
+      "";
     assert.ok(caseLine.length > 0, "白名单行必须存在（run|build|test|check…）");
     for (const sub of ["run", "build", "test", "check"]) {
       assert.ok(caseLine.includes(sub), `白名单行必须包含 ${sub}`);
@@ -422,10 +404,7 @@ describe("runner 垫片子命令归一化", () => {
 // =============================================================================
 describe("Task 5 · runner 垫片可移植性与 overlay 清理", () => {
   const SHIM = path.join(path.dirname(fileURLToPath(import.meta.url)), "tauri-cargo-runner.sh");
-  const PREFLIGHT = path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "dev-preflight.mjs"
-  );
+  const PREFLIGHT = path.join(path.dirname(fileURLToPath(import.meta.url)), "dev-preflight.mjs");
 
   it("垫片不含硬编码机器路径（盘符绝对路径 / 用户 home）", () => {
     const source = readFileSync(SHIM, "utf8");
@@ -451,10 +430,7 @@ describe("Task 5 · runner 垫片可移植性与 overlay 清理", () => {
       source.includes("--manifest-path|--manifest-path=*"),
       "检测必须同时覆盖空格分隔与等号形态"
     );
-    assert.ok(
-      /if\s*\[\s*"\$has_manifest"\s*-eq\s*1\s*\]/.test(source),
-      "已存在时必须跳过补参数"
-    );
+    assert.ok(/if\s*\[\s*"\$has_manifest"\s*-eq\s*1\s*\]/.test(source), "已存在时必须跳过补参数");
   });
 
   it("dev-preflight 注册了 overlay 临时目录的退出清理钩子", () => {
@@ -466,9 +442,6 @@ describe("Task 5 · runner 垫片可移植性与 overlay 清理", () => {
     for (const hook of ['process.once("exit"', 'process.once("SIGINT"', 'process.once("SIGTERM"']) {
       assert.ok(source.includes(hook), `必须注册 ${hook} 清理钩子`);
     }
-    assert.ok(
-      source.includes("onExit: cleanupOverlay"),
-      "子进程退出回调同样必须清理 overlay"
-    );
+    assert.ok(source.includes("onExit: cleanupOverlay"), "子进程退出回调同样必须清理 overlay");
   });
 });

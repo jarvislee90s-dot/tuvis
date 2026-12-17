@@ -41,7 +41,16 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -58,7 +67,9 @@ import {
   validateReport,
 } from "./register-ordinary-queue-evidence.mjs";
 
-const SCRIPT_PATH = fileURLToPath(new URL("./register-ordinary-queue-evidence.mjs", import.meta.url));
+const SCRIPT_PATH = fileURLToPath(
+  new URL("./register-ordinary-queue-evidence.mjs", import.meta.url)
+);
 
 // 与 Rust 生产契约（`probe::canonical_argv_contract` / `canonical_storage_contract` /
 // `canonical_formal_contract`）**逐字同源**：跨端必须得到同一个 F，否则真实取证
@@ -99,7 +110,13 @@ const GOLDEN_CONTRACTS = {
       {
         name: "queued_thread_revisions",
         columns: [
-          { name: "revision", type: "INTEGER", notNull: true, primaryKey: true, primaryKeyOrder: 1 },
+          {
+            name: "revision",
+            type: "INTEGER",
+            notNull: true,
+            primaryKey: true,
+            primaryKeyOrder: 1,
+          },
           { name: "thread_id", type: "TEXT", notNull: true, primaryKey: false },
         ],
       },
@@ -236,15 +253,33 @@ describe("报告校验", () => {
 
   it("拒绝失败记录（verdict 非 verified 等任一取证事实不成立）", () => {
     for (const mutate of [
-      (r) => { r.verdict = "failed"; },
-      (r) => { r.receiptMatched = false; },
-      (r) => { r.sameGeneration = false; },
-      (r) => { r.attemptCount = 2; },
-      (r) => { r.attemptCount = 0; },
-      (r) => { r.exactUserCount = 0; },
-      (r) => { r.sameTurnReply = false; },
-      (r) => { r.taskComplete = false; },
-      (r) => { r.inflightAfter = 1; },
+      (r) => {
+        r.verdict = "failed";
+      },
+      (r) => {
+        r.receiptMatched = false;
+      },
+      (r) => {
+        r.sameGeneration = false;
+      },
+      (r) => {
+        r.attemptCount = 2;
+      },
+      (r) => {
+        r.attemptCount = 0;
+      },
+      (r) => {
+        r.exactUserCount = 0;
+      },
+      (r) => {
+        r.sameTurnReply = false;
+      },
+      (r) => {
+        r.taskComplete = false;
+      },
+      (r) => {
+        r.inflightAfter = 1;
+      },
     ]) {
       const report = validReport();
       mutate(report);
@@ -255,7 +290,7 @@ describe("报告校验", () => {
   it("拒绝从版本号、Markdown 结论与手写布尔开关生成批准", () => {
     // 只有版本号 + 结论文本 + 布尔开关，没有三项契约与取证事实。
     assert.throws(() =>
-      validateReport({ verdict: "verified", approved: true, packageVersion: "26.1209.2770.0" }),
+      validateReport({ verdict: "verified", approved: true, packageVersion: "26.1209.2770.0" })
     );
     assert.throws(() => validateReport("# 取证结论：通过"));
     assert.throws(() => parseReportJson("# 取证结论：通过"));
@@ -266,12 +301,7 @@ describe("报告校验", () => {
 
 describe("固定路径与原子登记", () => {
   it("证据路径固定在 LOCALAPPDATA 根下的 Tuvis/CodexOrdinaryNativeDev 目录", () => {
-    const expected = path.join(
-      sandbox,
-      "Tuvis",
-      "CodexOrdinaryNativeDev",
-      "evidence-v1.json",
-    );
+    const expected = path.join(sandbox, "Tuvis", "CodexOrdinaryNativeDev", "evidence-v1.json");
     assert.equal(evidencePathForRoot(sandbox), expected);
   });
 
@@ -305,9 +335,7 @@ describe("固定路径与原子登记", () => {
     }
     const store = readEvidenceStore(sandbox);
     assert.equal(store.records[0].revoked, true, "撤销状态不得被旧报告覆盖");
-    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(sandbox))), [
-      "evidence-v1.json",
-    ]);
+    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(sandbox))), ["evidence-v1.json"]);
   });
 });
 
@@ -336,10 +364,7 @@ describe("CLI 边界", () => {
     writeFileSync(reportPath, JSON.stringify(validReport()), "utf8");
     const evilPath = path.join(sandbox, "evil.json");
 
-    const result = runCli(
-      ["--report", reportPath, "--register", "--out", evilPath],
-      sandbox,
-    );
+    const result = runCli(["--report", reportPath, "--register", "--out", evilPath], sandbox);
     assert.notEqual(result.status, 0, "任意目标路径参数必须被拒绝");
     assert.equal(existsSync(evilPath), false, "不得写入任意目标路径");
   });
@@ -396,13 +421,13 @@ describe("B5 报告校验严格口径", () => {
     assert.throws(() => validateReport(report));
   });
 
-  it("scope 形状错误被拒绝（\"随便\"）", () => {
+  it('scope 形状错误被拒绝（"随便"）', () => {
     const report = validReport();
     report.scope = "随便";
     assert.throws(() => validateReport(report));
   });
 
-  it("observedAt 非 ISO 被拒绝（\"2026/12/12\"）", () => {
+  it('observedAt 非 ISO 被拒绝（"2026/12/12"）', () => {
     const report = validReport();
     report.observedAt = "2026/12/12";
     assert.throws(() => validateReport(report));
@@ -440,9 +465,7 @@ describe("T2 写入互斥与路径守卫", () => {
     const store = readEvidenceStore(sandbox);
     assert.equal(store.records.length, 1, "同报告并发登记终态应恰一条记录");
     assert.equal(store.records[0].fingerprint, GOLDEN_F);
-    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(sandbox))), [
-      "evidence-v1.json",
-    ]);
+    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(sandbox))), ["evidence-v1.json"]);
   });
 
   it("writeStore 拒绝重解析点目标（父目录为链接时不得穿透写入）", () => {
@@ -465,19 +488,19 @@ describe("T2 写入互斥与路径守卫", () => {
       assert.match(
         source,
         /isSymbolicLink|symlink|lstat|REPARSE|reparse/i,
-        "脚本必须包含重解析点（符号链接/联接）检查调用",
+        "脚本必须包含重解析点（符号链接/联接）检查调用"
       );
       return;
     }
 
     assert.throws(
       () => registerReport({ report: validReport(), localAppDataRoot: linkRoot }),
-      "证据目录为重解析点时必须拒绝写入",
+      "证据目录为重解析点时必须拒绝写入"
     );
     assert.equal(
       existsSync(path.join(outside, "evidence-v1.json")),
       false,
-      "不得经链接穿透写入链接目标目录",
+      "不得经链接穿透写入链接目标目录"
     );
   });
 
@@ -488,7 +511,7 @@ describe("T2 写入互斥与路径守卫", () => {
     assert.match(
       source,
       /icacls|Set-Acl|currentUser.*acl|acl.*currentUser/i,
-      "脚本必须包含证据文件 ACL 设置调用（icacls/Set-Acl 等价面）",
+      "脚本必须包含证据文件 ACL 设置调用（icacls/Set-Acl 等价面）"
     );
   });
 });

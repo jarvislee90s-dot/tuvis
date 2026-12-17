@@ -1,6 +1,9 @@
 import { useTranslation } from "react-i18next";
 import type { CodexDesktopObservation, WindowsCodexTextStatus } from "@/lib/api/remote";
-import { windowsCodexTextDiagnosticCopy, windowsCodexTextReasonCopy } from "@/lib/codex-windows-text-status";
+import {
+  windowsCodexTextDiagnosticCopy,
+  windowsCodexTextReasonCopy,
+} from "@/lib/codex-windows-text-status";
 
 // M2 · Windows Codex App 纯文本路由的**只读诊断分组**。
 //

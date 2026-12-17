@@ -380,8 +380,12 @@ function writeStoreLocked(localAppDataRoot, store) {
   }
   const temp = path.join(dir, `evidence-v1.json.tmp-${process.pid}-${Date.now()}`);
   try {
-    writeFileSync(temp, `${JSON.stringify(store, null, 2)}
-`, "utf8");
+    writeFileSync(
+      temp,
+      `${JSON.stringify(store, null, 2)}
+`,
+      "utf8"
+    );
     // 先给临时文件设 ACL，再原子替换：目标一出现就已受限。
     applyCurrentUserAcl(temp);
     renameSync(temp, file);
@@ -424,42 +428,41 @@ export function registerReport({ report, localAppDataRoot }) {
   const summary = validateReport(report);
   // 整段「读-改-写」都在同一把独占锁内：并发登记不得互相覆盖。
   return withStoreLock(localAppDataRoot, () => {
-  const store = readStore(localAppDataRoot);
-  const existing = store.records.find(
-    (record) =>
-      record.operation === summary.operation && record.fingerprint === summary.fingerprint,
-  );
-  if (existing?.revoked === true) {
-    throw new Error("evidence_revoked_cannot_reregister");
-  }
-  const record = {
-    operation: summary.operation,
-    scope: typeof report.scope === "string" ? report.scope : "",
-    ruleVersion: summary.ruleVersion,
-    observedAt: typeof report.observedAt === "string" ? report.observedAt : "",
-    fingerprint: summary.fingerprint,
-    argvHash: summary.argvHash,
-    storageHash: summary.storageHash,
-    formalHash: summary.formalHash,
-    revoked: false,
-    attemptCount: report.attemptCount,
-    receiptMatched: report.receiptMatched,
-    sameGeneration: report.sameGeneration,
-    exactUserCount: report.exactUserCount,
-    sameTurnReply: report.sameTurnReply,
-    taskComplete: report.taskComplete,
-    inflightAfter: report.inflightAfter,
-    verdict: report.verdict,
-  };
-  const others = store.records.filter(
-    (item) =>
-      !(item.operation === record.operation && item.fingerprint === record.fingerprint),
-  );
-  writeStoreLocked(localAppDataRoot, {
-    schemaVersion: EVIDENCE_SCHEMA_VERSION,
-    records: [...others, record],
-  });
-  return record;
+    const store = readStore(localAppDataRoot);
+    const existing = store.records.find(
+      (record) =>
+        record.operation === summary.operation && record.fingerprint === summary.fingerprint
+    );
+    if (existing?.revoked === true) {
+      throw new Error("evidence_revoked_cannot_reregister");
+    }
+    const record = {
+      operation: summary.operation,
+      scope: typeof report.scope === "string" ? report.scope : "",
+      ruleVersion: summary.ruleVersion,
+      observedAt: typeof report.observedAt === "string" ? report.observedAt : "",
+      fingerprint: summary.fingerprint,
+      argvHash: summary.argvHash,
+      storageHash: summary.storageHash,
+      formalHash: summary.formalHash,
+      revoked: false,
+      attemptCount: report.attemptCount,
+      receiptMatched: report.receiptMatched,
+      sameGeneration: report.sameGeneration,
+      exactUserCount: report.exactUserCount,
+      sameTurnReply: report.sameTurnReply,
+      taskComplete: report.taskComplete,
+      inflightAfter: report.inflightAfter,
+      verdict: report.verdict,
+    };
+    const others = store.records.filter(
+      (item) => !(item.operation === record.operation && item.fingerprint === record.fingerprint)
+    );
+    writeStoreLocked(localAppDataRoot, {
+      schemaVersion: EVIDENCE_SCHEMA_VERSION,
+      records: [...others, record],
+    });
+    return record;
   });
 }
 
@@ -477,7 +480,7 @@ export function revokeEvidence({ localAppDataRoot, operation, fingerprint }) {
   if (!found) throw new Error("evidence_record_not_found");
   writeStore(localAppDataRoot, { schemaVersion: EVIDENCE_SCHEMA_VERSION, records });
   return records.filter(
-    (record) => record.operation === operation && record.fingerprint === fingerprint,
+    (record) => record.operation === operation && record.fingerprint === fingerprint
   )[0];
 }
 
@@ -485,10 +488,22 @@ export function revokeEvidence({ localAppDataRoot, operation, fingerprint }) {
 // CLI
 // =============================================================================
 
-const KNOWN_FLAGS = new Set(["--report", "--verify-only", "--register", "--revoke", "--fingerprint"]);
+const KNOWN_FLAGS = new Set([
+  "--report",
+  "--verify-only",
+  "--register",
+  "--revoke",
+  "--fingerprint",
+]);
 
 function parseArgs(argv) {
-  const parsed = { report: null, verifyOnly: false, register: false, revoke: false, fingerprint: null };
+  const parsed = {
+    report: null,
+    verifyOnly: false,
+    register: false,
+    revoke: false,
+    fingerprint: null,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (!KNOWN_FLAGS.has(arg)) {
@@ -562,7 +577,8 @@ function main(argv) {
 
 const invokedDirectly =
   process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+  path.resolve(process.argv[1]) ===
+    path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 
 if (invokedDirectly) {
   process.exit(main(process.argv.slice(2)));
