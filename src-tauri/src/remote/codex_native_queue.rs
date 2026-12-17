@@ -453,7 +453,18 @@ pub fn dual_candidate_conflict() -> bool {
     if !candidate_enabled() {
         return false;
     }
-    false
+    if std::env::var_os("TUVIS_CODEX_UIA_SEND")
+        .is_some_and(|value| value != std::ffi::OsString::from("0"))
+    {
+        return true;
+    }
+    [
+        "TUVIS_CODEX_UIA_THREADS",
+        "TUVIS_CODEX_UIA_A_ONLY",
+        "TUVIS_WINDOWS_UIA_CANDIDATE_PORT",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
 }
 
 /// 配对分区摘要（不暴露设备 ID；契约 §2.2 域分离 SHA-256）。
