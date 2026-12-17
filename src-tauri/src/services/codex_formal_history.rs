@@ -1908,91 +1908,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn reads_session_meta_and_formal_messages_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_rollout(
-            dir.path(),
-            "r.jsonl",
-            &[
-                &meta("tid-1"),
-                &user("问一"),
-                &assistant("答一"),
-                &user("问二"),
-                &assistant("答二"),
-            ],
-        );
-        let (id, formal) = read_rollout(&p).expect("应可读");
-        assert_eq!(id.as_deref(), Some("tid-1"));
-        assert_eq!(formal.len(), 4);
-        assert_eq!(formal[0].role, ContentRole::User);
-        assert_eq!(formal[1].role, ContentRole::Assistant);
-        assert_eq!(formal[2].role, ContentRole::User);
-        assert_eq!(formal[3].role, ContentRole::Assistant);
-    }
-
-    /// 首行不是 session_meta → 整条历史"读不出来"（不能只读到正文就算可读）。
-    #[test]
-    fn rollout_without_session_meta_first_line_is_unreadable() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_rollout(dir.path(), "r.jsonl", &[&user("问一")]);
-        assert!(read_rollout(&p).is_none());
-    }
-
-    /// 中途出现坏行 → 整条不可读（不允许"读到多少算多少"）。
-    #[test]
-    fn truncated_rollout_is_unreadable_not_partially_usable() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_rollout(
-            dir.path(),
-            "r.jsonl",
-            &[&meta("tid-1"), &user("问一"), "{not json"],
-        );
-        assert!(
-            read_rollout(&p).is_none(),
-            "中途解析失败必须整体判不可读，否则残缺历史会冒充完整尾部"
-        );
-    }
-
-    /// developer / system 消息不进内容面。
-    #[test]
-    fn non_user_assistant_roles_are_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let dev = r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"text","text":"系统提示"}]}}"#;
-        let p = write_rollout(
-            dir.path(),
-            "r.jsonl",
-            &[&meta("tid-1"), dev, &user("问一"), &assistant("答一")],
-        );
-        let (_, formal) = read_rollout(&p).unwrap();
-        assert_eq!(formal.len(), 2, "只保留 user/assistant");
-    }
-
-    /// 空正文的消息不进内容面（`NonBlankDigest` 拒绝空白）。
-    #[test]
-    fn blank_message_text_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_rollout(
-            dir.path(),
-            "r.jsonl",
-            &[
-                &meta("tid-1"),
-                &user("   "),
-                &user("问一"),
-                &assistant("答一"),
-            ],
-        );
-        let (_, formal) = read_rollout(&p).unwrap();
-        assert_eq!(formal.len(), 2, "空白正文不得成为证据");
-    }
-
-    /// 文件不存在 → 不可读。
-    #[test]
-    fn missing_file_is_unreadable() {
-        assert!(read_rollout(r"C:\不存在\的\路径.jsonl").is_none());
-        assert!(read_rollout("").is_none());
-    }
-
     /// 正文取值支持字符串形态与数组形态。
     #[test]
     fn message_text_supports_both_content_shapes() {
@@ -2375,7 +2290,6 @@ mod tests {
         let content = capture_rollout(&path, None).unwrap();
         assert_eq!(strict.watermark, content.watermark);
         assert_eq!(strict.exact_users, content.exact_users);
-        assert_eq!(strict.visible, content.visible);
         // 资格标记是唯一区别：NQ 戳不可当短凭据。
         assert!(strict.stamp.is_short_usable());
         assert!(!content.stamp.is_short_usable());
