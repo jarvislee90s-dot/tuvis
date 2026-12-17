@@ -3426,38 +3426,44 @@ pub(crate) fn project_native_queue_action(
     if row.route != ControlRoute::DesktopNativeQueue || row.kind != "send" {
         return None;
     }
-    let Some(facts) = nq_row else {
-        return Some(build_projection(
+    let mut value = match nq_row {
+        None => build_projection(
             &row.action_id,
             NativeQueuePhase::Unknown,
             true,
             None,
             None,
             Some(REASON_LEDGER_UNAVAILABLE),
-        ));
-    };
-    let (phase, reason) = effective_phase_reason(facts);
-    let queue_id = match phase {
-        NativeQueuePhase::QueuedWaiting
-        | NativeQueuePhase::ObservedInThread
-        | NativeQueuePhase::RepliedCompleted => facts.cli_queue_id.as_deref(),
-        NativeQueuePhase::AboutToSpawn | NativeQueuePhase::NotSent | NativeQueuePhase::Unknown => {
-            None
+        ),
+        Some(facts) => {
+            let (phase, reason) = effective_phase_reason(facts);
+            let queue_id = match phase {
+                NativeQueuePhase::QueuedWaiting
+                | NativeQueuePhase::ObservedInThread
+                | NativeQueuePhase::RepliedCompleted => facts.cli_queue_id.as_deref(),
+                NativeQueuePhase::AboutToSpawn
+                | NativeQueuePhase::NotSent
+                | NativeQueuePhase::Unknown => None,
+            };
+            let turn_id = if phase == NativeQueuePhase::RepliedCompleted {
+                facts.observed_turn_id.as_deref()
+            } else {
+                None
+            };
+            build_projection(
+                &row.action_id,
+                phase,
+                phase != NativeQueuePhase::NotSent && facts.might_have_submitted,
+                queue_id,
+                turn_id,
+                reason,
+            )
         }
     };
-    let turn_id = if phase == NativeQueuePhase::RepliedCompleted {
-        facts.observed_turn_id.as_deref()
-    } else {
-        None
-    };
-    Some(build_projection(
-        &row.action_id,
-        phase,
-        phase != NativeQueuePhase::NotSent && facts.might_have_submitted,
-        queue_id,
-        turn_id,
-        reason,
-    ))
+    if row.barrier_force_released_at.is_some() {
+        value["barrierReleased"] = serde_json::json!(true);
+    }
+    Some(value)
 }
 
 /// 持久阶段 → 对外投影阶段与原因码（`about_to_spawn` 按 `unknown` 诚实投影）。

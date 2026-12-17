@@ -1598,6 +1598,24 @@ export default function MessageComposer({
       if (frozenDigest && liveDigest && frozenDigest !== liveDigest) return;
       if (view.route !== undefined && view.route !== "desktop_native_queue") return;
       if (view.actionId !== anchor.actionId) return;
+      if (view.barrierReleased === true) {
+        const retired = settleNativeQueueAnchor(
+          anchor.scopeKey,
+          anchor.actionId,
+          anchor.actionTicket || undefined
+        );
+        if (retired) {
+          nqStageRef.current = null;
+          if (
+            nqReceiptRef.current?.scopeKey === anchor.scopeKey &&
+            nqReceiptRef.current.actionId === anchor.actionId
+          ) {
+            nqReceiptRef.current = null;
+            setReceipt(null);
+          }
+        }
+        return;
+      }
       const variant = nativeQueueVariant(view);
       if (variant === null) return;
       applyNativeQueueVariant(variant, {
@@ -1790,7 +1808,36 @@ export default function MessageComposer({
         variant: "unknown",
         text: "",
       });
-      return;
+      const epoch = nqEpochRef.current;
+      const frozenDigest = liveDigest;
+      const controller = new AbortController();
+      const release = trackNativeQueueGet(controller);
+      let alive = true;
+      void fetchCodexAction(
+        anchor.actionId,
+        controller.signal,
+        undefined,
+        undefined,
+        anchor.threadId,
+        anchor.actionTicket || undefined
+      )
+        .then((view) => {
+          if (!alive || controller.signal.aborted) return;
+          if (view.barrierReleased !== true) return;
+          applyNativeQueueViewRef.current(view, anchor, {
+            epoch,
+            afterDeadline: true,
+            hostGenerationDigest: frozenDigest,
+          });
+        })
+        .catch(() => {
+          /* 保持现状 */
+        })
+        .finally(release);
+      return () => {
+        alive = false;
+        controller.abort();
+      };
     }
     const epoch = nqEpochRef.current;
     const frozenDigest = liveDigest;
@@ -1916,6 +1963,7 @@ export default function MessageComposer({
         if (frozenDigest && authoritativeDigest && frozenDigest !== authoritativeDigest) return;
         if (view.route !== undefined && view.route !== "desktop_native_queue") return;
         if (typeof view.actionId !== "string" || !view.actionId) return;
+        if (view.barrierReleased === true) return;
         const variant = nativeQueueVariant(view);
         if (variant === null) return;
         if (nativeQueueTicketSettled(scopeKey, { actionId: view.actionId, actionTicket: "" }))
@@ -3231,25 +3279,46 @@ export default function MessageComposer({
     };
   }, [queuedActionId, queuedOriginalId, session.id, workspaceSendBinding]);
 
+  useEffect(() => {
+    if (refreshSendInfoSignal <= 0) return;
+    if (nqReceiptRef.current?.variant !== "unknown") return;
+    if (!nqAnchorRef.current) return;
+    checkNativeQueueOnce();
+  }, [refreshSendInfoSignal, checkNativeQueueOnce]);
+
   // A5：ZCode 会话的只读控制面已迁移到 ZcodeControlPanel（SessionDetail 的 ZCode
   // 挂载点不再走本组件）——本组件保留的是非 ZCode 会话的既有终端注入路径。
   const axRoute = isAxRoute(sendInfo);
   const nqRoute = isNativeQueueRoute(sendInfo);
   const m2NativeReady = m2WindowsTextQualified(sendInfo);
+  const isLocalQueueOnly =
+    sendInfo !== null &&
+    sendInfo.injectable &&
+    (sendInfo.queueLocalOnly === true ||
+      sendInfo.codexWindowsText?.presentation === "native_queue_busy_local");
+  const nqReceiptBlocksSend =
+    nqReceipt !== null &&
+    (isLocalQueueOnly
+      ? nqReceipt.variant === "pending" || nqReceipt.variant === "unknown"
+      : nqReceipt.variant === "pending" ||
+        nqReceipt.variant === "queued" ||
+        nqReceipt.variant === "observed" ||
+        nqReceipt.variant === "unknown");
+  const nqAnchorBlocksSend =
+    nqAnchorUnresolved &&
+    !(
+      isLocalQueueOnly &&
+      nqReceipt !== null &&
+      (nqReceipt.variant === "queued" || nqReceipt.variant === "observed")
+    );
   const injectable =
     (axRoute || isUiaRoute(sendInfo) || nqRoute || m2NativeReady || !codexDisconnected) &&
     sendInfo !== null &&
     sendInfo.injectable &&
-    !nqAnchorUnresolved &&
+    !nqAnchorBlocksSend &&
     !nqTicketRetiredNow &&
     !nqDiscoveryPending &&
-    !(
-      nqReceipt !== null &&
-      (nqReceipt.variant === "pending" ||
-        nqReceipt.variant === "queued" ||
-        nqReceipt.variant === "observed" ||
-        nqReceipt.variant === "unknown")
-    );
+    !nqReceiptBlocksSend;
 
   /** T06 修复：发送阻断/失败/结果未知的统一上报（只消费既有状态机，不新增判定）。
    *  - sendInfo 无法注入（含 queue_paused / 审批卡占用等操作层拒绝）→ 需要处理；
@@ -3809,15 +3878,21 @@ export default function MessageComposer({
           if (nqDiscoveryPendingRef.current || nqSendInFlightRef.current !== null) return;
           if (!nqKey || !nqTicket || !effectiveActionId) return;
           if (nativeQueueTicketRetired(nqTicket)) return;
+          const isLocalQueueOnly =
+            sendInfo.queueLocalOnly === true ||
+            sendInfo.codexWindowsText?.presentation === "native_queue_busy_local";
+          const canEnqueueOverActiveTurn =
+            isLocalQueueOnly &&
+            nqReceiptRef.current !== null &&
+            (nqReceiptRef.current.variant === "queued" ||
+              nqReceiptRef.current.variant === "observed");
           if (
+            !canEnqueueOverActiveTurn &&
             nqAnchorRef.current !== null &&
             nqAnchorRef.current.scopeKey === nqKey &&
             !nqSettledRef.current.has(JSON.stringify([nqKey, nqAnchorRef.current.actionId]))
           )
             return;
-          const isLocalQueueOnly =
-            sendInfo.queueLocalOnly === true ||
-            sendInfo.codexWindowsText?.presentation === "native_queue_busy_local";
           if (isLocalQueueOnly) {
             try {
               const res = await sessionSend(session.id, fullText, {
@@ -5965,7 +6040,7 @@ export default function MessageComposer({
           ),
         }
       : null,
-    !injectable && sendInfo !== null
+    !injectable && sendInfo !== null && !(nqRoute && sendInfo.injectable)
       ? {
           dedupeKey: `send-disabled:${sendInfo.reasonCode ?? ""}:${sendInfo.reason ?? ""}`,
           tone: "blocked" as const,

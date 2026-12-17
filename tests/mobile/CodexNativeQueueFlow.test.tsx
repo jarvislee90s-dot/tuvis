@@ -2121,4 +2121,167 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
     await waitFor(() => expect(forceContinueActionId).toBe(actionId));
     await waitFor(() => expect(onQueueStateChanged).toHaveBeenCalled());
   });
+
+  it("前一条处于 queued 运行态且 send-info 返回 native_queue_busy_local 时仍允许加入待发队列", async () => {
+    let sentCount = 0;
+    let sendInfoPhase = 0;
+    const secondActionId = "b2222222-2222-4222-8222-222222222222";
+    const secondTicket = "d".repeat(64);
+    const postedBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/m/api/v1/session-send-info")) {
+        if (sendInfoPhase === 0) {
+          return new Response(
+            JSON.stringify({
+              ...info,
+              textOnly: false,
+              attachmentUploadOnly: false,
+              attachmentReferenceMode: "local_path",
+              codexWindowsText: {
+                preferences: {
+                  nativeThread: { effective: true, explicit: true },
+                  ipcTextCompat: { effective: false, explicit: false },
+                },
+                environment: "ordinary_native",
+                presentation: "native_ready",
+                reasonCode: null,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ...info,
+            actionId: secondActionId,
+            actionTicket: secondTicket,
+            textOnly: false,
+            attachmentUploadOnly: false,
+            attachmentReferenceMode: "local_path",
+            queueLocalOnly: true,
+            reasonCode: "nq_thread_busy",
+            codexWindowsText: {
+              preferences: {
+                nativeThread: { effective: true, explicit: true },
+                ipcTextCompat: { effective: false, explicit: false },
+              },
+              environment: "ordinary_native",
+              presentation: "native_queue_busy_local",
+              reasonCode: "nq_thread_busy",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/session-send")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postedBodies.push(body);
+        sentCount += 1;
+        if (sentCount === 1) {
+          sendInfoPhase = 1;
+          return new Response(JSON.stringify(projection("queued")), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            status: "desktop_native_queue_local_queued",
+            route,
+            actionId: secondActionId,
+            phase: "local_queued",
+            position: 1,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/codex/action")) {
+        if (sentCount === 0) {
+          return new Response(JSON.stringify({ error: "no_action" }), { status: 404 });
+        }
+        return new Response(JSON.stringify(projection("queued")), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(<MessageComposer session={session} refreshSendInfoSignal={0} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "第一条在跑消息" } });
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+
+    // 刷新 send-info 进入 busy-local 模式（此时第 1 条仍在 queued 运行中）
+    view.rerender(<MessageComposer session={session} refreshSendInfoSignal={1} />);
+    const queueBtn = await screen.findByTestId("composer-send");
+    await waitFor(() => expect(queueBtn).toHaveTextContent(/加入待发队列/));
+    expect(screen.queryByTestId("send-disabled-reason")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "排队第二条消息" } });
+    await waitFor(() => expect(queueBtn).toBeEnabled());
+    fireEvent.click(queueBtn);
+
+    await waitFor(() => expect(postedBodies).toHaveLength(2));
+    expect(postedBodies[1]["text"]).toBe("排队第二条消息");
+    expect(postedBodies[1]["actionId"]).toBe(secondActionId);
+    await waitFor(() => expect(input).toHaveValue(""));
+  });
+
+  it("localStorage 遗留的 expired unknown 锚在服务端返回 barrierReleased=true 时自动清理并解锁", async () => {
+    const scopeKey = `tuvis:nq:v2:${JSON.stringify(["local", "c".repeat(64), "A"])}`;
+    localStorage.setItem(
+      scopeKey,
+      JSON.stringify({
+        actionId,
+        actionTicket: ticket,
+        threadId: "A",
+        scopeKey,
+        draftVersion: 0,
+        textVersion: 0,
+        hostGenerationDigest: "b".repeat(64),
+        ownerToken: "owner-1",
+        createdAt: Date.now() - 300_000,
+        deadlineAt: Date.now() - 120_000,
+      })
+    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/m/api/v1/session-send-info")) {
+        return new Response(
+          JSON.stringify({
+            ...info,
+            textOnly: false,
+            attachmentUploadOnly: false,
+            attachmentReferenceMode: "local_path",
+            queueLocalOnly: true,
+            reasonCode: "nq_thread_busy",
+            codexWindowsText: {
+              preferences: {
+                nativeThread: { effective: true, explicit: true },
+                ipcTextCompat: { effective: false, explicit: false },
+              },
+              environment: "ordinary_native",
+              presentation: "native_queue_busy_local",
+              reasonCode: "nq_thread_busy",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/m/api/v1/codex/action")) {
+        return new Response(
+          JSON.stringify({ ...projection("unknown"), barrierReleased: true }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<MessageComposer session={session} refreshSendInfoSignal={0} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "解除后可入队" } });
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+    expect(screen.queryByTestId("send-receipt-desktop-native-queue")).toBeNull();
+  });
 });

@@ -214,6 +214,8 @@ export interface CodexActionView {
   mightHaveSubmitted?: boolean;
   draftMayBeKept?: boolean;
   needsDesktopConfirmation?: boolean;
+  /** 人工通过 `force-continue` 解除后的 `unknown` 屏障标记；前端据此清理旧本地恢复锚。 */
+  barrierReleased?: boolean;
 }
 
 /** S3 投递阶段（`CodexActionView.stage`；serde snake_case）。 */

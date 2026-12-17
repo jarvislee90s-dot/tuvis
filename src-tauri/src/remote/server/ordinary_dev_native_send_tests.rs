@@ -5851,7 +5851,83 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     .await;
     assert_eq!(fc_st, StatusCode::OK, "普通模式人工解除 unknown 屏障应成功: {fc_body}");
 
+    let (act_st, act_body) = request(
+        &f.app,
+        "GET",
+        &format!("/m/api/v1/codex/action?nq_thread_id={THREAD_A}&action_id=unk-1"),
+        &jar,
+        None,
+    )
+    .await;
+    assert_eq!(act_st, StatusCode::OK, "{act_body}");
+    assert_eq!(
+        act_body["barrierReleased"], true,
+        "人工解除后 GET /codex/action 必须返回 barrierReleased=true: {act_body}"
+    );
+
     let (after_st, after_view) = get_info(&f, &jar).await;
     assert_eq!(after_st, StatusCode::OK);
     assert_eq!(after_view["injectable"], true, "人工解除 unknown 屏障后应恢复可发: {after_view}");
+}
+
+#[tokio::test]
+async fn ordinary_dev_native_send_offer_book_thread_a_does_not_starve_thread_b() {
+    use crate::remote::ordinary_dev_native_send as ordinary;
+
+    let f = Fixture::new();
+    let (jar, _device_id) = pair(&f.app).await;
+    ordinary::revoke_all_offers();
+
+    // 先为线程 B 登记一张有效 offer
+    let runtime = ordinary::runtime().unwrap();
+    let now = (chrono::Utc::now()).timestamp_millis();
+    let (expected, startup) = ordinary::bind_action_target(
+        &runtime,
+        f._env.root.path(),
+        &f._env.root.path().join(".codex"),
+        THREAD_A,
+    )
+    .unwrap();
+    let mut offer_b = ordinary::tests_offer_with_epoch(
+        "offer-thread-b",
+        runtime.settings_epoch(),
+        now,
+        expected,
+        startup,
+    );
+    offer_b.thread_id = THREAD_B.to_string();
+    assert!(
+        ordinary::publish_offer(offer_b, now),
+        "线程 B 首次签发 offer 必须成功"
+    );
+
+    // 线程 A 反复刷新 GET /session-send-info 12 次（不消费票据）
+    for i in 0..12 {
+        let (st, view) = request(
+            &f.app,
+            "GET",
+            &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
+            &jar,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "A 第 {i} 次 GET 应 200: {view}");
+        assert_eq!(
+            view["injectable"], true,
+            "A 反复刷新不得触发 MAX_ACTIVE_OFFERS 簿满导致 nq_ticket_store_unavailable: {view}"
+        );
+    }
+
+    // 线程 A 同线程超出 MAX_OFFERS_PER_THREAD 后只淘汰自己最旧项：
+    // 1) 线程 B 的活跃 offer 绝不能被线程 A 顶掉；
+    // 2) 全局簿内活跃条目受控（<= 1 + MAX_OFFERS_PER_THREAD），不再占满全局上限。
+    assert!(
+        ordinary::peek_offer("offer-thread-b").is_some(),
+        "线程 A 频繁刷新不得顶掉线程 B 的 offer"
+    );
+    assert!(
+        ordinary::active_offer_count(now) <= 1 + ordinary::MAX_OFFERS_PER_THREAD,
+        "同线程淘汰后全局 offer 数不应随 A 刷新无限增长: {}",
+        ordinary::active_offer_count(now)
+    );
 }

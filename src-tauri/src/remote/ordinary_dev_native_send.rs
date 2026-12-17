@@ -57,7 +57,10 @@ pub(crate) const ORDINARY_OFFER_TTL_MS: i64 = crate::remote::codex_native_queue:
 pub(crate) const SNAPSHOT_EPOCH_FOR_TESTS: u64 = 7;
 
 /// 内存 offer 簿的容量上限（满则拒绝新动作，绝不顶掉活跃项）。
-pub(crate) const MAX_ACTIVE_OFFERS: usize = 8;
+pub(crate) const MAX_ACTIVE_OFFERS: usize = 64;
+/// 单 `(device_id, thread_id)` 最多保留的最新未消费 offer 数，超限时只淘汰同线程最旧项，
+/// 避免单线程频繁刷新 `session-send-info` 占满全局簿从而饿死其他线程。
+pub(crate) const MAX_OFFERS_PER_THREAD: usize = 4;
 
 /// 普通实例的运行许可（**只由启动装配构造**，不从请求/环境单值构造）。
 ///
@@ -165,14 +168,29 @@ struct OfferBookInner {
 }
 
 impl OfferBookInner {
-    /// 清理过期项后插入；满则 `false`（绝不顶掉活跃项）。
+    /// 清理过期项后插入；同 `(device_id, thread_id)` 超限时先淘汰最旧未消费项防饿死其他线程，
+    /// 全局达到上限则 `false`（绝不顶掉其它线程活跃项）。
     fn insert(&mut self, offer: OrdinaryOffer, now: i64) -> bool {
         self.entries.retain(|entry| entry.expires_at > now);
+        // 同一 actionId 不得重复占用（重签只允许替换同 id 的旧条目）。
+        self.entries.retain(|entry| entry.action_id != offer.action_id);
+        let same_thread_count = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.device_id == offer.device_id && entry.thread_id == offer.thread_id
+            })
+            .count();
+        if same_thread_count >= MAX_OFFERS_PER_THREAD {
+            if let Some(oldest_idx) = self.entries.iter().position(|entry| {
+                entry.device_id == offer.device_id && entry.thread_id == offer.thread_id
+            }) {
+                self.entries.remove(oldest_idx);
+            }
+        }
         if self.entries.len() >= MAX_ACTIVE_OFFERS {
             return false;
         }
-        // 同一 actionId 不得重复占用（重签只允许替换同 id 的旧条目）。
-        self.entries.retain(|entry| entry.action_id != offer.action_id);
         self.entries.push(offer);
         true
     }
