@@ -501,6 +501,9 @@ pub struct CodexActionView {
         skip_serializing_if = "Option::is_none"
     )]
     pub text_preview: Option<String>,
+    /// 控制路由（`desktop_ipc` / `desktop_native_queue` 等）；旧 JSON 缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ControlRoute>,
 }
 
 /// S3 投递阶段枚举（`CodexActionView.stage`；serde snake_case）。
@@ -1527,6 +1530,7 @@ mod tests {
                 receipt: None,
                 stage: DeliveryStage::Queued,
                 text_preview: None,
+                route: Some(ControlRoute::DesktopIpc),
             }],
             blocked_reason_code: None,
             barrier_action_ids: Vec::new(),
@@ -1538,6 +1542,20 @@ mod tests {
         };
         let v = serde_json::to_value(&view).unwrap();
         assert!(v["actions"][0]["actionId"].is_string());
+        assert_eq!(v["actions"][0]["route"], serde_json::json!("desktop_ipc"));
+        assert_eq!(
+            serde_json::to_value(ControlRoute::DesktopNativeQueue).unwrap(),
+            serde_json::json!("desktop_native_queue")
+        );
+        // 旧 JSON 缺 route 时反序列化仍兼容为 None。
+        let legacy: CodexActionView = serde_json::from_value(serde_json::json!({
+            "actionId": "a0",
+            "state": "queued",
+            "position": 1,
+            "receipt": null,
+        }))
+        .unwrap();
+        assert_eq!(legacy.route, None);
         assert!(v["blockedReasonCode"].is_null());
         // 复审 P2-2：能力位恒序列化（camelCase），消费方据此隐藏打断按钮
         assert_eq!(v["canInterrupt"], serde_json::json!(false));

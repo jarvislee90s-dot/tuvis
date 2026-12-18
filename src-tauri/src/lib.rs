@@ -465,7 +465,7 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
     ));
 
     // 专用 context 只用于专用 Tauri 外壳；asset 协议固定 403，不读任何本地文件。
-    let dedicated_context = tauri::generate_context!();
+    let dedicated_context = app_tauri_context();
     if !candidate_asset_protocol_is_deny_all(
         CANDIDATE_ASSET_PROTOCOL_PROOF,
         candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
@@ -534,13 +534,17 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
     false
 }
 
+fn app_tauri_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 候选隔离启动守卫（2026-11-13 裁决）：先取 Tauri Context 识别 identifier，
     // 候选构建在任何日志/数据库/资源/Hook/桥接/远程恢复**之前**核验隔离启动条件；
     // 不满足 → 「请通过候选启动脚本打开」并立即退出。真实构建 identifier 不同，
     // 本分支恒跳过（行为零变化）。
-    let context = tauri::generate_context!();
+    let context = app_tauri_context();
     // =============================================================================
     // M2 Task 5 · Windows Codex Native Dev **专用启动分支**
     // =============================================================================
@@ -1487,7 +1491,7 @@ mod candidate_asset_protocol_tests {
     #[test]
     fn candidate_asset_protocol_proof_matches_this_build() {
         let candidates = ["com.jarvis.tuvis.windows-codex-native-dev"];
-        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let context: tauri::Context<tauri::Wry> = super::app_tauri_context();
         let runtime_identifier = context.config().identifier.clone();
         let is_candidate = candidates.contains(&runtime_identifier.as_str());
 

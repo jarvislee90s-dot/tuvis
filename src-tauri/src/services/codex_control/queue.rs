@@ -2784,6 +2784,7 @@ fn view_of(c: &Connection, row: dao::ActionRow) -> rusqlite::Result<CodexActionV
         receipt: row.receipt,
         stage: crate::services::codex_desktop_ipc::types::DeliveryStage::of_state(row.state),
         text_preview,
+        route: Some(row.route),
     })
 }
 

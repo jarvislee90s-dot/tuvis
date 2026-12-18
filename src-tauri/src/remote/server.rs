@@ -16339,6 +16339,7 @@ pub(crate) mod tests {
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -16377,6 +16378,7 @@ pub(crate) mod tests {
                 dsh_model_summary: None,
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         let response = router(state)
@@ -16425,6 +16427,7 @@ pub(crate) mod tests {
                 messages,
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         let response = router(state)
@@ -16923,6 +16926,7 @@ pub(crate) mod tests {
                 messages: vec![plan_file_msg(1, &old_plan), user_msg(2)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -17027,6 +17031,7 @@ pub(crate) mod tests {
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         let changed = Arc::new(AtomicBool::new(false));
@@ -18368,6 +18373,7 @@ pub(crate) mod tests {
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -18424,6 +18430,7 @@ pub(crate) mod tests {
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
             })
         });
         let probe_fake = fake.clone();

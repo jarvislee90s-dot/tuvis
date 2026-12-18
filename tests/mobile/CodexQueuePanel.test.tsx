@@ -2370,4 +2370,29 @@ describe("CodexQueuePanel stop pause", () => {
     expect(screen.getByTestId("codex-queue-retract-nq-local-1")).toBeTruthy();
     expect(screen.getByTestId("codex-queue-local-label")).toBeTruthy();
   });
+
+  it("drops stale prioritize confirm bar when refresh brings route=desktop_native_queue", async () => {
+    installFetch();
+    routes.queue = [
+      queueView([action({ actionId: "a-switch", state: "queued", position: 1 })]),
+      queueView([
+        action({
+          actionId: "a-switch",
+          state: "queued",
+          position: 1,
+          route: "desktop_native_queue",
+        }),
+      ]),
+    ];
+
+    const view = render(<CodexQueuePanel sessionId="s1" refreshSignal={0} />);
+    fireEvent.click(await screen.findByTestId("codex-queue-prioritize-a-switch"));
+    expect(screen.getByTestId("codex-queue-prioritize-confirm-a-switch")).toBeTruthy();
+
+    view.rerender(<CodexQueuePanel sessionId="s1" refreshSignal={1} />);
+    await waitFor(() => {
+      expect(screen.queryByTestId("codex-queue-prioritize-confirm-a-switch")).toBeNull();
+    });
+    expect(screen.queryByTestId("codex-queue-prioritize-a-switch")).toBeNull();
+  });
 });

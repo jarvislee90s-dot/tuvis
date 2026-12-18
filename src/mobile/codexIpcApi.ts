@@ -31,7 +31,12 @@ export type CodexActionState =
 
 /** 控制路由。`headless_compat` 仅普通消息可降级；审批/回答绝不降级为普通消息。 */
 export type ControlRoute =
-  "desktop_ipc" | "desktop_native_queue" | "headless_compat" | "none";
+  | "desktop_ipc"
+  | "desktop_ax"
+  | "desktop_uia"
+  | "desktop_native_queue"
+  | "headless_compat"
+  | "none";
 
 /** 能力档位（spec F8）：用户看到的是实际能力。`read_only` = #172 解耦新增的只读档
  *  （读链已取证、写未开放；旧后端不会下发该值）。 */

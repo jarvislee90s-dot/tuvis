@@ -7584,9 +7584,6 @@ pub async fn queue_prioritize(
     let Some(view) = view else {
         return error_body(StatusCode::NOT_FOUND, "no_action", None);
     };
-    if view.state != ActionState::Queued {
-        return prioritize_left_queue_response(&action_id, view);
-    }
     // R01 线程归属硬门：动作行的完整线程必须与请求会话解析出的线程一致——在
     // 任何停止、暂停、授权或动作 mutation 之前核对。不一致（含读取失败 → 空串
     // 保守拒绝）= 属主隔离同款 404（不泄露存在性），零帧、零授权、零账本写入。
@@ -7596,6 +7593,18 @@ pub async fn queue_prioritize(
         .unwrap_or_default();
     if action_thread != key.thread_id {
         return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    if view.route
+        == Some(crate::services::codex_desktop_ipc::types::ControlRoute::DesktopNativeQueue)
+    {
+        return error_body(
+            StatusCode::CONFLICT,
+            "prioritize_unsupported_for_native_queue",
+            None,
+        );
+    }
+    if view.state != ActionState::Queued {
+        return prioritize_left_queue_response(&action_id, view);
     }
     let hub = &st.codex_control;
     // Task7：先登记短期优先意图再争 writer 锁（身份/权限/线程归属验证已全部通过；

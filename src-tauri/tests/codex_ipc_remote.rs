@@ -572,7 +572,7 @@ fn fixture_state(
             multi_agents_manager_lib::remote::pin::PinRateLimiter::global(),
         ),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: Arc::new(|| chrono::Utc::now().timestamp_millis()),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| std::env::var("HOME").ok()),
@@ -3375,6 +3375,157 @@ async fn queue_view_never_deletes_pause_on_read() {
             .is_some(),
         "只读视图不得删除持久暂停"
     );
+}
+
+#[tokio::test]
+async fn queue_view_exposes_action_route() {
+    let f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let store = f.hub_store();
+    let ctx = ActionContext {
+        action_id: "act-route-none".into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: f.thread_key(),
+    };
+    store
+        .register(
+            &ctx,
+            ActionKind::Send,
+            None,
+            None,
+            "h-none",
+            Some("默认入队消息"),
+        )
+        .unwrap();
+    {
+        let conn = f.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+             request_key, context_token, payload_hash, client_message_id, state, route, \
+             queued_text, signature_applied, created_at, updated_at, compat_outstanding) \
+             VALUES (?1, 'dev-1', 'iPhone', ?2, 'send', NULL, NULL, 'h-ipc', 'cmid-ipc', \
+             'queued', 'desktop_ipc', 'IPC 队列消息', NULL, 1000, 1000, 0)",
+            rusqlite::params!["act-route-ipc", THREAD],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+             request_key, context_token, payload_hash, client_message_id, state, route, \
+             queued_text, signature_applied, created_at, updated_at, compat_outstanding) \
+             VALUES (?1, 'dev-1', 'iPhone', ?2, 'send', NULL, NULL, 'h-nq', 'cmid-nq', \
+             'queued', 'desktop_native_queue', '原生队列消息', NULL, 1001, 1001, 0)",
+            rusqlite::params!["act-route-nq", THREAD],
+        )
+        .unwrap();
+    }
+
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!("/m/api/v1/codex/queue?session_id={THREAD}"),
+            Some(COOKIE),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    let actions = v["actions"].as_array().expect("actions array");
+    let none_row = actions
+        .iter()
+        .find(|a| a["actionId"] == "act-route-none")
+        .expect("default queued action in queue view");
+    let ipc = actions
+        .iter()
+        .find(|a| a["actionId"] == "act-route-ipc")
+        .expect("ipc action in queue view");
+    let nq = actions
+        .iter()
+        .find(|a| a["actionId"] == "act-route-nq")
+        .expect("native queue action in queue view");
+    assert_eq!(none_row["route"], "none", "{none_row}");
+    assert_eq!(ipc["route"], "desktop_ipc", "{ipc}");
+    assert_eq!(nq["route"], "desktop_native_queue", "{nq}");
+}
+
+#[tokio::test]
+async fn queue_prioritize_rejects_desktop_native_queue_with_409() {
+    let other_thread = "0f1e2d3c-9999-4222-8333-444455556666";
+    let mut f = fixture_ipc(vec![
+        codex_app_session(THREAD),
+        codex_app_session(other_thread),
+    ]);
+    let mut peer = f.peer.take().unwrap();
+    {
+        let conn = f.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+             request_key, context_token, payload_hash, client_message_id, state, route, \
+             queued_text, signature_applied, created_at, updated_at, compat_outstanding) \
+             VALUES (?1, 'dev-1', 'iPhone', ?2, 'send', NULL, NULL, 'h-nq-p', 'cmid-nq-p', \
+             'queued', 'desktop_native_queue', '原生队列不可插队', NULL, 1000, 1000, 0)",
+            rusqlite::params!["act-nq-prioritize", THREAD],
+        )
+        .unwrap();
+    }
+
+    // 跨会话仍保持 R01 404 隔离语义（不泄露 route/存在性）。
+    let cross = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/prioritize",
+            Some(COOKIE),
+            Some(
+                serde_json::json!({
+                    "sessionId": other_thread,
+                    "actionId": "act-nq-prioritize",
+                    "confirmInterrupt": false,
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), 404);
+
+    // 同会话命中 desktop_native_queue → 明确 409 prioritize_unsupported_for_native_queue。
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/prioritize",
+            Some(COOKIE),
+            Some(
+                serde_json::json!({
+                    "sessionId": THREAD,
+                    "actionId": "act-nq-prioritize",
+                    "confirmInterrupt": false,
+                })
+                .to_string(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["error"], "prioritize_unsupported_for_native_queue", "{v}");
+    assert!(
+        drain_frames(&mut peer).await.is_empty(),
+        "409 拒绝后不得向 IPC 发送任何帧"
+    );
+    let stored = f
+        .hub_store()
+        .get_for_device("act-nq-prioritize", "dev-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, ActionState::Queued);
+    assert_eq!(stored.route, Some(ControlRoute::DesktopNativeQueue));
 }
 
 /// 撤回：本设备 queued 可撤（cancelled 视图 + 墓碑）；他人 404；已派发 409；

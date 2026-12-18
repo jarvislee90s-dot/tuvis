@@ -1336,7 +1336,12 @@ export default function CodexQueuePanel({
           {(() => {
             if (disconnected) return null;
             const armedRow = prioritizeArmedId
-              ? view.actions.find((a) => a.actionId === prioritizeArmedId && a.state === "queued")
+              ? view.actions.find(
+                  (a) =>
+                    a.actionId === prioritizeArmedId &&
+                    a.state === "queued" &&
+                    !isNativeQueueAction(a)
+                )
               : null;
             if (armedRow == null) return null;
             const stopRisk = turnControl?.turnRunning === true;
