@@ -11,12 +11,15 @@
 
 use std::ffi::OsString;
 
-#[cfg(feature = "native-queue-reader-tests")]
+#[cfg(all(windows, feature = "native-queue-reader-tests"))]
 use windows::Win32::Foundation::GetHandleInformation;
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
-#[cfg(feature = "native-queue-reader-tests")]
+#[cfg(all(windows, feature = "native-queue-reader-tests"))]
 use windows::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{GetFileType, ReadFile, WriteFile, FILE_TYPE_PIPE};
+#[cfg(windows)]
 use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 use crate::remote::codex_native_queue_identity::{
@@ -215,6 +218,7 @@ impl ReaderObserver for HostObserver {
 }
 
 /// 私有启动范围：32 位小写十六进制标记 + stdin/stdout 均为匿名/命名管道。
+#[cfg(windows)]
 fn private_scope_ok() -> bool {
     let Ok(scope) = std::env::var(protocol::SCOPE_ENV) else {
         return false;
@@ -234,7 +238,24 @@ fn private_scope_ok() -> bool {
     unsafe { GetFileType(stdin) == FILE_TYPE_PIPE && GetFileType(stdout) == FILE_TYPE_PIPE }
 }
 
+/// macOS 私有启动范围：32 位小写十六进制标记 + fd 0/1 均为 FIFO/管道。
+#[cfg(target_os = "macos")]
+fn private_scope_ok() -> bool {
+    let Ok(scope) = std::env::var(protocol::SCOPE_ENV) else {
+        return false;
+    };
+    if !protocol::is_lower_hex(&scope, protocol::HEX_ID_LEN) {
+        return false;
+    }
+    let is_fifo = |fd: libc::c_int| -> bool {
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        unsafe { libc::fstat(fd, &mut stat) == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFIFO }
+    };
+    is_fifo(0) && is_fifo(1)
+}
+
 /// 读 4 字节小端长度 + 恰好该长度的请求体，并要求 stdin 随后立即 EOF。
+#[cfg(windows)]
 fn read_request_payload() -> Result<Vec<u8>, ReaderError> {
     let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) }
         .map_err(|_| ReaderError::new(ReaderErrorCode::ProtocolViolation, ReaderStage::Request))?;
@@ -289,6 +310,85 @@ fn read_request_payload() -> Result<Vec<u8>, ReaderError> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_request_payload() -> Result<Vec<u8>, ReaderError> {
+    let mut prefix = [0_u8; FRAME_LENGTH_PREFIX_BYTES];
+    if !read_exact_fd(0, &mut prefix) {
+        return Err(ReaderError::new(
+            ReaderErrorCode::ProtocolViolation,
+            ReaderStage::Request,
+        ));
+    }
+    let length = protocol::decode_length_prefix(prefix) as usize;
+    if length > MAX_REQUEST_FRAME_BYTES {
+        return Err(ReaderError::new(
+            ReaderErrorCode::LimitExceeded,
+            ReaderStage::Request,
+        ));
+    }
+    if length == 0 {
+        return Err(ReaderError::new(
+            ReaderErrorCode::InvalidRequest,
+            ReaderStage::Request,
+        ));
+    }
+    let mut payload = vec![0_u8; length];
+    if !read_exact_fd(0, &mut payload) {
+        return Err(ReaderError::new(
+            ReaderErrorCode::ProtocolViolation,
+            ReaderStage::Request,
+        ));
+    }
+    // 一请求一帧：读完必须立即 EOF。
+    let mut extra = [0_u8; 1];
+    loop {
+        let n = unsafe { libc::read(0, extra.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(ReaderError::new(
+                ReaderErrorCode::ProtocolViolation,
+                ReaderStage::Request,
+            ));
+        }
+        return if n == 0 {
+            Ok(payload)
+        } else {
+            Err(ReaderError::new(
+                ReaderErrorCode::ProtocolViolation,
+                ReaderStage::Request,
+            ))
+        };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_exact_fd(fd: libc::c_int, buffer: &mut [u8]) -> bool {
+    let mut offset = 0_usize;
+    while offset < buffer.len() {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buffer[offset..].as_mut_ptr().cast(),
+                buffer.len() - offset,
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        offset += n as usize;
+    }
+    true
+}
+
+#[cfg(windows)]
 fn read_exact(handle: HANDLE, buffer: &mut [u8]) -> bool {
     let mut offset = 0_usize;
     while offset < buffer.len() {
@@ -303,6 +403,7 @@ fn read_exact(handle: HANDLE, buffer: &mut [u8]) -> bool {
     true
 }
 
+#[cfg(windows)]
 fn write_all(handle: HANDLE, bytes: &[u8]) -> bool {
     let mut offset = 0_usize;
     while offset < bytes.len() {
@@ -430,6 +531,7 @@ fn produced_diag(
         })
 }
 
+#[cfg(windows)]
 fn write_payload(payload: &[u8]) -> Result<(), ()> {
     let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.map_err(|_| ())?;
     if write_all(stdout, &protocol::encode_frame(payload)) {
@@ -439,11 +541,16 @@ fn write_payload(payload: &[u8]) -> Result<(), ()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn write_payload(payload: &[u8]) -> Result<(), ()> {
+    super::posix_process::write_all_fd(1, &protocol::encode_frame(payload)).map_err(|_| ())
+}
+
 // ============================================================
 // 测试构建专用：ready/resume 停点与句柄继承探针
 // ============================================================
 
-#[cfg(feature = "native-queue-reader-tests")]
+#[cfg(all(windows, feature = "native-queue-reader-tests"))]
 fn handle_from_env(name: &str) -> Option<HANDLE> {
     let raw = std::env::var(name).ok()?;
     let value = raw.parse::<i64>().ok()?;
@@ -462,7 +569,7 @@ fn handle_from_env(name: &str) -> Option<HANDLE> {
 }
 
 /// 停点：向 ready 管道写 1 字节，阻塞等 resume 管道 1 字节。
-#[cfg(feature = "native-queue-reader-tests")]
+#[cfg(all(windows, feature = "native-queue-reader-tests"))]
 fn run_checkpoint(checkpoint: protocol::ReaderCheckpoint) -> Result<(), ReaderError> {
     let _ = checkpoint;
     let Some(ready) = handle_from_env(protocol::READY_HANDLE_ENV) else {
@@ -494,9 +601,47 @@ fn run_checkpoint(checkpoint: protocol::ReaderCheckpoint) -> Result<(), ReaderEr
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "native-queue-reader-tests"))]
+fn run_checkpoint(_checkpoint: protocol::ReaderCheckpoint) -> Result<(), ReaderError> {
+    let Some(ready) = std::env::var("TUVIS_NQ_READER_V1_READY_FD")
+        .ok()
+        .and_then(|s| s.parse::<libc::c_int>().ok())
+        .filter(|fd| *fd > 2)
+    else {
+        return Err(ReaderError::new(
+            ReaderErrorCode::InvalidRequest,
+            ReaderStage::Request,
+        ));
+    };
+    let Some(resume) = std::env::var("TUVIS_NQ_READER_V1_RESUME_FD")
+        .ok()
+        .and_then(|s| s.parse::<libc::c_int>().ok())
+        .filter(|fd| *fd > 2)
+    else {
+        return Err(ReaderError::new(
+            ReaderErrorCode::InvalidRequest,
+            ReaderStage::Request,
+        ));
+    };
+    if super::posix_process::write_all_fd(ready, &[1]).is_err() {
+        return Err(ReaderError::new(
+            ReaderErrorCode::HostUnavailable,
+            ReaderStage::Close,
+        ));
+    }
+    let mut byte = [0_u8; 1];
+    if !read_exact_fd(resume, &mut byte) {
+        return Err(ReaderError::new(
+            ReaderErrorCode::HostUnavailable,
+            ReaderStage::Close,
+        ));
+    }
+    Ok(())
+}
+
 /// 测试构建专用句柄继承探针：父端把「不被继承的文件句柄值」放进环境；
 /// 若该句柄在读者进程里有效，说明句柄清单失效，按宿主失败拒绝。
-#[cfg(feature = "native-queue-reader-tests")]
+#[cfg(all(windows, feature = "native-queue-reader-tests"))]
 fn check_forbidden_handle() -> Result<(), ReaderError> {
     let Ok(raw) = std::env::var(protocol::TEST_FORBID_HANDLE_ENV) else {
         return Ok(());
@@ -513,6 +658,28 @@ fn check_forbidden_handle() -> Result<(), ReaderError> {
     // 只有「有效 + 文件类型为磁盘」才判定为真的继承（防止值碰撞误报）。
     if unsafe { GetHandleInformation(handle, &mut flags) }.is_ok()
         && unsafe { GetFileType(handle) } == FILE_TYPE_DISK
+    {
+        return Err(ReaderError::new(
+            ReaderErrorCode::HostUnavailable,
+            ReaderStage::Close,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "native-queue-reader-tests"))]
+fn check_forbidden_handle() -> Result<(), ReaderError> {
+    let Ok(raw) = std::env::var("TUVIS_NQ_READER_V1_FORBID_HANDLE") else {
+        return Ok(());
+    };
+    let Ok(fd) = raw.parse::<libc::c_int>() else {
+        return Ok(());
+    };
+    if fd <= 2 {
+        return Ok(());
+    }
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut stat) } == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
     {
         return Err(ReaderError::new(
             ReaderErrorCode::HostUnavailable,

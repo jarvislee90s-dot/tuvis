@@ -91,14 +91,18 @@ native-queue-reader-tests = ["native-queue-e2e"]
 # 路由门。`windows-codex-native-core` 只表示共用内核已编入，**不构成**正向装配：
 # 「scope 真、native-dev 假」但编入了 core 的构建不得判 `ProvenAbsent`（按
 # `Unavailable` 处理）。
+# 跨平台（Windows / macOS debug）普通 dev 原生队列核心与运行策略：
+codex-native-queue-core = []
+codex-ordinary-native-dev = ["codex-native-queue-core"]
+
 windows-codex-dev-policy = []
 windows-codex-dev-scope = ["windows-codex-dev-policy"]
-windows-codex-native-core = ["windows-codex-dev-policy"]
+windows-codex-native-core = ["windows-codex-dev-policy", "codex-native-queue-core"]
 windows-codex-native-dev = ["windows-codex-dev-scope", "windows-codex-native-core"]
 # 普通 Windows debug `pnpm tauri:dev` 的运行策略：只编入共用原生内核，由普通
 # listener 装配 `OrdinaryWindowsDev`（按动作 reader 绑定 + 真票 GET + 同票 POST）。
 # 不等同于专用 `windows-codex-native-dev`：没有固定 profile、固定 A、固定端口。
-windows-codex-ordinary-native-dev = ["windows-codex-native-core"]
+windows-codex-ordinary-native-dev = ["windows-codex-native-core", "codex-ordinary-native-dev"]
 
 [[test]]
 name = "opencode_native_remote"

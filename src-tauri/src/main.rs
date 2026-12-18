@@ -7,7 +7,7 @@ fn main() {
     // 与否都立即退出，绝不落回主应用。只有 Windows debug 且相关特性打开时编入，
     // 普通发行/非 Windows 不存在此分支。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "native-queue-phase1-candidate",
@@ -15,7 +15,9 @@ fn main() {
             feature = "native-queue-e2e",
             feature = "windows-codex-dev-scope",
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     ))]
     if let Some(exit_code) =
@@ -29,7 +31,7 @@ fn main() {
     // 普通启动参数落进 Tauri 主应用。按 R6 计划，未编入 reader 的构建遇到
     // `--tuvis-nq-reader-v1` 必须非零退出，绝不启动日志/建库/监听/配对。
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "native-queue-phase1-candidate",
@@ -37,7 +39,9 @@ fn main() {
             feature = "native-queue-e2e",
             feature = "windows-codex-dev-scope",
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     )))]
     if std::env::args_os()

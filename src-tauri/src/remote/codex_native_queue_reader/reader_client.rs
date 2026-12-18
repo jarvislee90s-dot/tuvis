@@ -23,7 +23,7 @@ use super::protocol::{
     self, exit_code_for_error, Expected, ReaderError, ReaderErrorCode, ReaderOp, ReaderStage,
     ReaderSuccess, RootsArgs, Watermark, FRAME_LENGTH_PREFIX_BYTES, MAX_REQUEST_FRAME_BYTES,
 };
-use super::windows_process::{self, ReaderProcess, SpawnFailure};
+use super::process::{self, ReaderProcess, SpawnFailure};
 
 /// 全局在飞 reader 上限（任务书 §6：最多 2 个；超限本地拒绝，不在锁内排队）。
 pub const MAX_IN_FLIGHT_READERS: usize = 2;
@@ -232,7 +232,7 @@ pub struct ReaderCall {
     /// 只进**本次**子进程的环境白名单：reader 在**首个文件打开前**用它对位
     /// 请求的 A/roots（不符即拒）。`None` = 本次调用不带启动范围（此时 reader
     /// 侧不做 A 对位；只允许明确允许的临时根 E2E/进程测试夹具使用）。
-    pub(crate) startup: Option<super::windows_process::StartupScope>,
+    pub(crate) startup: Option<super::process::StartupScope>,
 }
 
 impl ReaderCall {
@@ -247,7 +247,7 @@ impl ReaderCall {
     /// 附带本次启动认可的范围（A + 隔离资料根 + 原始 `.codex` 根）。
     pub(crate) fn with_startup(
         mut self,
-        startup: super::windows_process::StartupScope,
+        startup: super::process::StartupScope,
     ) -> Self {
         self.startup = Some(startup);
         self
@@ -472,12 +472,12 @@ pub(crate) fn run_once_with(
 #[cfg(feature = "native-queue-reader-tests")]
 thread_local! {
     static TEST_READER_STARTUP_SCOPE: std::cell::RefCell<
-        Option<super::windows_process::StartupScope>,
+        Option<super::process::StartupScope>,
     > = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "native-queue-reader-tests")]
-fn test_reader_startup_scope() -> Option<super::windows_process::StartupScope> {
+fn test_reader_startup_scope() -> Option<super::process::StartupScope> {
     TEST_READER_STARTUP_SCOPE.with(|slot| slot.borrow().clone())
 }
 
@@ -490,7 +490,7 @@ pub fn set_test_reader_startup_scope(
     data_root: &str,
     codex_home: &str,
 ) -> Result<(), ReaderClientError> {
-    let scope = windows_process::StartupScope::new(thread_id, data_root, codex_home).ok_or_else(
+    let scope = process::StartupScope::new(thread_id, data_root, codex_home).ok_or_else(
         || {
             ReaderClientError::InvalidCall(ReaderError::new(
                 ReaderErrorCode::InvalidRequest,
@@ -526,7 +526,7 @@ impl ProcessReaderClient {
     }
 
     fn from_path(path: PathBuf) -> Result<Self, ReaderClientError> {
-        let pinned = windows_process::pin_executable(&path)
+        let pinned = process::pin_executable(&path)
             .map_err(|failure| ReaderClientError::HostUnavailable(failure.into()))?;
         Ok(Self {
             executable_path: pinned.path,
@@ -641,7 +641,7 @@ impl ProcessReaderClient {
         max_stdout: usize,
         budget: Duration,
         cancel: Option<&ReaderCancelFlag>,
-        startup: Option<super::windows_process::StartupScope>,
+        startup: Option<super::process::StartupScope>,
         forbid_handle: Option<u64>,
         hooks: Option<TestHooks>,
         started: Instant,
@@ -654,7 +654,7 @@ impl ProcessReaderClient {
         // Job 句柄先于创建工作线程建立：即使工作线程卡在 CreateProcessW/管道
         // I/O 里，本线程也能先撤销结果资格并终止整棵 Job；槽位随工作线程一起
         // 持有，直到子进程被回收/关闭，绝不提前释放。
-        let job = match windows_process::create_job() {
+        let job = match process::create_job() {
             Ok(job) => Arc::new(job),
             Err(failure) => {
                 drop(slot);
@@ -713,7 +713,7 @@ impl ProcessReaderClient {
             }
             WaitVerdict::Cancelled => {
                 cancelled.store(true, Ordering::SeqCst);
-                windows_process::terminate_job(&job);
+                process::terminate_job(&job);
                 let cleanup = observe_worker_exit(&report_rx, worker, Arc::clone(&job));
                 Err(ReaderClientError::Cancelled {
                     cleanup,
@@ -724,7 +724,7 @@ impl ProcessReaderClient {
                 // 先撤销结果资格（标记 + 终止整棵 Job），再作有界回收观察；
                 // 工作线程交付的迟到报告永远不会被本函数返回。
                 cancelled.store(true, Ordering::SeqCst);
-                windows_process::terminate_job(&job);
+                process::terminate_job(&job);
                 let cleanup = observe_worker_exit(&report_rx, worker, Arc::clone(&job));
                 Err(ReaderClientError::TimedOut {
                     cleanup,
@@ -838,14 +838,14 @@ struct WorkerContext {
     executable_path: PathBuf,
     expected_identity: (u32, u64),
     /// 先于工作线程创建的 Job：本线程可在到点时直接终止整棵 Job。
-    job: Arc<windows_process::OwnedHandle>,
+    job: Arc<process::OwnedHandle>,
     /// 到点/取消标记：工作线程在关键同步点自查，尽早停止并回收。
     cancelled: Arc<AtomicBool>,
     /// 进程槽随工作线程持有到子进程关闭之后（回收未完不提前释放）。
     slot: ReaderSlot,
     request_frame: Vec<u8>,
     max_stdout: usize,
-    startup: Option<super::windows_process::StartupScope>,
+    startup: Option<super::process::StartupScope>,
     forbid_handle: Option<u64>,
     hooks: Option<TestHooks>,
     deadline: Instant,
@@ -874,7 +874,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
     };
     // 每次调用重新钉住映像并核验与构造时的同一身份（更新/移动期间可拒绝一次）。
     // pin 句柄必须活到 `CreateProcessW` 返回之后（见 `PinnedExecutable`）。
-    let pinned = match windows_process::pin_executable(&executable_path) {
+    let pinned = match process::pin_executable(&executable_path) {
         Ok(pinned) => pinned,
         Err(failure) => {
             drop(slot);
@@ -902,12 +902,12 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
         };
     }
     let pipe_setup = if hooks.is_some() {
-        Some(windows_process::TestPipeSetup {
+        Some(process::TestPipeSetup {
             ready_resume: true,
             forbid_handle,
         })
     } else if forbid_handle.is_some() {
-        Some(windows_process::TestPipeSetup {
+        Some(process::TestPipeSetup {
             ready_resume: false,
             forbid_handle,
         })
@@ -917,7 +917,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
     let scope = random_hex_32();
     // Job 已在监督线程建立并传入；`spawn_reader` 在 `CreateProcessW` 后立刻把子进程
     // 挂入该 Job，pin 句柄在整个调用期间保持打开（`pinned` 活到函数末尾）。
-    let child = match windows_process::spawn_reader_in_job(
+    let child = match process::spawn_reader_in_job(
         &pinned,
         Arc::clone(&job),
         &scope,
@@ -975,15 +975,15 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
                 result: Err(ReaderClientError::HostUnavailable(HostFailure::PipeRead)),
             };
         }
-        if let Ok(chunk) = windows_process::read_available(child.stderr_handle(), 64 * 1024) {
+        if let Ok(chunk) = process::read_available(child.stderr_handle(), 64 * 1024) {
             stderr_bytes += chunk.len() as u64;
         }
         #[cfg(feature = "native-queue-reader-tests")]
         if let Some(hooks) = hooks.as_mut() {
             if !hooks.ready_seen {
                 if let Some(ready) = child.ready_handle() {
-                    if windows_process::available_bytes(ready).unwrap_or(0) > 0 {
-                        let _ = windows_process::read_available(ready, 1);
+                    if process::available_bytes(ready).unwrap_or(0) > 0 {
+                        let _ = process::read_available(ready, 1);
                         hooks.ready_seen = true;
                         let ready_ms = started.elapsed().as_millis() as u64;
                         hooks.ready_ms = Some(ready_ms);
@@ -998,7 +998,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
                         hook_failure = Some(ReaderClientError::HostUnavailable(HostFailure::Pipe));
                         break;
                     };
-                    if windows_process::write_all_handle(resume, &[1]).is_ok() {
+                    if process::write_all_handle(resume, &[1]).is_ok() {
                         hooks.resumed = true;
                     } else {
                         hook_failure = Some(ReaderClientError::HostUnavailable(HostFailure::Pipe));
@@ -1012,7 +1012,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait_ms = remaining
             .as_millis()
-            .min(u128::from(windows_process::wait_slice_millis()))
+            .min(u128::from(process::wait_slice_millis()))
             .max(1) as u32;
         match child.wait(wait_ms) {
             Ok(true) => break,
@@ -1040,7 +1040,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
     // 子进程已退出：排空 stdout/stderr 到 EOF，再取退出码。子进程已退出后管道
     // 写端关闭，`ReadFile` 只可能返回 0 字节或 `ERROR_BROKEN_PIPE`（其余错误由
     // `read_to_eof` 映射为 IO 错误，绝不当作正常 EOF）。
-    let response_drain = match windows_process::read_to_eof(
+    let response_drain = match process::read_to_eof(
         child.response_handle(),
         max_stdout.saturating_sub(stdout.len()),
     ) {
@@ -1067,7 +1067,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
         };
     }
     stdout.extend_from_slice(&response_drain.bytes);
-    if let Ok(stderr_drain) = windows_process::read_to_eof(child.stderr_handle(), 0) {
+    if let Ok(stderr_drain) = process::read_to_eof(child.stderr_handle(), 0) {
         stderr_bytes += stderr_drain.total_bytes;
     }
     let exit_code = match child.exit_code() {
@@ -1116,13 +1116,13 @@ fn close_and_observe(child: &ReaderProcess, observation_ms: u32) -> CleanupObser
 fn observe_worker_exit(
     report_rx: &std::sync::mpsc::Receiver<WorkerReport>,
     worker: std::thread::JoinHandle<()>,
-    job: Arc<windows_process::OwnedHandle>,
+    job: Arc<process::OwnedHandle>,
 ) -> CleanupObservation {
     let started = Instant::now();
     match report_rx.recv_timeout(Duration::from_millis(u64::from(CLEANUP_OBSERVATION_MS))) {
         Ok(_) => {
             // 工作线程已回收子进程并自行释放槽位。
-            windows_process::terminate_job(&job);
+            process::terminate_job(&job);
             let _ = worker.join();
             CleanupObservation::ReapedWithin {
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -1137,7 +1137,7 @@ fn observe_worker_exit(
         Err(RecvTimeoutError::Timeout) => {
             // 观察窗内未回收：保留一个监督者线程继续等实际退出（仍持有槽位与
             // Job 句柄），迟到结果永不晋升。
-            windows_process::terminate_job(&job);
+            process::terminate_job(&job);
             std::thread::spawn(move || {
                 let _ = worker.join();
                 drop(job);
@@ -1148,7 +1148,7 @@ fn observe_worker_exit(
 }
 
 fn drain_stdout(
-    handle: windows::Win32::Foundation::HANDLE,
+    handle: process::NativeHandle,
     stdout: &mut Vec<u8>,
     max_stdout: usize,
     overflow: &mut bool,
@@ -1160,7 +1160,7 @@ fn drain_stdout(
             // 拖过单调 deadline。
             return Ok(());
         }
-        let chunk = windows_process::read_available(handle, 64 * 1024)?;
+        let chunk = process::read_available(handle, 64 * 1024)?;
         if chunk.is_empty() {
             return Ok(());
         }

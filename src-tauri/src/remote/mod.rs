@@ -43,7 +43,7 @@ pub mod codex_question_skip;
 // 会在普通构建里留下悬空引用（这是 2026-12-09 实测的 75 个编译错误的根因）。
 // ============================================================
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -52,12 +52,14 @@ pub mod codex_question_skip;
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
 pub mod codex_native_queue;
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -66,12 +68,14 @@ pub mod codex_native_queue;
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
 pub mod codex_native_queue_identity;
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -80,14 +84,16 @@ pub mod codex_native_queue_identity;
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
 pub mod codex_native_queue_delivery;
-// R6-0：Windows 原生队列隔离读者（宿主 + 协议 v1 + 父端监督器）。
-// 生产候选宿主复用 `tuvis.exe` 自执行，测试构建用 `native-queue-reader-tests`。
+// R6-0：原生队列隔离读者（宿主 + 协议 v1 + 父端监督器）。
+// 生产候选宿主复用 `tuvis` 自执行，测试构建用 `native-queue-reader-tests`。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -96,15 +102,20 @@ pub mod codex_native_queue_delivery;
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
 pub mod codex_native_queue_reader;
-// 测试读者特性只允许 Windows debug；release 下即使模块被 cfg 排除也必须拒编。
+// 测试读者特性只允许 debug 构建；release 下即使模块被 cfg 排除也必须拒编。
 // 文案用英文（编译期诊断非上屏文案；与仓库既有四处英文 compile_error 同型，且不误触
 // `scripts/check-error-codes.mjs` 的裸中文错误串棘轮）。
-#[cfg(all(feature = "native-queue-reader-tests", not(debug_assertions)))]
-compile_error!("native-queue-reader-tests is only allowed in Windows debug test builds");
+#[cfg(all(
+    feature = "native-queue-reader-tests",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("native-queue-reader-tests is only allowed in Windows/macOS debug test builds");
 // ============================================================
 // M2 · Windows Codex App dev 文本路由的**编译期**能力边界门
 //
@@ -127,6 +138,16 @@ compile_error!("native-queue-reader-tests is only allowed in Windows debug test 
 // reader 找不到/超时/崩溃、资料不可证、CLI 探测失败——**任何一项单独出现都不能**
 // 生成 `ProvenAbsent`。「本构建没有原生发送器」必须是可证明的事实，而不是「没跑起来」。
 // ============================================================
+#[cfg(all(
+    feature = "codex-native-queue-core",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("codex-native-queue-core is only allowed in Windows/macOS debug builds");
+#[cfg(all(
+    feature = "codex-ordinary-native-dev",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("codex-ordinary-native-dev is only allowed in Windows/macOS debug builds");
 #[cfg(all(feature = "windows-codex-dev-policy", not(all(windows, debug_assertions))))]
 compile_error!("windows-codex-dev-policy is only allowed in Windows debug builds");
 #[cfg(all(feature = "windows-codex-dev-scope", not(all(windows, debug_assertions))))]

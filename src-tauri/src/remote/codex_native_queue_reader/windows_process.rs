@@ -211,6 +211,9 @@ pub(crate) enum SpawnFailure {
     Resume,
 }
 
+/// 平台原始句柄别名（Windows 为 `HANDLE`）。
+pub(crate) type NativeHandle = HANDLE;
+
 /// 父端持有的内核句柄 RAII 包装。
 pub(crate) struct OwnedHandle(HANDLE);
 

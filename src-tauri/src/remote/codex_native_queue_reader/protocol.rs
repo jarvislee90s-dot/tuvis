@@ -312,8 +312,8 @@ pub struct Roots {
 
 impl Roots {
     pub fn validate(&self) -> bool {
-        validate_windows_directory_path(&self.data_root)
-            && validate_windows_directory_path(&self.codex_home)
+        validate_platform_directory_path(&self.data_root)
+            && validate_platform_directory_path(&self.codex_home)
     }
 }
 
@@ -384,9 +384,9 @@ impl Expected {
                 return Err(ReaderErrorCode::InvalidRequest);
             }
         }
-        if !validate_windows_file_path(&self.state.path)
-            || !validate_windows_file_path(&self.history.path)
-            || !validate_windows_file_path(&self.rollout.path)
+        if !validate_platform_file_path(&self.state.path)
+            || !validate_platform_file_path(&self.history.path)
+            || !validate_platform_file_path(&self.rollout.path)
         {
             return Err(ReaderErrorCode::InvalidRequest);
         }
@@ -1472,6 +1472,70 @@ fn is_bounded_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(|ch| ch.is_control())
 }
 
+/// 平台相关目录绝对路径词法校验（Windows 走盘符规则，macOS 走 POSIX 规则）。
+pub fn validate_platform_directory_path(value: &str) -> bool {
+    #[cfg(windows)]
+    {
+        validate_windows_directory_path(value)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_posix_directory_path(value)
+    }
+}
+
+/// 平台相关文件绝对路径词法校验（Windows 走盘符规则，macOS 走 POSIX 规则）。
+pub fn validate_platform_file_path(value: &str) -> bool {
+    #[cfg(windows)]
+    {
+        validate_windows_file_path(value)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_posix_file_path(value)
+    }
+}
+
+/// POSIX 目录绝对路径词法校验（允许 `/` 根与尾 `/`）。
+pub fn validate_posix_directory_path(value: &str) -> bool {
+    validate_posix_path_lexical(value, true)
+}
+
+/// POSIX 文件绝对路径词法校验（不允尾 `/`；文件名为非空组件）。
+pub fn validate_posix_file_path(value: &str) -> bool {
+    validate_posix_path_lexical(value, false)
+}
+
+fn validate_posix_path_lexical(value: &str, allow_trailing_separator: bool) -> bool {
+    if value.is_empty() || value.len() > MAX_PATH_UTF8_BYTES || value.contains('\0') {
+        return false;
+    }
+    if value.chars().any(|ch| ch.is_control()) {
+        return false;
+    }
+    let Some(mut body) = value.strip_prefix('/') else {
+        return false;
+    };
+    if body.is_empty() {
+        return allow_trailing_separator;
+    }
+    if body.ends_with('/') {
+        if !allow_trailing_separator {
+            return false;
+        }
+        body = &body[..body.len() - 1];
+    }
+    if body.is_empty() {
+        return false;
+    }
+    for component in body.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return false;
+        }
+    }
+    true
+}
+
 /// 本地 NTFS 目录绝对路径词法校验（允许盘符根与尾分隔符）。
 pub fn validate_windows_directory_path(value: &str) -> bool {
     validate_windows_path_lexical(value, true)
@@ -1571,6 +1635,23 @@ mod tests {
         assert!(!validate_windows_file_path(r"\\.\PhysicalDrive0"));
         assert!(!validate_windows_file_path(r"C:\a\b:ads"));
         assert!(!validate_windows_file_path(r"C:\a\b."));
+    }
+
+    #[test]
+    fn posix_path_lexical_rules_match_contract() {
+        assert!(validate_posix_directory_path("/"));
+        assert!(validate_posix_directory_path("/Users/alice/.codex"));
+        assert!(validate_posix_directory_path("/Users/alice/.codex/"));
+        assert!(validate_posix_file_path("/Users/alice/.codex/state_5.sqlite"));
+        assert!(!validate_posix_file_path("/"));
+        assert!(!validate_posix_file_path("/Users/alice/.codex/"));
+        assert!(!validate_posix_directory_path("relative/path"));
+        assert!(!validate_posix_file_path("/a//b"));
+        assert!(!validate_posix_file_path("/a/./b"));
+        assert!(!validate_posix_file_path("/a/../b"));
+        assert!(!validate_posix_file_path("/a/\0b"));
+        assert!(!validate_posix_file_path("/a/\nb"));
+        assert!(!validate_posix_directory_path("/a//"));
     }
 
     #[test]
