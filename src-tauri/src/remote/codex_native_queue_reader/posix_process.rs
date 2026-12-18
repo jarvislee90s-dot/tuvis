@@ -318,10 +318,6 @@ pub(crate) fn spawn_reader_in_job(
         (None, None)
     };
 
-    let req_read_fd = req_read.as_raw_fd();
-    let resp_write_fd = resp_write.as_raw_fd();
-    let err_write_fd = err_write.as_raw_fd();
-
     let mut cmd = Command::new(&executable.path);
     cmd.arg(RESERVED_ARG)
         .env_clear()
@@ -368,13 +364,6 @@ pub(crate) fn spawn_reader_in_job(
             if let Some(fd) = resume_read_for_child {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                }
-            }
-            // 保证 std fd 上没有 FD_CLOEXEC
-            for fd in [req_read_fd, resp_write_fd, err_write_fd] {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 && (flags & libc::FD_CLOEXEC) != 0 {
                     let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
                 }
             }
@@ -527,7 +516,13 @@ impl Drop for ReaderProcess {
             let mut status = 0_i32;
             loop {
                 let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-                if rc == self.pid || rc < 0 {
+                if rc == self.pid {
+                    break;
+                }
+                if rc < 0 {
+                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
                     break;
                 }
             }

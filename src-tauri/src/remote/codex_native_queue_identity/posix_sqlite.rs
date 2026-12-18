@@ -111,7 +111,7 @@ fn stat_file(file: &File) -> io::Result<(FileId, u64, Option<u64>, PathBuf)> {
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(io::Error::other("not a regular file"));
     }
-    let id = (st.st_dev as u64, st.st_ino as u64);
+    let id = (u64::from(st.st_dev as u32), st.st_ino as u64);
     if id.0 == 0 || id.1 == 0 {
         return Err(io::Error::other("zero file identity"));
     }
