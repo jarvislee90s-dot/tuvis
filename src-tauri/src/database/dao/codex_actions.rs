@@ -1826,7 +1826,7 @@ fn run_test_before_ticket_inspect_tx_hook() {
         hook();
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// 原生队列票据原子到期封印（仅当 `now >= expires_at` 且恰更新 1 行时返回 `Ok(true)`）。
 ///
 /// 失权（撤回批准/设备失效）不得调用本函数；更新行数不为 1 时返回 `Err`，绝不降级为 `not_sent`。
@@ -1855,7 +1855,7 @@ pub(crate) fn seal_native_queue_ticket_if_expired_in_tx(
 /// 判据顺序（**全部在同一 `IMMEDIATE` 事务内**）：本机批准 → 事务内实时时钟 →
 /// 当前设备有效性 → 适用动作写权 → 到期封印。任一失权都返回拒绝（零写），
 /// 调用方必须整事务回滚。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeQueueTicketSeal {
     /// 本机批准已撤销或批准设备与请求设备不符：零写回滚。
@@ -1885,7 +1885,7 @@ pub(crate) enum NativeQueueTicketSeal {
 ///
 /// 批准闭包与时钟一律在事务内消费：绝不复用 handler 事务外的批准结论或旧采样
 /// 时间（P1-4：消除「预检通过 → 事务开始」之间的撤权/时钟越界竞态）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
     tx: &rusqlite::Transaction<'_>,
     action_id: &str,

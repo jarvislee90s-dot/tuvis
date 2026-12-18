@@ -3815,7 +3815,7 @@ pub(crate) const CANDIDATE_THREAD_MISMATCH: &str = "codex_candidate_thread_misma
 /// [`CANDIDATE_THREAD_MISMATCH`] 区分：前者是**没有可用的 IPC 地址**（路由变化），
 /// 后者是**静态身份不符**（线程/形态/宿主错配）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -3824,6 +3824,8 @@ pub(crate) const CANDIDATE_THREAD_MISMATCH: &str = "codex_candidate_thread_misma
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]

@@ -123,7 +123,7 @@ pub(crate) struct OrdinaryOffer {
     pub expected: Expected,
     /// 本次动作的**私有启动范围**（P0-1）：随每次 reader 调用显式下传，
     /// 不写全局槽（写全局会让两张卡相互覆盖）。
-    pub startup: crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    pub startup: crate::remote::codex_native_queue_reader::process::StartupScope,
     /// 启动代际。
     pub start_generation: u64,
     /// 设置 epoch。
@@ -506,6 +506,7 @@ impl PartialEq for StoreMainProof {
 ///
 /// 用 `SQLITE_FCNTL_MAINDB` 核对文件控制号指向 `main`，再
 /// `SQLITE_FCNTL_WIN32_GET_HANDLE` 取底 VFS 句柄。取不到即 `None`（不可证）。
+#[cfg(windows)]
 fn actual_main_handle_proof(
     conn: &rusqlite::Connection,
 ) -> Option<StoreMainProof> {
@@ -700,6 +701,68 @@ fn normalize_root_text(value: &str) -> String {
 ///
 /// 逐祖先对**原始**路径调用属性查询（不 canonicalize——那会静默穿过 junction）。
 /// 任一层缺失/不可读/带重解析点 ⇒ `false`（不可证即拒）。
+#[cfg(target_os = "macos")]
+fn actual_main_handle_proof(conn: &rusqlite::Connection) -> Option<StoreMainProof> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let db_path = conn.path()?;
+    if db_path.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(db_path);
+    if !root_chain_has_no_reparse(path) {
+        return None;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    let stat_ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    let mut buf = vec![0_u8; libc::PATH_MAX as usize];
+    let path_ok = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0;
+    unsafe { libc::close(fd) };
+    if !stat_ok || !path_ok || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    let volume = st.st_dev as u32;
+    let index = st.st_ino as u64;
+    if volume == 0 || index == 0 {
+        return None;
+    }
+    let final_c = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
+    let final_path = std::path::PathBuf::from(OsStr::from_bytes(final_c.to_bytes()));
+    Some(StoreMainProof {
+        file_id: (volume, index),
+        final_path,
+    })
+}
+
+/// 路径自身与全部祖先都不得是符号链接（macOS `symlink_metadata` 逐段检查）。
+#[cfg(target_os = "macos")]
+fn root_chain_has_no_reparse(path: &std::path::Path) -> bool {
+    let mut any = false;
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        any = true;
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    any
+}
+
 #[cfg(windows)]
 fn root_chain_has_no_reparse(path: &std::path::Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -910,7 +973,7 @@ pub(crate) fn bind_action_target(
 ) -> Result<
     (
         Expected,
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
     ),
     BindError,
 > {
@@ -939,7 +1002,7 @@ pub(crate) fn bind_action_target_with(
 ) -> Result<
     (
         Expected,
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
     ),
     BindError,
 > {
@@ -966,7 +1029,7 @@ pub(crate) fn bind_action_target_for_send_with(
 ) -> Result<
     (
         Expected,
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
         bool,
     ),
     BindError,
@@ -1011,7 +1074,7 @@ pub(crate) fn bind_action_target_readonly(
     (
         crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator,
         Expected,
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
     ),
     BindError,
 > {
@@ -1841,7 +1904,7 @@ pub(crate) struct OrdinaryEligibility {
     /// 票上冻结的 CLI 版本（来自**真实**同包 CLI 事实）。
     pub cli_version: String,
     /// 本次动作的私有启动范围（P0-1：随每次 reader 调用下传）。
-    pub startup: crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    pub startup: crate::remote::codex_native_queue_reader::process::StartupScope,
     /// 读者期望描述（ResolveApprovedA + VerifyBoundA 产物）。
     pub expected: Expected,
     /// Task 3 B1：签票时的**真实观测**能力快照（GET 冻结它，POST 逐项复核）。
@@ -2146,7 +2209,7 @@ pub(crate) fn reconcile_busy_for_thread(
 pub(crate) fn ordinary_write_capability_gate(
     host_generation: &str,
     expected: &Expected,
-    startup: &crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
         std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
@@ -2403,7 +2466,7 @@ pub(crate) fn recover_binding_from_persistent_action(
 ) -> Option<(
     crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator,
     Expected,
-    crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    crate::remote::codex_native_queue_reader::process::StartupScope,
 )> {
     let runtime = runtime()?;
     // ① 动作行必须存在、是原生队列 send、且目标就是本次线程。
@@ -2498,7 +2561,7 @@ pub(crate) fn tests_offer_with_epoch(
     settings_epoch: u64,
     now: i64,
     expected: crate::remote::codex_native_queue_reader::protocol::Expected,
-    startup: crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    startup: crate::remote::codex_native_queue_reader::process::StartupScope,
 ) -> OrdinaryOffer {
     let runtime = runtime().expect("测试构造 offer 前必须已装配普通运行态");
     let approved_cli = capability::ApprovedCli {

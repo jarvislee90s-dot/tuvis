@@ -4005,7 +4005,7 @@ pub(crate) fn read_codex_thread_from_history_db(
 ///
 /// 直接复用 [`read_codex_thread_rows`]，绝不再按路径打开 DB：调用方持有钉句柄
 /// 与已打开的只读连接，校验与查询消费同一对象。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_codex_thread_rows_bound(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -4030,7 +4030,7 @@ pub(crate) fn read_codex_thread_rows_bound(
 /// 门控与原生队列家族一致：读者 DTO 只在该家族编入时存在（普通 Windows
 /// debug/release、非 Windows 不编入）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -4039,6 +4039,8 @@ pub(crate) fn read_codex_thread_rows_bound(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]

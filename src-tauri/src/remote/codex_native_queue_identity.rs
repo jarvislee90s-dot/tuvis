@@ -600,7 +600,7 @@ fn run_test_after_sqlite_open_hook() {
 // `spawn_blocking` 与多 worker 上调用 `established()`，线程局部缝会让
 // 同一请求在不同线程上看到「候选未启用」，测试覆盖不到真实链。
 // 所有相关夹具共用 `CANDIDATE_ENV_LOCK` 串行，故不存在跨用例竞争。
-#[cfg(all(windows, test))]
+#[cfg(all(any(windows, target_os = "macos"), test))]
 static TEST_NQ_RUNTIME: std::sync::Mutex<Option<NativeQueueRuntime>> = std::sync::Mutex::new(None);
 
 /// 已建立的读者 `Expected` 描述（Task 1 父端 typed 端口的唯一入参来源）。
@@ -660,7 +660,7 @@ static TEST_READER_EXPECTED: std::sync::Mutex<
 /// 纪律：这三个值**只**来自启动 guard 认可的启动范围；父端**不得**从 HTTP /
 /// SQLite 记录 / argv 用户参数 / PATH 取得。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -669,6 +669,8 @@ static TEST_READER_EXPECTED: std::sync::Mutex<
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -677,7 +679,7 @@ static STARTUP_SCOPE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -686,6 +688,8 @@ static STARTUP_SCOPE: std::sync::OnceLock<
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -702,7 +706,7 @@ fn startup_scope_slot(
 /// 这里对 `OsStr` 做严格 `to_str()`，任一路径不可无损表示就直接拒绝（fail-closed），
 /// 绝不用替换字符造出一个「看起来合法」的授权范围。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -711,6 +715,8 @@ fn startup_scope_slot(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -737,7 +743,7 @@ pub(crate) fn startup_scope_for_approved_paths(
 
 /// 登记本次启动认可的范围（启动接线调用一次）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -746,6 +752,8 @@ pub(crate) fn startup_scope_for_approved_paths(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -759,7 +767,7 @@ pub(crate) fn set_startup_scope(
 
 /// 已登记的启动认可范围（缺席 = 未登记）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -768,6 +776,8 @@ pub(crate) fn set_startup_scope(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -824,7 +834,7 @@ fn reader_expected_slot(
 
 /// 记录已建立的读者 `Expected`（只在 `resolve_via_reader` 成功后调用一次）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -833,6 +843,8 @@ fn reader_expected_slot(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -846,7 +858,7 @@ pub(crate) fn set_reader_expected(
 
 /// 读取已建立的读者 `Expected`（非 Resolve 操作的唯一入参来源）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -855,6 +867,8 @@ pub(crate) fn set_reader_expected(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -996,6 +1010,39 @@ pub(crate) fn install_test_native_queue_runtime(runtime: Option<NativeQueueRunti
 ///
 /// 任一失败（尤其 `Drifted`）都发生在**零正文读取、零 SQLite 打开**之前：
 /// 替代对象不可能被消费。
+#[cfg(target_os = "macos")]
+fn open_pinned_file(
+    root: &Path,
+    path: &Path,
+    expected_path: Option<&Path>,
+    expected_id: Option<FileId>,
+) -> Result<(std::fs::File, FileId, PathBuf), NqLocatorError> {
+    let pinned = posix_sqlite::pin_existing(path).map_err(|_| NqLocatorError::ReparseOrCrossRoot)?;
+    if let Some(exp_id) = expected_id {
+        if pinned.file_id != exp_id {
+            return Err(NqLocatorError::Drifted);
+        }
+    }
+    let root_norm = normalize_windows_path_text(&root.to_string_lossy());
+    let final_norm = normalize_windows_path_text(&pinned.final_path.to_string_lossy());
+    let root_prefix = if root_norm.ends_with('/') {
+        root_norm.clone()
+    } else {
+        format!("{root_norm}/")
+    };
+    if final_norm != root_norm && !final_norm.starts_with(&root_prefix) {
+        return Err(NqLocatorError::ReparseOrCrossRoot);
+    }
+    if let Some(exp_path) = expected_path {
+        if normalize_windows_path_text(&pinned.final_path.to_string_lossy())
+            != normalize_windows_path_text(&exp_path.to_string_lossy())
+        {
+            return Err(NqLocatorError::Drifted);
+        }
+    }
+    Ok((pinned.handle, pinned.file_id, pinned.final_path))
+}
+
 #[cfg(windows)]
 fn open_pinned_file(
     root: &Path,
@@ -1087,7 +1134,7 @@ fn final_path_by_handle(file: &std::fs::File) -> Result<PathBuf, NqLocatorError>
 ///
 /// 字段顺序是安全契约：Rust 按声明顺序自上而下 drop，因此 `conn` 必须先于
 /// `_pin` 关闭——确保 SQLite 释放前文件一直持有无 `FILE_SHARE_DELETE` 的钉句柄。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct BoundSqliteConn {
     conn: rusqlite::Connection,
     id: FileId,
@@ -1095,7 +1142,7 @@ pub(crate) struct BoundSqliteConn {
     path: PathBuf,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl BoundSqliteConn {
     /// 先钉主 DB（校验 `FileId` / 最终路径 / 无重解析点），拒绝 `-wal`/`-shm`
     /// 重解析点，再在 `_pin` 持续存活期间只读打开 SQLite。
@@ -1147,7 +1194,7 @@ impl BoundSqliteConn {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundDbKind {
     State,
@@ -1156,14 +1203,14 @@ enum BoundDbKind {
 
 /// 已验证并**钉住**的 rollout 句柄：首行 / 完整快照 / 追加段都从该句柄读取，
 /// 绝不再按路径重开。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct BoundRolloutFile {
     pub(crate) file: std::fs::File,
     pub(crate) file_id: FileId,
     pub(crate) path: PathBuf,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl BoundRolloutFile {
     fn open(
         root: &Path,
@@ -1182,7 +1229,7 @@ impl BoundRolloutFile {
 
 /// 一次性验证并绑定全部消费对象：state/history 为「钉句柄 + 只读连接」，
 /// rollout 为已验句柄。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct VerifiedBoundLocator {
     pub(crate) state: BoundSqliteConn,
     pub(crate) history: Option<BoundSqliteConn>,
@@ -1298,6 +1345,18 @@ fn same_bound_path_text(raw: &str, bound: &Path) -> bool {
 }
 
 /// 路径是否已在磁盘上出现（纯属性查询，不打开/不读内容）。
+#[cfg(target_os = "macos")]
+fn path_present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn path_is_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 fn path_present(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
@@ -1653,7 +1712,7 @@ impl NativeQueueAppThreadLocator {
 /// - 生产构建：缓存的生产端口；
 /// - `cfg(test)`：当前线程注入的脚本端口（**必须在移入 blocking 闭包前捕获**——
 ///   注入缝是线程局部的，跨线程不可见）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_reader_typed_with(
     client: &std::sync::Arc<
         dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
@@ -1673,7 +1732,7 @@ fn run_reader_typed_with(
 /// P0-1：普通实例不登记全局 `startup_scope()`，因此必须把**同一动作**的
 /// `StartupScope` 逐次显式带进每次 reader 调用（绑定、忙闲、两道水位、追加证据）。
 /// 绝不为普通路径补写全局槽——那会让两张卡相互覆盖。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_reader_typed_with_scope(
     client: &std::sync::Arc<
         dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
@@ -1906,7 +1965,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// 由 reader 的 `Expected` 构造父端定位器（只保存描述，不保存任何句柄）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn from_expected(
         data_root: &Path,
         codex_home: &Path,
@@ -1942,7 +2001,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// 已建立的 reader `Expected`（非 Resolve 操作的唯一入参来源）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn reader_expected(&self) -> Result<
         crate::remote::codex_native_queue_reader::protocol::Expected,
         NqReaderError,
@@ -2426,7 +2485,7 @@ impl NativeQueueAppThreadLocator {
 ///
 /// 不再用 `to_string_lossy`：非 UTF-8 单元会被替换成 U+FFFD，可能让非法路径通过
 /// 校验并与 scope 对位成功。不可无损表示返回 `None`，调用方 fail-closed 拒绝。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn path_text(path: &Path) -> Option<String> {
     path.to_str().map(str::to_owned)
 }

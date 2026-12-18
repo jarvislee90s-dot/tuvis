@@ -1044,7 +1044,7 @@ pub(crate) fn parent_read_call_counts() -> (usize, usize) {
 ///
 /// 零二次按路径打开：同一句柄完成首读、复读、解析与读后句柄戳复核；钉句柄
 /// 无 `FILE_SHARE_DELETE`，读期间路径不可替换。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_exact_formal_snapshot_from_file(
     file: &mut std::fs::File,
     expected_file_id: (u64, u64),
@@ -1183,7 +1183,7 @@ pub(crate) fn read_exact_formal_fixture(
 /// 末尾未以换行结束的半行（正在写入）不是读取失败：[`FormalTurnAppend`] 仍返回
 /// 同一次已验证读取的完整前缀与已读字节，由调用方先复核既有观察锚再决定维持
 /// 当前阶段（见 [`FormalTurnAppend::tail_incomplete`]）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormalAppendError {
     GenerationChanged,
@@ -1191,7 +1191,7 @@ pub(crate) enum FormalAppendError {
 }
 
 /// 追加段中一条已归类事件（位置 = 该记录含换行符后的字节结束位置）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FormalTurnEvent {
     /// `response_item` + `message` + `role="user"`，且不是中止墓碑。
@@ -1225,7 +1225,7 @@ pub(crate) enum FormalTurnEvent {
 /// 事件、记录末尾偏移、前缀摘要与可证回合 ID 全部来自**同一次**已验证读取：
 /// `bytes` 是本次通过文件身份/创建代际/双次内容复读与冻结前缀复核的完整字节，
 /// 调用方不得再按路径二次打开文件重算摘要。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FormalTurnAppend {
     pub events: Vec<FormalTurnEvent>,
@@ -1235,7 +1235,7 @@ pub(crate) struct FormalTurnAppend {
     incomplete_tail: bool,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl FormalTurnAppend {
     /// 尾部半行：本次读取停在正在写入的记录中断处，调用方须先复核既有观察锚，
     /// 通过后维持当前阶段。
@@ -1359,7 +1359,7 @@ pub(crate) fn read_formal_turn_append_from_file(
 /// 与 [`FormalAppendError`] 分开，避免改变既有消费方的两向判定语义。预算只由
 /// NQ 专用入口（[`read_formal_turn_append_from_file_limited`]）开启，既有
 /// UIA/delivery 入口保持无 NQ 上限。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormalTurnAppendLimitError {
     Append(FormalAppendError),
@@ -1367,7 +1367,7 @@ pub(crate) enum FormalTurnAppendLimitError {
     LimitExceeded,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl From<FormalAppendError> for FormalTurnAppendLimitError {
     fn from(error: FormalAppendError) -> Self {
         Self::Append(error)
@@ -1375,7 +1375,7 @@ impl From<FormalAppendError> for FormalTurnAppendLimitError {
 }
 
 /// NQ 追加段预算（R6 §7）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, Copy)]
 struct AppendBudgets {
     max_events: usize,
@@ -1386,7 +1386,7 @@ struct AppendBudgets {
 /// NQ 定位器专用（bounded）：从**已验证句柄**读正式追加段，并在解析循环内执行
 /// 事件数预算（`max_events`）。遇第 `max_events + 1` 个事件立即 `LimitExceeded`，
 /// **不**保留前 `max_events` 项假装完整。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_formal_turn_append_from_file_limited(
     file: &mut std::fs::File,
     baseline: &FormalWatermark,
@@ -1417,7 +1417,7 @@ fn read_formal_turn_append_handle(
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn read_formal_turn_append_handle_impl(
     file: &mut std::fs::File,
     baseline: &FormalWatermark,
@@ -1471,17 +1471,17 @@ fn read_formal_turn_append_handle_impl(
 }
 
 /// 逐行解析的中间产物：已归类事件 + 尾部半行标记。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct ParsedFormalTurnAppend {
     events: Vec<FormalTurnEvent>,
     incomplete_tail: bool,
 }
 
 /// 追加段单行原始字节上限（R6 §7：2 MiB）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const MAX_APPEND_RECORD_BYTES: usize = 2 * 1024 * 1024;
 /// 追加段完整记录总数上限（R6 §7：1,000,000）。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const MAX_APPEND_RECORD_COUNT: u64 = 1_000_000;
 
 /// 逐行解析完整记录（可选 NQ 预算）：冻结前缀逐项复核，追加段逐条归类。
@@ -1490,7 +1490,7 @@ const MAX_APPEND_RECORD_COUNT: u64 = 1_000_000;
 /// 停止解析；半行落在冻结前缀内仍按前缀不可信拒绝。`budgets` 为 `None` 时保持
 /// 既有 UIA/delivery 语义（无 NQ 单行/记录/事件上限）；NQ 入口启用全部预算，
 /// 均在计数/分配前判定，越限整次拒绝。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn parse_formal_turn_append_limited(
     bytes: &[u8],
     baseline: &FormalWatermark,
@@ -1607,13 +1607,13 @@ fn parse_formal_turn_append_limited(
 }
 
 /// 事件预算判定：只有启用 NQ 预算时才在 push 前拒绝第 `max_events + 1` 个事件。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn event_budget_reached(events: &[FormalTurnEvent], budgets: Option<AppendBudgets>) -> bool {
     budgets.is_some_and(|budgets| events.len() >= budgets.max_events)
 }
 
 /// 冻结前缀复核：记录数 + 前缀 SHA-256 + 首行 `session_meta.id`。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn verify_formal_prefix(
     bytes: &[u8],
     prefix_end: usize,
@@ -1638,7 +1638,7 @@ fn verify_formal_prefix(
 /// `event_msg`、其他记录类别等），不参与升级；只有损坏 JSON、缺失 `type`、
 /// `response_item` 非对象 payload 或未知/缺失 role 才落
 /// [`FormalTurnEvent::MalformedRecord`]。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn classify_formal_turn_event(
     kind: Option<&str>,
     payload: Option<&serde_json::Value>,

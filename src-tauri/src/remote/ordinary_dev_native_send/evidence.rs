@@ -15,9 +15,13 @@ use crate::remote::ordinary_dev_native_send::capability::{
     SemanticEvidence, CONTRACT_RULE_VERSION,
 };
 
-/// 证据文件相对 `%LOCALAPPDATA%` 的固定位置（与登记脚本逐字一致）。
+/// 证据文件相对平台应用数据根目录的固定位置（与登记脚本逐字一致）。
+#[cfg(windows)]
 pub(crate) const EVIDENCE_RELATIVE_PATH: &str =
     r"Tuvis\CodexOrdinaryNativeDev\evidence-v1.json";
+#[cfg(target_os = "macos")]
+pub(crate) const EVIDENCE_RELATIVE_PATH: &str =
+    "Library/Application Support/Tuvis/CodexOrdinaryNativeDev/evidence-v1.json";
 
 /// 证据文件格式版本（与登记脚本 `schemaVersion` 一致）。
 pub(crate) const EVIDENCE_SCHEMA_VERSION: u32 = 1;
@@ -97,8 +101,12 @@ impl EvidenceRecord {
 /// 本形态的**唯一** scope 串（与 `scripts/register-ordinary-queue-evidence.mjs`
 /// 的 `REQUIRED_SCOPE` 逐字一致）。运行端与登记端必须同口径，否则「脚本严、
 /// 运行松」可被绕过。
+#[cfg(windows)]
 pub(crate) const REQUIRED_SCOPE: &str =
     "windows/codex-desktop-app/same-package-cli-queue/loaded-idle-original-thread/text";
+#[cfg(target_os = "macos")]
+pub(crate) const REQUIRED_SCOPE: &str =
+    "macos/codex-desktop-app/same-package-cli-queue/loaded-idle-original-thread/text";
 
 /// 严格 ISO-8601 UTC 秒级时间戳（`YYYY-MM-DDTHH:MM:SSZ`）。
 ///
@@ -245,13 +253,99 @@ pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoa
         }
         EvidenceLoad::Absent
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), windows))]
     {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
             return EvidenceLoad::Absent;
         };
         let path = std::path::PathBuf::from(base).join(EVIDENCE_RELATIVE_PATH);
         load_from_windows_path(&path, current_fingerprint)
+    }
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return EvidenceLoad::Absent;
+        };
+        let path = std::path::PathBuf::from(home).join(EVIDENCE_RELATIVE_PATH);
+        load_from_macos_path(&path, current_fingerprint)
+    }
+}
+
+/// macOS 固定路径安全读取：逐段禁符号链接、`O_RDONLY | O_NOFOLLOW`、
+/// `fstat` 校验 `st_uid == geteuid()` 且 `(st_mode & 0o022) == 0`。
+#[cfg(all(not(test), target_os = "macos"))]
+fn load_from_macos_path(
+    path: &std::path::Path,
+    current_fingerprint: Option<&str>,
+) -> EvidenceLoad {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if !path.is_absolute() {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    }
+    let mut cur = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {
+                cur.push("/");
+                continue;
+            }
+            std::path::Component::Normal(part) => cur.push(part),
+            _ => return EvidenceLoad::Unusable("evidence_corrupted"),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return EvidenceLoad::Unusable("evidence_corrupted");
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return EvidenceLoad::Absent;
+            }
+            Err(_) => return EvidenceLoad::Unusable("evidence_corrupted"),
+        }
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            EvidenceLoad::Absent
+        } else {
+            EvidenceLoad::Unusable("evidence_corrupted")
+        };
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    }
+    let euid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != euid
+        || (st.st_mode & 0o022) != 0
+        || (st.st_size.max(0) as u64) > EVIDENCE_MAX_BYTES
+    {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    }
+    let mut content = String::new();
+    if file.read_to_string(&mut content).is_err() {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    }
+    match current_fingerprint {
+        Some(fp) => parse_evidence_for(&content, fp),
+        None => parse_evidence(&content),
     }
 }
 
@@ -266,7 +360,7 @@ pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoa
 ///  ④ 文件所有者 SID 必须等于当前进程用户 token SID。
 ///
 /// **不存在 ⇒ `Absent`**（未登记），不得误报成损坏——首次使用是正常状态。
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
 fn load_from_windows_path(
     path: &std::path::Path,
     current_fingerprint: Option<&str>,

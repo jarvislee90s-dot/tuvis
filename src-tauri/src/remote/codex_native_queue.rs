@@ -205,7 +205,7 @@ pub fn candidate_scope() -> Result<NativeQueueScope, NativeQueueScopeError> {
 ///   `.tuvis\codex-uia-approved-device`（双候选根混用一律拒绝）。
 ///
 /// 返回规范化后的隔离根（批准文件与绑库检查共用）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn candidate_data_root_isolated() -> Result<PathBuf, &'static str> {
     use std::path::Component;
 
@@ -273,6 +273,17 @@ pub(crate) fn candidate_data_root_isolated() -> Result<PathBuf, &'static str> {
 }
 
 /// 路径本身是否带 `FILE_ATTRIBUTE_REPARSE_POINT`（不存在/不可读 → 视为不可核验）。
+#[cfg(target_os = "macos")]
+fn has_reparse_point(path: &Path) -> Result<bool, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| NQ_DATA_ROOT_NOT_ISOLATED)?;
+    Ok(meta.file_type().is_symlink())
+}
+
+#[cfg(target_os = "macos")]
+fn has_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
 #[cfg(windows)]
 fn has_reparse_point(path: &Path) -> Result<bool, &'static str> {
     match std::fs::symlink_metadata(path) {
@@ -294,7 +305,7 @@ fn has_reparse_meta(meta: &std::fs::Metadata) -> bool {
 /// 只允许「未设置」，或已设置且无重解析点并**精确等于**默认
 /// `%USERPROFILE%\.codex`。空串、自定义子目录与其它路径一律
 /// `nq_codex_home_override_forbidden`（消除历史「home 下任意目录放行」双源漂移）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn codex_home_override_refusal() -> Option<&'static str> {
     let raw = std::env::var_os("CODEX_HOME")?;
     let refuse = || Some(NQ_CODEX_HOME_OVERRIDE_FORBIDDEN);
@@ -319,7 +330,7 @@ pub(crate) fn codex_home_override_refusal() -> Option<&'static str> {
 }
 
 /// 读取隔离根下本机批准文件（无重解析点、常规文件、规范化仍在根内）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn approved_device_file(root: &Path) -> Option<String> {
     use std::io::Read;
     let path = root.join(APPROVED_DEVICE_FILE);
@@ -370,7 +381,7 @@ pub(crate) fn approved_device() -> Option<String> {
 ///
 /// 只做一个 `PRAGMA` 读；`DeviceStore::with` 不可重入，调用方必须把它与
 /// `device_valid` / `touch_device` 放在**同一次** `with` 闭包内（gate 即如此）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn conn_store_bound_to_root(conn: &rusqlite::Connection, root: &Path) -> bool {
     let main_file = (|| -> rusqlite::Result<Option<String>> {
         let mut statement = conn.prepare("PRAGMA database_list")?;
@@ -409,7 +420,7 @@ pub(crate) fn conn_store_bound_to_root(conn: &rusqlite::Connection, root: &Path)
 ///
 /// 除批准文件本身外，还要求 [`conn_store_bound_to_root`]：批准的设备只对
 /// 打开在同一个隔离根内的库生效。任何读不到/不一致 → `None`（零写拒绝）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn approved_device_for_conn(conn: &rusqlite::Connection) -> Option<String> {
     if !candidate_enabled() {
         return None;
@@ -419,7 +430,7 @@ pub(crate) fn approved_device_for_conn(conn: &rusqlite::Connection) -> Option<St
     conn_store_bound_to_root(conn, &root).then_some(approved)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn approved_device_for_store(
     store: &crate::remote::pairing::DeviceStore,
 ) -> Option<String> {
@@ -438,7 +449,7 @@ pub(crate) fn approved_device_for_store(
 ///
 /// 绝不允许在 `store.with` / SQLite 事务闭包内访问 `st.store`（会重入
 /// `Mutex<Connection>` 死锁）；一律只读当前事务连接。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn is_device_approved_conn(conn: &rusqlite::Connection, device_id: &str) -> bool {
     approved_device_for_conn(conn).as_deref() == Some(device_id)
 }
@@ -898,7 +909,7 @@ pub(crate) enum NativeQueueEligibility {
 ///
 /// NQ 只做**准入读**：生产投影不得触发持久提示写入（复审 P1-3），因此使用
 /// adapter 的纯读投影变体，而不是会入队写穿提示的 `projection_for_admission`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn nq_ipc_send_admission(
     st: &crate::remote::server::RemoteState,
     key: &crate::services::codex_desktop_ipc::types::ThreadKey,
@@ -921,7 +932,7 @@ pub(crate) async fn nq_ipc_send_admission(
 }
 
 /// IPC 投影结论是否允许 Native Queue 继续（未取证但也没有新鲜忙/未决意图）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn candidate_ipc_send_admission_read_only(
     st: &crate::remote::server::RemoteState,
     key: &crate::services::codex_desktop_ipc::types::ThreadKey,
@@ -1208,7 +1219,7 @@ fn note_formal_history_read() {
 /// * 测试构建：**固定返回保守事实**——单测不得 spawn 真实 CLI、不得读真实
 ///   `~/.codex`；测试事实由 [`install_test_host_facts`] 注入。探测内核本身在
 ///   `cfg(test)` 下照常编译（供 T1d-2 直接调用生产共用入口），仅本入口早退。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn live_host_facts(thread_id: &str) -> NativeQueueHostFacts {
     #[cfg(test)]
     let facts = {
@@ -1230,7 +1241,7 @@ pub(crate) fn live_host_facts(thread_id: &str) -> NativeQueueHostFacts {
 /// 纪律：`cfg(test)` 的注入缝是**线程局部**的；生产采集跑在 `spawn_blocking` 的
 /// worker 线程上，因此端口**必须**由调用方在移入 blocking 闭包**之前**捕获
 /// 并随闭包移动（见 [`current_host_facts`]）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn live_host_facts_with_client(
     thread_id: &str,
     reader_client: Option<
@@ -1257,7 +1268,7 @@ pub(crate) fn live_host_facts_with_client(
 /// 与 [`live_host_facts`] 同一采集内核：测试构建只回注入事实（零真实 IO），
 /// 生产构建走真实只读探测。调用方（`ordinary_dev_native_send`）只消费宿主代际
 /// 与包/CLI 事实，不读 M1 单例、不翻转 `candidate_enabled()`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn live_host_facts_for_ordinary(thread_id: &str) -> NativeQueueHostFacts {
     #[cfg(test)]
     {
@@ -1281,7 +1292,7 @@ pub(crate) fn live_host_facts_for_ordinary(thread_id: &str) -> NativeQueueHostFa
 ///
 /// `Err`（来源、守门、状态、传输不可证）**绝不**洗成空闲，也不进认领/结案
 /// 分支；`NoEvidence` 既不是空闲也不是发送资格。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) struct ReconciliationFacts {
     /// 宿主代际（探测不到完整代际串时为 `None` = 不可证）。
@@ -1332,7 +1343,7 @@ fn ordinary_reconcile_busy(_thread_id: &str) -> Result<crate::remote::codex_nati
 ///
 /// 测试/回环宿主：注入的宿主事实优先；忙闲由夹具注入的 reader 客户端给出
 /// （未注入脚本 ⇒ `Err` = 不可证，绝不洗成空闲）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn reconciliation_host_facts(thread_id: &str) -> ReconciliationFacts {
     #[cfg(any(test, feature = "native-queue-e2e"))]
     let injected = test_host_facts();
@@ -1382,6 +1393,67 @@ pub(crate) fn reconciliation_host_facts(thread_id: &str) -> ReconciliationFacts 
 /// 可见性：本步（T1d-2 scaffold）只把既有内核以 `pub(crate)` 露出，行为与
 /// T1c-4 保持一致；测试构建的安全边界由 [`live_host_facts`] 顶层 `cfg(test)`
 /// 保守早退承担，模块内函数不做任何 `cfg(test)` 行为分叉。
+#[cfg(target_os = "macos")]
+pub(crate) mod host_probe_kernel {
+    use std::path::Path;
+    use std::time::Duration;
+
+    pub(crate) struct CliOutput {
+        pub exit_code: i32,
+        pub stdout: String,
+        pub stderr: String,
+    }
+
+    pub(crate) enum CliRunOutcome {
+        SpawnFailed,
+        Ran(Option<CliOutput>),
+    }
+
+    /// 跨平台有界 CLI 执行：复用 `codex_native_queue_macos::run_bounded_streams`
+    /// （绝对路径 + argv 数组 + 进程组超时回收，零 shell / 零 PATH）。
+    pub(crate) fn run_cli_classified(
+        exe: &Path,
+        args: &[&str],
+        timeout_ms: u64,
+    ) -> CliRunOutcome {
+        let Ok(output) = crate::remote::codex_native_queue_macos::run_bounded_streams(
+            exe,
+            args,
+            Duration::from_millis(timeout_ms),
+            256 * 1024,
+        ) else {
+            return CliRunOutcome::SpawnFailed;
+        };
+        if output.timed_out {
+            return CliRunOutcome::Ran(None);
+        }
+        CliRunOutcome::Ran(Some(CliOutput {
+            exit_code: output.status_code.unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }))
+    }
+
+    pub(crate) fn collect(_thread_id: &str) -> super::NativeQueueHostFacts {
+        super::conservative_host_facts()
+    }
+
+    pub(crate) fn collect_with_client(
+        _thread_id: &str,
+        _reader_client: Option<
+            std::sync::Arc<
+                dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
+            >,
+        >,
+    ) -> super::NativeQueueHostFacts {
+        super::conservative_host_facts()
+    }
+
+    pub(crate) fn collect_read_only_identity(_thread_id: &str) -> super::NativeQueueHostFacts {
+        super::conservative_host_facts()
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod host_probe_kernel {
 /// 当前仍有 **detached 回收线程**在收尾的 CLI 子进程数。
@@ -3792,6 +3864,11 @@ pub(crate) fn test_host_facts() -> Option<NativeQueueHostFacts> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         })
+}
+
+#[cfg(all(target_os = "macos", any(test, feature = "native-queue-e2e")))]
+pub(crate) fn test_host_facts() -> Option<NativeQueueHostFacts> {
+    None
 }
 
 /// 读取回环宿主进程级测试宿主事实（复制；未注入 = `None`）。

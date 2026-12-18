@@ -83,7 +83,7 @@ pub(crate) struct ObservedApproval {
 pub(crate) fn observe_facts(
     host_generation: &str,
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
-    startup: &crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
         std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
@@ -100,7 +100,7 @@ pub(crate) fn observe_facts(
 pub(crate) fn observe_with_cli(
     host_generation: &str,
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
-    startup: &crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
         std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,

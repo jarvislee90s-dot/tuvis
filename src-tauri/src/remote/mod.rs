@@ -229,10 +229,34 @@ pub mod opencode_native;
 pub mod pairing;
 pub mod pin;
 pub mod power;
-// 普通 Windows dev 的原生文本发送运行策略（计划 Task 3–4）：按动作持有 reader
+// 普通 Windows / macOS dev 的原生文本发送运行策略（计划 Task 3–4）：按动作持有 reader
 // 绑定与有界 offer，不碰 M1 全局单例、不建专用 profile。门与内核族一致。
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
 pub mod ordinary_dev_native_send;
+// macOS 官方宿主探测与原生 CLI 执行器（TeamIdentifier + Mach-O + 拒 bin/codex shell 包装）。
+#[cfg(all(
+    target_os = "macos",
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue_macos;
 pub mod server;
 pub mod tailscale;
 pub mod tunnel;

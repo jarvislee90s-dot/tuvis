@@ -2031,7 +2031,7 @@ fn selected_cli_executor() -> Arc<dyn NativeQueueCliExecutor + Send + Sync> {
 }
 
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     not(any(all(test, windows), all(windows, feature = "native-queue-e2e")))
 ))]
 fn selected_cli_executor() -> Arc<dyn NativeQueueCliExecutor + Send + Sync> {
@@ -2095,7 +2095,7 @@ pub(crate) fn run_queue_once_sync(
 /// `cfg(test)` 直接调用：脚本化 executor 的断言 panic 必须沿测试线程抛出，
 /// 不能被 `spawn_blocking` 的 `JoinError` 吞成 unknown。生产/e2e 回环宿主用
 /// 阻塞池隔离真实 10s 子进程。
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
@@ -2123,7 +2123,7 @@ async fn run_queue_once(
     )
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
@@ -3617,18 +3617,18 @@ fn hex_of_digest(digest: &[u8; 32]) -> String {
 // 测试缝（Windows 测试构建或 `native-queue-e2e` 回环宿主；生产默认构建不依赖）
 // ============================================================
 
-#[cfg(any(all(test, windows), all(windows, feature = "native-queue-e2e")))]
+#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
 static TEST_BEFORE_FREEZE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
-#[cfg(any(all(test, windows), all(windows, feature = "native-queue-e2e")))]
+#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
 pub(crate) fn install_test_before_freeze_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
     *TEST_BEFORE_FREEZE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-#[cfg(any(all(test, windows), all(windows, feature = "native-queue-e2e")))]
+#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
 fn run_test_before_freeze_hook() {
     let hook = TEST_BEFORE_FREEZE_HOOK
         .lock()

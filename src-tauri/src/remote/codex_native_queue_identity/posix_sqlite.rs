@@ -380,11 +380,13 @@ mod tests {
     #[test]
     fn pin_existing_rejects_symlink_and_allows_regular_file() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("state.sqlite");
+        // macOS 上 `/var` 是指向 `/private/var` 的系统符号链接；测试目录先取真实路径。
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("state.sqlite");
         std::fs::write(&file, b"SQLite format 3\0").unwrap();
         let pinned = pin_existing(&file).unwrap();
         assert!(pinned.file_id.0 != 0 && pinned.file_id.1 != 0);
-        let link = dir.path().join("link.sqlite");
+        let link = root.join("link.sqlite");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(pin_existing(&link).is_err());
     }
@@ -392,7 +394,8 @@ mod tests {
     #[test]
     fn probe_absence_distinguishes_absent_and_present() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing.sqlite-wal");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let missing = root.join("missing.sqlite-wal");
         assert_eq!(probe_absence(&missing), AbsenceProbe::Absent);
         std::fs::write(&missing, b"").unwrap();
         assert_eq!(probe_absence(&missing), AbsenceProbe::Present);
@@ -401,7 +404,8 @@ mod tests {
     #[test]
     fn open_readonly_guarded_existing_reads_wal_and_rollback_db() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.sqlite");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db_path = root.join("test.sqlite");
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(

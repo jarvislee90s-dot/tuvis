@@ -37,6 +37,11 @@ const FINGERPRINT_DOMAIN: &str = "tuvis-ordinary-queue-contract/v1:";
 /// 路径引用（有测试锁定该约束）。
 pub(crate) const OFFICIAL_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
+/// macOS 官方 Codex App 的稳定宿主身份（CFBundleIdentifier + Apple TeamIdentifier）。
+/// 禁止硬编码 `Codex.app` 或 `ChatGPT.app` 路径名。
+pub(crate) const OFFICIAL_MACOS_BUNDLE_ID: &str = "com.openai.codex";
+pub(crate) const OFFICIAL_MACOS_TEAM_ID: &str = "2DC432GLL2";
+
 /// 同包 CLI 对象的**文件身份戳**（卷序列号 + 文件索引 + 长度 + 最后写入时间）。
 ///
 /// 由已打开句柄的元数据取得（与 `GetFileInformationByHandle` 同源），只用于
