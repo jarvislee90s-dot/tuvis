@@ -469,6 +469,7 @@ fn build_state(store: &DeviceStore, home: PathBuf, messages: Messages) -> Arc<Re
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: Some(super::content::CodexSavedSource::Rollout),
+                pending_cards: Vec::new(),
             })
         }),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),

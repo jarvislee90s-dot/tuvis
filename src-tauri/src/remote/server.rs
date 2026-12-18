@@ -7125,6 +7125,7 @@ pub(crate) mod tests {
                         cwd: None,
                         older_before: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 } else {
@@ -7334,6 +7335,7 @@ pub(crate) mod tests {
                         cwd: None,
                         older_before: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 } else {
@@ -10047,6 +10049,7 @@ pub(crate) mod tests {
                     older_before: None,
                     dsh_model_summary: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     messages,
                     truncated: false,
                     cwd: None,
@@ -10847,6 +10850,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 None => Err("测试桩：未注入内容源".to_string()),
@@ -16226,6 +16230,7 @@ pub(crate) mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -16344,6 +16349,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -16383,6 +16389,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let response = router(state)
@@ -16432,6 +16439,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let response = router(state)
@@ -16931,6 +16939,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -17036,6 +17045,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let changed = Arc::new(AtomicBool::new(false));
@@ -17163,6 +17173,7 @@ pub(crate) mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -18378,6 +18389,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -18435,6 +18447,7 @@ pub(crate) mod tests {
                 truncated: false,
                 cwd: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let probe_fake = fake.clone();
@@ -21373,6 +21386,7 @@ pub(crate) mod tests {
                     older_before: None,
                     dsh_model_summary: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     messages: vec![crate::remote::content::SessionMessage {
                         media: Vec::new(),
                         blocks: Vec::new(),
@@ -21461,6 +21475,7 @@ pub(crate) mod tests {
                         older_before: None,
                         dsh_model_summary: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         messages: vec![crate::remote::content::SessionMessage {
                             media: Vec::new(),
                             blocks: Vec::new(),
@@ -22397,6 +22412,7 @@ pub(crate) mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -23547,6 +23563,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 // kimi：同形（本机 wire 的 3 问题实录缩录为 2 题）
@@ -23556,6 +23573,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -24761,6 +24779,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
@@ -24841,6 +24860,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
@@ -24918,6 +24938,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
@@ -24975,6 +24996,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         // 2026-10-03：select 走焦点守卫编排 → 需要屏读缝（焦点在选项行 → 守卫不触发）
@@ -25042,6 +25064,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
@@ -25135,6 +25158,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -25147,6 +25171,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -25177,6 +25202,7 @@ pub(crate) mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -25283,6 +25309,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 "sess_av" => Ok(plan_then_tool_event_page()),
@@ -25391,6 +25418,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -25605,6 +25633,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -25843,6 +25872,7 @@ pub(crate) mod tests {
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 // 审批已关：计划之后有工具事件（ExitPlanMode 回执）→ 预期态清除
@@ -40749,6 +40779,7 @@ pub(crate) mod tests {
                         cwd: None,
                         older_before: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -40875,6 +40906,7 @@ pub(crate) mod tests {
                             None
                         },
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -40905,6 +40937,7 @@ pub(crate) mod tests {
                         cwd: None,
                         older_before: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -42149,6 +42182,7 @@ pub(crate) mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),

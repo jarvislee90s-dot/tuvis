@@ -765,7 +765,7 @@ const PROPOSED_PLAN_CLOSE: &str = "</proposed_plan>";
 /// - 多个标签段 → 取**第一段**（实机只见一段；多段时第一段即主计划）。
 ///
 /// 标签本身不进入 content（T4 的验收之一：无标签残留）。
-fn split_proposed_plan(text: &str) -> Option<(String, String)> {
+pub(crate) fn split_proposed_plan(text: &str) -> Option<(String, String)> {
     let start = text.find(PROPOSED_PLAN_OPEN)?;
     let after_open = start + PROPOSED_PLAN_OPEN.len();
     let rest = &text[after_open..];
@@ -1020,6 +1020,42 @@ pub struct MessagesPage {
     pub dsh_model_summary: Option<DshModelSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_saved_source: Option<CodexSavedSource>,
+    /// 任务 11-A：隔离读者从绑定的 rollout 尾部只读提取的待决卡片快照。
+    /// 仅在非空时序列化；无写回/审批/提交接口。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_cards: Vec<PendingCardSnapshot>,
+}
+
+/// 任务 11-A：待决卡片类别（只读展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingCardKind {
+    Question,
+    Plan,
+    ApprovalNotice,
+}
+
+/// 任务 11-A：待决卡片选项（只读展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCardOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCardSnapshot {
+    pub id: String,
+    pub source: String,
+    pub kind: PendingCardKind,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<PendingCardOption>,
+    #[serde(default)]
+    pub allows_free_input: bool,
 }
 
 /// 由实际产出 Codex 消息页的解析分支填写，不反映前端请求偏好。
@@ -1479,6 +1515,7 @@ fn page(msgs: Vec<SessionMessage>, limit: usize, truncated: bool) -> MessagesPag
         cwd: None,
         older_before: None,
         codex_saved_source: None,
+        pending_cards: Vec::new(),
         dsh_model_summary: None,
     }
 }
@@ -1853,6 +1890,7 @@ fn read_zcode_projection_with(
             // ZCode SQLite 读取面不支持续页游标（键缺席，与同文件其它非 DSH 面一致）
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         },
         source_anchors,
@@ -4092,6 +4130,31 @@ pub(crate) fn messages_page_from_reader(
                 .collect(),
         })
         .collect();
+    let pending_cards = page
+        .pending_cards
+        .into_iter()
+        .map(|card| PendingCardSnapshot {
+            id: card.id,
+            source: card.source,
+            kind: match card.kind {
+                reader_protocol::PendingCardKind::Question => PendingCardKind::Question,
+                reader_protocol::PendingCardKind::Plan => PendingCardKind::Plan,
+                reader_protocol::PendingCardKind::ApprovalNotice => {
+                    PendingCardKind::ApprovalNotice
+                }
+            },
+            prompt: card.prompt,
+            options: card
+                .options
+                .into_iter()
+                .map(|opt| PendingCardOption {
+                    label: opt.label,
+                    description: opt.description,
+                })
+                .collect(),
+            allows_free_input: card.allows_free_input,
+        })
+        .collect();
     MessagesPage {
         messages,
         truncated: page.truncated,
@@ -4099,6 +4162,7 @@ pub(crate) fn messages_page_from_reader(
         older_before: None,
         codex_saved_source: Some(CodexSavedSource::ThreadHistory),
         dsh_model_summary: None,
+        pending_cards,
     }
 }
 
@@ -5676,6 +5740,7 @@ mod tests {
             cwd: None,
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let obj = serde_json::to_value(&none_page).unwrap();
@@ -5692,6 +5757,7 @@ mod tests {
             cwd: Some("/w".to_string()),
             older_before: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let v = serde_json::to_value(&some_page).unwrap();

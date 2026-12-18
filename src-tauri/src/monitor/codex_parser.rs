@@ -55,7 +55,7 @@ struct CodexEntry {
 ///
 /// **新增工具名必须带实测证据**——误判会把正常运行判成红灯（假红），比漏判更伤害
 /// 看板可信度。
-const USER_INPUT_TOOL_NAMES: &[&str] = &["request_user_input"];
+pub(crate) const USER_INPUT_TOOL_NAMES: &[&str] = &["request_user_input"];
 
 /// arguments 形态加强判据（丁T1；复评 F-4 收窄到批次丙 T3 同口径）：
 /// 顶层 `questions[]` **非空**，且**每个元素**含 `question`（字符串）+ `options[]`
@@ -72,7 +72,7 @@ const USER_INPUT_TOOL_NAMES: &[&str] = &["request_user_input"];
 /// 判据依据（F-4 复核数字）：2026-09-21 全库扫描（203 个 rollout 文件）15783 次
 /// function_call 中，本口径命中 23 次且全是 `request_user_input`——**名字外 0 碰撞、
 /// 形态外 0 碰撞**；若后续出现碰撞，收窄点为「名字 ∧ 形态」。
-fn arguments_have_questions_shape(arguments: &str) -> bool {
+pub(crate) fn arguments_have_questions_shape(arguments: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return false;
     };

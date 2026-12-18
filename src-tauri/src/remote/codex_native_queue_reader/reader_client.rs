@@ -1855,6 +1855,7 @@ mod tests {
                 },
             ],
             truncated: false,
+            pending_cards: Vec::new(),
         };
         assert!(matches!(
             cross_validate_response(&call, &ReaderSuccess::ReadMessagesA(page.clone())),

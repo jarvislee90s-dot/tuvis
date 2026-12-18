@@ -5558,6 +5558,7 @@ mod tests {
                     older_before: None,
                     dsh_model_summary: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                 })
             },
         )
@@ -6789,6 +6790,7 @@ mod tests {
                         older_before: None,
                         dsh_model_summary: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                     })
                 },
             ) as Box<crate::remote::content::MessageSourceFn>
@@ -6847,6 +6849,7 @@ mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         st.confirm_source = Box::new(|_, _, _| Err("CONTENT_READ_FAILED: 读失败".to_string()));
@@ -6894,6 +6897,7 @@ mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         st.store.with(|c| enq(c, "s-floor", "new body"));
@@ -6936,6 +6940,7 @@ mod tests {
                     older_before: None,
                     dsh_model_summary: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                 })
             } else {
                 Err("CONTENT_CODEX_PIN_CHANGED".into())
@@ -7008,6 +7013,7 @@ mod tests {
             older_before: None,
             dsh_model_summary: None,
             codex_saved_source: None,
+            pending_cards: Vec::new(),
         }
     }
 
@@ -7120,6 +7126,7 @@ mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         st.store.with(|c| enq(c, "s-51", "body 0"));
@@ -7165,6 +7172,7 @@ mod tests {
                 older_before: None,
                 dsh_model_summary: None,
                 codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         st.store.with(|c| enq(c, "s-samefloor", "same body"));
@@ -7233,6 +7241,7 @@ mod tests {
                     older_before: None,
                     dsh_model_summary: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                 })
             });
             st.store.with(|c| enq(c, "s-floornone", "body"));
@@ -7277,6 +7286,7 @@ mod tests {
                         older_before: None,
                         dsh_model_summary: None,
                         codex_saved_source: None,
+                        pending_cards: Vec::new(),
                     })
                 },
             ) as Box<crate::remote::content::MessageSourceFn>

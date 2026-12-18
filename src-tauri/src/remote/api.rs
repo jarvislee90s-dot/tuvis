@@ -2551,6 +2551,7 @@ pub async fn session_subagent_messages(
                     cwd: None,
                     older_before: None,
                     codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 },
                 false,

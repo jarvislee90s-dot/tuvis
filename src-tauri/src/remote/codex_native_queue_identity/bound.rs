@@ -1116,6 +1116,7 @@ fn read_thread_items(
     Ok(protocol::MessagesPage {
         messages,
         truncated: false,
+        pending_cards: Vec::new(),
     })
 }
 
@@ -1163,7 +1164,26 @@ fn project_thread_item(
                 .and_then(|text| text.as_str())
                 .unwrap_or_default();
             if !text.trim().is_empty() {
-                push_text("assistant", "assistant", text.to_string(), false);
+                if let Some((preamble, plan)) = crate::remote::content::split_proposed_plan(text) {
+                    if !preamble.is_empty() {
+                        push_text("assistant", "assistant", preamble, false);
+                    }
+                    push_text("assistant", "plan", plan, false);
+                } else {
+                    push_text("assistant", "assistant", text.to_string(), false);
+                }
+            }
+        }
+        "plan" => {
+            let text = value
+                .get("text")
+                .and_then(|text| text.as_str())
+                .or_else(|| value.get("plan").and_then(|plan| plan.as_str()))
+                .map(String::from)
+                .unwrap_or_else(|| join_text_parts(value.get("content")));
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                push_text("assistant", "plan", trimmed.to_string(), false);
             }
         }
         "commandExecution" => {
@@ -1243,7 +1263,7 @@ fn project_thread_item(
                 });
             }
         }
-        // imageView / plan / 未知类型 → 跳过（与既有正式读同口径）。
+        // imageView / 未知类型 → 跳过（与既有正式读同口径）。
         _ => {}
     }
 }
@@ -1763,7 +1783,7 @@ impl<'a> Session<'a> {
         self.history_conn = Some((conn, proof));
         self.configure_history(busy_remaining)?;
         self.observer.reached(ReaderPoint::AfterSqliteOpen)?;
-        let messages = {
+        let mut messages = {
             let conn = self
                 .history_conn
                 .as_ref()
@@ -1771,6 +1791,9 @@ impl<'a> Session<'a> {
                 .ok_or_else(|| binding_mismatch(ReaderStage::History))?;
             read_thread_items(conn, self.scope.thread_id, limit, &mut *self.diag)?
         };
+        if let Some(rollout) = self.rollout.as_mut() {
+            messages.pending_cards = scan_pending_cards_from_rollout(&mut rollout.pin.handle);
+        }
         Ok(protocol::ReaderSuccess::ReadMessagesA(messages))
     }
 
@@ -2186,4 +2209,349 @@ mod tests {
         assert_eq!(out[1].role, "assistant");
         assert_eq!(out[1].kind, "assistant");
     }
+
+    #[test]
+    fn project_thread_item_promotes_proposed_plan_and_plan_item() {
+        let mut out = Vec::new();
+        project_thread_item(
+            &mut out,
+            Some("turn-2"),
+            "agentMessage",
+            r#"{"text":"先说一句。\n<proposed_plan>\n# Plan\n- Step 1\n</proposed_plan>"}"#,
+            Some(1_700_000_002_000),
+        );
+        project_thread_item(
+            &mut out,
+            Some("turn-3"),
+            "plan",
+            r##"{"text":"# Direct Plan\n- Do X"}"##,
+            Some(1_700_000_003_000),
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].kind, "assistant");
+        assert_eq!(out[0].content, "先说一句。");
+        assert_eq!(out[1].kind, "plan");
+        assert_eq!(out[1].content, "# Plan\n- Step 1");
+        assert_eq!(out[2].kind, "plan");
+        assert_eq!(out[2].content, "# Direct Plan\n- Do X");
+    }
+
+    #[test]
+    fn scan_pending_cards_detects_unpaired_question_and_respects_output_and_abort() {
+        let lines = [
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c1","arguments":"{\"questions\":[{\"question\":\"Which option?\",\"options\":[{\"label\":\"Alpha\",\"description\":\"first\"},{\"label\":\"Beta\"}]}]}"}}"#,
+        ];
+        let cards = super::scan_pending_cards_from_tail(&lines.join("\n"));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "c1");
+        assert_eq!(cards[0].source, "rollout_readonly");
+        assert_eq!(cards[0].kind, super::protocol::PendingCardKind::Question);
+        assert_eq!(cards[0].prompt, "Which option?");
+        assert_eq!(cards[0].options.len(), 2);
+        assert_eq!(cards[0].options[0].label, "Alpha");
+
+        // 配对 output 后不再产出卡片
+        let paired = [
+            lines[0],
+            lines[1],
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Alpha"}}"#,
+        ];
+        assert!(super::scan_pending_cards_from_tail(&paired.join("\n")).is_empty());
+
+        // 回合中止后不再残留待决卡片
+        let aborted = [
+            lines[0],
+            lines[1],
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
+        ];
+        assert!(super::scan_pending_cards_from_tail(&aborted.join("\n")).is_empty());
+    }
+
+    #[test]
+    fn scan_pending_cards_detects_plan_and_approval_notice() {
+        let plan_lines = [
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<proposed_plan>\n# Ship\n1. Test\n</proposed_plan>"}]}}"#,
+        ];
+        let plan_cards = super::scan_pending_cards_from_tail(&plan_lines.join("\n"));
+        assert_eq!(plan_cards.len(), 1);
+        assert_eq!(plan_cards[0].kind, super::protocol::PendingCardKind::Plan);
+        assert_eq!(plan_cards[0].prompt, "# Ship\n1. Test");
+
+        let approval_lines = [
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"exec_approval_request","call_id":"ap1","command":"rm -rf tmp"}}"#,
+        ];
+        let approval_cards = super::scan_pending_cards_from_tail(&approval_lines.join("\n"));
+        assert_eq!(approval_cards.len(), 1);
+        assert_eq!(
+            approval_cards[0].kind,
+            super::protocol::PendingCardKind::ApprovalNotice
+        );
+        assert_eq!(approval_cards[0].id, "ap1");
+        assert_eq!(approval_cards[0].prompt, "rm -rf tmp");
+    }
+}
+
+/// 扫描 rollout 尾部最大字节数（只读，不影响正式历史读）。
+const PENDING_CARD_TAIL_MAX_BYTES: u64 = 512 * 1024;
+
+/// 从已绑定 rollout 句柄尾部只读扫描待决卡片快照（任务 11-A）。
+/// 任何 I/O 失败都静默降级为空列表，不阻塞 `ReadMessagesA` 正文读取。
+fn scan_pending_cards_from_rollout(file: &mut std::fs::File) -> Vec<protocol::PendingCardSnapshot> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(PENDING_CARD_TAIL_MAX_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(PENDING_CARD_TAIL_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let tail = if start > 0 {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &text
+    };
+    scan_pending_cards_from_tail(tail)
+}
+
+/// 从 rollout 尾部 JSONL 文本只读提取待决卡片（复用 `codex_parser` 口径）。
+fn scan_pending_cards_from_tail(tail: &str) -> Vec<protocol::PendingCardSnapshot> {
+    use crate::monitor::app_status::unpaired_user_input_call_ids;
+    use crate::monitor::codex_parser::{
+        arguments_have_questions_shape, CODEX_TURN_ABORTED_MARKER, USER_INPUT_TOOL_NAMES,
+    };
+
+    struct CallRecord {
+        call_id: String,
+        prompt: String,
+        options: Vec<protocol::PendingCardOption>,
+        allows_free_input: bool,
+    }
+
+    let mut calls: Vec<CallRecord> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut pending_plan: Option<protocol::PendingCardSnapshot> = None;
+    let mut pending_approval: Option<protocol::PendingCardSnapshot> = None;
+    let mut turn_idx: u64 = 0;
+
+    for raw in tail.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+        let Some(payload) = entry.get("payload") else {
+            continue;
+        };
+        let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+
+        match entry_type {
+            "event_msg" => match payload_type {
+                "task_started" => {
+                    turn_idx += 1;
+                    pending_plan = None;
+                    pending_approval = None;
+                }
+                "task_complete" | "turn_aborted" => {
+                    calls.clear();
+                    outputs.clear();
+                    pending_plan = None;
+                    pending_approval = None;
+                }
+                "exec_approval_request" | "request_approval" | "apply_patch_approval_request" => {
+                    let id = payload
+                        .get("call_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("approval-pending")
+                        .to_string();
+                    let prompt = payload
+                        .get("command")
+                        .or_else(|| payload.get("reason"))
+                        .or_else(|| payload.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Command approval requested")
+                        .to_string();
+                    pending_approval = Some(protocol::PendingCardSnapshot {
+                        id,
+                        source: "rollout_readonly".to_string(),
+                        kind: protocol::PendingCardKind::ApprovalNotice,
+                        prompt,
+                        options: Vec::new(),
+                        allows_free_input: false,
+                    });
+                }
+                _ => {}
+            },
+            "response_item" => match payload_type {
+                "function_call" => {
+                    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args_str = payload.get("arguments").and_then(|v| v.as_str()).unwrap_or_default();
+                    let by_name = USER_INPUT_TOOL_NAMES.contains(&name);
+                    let by_shape = arguments_have_questions_shape(args_str);
+                    if !(by_name || by_shape) {
+                        continue;
+                    }
+                    let Some(call_id) = payload.get("call_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let (prompt, options, allows_free_input) = parse_question_card_fields(args_str);
+                    calls.push(CallRecord {
+                        call_id: call_id.to_string(),
+                        prompt,
+                        options,
+                        allows_free_input,
+                    });
+                }
+                "function_call_output" => {
+                    if let Some(call_id) = payload.get("call_id").and_then(|v| v.as_str()) {
+                        outputs.push(call_id.to_string());
+                        if pending_approval
+                            .as_ref()
+                            .is_some_and(|card| card.id == call_id)
+                        {
+                            pending_approval = None;
+                        }
+                    }
+                }
+                "message" => {
+                    let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or_default();
+                    let text = extract_response_message_text(payload);
+                    if role == "user" {
+                        if text.starts_with(CODEX_TURN_ABORTED_MARKER) {
+                            calls.clear();
+                            outputs.clear();
+                            pending_plan = None;
+                            pending_approval = None;
+                        } else if !text.trim().is_empty() {
+                            pending_plan = None;
+                        }
+                    } else if role == "assistant" {
+                        if let Some((_preamble, plan)) =
+                            crate::remote::content::split_proposed_plan(&text)
+                        {
+                            pending_plan = Some(protocol::PendingCardSnapshot {
+                                id: format!("plan-{}", turn_idx),
+                                source: "rollout_readonly".to_string(),
+                                kind: protocol::PendingCardKind::Plan,
+                                prompt: plan,
+                                options: Vec::new(),
+                                allows_free_input: true,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let unpaired: std::collections::HashSet<String> = {
+        let call_refs: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
+        let output_refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        unpaired_user_input_call_ids(&call_refs, &output_refs)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    for call in calls {
+        if unpaired.contains(&call.call_id) {
+            out.push(protocol::PendingCardSnapshot {
+                id: call.call_id,
+                source: "rollout_readonly".to_string(),
+                kind: protocol::PendingCardKind::Question,
+                prompt: call.prompt,
+                options: call.options,
+                allows_free_input: call.allows_free_input,
+            });
+        }
+    }
+    if let Some(approval) = pending_approval {
+        out.push(approval);
+    }
+    if let Some(plan) = pending_plan {
+        out.push(plan);
+    }
+    out
+}
+
+fn parse_question_card_fields(
+    args_str: &str,
+) -> (String, Vec<protocol::PendingCardOption>, bool) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_str) else {
+        return (String::new(), Vec::new(), true);
+    };
+    let Some(first) = v
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return (String::new(), Vec::new(), true);
+    };
+    let prompt = first
+        .get("question")
+        .and_then(|q| q.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let options = first
+        .get("options")
+        .and_then(|o| o.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let label = item.get("label")?.as_str()?.to_string();
+                    let description = item
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .map(String::from);
+                    Some(protocol::PendingCardOption { label, description })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let allows_free_input = first
+        .get("allowFreeInput")
+        .or_else(|| first.get("allow_free_input"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    (prompt, options, allows_free_input)
+}
+
+fn extract_response_message_text(payload: &serde_json::Value) -> String {
+    let Some(content) = payload.get("content") else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    String::new()
 }
