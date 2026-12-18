@@ -30,7 +30,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::database::dao::codex_actions::clear_write_claim_conn;
 // 冻结入口只服务 Windows 官方 App 原生队列（票据封印/写权占用均为 Windows
 // 专用）；通用账本与恢复（结案/阶段推进/读回/重启收敛）不依赖这些导入。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::database::dao::codex_actions::{
     claim_write_right_conn, get_row, native_queue_thread_barrier_conn,
     read_native_queue_ticket_conn, seal_native_queue_ticket_if_write_right_intact_expired_in_tx,
@@ -57,7 +57,7 @@ pub(crate) const NQ_INTERRUPTED_IN_FLIGHT: &str = "nq_interrupted_in_flight";
 ///
 /// 真 reader 复核（`VerifyWatermarkA{FreezeGate1}`）已在事务外跑完；本结构只承载
 /// 事务内受限校验所需的最小事实：结论是否成立、绑定身份与时效。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 pub(crate) struct WatermarkPrecheck<'a> {
     /// 预检是否通过（未通过 ⇒ 事务内直接按 `WatermarkChanged` 回滚）。
@@ -76,7 +76,7 @@ pub(crate) struct WatermarkPrecheck<'a> {
 }
 
 /// 进程内单调时钟毫秒（只用于度量「距上次复核过了多久」）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn monotonic_ms() -> u64 {
     use std::sync::OnceLock;
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
@@ -87,7 +87,7 @@ pub(crate) fn monotonic_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl WatermarkPrecheck<'_> {
     /// 事务内受限校验：结论成立 + 未超过陈旧窗口（单调时钟，不受业务时钟影响）。
     pub(crate) fn is_still_valid(&self) -> bool {
@@ -104,7 +104,7 @@ impl WatermarkPrecheck<'_> {
 }
 
 /// 仅 Windows 官方 App 原生队列投递使用（`deliver_native_queue` 的 Windows 分支）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct NativeQueueFreezeRequest<'a> {
     pub action_id: &'a str,
     pub device_id: &'a str,
@@ -150,7 +150,7 @@ pub(crate) struct NativeQueueFreezeRequest<'a> {
 }
 
 /// 冻结成功后的两行持久事实（一次性返回，调用方无需再查）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) struct NativeQueueFrozenAction {
     pub row: ActionRow,
@@ -160,7 +160,7 @@ pub(crate) struct NativeQueueFrozenAction {
 /// [`freeze_native_queue_action_conn`] 的结论。
 ///
 /// 除 [`Self::Frozen`] 外，所有分支都不留下任何写入（事务回滚）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) enum NativeQueueFreezeOutcome {
     /// 两行已同事务提交，线性化点已越过（此后只允许唯一一次 CLI 与结案）。
@@ -205,7 +205,7 @@ pub(crate) enum NativeQueueFreezeOutcome {
 ///    compat_outstanding=1, queued_text=NULL)`；
 /// 8. `codex_native_queue_actions(phase='about_to_spawn', might_have_submitted=1,
 ///    watermark_json=...)`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn freeze_native_queue_action_conn(
     conn: &Connection,
     req: &NativeQueueFreezeRequest<'_>,
@@ -422,7 +422,7 @@ pub(crate) fn freeze_native_queue_action_conn(
 }
 
 /// 将普通原生队列中的本地 `queued` 条目原子升级为 `reserved` + `about_to_spawn`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn freeze_claimed_local_native_queue_action_conn(
     conn: &Connection,
     req: &NativeQueueFreezeRequest<'_>,
@@ -541,7 +541,7 @@ fn run_test_slow_rollout_hook() {
 }
 
 /// 插入一条 `codex_native_queue_actions` 行（只允许在冻结事务内调用）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn insert_native_queue_action_in_tx(
     tx: &rusqlite::Transaction<'_>,
     facts: &NativeQueueActionFacts,

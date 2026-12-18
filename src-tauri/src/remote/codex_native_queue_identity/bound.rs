@@ -158,11 +158,21 @@ mod d1 {
     //! CANTOPEN；基线 `Absent` 直接 deny。故本适配层无需再清 CREATE，也不会因
     //! `sqlite3WalOpen` 的 `READWRITE|CREATE|WAL` 创建空 WAL。
 
+    #[cfg(windows)]
     use super::super::windows_sqlite::{
         pin_directory_chain as raw_pin_directory_chain, pin_existing as raw_pin_existing,
         probe_absence as raw_probe_absence, SidecarBaseline,
     };
+    #[cfg(windows)]
     pub(super) use super::super::windows_sqlite::{AbsenceProbe, GuardProof, PinnedFile};
+
+    #[cfg(target_os = "macos")]
+    use super::super::posix_sqlite::{
+        pin_directory_chain as raw_pin_directory_chain, pin_existing as raw_pin_existing,
+        probe_absence as raw_probe_absence, SidecarBaseline,
+    };
+    #[cfg(target_os = "macos")]
+    pub(super) use super::super::posix_sqlite::{AbsenceProbe, GuardProof, PinnedFile};
 
     use std::path::Path;
 
@@ -195,11 +205,23 @@ mod d1 {
     pub(super) const MAX_SIDECAR_SUFFIX_BYTES: usize = 8;
 
     /// 复制一个已 pin 句柄（同一对象的新句柄），交给守门层独立持有。
+    #[cfg(windows)]
     fn clone_pinned(pin: &PinnedFile) -> std::io::Result<PinnedFile> {
         Ok(PinnedFile {
             handle: pin.handle.try_clone()?,
             file_id: pin.file_id,
             final_path: pin.final_path.clone(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_pinned(pin: &PinnedFile) -> std::io::Result<PinnedFile> {
+        Ok(PinnedFile {
+            handle: pin.handle.try_clone()?,
+            file_id: pin.file_id,
+            final_path: pin.final_path.clone(),
+            size: pin.size,
+            birthtime_ns: pin.birthtime_ns,
         })
     }
 
@@ -330,6 +352,7 @@ fn map_sql_error(error: &rusqlite::Error, stage: ReaderStage) -> ReaderError {
 // ============================================================
 
 /// 目录自身的 Win32 身份（`.codex` 根的 `root_id`）。
+#[cfg(windows)]
 fn dir_identity(path: &Path) -> Result<OsFileId, ReaderError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -362,6 +385,39 @@ fn dir_identity(path: &Path) -> Result<OsFileId, ReaderError> {
     Ok((volume, index))
 }
 
+/// 目录自身的 POSIX 身份（`.codex` 根的 `root_id`）。
+#[cfg(target_os = "macos")]
+fn dir_identity(path: &Path) -> Result<OsFileId, ReaderError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    super::posix_sqlite::reject_symlink_components(path).map_err(|_| reparse_or_cross_root())?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_roots())?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(invalid_roots());
+    }
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    unsafe { libc::close(fd) };
+    if rc != 0 {
+        return Err(invalid_roots());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(reparse_or_cross_root());
+    }
+    let volume = u64::from(st.st_dev as u32);
+    let index = st.st_ino as u64;
+    if volume == 0 || index == 0 {
+        return Err(invalid_roots());
+    }
+    Ok((volume, index))
+}
+
 /// 同句柄文件戳（身份/创建代际/长度）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiteStamp {
@@ -370,6 +426,7 @@ struct LiteStamp {
     len: u64,
 }
 
+#[cfg(windows)]
 fn file_stamp_lite(file: &File) -> Result<LiteStamp, ReaderError> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -392,6 +449,33 @@ fn file_stamp_lite(file: &File) -> Result<LiteStamp, ReaderError> {
     }
     Ok(LiteStamp {
         id: (u64::from(info.dwVolumeSerialNumber), index),
+        created,
+        len,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn file_stamp_lite(file: &File) -> Result<LiteStamp, ReaderError> {
+    use std::os::unix::io::AsRawFd;
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(read_unavailable(ReaderStage::Rollout));
+    }
+    let volume = u64::from(st.st_dev as u32);
+    let index = st.st_ino as u64;
+    let len = st.st_size.max(0) as u64;
+    let created = if st.st_birthtime >= 0 {
+        (st.st_birthtime as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(st.st_birthtime_nsec.max(0) as u64)
+    } else {
+        0
+    };
+    if volume == 0 || index == 0 || created == 0 {
+        return Err(read_unavailable(ReaderStage::Rollout));
+    }
+    Ok(LiteStamp {
+        id: (volume, index),
         created,
         len,
     })

@@ -5,18 +5,18 @@
 //! - 打开正文或执行投递前复核无重解析点、无跨根、无来源漂移；
 //! - 生产运行态必须由 `candidate_guard::NativeQueueStartupPermit` 一次性建立。
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::OnceLock;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::candidate_guard::NativeQueueStartupPermit;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::monitor::codex_thread_parser::{is_codex_app_thread_source, CodexThreadRoots};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::remote::content::{CodexAppFormalReadError, MessagesPage};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::session::{AgentType, ProcessForm, Session, SessionStatus, SessionsResponse};
 
 // R5-0 探针模块 + 生产 D1 守门原语：只在 Windows debug 的候选/读者特性构建
@@ -33,15 +33,31 @@ use crate::session::{AgentType, ProcessForm, Session, SessionStatus, SessionsRes
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 mod windows_sqlite;
 
-// 隔离读者的绑定内核（七操作的子进程内实现）。模块门与
-// `remote::codex_native_queue_reader` 完全一致：普通 Windows 构建不编译。
 #[cfg(all(
-    windows,
+    target_os = "macos",
+    debug_assertions,
+    any(
+        test,
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
+    )
+))]
+mod posix_sqlite;
+
+// 隔离读者的绑定内核（七操作的子进程内实现）。模块门与
+// `remote::codex_native_queue_reader` 完全一致。
+#[cfg(all(
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         test,
@@ -50,7 +66,9 @@ mod windows_sqlite;
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 mod bound;
@@ -67,14 +85,30 @@ mod bound;
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 pub(crate) use windows_sqlite::open_readonly_guarded_existing;
 
+#[cfg(all(
+    target_os = "macos",
+    debug_assertions,
+    any(
+        test,
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
+    )
+))]
+pub(crate) use posix_sqlite::open_readonly_guarded_existing;
+
 /// 读者宿主唯一可见的七操作入口（绑定内核）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         test,
@@ -83,7 +117,9 @@ pub(crate) use windows_sqlite::open_readonly_guarded_existing;
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 pub(super) use bound::{
@@ -110,7 +146,7 @@ pub(super) use bound::{
 /// 纪律：**裸 raw 测试帮助函数不得从故意破坏的帧反推许可**——启动范围只来自
 /// 父端注入的本次私有环境白名单；测试夹具走既有测试缝（显式配置对应范围）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         test,
@@ -119,7 +155,9 @@ pub(super) use bound::{
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 pub(super) fn execute_reader_operation(
@@ -134,9 +172,6 @@ pub(super) fn execute_reader_operation(
     use crate::remote::codex_native_queue_reader::protocol::{
         ReaderArgs, ReaderError, ReaderErrorCode, ReaderStage,
     };
-    // 启动范围来自本次子进程的私有环境白名单（父端注入，父端环境不继承）。
-    // fail-closed：范围缺失/任一字段残缺或非法（StartupScope::new 校验失败）都
-    // 不得进入绑定内核——没有可信的已批准 A，请求帧自带的 A/roots 不算授权。
     let Some(startup) = startup_scope_from_env() else {
         return Err(ReaderError::new(
             ReaderErrorCode::InvalidThread,
@@ -152,7 +187,7 @@ pub(super) fn execute_reader_operation(
         ReaderArgs::VerifyWatermarkA(args) => &args.expected.roots,
         ReaderArgs::ReadAppendEvidenceA(args) => &args.expected.roots,
     };
-    crate::remote::codex_native_queue_reader::windows_process::check_startup_scope(
+    crate::remote::codex_native_queue_reader::process::check_startup_scope(
         &startup,
         scope.thread_id,
         roots,
@@ -162,7 +197,7 @@ pub(super) fn execute_reader_operation(
 
 /// 从本次子进程的私有环境白名单读取启动范围（缺席 = 未注入）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         test,
@@ -171,12 +206,14 @@ pub(super) fn execute_reader_operation(
         feature = "native-queue-e2e",
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev"
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev"
     )
 ))]
 fn startup_scope_from_env(
-) -> Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope> {
-    use crate::remote::codex_native_queue_reader::windows_process::{
+) -> Option<crate::remote::codex_native_queue_reader::process::StartupScope> {
+    use crate::remote::codex_native_queue_reader::process::{
         StartupScope, APPROVED_CODEX_HOME_ENV, APPROVED_DATA_ROOT_ENV, APPROVED_THREAD_ENV,
     };
     let thread_id = std::env::var(APPROVED_THREAD_ENV).ok();
@@ -200,10 +237,10 @@ fn startup_scope_from_env(
     from_env
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type FileId = (u64, u64);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NqLocatorError {
     DataRootNotIsolated,
@@ -215,7 +252,7 @@ pub(crate) enum NqLocatorError {
     Drifted,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NqLocatorError {
     pub(crate) fn reason_code(self) -> &'static str {
         match self {
@@ -251,7 +288,7 @@ impl NqLocatorError {
 /// 设计 §6「拒绝投影」：底层 `ReaderClientError::ReaderRejected(code,stage)`、
 /// 父端协议/预算/关闭错误都保留到决策边界；本类型只做**语义归类**，不抹掉
 /// 内部 op/code/stage（`ReaderError` 原文保留在 [`NqReaderError::Rejected`]）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NqReaderError {
     /// reader 返回了合法业务拒绝帧（保留精确 code/stage）。
@@ -262,7 +299,7 @@ pub(crate) enum NqReaderError {
     NotEstablished,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NqReaderError {
     /// 读者拒绝的语义分类 → 既有 `NqLocatorError`（对外 reason 由此派生）。
     ///
@@ -310,7 +347,7 @@ impl NqReaderError {
 ///
 /// 只有 [`NqBusy::Idle`] 可放行；`Busy` 与 `NoEvidence`/不可证都不放行，且
 /// **不可证绝不洗成空闲**。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NqBusy {
     Busy,
@@ -319,7 +356,7 @@ pub(crate) enum NqBusy {
     NoEvidence,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NqBusy {
     /// 投影到既有 `thread_idle` 字段（语义：`Some(true)` 实为**正在运行**）。
     pub(crate) fn as_thread_idle(self) -> Option<bool> {
@@ -331,7 +368,7 @@ impl NqBusy {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) struct NativeQueueAppThreadLocator {
     pub data_root: PathBuf,
@@ -351,14 +388,14 @@ pub(crate) struct NativeQueueAppThreadLocator {
     pub session_meta_source: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) struct NativeQueueRuntime {
     pub locator: NativeQueueAppThreadLocator,
     pub test_only: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static NQ_RUNTIME: OnceLock<NativeQueueRuntime> = OnceLock::new();
 
 // 测试专属「实际打开过哪些文件」账本：定位器复核与正式读链的每次真实
@@ -577,7 +614,7 @@ static TEST_NQ_RUNTIME: std::sync::Mutex<Option<NativeQueueRuntime>> = std::sync
 ///
 /// 只在 `resolve_via_reader` 成功后写入；**只读不写**（每次调用都重新绑定）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -586,6 +623,8 @@ static TEST_NQ_RUNTIME: std::sync::Mutex<Option<NativeQueueRuntime>> = std::sync
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -595,7 +634,7 @@ static READER_EXPECTED: std::sync::OnceLock<
 
 /// 测试构建专用的 `Expected` 覆盖（供夹具注入脚本读者结果）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -604,6 +643,8 @@ static READER_EXPECTED: std::sync::OnceLock<
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -632,7 +673,7 @@ static TEST_READER_EXPECTED: std::sync::Mutex<
     )
 ))]
 static STARTUP_SCOPE: std::sync::OnceLock<
-    std::sync::Mutex<Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>>,
+    std::sync::Mutex<Option<crate::remote::codex_native_queue_reader::process::StartupScope>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(all(
@@ -649,7 +690,7 @@ static STARTUP_SCOPE: std::sync::OnceLock<
     )
 ))]
 fn startup_scope_slot(
-) -> &'static std::sync::Mutex<Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>>
+) -> &'static std::sync::Mutex<Option<crate::remote::codex_native_queue_reader::process::StartupScope>>
 {
     STARTUP_SCOPE.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -677,9 +718,9 @@ pub(crate) fn startup_scope_for_approved_paths(
     thread_id: &str,
     data_root: &std::path::Path,
     codex_home: &std::path::Path,
-) -> Result<crate::remote::codex_native_queue_reader::windows_process::StartupScope, NqLocatorError> {
+) -> Result<crate::remote::codex_native_queue_reader::process::StartupScope, NqLocatorError> {
     use crate::remote::codex_native_queue_reader::{
-        protocol::is_lower_uuid, windows_process::StartupScope,
+        protocol::is_lower_uuid, process::StartupScope,
     };
     if !is_lower_uuid(thread_id) {
         return Err(NqLocatorError::ThreadInvalid);
@@ -709,7 +750,7 @@ pub(crate) fn startup_scope_for_approved_paths(
     )
 ))]
 pub(crate) fn set_startup_scope(
-    scope: crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    scope: crate::remote::codex_native_queue_reader::process::StartupScope,
 ) {
     *startup_scope_slot()
         .lock()
@@ -731,7 +772,7 @@ pub(crate) fn set_startup_scope(
     )
 ))]
 fn startup_scope(
-) -> Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope> {
+) -> Option<crate::remote::codex_native_queue_reader::process::StartupScope> {
     startup_scope_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -753,7 +794,7 @@ fn startup_scope(
     )
 ))]
 pub(crate) fn install_test_startup_scope(
-    scope: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    scope: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
 ) {
     *startup_scope_slot()
         .lock()
@@ -761,7 +802,7 @@ pub(crate) fn install_test_startup_scope(
 }
 
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -770,6 +811,8 @@ pub(crate) fn install_test_startup_scope(
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -918,7 +961,7 @@ pub(crate) fn establish(
         .map_err(|_| "native_queue_runtime_already_established")
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn established() -> Option<NativeQueueRuntime> {
     #[cfg(test)]
     if let Some(rt) = TEST_NQ_RUNTIME
@@ -1213,6 +1256,12 @@ fn reject_reparse_components(original: &Path) -> Result<(), NqLocatorError> {
 ///
 /// 只用于**比较**索引指针与绑定路径，不做任何文件系统访问——打开候选对象前
 /// 必须先用它判定指针是否仍是启动时绑定的那一条。
+#[cfg(target_os = "macos")]
+fn reject_reparse_components(original: &Path) -> Result<(), NqLocatorError> {
+    posix_sqlite::reject_symlink_components(original)
+        .map_err(|_| NqLocatorError::ReparseOrCrossRoot)
+}
+
 #[cfg(windows)]
 fn normalize_windows_path_text(value: &str) -> String {
     let mut text = value.trim().replace('/', "\\");
@@ -1233,8 +1282,13 @@ fn normalize_windows_path_text(value: &str) -> String {
     text.to_lowercase()
 }
 
+#[cfg(target_os = "macos")]
+fn normalize_windows_path_text(value: &str) -> String {
+    crate::remote::codex_native_queue_reader::process::normalize_scope_path_text(value)
+}
+
 /// 索引 `rollout_path` 原始串是否仍指向启动时绑定的 rollout（纯文本比较）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn same_bound_path_text(raw: &str, bound: &Path) -> bool {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -1276,7 +1330,7 @@ fn path_is_reparse_point(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NativeQueueAppThreadLocator {
     /// 解析并证明批准线程 A 的完整身份（资料根 + `.codex` 根 + 索引 + rollout 首行 + 句柄身份）。
     pub(crate) fn resolve(thread_id: &str) -> Result<Self, NqLocatorError> {
@@ -1626,7 +1680,7 @@ fn run_reader_typed_with_scope(
     >,
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
 ) -> Result<
     crate::remote::codex_native_queue_reader::protocol::ReaderSuccess,
     NqReaderError,
@@ -1675,7 +1729,7 @@ fn run_reader_typed_with_scope(
 /// 只能在**当前线程**调用（即调用方已经在受控阻塞边界内）。若调用方需要把
 /// 读者调用移入 `spawn_blocking`，必须改用
 /// [`run_reader_typed_with`] 并**先捕获**端口 `Arc`（注入缝是线程局部的）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_reader_typed(
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
@@ -1694,14 +1748,14 @@ fn run_reader_typed(
 ///
 /// 纪律（设计 §1）：注入缝是**线程局部**的——把读者调用移入 `spawn_blocking`
 /// 后会落到另一个线程，线程局部缝**不可见**。调用方必须在移入前捕获本 `Arc`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn capture_reader_port() -> Option<
     std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
 > {
     crate::remote::codex_native_queue_reader::reader_client::capture_reader_client()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NativeQueueAppThreadLocator {
     /// 启动时解析并证明批准线程 A（`ResolveApprovedA`）。
     ///
@@ -1765,7 +1819,7 @@ impl NativeQueueAppThreadLocator {
             >,
         >,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<
         (
@@ -2004,7 +2058,7 @@ impl NativeQueueAppThreadLocator {
             >,
         >,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<(), NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
@@ -2057,7 +2111,7 @@ impl NativeQueueAppThreadLocator {
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         limit: usize,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<MessagesPage, NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
@@ -2111,7 +2165,7 @@ impl NativeQueueAppThreadLocator {
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
         >,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<NqBusy, NqReaderError> {
         let expected = self.reader_expected()?;
@@ -2126,7 +2180,7 @@ impl NativeQueueAppThreadLocator {
         >,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<NqBusy, NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::{BusyBasis, BusyState, ReaderSuccess};
@@ -2184,7 +2238,7 @@ impl NativeQueueAppThreadLocator {
         >,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<crate::remote::codex_native_queue_reader::protocol::Watermark, NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
@@ -2247,7 +2301,7 @@ impl NativeQueueAppThreadLocator {
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         gate: crate::remote::codex_native_queue_reader::reader_client::WatermarkGate,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<(), NqReaderError> {
         // 端口取自本线程（同步调用方所在线程）。
@@ -2271,7 +2325,7 @@ impl NativeQueueAppThreadLocator {
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         gate: crate::remote::codex_native_queue_reader::reader_client::WatermarkGate,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
         client: &std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
@@ -2338,7 +2392,7 @@ impl NativeQueueAppThreadLocator {
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         stored_user_end: Option<u64>,
         startup: Option<
-            crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+            crate::remote::codex_native_queue_reader::process::StartupScope,
         >,
     ) -> Result<
         crate::remote::codex_native_queue_reader::protocol::AppendEvidence,

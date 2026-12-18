@@ -44,10 +44,10 @@
 use rusqlite::Connection;
 
 use crate::database::dao::codex_actions::ActionRow;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::database::dao::codex_actions::{get_row, queue_pause_conn};
 use crate::database::dao::codex_native_queue::recover_interrupted_native_queue_conn;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::database::dao::codex_native_queue::{
     advance_native_queue_phase_conn, freeze_claimed_local_native_queue_action_conn,
     freeze_native_queue_action_conn,
@@ -56,9 +56,9 @@ use crate::database::dao::codex_native_queue::{
     NativeQueueFreezeOutcome, NativeQueueFreezeRequest, NativeQueuePhaseEvidence,
     NativeQueueSettleFacts,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::database::dao::codex_native_queue::WatermarkPrecheck;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue::{
     candidate_enabled, candidate_scope, dual_candidate_conflict, evaluate_native_queue_admission,
     ticket_digest, NativeQueueAdmission, NativeQueueCliExecutor, NativeQueueCliOutcome,
@@ -72,20 +72,20 @@ use crate::services::codex_formal_history::FormalWatermark;
 
 // Task 2（设计 §1/§3）：父端与隔离读者的窄 DTO 转换与 typed 调用面。
 // 父端**只**造 `ReaderCall`、核 `ReaderSuccess` 变体；不实现 SQL、不持有句柄。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue_identity::{NqReaderError, NativeQueueAppThreadLocator};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue_reader::protocol::{
     AppendEvidence, FileId, Nullable, Watermark,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue_reader::reader_client::WatermarkGate;
 
 #[cfg(any(all(test, windows), all(windows, feature = "native-queue-e2e")))]
 use std::path::PathBuf;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 // ============================================================
@@ -305,7 +305,7 @@ pub(crate) enum NativeQueueDeliveryOutcome {
 // ============================================================
 
 /// 一次投递的取消/结算仲裁状态。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeliveryControlState {
     /// 投递仍可结算，唯一 CLI 尚未开始。
@@ -325,11 +325,11 @@ enum DeliveryControlState {
 ///   `Open → Executing` 是唯一 CLI 入口，`Open → Cancelled` 是唯一取消入口；
 /// * 已 `Executing` 后取消**不撤销**已开始的 CLI，结果只能按实际结果或
 ///   unknown 收敛（绝不宣称可重试的失败）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) struct DeliveryControl(Arc<std::sync::Mutex<DeliveryControlState>>);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl DeliveryControl {
     pub(crate) fn new() -> Self {
         Self(Arc::new(std::sync::Mutex::new(DeliveryControlState::Open)))
@@ -433,7 +433,7 @@ pub(crate) fn verify_watermark_bounded_for_test(
 ///   时由 `Drop` 接管：先 `cancel()`（让未开始的 CLI 被门 2 前的检查拦下），
 ///   再按 `unknown` 收敛。CAS 只命中 `about_to_spawn`，**绝不覆盖**已产生的
 ///   持久事实；已可能提交的动作恒落 `unknown`，绝不落 `not_sent`/失败。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct DeliverySettlementGuard {
     control: DeliveryControl,
     store: crate::remote::pairing::DeviceStore,
@@ -449,7 +449,7 @@ pub(crate) struct DeliverySettlementGuard {
     frozen: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl DeliverySettlementGuard {
     pub(crate) fn new(
         control: DeliveryControl,
@@ -483,7 +483,7 @@ impl DeliverySettlementGuard {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for DeliverySettlementGuard {
     fn drop(&mut self) {
         if self.completed {
@@ -527,13 +527,13 @@ impl Drop for DeliverySettlementGuard {
 // ============================================================
 
 /// 门 1 总预算：内部读取 1500 ms + 清退观察最多 250 ms。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const GATE1_TOTAL_BUDGET_MS: u64 = 1750;
 /// 门 2 总预算：内部读取 2000 ms + 清退观察最多 250 ms。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const GATE2_TOTAL_BUDGET_MS: u64 = 2250;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn gate_total_budget(gate: WatermarkGate) -> Duration {
     Duration::from_millis(match gate {
         WatermarkGate::FreezeGate1 => GATE1_TOTAL_BUDGET_MS,
@@ -549,11 +549,11 @@ fn gate_total_budget(gate: WatermarkGate) -> Duration {
 /// 「内部预算 + 清退观察窗口」的总预算有界等待；超时、线程异常或取消一律
 /// `false`（不可证 ⇒ 拒绝），**绝不**当作通过、绝不进入 CLI。迟到的结果被
 /// 丢弃，其自身预算仍会收敛 reader 子进程。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn verify_watermark_bounded(
     locator: &NativeQueueAppThreadLocator,
     expected: Option<&crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     thread_id: &str,
     watermark: &FormalWatermark,
     gate: WatermarkGate,
@@ -644,7 +644,7 @@ fn verify_watermark_bounded(
 // ============================================================
 
 /// 进程内按 `thread_id` 的单飞写锁（跨请求串行化同一原线程 A 的投递）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn delivery_thread_lock(thread_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::sync::{Arc, Mutex, OnceLock};
     type ThreadLocks = Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -664,7 +664,7 @@ fn delivery_thread_lock(thread_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()
 /// 契约 §5.2：既有动作只读查重 → 线程单飞写锁 → 写前实时探测 → 写前冻结事务
 /// → 唯一一次 CLI → 结案 CAS。由 `session_send_native_queue` 在入口/票据/资格
 /// 前置检查之后调用（T2-3）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn deliver_native_queue(
     st: &crate::remote::server::RemoteState,
     device_id: &str,
@@ -699,7 +699,7 @@ pub(crate) async fn deliver_native_queue(
 ///
 /// 用途：冻结事务必须与请求同一时间基准（测试会注入时钟），但事务内又要能读到
 /// 「现在」而不是请求早期的固定值。以 `base` 为原点叠加单调毫秒即可同时满足。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn advancing_clock(base: i64) -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
     // 起点必须在**构造闭包时**取一次（`Instant::now()`），不能在闭包里再取另一个
     // 静态原点——那样两次 `get_or_init` 拿到同一个 `Instant`，差值恒为 0，
@@ -732,7 +732,7 @@ type OrdinaryHeldCli = crate::remote::ordinary_dev_native_send::probe::HeldCli;
 )))]
 type OrdinaryHeldCli = ();
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn delivery_blocking<T, F>(work: F) -> Result<T, ()>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -748,7 +748,7 @@ where
 /// * `Ordinary`：普通 Windows dev（计划 Task 4）。入口许可已由调用方按动作证明
 ///   （真票 + 内存 offer + 设备/目标/代际/到期逐项核对）；这里**不**读 M1 单例、
 ///   不查候选 scope、不读隔离根批准文件，只保留设备吊销复核与共用写链。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub(crate) enum DeliveryEntry {
     Candidate,
@@ -768,7 +768,7 @@ pub(crate) enum DeliveryEntry {
         locator: NativeQueueAppThreadLocator,
         expected: crate::remote::codex_native_queue_reader::protocol::Expected,
         /// P0-1：本次动作的私有启动范围（逐次下传，不写全局槽）。
-        startup: crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        startup: crate::remote::codex_native_queue_reader::process::StartupScope,
         /// Task 3 B1：签票时冻结的**真实观测**能力快照（单飞锁内复核用）。
         capability: crate::remote::ordinary_dev_native_send::OrdinaryCapabilitySnapshot,
     },
@@ -779,7 +779,7 @@ pub(crate) enum DeliveryEntry {
 /// 2026-12-10（计划 Task 4 Step 3）：把入口许可从执行内核中抽离，避免普通 dev
 /// 「翻 `candidate_enabled()` 混进 M1 分支」或抄第二套执行器。`M1` 包装
 /// [`deliver_native_queue`] 保持原路径与回执。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_native_queue_with(
     st: &crate::remote::server::RemoteState,
@@ -849,7 +849,7 @@ pub(crate) async fn deliver_ordinary_local_queued_action(
     .await
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 async fn deliver_native_queue_action_inner(
     st: &crate::remote::server::RemoteState,
@@ -1014,7 +1014,7 @@ async fn deliver_native_queue_action_inner(
         DeliveryEntry::Ordinary { expected, .. } => Some(expected.clone()),
     };
     let ordinary_startup: Option<
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
     > = match &entry {
         DeliveryEntry::Candidate => None,
         #[cfg(all(
@@ -1550,7 +1550,7 @@ async fn deliver_native_queue_action_inner(
 }
 
 /// 冻结事务的全部入参（自有数据；普通形态整体移入阻塞池后借用装配请求）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct OwnedFreezeArgs {
     action_id: String,
     device_id: String,
@@ -1565,7 +1565,7 @@ struct OwnedFreezeArgs {
     now: i64,
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     control: DeliveryControl,
     /// 事务外水位预检结论（普通形态）；`None` = 事务内跑 reader（M1 原语义）。
     precheck: Option<FreezePrecheck>,
@@ -1573,7 +1573,7 @@ struct OwnedFreezeArgs {
 }
 
 /// 事务外水位预检的自有价值（移入冻结闭包的只有这些）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 struct FreezePrecheck {
     passed: bool,
@@ -1584,7 +1584,7 @@ struct FreezePrecheck {
 }
 
 /// 冻结事务的借用视图（只在一次调用内存在）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct FreezeInput<'a> {
     store: &'a crate::remote::pairing::DeviceStore,
     action_id: &'a str,
@@ -1601,13 +1601,13 @@ struct FreezeInput<'a> {
     now_source: &'a dyn Fn() -> i64,
     locator: &'a NativeQueueAppThreadLocator,
     expected: Option<&'a crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     control: &'a DeliveryControl,
     precheck: Option<&'a FreezePrecheck>,
     claimed_local: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl OwnedFreezeArgs {
     /// 以本参数为底装配并执行冻结事务（M1 与普通共用同一份请求装配）。
     fn run(
@@ -1640,7 +1640,7 @@ impl OwnedFreezeArgs {
 }
 
 /// [5] 写前冻结单次 IMMEDIATE 事务（线性化点；任一失败整事务回滚）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_freeze_transaction(
     input: &FreezeInput<'_>,
 ) -> rusqlite::Result<NativeQueueFreezeOutcome> {
@@ -1745,7 +1745,7 @@ fn run_freeze_transaction(
 /// 3. CAS 零行且动作**不存在** ⇒ 事务确实整体回滚，返回存储不可用（原票仍在账本，
 ///    但内存 offer 已被消费，故响应如实为「未证」，不承诺可重试）；
 /// 4. 账本不可读 ⇒ 结果未知，返回存储不可用（绝不宣告可重投）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn settle_unknown_or_store_unavailable(
     st: &crate::remote::server::RemoteState,
     action_id: &str,
@@ -1776,7 +1776,7 @@ fn settle_unknown_or_store_unavailable(
 }
 
 /// 非 Windows：本候选只在 Windows debug 构建启用。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) async fn deliver_native_queue(
     _st: &crate::remote::server::RemoteState,
     _device_id: &str,
@@ -1790,7 +1790,7 @@ pub(crate) async fn deliver_native_queue(
 }
 
 /// 锁外/锁内共用的快速只读查重结论。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum FastCheck {
     /// 没有同 ID 动作：可以继续写前冻结。
     Absent,
@@ -1810,7 +1810,7 @@ enum FastCheck {
     StoreUnavailable,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl FastCheck {
     fn into_outcome(self) -> NativeQueueDeliveryOutcome {
         match self {
@@ -1829,7 +1829,7 @@ impl FastCheck {
 ///
 /// 查重本身绝不写库：不存在 → `Absent`；行存在但归属/路由/票据不符 →
 /// `NotFound`（同形 404，不泄露存在性）；载荷不同 → `PayloadConflict`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fast_check_existing(
     st: &crate::remote::server::RemoteState,
     device_id: &str,
@@ -1918,7 +1918,7 @@ fn fast_check_existing(
 ///
 /// 本函数只读、不加线程锁；并发双 POST 都得到 `None` 时，由
 /// [`deliver_native_queue`] 的线程单飞锁 + 锁内复查收敛为一次 CLI。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn replay_existing_native_queue_action(
     st: &crate::remote::server::RemoteState,
     device_id: &str,
@@ -1962,7 +1962,7 @@ pub(crate) async fn replay_existing_native_queue_action(
 }
 
 /// 非 Windows：没有可重放的原生队列动作。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn replay_existing_native_queue_action(
     _st: &crate::remote::server::RemoteState,
     _device_id: &str,
@@ -1985,10 +1985,10 @@ pub(crate) fn replay_existing_native_queue_action(
 /// 覆盖 spawn、双管道收流与退出），**不复制**任何超时/超限/读错回收逻辑。
 /// 队列回执解析复用 `inject::headless::codex::queued_message_id`（stdout/stderr
 /// 两路都找 `Queued message <id>`）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct RealNativeQueueCliExecutor;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NativeQueueCliExecutor for RealNativeQueueCliExecutor {
     fn exec_queue(
         &self,
@@ -2052,12 +2052,12 @@ fn selected_cli_executor() -> Arc<dyn NativeQueueCliExecutor + Send + Sync> {
 ///
 /// `cfg(test)` 同线程直接跑本函数（脚本断言 panic 直达测试线程，不能被
 /// `JoinError` 吞成 unknown）；生产在 `spawn_blocking` 闭包内跑同一函数。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_queue_once_sync(
     executor: Arc<dyn NativeQueueCliExecutor + Send + Sync>,
     locator: &NativeQueueAppThreadLocator,
     expected: Option<&crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     cli_path: &std::path::Path,
     thread_id: &str,
     raw_text: &str,
@@ -2099,7 +2099,7 @@ pub(crate) fn run_queue_once_sync(
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     cli_path: std::path::PathBuf,
     thread_id: &str,
     raw_text: &str,
@@ -2127,7 +2127,7 @@ async fn run_queue_once(
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     cli_path: std::path::PathBuf,
     thread_id: &str,
     raw_text: &str,
@@ -2170,7 +2170,7 @@ async fn run_queue_once(
 ///
 /// 只有「exit 0 + 有效队列 ID」允许 `queued_waiting`；OS 明确未启动才允许
 /// `not_sent`；超时/非零/缺 ID 一律 `unknown`（绝不 retry）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn settle_facts_for(outcome: &NativeQueueCliOutcome) -> NativeQueueSettleFacts<'_> {
     match outcome {
         NativeQueueCliOutcome::SpawnNotStarted { code } => NativeQueueSettleFacts {
@@ -2235,7 +2235,7 @@ fn take_fail_next_settle_for_test() -> bool {
 ///   第二项保留完整 64 位。
 /// * `prefix_sha256: [u8; 32]` → 64 位小写 hex（每字节两位，**保留前导零**）；
 ///   反向严校 64 位小写 hex 后解成 32 字节，绝不「哈希 hex」。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn protocol_watermark_from_formal(watermark: &FormalWatermark) -> Option<Watermark> {
     if watermark.file_identity.0 == 0 || watermark.file_identity.1 == 0 {
         return None;
@@ -2254,7 +2254,7 @@ fn protocol_watermark_from_formal(watermark: &FormalWatermark) -> Option<Waterma
 }
 
 /// 协议 `Watermark` → 父端 `FormalWatermark`（反向严校）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn formal_watermark_from_protocol(watermark: &Watermark) -> Option<FormalWatermark> {
     if !watermark.file_id.is_nonzero() {
         return None;
@@ -2271,7 +2271,7 @@ fn formal_watermark_from_protocol(watermark: &Watermark) -> Option<FormalWaterma
 }
 
 /// 64 位小写 hex → 32 字节（严校长度与字符集；绝不对 hex 文本再哈希）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn decode_hex32(value: &str) -> Option<[u8; 32]> {
     use crate::remote::codex_native_queue_reader::protocol::{
         is_lower_hex, SHA256_HEX_LEN,
@@ -2294,11 +2294,11 @@ fn decode_hex32(value: &str) -> Option<[u8; 32]> {
 ///   ⇒ 立即拒绝（绝不按名重扫、绝不重建默认字段）；
 /// * 纯水位失败 / 超预算 / 无槽 / 关库失败 / 协议失败 / 来源失败 **一律**
 ///   `false`（外层保留 typed 失败类别供脱敏诊断，DAO 准入位只投影 `false`）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn verify_watermark_via_reader(
     locator: &NativeQueueAppThreadLocator,
     expected: Option<&crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     thread_id: &str,
     watermark: &FormalWatermark,
     gate: WatermarkGate,
@@ -2336,7 +2336,7 @@ fn verify_watermark_via_reader(
 }
 
 /// 已建立定位器（线程必须逐字相等）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn established_locator(thread_id: &str) -> Option<NativeQueueAppThreadLocator> {
     let runtime = crate::remote::codex_native_queue_identity::established()?;
     if runtime.locator.thread_id != thread_id {
@@ -2350,7 +2350,7 @@ fn established_locator(thread_id: &str) -> Option<NativeQueueAppThreadLocator> {
 /// 父端**不**再自己打开 rollout、也不自己算前缀摘要：捕获由隔离读者在
 /// 本次已验同一 rollout 句柄上完成，父端只把协议水位转回既有
 /// [`FormalWatermark`]（落库 JSON 与 schema 不变）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn capture_formal_watermark(
     locator: &NativeQueueAppThreadLocator,
     thread_id: &str,
@@ -2366,11 +2366,11 @@ fn capture_formal_watermark(
 ///
 /// 父端**不**重开 rollout、**不**自己算前缀摘要。`stored_user_end` 取账本
 /// 原值（明确 `None` 或原位置）；**不传**持久摘要给 reader 代决。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_append_for(
     locator: &NativeQueueAppThreadLocator,
     expected: Option<&crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     thread_id: &str,
     watermark: &FormalWatermark,
     stored_user_end: Option<u64>,
@@ -2393,7 +2393,7 @@ fn read_append_for(
 }
 
 /// 把对账宿主的 typed 忙闲结果投影到对账专用边界（设计 §4）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn reconcile_busy_from_host(
     host: &crate::remote::codex_native_queue::ReconciliationFacts,
 ) -> NativeQueueReconcileBusy {
@@ -2440,7 +2440,7 @@ fn rollout_identity_digest(watermark: &FormalWatermark) -> String {
 fn ordinary_lock_check(
     capability: &crate::remote::ordinary_dev_native_send::OrdinaryCapabilitySnapshot,
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
-    startup: &crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+    startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     thread_id: &str,
     client: Option<
         std::sync::Arc<
@@ -2496,7 +2496,7 @@ fn ordinary_lock_check(
 ///
 /// 普通入口**不再**经此采集：它的准入事实与 CLI 对象来自锁内已复核的宿主授予
 /// （单趟采集产物），避免第二趟未核包族的采集把未批准路径带进执行边界。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn probe_host_facts(thread_id: &str) -> NativeQueueHostFacts {
     #[cfg(test)]
     {
@@ -2535,7 +2535,7 @@ async fn probe_host_facts(thread_id: &str) -> NativeQueueHostFacts {
 }
 
 /// 探测失败/任务异常时的保守事实：全部未知 → 评估必拒。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn conservative_host_facts() -> NativeQueueHostFacts {
     NativeQueueHostFacts {
         host_unique: false,
@@ -2578,17 +2578,17 @@ fn conservative_host_facts() -> NativeQueueHostFacts {
 /// 处理。兼容字段 `thread_idle` 不参与判定。
 ///
 /// 对账所需的 reader 预取输入（**锁内**从账本读，供锁外跑 reader 用）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct ReconcileReaderInputs {
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
-    startup: Option<crate::remote::codex_native_queue_reader::windows_process::StartupScope>,
+    startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     thread_id: String,
     watermark: FormalWatermark,
     stored_user_end: Option<u64>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl ReconcileReaderInputs {
     /// 在**锁外**执行一次 `ReadAppendEvidenceA`（会起 reader 子进程并同步等待）。
     pub(crate) fn read_append(self) -> Result<AppendEvidence, NqReaderError> {
@@ -2606,7 +2606,7 @@ impl ReconcileReaderInputs {
 /// 第一段（锁内，只读）：判定是否需要 reader，并把 reader 所需参数取出。
 ///
 /// 返回 `None` = 无需对账（阶段已终态 / 忙闲非 Idle / 缺定格器等）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn prepare_reconcile_reader(
     conn: &Connection,
     action_id: &str,
@@ -2692,7 +2692,7 @@ pub(crate) fn prepare_reconcile_reader(
 }
 
 /// 返回推进后的持久事实（行不可读时 `Ok(None)`）；不执行 CLI、不写票据。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn reconcile_native_queue_history(
     conn: &Connection,
     action_id: &str,
@@ -2715,7 +2715,7 @@ pub(crate) fn reconcile_native_queue_history(
 ///
 /// `prepared_append` 为 `Err` 表示锁外 reader 失败：按原规则映射（换代/前缀
 /// 不符 → 既有 reason；其余不可证 ⇒ 保持原阶段与屏障，零认领/结案）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn reconcile_native_queue_history_prepared(
     conn: &Connection,
     action_id: &str,
@@ -2731,7 +2731,7 @@ pub(crate) fn reconcile_native_queue_history_prepared(
 }
 
 /// 非 Windows：本候选不启用，保持只读无操作。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn reconcile_native_queue_history(
     _conn: &Connection,
     _action_id: &str,
@@ -2743,7 +2743,7 @@ pub(crate) fn reconcile_native_queue_history(
 }
 
 /// 按已读取的持久事实执行一次只读核对（返回最新事实）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reconcile_with_facts(
     conn: &Connection,
     facts: &NativeQueueActionFacts,
@@ -2779,7 +2779,7 @@ fn reconcile_with_facts(
     let mut ordinary_binding: Option<(
         NativeQueueAppThreadLocator,
         crate::remote::codex_native_queue_reader::protocol::Expected,
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope,
+        crate::remote::codex_native_queue_reader::process::StartupScope,
     )> = None;
     let locator = match established_locator(&facts.watermark.session_meta_id) {
         Some(locator) => locator,
@@ -2869,7 +2869,7 @@ fn reconcile_with_facts(
 ///   `nq_rollout_prefix_mismatch`），保持屏障；
 /// * 其余（临时 I/O、限额、超时、关闭、协议、来源不可证）→ `None`：
 ///   **不产生任何认领/结案**，保持原阶段与屏障，也不伪造 Tuvis Store 503。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reader_append_reason(error: &NqReaderError) -> Option<&'static str> {
     use crate::remote::codex_native_queue_reader::protocol::ReaderErrorCode;
     match error {
@@ -2905,7 +2905,7 @@ fn reader_append_reason(error: &NqReaderError) -> Option<&'static str> {
 ///    不可用旧 T 替代；多 Started / Complete 先落关系不清；
 /// 8. 回合关系与位置白名单 → `nq_turn_relation_unclear`；
 /// 9. 结案 / 首次认领。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reconcile_events(
     conn: &Connection,
     facts: &NativeQueueActionFacts,
@@ -3314,7 +3314,7 @@ fn reconcile_events(
 /// 事件集合里恰一条匹配 `kind` 的回合 ID（多于一条 ⇒ 样本歧义 ⇒ `None`）。
 ///
 /// wire 空 ID 按**无可证 ID**处理（`Nullable(None)`），绝不发空字符串。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn single_turn_id(
     events: &[crate::remote::codex_native_queue_reader::protocol::AppendEvent],
     pick: impl Fn(
@@ -3336,7 +3336,7 @@ fn single_turn_id(
 }
 
 /// 事件集合里恰一条匹配 `kind` 的记录末尾（多于一条 ⇒ 样本歧义 ⇒ `None`）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn single_record_end(
     events: &[crate::remote::codex_native_queue_reader::protocol::AppendEvent],
     pick: impl Fn(&crate::remote::codex_native_queue_reader::protocol::AppendEvent) -> Option<u64>,
@@ -3354,7 +3354,7 @@ fn single_record_end(
 }
 
 /// CAS 推进到目标阶段并回读（CAS 未命中/同阶段 no-op 都返回当前事实）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn advance_to_phase(
     conn: &Connection,
     facts: &NativeQueueActionFacts,
@@ -3377,7 +3377,7 @@ fn advance_to_phase(
 }
 
 /// 保守落 `unknown`（保持屏障、不重发）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn advance_to_unknown(
     conn: &Connection,
     facts: &NativeQueueActionFacts,
@@ -3552,7 +3552,7 @@ fn project_not_sent(action_id: &str, reason: &str) -> serde_json::Value {
 ///
 /// 授权 GET（`GET /codex/action?nq_thread_id=`）在「动作行不存在但携带本设备/
 /// 线程的有效已过期原票」时复用同一形状，保证与 POST 过期分支逐字段一致。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn project_native_queue_expired_not_sent(action_id: &str) -> serde_json::Value {
     project_not_sent(action_id, NQ_TICKET_EXPIRED)
 }
@@ -3573,7 +3573,7 @@ fn project_frozen_failure(
 }
 
 /// 结案后按持久事实回读并投影。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reload_projection(
     st: &crate::remote::server::RemoteState,
     action_id: &str,
@@ -3608,7 +3608,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// 32 字节摘要 → 小写 hex（与 `payload_hash` 同口径比较）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hex_of_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

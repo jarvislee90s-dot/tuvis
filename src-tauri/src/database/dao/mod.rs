@@ -10,7 +10,7 @@ pub mod codex_ipc_probe;
 // **整族同门控**。该文件引用 `codex_native_queue_delivery` 的阶段枚举与事实结构，
 // 家族未编入时必须一起消失，否则普通 Windows debug/release 会悬空。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -19,6 +19,8 @@ pub mod codex_ipc_probe;
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
