@@ -228,6 +228,7 @@ describe("显式专用入口", () => {
 
 describe("普通启动参数矩阵（P0-3）", () => {
   const WINDOWS_FEATURES = "hook-listener,windows-codex-ordinary-native-dev";
+  const MACOS_FEATURES = "hook-listener,codex-ordinary-native-dev";
   const NON_WINDOWS_FEATURES = "hook-listener";
 
   /**
@@ -275,7 +276,7 @@ describe("普通启动参数矩阵（P0-3）", () => {
         "非 Windows 不得注入 Windows overlay"
       );
     }
-    if (expectedFeatures === NON_WINDOWS_FEATURES) {
+    if (expectedFeatures !== WINDOWS_FEATURES) {
       assert.ok(!entry.argv.includes(WINDOWS_FEATURES), "非 Windows argv 不得含 Windows 特性串");
     }
     assert.equal(
@@ -305,24 +306,24 @@ describe("普通启动参数矩阵（P0-3）", () => {
     assertNormalArgv(WINDOWS_FEATURES);
   });
 
-  it("darwin 无 profile：features 与 --features 值恰为 hook-listener，Windows 特性串出现 0 次，无 -c/--config", async () => {
+  it("darwin 无 profile：features 与 --features 值恰为 hook-listener,codex-ordinary-native-dev，Windows 特性串出现 0 次，无 -c/--config", async () => {
     forcePlatform("darwin");
     await runDefaultEntryForTest();
-    assertNormalArgv(NON_WINDOWS_FEATURES);
+    assertNormalArgv(MACOS_FEATURES);
   });
 
-  it("darwin 合法 profile：普通入口仍 normal 且 features 恰为 hook-listener，Windows 特性串出现 0 次，无 -c/--config", async () => {
+  it("darwin 合法 profile：普通入口仍 normal 且 features 恰为 hook-listener,codex-ordinary-native-dev，Windows 特性串出现 0 次，无 -c/--config", async () => {
     forcePlatform("darwin");
     writeProfile(VALID_PROFILE);
     await runDefaultEntryForTest();
-    assertNormalArgv(NON_WINDOWS_FEATURES);
+    assertNormalArgv(MACOS_FEATURES);
   });
 
-  it("darwin 损坏 profile：普通入口仍 normal 且不因 profile 失败，features 恰为 hook-listener，Windows 特性串出现 0 次，无 -c/--config", async () => {
+  it("darwin 损坏 profile：普通入口仍 normal 且不因 profile 失败，features 恰为 hook-listener,codex-ordinary-native-dev，Windows 特性串出现 0 次，无 -c/--config", async () => {
     forcePlatform("darwin");
     writeProfile("{ not json");
     await runDefaultEntryForTest();
-    assertNormalArgv(NON_WINDOWS_FEATURES);
+    assertNormalArgv(MACOS_FEATURES);
   });
 
   it("linux 无 profile：features 与 --features 值恰为 hook-listener，Windows 特性串出现 0 次，无 -c/--config", async () => {

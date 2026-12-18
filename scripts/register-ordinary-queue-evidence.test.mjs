@@ -48,6 +48,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -61,10 +62,13 @@ import {
   computeFingerprint,
   contractHash,
   evidencePathForRoot,
+  MACOS_REQUIRED_SCOPE,
   parseReportJson,
   registerReport,
+  requiredScopeForPlatform,
   revokeEvidence,
   validateReport,
+  WINDOWS_REQUIRED_SCOPE,
 } from "./register-ordinary-queue-evidence.mjs";
 
 const SCRIPT_PATH = fileURLToPath(
@@ -149,7 +153,7 @@ function validReport() {
   return {
     schemaVersion: 1,
     operation: "enqueue_loaded_idle_text",
-    scope: "windows/codex-desktop-app/same-package-cli-queue/loaded-idle-original-thread/text",
+    scope: requiredScopeForPlatform(),
     ruleVersion: 1,
     observedAt: "2026-12-12T00:00:00Z",
     contracts: structuredClone(GOLDEN_CONTRACTS),
@@ -190,8 +194,18 @@ function readEvidenceStore(root) {
 function runCli(args, localAppDataRoot) {
   return spawnSync(process.execPath, [SCRIPT_PATH, ...args], {
     encoding: "utf8",
-    env: { ...process.env, LOCALAPPDATA: localAppDataRoot },
+    env: {
+      ...process.env,
+      LOCALAPPDATA: localAppDataRoot,
+      HOME: localAppDataRoot,
+    },
   });
+}
+
+function cliRootForPlatform(baseRoot) {
+  return process.platform === "darwin"
+    ? path.join(baseRoot, "Library", "Application Support")
+    : baseRoot;
 }
 
 describe("规范化黄金向量", () => {
@@ -355,8 +369,9 @@ describe("CLI 边界", () => {
 
     const result = runCli(["--report", reportPath, "--register"], sandbox);
     assert.equal(result.status, 0, `register 应成功: ${result.stderr}`);
-    assert.equal(existsSync(evidencePathForRoot(sandbox)), true);
-    assert.equal(readEvidenceStore(sandbox).records[0].fingerprint, GOLDEN_F);
+    const root = cliRootForPlatform(sandbox);
+    assert.equal(existsSync(evidencePathForRoot(root)), true);
+    assert.equal(readEvidenceStore(root).records[0].fingerprint, GOLDEN_F);
   });
 
   it("拒绝任意目标路径参数（不接受 --out 等写路径开关）", () => {
@@ -452,7 +467,7 @@ describe("T2 写入互斥与路径守卫", () => {
     const runRegister = () =>
       new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [SCRIPT_PATH, "--report", reportPath, "--register"], {
-          env: { ...process.env, LOCALAPPDATA: sandbox },
+          env: { ...process.env, LOCALAPPDATA: sandbox, HOME: sandbox },
         });
         child.on("error", reject);
         child.on("close", (code) => resolve(code));
@@ -462,10 +477,11 @@ describe("T2 写入互斥与路径守卫", () => {
     assert.deepEqual(codes, [0, 0], `两次并发登记都应成功，实际退出码: ${codes.join(",")}`);
 
     // 最终文件必须是完整合法 JSON（不是半截被踩烂的写入）。
-    const store = readEvidenceStore(sandbox);
+    const root = cliRootForPlatform(sandbox);
+    const store = readEvidenceStore(root);
     assert.equal(store.records.length, 1, "同报告并发登记终态应恰一条记录");
     assert.equal(store.records[0].fingerprint, GOLDEN_F);
-    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(sandbox))), ["evidence-v1.json"]);
+    assert.deepEqual(readdirSync(path.dirname(evidencePathForRoot(root))), ["evidence-v1.json"]);
   });
 
   it("writeStore 拒绝重解析点目标（父目录为链接时不得穿透写入）", () => {
@@ -513,5 +529,62 @@ describe("T2 写入互斥与路径守卫", () => {
       /icacls|Set-Acl|currentUser.*acl|acl.*currentUser/i,
       "脚本必须包含证据文件 ACL 设置调用（icacls/Set-Acl 等价面）"
     );
+  });
+
+  it("跨平台 scope 严格隔离（darwin 拒 windows scope，win32 拒 macos scope）", () => {
+    assert.equal(requiredScopeForPlatform("darwin"), MACOS_REQUIRED_SCOPE);
+    assert.equal(requiredScopeForPlatform("win32"), WINDOWS_REQUIRED_SCOPE);
+    assert.throws(
+      () => validateReport({ ...validReport(), scope: WINDOWS_REQUIRED_SCOPE }, { platform: "darwin" }),
+      /report_scope_mismatch/
+    );
+    assert.throws(
+      () => validateReport({ ...validReport(), scope: MACOS_REQUIRED_SCOPE }, { platform: "win32" }),
+      /report_scope_mismatch/
+    );
+  });
+
+  it("macOS 登记后父目录权限为 0o700、证据文件权限为 0o600，且拒绝中间段符号链接", () => {
+    if (process.platform !== "darwin") return;
+    const record = registerReport({ report: validReport(), localAppDataRoot: sandbox });
+    assert.equal(record.fingerprint, GOLDEN_F);
+    const file = evidencePathForRoot(sandbox);
+    const dir = path.dirname(file);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+
+    // 中间段符号链接（Tuvis 指向外部目录）必须被拒绝
+    const outside = path.join(sandbox, "outside-seg");
+    mkdirSync(outside, { recursive: true });
+    const symlinkRoot = path.join(sandbox, "symlink-root");
+    mkdirSync(symlinkRoot, { recursive: true });
+    symlinkSync(outside, path.join(symlinkRoot, "Tuvis"));
+    assert.throws(
+      () => registerReport({ report: validReport(), localAppDataRoot: symlinkRoot }),
+      /重解析点/
+    );
+    assert.equal(existsSync(path.join(outside, "CodexOrdinaryNativeDev", "evidence-v1.json")), false);
+  });
+
+  it("cliRootForPlatform 在 macOS 下落到 ~/Library/Application Support", () => {
+    const root = cliRootForPlatform(sandbox);
+    if (process.platform === "darwin") {
+      assert.equal(
+        evidencePathForRoot(root),
+        path.join(
+          sandbox,
+          "Library",
+          "Application Support",
+          "Tuvis",
+          "CodexOrdinaryNativeDev",
+          "evidence-v1.json"
+        )
+      );
+    } else {
+      assert.equal(
+        evidencePathForRoot(root),
+        path.join(sandbox, "Tuvis", "CodexOrdinaryNativeDev", "evidence-v1.json")
+      );
+    }
   });
 });

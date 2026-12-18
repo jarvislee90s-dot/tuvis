@@ -437,16 +437,20 @@ export function installLaunchDispatchForTest(stub) {
 /**
  * 正常 dev 的**唯一**启动参数对象（生产与测试消费同一份，避免只修替身）。
  *
- * 平台分流（P0-3）：Windows 普通 dev 编入
- * `hook-listener,windows-codex-ordinary-native-dev`；非 Windows **不带**任何
- * Windows 特性——`src-tauri/src/remote/mod.rs` 的 `compile_error!` 会拒绝
- * 非 Windows debug 编入这些特性（旧实现让 darwin/linux 直接编不过）。
+ * 平台分流（P0-3 / macOS 接线）：
+ * - Windows 普通 dev 编入 `hook-listener,windows-codex-ordinary-native-dev`；
+ * - macOS 普通 dev 编入 `hook-listener,codex-ordinary-native-dev`；
+ * - 其它平台只编 `hook-listener`，**不带**任何 Windows/macOS 专用特性。
  *
  * 返回的 `argv` 是**最终** `pnpm` 参数（`--features` 恰好出现一次）。
  */
 export function normalDevLaunchPlan(platform = process.platform) {
   const features =
-    platform === "win32" ? "hook-listener,windows-codex-ordinary-native-dev" : "hook-listener";
+    platform === "win32"
+      ? "hook-listener,windows-codex-ordinary-native-dev"
+      : platform === "darwin"
+        ? "hook-listener,codex-ordinary-native-dev"
+        : "hook-listener";
   const argv = ["exec", "tauri", "dev", "--features", features];
   // Task 5 Step 6：Windows 普通入口启用**进程局部** runner overlay，让 Tauri
   // 派生的 cargo 经 `cmd.exe /c <垫片> run <flags>` 落到 `.tmp-cargo-lock/run.sh`

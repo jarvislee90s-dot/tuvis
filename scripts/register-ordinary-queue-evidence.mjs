@@ -35,6 +35,7 @@
 
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   lstatSync,
@@ -57,9 +58,14 @@ const EVIDENCE_SCHEMA_VERSION = 1;
 /** 本批唯一允许登记的操作。 */
 const WRITE_OPERATION = "enqueue_loaded_idle_text";
 /** 报告必须申报的**操作形态**（与计划 Task 3「语义复用键」的 scope 同口径）。 */
-const REQUIRED_SCOPE =
+export const WINDOWS_REQUIRED_SCOPE =
   "windows/codex-desktop-app/same-package-cli-queue/loaded-idle-original-thread/text";
-/** 证据文件相对 `<LOCALAPPDATA>` 的固定段。 */
+export const MACOS_REQUIRED_SCOPE =
+  "macos/codex-desktop-app/same-package-cli-queue/loaded-idle-original-thread/text";
+export function requiredScopeForPlatform(platform = process.platform) {
+  return platform === "darwin" ? MACOS_REQUIRED_SCOPE : WINDOWS_REQUIRED_SCOPE;
+}
+/** 证据文件相对平台应用数据根目录的固定段（Windows: `%LOCALAPPDATA%`；macOS: `~/Library/Application Support`）。 */
 const EVIDENCE_RELATIVE_SEGMENTS = ["Tuvis", "CodexOrdinaryNativeDev", "evidence-v1.json"];
 
 // =============================================================================
@@ -185,7 +191,7 @@ export function computeFingerprint(contracts) {
  *
  * 合规返回 `{ operation, fingerprint, argvHash, storageHash, formalHash, ruleVersion }`。
  */
-export function validateReport(report) {
+export function validateReport(report, options = {}) {
   if (report === null || typeof report !== "object" || Array.isArray(report)) {
     throw new Error("report_not_object");
   }
@@ -220,8 +226,10 @@ export function validateReport(report) {
   if (report.exitCodes.some((code) => code !== 0)) {
     throw new Error("report_exit_codes_nonzero");
   }
-  // scope 必须是规定的形态（与 Rust 侧 `SemanticEvidence::scope` 同口径）。
-  if (report.scope !== REQUIRED_SCOPE) {
+  // scope 必须是当前平台规定的形态（与 Rust 侧 `SemanticEvidence::scope` 同口径）。
+  const expectedScope =
+    options.expectedScope ?? requiredScopeForPlatform(options.platform ?? process.platform);
+  if (report.scope !== expectedScope) {
     throw new Error("report_scope_mismatch");
   }
   // observedAt 必须是 ISO-8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）。
@@ -304,8 +312,40 @@ function assertNoReparsePoint(target) {
   }
 }
 
-/** 给证据文件设置「仅当前用户」的 ACL（Windows；其它平台跳过）。 */
+/** 逐段检查路径链无符号链接（macOS / POSIX 纵深防御）。 */
+function assertNoSymlinkSegments(target, root) {
+  const resolvedRoot = path.resolve(root);
+  let current = path.resolve(target);
+  while (true) {
+    if (existsSync(current)) {
+      assertNoReparsePoint(current);
+    }
+    if (current === resolvedRoot) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
+/** 确保证据目录存在且权限受限（macOS: `0o700`）。 */
+function ensureSecureEvidenceDir(dir, root) {
+  if (process.platform === "darwin") {
+    assertNoSymlinkSegments(dir, root);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    assertNoSymlinkSegments(dir, root);
+    chmodSync(dir, 0o700);
+    return;
+  }
+  mkdirSync(dir, { recursive: true });
+  assertNoReparsePoint(dir);
+}
+
+/** 给证据文件设置「仅当前用户」的权限/ACL（Windows: `icacls`；macOS: `chmod 0600`）。 */
 function applyCurrentUserAcl(file) {
+  if (process.platform === "darwin") {
+    chmodSync(file, 0o600);
+    return;
+  }
   if (process.platform !== "win32") {
     return;
   }
@@ -372,9 +412,7 @@ function sleepFor(ms) {
 function writeStoreLocked(localAppDataRoot, store) {
   const file = evidencePathForRoot(localAppDataRoot);
   const dir = path.dirname(file);
-  mkdirSync(dir, { recursive: true });
-  // 父目录与目标文件都不得是重解析点（防目录被重定向到别处）。
-  assertNoReparsePoint(dir);
+  ensureSecureEvidenceDir(dir, localAppDataRoot);
   if (existsSync(file)) {
     assertNoReparsePoint(file);
   }
@@ -384,9 +422,9 @@ function writeStoreLocked(localAppDataRoot, store) {
       temp,
       `${JSON.stringify(store, null, 2)}
 `,
-      "utf8"
+      process.platform === "darwin" ? { encoding: "utf8", mode: 0o600 } : "utf8"
     );
-    // 先给临时文件设 ACL，再原子替换：目标一出现就已受限。
+    // 先给临时文件设权限/ACL，再原子替换：目标一出现就已受限。
     applyCurrentUserAcl(temp);
     renameSync(temp, file);
     applyCurrentUserAcl(file);
@@ -408,8 +446,7 @@ function writeStore(localAppDataRoot, store) {
  */
 function withStoreLock(localAppDataRoot, work) {
   const dir = path.dirname(evidencePathForRoot(localAppDataRoot));
-  mkdirSync(dir, { recursive: true });
-  assertNoReparsePoint(dir);
+  ensureSecureEvidenceDir(dir, localAppDataRoot);
   const lock = acquireStoreLock(dir);
   try {
     return work();
@@ -542,9 +579,18 @@ function main(argv) {
     console.error(`[ordinary-evidence] FAILED ${error.message}`);
     return 2;
   }
-  const root = process.env.LOCALAPPDATA;
+  const root =
+    process.platform === "darwin"
+      ? process.env.HOME
+        ? path.join(process.env.HOME, "Library", "Application Support")
+        : ""
+      : process.env.LOCALAPPDATA;
   if (!root || root.trim() === "") {
-    console.error("[ordinary-evidence] FAILED local_app_data_missing");
+    console.error(
+      process.platform === "darwin"
+        ? "[ordinary-evidence] FAILED home_dir_missing"
+        : "[ordinary-evidence] FAILED local_app_data_missing"
+    );
     return 2;
   }
   try {
