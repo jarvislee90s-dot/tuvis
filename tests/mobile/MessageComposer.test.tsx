@@ -3781,6 +3781,7 @@ describe("移动端附件上传（2026-09-20）", () => {
     routes.attachProgress = [3, 10];
     render(<MessageComposer session={{ id: "sess-1", agentType: "codex" }} />);
     await screen.findByTestId("composer-input");
+    await screen.findByTestId("send-disabled-reason");
     fireEvent.drop(screen.getByTestId("message-composer"), {
       dataTransfer: { files: [pngFile("cancel.png")] },
     });
@@ -6193,10 +6194,10 @@ describe("Task3：取回稿与只入队约束作为一个结果", () => {
 
     render(<MessageComposer session={{ id: "sess-1", agentType: "codex" }} />);
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    fireEvent.click(await screen.findByTestId("queue-edit"));
     await act(async () => {
       fireEvent.change(input, { target: { value: "用户正写的新稿" } });
     });
-    fireEvent.click(await screen.findByTestId("queue-edit"));
 
     // 回执到达时用户已有新稿 → 只作为候选保留
     await act(async () => {

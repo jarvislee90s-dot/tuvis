@@ -222,6 +222,7 @@ export interface ComposerDraftRequest {
   actionId: string;
   text: string;
   sourceDraftRevision?: number;
+  queueOnly?: boolean;
 }
 
 import { useClaudeStop } from "./useClaudeStop";
@@ -232,6 +233,8 @@ interface MessageComposerProps {
   editDraft?: ComposerDraftRequest | null;
   editDraftKey?: string;
   onEditDraftConsumed?: (actionId: string) => void;
+  queueOnlyBySession?: boolean;
+  onQueueOnlyChange?: (value: boolean) => void;
   onPreviewAttachment?: (path: string, stagedAttachmentId?: string) => void;
   draftText?: string;
   onDraftTextChange?: (value: import("react").SetStateAction<string>) => void;
@@ -452,6 +455,15 @@ type Receipt =
       resumedFrom?: string | null;
     }
   | {
+      /** **macOS AX 直写回执**（阶段一）：五档互不替代，除 delivered 外一律保留草稿。 */
+      kind: "desktopAx";
+      variant: "delivered" | "notTouched" | "touchedNotSubmitted" | "maybeSubmitted" | "unavailable";
+      actionId?: string;
+      text: string;
+      reasonCode?: string;
+      desktopViewMayHaveChanged?: boolean;
+    }
+  | {
       /** **Windows 官方 Codex App 原生队列回执**（独立 `desktop_native_queue`）。 */
       kind: "desktopNativeQueue";
       scopeKey: string;
@@ -485,6 +497,23 @@ type Receipt =
       resumedFrom?: string | null;
     }
   | null;
+
+function desktopAxCopy(variant: string, reasonCode: string | undefined): string {
+  const byReason: Record<string, string> = {
+    ax_draft_present: "mobile.codex.composer.desktopAx_reason_draftPresent",
+    ax_action_unresolved: "mobile.codex.composer.desktopAx_reason_unresolved",
+    ax_session_busy: "mobile.codex.composer.desktopAx_reason_busy",
+    ax_action_id_reused_with_different_payload_or_target:
+      "mobile.codex.composer.desktopAx_reason_idReused",
+    ax_queue_only_unsupported: "mobile.codex.composer.desktopAx_reason_queueOnly",
+    ax_not_trusted: "mobile.codex.composer.desktopAx_reason_noPermission",
+    ax_target_not_current: "mobile.codex.composer.desktopAx_reason_targetNotCurrent",
+  };
+  if (reasonCode !== undefined && byReason[reasonCode] !== undefined) {
+    return i18n.t(byReason[reasonCode]);
+  }
+  return i18n.t(`mobile.codex.composer.desktopAx_${variant}`);
+}
 
 /** 未知投递的草稿指纹（正文 + ready 附件路径）：仅用于识别「原样再按发送」的
  *  重复风险。正文或附件任一变化即视为新的用户动作——不阻塞真正的新操作。 */
@@ -976,6 +1005,8 @@ export default function MessageComposer({
   editDraft,
   editDraftKey,
   onEditDraftConsumed,
+  queueOnlyBySession,
+  onQueueOnlyChange,
   onPreviewAttachment,
   draftText,
   onDraftTextChange,
@@ -1003,7 +1034,9 @@ export default function MessageComposer({
     rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), session.id);
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
   const sendInfoRef = useRef<SendInfo | null>(null);
-  sendInfoRef.current = sendInfo;
+  useLayoutEffect(() => {
+    sendInfoRef.current = sendInfo;
+  }, [sendInfo]);
   const unmountedRef = useRef(false);
   useEffect(() => {
     unmountedRef.current = false;
@@ -1041,16 +1074,18 @@ export default function MessageComposer({
   /** 代际的权威值：身份切换时在布局阶段前移，异步闭包/事件入口只读它做归属校验。 */
   const targetGenerationRef = useRef(0);
   const codexDisconnectedRef = useRef(codexDisconnected);
-  if (codexDisconnectedRef.current !== codexDisconnected) {
-    codexDisconnectedRef.current = codexDisconnected;
-    if (
-      !isAxRoute(sendInfo) &&
-      !isNativeQueueRoute(sendInfo) &&
-      !m2WindowsTextQualified(sendInfo)
-    ) {
-      targetGenerationRef.current += 1;
+  useLayoutEffect(() => {
+    if (codexDisconnectedRef.current !== codexDisconnected) {
+      codexDisconnectedRef.current = codexDisconnected;
+      if (
+        !isAxRoute(sendInfo) &&
+        !isNativeQueueRoute(sendInfo) &&
+        !m2WindowsTextQualified(sendInfo)
+      ) {
+        targetGenerationRef.current += 1;
+      }
     }
-  }
+  }, [codexDisconnected, sendInfo]);
   const [infoReady, setInfoReady] = useState(false);
   const [localSendInfoTick, setLocalSendInfoTick] = useState(0);
   const sendInfoRequestRef = useRef(0);
@@ -1283,15 +1318,14 @@ export default function MessageComposer({
       : storedReceipt;
   const nqReceipt = receipt?.kind === "desktopNativeQueue" ? receipt : null;
   const nqReceiptRef = useRef<Extract<Receipt, { kind: "desktopNativeQueue" }> | null>(nqReceipt);
-  nqReceiptRef.current = nqReceipt;
   const nqKeyRef = useRef(nqKey);
-  nqKeyRef.current = nqKey;
   const [nqOwnerToken] = useState(newNativeQueueOwnerToken);
   const [nqAnchor, setNqAnchor] = useState<NativeQueueAnchor | null>(null);
   const nqAnchorRef = useRef<NativeQueueAnchor | null>(nqAnchor);
-  nqAnchorRef.current = nqAnchor;
   const nqSettledRef = useRef(new Set<string>());
+  const [nqSettledKeys, setNqSettledKeys] = useState<Set<string>>(() => new Set());
   const nqTerminalRef = useRef(new Set<string>());
+  const [nqTerminalKeys, setNqTerminalKeys] = useState<Set<string>>(() => new Set());
   const nqStageRef = useRef<{
     actionId: string;
     scopeKey: string;
@@ -1312,7 +1346,12 @@ export default function MessageComposer({
     nqSendInFlightRef.current = null;
     if (!unmountedRef.current) setNqSendInFlightTick((tick) => tick + 1);
   }, []);
-  releaseNqSendInFlightRef.current = () => releaseNqSendInFlight();
+  useLayoutEffect(() => {
+    nqReceiptRef.current = nqReceipt;
+    nqKeyRef.current = nqKey;
+    nqAnchorRef.current = nqAnchor;
+    releaseNqSendInFlightRef.current = () => releaseNqSendInFlight();
+  }, [nqReceipt, nqKey, nqAnchor, releaseNqSendInFlight]);
   const nqDeadlineRef = useRef<{ actionId: string; scopeKey: string; deadline: number } | null>(
     null
   );
@@ -1396,8 +1435,20 @@ export default function MessageComposer({
         "";
       const persisted = persistNativeQueueSettledTicket(scopeKey, actionId, ticket);
       nqTerminalRef.current.add(key);
+      setNqTerminalKeys((previous) => {
+        if (previous.has(key)) return previous;
+        const next = new Set(previous);
+        next.add(key);
+        return next;
+      });
       if (!persisted) return false;
       nqSettledRef.current.add(key);
+      setNqSettledKeys((previous) => {
+        if (previous.has(key)) return previous;
+        const next = new Set(previous);
+        next.add(key);
+        return next;
+      });
       removeNativeQueueAnchor(scopeKey, actionId);
       if (nqAnchorRef.current?.actionId === actionId) nqAnchorRef.current = null;
       setNqAnchor((previous) => (previous?.actionId === actionId ? null : previous));
@@ -1420,13 +1471,18 @@ export default function MessageComposer({
     []
   );
   const nqCurrentTicket = isNativeQueueRoute(sendInfo) ? nativeActionTicket(sendInfo) : null;
-  const nqTicketRetiredNow = nqCurrentTicket !== null && nativeQueueTicketRetired(nqCurrentTicket);
+  const nqTicketRetiredNow =
+    nqCurrentTicket !== null &&
+    !!nqKey &&
+    (nativeQueueTicketSettled(nqKey, nqCurrentTicket) ||
+      nqSettledKeys.has(JSON.stringify([nqKey, nqCurrentTicket.actionId])) ||
+      nqTerminalKeys.has(JSON.stringify([nqKey, nqCurrentTicket.actionId])));
   const clearSubmittedDraftTextRef = useRef<(submittedVersion: number) => void>(() => undefined);
   const nqAnchorUnresolved =
     !!nqAnchor &&
     !!nqKey &&
     nqAnchor.scopeKey === nqKey &&
-    !nqSettledRef.current.has(JSON.stringify([nqKey, nqAnchor.actionId]));
+    !nqSettledKeys.has(JSON.stringify([nqKey, nqAnchor.actionId]));
   const applyNativeQueueVariant = useCallback(
     (
       variant: NativeQueueVariant,
@@ -1530,6 +1586,12 @@ export default function MessageComposer({
       }
       if (incomingTerminal) {
         nqTerminalRef.current.add(actionKey);
+        setNqTerminalKeys((previous) => {
+          if (previous.has(actionKey)) return previous;
+          const next = new Set(previous);
+          next.add(actionKey);
+          return next;
+        });
         abortNativeQueueGets();
         releaseNativeQueueDeadline();
       }
@@ -1627,7 +1689,9 @@ export default function MessageComposer({
     [applyNativeQueueVariant, nativeQueueDeadlineExpired]
   );
   const applyNativeQueueViewRef = useRef(applyNativeQueueView);
-  applyNativeQueueViewRef.current = applyNativeQueueView;
+  useLayoutEffect(() => {
+    applyNativeQueueViewRef.current = applyNativeQueueView;
+  }, [applyNativeQueueView]);
 
   const checkNativeQueueOnce = useCallback(() => {
     const anchor = nqAnchorRef.current;
@@ -1893,11 +1957,13 @@ export default function MessageComposer({
     arm: armNativeQueueDeadline,
     track: trackNativeQueueGet,
   });
-  nqDiscoveryHooksRef.current = {
-    apply: applyNativeQueueVariant,
-    arm: armNativeQueueDeadline,
-    track: trackNativeQueueGet,
-  };
+  useLayoutEffect(() => {
+    nqDiscoveryHooksRef.current = {
+      apply: applyNativeQueueVariant,
+      arm: armNativeQueueDeadline,
+      track: trackNativeQueueGet,
+    };
+  }, [applyNativeQueueVariant, armNativeQueueDeadline, trackNativeQueueGet]);
   useEffect(() => {
     const scopeKey = nqKey;
     if (!nqRouteActive) {
@@ -2354,6 +2420,10 @@ export default function MessageComposer({
    *  effect 同步一次，供发送键禁用判定使用。共享 store 在场时以 `draftVersion`
    *  prop 为权威，本快照只服务独立用法。 */
   const [renderDraftVersion, setRenderDraftVersion] = useState(0);
+  const textRef = useRef(text);
+  useLayoutEffect(() => {
+    textRef.current = text;
+  }, [text]);
   useEffect(() => {
     setRenderDraftVersion(draftVersionRef.current);
   }, [text, attachments]);
@@ -2374,7 +2444,9 @@ export default function MessageComposer({
     },
     [onClearSubmittedDraft, setText]
   );
-  clearSubmittedDraftTextRef.current = clearSubmittedDraftText;
+  useLayoutEffect(() => {
+    clearSubmittedDraftTextRef.current = clearSubmittedDraftText;
+  }, [clearSubmittedDraftText]);
   const clearSubmittedAttachments = useCallback(
     (submittedIds: readonly string[]) => {
       if (submittedIds.length === 0) return;
@@ -2549,7 +2621,7 @@ export default function MessageComposer({
   }, [newestPendingSubmissionId, onRefreshMessages]);
 
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
-  const currentDraftRevision = draftVersion ?? draftVersionRef.current;
+  const currentDraftRevision = draftVersion ?? renderDraftVersion;
   const editHasConflict = useCallback(
     (draft: ComposerDraftRequest) =>
       text.length > 0 ||
@@ -2752,7 +2824,9 @@ export default function MessageComposer({
    *  会话转闲跃迁后事件臂即时放行；已空闲且无跃迁时由 60s 周期兜底放行（可达
    *  分钟级）。队列存储不携带该标志（后端仅影响入队决策，flush 循环对
    *  queueOnly 项与普通队列项同权） */
-  const [queueOnlyNext, setQueueOnlyNext] = useState(false);
+  const [localQueueOnlyNext, setLocalQueueOnlyNext] = useState(false);
+  const queueOnlyNext = queueOnlyBySession ?? localQueueOnlyNext;
+  const setQueueOnlyNext = onQueueOnlyChange ?? setLocalQueueOnlyNext;
   /** 对账/轮询快照把「修改」回填行判为 unknown：输入框若仍是那份**未改动**的
    *  回填正文，立即清空——unknown 的原条目可能已投出，保留正文会诱导重发双投。
    *  用户已编辑出的新稿不代清（不同内容 = 新的独立动作，由草稿指纹闸另行判断）。
@@ -3682,7 +3756,9 @@ export default function MessageComposer({
         return;
       }
       const needsActionId =
-        sendInfo?.channels?.some((c) => c.startsWith("headless_codex_")) ?? false;
+        (sendInfo?.channels?.some((c) => c.startsWith("headless_codex_")) ?? false) ||
+        sendInfo?.channels?.includes("desktop_ax") === true ||
+        sendInfo?.route === "desktop_ax";
       // F6：actionId 按逻辑发送的载荷键控（见 codexActionPayloadRef 声明处）——
       // 上一动作结果未知（核对锚在 ref）时：同载荷重按 = 运输重试（同 ID）；换正文
       // = 新逻辑发送（新 ID——否则撞 action_conflict 且旧锚死锁）。
@@ -4280,6 +4356,70 @@ export default function MessageComposer({
               releaseWarning: res.releaseWarning,
             });
           }
+        } else if (
+          res.status === "desktop_ax_delivered" ||
+          res.status === "desktop_ax_not_touched" ||
+          res.status === "desktop_ax_touched_not_submitted" ||
+          res.status === "desktop_ax_maybe_submitted" ||
+          res.status === "desktop_ax_unavailable"
+        ) {
+          codexActionIdRef.current = null;
+          codexActionPayloadRef.current = null;
+          switch (res.status) {
+            case "desktop_ax_delivered":
+              clearSubmittedDraftText(submittedDraftVersion);
+              clearSubmittedAttachments(submittedAttachmentIds);
+              setReceipt({
+                kind: "desktopAx",
+                variant: "delivered",
+                actionId: res.actionId,
+                text: fullText,
+                reasonCode: res.reasonCode,
+                desktopViewMayHaveChanged: res.desktopViewMayHaveChanged,
+              });
+              break;
+            case "desktop_ax_not_touched":
+              setReceipt({
+                kind: "desktopAx",
+                variant: "notTouched",
+                actionId: res.actionId,
+                text: fullText,
+                reasonCode: res.reasonCode,
+                desktopViewMayHaveChanged: res.desktopViewMayHaveChanged,
+              });
+              break;
+            case "desktop_ax_touched_not_submitted":
+              setReceipt({
+                kind: "desktopAx",
+                variant: "touchedNotSubmitted",
+                actionId: res.actionId,
+                text: fullText,
+                reasonCode: res.reasonCode,
+                desktopViewMayHaveChanged: res.desktopViewMayHaveChanged,
+              });
+              break;
+            case "desktop_ax_maybe_submitted":
+              setReceipt({
+                kind: "desktopAx",
+                variant: "maybeSubmitted",
+                actionId: res.actionId,
+                text: fullText,
+                reasonCode: res.reasonCode,
+                desktopViewMayHaveChanged: res.desktopViewMayHaveChanged,
+              });
+              break;
+            default:
+              setReceipt({
+                kind: "desktopAx",
+                variant: "unavailable",
+                actionId: res.actionId,
+                text: fullText,
+                reasonCode: res.reasonCode,
+                desktopViewMayHaveChanged: res.desktopViewMayHaveChanged,
+              });
+              break;
+          }
+          onQueueChanged?.();
         } else if (res.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);
           clearSubmittedAttachments(submittedAttachmentIds);
@@ -5196,16 +5336,34 @@ export default function MessageComposer({
    *  TUI 实忙」窗口变相插队）；忙时失败/复核失败条目仍在队（onConfirmed 不触发）
    *  则不置标志，取消「修改」意图后的排队视图照旧 */
   const retractForEdit = useCallback(
-    async (item: QueueItemView) => {
+    async (item: QueueItemView, options?: { confirmedReplace?: boolean }) => {
       if (queueItemNeedsReview(item)) {
         setRecallConfirmItem(null);
         return;
       }
       if (busy) return;
+      const capturedSid = session.id;
+      const capturedDraftVersion = draftVersionRef.current;
       await retractWithOutcome(item.id, item.position, item.content, () => {
+        const restoredText = stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS);
+        if (
+          (!options?.confirmedReplace && textRef.current.length > 0) ||
+          draftVersionRef.current !== capturedDraftVersion
+        ) {
+          setPendingEdits((current) => [
+            ...current,
+            {
+              sessionId: capturedSid,
+              actionId: `legacy-queue-${item.id}`,
+              text: restoredText,
+              sourceDraftRevision: capturedDraftVersion,
+              queueOnly: true,
+            },
+          ]);
+          return;
+        }
         // Q2：「修改」回填 = 草稿被整体替换（版本前移）
         draftVersionRef.current += 1;
-        const restoredText = stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS);
         restoredEditRef.current = { itemId: item.id, text: restoredText };
         setText(restoredText);
         // 用户确认替换整个草稿后，旧附件才随草稿一起替换；队列正文中的
@@ -5221,7 +5379,7 @@ export default function MessageComposer({
         inputRef.current?.focus();
       });
     },
-    [busy, retractWithOutcome, setText, setAttachments]
+    [busy, retractWithOutcome, setText, setAttachments, setQueueOnlyNext, setPendingEdits, session.id]
   );
 
   const handleEdit = useCallback(
@@ -5769,6 +5927,26 @@ export default function MessageComposer({
             {i18n.t(receipt.message)}
           </span>
         )}
+        {receipt.kind === "desktopAx" && (
+          <span
+            data-testid="send-receipt-desktop-ax"
+            data-variant={receipt.variant}
+            data-reason={receipt.reasonCode ?? ""}
+            className={
+              receipt.variant === "delivered"
+                ? "rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
+                : receipt.variant === "touchedNotSubmitted" ||
+                    receipt.variant === "maybeSubmitted"
+                  ? "rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+                  : "rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+            }
+          >
+            {desktopAxCopy(receipt.variant, receipt.reasonCode)}
+            {receipt.variant !== "delivered" && receipt.desktopViewMayHaveChanged
+              ? ` ${i18n.t("mobile.codex.adapt.desktopViewMayHaveChanged")}`
+              : null}
+          </span>
+        )}
         {receipt.kind === "delivered" && (
           <span
             data-testid="send-receipt-delivered"
@@ -6254,7 +6432,27 @@ export default function MessageComposer({
   ];
 
   return (
-    <div data-testid="message-composer" className="shrink-0 border-t border-[var(--cb)] px-3 py-2">
+    <div
+      data-testid="message-composer"
+      className="shrink-0 border-t border-[var(--cb)] px-3 py-2"
+      onDragOver={
+        uploadOnly
+          ? (e) => {
+              if (Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault();
+            }
+          : undefined
+      }
+      onDrop={
+        uploadOnly
+          ? (e) => {
+              const files = Array.from(e.dataTransfer.files);
+              if (files.length === 0) return;
+              e.preventDefault();
+              if (attachmentsEnabled && !attachmentsReadOnly && canUpload) void addFiles(files);
+            }
+          : undefined
+      }
+    >
       {/* 不可注入：同一处原因呈现（send-info 的 reason/reasonCode）。
           ZCode 会话不挂本组件（SessionDetail 路由到 ZcodeControlPanel），其只读原因
           面（配置/连接/离线）由面板就地申报。 */}
@@ -6274,6 +6472,7 @@ export default function MessageComposer({
 
               consumedActionIdsRef.current.add(pendingEdit.actionId);
               setText(pendingEdit.text);
+              if (pendingEdit.queueOnly) setQueueOnlyNext(true);
               if (onEditDraftConsumed) onEditDraftConsumed(pendingEdit.actionId);
               else setPendingEdits((current) => current.filter((draft) => draft !== pendingEdit));
               inputRef.current?.focus();
@@ -6290,6 +6489,7 @@ export default function MessageComposer({
               setText((current) =>
                 current ? `${current}\n\n${pendingEdit.text}` : pendingEdit.text
               );
+              if (pendingEdit.queueOnly) setQueueOnlyNext(true);
               if (onEditDraftConsumed) onEditDraftConsumed(pendingEdit.actionId);
               else setPendingEdits((current) => current.filter((draft) => draft !== pendingEdit));
               inputRef.current?.focus();
@@ -6603,7 +6803,7 @@ export default function MessageComposer({
               onClick={() => {
                 const item = recallConfirmItem;
                 setRecallConfirmItem(null);
-                void retractForEdit(item);
+                void retractForEdit(item, { confirmedReplace: true });
               }}
               className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-800 disabled:opacity-40 dark:text-amber-200"
             >
@@ -6812,14 +7012,13 @@ export default function MessageComposer({
         onDragOver={(e) => {
           if (!Array.from(e.dataTransfer.types).includes("Files")) return;
           e.preventDefault();
-          e.dataTransfer.dropEffect = attachmentsEnabled && injectable && !noCwd ? "copy" : "none";
+          e.dataTransfer.dropEffect = attachmentsEnabled && canUpload ? "copy" : "none";
         }}
         onDrop={(e) => {
           const files = Array.from(e.dataTransfer.files);
           if (files.length === 0) return;
           e.preventDefault();
-          if (attachmentsEnabled && !attachmentsReadOnly && injectable && !noCwd)
-            void addFiles(files);
+          if (attachmentsEnabled && !attachmentsReadOnly && canUpload) void addFiles(files);
         }}
         rows={2}
         disabled={(!injectable && !allowLocalDraft) || busy}
