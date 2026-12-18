@@ -43868,3 +43868,19 @@ mod nq_task1_listener_tests {
     }
 
 }
+
+/// 计划 `docs/engineering/plans/2026-12-10-codex-ordinary-dev-native-send.md`
+/// Task 2 RED 起；模块内容自身再带 `windows/debug_assertions` 门。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_tests.rs"]
+mod ordinary_dev_native_send_tests;
+
+/// 普通形态证据装载与契约形状（2026-12-13 审查缺陷红灯组；独立模块，不触旧夹具文件）。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_evidence_tests.rs"]
+mod ordinary_dev_native_send_evidence_tests;
+
+/// 普通形态对账与过期票审查缺陷红灯组（2026-12-13 任务三；独立模块，不触旧夹具文件）。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_reconcile_tests.rs"]
+mod ordinary_dev_native_send_reconcile_tests;
