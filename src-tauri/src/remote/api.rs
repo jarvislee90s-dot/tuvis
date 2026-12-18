@@ -1494,6 +1494,7 @@ pub async fn pair_status(headers: axum::http::HeaderMap) -> Response {
             serde_json::json!({ "error": "forbidden" }),
         );
     };
+    #[allow(unused_mut)]
     let mut body = serde_json::json!({
         "paired": true,
         "approved": pair_device_approved(&device),
@@ -1792,6 +1793,7 @@ fn persist_and_cookie(
                 // 回落 UIA/普通语义，见该函数内的编译谓词 P）。
                 let approved = pair_device_approved(device_id.as_str());
                 let host_id = "local";
+                #[allow(unused_mut)]
                 let mut body = serde_json::json!({
                     "ok": true,
                     "paired": true,
@@ -7470,6 +7472,7 @@ pub async fn session_send_info(
         .map(|found| (found, unique_codex_app))
     })
     .await;
+    #[allow(unused_variables)]
     let (session, unique_codex_app) = match resolved {
         Ok(Ok((found, unique))) => (found, unique),
         Ok(Err(SessionSendLookupError::ToolMismatch)) => return tool_mismatch_response(),
@@ -8921,6 +8924,7 @@ pub async fn session_attachment(
     {
         return tool_mismatch_response();
     }
+    #[allow(unused_variables)]
     let binding = headers
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
@@ -8947,6 +8951,7 @@ pub async fn session_attachment(
         .get("interaction_route")
         .map(String::as_str)
         .unwrap_or("legacy");
+    #[allow(unused_variables)]
     let binding = headers
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
@@ -9441,7 +9446,7 @@ pub async fn session_attachment_preview(
             return Err(StatusCode::FORBIDDEN);
         }
         let session = match unique_file_session(
-            (read_state.fresh_session_source)().sessions,
+            read_state.fresh_session_source().sessions,
             &read_sid,
             None,
         ) {

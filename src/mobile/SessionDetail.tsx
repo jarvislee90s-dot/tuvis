@@ -79,6 +79,7 @@ import PendingRequestCard, { CodexAvailabilityBanner } from "./PendingRequestCar
 import AsyncQuestionGroupCard from "./AsyncQuestionGroupCard";
 import CodexOperationToolbar from "./CodexOperationToolbar";
 import CodexAdaptSheet from "./CodexAdaptSheet";
+import { codexAxStatusCopy } from "./codex-ax-status";
 import QuestionSkipControls from "./QuestionSkipControls";
 import {
   fetchCodexAdaptStatus,
@@ -248,6 +249,17 @@ interface SessionDetailBaseProps {
   windowDetached?: boolean;
   /** B1：逐窗重选成功后通知 App 用同 id + 新 windowIdentity 的 live 行替换 selected。 */
   onWindowIdentityChanged?: (newWindowIdentity: string) => void;
+  /** 兼容测试夹具：按会话键持有的草稿与队列回填稿（无外部 workspace store 时生效）。 */
+  composerDrafts?: Record<string, { text: string; revision: number }>;
+  onComposerDraftsChange?: import("react").Dispatch<
+    import("react").SetStateAction<Record<string, { text: string; revision: number }>>
+  >;
+  editDrafts?: Record<string, ComposerDraftRequest[]>;
+  onEditDraftsChange?: import("react").Dispatch<
+    import("react").SetStateAction<Record<string, ComposerDraftRequest[]>>
+  >;
+  isEditDraftConsumed?: (sessionKey: string, actionId: string) => boolean;
+  onEditDraftConsumed?: (sessionKey: string, actionId: string) => void;
 }
 
 /** T05：工作区数据必须是「快照 + 写回」成对出现（union 拒绝半套 props）。
@@ -588,29 +600,54 @@ export default function SessionDetail(props: SessionDetailProps) {
     session.dshInstanceId,
   ]);
   const [fallbackStore] = useState(createWorkspaceStore);
-  const [edits, setEdits] = useState<Record<string, ComposerDraftRequest[]>>({});
+  const [localEdits, setLocalEdits] = useState<Record<string, ComposerDraftRequest[]>>({});
+  const edits = props.editDrafts ?? localEdits;
+  const setEdits = props.onEditDraftsChange ?? setLocalEdits;
+  const localConsumedEditIdsRef = useRef<Record<string, Set<string>>>({});
+  const [editScope, setEditScope] = useState<string>("");
+  const editDraftKey = editScope ? `${identity}|${editScope}` : identity;
+  const legacySessionKey = JSON.stringify([session.agentType, session.dshInstanceId, session.id]);
   const enqueueEditDraft = useCallback(
     (draft: ComposerDraftRequest) => {
-      setEdits((current) => ({ ...current, [identity]: [...(current[identity] ?? []), draft] }));
+      const targetKey = props.editDrafts !== undefined ? legacySessionKey : editDraftKey;
+      const alreadyConsumed = props.isEditDraftConsumed
+        ? props.isEditDraftConsumed(targetKey, draft.actionId)
+        : localConsumedEditIdsRef.current[targetKey]?.has(draft.actionId) === true;
+      if (alreadyConsumed) return;
+      setEdits((current) => {
+        const list = current[targetKey] ?? [];
+        if (list.some((item) => item.actionId === draft.actionId)) return current;
+        return { ...current, [targetKey]: [...list, draft] };
+      });
     },
-    [identity]
+    [editDraftKey, legacySessionKey, props.editDrafts, props.isEditDraftConsumed, setEdits]
   );
   const consumeEditDraft = useCallback(
     (actionId: string) => {
+      const targetKey = props.editDrafts !== undefined ? legacySessionKey : editDraftKey;
+      if (props.onEditDraftConsumed) {
+        props.onEditDraftConsumed(targetKey, actionId);
+      } else {
+        const set = (localConsumedEditIdsRef.current[targetKey] ??= new Set());
+        set.add(actionId);
+      }
       setEdits((current) => ({
         ...current,
-        [identity]: (current[identity] ?? []).filter((draft) => draft.actionId !== actionId),
+        [targetKey]: (current[targetKey] ?? []).filter((draft) => draft.actionId !== actionId),
       }));
     },
-    [identity]
+    [editDraftKey, legacySessionKey, props.editDrafts, props.onEditDraftConsumed, setEdits]
   );
+  const activeEditKey = props.editDrafts !== undefined ? legacySessionKey : editDraftKey;
   return (
     <SessionDetailContent
       {...props}
       key={identity}
       identity={identity}
+      editDraftKey={activeEditKey}
+      onEditScopeChange={setEditScope}
       fallbackStore={fallbackStore}
-      editDraft={edits[identity]?.[0]}
+      editDraft={edits[activeEditKey]?.[0]}
       enqueueEditDraft={enqueueEditDraft}
       consumeEditDraft={consumeEditDraft}
     />
@@ -619,7 +656,11 @@ export default function SessionDetail(props: SessionDetailProps) {
 
 function SessionDetailContent({
   identity,
+  editDraftKey,
+  onEditScopeChange,
   fallbackStore,
+  composerDrafts: externalComposerDrafts,
+  onComposerDraftsChange,
   editDraft,
   enqueueEditDraft,
   consumeEditDraft,
@@ -648,6 +689,8 @@ function SessionDetailContent({
   refreshSignal,
 }: SessionDetailProps & {
   identity: string;
+  editDraftKey: string;
+  onEditScopeChange: (scope: string) => void;
   fallbackStore: ReturnType<typeof createWorkspaceStore>;
   editDraft?: ComposerDraftRequest;
   enqueueEditDraft: (draft: ComposerDraftRequest) => void;
@@ -818,7 +861,49 @@ function SessionDetailContent({
         : undefined;
   /** partial（外部绑定不完整）与只读批次：附件区只读且禁发（见上方契约）。 */
   const attachmentsReadOnly = attachmentBinding === "partial";
-  /** 最新写回口（滚动节流计时器 / 卸载 flush 用，避免闭包拿到旧 key 的回调） */
+  const legacyDraftKey = JSON.stringify([session.agentType, session.dshInstanceId, session.id]);
+  const effectiveDraftText =
+    attachmentBinding === "standalone" && externalComposerDrafts !== undefined
+      ? (externalComposerDrafts[legacyDraftKey]?.text ?? "")
+      : workspaceState.draft;
+  const effectiveDraftVersion =
+    attachmentBinding === "standalone" && externalComposerDrafts !== undefined
+      ? (externalComposerDrafts[legacyDraftKey]?.revision ?? 0)
+      : workspaceState.draftVersion;
+  const effectiveChangeDraftText = useCallback(
+    (value: string | ((prev: string) => string)) => {
+      if (attachmentBinding === "standalone" && onComposerDraftsChange !== undefined) {
+        onComposerDraftsChange((prev) => {
+          const cur = prev[legacyDraftKey] ?? { text: "", revision: 0 };
+          const nextText = typeof value === "function" ? value(cur.text) : value;
+          return {
+            ...prev,
+            [legacyDraftKey]: { text: nextText, revision: cur.revision + 1 },
+          };
+        });
+        return;
+      }
+      changeDraftText(value);
+    },
+    [attachmentBinding, changeDraftText, legacyDraftKey, onComposerDraftsChange]
+  );
+  const effectiveClearSubmittedDraft = useCallback(
+    (submittedVersion: number) => {
+      if (attachmentBinding === "standalone" && onComposerDraftsChange !== undefined) {
+        onComposerDraftsChange((prev) => {
+          const cur = prev[legacyDraftKey];
+          if (!cur || cur.revision !== submittedVersion) return prev;
+          return {
+            ...prev,
+            [legacyDraftKey]: { text: "", revision: cur.revision + 1 },
+          };
+        });
+        return;
+      }
+      clearSubmittedDraft(submittedVersion);
+    },
+    [attachmentBinding, clearSubmittedDraft, legacyDraftKey, onComposerDraftsChange]
+  );
   const updateWorkspaceRef = useRef(updateWorkspace);
   useEffect(() => {
     updateWorkspaceRef.current = updateWorkspace;
@@ -830,7 +915,22 @@ function SessionDetailContent({
   }, [workspaceState]);
 
   const appForm = session.agentType === "codex" && session.form === "app";
-  const [messages, setMessages] = useState<SessionMessage[] | null>(null);
+  const contentIdentity = JSON.stringify([
+    session.agentType,
+    session.dshInstanceId ?? null,
+    session.id,
+    appForm,
+  ]);
+  const [messagesState, setMessagesState] = useState<{
+    identity: string;
+    messages: SessionMessage[];
+    codexSavedSource?: "rollout" | "thread_history";
+    truncated: boolean;
+  } | null>(null);
+  const messages = messagesState?.identity === contentIdentity ? messagesState.messages : null;
+  const codexSavedSource =
+    messagesState?.identity === contentIdentity ? messagesState.codexSavedSource : undefined;
+  const truncated = messagesState?.identity === contentIdentity ? messagesState.truncated : false;
   /** **B2.4**：透传给 MessageComposer 的最近用户消息稳定切片（晚到对账输入）。
    *  只给 `seq` + `ts` + `content`（协议零新增）；**首屏未加载（messages=null）时
    *  返回 `undefined`**——composer 据此把提交快照标成 Unknown，绝不当空快照。
@@ -1083,13 +1183,14 @@ function SessionDetailContent({
   const codexRuntime = codexState?.runtimeStatus ?? null;
   const codexPendingCount = codexState?.pending.length ?? -1;
   const codexRevisionNow = codexState?.revision ?? null;
+  const codexStale = codexState?.stale === true;
   // R-T4：队列暂停事实（旧载荷缺省 undefined → 与 false 同签——只有真实翻转才触发）
   const codexQueuePaused = codexState?.queuePaused === true;
   const prevFrameSigRef = useRef<string | null>(null);
   const sendInfoDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendInfoFirstPendingAtRef = useRef<number | null>(null);
   useEffect(() => {
-    // 帧签名：档位 / 运行态 / pending 数 / revision / 队列暂停任一变化 = 一帧事件。
+    // 帧签名：档位 / 运行态 / pending 数 / revision / stale / 队列暂停任一变化 = 一帧事件。
     // 首拍（null → 首帧）不触发——composer 挂载时本来就会拉一次。
     // Gate F 修正：挂载渲染（codexState=null）**不是帧**——不写哨兵。此前哨兵在
     // 挂载即被写成 null 态签名字符串，导致首帧（snapshot）被误判为变化：去抖
@@ -1098,12 +1199,12 @@ function SessionDetailContent({
     const sig =
       codexAvailability === null
         ? null
-        : `${codexAvailability}|${codexRuntime}|${codexPendingCount}|${codexRevisionNow}|${codexQueuePaused ? "paused" : "resumed"}`;
+        : `${codexAvailability}|${codexRuntime}|${codexPendingCount}|${codexRevisionNow}|${codexStale ? "stale" : "fresh"}|${codexQueuePaused ? "paused" : "resumed"}`;
     if (sig === null) return;
     const prev = prevFrameSigRef.current;
     prevFrameSigRef.current = sig;
     // 首帧（prev=null = 哨兵未置）只记录不触发——composer 挂载时本来就拉一次；
-    // 此后只有签名真变化（availability/runtimeStatus/pending 数/revision/queuePaused）
+    // 此后只有签名真变化（availability/runtimeStatus/pending 数/revision/stale/queuePaused）
     // 才触发。
     if (prev === null || prev === sig) return;
     // 去抖 + 上限等待（CodexQueuePanel 同款：合并流式帧、不被流式饿死）
@@ -1122,6 +1223,7 @@ function SessionDetailContent({
     codexRuntime,
     codexPendingCount,
     codexRevisionNow,
+    codexStale,
     codexQueuePaused,
     bumpSendInfo,
   ]);
@@ -1501,6 +1603,23 @@ function SessionDetailContent({
     (codexState.availability === "controllable" ||
       codexState.availability === "send_only" ||
       codexState.availability === "read_only");
+  const [preferCodexDisk, setPreferCodexDisk] = useState(false);
+  const [showCodexSqlite, setShowCodexSqlite] = useState(false);
+  useEffect(() => {
+    setShowCodexSqlite(false);
+    setPreferCodexDisk(false);
+  }, [appForm, session.id, session.agentType, session.dshInstanceId]);
+  const formalOnlyHistory = nqHistoryActive;
+  const effectiveShowCodexSqlite = appForm && showCodexSqlite && !formalOnlyHistory;
+  const canChooseCodexDisk =
+    !formalOnlyHistory && codexProjectionActive && codexState?.stale === true && !!messages?.length;
+  const codexProjectionBody =
+    !formalOnlyHistory &&
+    codexProjectionActive &&
+    !effectiveShowCodexSqlite &&
+    !(canChooseCodexDisk && preferCodexDisk);
+  const axSendInfo =
+    appForm && currentCodexSendInfo?.route === "desktop_ax" ? currentCodexSendInfo : null;
   // 一次性归属在 effect 提交后写入，render 只读已提交状态；不在 render 中写 ref，
   // 未提交的并发渲染不会污染后续 timeline/dock 归属。
   const [pendingAssignments, setPendingAssignments] = useState<Record<string, "timeline" | "dock">>(
@@ -1582,17 +1701,22 @@ function SessionDetailContent({
   );
   // 头部截断标记（Bug 1，M3 验收）：后端字节窗切掉文件头时为 true——
   // 即使本页条数 < limit 也存在更早内容，按钮必须可见
-  const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<LoadError | null>(null);
   const [loading, setLoading] = useState(true);
   // 「加载更早消息」：limit 递增整页重拉（后端取文件序尾部 limit 条）
   const [limit, setLimit] = useState(PAGE_LIMIT);
   // 手动刷新信号（页头刷新按钮/错误重试）；F6 轮询同样 bump 此信号复用重拉链路
   const [refreshTick, setRefreshTick] = useState(0);
-  const onCodexSendInfo = useCallback((info: SendInfo | null) => {
-    setCurrentCodexSendInfo(info);
-    setNqSendInfo(info?.route === "desktop_native_queue" ? info : null);
-  }, []);
+  const onCodexSendInfo = useCallback(
+    (info: SendInfo | null) => {
+      setCurrentCodexSendInfo(info);
+      setNqSendInfo(info?.route === "desktop_native_queue" ? info : null);
+      if (info && (info.pairingScope || info.hostId)) {
+        onEditScopeChange(JSON.stringify([info.pairingScope ?? null, info.hostId ?? null]));
+      }
+    },
+    [onEditScopeChange]
+  );
   /** **B2.4 修复轮 1（Important 5）**：composer 在 `submitted` 后请求立即重读
    *  消息（复用本页 `refreshTick` 既有读取链；不做新轮询协议）。 */
   const refreshMessagesNow = useCallback(() => setRefreshTick((t) => t + 1), []);
@@ -1975,13 +2099,18 @@ function SessionDetailContent({
       inflight = true;
       setLoading(true);
       setError(null);
+      const reqIdentity = contentIdentity;
       fetchSessionMessages(session.agentType, session.id, limit, {
         expectedHostId: expectedHostId ?? currentConfirmedHostId(),
       })
         .then((pg) => {
           if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
-          setMessages(pg.messages);
-          setTruncated(pg.truncated);
+          setMessagesState({
+            identity: reqIdentity,
+            messages: pg.messages,
+            codexSavedSource: pg.codexSavedSource,
+            truncated: pg.truncated,
+          });
         })
         .catch((e: unknown) => {
           if (alive && isPairingEpochCurrent(pairingEpoch))
@@ -2015,6 +2144,7 @@ function SessionDetailContent({
 
   // 消息流拉取：挂载 / limit 变化 / 手动刷新时重拉（整页替换；M3 不做增量追加
   // 与滚动位置保持——「加载更多」按钮替代无限滚动的裁决即含此简化）
+  const messagesRequestRef = useRef(0);
   useEffect(() => {
     if (!dshWaitingScope) setApprovalScope(null);
     if (session.agentType === "opencode") {
@@ -2023,31 +2153,42 @@ function SessionDetailContent({
       return;
     }
     let alive = true;
+    const reqId = ++messagesRequestRef.current;
+    const reqIdentity = contentIdentity;
     setLoading(true);
     setError(null);
     const pairingEpoch = currentPairingEpoch();
     fetchSessionMessages(session.agentType, session.id, limit, {
       expectedHostId: expectedHostId ?? currentConfirmedHostId(),
       instanceId: session.dshInstanceId,
+      codexSavedSource: effectiveShowCodexSqlite ? "thread_history" : undefined,
     })
       .then((pg) => {
-        if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
-        setMessages(pg.messages);
-        setTruncated(pg.truncated);
+        if (!alive || reqId !== messagesRequestRef.current || !isPairingEpochCurrent(pairingEpoch))
+          return;
+        setMessagesState({
+          identity: reqIdentity,
+          messages: pg.messages,
+          codexSavedSource: pg.codexSavedSource,
+          truncated: pg.truncated,
+        });
         setDshModelSummary(pg.dshModelSummary ?? null);
         setApprovalScope(dshWaitingScope);
       })
       .catch((e: unknown) => {
-        if (alive && isPairingEpochCurrent(pairingEpoch)) setApprovalScope(null);
+        if (alive && reqId === messagesRequestRef.current && isPairingEpochCurrent(pairingEpoch))
+          setApprovalScope(null);
         if (
           alive &&
+          reqId === messagesRequestRef.current &&
           isPairingEpochCurrent(pairingEpoch) &&
           !(e instanceof ApiError && e.status === 409)
         )
           setError({ status: e instanceof ApiError ? e.status : null });
       })
       .finally(() => {
-        if (alive && isPairingEpochCurrent(pairingEpoch)) setLoading(false);
+        if (alive && reqId === messagesRequestRef.current && isPairingEpochCurrent(pairingEpoch))
+          setLoading(false);
       });
     return () => {
       alive = false;
@@ -2060,6 +2201,9 @@ function SessionDetailContent({
     session.dshInstanceId,
     expectedHostId,
     dshWaitingScope,
+    appForm,
+    effectiveShowCodexSqlite,
+    contentIdentity,
   ]);
 
   // F6：页面可见期间每 10s 静默轮询刷新会话内容。复用 refreshTick 信号走上方既有
@@ -2427,6 +2571,25 @@ function SessionDetailContent({
 
   // 点文件链接（消息正文）→ 预览。Bug 2 顺手项（spec P9「按屏幕宽度自适应」）：
   // ≥768px 分屏（2026-09-20 裁决 + T2 决策 2 收口：宽屏默认 split-h = 左对话右文件）、
+  const previewStagedAttachment = useCallback(
+    (path: string, stagedAttachmentId?: string) => {
+      previewTouchedRef.current = true;
+      onRequestDetail?.();
+      const pairingEpoch = currentPairingEpoch();
+      setPreview((p) => ({
+        sheet: "files",
+        open: { kind: "file", path, stagedAttachmentId },
+        mode: p?.mode ?? "fullscreen",
+        backToList: false,
+        address: null,
+        openFrom: "message",
+        pairingEpoch,
+        openSeq: (p?.openSeq ?? 0) + 1,
+      }));
+    },
+    [onRequestDetail, setPreview]
+  );
+
   // <768px 全屏；手动切换随时覆盖该默认值。2026-10-27 起横屏恒 split-h（见 defaultPreviewMode）。
   // 正文进入 → files sheet 选中该文件，backToList=false（无返回列表按钮，既有行为不变）
   const openFile = useCallback(
@@ -3654,6 +3817,11 @@ function SessionDetailContent({
         {/* 2026-10-20 复审 P2：Codex 控件**不跟随**旧 `isSummary`（idle/finished 时
           QuestionCard 的总结态隐藏条件）；能力、pending、屏障与队列按投影真实状态
           展示。QuestionCard 仍保持原总结态门（终端卡行为不变）。 */}
+        {axSendInfo !== null && (
+          <p data-testid="codex-ax-send-note" className="text-xs text-[var(--mut)]">
+            {codexAxStatusCopy(axSendInfo)}
+          </p>
+        )}
         {codexState !== null ? (
           <>
             {/* R16：App 会话不再挂"总能力徽标"（逐操作工具栏已承担解释职责）；
@@ -3669,6 +3837,8 @@ function SessionDetailContent({
             ) : (
               // R16：App 会话去掉"总能力徽标"，但**stale（断链/换代）必须如实显示**。
               // 普通 Windows 原生模式不依赖旧 Desktop IPC，不再弹陈旧的 IPC 断连横幅。
+              axSendInfo === null &&
+              nqSendInfo === null &&
               currentCodexSendInfo?.codexWindowsText?.environment !== "ordinary_native" &&
               codexState.stale && (
                 <p
@@ -3716,6 +3886,7 @@ function SessionDetailContent({
                 // R07：能力表消费**页面同版**事实（含展示缓存补过的 support），
                 // 不读独立 GET 的旧快照。
                 effectiveOperations={nqSendInfo === null ? codexDisplay.operations : undefined}
+                axSendInfo={axSendInfo}
                 nativeQueue={nqSendInfo !== null}
                 windowsText={currentCodexSendInfo?.codexWindowsText}
               />
@@ -3942,8 +4113,10 @@ function SessionDetailContent({
                 refreshSignal={queueTick}
                 onQueueStateChanged={bumpSendInfo}
                 onEditDraft={enqueueEditDraft}
+                draftRevision={effectiveDraftVersion}
                 hasDraft={composerHasDraft}
                 keepEditDraftOnUnmount
+                disconnected={codexState.stale || codexState.availability === "unavailable"}
                 readOnly={attachmentsReadOnly}
                 nativeQueueMode={
                   nqSendInfo?.codexWindowsText?.environment === "ordinary_native" ||
@@ -4056,10 +4229,10 @@ function SessionDetailContent({
         sessionId={session.id}
         sessionLabel={session.title ?? session.projectName}
         projectPath={session.projectPath}
-        draftText={workspaceState.draft}
-        draftVersion={workspaceState.draftVersion}
-        onDraftTextChange={changeDraftText}
-        onClearSubmittedDraft={clearSubmittedDraft}
+        draftText={effectiveDraftText}
+        draftVersion={effectiveDraftVersion}
+        onDraftTextChange={effectiveChangeDraftText}
+        onClearSubmittedDraft={effectiveClearSubmittedDraft}
         // C07：附件批次与未决发送同归会话工作区（切会话/重挂不丢）；只读态
         // （外部非空批次但无写入口）仍显示但禁上传/禁删/禁发。
         attachments={attachmentsForComposer}
@@ -4078,11 +4251,13 @@ function SessionDetailContent({
         recentUserMessagesTruncated={truncated}
         onRefreshMessages={refreshMessagesNow}
         editDraft={editDraft}
+        editDraftKey={editDraftKey}
         onEditDraftConsumed={consumeEditDraft}
-        draftText={workspaceState.draft}
-        draftVersion={workspaceState.draftVersion}
-        onDraftTextChange={changeDraftText}
-        onClearSubmittedDraft={clearSubmittedDraft}
+        onPreviewAttachment={previewStagedAttachment}
+        draftText={effectiveDraftText}
+        draftVersion={effectiveDraftVersion}
+        onDraftTextChange={effectiveChangeDraftText}
+        onClearSubmittedDraft={effectiveClearSubmittedDraft}
         attachments={attachmentsForComposer}
         attachmentVersion={workspaceState.attachmentVersion}
         onAttachmentsChange={changeAttachmentsForComposer}
@@ -4220,9 +4395,69 @@ function SessionDetailContent({
   };
 
   // 消息区（split 布局复用同一份 JSX）
+  const historySource = !appForm
+    ? null
+    : codexProjectionBody
+      ? codexState?.contentState === "ready" || codex.loadedMessages.length > 0
+        ? codexState?.stale
+          ? "snapshot"
+          : "ipc"
+        : null
+      : messages === null
+        ? null
+        : codexSavedSource === "thread_history"
+          ? "sqlite"
+          : (codexSavedSource ?? "saved");
+  const historySourceCopy = {
+    snapshot: "mobile.detail.codexSnapshotSource",
+    ipc: "mobile.detail.codexIpcSource",
+    sqlite: "mobile.detail.codexSqliteSource",
+    rollout: "mobile.detail.codexRolloutSource",
+    saved: "mobile.detail.codexHistorySource",
+  } as const;
   const messageArea = (
     <>
-      {codexProjectionActive && codexState !== null && (
+      {appForm && !formalOnlyHistory && (!codexProjectionBody || codexState?.stale) && (
+        <button
+          type="button"
+          data-testid="codex-sqlite-history-choice"
+          onClick={() => {
+            setMessagesState(null);
+            setShowCodexSqlite((previous) => !previous);
+          }}
+          className="mb-2 block text-xs text-[var(--mut)] underline"
+        >
+          {i18n.t(
+            showCodexSqlite
+              ? "mobile.detail.codexShowDefaultHistory"
+              : "mobile.detail.codexShowSqliteHistory"
+          )}
+        </button>
+      )}
+      {canChooseCodexDisk && !showCodexSqlite && (
+        <button
+          type="button"
+          data-testid="codex-history-source-choice"
+          onClick={() => setPreferCodexDisk((previous) => !previous)}
+          className="mb-2 block text-xs text-[var(--mut)] underline"
+        >
+          {i18n.t(
+            preferCodexDisk
+              ? "mobile.detail.codexShowLastSnapshot"
+              : "mobile.detail.codexShowSavedMessages"
+          )}
+        </button>
+      )}
+      {historySource && (
+        <p
+          data-testid="codex-history-source"
+          data-source={historySource}
+          className="mb-2 text-xs text-[var(--mut)]"
+        >
+          {i18n.t(historySourceCopy[historySource])}
+        </p>
+      )}
+      {codexProjectionBody && codexState !== null && (
         <div
           data-testid="codex-projection"
           data-availability={codexState.availability}
@@ -4326,7 +4561,7 @@ function SessionDetailContent({
           F9（2026-11-12 note §五）：Codex 投影激活时通用消息源被投影取代——
           通用展开/收起控件与通用 ul 同规则隐藏，不得操作隐藏源 */}
       {!nativeConversation &&
-        !codexProjectionActive &&
+        !codexProjectionBody &&
         isSummary &&
         toggleableMessages.length > 0 && (
           <div
@@ -4371,7 +4606,7 @@ function SessionDetailContent({
         </div>
       )}
       {!nativeConversation &&
-        !codexProjectionActive &&
+        !codexProjectionBody &&
         messages !== null &&
         !error &&
         messages.length === 0 && (
@@ -4425,7 +4660,7 @@ function SessionDetailContent({
         </button>
       )}
       <div ref={setConversationTarget} />
-      {!codexProjectionActive && !nativeConversation && hasLoadMore && (
+      {!codexProjectionBody && !nativeConversation && hasLoadMore && (
         <div className="pt-1 pb-3 text-center">
           <button
             type="button"
@@ -4444,7 +4679,7 @@ function SessionDetailContent({
         </div>
       )}
       {!nativeConversation &&
-        !codexProjectionActive &&
+        !codexProjectionBody &&
         messages !== null &&
         messages.length > 0 && (
           <ul className="space-y-2 pb-4">
@@ -4707,6 +4942,7 @@ function SessionDetailContent({
           session={session}
           filePath={preview.open.path}
           mediaRefId={preview.open.mediaRefId}
+          stagedAttachmentId={preview.open.stagedAttachmentId}
           windowIdentity={session.windowIdentity}
           fragment={
             previewAddress?.path === preview.open.path ? previewAddress.fragment : undefined

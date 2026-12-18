@@ -32,6 +32,8 @@ export type PendingAttachment = {
   rateBps?: number | null;
   /** 上传成功但本地排除规则未确认追加（服务端回执给的提示文本；缺省 = 无告警）。 */
   excludeWarning?: string;
+  /** P1-UPLOAD：仅暂存上传（未启用远程发送时，附件只落暂存、不上送消息）。 */
+  uploadOnly?: boolean;
 };
 
 /** 附件 MIME 身份：扩展名明确为 TIFF 时不依赖浏览器可能为空或误报的 MIME。 */

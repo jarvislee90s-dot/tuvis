@@ -404,6 +404,7 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             feature = "windows-codex-dev-scope"
         )
     )))]
+    #[allow(unused_variables)]
     let native_queue_candidate = false;
     // T1c-1（复审 P0-2）/ T1d-1（复审 R3-P0）/ 第五轮复审 P0：NQ 候选的最前置门
     // （双开 → 隔离根 → 实际打开库绑定）与 nest 外的裸前缀 `/m/api/v1/` 入口

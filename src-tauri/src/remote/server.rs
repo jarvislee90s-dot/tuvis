@@ -19,6 +19,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+#[allow(unused_imports)]
 use std::sync::{Arc, Mutex};
 
 use super::api;
@@ -21876,7 +21877,8 @@ pub(crate) mod tests {
     // 而屏读缝本身**只读当前屏**（不推进）。两者分开才能在测试里表达「按键被吞」
     // （发了键但屏不变）这类形态：那时把两次注入映射到同一屏即可。
     mod stage_screen {
-        use std::sync::{Arc, Mutex};
+        #[allow(unused_imports)]
+use std::sync::{Arc, Mutex};
 
         /// 屏序列 + 推进计数（按键推一格）。`Arc` 便于注入到假注入器与屏读缝两处。
         pub struct Script {
@@ -34526,7 +34528,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_mode_switch_claude_readback_not_cross_talked() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        #[allow(unused_imports)]
+use std::sync::{Arc, Mutex};
 
         let manual = screen_lines(&[
             "────────────────────────",

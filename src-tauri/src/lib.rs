@@ -131,12 +131,12 @@ fn candidate_asset_protocol_response(_request: http::Request<Vec<u8>>) -> http::
     candidate_asset_denied_response()
 }
 
-/// 构建期写入的候选装配证明：`Some(identifier)` 表示本构建正是该受控候选，
-/// `None` 表示不是这两个 Windows 候选之一。由 `build.rs` 在读取**本次有效合并
-/// 配置**（含 `TAURI_CONFIG` overlay）后生成。
-///
-/// 证明只说明「构建时的配置合格」，不能替代运行时对实际 Context 的核对；
-/// 两者必须同时成立。
+// 构建期写入的候选装配证明：`Some(identifier)` 表示本构建正是该受控候选，
+// `None` 表示不是这两个 Windows 候选之一。由 `build.rs` 在读取**本次有效合并
+// 配置**（含 `TAURI_CONFIG` overlay）后生成。
+//
+// 证明只说明「构建时的配置合格」，不能替代运行时对实际 Context 的核对；
+// 两者必须同时成立。
 include!(concat!(
     env!("OUT_DIR"),
     "/candidate_asset_protocol_proof.rs"

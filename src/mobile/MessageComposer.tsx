@@ -221,6 +221,7 @@ export interface ComposerDraftRequest {
   sessionId: string;
   actionId: string;
   text: string;
+  sourceDraftRevision?: number;
 }
 
 import { useClaudeStop } from "./useClaudeStop";
@@ -229,7 +230,9 @@ import type { DshTurnControl } from "./useDshTurnControl";
 interface MessageComposerProps {
   expectedHostId?: string;
   editDraft?: ComposerDraftRequest | null;
+  editDraftKey?: string;
   onEditDraftConsumed?: (actionId: string) => void;
+  onPreviewAttachment?: (path: string, stagedAttachmentId?: string) => void;
   draftText?: string;
   onDraftTextChange?: (value: import("react").SetStateAction<string>) => void;
   /** F04：共享工作区草稿版本（store 维护，每次草稿实际变化 +1）。发送时冻结为
@@ -971,7 +974,9 @@ export default function MessageComposer({
   turnControl,
   dshTurnControl,
   editDraft,
+  editDraftKey,
   onEditDraftConsumed,
+  onPreviewAttachment,
   draftText,
   onDraftTextChange,
   draftVersion,
@@ -1018,6 +1023,13 @@ export default function MessageComposer({
    *  身份变化在布局阶段（DOM 提交后、浏览器事件/微任务之前）**同步**推进代际；
    *  所有异步回写与 finally 收尾先校验自己发起时的代际，旧目标的迟到响应不得
    *  污染或清理新目标。 */
+  const nonFormTargetIdentity = JSON.stringify([
+    expectedHostId,
+    session.id,
+    session.agentType ?? null,
+    session.dshInstanceId ?? null,
+    session.windowIdentity ?? null,
+  ]);
   const targetIdentity = JSON.stringify([
     expectedHostId,
     session.id,
@@ -2097,7 +2109,7 @@ export default function MessageComposer({
   const ambiguousBodies = pendingState.ambiguous;
   const draftFingerprint = queueSendFingerprint(
     text,
-    attachments.filter((a) => a.status === "ready" && a.path).map((a) => a.path!)
+    attachments.filter((a) => !a.uploadOnly && a.status === "ready" && a.path).map((a) => a.path!)
   );
   const unknownSameDraft = terminal.unknown === draftFingerprint;
   const scope = untrackedSendScope(attachments);
@@ -2537,26 +2549,45 @@ export default function MessageComposer({
   }, [newestPendingSubmissionId, onRefreshMessages]);
 
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
+  const currentDraftRevision = draftVersion ?? draftVersionRef.current;
+  const editHasConflict = useCallback(
+    (draft: ComposerDraftRequest) =>
+      text.length > 0 ||
+      (draft.sourceDraftRevision !== undefined &&
+        draft.sourceDraftRevision !== currentDraftRevision),
+    [text, currentDraftRevision]
+  );
   const pendingEdit = onEditDraftConsumed
-    ? editDraft?.sessionId === session.id && text.length > 0
+    ? editDraft?.sessionId === session.id && editHasConflict(editDraft)
       ? editDraft
       : undefined
     : pendingEdits.find((draft) => draft.sessionId === session.id);
   const consumedEditRef = useRef<ComposerDraftRequest | null>(null);
+  const consumedActionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!editDraft || editDraft.sessionId !== session.id || consumedEditRef.current === editDraft)
+    consumedActionIdsRef.current.clear();
+    consumedEditRef.current = null;
+  }, [session.id, editDraftKey]);
+  useEffect(() => {
+    if (
+      !editDraft ||
+      editDraft.sessionId !== session.id ||
+      consumedEditRef.current === editDraft ||
+      consumedActionIdsRef.current.has(editDraft.actionId)
+    )
       return;
     consumedEditRef.current = editDraft;
-    if (text.length > 0 || pendingEdits.some((draft) => draft.sessionId === session.id)) {
+    if (editHasConflict(editDraft) || pendingEdits.some((draft) => draft.sessionId === session.id)) {
       if (!onEditDraftConsumed) setPendingEdits((current) => [...current, editDraft]);
     } else {
+      consumedActionIdsRef.current.add(editDraft.actionId);
       draftVersionRef.current += 1;
 
       setText(editDraft.text);
       onEditDraftConsumed?.(editDraft.actionId);
       inputRef.current?.focus();
     }
-  }, [editDraft, session.id, text, pendingEdits, onEditDraftConsumed, setText]);
+  }, [editDraft, session.id, editHasConflict, pendingEdits, onEditDraftConsumed, setText]);
 
   /** S5：重试关联——明确未送达后用户点「重试」时记录原动作 ID（安全引用，展示前 8 位） */
   const retriedFromRef = useRef<string | null>(null);
@@ -2612,10 +2643,15 @@ export default function MessageComposer({
    *  回执由代际校验丢弃；这里只保证新目标从干净状态开始，且旧 finally 不会清理
    *  新目标的状态。 */
   const resetTargetRef = useRef(targetIdentity);
+  const resetNonFormTargetRef = useRef(nonFormTargetIdentity);
   const [activeTargetIdentity, setActiveTargetIdentity] = useState(targetIdentity);
   useLayoutEffect(() => {
+    const formOnlyChange =
+      resetTargetRef.current !== targetIdentity &&
+      resetNonFormTargetRef.current === nonFormTargetIdentity;
     if (resetTargetRef.current === targetIdentity) return;
     resetTargetRef.current = targetIdentity;
+    resetNonFormTargetRef.current = nonFormTargetIdentity;
     setActiveTargetIdentity(targetIdentity);
     codexActionIdRef.current = null;
     codexActionPayloadRef.current = null;
@@ -2624,7 +2660,10 @@ export default function MessageComposer({
     // 同步推进代际（布局阶段，早于浏览器事件与微任务）；所有异步闭包在发起时
     // 捕获该值、回写前比对权威 ref。UI 复位与代际前移同点完成。
     targetGenerationRef.current += 1;
-    sendEpochRef.current += 1;
+    if (!formOnlyChange) {
+      sendEpochRef.current += 1;
+      setReceipt(null);
+    }
     dshSendingRef.current = false;
     if (deadlineTimerRef.current !== null) {
       clearTimeout(deadlineTimerRef.current.timer);
@@ -2632,7 +2671,6 @@ export default function MessageComposer({
     }
     setSending(false);
     setBusy(false);
-    setReceipt(null);
     setQueueItems([]);
     unknownQueueRef.current.clear();
     restoredEditRef.current = null;
@@ -3401,7 +3439,7 @@ export default function MessageComposer({
         !sendInfo.injectable
       )
         return;
-      if (attachments.some((a) => a.status === "uploading")) return; // 上传中禁发（防消息先于落盘）
+      if (attachments.some((a) => !a.uploadOnly && a.status === "uploading")) return; // 上传中禁发（防消息先于落盘）
       // C07（复审 blocker）：工作区仍有未决 Codex 动作时，普通发送不得建立新动作——
       // 否则会覆盖核对身份，后端失去原 actionId 去重。唯一出口是待确认面板的核对/
       // 人工继续（人工继续显式 supersede，且先释放/转移原 pendingSend）。
@@ -4232,11 +4270,16 @@ export default function MessageComposer({
               ambiguousOverflow: update.overflow,
             };
           });
-          setReceipt({
-            kind: "submitted",
-            submissionId,
-            releaseWarning: res.releaseWarning,
-          });
+          if (
+            (draftVersion ?? draftVersionRef.current) === submittedDraftVersion &&
+            localSubmittedDraftVersion === draftVersionRef.current
+          ) {
+            setReceipt({
+              kind: "submitted",
+              submissionId,
+              releaseWarning: res.releaseWarning,
+            });
+          }
         } else if (res.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);
           clearSubmittedAttachments(submittedAttachmentIds);
@@ -5215,12 +5258,14 @@ export default function MessageComposer({
     }
     return i18n.t("errors.dshAttachmentMacosUnsafe");
   })();
+  const uploadOnly = sendInfo?.attachmentUploadOnly === true;
+  const canUpload = (injectable || uploadOnly) && !noCwd && !attachmentUnavailable;
   const addFiles = useCallback(
     async (files: File[]) => {
       if (busy || attachmentsReadOnly) return;
       // C11：浏览器附件偏好关闭 = 任何入口（+ / 粘贴 / 文件选择）都不新增附件。
       // 已有批次与在途上传不动（关闭开关不清理历史）。
-      if (!attachmentsEnabled || attachmentUnavailable) return;
+      if (!attachmentsEnabled || !canUpload) return;
       // F05 修复轮 2：整批上传冻结配对代际；换主机后不再上传后续附件、不写回执
       const pairingEpochAtStart = currentPairingEpoch();
       const uploadOwner = uploadOwnerRef.current;
@@ -5229,6 +5274,7 @@ export default function MessageComposer({
         targetGenerationRef.current === targetGeneration &&
         uploadOwnerRef.current === uploadOwner &&
         isPairingEpochCurrent(pairingEpochAtStart);
+      const batchUploadOnly = uploadOnly;
       for (const f of files) {
         if (!uploadIsCurrent()) return;
 
@@ -5242,6 +5288,7 @@ export default function MessageComposer({
             mime: attachmentMime(f),
             isImage,
             status: "uploading",
+            uploadOnly: batchUploadOnly,
           },
         ]);
         // AbortController：上传中可取消（× 移除 = 中断上传 + 移除 chip）——
@@ -5260,10 +5307,16 @@ export default function MessageComposer({
                 { expectedHostId, agentType: session.agentType ?? "" },
                 session.id
               )
-            : resolveSessionTargetIdentity(undefined, session.id);
+            : resolveSessionTargetIdentity(undefined, session.id, {
+                fixedAgentType: session.agentType,
+              });
           const res = await uploadAttachment(session.id, f, {
             signal: ctrl.signal,
-            context: session.dshInstanceId ? { instanceId: session.dshInstanceId } : undefined,
+            context: batchUploadOnly
+              ? { route: "codex_desktop_staging" }
+              : session.dshInstanceId
+                ? { instanceId: session.dshInstanceId }
+                : undefined,
             onProgress: (loaded, total) => {
               if (!uploadIsCurrent()) return;
               const atMs = Date.now();
@@ -5291,7 +5344,13 @@ export default function MessageComposer({
           setAttachments((prev) =>
             prev.map((a) =>
               a.id === id
-                ? { ...a, status: "ready", path: res.path, excludeWarning: res.excludeWarning }
+                ? {
+                    ...a,
+                    status: "ready",
+                    path: res.path,
+                    attachmentId: res.attachmentId,
+                    excludeWarning: res.excludeWarning,
+                  }
                 : a
             )
           );
@@ -5328,6 +5387,8 @@ export default function MessageComposer({
       attachmentsEnabled,
       attachmentsReadOnly,
       attachmentUnavailable,
+      canUpload,
+      uploadOnly,
       setAttachments,
     ]
   );
@@ -5527,7 +5588,7 @@ export default function MessageComposer({
     // UI-3：问答待答时普通 composer 不是作答入口——禁用发送，零问答/正文 POST。
     cardPresence !== "questionFreeText" &&
     text.trim().length > 0 &&
-    !attachments.some((a) => a.status === "uploading");
+    !attachments.some((a) => !a.uploadOnly && a.status === "uploading");
 
   // ===== T05/T11：composer 主按钮按状态切换（spec §5 状态表 / §8.2 D24）=====
   // - 「模型回合运行中」（控制器的新鲜投影事实）与「HTTP 投递中」（sending）是
@@ -6203,11 +6264,15 @@ export default function MessageComposer({
           className="mb-2 flex flex-wrap items-center gap-2 text-xs"
         >
           <span>{i18n.t("mobile.codex.queue.editDraftConflict")}</span>
+          <span data-testid="composer-edit-preview" className="max-w-full truncate text-[var(--tx)]">
+            {pendingEdit.text}
+          </span>
           <button
             type="button"
             onClick={() => {
               draftVersionRef.current += 1;
 
+              consumedActionIdsRef.current.add(pendingEdit.actionId);
               setText(pendingEdit.text);
               if (onEditDraftConsumed) onEditDraftConsumed(pendingEdit.actionId);
               else setPendingEdits((current) => current.filter((draft) => draft !== pendingEdit));
@@ -6221,6 +6286,7 @@ export default function MessageComposer({
             onClick={() => {
               draftVersionRef.current += 1;
 
+              consumedActionIdsRef.current.add(pendingEdit.actionId);
               setText((current) =>
                 current ? `${current}\n\n${pendingEdit.text}` : pendingEdit.text
               );
@@ -6234,6 +6300,11 @@ export default function MessageComposer({
         </div>
       )}
       <InputStatusArea entries={statusEntries} testId="composer-status" />
+      {!injectable && allowLocalDraft && (
+        <p data-testid="composer-local-draft-note" className="mb-2 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.composer.localDraftNote")}
+        </p>
+      )}
       {dshReceiptCards}
       {fallbackNoticeText !== null && (
         <p
@@ -6642,7 +6713,24 @@ export default function MessageComposer({
                             name: a.name,
                             error: a.error ?? "",
                           })
-                        : a.name}
+                        : a.uploadOnly && (a.attachmentId || a.path) && onPreviewAttachment
+                          ? (
+                              <button
+                                type="button"
+                                className="underline"
+                                onClick={() =>
+                                  a.attachmentId
+                                    ? onPreviewAttachment(a.name, a.attachmentId)
+                                    : onPreviewAttachment(a.path!)
+                                }
+                              >
+                                {a.name}
+                              </button>
+                            )
+                          : a.name}
+                    {a.uploadOnly && a.status === "ready" && (
+                      <span>{i18n.t("mobile.composer.uploadedNotSent")}</span>
+                    )}
                     {excludeWarning && (
                       <span
                         data-testid="attach-exclude-warning"
@@ -6756,7 +6844,7 @@ export default function MessageComposer({
       >
         {/* 附件入口（C11）：开关默认开启；关闭或当前会话不支持（不可注入 / 无项目
             目录）时不渲染 +。原「?」知情披露已移到首页齿轮的远程设置常显。 */}
-        {attachmentsEnabled && injectable && !noCwd && (
+        {attachmentsEnabled && (injectable || uploadOnly) && !noCwd && (
           <span className="flex shrink-0 items-center">
             <input
               ref={fileInputRef}

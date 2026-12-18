@@ -2128,6 +2128,8 @@ export interface AttachmentUploadReceipt {
   size: number;
   /** 原生路由签发的不透明上传对象身份（旧主机缺席 → 发送回退 path） */
   objectId?: string;
+  /** P1-UPLOAD：Codex 桌面暂存附件的不透明引用 ID（预览用）。 */
+  attachmentId?: string;
   excludeWarning?: string;
 }
 

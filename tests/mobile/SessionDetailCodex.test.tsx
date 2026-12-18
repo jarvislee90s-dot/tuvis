@@ -162,6 +162,12 @@ function installFetch(onInterruptSuccess?: () => void) {
         expectedTurnId: "t-9",
       });
     }
+    if (url.includes("/session-attachment/preview")) {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    }
     if (url.includes("/codex/thread/events")) return new Response("", { status: 200 });
     if (url.includes("/codex/thread")) return json(projection());
     // 长路径先判：/session-send-info ⊃ /session-send
@@ -658,7 +664,7 @@ describe("SessionDetail × Codex IPC：R6 后端真实状态变化驱动 send-in
     emit(es, "state", projection({ revision: 5, availability: "read_only" }));
     // composer 重拉 send-info（静态门拒绝）→ 保留本地草稿编辑，但发送禁用并给出原因码
     await waitFor(() => {
-      expect(screen.getByTestId("send-disabled-reason").textContent).toContain(
+      expect(screen.getByTestId("send-disabled-reason").getAttribute("data-reason-code")).toBe(
         "capability_unverified"
       );
     });
@@ -2782,14 +2788,11 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
           });
         }
         return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              messages: [{ seq: 1, role: "assistant", kind: "message", content: "CLI默认历史" }],
-              truncated: false,
-              codexSavedSource: "rollout",
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } }
-          )
+          json({
+            messages: [{ seq: 1, role: "assistant", kind: "message", content: "CLI默认历史" }],
+            truncated: false,
+            codexSavedSource: "rollout",
+          })
         );
       }
       return baseFetch(input, init);
@@ -2818,14 +2821,11 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     // 迟到的旧 App SQLite 回包到达 → 丢弃，不覆盖 CLI 历史
     await act(async () => {
       resolveAppSqlite(
-        new Response(
-          JSON.stringify({
-            messages: [{ seq: 1, role: "assistant", kind: "message", content: "迟到AppSQLite" }],
-            truncated: false,
-            codexSavedSource: "thread_history",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        )
+        json({
+          messages: [{ seq: 1, role: "assistant", kind: "message", content: "迟到AppSQLite" }],
+          truncated: false,
+          codexSavedSource: "thread_history",
+        })
       );
     });
     expect(screen.queryByText("迟到AppSQLite")).toBeNull();
@@ -2952,6 +2952,7 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "临时文本" } });
     fireEvent.click(await screen.findByTestId("codex-queue-edit-edit-clear-1"));
+    fireEvent.click(await screen.findByTestId("codex-queue-edit-confirm-yes-edit-clear-1"));
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "" } });
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
 
@@ -2990,16 +2991,13 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
       if (url.includes("/m/api/v1/session-messages")) {
         if (url.includes("codex_saved_source=thread_history")) {
           return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                messages: [
-                  { seq: 1, role: "assistant", kind: "message", content: "AppSQLite已落地正文" },
-                ],
-                truncated: false,
-                codexSavedSource: "thread_history",
-              }),
-              { status: 200, headers: { "Content-Type": "application/json" } }
-            )
+            json({
+              messages: [
+                { seq: 1, role: "assistant", kind: "message", content: "AppSQLite已落地正文" },
+              ],
+              truncated: false,
+              codexSavedSource: "thread_history",
+            })
           );
         }
         if (rejectNextCli) {
@@ -3038,14 +3036,11 @@ describe("SessionDetail × Codex IPC：A5.3 Codex/通用消息源切换", () => 
     expect(screen.queryByText("AppSQLite已落地正文")).toBeNull();
     await act(async () => {
       resolveCli(
-        new Response(
-          JSON.stringify({
-            messages: [{ seq: 1, role: "assistant", kind: "message", content: "CLI正常历史" }],
-            truncated: false,
-            codexSavedSource: "rollout",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        )
+        json({
+          messages: [{ seq: 1, role: "assistant", kind: "message", content: "CLI正常历史" }],
+          truncated: false,
+          codexSavedSource: "rollout",
+        })
       );
     });
     expect(await screen.findByText("CLI正常历史")).toBeTruthy();
@@ -3153,7 +3148,9 @@ describe("T2 重配期间队列取稿", () => {
     emit(es, "state", projection({ revision: 6 }));
     await waitFor(() => expect(sendInfoCalls()).toBeGreaterThan(before));
     await waitFor(() =>
-      expect(screen.getByTestId("send-disabled-reason")).toHaveTextContent("capability_unavailable")
+      expect(screen.getByTestId("send-disabled-reason").getAttribute("data-reason-code")).toBe(
+        "capability_unavailable"
+      )
     );
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "P2 自己的草稿" } });
