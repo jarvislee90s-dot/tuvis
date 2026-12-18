@@ -3426,6 +3426,7 @@
         "interruptFailed": "停止失败：{{message}}",
         "interruptNoTarget": "没有可停止的目标——页面状态可能已过期，请刷新后重试（未发出任何请求）",
         "interruptNotAllowed": "当前状态不可停止回合——请刷新核对桌面状态后重试（未发出任何请求）",
+        "interruptedFollowUpGuide": "已停止当前回合，本地队列已保持暂停。你现在可以用自然语言继续回复。",
         "pausedBanner": "发送队列已暂停（打断后的保护）——恢复后按原顺序继续，或让本条先发送。",
         "pausedNote": "队列已暂停——按序派发已冻结，等待你的选择（先发送入口在发送区）。",
         "localPausedDisconnected": "桌面端未连接：Tuvis 本地待发保持暂停，不会自动派发；可编辑回草稿或撤回。",

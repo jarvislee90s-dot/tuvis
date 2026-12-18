@@ -79,6 +79,9 @@ const STOP_RECONCILE_MS = 4_000;
 export function triageInterruptResult(res: InterruptTurnResult): CodexTurnStopResult {
   if (res.uncertain) return { kind: "uncertain", reasonCode: res.reasonCode ?? null };
   if (res.interruptedTurnId !== null) return { kind: "interrupted", turnId: res.interruptedTurnId };
+  if (res.channel === "narrow_ui_stop" && res.interrupted === true) {
+    return { kind: "interrupted", turnId: null };
+  }
   return { kind: "no_active_turn" };
 }
 
@@ -160,7 +163,11 @@ export function useCodexTurnControl(
     fresh && !targetMissing && typeof projectedTurnId === "string" && projectedTurnId.length > 0
       ? projectedTurnId
       : null;
-  const canStop = !targetResolved && turnRunning && interruptAllowed && activeTurnId !== null;
+  const narrowUiStopReady =
+    projection?.stopEscape?.available === true &&
+    projection?.stopEscape?.channel === "narrow_ui_stop";
+  const ipcCanStop = !targetResolved && turnRunning && interruptAllowed && activeTurnId !== null;
+  const canStop = ipcCanStop || narrowUiStopReady;
 
   useEffect(() => {
     if (!resolvedTarget?.awaitingProjection) return;
@@ -180,7 +187,7 @@ export function useCodexTurnControl(
     // 冻结目标非空。不满足 → 零请求返回 refused——绝不回退成「不带 turnId 的请求，
     // 让服务器选它当时的回合」（队列入口的 canInterrupt 来自独立 queue GET，投影
     // stale 时它仍可能为 true，门必须在目标这一侧兜住）。
-    if (activeTurnId === null) return { kind: "refused", reason: "no_target" };
+    if (activeTurnId === null && !narrowUiStopReady) return { kind: "refused", reason: "no_target" };
     if (!canStop) return { kind: "refused", reason: "not_allowed" };
     const sid = sessionId;
     // **点击时刻冻结目标**：此后投影变化（镜像出现 turn B）不影响本次请求
@@ -206,19 +213,22 @@ export function useCodexTurnControl(
     }, STOP_DEADLINE_MS);
     timerRef.current = myTimer;
     try {
-      const res = await interruptCodexTurn(sid, frozenTurnId);
+      const res = await interruptCodexTurn(sid, frozenTurnId ?? undefined);
       // 预算已到期 / 代际已前进 / 会话已切换 → 迟到响应作废（不覆盖已呈现状态）
       if (timedOut || epochRef.current !== myEpoch || sessionRef.current !== sid) return null;
       const triaged = triageInterruptResult(res);
       if (
-        triaged.kind === "no_active_turn" ||
-        (triaged.kind === "interrupted" && triaged.turnId === frozenTurnId)
+        frozenTurnId !== null &&
+        (triaged.kind === "no_active_turn" ||
+          (triaged.kind === "interrupted" && triaged.turnId === frozenTurnId))
       ) {
         setResolvedTarget({
           sessionId: sid,
           turnId: frozenTurnId,
           awaitingProjection: triaged.kind === "interrupted",
         });
+        void refreshProjection?.().catch(() => undefined);
+      } else if (triaged.kind === "interrupted" && frozenTurnId === null) {
         void refreshProjection?.().catch(() => undefined);
       }
       setResult(triaged);
@@ -241,7 +251,7 @@ export function useCodexTurnControl(
         setStopping(false);
       }
     }
-  }, [activeTurnId, canStop, refreshProjection, sessionId]);
+  }, [activeTurnId, canStop, narrowUiStopReady, refreshProjection, sessionId]);
 
   // 换会话：清结果与在飞标记（旧会话的停止现场不带入新会话；在途响应经会话哨兵
   // 作废），并前移会话哨兵（渲染期不写 ref——react-hooks/refs 纪律；effect 先于

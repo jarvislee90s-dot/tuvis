@@ -146,6 +146,8 @@ import { OpenCodeWindowDetachedContext } from "./OpenCodeNativePanel";
 import ZcodeControlPanel from "./ZcodeControlPanel";
 // T05：页面共享停止控制器（composer 主按钮/紧凑入口与队列面板打断共用同一实例）
 import { useCodexTurnControl } from "./useCodexTurnControl";
+import { CodexReadonlyPendingCard } from "./CodexReadonlyPendingCard";
+import type { PendingCardSnapshot } from "./codexIpcApi";
 import DshInlineMedia from "./DshInlineMedia";
 import type { DshMediaReference, DshModelSummary } from "./api";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
@@ -1921,6 +1923,7 @@ function SessionDetailContent({
   // 与「首次进入」——前者返回会话时保持关闭，不被默认布局重新撑开。
   // N06：该会话的只读模型摘要（DSH 专属；缺失 = 无证不显示）。
   const [dshModelSummary, setDshModelSummary] = useState<DshModelSummary | null>(null);
+  const [codexPendingCards, setCodexPendingCards] = useState<PendingCardSnapshot[]>([]);
   const [preview, setPreview] = useState<PreviewState | null>(() =>
     workspaceState.previewInitialized ? workspaceState.preview : defaultPreviewFor(viewportKind)
   );
@@ -2173,6 +2176,7 @@ function SessionDetailContent({
           truncated: pg.truncated,
         });
         setDshModelSummary(pg.dshModelSummary ?? null);
+        setCodexPendingCards(pg.pendingCards ?? []);
         setApprovalScope(dshWaitingScope);
       })
       .catch((e: unknown) => {
@@ -3791,6 +3795,35 @@ function SessionDetailContent({
             onDismiss={() => setPlanFeedbackActive(false)}
           />
         )}
+        {/* 任务 11-A：Codex App 无有效 IPC 卡片时展示只读待决卡片与 Stop 逃生入口。 */}
+        {appForm &&
+          session.agentType === "codex" &&
+          codexPendingCards.length > 0 &&
+          !(
+            codexState !== null &&
+            codexProjectionActive &&
+            (codexState.pending.length > 0 || (codexState.asyncQuestions?.length ?? 0) > 0)
+          ) && (
+            <CodexReadonlyPendingCard
+              cards={codexPendingCards}
+              stopEscape={currentCodexSendInfo?.stopEscape ?? codexState?.stopEscape}
+              stopping={codexTurnControl.stopping}
+              onStopEscape={() => {
+                void codexTurnControl.stop();
+              }}
+            />
+          )}
+        {/* 任务 11-C：停止完成后提示自然语言续发并保持本地队列暂停。 */}
+        {appForm &&
+          session.agentType === "codex" &&
+          codexTurnControl.result?.kind === "interrupted" && (
+            <p
+              className="mx-3 mb-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+              data-testid="codex-interrupted-followup-banner"
+            >
+              {i18n.t("mobile.codex.queue.interruptedFollowUpGuide")}
+            </p>
+          )}
         {/* M2：Windows Codex App 纯文本路由的服务端结论（只读）。 */}
         {currentCodexSendInfo?.codexWindowsText &&
           (() => {
@@ -4284,7 +4317,13 @@ function SessionDetailContent({
           codexState !== null &&
           (codexState.stale === true || codexState.availability === "unavailable")
         }
-        turnControl={appForm && nqSendInfo === null ? codexTurnControl : undefined}
+        turnControl={
+          appForm &&
+          (nqSendInfo === null ||
+            currentCodexSendInfo?.stopEscape?.channel === "narrow_ui_stop")
+            ? codexTurnControl
+            : undefined
+        }
         sessionOptionsSlot={
           dshQuestionInstance && (
             <DshSessionSettings

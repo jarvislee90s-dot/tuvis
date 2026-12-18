@@ -3426,6 +3426,7 @@
         "interruptFailed": "Stop failed: {{message}}",
         "interruptNoTarget": "No stoppable target — the page state may be stale; refresh and retry (no request was sent)",
         "interruptNotAllowed": "Stopping is not allowed in the current state — refresh and verify the desktop state first (no request was sent)",
+        "interruptedFollowUpGuide": "The current turn has stopped and the local queue remains paused. You can now reply in natural language.",
         "pausedBanner": "The send queue is paused (protection after an interruption) — resume to continue in order, or send this one first.",
         "pausedNote": "The queue is paused — ordered dispatch is frozen, waiting for your choice (the send-first option is in the send area).",
         "localPausedDisconnected": "Desktop disconnected: Tuvis local pending items remain paused and will not dispatch; you can edit to draft or withdraw.",

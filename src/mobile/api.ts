@@ -521,6 +521,8 @@ export interface SessionMessagesPage {
   codexSavedSource?: "rollout" | "thread_history";
   /** N06：只读模型/思考强度摘要（DSH 专属可选键）。缺失 = 无证，不显示。 */
   dshModelSummary?: DshModelSummary;
+  /** 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。 */
+  pendingCards?: import("./codexIpcApi").PendingCardSnapshot[];
 }
 
 /** N06：控制台按钮旁展示的只读模型摘要（Rust `content::DshModelSummary` 镜像）。
@@ -578,6 +580,7 @@ export async function fetchSessionMessages(
     truncated?: boolean;
     codexSavedSource?: unknown;
     dshModelSummary?: DshModelSummary;
+    pendingCards?: import("./codexIpcApi").PendingCardSnapshot[];
     hostId?: string;
   };
   if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
@@ -588,6 +591,9 @@ export async function fetchSessionMessages(
       ? { codexSavedSource: j.codexSavedSource }
       : {}),
     ...(j.dshModelSummary ? { dshModelSummary: j.dshModelSummary } : {}),
+    ...(Array.isArray(j.pendingCards) && j.pendingCards.length > 0
+      ? { pendingCards: j.pendingCards }
+      : {}),
   };
 }
 
@@ -1587,6 +1593,8 @@ export interface SendInfo {
    * `codexState.stale` / `availability` / `codexAdapt` 观察不得覆盖它。
    */
   codexWindowsText?: WindowsCodexTextProjection;
+  /** 任务 11-C：极窄 Stop 逃生通道状态（只读）。 */
+  stopEscape?: import("./codexIpcApi").StopEscapeInfo;
 }
 
 /**

@@ -561,6 +561,31 @@ export interface ThreadProjection {
   /** T03：新鲜镜像同次观察的活动回合 id（「停止本轮」按钮的目标；**不替代后端
    *  writer 校验**）。idle/unknown/stale/旧载荷 → undefined/null（不猜）。 */
   activeTurnId?: string | null;
+  /** 任务 11-C：极窄 Stop 逃生通道状态（只读）。 */
+  stopEscape?: StopEscapeInfo;
+}
+
+/** 任务 11-C：`GET /session-send-info` 与 `GET /codex/thread` 下发的只读 Stop 逃生状态。 */
+export interface StopEscapeInfo {
+  available: boolean;
+  channel: "desktop_ipc" | "narrow_ui_stop" | "none";
+  reasonCode?: string;
+  requiresAxPermission: boolean;
+}
+
+/** 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。 */
+export interface PendingCardOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingCardSnapshot {
+  id: string;
+  source: string;
+  kind: "question" | "plan" | "approval_notice";
+  prompt: string;
+  options?: PendingCardOption[];
+  allowsFreeInput: boolean;
 }
 
 /** 同代只读消息页状态（与 Rust `MessagesPageStatus` 逐字对齐；非正常状态不得
@@ -1337,6 +1362,10 @@ export interface InterruptTurnResult {
   expectedTurnId: string | null;
   /** uncertain=true 时的机器码（timeout / caller_dropped 等）；其余为 null。 */
   reasonCode?: string | null;
+  /** 任务 11-C：narrow_ui_stop 通道返回字段。 */
+  channel?: "desktop_ipc" | "narrow_ui_stop";
+  interrupted?: boolean;
+  queuePaused?: boolean;
 }
 
 /** 打断桌面 Codex 当前回合（2026-10-21 新增）。
@@ -1372,6 +1401,9 @@ export async function interruptCodexTurn(
     interruptedTurnId: raw.interruptedTurnId ?? null,
     expectedTurnId: raw.expectedTurnId ?? null,
     reasonCode: raw.reasonCode ?? null,
+    ...(raw.channel ? { channel: raw.channel } : {}),
+    ...(raw.interrupted !== undefined ? { interrupted: raw.interrupted === true } : {}),
+    ...(raw.queuePaused !== undefined ? { queuePaused: raw.queuePaused === true } : {}),
   };
 }
 
