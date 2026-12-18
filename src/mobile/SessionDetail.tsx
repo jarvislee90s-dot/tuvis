@@ -64,6 +64,10 @@ import { useMessageRenderers } from "./message-render";
 import SubagentChips from "./SubagentChips";
 import SubagentDetail from "./SubagentDetail";
 import SubagentList from "./SubagentList";
+
+/** 与后端 `subagent_message_source`（`remote/mod.rs`）对齐的子代理详情支持列表；
+ *  未接入详情源的工具隐藏运行中 chip，避免用户点击后只看到「暂不支持查看详情」。 */
+const SUBAGENT_DETAIL_SUPPORTED_AGENTS = new Set(["claude", "dsh"]);
 import QuestionCard from "./QuestionCard";
 import DshSessionSettings from "./DshSessionSettings";
 import { useDshTurnControl } from "./useDshTurnControl";
@@ -3941,6 +3945,11 @@ function SessionDetailContent({
                 hasDraft={composerHasDraft}
                 keepEditDraftOnUnmount
                 readOnly={attachmentsReadOnly}
+                nativeQueueMode={
+                  nqSendInfo?.codexWindowsText?.environment === "ordinary_native" ||
+                  nqSendInfo?.queueLocalOnly === true ||
+                  nqSendInfo?.route === "desktop_native_queue"
+                }
                 turnControl={appForm ? codexTurnControl : undefined}
               />
             )}
@@ -3991,7 +4000,7 @@ function SessionDetailContent({
           其余状态的空态裁决交给数据（list 为 null/无 running 项 → 不渲染）。
           观察台 T5：chip 改纯展示，名单由上方 subagentList 单一数据源下发
           （拉取不再自持），点击直达详情对话框（§二.4）。 */}
-      {session.status !== "finished" && (
+      {session.status !== "finished" && SUBAGENT_DETAIL_SUPPORTED_AGENTS.has(session.agentType) && (
         <SubagentChips
           key={`subagents-${session.id}`}
           list={subagentList}

@@ -333,6 +333,7 @@ export default function CodexQueuePanel({
   disconnected = false,
   hasDraft = false,
   readOnly = false,
+  nativeQueueMode = false,
 }: {
   onEditDraft?: (draft: {
     sessionId: string;
@@ -362,6 +363,9 @@ export default function CodexQueuePanel({
   onQueueStateChanged?: () => void;
   /** 页面共享停止状态：插队确认冻结回合目标，停止在飞时锁住行操作。 */
   turnControl?: CodexTurnControl;
+  /** 由 SessionDetail 根据 send-info 显式传入：后端 CodexActionView 未序列化 route 时
+   *  仍可将普通原生队列视为 desktop_native_queue（隐藏不支持的「立即发送」，启用本地行内编辑）。 */
+  nativeQueueMode?: boolean;
 }) {
   const [view, setView] = useState<CodexQueueView | null>(null);
   const [manualStopPauseRecovery, setManualStopPauseRecovery] = useState(false);
@@ -583,9 +587,12 @@ export default function CodexQueuePanel({
     }
   };
 
+  const isNativeQueueAction = (action: CodexActionView) =>
+    nativeQueueMode || action.route === "desktop_native_queue";
+
   const requestEdit = (actionId: string) => {
     const target = view?.actions.find((action) => action.actionId === actionId);
-    if (target?.route === "desktop_native_queue") {
+    if (target && isNativeQueueAction(target)) {
       setNote(null);
       setInlineEditId(actionId);
       setInlineEditText(target.textPreview ?? "");
@@ -998,7 +1005,7 @@ export default function CodexQueuePanel({
   // 指向一个根本不存在的解除动作。同理，清单读取降级为空不能反证无需核对：阻塞
   // 码由另一路独立派生，声称 Unknown/兼容时仍如实提示；两者并存时核对原因优先。
   const hasNativeLocalQueued = view.actions.some(
-    (a) => a.route === "desktop_native_queue" && a.state === "queued"
+    (a) => isNativeQueueAction(a) && a.state === "queued"
   );
   const queuedCount = view.actions.filter((a) => a.state === "queued").length;
   const needsManualVerify =
@@ -1246,7 +1253,7 @@ export default function CodexQueuePanel({
                 {/* T06：插队（仅 queued 行；desktop_native_queue 本地队列严禁插队）。 */}
                 {!disconnected &&
                   a.state === "queued" &&
-                  a.route !== "desktop_native_queue" && (
+                  !isNativeQueueAction(a) && (
                   <button
                     type="button"
                     data-testid={`codex-queue-prioritize-${a.actionId}`}
@@ -1261,7 +1268,7 @@ export default function CodexQueuePanel({
                   </button>
                 )}
                 {a.state === "queued" &&
-                  (a.route === "desktop_native_queue" || onEditDraft) &&
+                  (isNativeQueueAction(a) || onEditDraft) &&
                   inlineEditId !== a.actionId && (
                   <button
                     type="button"

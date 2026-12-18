@@ -2348,4 +2348,26 @@ describe("CodexQueuePanel stop pause", () => {
 
     expect(forceCalls).toHaveLength(1);
   });
+
+  it("hides prioritize button and keeps edit/retract when nativeQueueMode is true even without action.route", async () => {
+    installFetch();
+    routes.queue = [
+      queueView([
+        action({
+          actionId: "nq-local-1",
+          state: "queued",
+          position: 1,
+          textPreview: "测试本地排队文案",
+        }),
+      ]),
+    ];
+
+    render(<CodexQueuePanel sessionId="s1" nativeQueueMode />);
+    await screen.findByTestId("codex-queue-row-nq-local-1");
+
+    expect(screen.queryByTestId("codex-queue-prioritize-nq-local-1")).toBeNull();
+    expect(screen.getByTestId("codex-queue-edit-nq-local-1")).toBeTruthy();
+    expect(screen.getByTestId("codex-queue-retract-nq-local-1")).toBeTruthy();
+    expect(screen.getByTestId("codex-queue-local-label")).toBeTruthy();
+  });
 });

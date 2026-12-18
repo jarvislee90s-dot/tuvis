@@ -65,6 +65,7 @@ let queueResponse: unknown;
 let queueEditResponse: unknown;
 let messagesResponse: unknown;
 let filesResponse: unknown;
+let subagentsResponse: unknown;
 let queueCalls: string[];
 let fetchMock: ReturnType<typeof vi.fn> | null = null;
 let retractBodies: string[];
@@ -98,6 +99,7 @@ function installFetch(onInterruptSuccess?: () => void) {
   queueEditResponse = null;
   messagesResponse = { messages: [], truncated: false };
   filesResponse = { files: [], truncated: false };
+  subagentsResponse = null;
   queueCalls = [];
   retractBodies = [];
   sendCalls = [];
@@ -194,7 +196,7 @@ function installFetch(onInterruptSuccess?: () => void) {
       });
     }
     if (url.includes("/session-question")) return json({ available: false, questions: [] });
-    if (url.includes("/session-subagents")) return json({ subagents: [] });
+    if (url.includes("/session-subagents")) return json(subagentsResponse ?? { subagents: [] });
     if (url.includes("/session-open/guarded")) return json({ status: "opening" });
     return json({});
   });
@@ -3162,5 +3164,31 @@ describe("T2 重配期间队列取稿", () => {
     expect(screen.queryByText("仅属于 P1 的取稿正文")).toBeNull();
     expect(screen.queryByTestId("composer-edit-preview")).toBeNull();
     expect(sendCalls).toHaveLength(0);
+  });
+
+  it("hides subagent-chips for codex sessions even when running subagents exist", async () => {
+    const fetcher = installFetch();
+    subagentsResponse = {
+      subagents: [
+        {
+          id: "01a286ec",
+          name: "01a286ec",
+          description: null,
+          spawnTs: "2026-12-18T02:00:00Z",
+          tokens: { input: 0, cacheRead: 0, cacheCreation: 0, output: 0 },
+          status: "running",
+          endTs: null,
+        },
+      ],
+    };
+
+    render(<SessionDetail session={makeSession({ status: "processing" })} onBack={() => {}} />);
+    await waitFor(() =>
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes("/session-subagents"))).toBe(
+        true
+      )
+    );
+    await act(async () => {});
+    expect(screen.queryByTestId("subagent-chips")).toBeNull();
   });
 });
