@@ -712,21 +712,25 @@ pub(crate) fn advancing_clock(base: i64) -> std::sync::Arc<dyn Fn() -> i64 + Sen
 }
 
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
 type OrdinaryHeldCli = crate::remote::ordinary_dev_native_send::probe::HeldCli;
 #[cfg(not(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 )))]
@@ -756,11 +760,13 @@ pub(crate) enum DeliveryEntry {
     /// 定位器与 `Expected` 显式交给内核——内核**不再**回查内存簿（offer 在入口
     /// 已消费），也不读 M1 单例或全局 `Expected` 槽。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     ))]
@@ -813,11 +819,13 @@ pub(crate) async fn deliver_native_queue_with(
 }
 
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -981,11 +989,13 @@ async fn deliver_native_queue_action_inner(
             None => return NativeQueueDeliveryOutcome::Unavailable,
         },
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         ))]
@@ -1003,11 +1013,13 @@ async fn deliver_native_queue_action_inner(
         match &entry {
         DeliveryEntry::Candidate => None,
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         ))]
@@ -1018,11 +1030,13 @@ async fn deliver_native_queue_action_inner(
     > = match &entry {
         DeliveryEntry::Candidate => None,
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         ))]
@@ -1034,11 +1048,13 @@ async fn deliver_native_queue_action_inner(
     // 核对由**单趟采集**给出：宿主代际、两个实测版本与已批准 CLI 对象同源，
     // 且都与签票时冻结的快照一致；任一漂移 ⇒ 拒绝原票、零写、零 CLI。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     ))]
@@ -1096,11 +1112,13 @@ async fn deliver_native_queue_action_inner(
         (admission, cli_path, None)
     } else {
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         ))]
@@ -1120,11 +1138,13 @@ async fn deliver_native_queue_action_inner(
             )
         }
         #[cfg(not(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         )))]
@@ -1420,11 +1440,13 @@ async fn deliver_native_queue_action_inner(
     // 失败或身份漂移 ⇒ 冻结后 unknown + `nq_cli_object_changed`：零 CLI、原动作 /
     // 票据 / 屏障保留。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     ))]
@@ -1469,11 +1491,13 @@ async fn deliver_native_queue_action_inner(
         None => None,
     };
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     )))]
@@ -2429,11 +2453,13 @@ fn rollout_identity_digest(watermark: &FormalWatermark) -> String {
 /// 返回通过核对的重观测快照：其后的准入事实与执行对象都只能取自它。
 /// 任一不成立 ⇒ 返回对外拒绝结果（零冻结、零 CLI）。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -2638,11 +2664,13 @@ pub(crate) fn prepare_reconcile_reader(
     // 定位器（普通形态按动作恢复绑定；M1 用既有单例）。
     let (locator, expected, startup) = {
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-ordinary-native-dev",
                 feature = "windows-codex-native-core",
+                feature = "codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
                 test
             )
         ))]
@@ -2666,11 +2694,13 @@ pub(crate) fn prepare_reconcile_reader(
             }
         }
         #[cfg(not(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-ordinary-native-dev",
                 feature = "windows-codex-native-core",
+                feature = "codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
                 test
             )
         )))]
@@ -2785,11 +2815,13 @@ fn reconcile_with_facts(
         Some(locator) => locator,
         None => {
             #[cfg(all(
-                windows,
+                any(windows, target_os = "macos"),
                 debug_assertions,
                 any(
                     feature = "windows-codex-ordinary-native-dev",
                     feature = "windows-codex-native-core",
+                    feature = "codex-ordinary-native-dev",
+                    feature = "codex-native-queue-core",
                     test
                 )
             ))]
@@ -2807,11 +2839,13 @@ fn reconcile_with_facts(
                 }
             }
             #[cfg(not(all(
-                windows,
+                any(windows, target_os = "macos"),
                 debug_assertions,
                 any(
                     feature = "windows-codex-ordinary-native-dev",
                     feature = "windows-codex-native-core",
+                    feature = "codex-ordinary-native-dev",
+                    feature = "codex-native-queue-core",
                     test
                 )
             )))]

@@ -25,11 +25,13 @@
 //! 的核对只走持久证据原路（见 Task 4）。
 
 #![cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -290,11 +292,21 @@ pub(crate) fn startup_eligible(
     identifier: &str,
     isolated_candidate: bool,
 ) -> bool {
+    let not_windows_candidate = {
+        #[cfg(windows)]
+        {
+            identifier != crate::candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
+                && identifier != crate::candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    };
     ordinary_feature_compiled
         && !isolated_candidate
         && identifier != crate::candidate_guard::CANDIDATE_IDENTIFIER
-        && identifier != crate::candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
-        && identifier != crate::candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER
+        && not_windows_candidate
 }
 
 /// P0-7：**唯一**的启动装配入口——先判资格，只有资格成立才碰存量。
@@ -568,6 +580,7 @@ fn actual_main_handle_proof(
 /// 打开（不跟随别名），再核普通文件属性、句柄最终路径与文件身份。
 ///
 /// 句柄在函数内保持到全部字段读完；返回时释放（装配随后仍会复核原始链）。
+#[cfg(windows)]
 fn main_object_proof(path: &std::path::Path) -> Option<StoreMainProof> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -647,7 +660,46 @@ fn prove_store_main_object(
     Some(actual)
 }
 
+#[cfg(target_os = "macos")]
+fn main_object_proof(path: &std::path::Path) -> Option<StoreMainProof> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    if !root_chain_has_no_reparse(path) {
+        return None;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    let stat_ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    let mut buf = vec![0_u8; libc::PATH_MAX as usize];
+    let path_ok = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0;
+    unsafe { libc::close(fd) };
+    if !stat_ok || !path_ok || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    let volume = st.st_dev as u32;
+    let index = st.st_ino as u64;
+    if volume == 0 || index == 0 {
+        return None;
+    }
+    let final_c = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
+    let final_path = std::path::PathBuf::from(OsStr::from_bytes(final_c.to_bytes()));
+    Some(StoreMainProof {
+        identity: (volume, index),
+        final_path,
+    })
+}
+
 /// 目录对象身份（`volume_serial, file_index`）；非目录/打不开/身份为 0 ⇒ `None`。
+#[cfg(windows)]
 fn dir_object_identity(path: &std::path::Path) -> Option<(u32, u64)> {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
@@ -675,6 +727,30 @@ fn dir_object_identity(path: &std::path::Path) -> Option<(u32, u64)> {
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     (index != 0 && info.dwVolumeSerialNumber != 0)
         .then_some((info.dwVolumeSerialNumber, index))
+}
+
+#[cfg(target_os = "macos")]
+fn dir_object_identity(path: &std::path::Path) -> Option<(u32, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    unsafe { libc::close(fd) };
+    if !ok || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return None;
+    }
+    let volume = st.st_dev as u32;
+    let index = st.st_ino as u64;
+    (index != 0 && volume != 0).then_some((volume, index))
 }
 
 /// 路径文本归一（只用于**比较**）：统一分隔符、剥 verbatim 前缀、去尾分隔符、
@@ -739,7 +815,7 @@ fn actual_main_handle_proof(conn: &rusqlite::Connection) -> Option<StoreMainProo
     let final_c = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
     let final_path = std::path::PathBuf::from(OsStr::from_bytes(final_c.to_bytes()));
     Some(StoreMainProof {
-        file_id: (volume, index),
+        identity: (volume, index),
         final_path,
     })
 }

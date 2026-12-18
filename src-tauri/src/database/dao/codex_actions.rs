@@ -1774,7 +1774,7 @@ pub(crate) fn mark_native_queue_ticket_expired_conn(
 }
 
 /// 单次 `IMMEDIATE` 事务内完成的票据检查/过期封印结论（契约 §4.2 第 12 行）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeQueueTicketInspection {
     /// 无行，或归属/摘要/路由不符（零泄露：不区分不存在与不属于本请求）；
@@ -1928,7 +1928,7 @@ pub(crate) fn seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
 ///   → 同事务恰更新一行并提交，返回 `ExpiredNow`。任一错误或行数不符都回滚并
 ///   向上报错（handler 映射为 `503 nq_ticket_store_unavailable`），绝不伪报
 ///   未发送。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn inspect_or_expire_native_queue_ticket_conn(
     conn: &Connection,
     ticket: &NativeQueueTicketIdentity<'_>,

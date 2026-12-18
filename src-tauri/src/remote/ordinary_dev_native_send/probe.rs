@@ -268,6 +268,7 @@ pub(crate) trait OrdinaryHostPrimitives: Send + Sync {
 
 /// 由已打开句柄取身份戳（`GetFileInformationByHandle`；重解析点 / 目录 /
 /// 文件索引 0 ⇒ `None`）。
+#[cfg(windows)]
 fn stamp_of_handle(file: &std::fs::File) -> Option<CliObjectStamp> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -299,10 +300,33 @@ fn stamp_of_handle(file: &std::fs::File) -> Option<CliObjectStamp> {
     })
 }
 
+#[cfg(unix)]
+fn stamp_of_handle(file: &std::fs::File) -> Option<CliObjectStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+        return None;
+    }
+    let file_index = meta.ino();
+    if file_index == 0 {
+        return None;
+    }
+    let modified = (meta.mtime().max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec().max(0) as u64);
+    Some(CliObjectStamp {
+        volume_serial: meta.dev() as u32,
+        file_index,
+        len: meta.len(),
+        modified,
+    })
+}
+
 /// 按路径只读取对象的身份戳。
 ///
 /// 完全共享（读 / 写 / 删除）：只借用一次句柄元数据，绝不阻塞属主进程对同一
 /// 文件的读写或替换。
+#[cfg(windows)]
 fn stamp_at_path(path: &Path) -> Option<CliObjectStamp> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{
@@ -312,6 +336,17 @@ fn stamp_at_path(path: &Path) -> Option<CliObjectStamp> {
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    stamp_of_handle(&file)
+}
+
+#[cfg(unix)]
+fn stamp_at_path(path: &Path) -> Option<CliObjectStamp> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .ok()?;
     stamp_of_handle(&file)
@@ -327,7 +362,7 @@ impl CliObjectReader for std::fs::File {
 #[cfg(not(test))]
 struct KernelPrimitives;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
 impl OrdinaryHostPrimitives for KernelPrimitives {
     fn observe_host(&self) -> HostObservation {
         use crate::remote::codex_native_queue::host_probe_kernel as kernel;
@@ -909,6 +944,36 @@ fn detached_reapers() -> u64 {
     #[cfg(not(windows))]
     {
         0
+    }
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+impl OrdinaryHostPrimitives for KernelPrimitives {
+    fn observe_host(&self) -> HostObservation {
+        // macOS 宿主探针已独立落在 `codex_native_queue_macos.rs`；
+        // 本适配器暂保守返回 Missing，待实机联调时接入完整 macOS ProbedHost 投影。
+        HostObservation::Missing
+    }
+    fn install_root(&self, _package_full_name: &str) -> Option<PathBuf> {
+        None
+    }
+    fn same_file_identity(&self, _image: &Path, _expected: &Path) -> bool {
+        false
+    }
+    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+        None
+    }
+    fn object_stamp_at(&self, path: &Path) -> Option<CliObjectStamp> {
+        stamp_at_path(path)
+    }
+    fn hold_cli(&self, _cli: &ApprovedCli) -> Option<HeldCli> {
+        None
+    }
+    fn run_cli(&self, _cli: &Path, _args: &[&str], _timeout_ms: u64) -> Option<CliRunOutput> {
+        None
+    }
+    fn read_storage_contract(&self, _codex_home: &Path) -> Option<StorageContract> {
+        None
     }
 }
 

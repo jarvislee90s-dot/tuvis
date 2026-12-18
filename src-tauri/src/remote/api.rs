@@ -4996,6 +4996,117 @@ async fn codex_ax_for_new_send(st: &RemoteState, session: &crate::session::Sessi
     !verified_ipc_send
 }
 
+/// macOS Codex App 新动作的三优先级选路结论（与 Windows 既有顺序独立）。
+///
+/// 1. `DesktopIpc`：活连接且 `effective_operations.send` 已证（静态门通过 + `!stale`）；
+/// 2. `DesktopNativeQueue`（主路径）：`ordinary_dev_native_send::assembled()` 为真时，
+///    即使评估拒绝/缺证据也**零自动退回 `desktop_ax`**；
+/// 3. `DesktopAx`（应急后备，默认关闭）：仅在 `TUVIS_CODEX_AX_SEND=1` 且
+///    `(!ordinary_assembled || codexRoute == "desktop_ax")` 时允许，与原生队列严格互斥。
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosCodexNewRoute {
+    DesktopIpc,
+    DesktopNativeQueue,
+    DesktopAx,
+    LegacyIpcFallback,
+}
+
+#[cfg(target_os = "macos")]
+fn choose_macos_codex_new_route(
+    ipc_verified_ready: bool,
+    ordinary_assembled: bool,
+    ax_candidate_enabled: bool,
+    explicit_route: Option<&str>,
+) -> MacosCodexNewRoute {
+    // 显式请求 `desktop_ax`：只有在应急开关打开时允许（与原生队列严格互斥）。
+    if explicit_route == Some("desktop_ax") {
+        if ax_candidate_enabled {
+            return MacosCodexNewRoute::DesktopAx;
+        }
+        return if ordinary_assembled {
+            MacosCodexNewRoute::DesktopNativeQueue
+        } else {
+            MacosCodexNewRoute::LegacyIpcFallback
+        };
+    }
+    // 显式请求 `desktop_native_queue`：始终走原生队列（零自动退回 `desktop_ax`）。
+    if explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
+        return MacosCodexNewRoute::DesktopNativeQueue;
+    }
+    // 优先级 1：已证活连接的 `desktop_ipc` 优先。
+    if ipc_verified_ready {
+        return MacosCodexNewRoute::DesktopIpc;
+    }
+    // 显式请求 `desktop_ipc` 时不暗中改道到原生队列或 AX。
+    if explicit_route == Some("desktop_ipc") {
+        return MacosCodexNewRoute::LegacyIpcFallback;
+    }
+    // 优先级 2（主路径）：已装配普通 dev 原生队列时直接走原生队列（拒绝也不退 AX）。
+    if ordinary_assembled {
+        return MacosCodexNewRoute::DesktopNativeQueue;
+    }
+    // 优先级 3（应急后备，默认关闭）：仅在 `TUVIS_CODEX_AX_SEND=1` 且未装配原生队列时启用。
+    if ax_candidate_enabled {
+        return MacosCodexNewRoute::DesktopAx;
+    }
+    MacosCodexNewRoute::LegacyIpcFallback
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_ipc_verified_ready(st: &RemoteState, session: &crate::session::Session) -> bool {
+    use crate::services::codex_desktop_ipc::capability::{CodexOperation, EvidenceSource};
+    if !codex_app_form(session) {
+        return false;
+    }
+    if st.codex_control.send_gate_static().is_err() {
+        return false;
+    }
+    let Some(key) = super::codex_ipc::resolve_session_thread(st, session) else {
+        return false;
+    };
+    let ipc = st
+        .codex_control
+        .adapter
+        .projection_for_admission(&key)
+        .await;
+    if ipc.stale {
+        return false;
+    }
+    ipc.effective_operations
+        .operations
+        .get(&CodexOperation::Send)
+        .is_some_and(|status| status.allowed && status.evidence != EvidenceSource::None)
+}
+
+#[cfg(all(
+    target_os = "macos",
+    debug_assertions,
+    any(
+        feature = "codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        test
+    )
+))]
+fn macos_ordinary_assembled() -> bool {
+    super::ordinary_dev_native_send::assembled()
+}
+
+#[cfg(all(
+    target_os = "macos",
+    not(all(
+        debug_assertions,
+        any(
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))
+))]
+fn macos_ordinary_assembled() -> bool {
+    false
+}
+
 fn codex_app_form(session: &crate::session::Session) -> bool {
     session.agent_type.tool_id() == "codex"
         && matches!(session.form, crate::session::ProcessForm::App)
@@ -5651,16 +5762,18 @@ pub async fn session_send(
     //   失败零派发；
     // * 不进旧 IPC/无头/UIA 路径，不放行旧包装的 `candidate_enabled()`。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     ))]
     if crate::remote::ordinary_dev_native_send::assembled() {
-        // 显式原生路由：走普通同票内核（唯一合法通道）。
+        // 显式原生路由：走普通同票内核（唯一合法通道，评估拒绝直接返回，零退回 AX）。
         if req.codex_route.as_deref() == Some(crate::remote::codex_native_queue::ROUTE) {
             return super::ordinary_dev_native_send::session_send_ordinary(
                 &st,
@@ -5669,6 +5782,34 @@ pub async fn session_send(
                 &req,
             )
             .await;
+        }
+        // macOS 三优先级选路（与 Windows 既有顺序独立）：
+        // 1. 已证活连接 `desktop_ipc` 优先；
+        // 2. 否则已装配 `desktop_native_queue` 为主路径（拒绝也不自动退回 `desktop_ax`）；
+        // 3. `desktop_ax` 仅在显式 `codexRoute=desktop_ax` 且 `TUVIS_CODEX_AX_SEND=1` 时放行。
+        #[cfg(target_os = "macos")]
+        if codex_app_form(&session)
+            && req.codex_route.is_none()
+            && !macos_ipc_verified_ready(&st, &session).await
+        {
+            use crate::services::codex_desktop_ipc::types::ControlRoute;
+            let recorded_route = req.action_id.as_deref().and_then(|action_id| {
+                st.store
+                    .with(|conn| crate::database::dao::codex_actions::get_row(conn, action_id))
+                    .ok()
+                    .flatten()
+                    .map(|row| row.route)
+            });
+            // 已登记动作严格留在原路由；新动作或原路由为 NativeQueue 的动作走普通原生队列。
+            if matches!(recorded_route, None | Some(ControlRoute::DesktopNativeQueue)) {
+                return super::ordinary_dev_native_send::session_send_ordinary(
+                    &st,
+                    &device_id,
+                    &session,
+                    &req,
+                )
+                .await;
+            }
         }
         // ---- P0-4：普通实例的原票**不得**换路进旧通道 ----
         //
@@ -5921,7 +6062,17 @@ pub async fn session_send(
                 );
             }
             Ok(Some(Some(_))) => false,
-            Ok(_) => codex_ax_for_new_send(&st, &session).await,
+            Ok(_) => {
+                let ipc_ready = macos_ipc_verified_ready(&st, &session).await;
+                let decision = choose_macos_codex_new_route(
+                    ipc_ready,
+                    macos_ordinary_assembled(),
+                    codex_ax_candidate(&session),
+                    req.codex_route.as_deref(),
+                );
+                decision == MacosCodexNewRoute::DesktopAx
+                    && codex_ax_for_new_send(&st, &session).await
+            }
         }
     } else {
         false
@@ -7438,21 +7589,25 @@ pub async fn session_send_info(
     let probe_st = st.clone();
     let probe_agent_type = agent_type.clone();
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     ))]
     let ordinary_qualify = super::ordinary_dev_native_send::assembled();
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     )))]
@@ -7499,6 +7654,106 @@ pub async fn session_send_info(
             json_no_store(StatusCode::NOT_FOUND, view)
         };
     };
+    // =========================================================================
+    // macOS 三优先级选路（GET /session-send-info，与 Windows 既有顺序独立）
+    // 1. 已证活连接 `desktop_ipc` 优先；
+    // 2. `desktop_native_queue` 主路径：评估失败/缺证据直接诚实拒绝，零自动退回 `desktop_ax`；
+    // 3. `desktop_ax` 应急后备（默认关闭）：仅 `TUVIS_CODEX_AX_SEND=1` 且
+    //    `(!ordinary_assembled || codexRoute == "desktop_ax")` 时允许。
+    // =========================================================================
+    #[cfg(all(
+        target_os = "macos",
+        debug_assertions,
+        any(
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))]
+    if codex_app_form(&session) {
+        let explicit_route = params.get("codexRoute").map(String::as_str);
+        let ordinary_assembled = super::ordinary_dev_native_send::assembled();
+        if ordinary_assembled && explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
+            let Some(device) = super::gate::extract_device(&headers) else {
+                return json_no_store(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({
+                        "error": "unauthorized",
+                        "reasonCode": "unauthorized",
+                    }),
+                );
+            };
+            if !unique_codex_app || params.contains_key("instanceId") {
+                return with_scope(
+                    StatusCode::OK,
+                    super::ordinary_dev_native_send::refused_with(
+                        &device,
+                        "codex_send_route_changed",
+                        st.store
+                            .with(super::read_windows_codex_text_settings_conn)
+                            .ok()
+                            .as_ref(),
+                        None,
+                    ),
+                );
+            }
+            return match super::ordinary_dev_native_send::send_info_ordinary(
+                &st, &device, &session,
+            )
+            .await
+            {
+                Some((status, view)) => with_scope(status, view),
+                None => json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "codex_windows_native_not_assembled",
+                        "reasonCode": "codex_windows_native_not_assembled",
+                    }),
+                ),
+            };
+        }
+        if explicit_route.is_none() && ordinary_assembled {
+            let ipc_ready = macos_ipc_verified_ready(&st, &session).await;
+            let decision = choose_macos_codex_new_route(
+                ipc_ready,
+                true,
+                codex_ax_candidate(&session),
+                None,
+            );
+            if decision == MacosCodexNewRoute::DesktopNativeQueue {
+                if let Some(device) = super::gate::extract_device(&headers) {
+                    if unique_codex_app && !params.contains_key("instanceId") {
+                        return match super::ordinary_dev_native_send::send_info_ordinary(
+                            &st, &device, &session,
+                        )
+                        .await
+                        {
+                            Some((status, view)) => with_scope(status, view),
+                            None => json_no_store(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                serde_json::json!({
+                                    "error": "codex_windows_native_not_assembled",
+                                    "reasonCode": "codex_windows_native_not_assembled",
+                                }),
+                            ),
+                        };
+                    }
+                    return with_scope(
+                        StatusCode::OK,
+                        super::ordinary_dev_native_send::refused_with(
+                            &device,
+                            "codex_send_route_changed",
+                            st.store
+                                .with(super::read_windows_codex_text_settings_conn)
+                                .ok()
+                                .as_ref(),
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+    }
     // M2 · 编排层主路径（Task 4）：显式请求原生队列时，先由**统一的策略编排**
     // 判定（消费 `remote.codex_windows_native_thread` 与
     // `remote.codex_windows_ipc_text_compat` 两个偏好 + 全部共享门），再把结论
@@ -7927,6 +8182,8 @@ pub async fn session_send_info(
         // 资格与 POST 共用选路；只申报可尝试，不在轮询时采样 AX 或操作桌面。
         #[cfg(target_os = "macos")]
         if super::gate::extract_device(&headers).is_some()
+            && (!macos_ordinary_assembled()
+                || params.get("codexRoute").map(String::as_str) == Some("desktop_ax"))
             && codex_ax_for_new_send(&st, &session).await
         {
             // 与 POST 共用尚未解除的跨通道屏障；不误拦已收敛的历史记录。
@@ -32498,5 +32755,92 @@ mod windows_board_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_codex_route_truth_table_tests {
+    use super::{choose_macos_codex_new_route, MacosCodexNewRoute};
+
+    #[test]
+    fn priority_1_ipc_verified_wins_over_native_queue_and_ax() {
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, false, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, false, true, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::DesktopIpc
+        );
+    }
+
+    #[test]
+    fn priority_2_native_queue_never_auto_falls_back_to_ax() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, None),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, false, None),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_native_queue")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_native_queue")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+    }
+
+    #[test]
+    fn priority_3_ax_only_when_opt_in_and_un_assembled_or_explicit() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, true, None),
+            MacosCodexNewRoute::DesktopAx
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, false, None),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+        // 显式选择 desktop_ax 且开关打开：与 desktop_native_queue 严格互斥
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopAx
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopAx
+        );
+        // 显式选择 desktop_ax 但开关关闭：不得误入 desktop_ax
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, false, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, false, Some("desktop_ax")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+    }
+
+    #[test]
+    fn explicit_desktop_ipc_when_unverified_does_not_divert() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
     }
 }

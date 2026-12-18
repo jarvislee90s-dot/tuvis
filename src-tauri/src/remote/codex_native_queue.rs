@@ -3558,7 +3558,7 @@ fn delivery_unavailable_response() -> axum::response::Response {
 /// | `Forbidden` | `403` | 设备撤权/非批准线程 |
 /// | `StoreUnavailable` | `503` | `nq_ticket_store_unavailable` |
 /// | `Unavailable` | `503` | `nq_delivery_unavailable` |
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn native_queue_delivery_response(
     outcome: crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome,
 ) -> axum::response::Response {

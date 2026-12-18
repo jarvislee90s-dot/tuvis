@@ -4244,11 +4244,13 @@ impl Drop for BindReceiptGuard {
 /// 普通 Windows dev 的就绪前保守恢复门（`serve` 与 `mod.rs` 生产启动共用）。
 pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     ))]
@@ -4271,11 +4273,13 @@ pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
         }
     }
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     )))]

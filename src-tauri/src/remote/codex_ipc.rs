@@ -3776,11 +3776,13 @@ fn resolve_session_thread_key(
         return native_queue_key_from_established_a(session);
     }
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     ))]
@@ -4785,7 +4787,7 @@ fn projection_event(name: &str, p: &ThreadProjection, instance: &str) -> sse::Ev
 /// 票据预检的认证失败（`403`）与票据存储/封印失败（`503`）必须与通用读错误
 /// （`500`）区分映射：前者零写、不泄露存在性，后者保持既有通用错误面。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -4794,6 +4796,8 @@ fn projection_event(name: &str, p: &ThreadProjection, instance: &str) -> sse::Ev
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -4815,7 +4819,7 @@ enum NativeQueueStatusLookup {
 /// 404 分支零写、不建墓碑、不泄露动作是否存在；核对（reconcile）只按持久水位
 /// 做单调阶段推进，绝不执行 CLI、绝不重发。
 #[cfg(all(
-    windows,
+    any(windows, target_os = "macos"),
     debug_assertions,
     any(
         feature = "native-queue-phase1-candidate",
@@ -4824,6 +4828,8 @@ enum NativeQueueStatusLookup {
         feature = "windows-codex-dev-scope",
         feature = "windows-codex-native-core",
         feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
         test
     )
 ))]
@@ -4833,28 +4839,32 @@ async fn native_queue_action_status(
     params: &std::collections::HashMap<String, String>,
     thread: &str,
 ) -> Response {
-    // P0-5：M1 候选**或**普通 Windows dev 运行态都允许原动作查询。
+    // P0-5：M1 候选**或**普通 Windows/macOS dev 运行态都允许原动作查询。
     //
     // 普通实例没有 M1 单例，但已登记动作的查询必须可用（Task 6 的原动作核对、
     // 重启后的原路恢复都依赖它）。两条入口共用下方**同一套** device/thread/
     // ticket 归属投影，因此普通路径不会看到别人的动作。
     let candidate = super::codex_native_queue::candidate_enabled();
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     ))]
     let ordinary = crate::remote::ordinary_dev_native_send::assembled();
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-ordinary-native-dev",
             feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
             test
         )
     )))]
@@ -5008,6 +5018,7 @@ async fn native_queue_action_status(
                 #[cfg(test)]
                 impl Drop for BlockingTestGuard {
                     fn drop(&mut self) {
+                        #[cfg(windows)]
                         crate::remote::codex_native_queue::install_test_host_facts(
                             self.prev_host.take(),
                         );
@@ -5021,9 +5032,12 @@ async fn native_queue_action_status(
                     let prev_host = crate::remote::codex_native_queue::test_host_facts();
                     let prev_client =
                         crate::remote::codex_native_queue_identity::capture_reader_port();
+                    #[cfg(windows)]
                     if test_host.is_some() {
                         crate::remote::codex_native_queue::install_test_host_facts(test_host);
                     }
+                    #[cfg(not(windows))]
+                    let _ = test_host;
                     if test_client.is_some() {
                         crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
                             test_client,
@@ -5170,7 +5184,7 @@ pub async fn action_status(
     }
     // T2-3：原生队列授权查询面（`nq_thread_id`，契约 §3.4）。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "native-queue-phase1-candidate",
@@ -5179,6 +5193,8 @@ pub async fn action_status(
             feature = "windows-codex-dev-scope",
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
             test
         )
     ))]
@@ -5188,18 +5204,20 @@ pub async fn action_status(
     // 家族未编入（普通 Windows debug/release、非 Windows）：本候选不编译，保持
     // 同形 404，不泄露原生队列动作是否存在。
     #[cfg(not(all(
-    windows,
-    debug_assertions,
-    any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        test
-    )
-)))]
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev",
+            test
+        )
+    )))]
     if params.contains_key("nq_thread_id") {
         return error_body(StatusCode::NOT_FOUND, "no_action", None);
     }
@@ -6269,11 +6287,13 @@ pub async fn queue_edit(
             return bad_request();
         }
         #[cfg(all(
-            windows,
+            any(windows, target_os = "macos"),
             debug_assertions,
             any(
                 feature = "windows-codex-native-core",
                 feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-native-queue-core",
+                feature = "codex-ordinary-native-dev",
                 test
             )
         ))]
@@ -6396,11 +6416,13 @@ pub async fn queue_force_continue(
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     };
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     ))]
     let is_ordinary_nq = {
@@ -6411,11 +6433,13 @@ pub async fn queue_force_continue(
         ) && crate::remote::ordinary_dev_native_send::assembled()
     };
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     )))]
     let is_ordinary_nq = false;

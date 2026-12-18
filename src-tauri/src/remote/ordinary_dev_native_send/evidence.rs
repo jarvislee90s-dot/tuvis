@@ -421,7 +421,7 @@ enum PathReparseState {
 /// 只回答「这份证据是不是本用户写的」；取不到任一侧 SID ⇒ `false`（不可证即拒绝）。
 /// 实现自包含（不依赖其它服务的模块门），与 `dsh_control::windows_security`
 /// 的同名做法保持同一原语（`GetTokenInformation` + `GetSecurityInfo` + RAII 释放）。
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
 fn owner_matches_process_user(file: &std::fs::File) -> bool {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
@@ -524,6 +524,15 @@ fn owner_matches_process_user(file: &std::fs::File) -> bool {
     }
 }
 
+#[cfg(all(not(test), unix))]
+fn owner_matches_process_user(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
 /// 逐段检查路径链（含自身）是否无重解析点。
 ///
 /// **区分 NotFound**：首次使用（文件或父目录尚未创建）是正常的 `Missing`，
@@ -566,7 +575,7 @@ fn has_reparse_attribute(metadata: &std::fs::Metadata) -> bool {
 ///
 /// 返回真实 `io::Result`：调用方据 `NotFound` 与其它错误分别归类
 /// （未登记 vs 不可证），不靠二次查询猜。
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
 fn open_readonly_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
@@ -574,6 +583,15 @@ fn open_readonly_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::F
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+#[cfg(all(not(test), unix))]
+fn open_readonly_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
 }
 

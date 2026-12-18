@@ -814,9 +814,12 @@ pub fn remote_set_windows_codex_text_preference(
     // 已登记动作**不受**偏好变化影响（其核对只走持久证据原路），因此这里只清
     // 内存簿，不改动作行、不改设备批准、不触发探测或投递。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
-        feature = "windows-codex-ordinary-native-dev"
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-ordinary-native-dev"
+        )
     ))]
     if changed {
         if let Some(runtime) = crate::remote::ordinary_dev_native_send::runtime() {
@@ -824,9 +827,12 @@ pub fn remote_set_windows_codex_text_preference(
         }
     }
     #[cfg(not(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
-        feature = "windows-codex-ordinary-native-dev"
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-ordinary-native-dev"
+        )
     )))]
     let _ = changed;
     Ok(())
@@ -3525,11 +3531,13 @@ pub(crate) async fn run_server_task_with_revision(
     };
     server::run_ordinary_dev_recovery(&state);
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     ))]
     ordinary_dev_native_send::spawn_ordinary_flush_loop(state.clone());
@@ -4292,11 +4300,13 @@ fn stop_server_core(
     // FLUSH_LOOP_HANDLE 自己的锁，与 SERVER_HANDLE 不嵌套（两把锁不嵌套纪律保持）
     crate::inject::queue::abort_flush_loop();
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         debug_assertions,
         any(
             feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev"
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
         )
     ))]
     ordinary_dev_native_send::abort_ordinary_flush_loop();
