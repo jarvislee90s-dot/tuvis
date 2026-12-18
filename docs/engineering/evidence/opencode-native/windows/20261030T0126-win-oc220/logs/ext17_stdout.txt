@@ -1,3 +1,0 @@
-R1: t1idle=27558ms t2start=nullms interrupt=undefined outcomes=["succeeded"]
-R2: t1idle=24155ms t2start=nullms interrupt=undefined outcomes=["succeeded"]
-R3: t1idle=30639ms t2start=nullms interrupt=undefined outcomes=["succeeded"]

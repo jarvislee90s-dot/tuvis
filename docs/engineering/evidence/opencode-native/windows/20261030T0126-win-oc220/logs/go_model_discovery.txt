@@ -1,4 +1,0 @@
-INFO 200 {"version":"2.2.2","pid":41996,"hostname":"%HOSTNAME%","urls":["http://127.0.0.1:28894"],"paths":{"tmp":"C:\\Users\\%USER%\\AppData\\Local\\Temp\\opencode"},"capabilities":{"persistentPty":true}}
-MODEL_STATUS 404
-AGENT_STATUS 404
-AGENTS []

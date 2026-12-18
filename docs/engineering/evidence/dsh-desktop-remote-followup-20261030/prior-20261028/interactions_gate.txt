@@ -1,6 +1,0 @@
-peer(none  ) POST /api/$events/result -> 200 {"ok":false,"error":{"code":"gateway/interactions-forbidden","message":"typert gateway: $events/result: forwarded Remote events require interactions=answer..."}}
-peer(answer) POST /api/$events/result -> 200 {"ok":false,"error":{"code":"gateway/internal","message":"api gateway: invalid Remote event result"}}
-mux (answer peer): HANDSHAKE HTTP/1.1 101 Switching Protocols, Sec-WebSocket-Accept match=True
-mux frame {"type":"open","streamId":"s-bogus","endpoint":"no/such","payload":{"args":{}}} ->
-  {"type":"error","streamId":"s-bogus","error":{"code":"gateway/invocation-unavailable","message":"typert gateway: no/such: no active Remote method exports this endpoint","details":{"endpoint":"no/such"}}}
-cookie material: only lengths recorded (283 chars incl. name=); values never persisted.

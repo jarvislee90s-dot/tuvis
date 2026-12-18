@@ -1,5 +1,0 @@
-connect status=302 cookie_len=283
-HANDSHAKE: HTTP/1.1 101 Switching Protocols
-accept_match=True
-FRAME op=0x1 len=203 body={"type":"error","streamId":"s-bogus","error":{"code":"gateway/invocation-unavailable","message":"typert gateway: no/such: no active Remote method exports this endpoint","details":{"endpoint":"no/such"}}}
-FRAME read error: UnicodeEncodeError 'gbk' codec can't encode character '\ufffd' in position 26: illegal multibyte se

@@ -1,40 +1,0 @@
-{
-  "before": {
-    "idPrefix": "9ec36abf",
-    "version": "2.2.0",
-    "pid": 23396,
-    "port": "28931",
-    "passwordHash": "8b38d83fc4289d61",
-    "cfgPasswordHash": "8b38d83fc4289d61",
-    "cfgPort": 28931
-  },
-  "after": {
-    "idPrefix": "6eeb0d84",
-    "version": "2.2.2",
-    "pid": 46852,
-    "port": "28931",
-    "passwordHash": "8b38d83fc4289d61",
-    "cfgPasswordHash": "8b38d83fc4289d61",
-    "cfgPort": 28931
-  }
-}
-service.get.port.before status=0 count= 
-form.create.before-restart status=200 count= {"data":{"id":"frm_18a73a48b001d9CBYhN0vIwNWT","sessionID":"ses_e75919178ffe5NrL0eutd9cPYo","title":"WIN-PROBE-RESTART-FORM","fields":[{"key":"k","title":"K","type":"string"}]}}
-permission.create.before-restart status=200 count= {"data":{"id":"per_18a73a492001bjXbJVNjfFhPDU","effect":"ask"}}
-session.list.before status=200 count=6 {"data":[{"id":"ses_e758d83f3ffe6VuADtmUujL7wP","projectID":"892fab529810f2d046a240ce188e20e25c37fc3d","model":{"id":"big-pickle","providerID":"opencode","variant":"default"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"outcome":"succeeded","time":{"created":1
-message.list.before status=200 count=0 {"data":[],"cursor":{"previous":null,"next":null}}
-service.stop status=0 count= 
-after.stop status=info count= {"afterStop":{"stateExists":true,"cfgExists":true,"pids":{},"state":{"idPrefix":"6eeb0d84","pid":46852,"port":"28931","passwordHash":"8b38d83fc4289d61"}},"process":""}
-service.auto-restarted status=yes count= state file became live again after stop
-after.restart status=ok count= {"idPrefix":"6eeb0d84","version":"2.2.2","pid":46852,"port":"28931","passwordHash":"8b38d83fc4289d61","cfgPasswordHash":"8b38d83fc4289d61","cfgPort":28931}
-info.after status=200 count= {"version":"2.2.2","pid":46852,"hostname":"%HOSTNAME%","urls":["http://127.0.0.1:28931"],"paths":{"tmp":"E:\\LLMproject\\oc-probe-20261030T0126\\tmp\\opencode"},"capabilities":{"persistentPty":true}}
-old-password.after-restart status=200 count= {"version":"2.2.2","pid":46852,"hostname":"%HOSTNAME%","urls":["http://127.0.0.1:28931"],"paths":{"tmp":"E:\\LLMproject\\oc-probe-20261030T0126\\tmp\\opencode"},"capabilities":{"persistentPty":true}}
-wrong-password.after-restart status=401 count= {"_tag":"UnauthorizedError","message":"Authentication required"}
-new-password.after-restart status=200 count= {"version":"2.2.2","pid":46852,"hostname":"%HOSTNAME%","urls":["http://127.0.0.1:28931"],"paths":{"tmp":"E:\\LLMproject\\oc-probe-20261030T0126\\tmp\\opencode"},"capabilities":{"persistentPty":true}}
-session.list.after status=200 count=6 {"data":[{"id":"ses_e758d83f3ffe6VuADtmUujL7wP","projectID":"892fab529810f2d046a240ce188e20e25c37fc3d","model":{"id":"big-pickle","providerID":"opencode","variant":"default"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"outcome":"succeeded","time":{"created":1
-message.list.after status=200 count=0 {"data":[],"cursor":{"previous":null,"next":null}}
-form.after-restart status=404 count= {"_tag":"FormNotFoundError","id":"frm_18a73a48b001d9CBYhN0vIwNWT","message":"Form not found: frm_18a73a48b001d9CBYhN0vIwNWT"}
-form.list.after-restart status=200 count= {"data":[]}
-permission.after-restart status=404 count= {"_tag":"PermissionNotFoundError","requestID":"per_18a73a492001bjXbJVNjfFhPDU","message":"Permission request not found: per_18a73a492001bjXbJVNjfFhPDU"}
-permission.list.after-restart status=200 count= {"data":[]}
-processes.after status=info count= [     {         "ProcessId":  13544,         "ParentProcessId":  45824,         "Name":  "cmd.exe",         "CreationDate":  "\/Date(1793323739406)\/",         "CommandLine":  "\"C:\\WINDOWS\\System32\\cmd.exe\" /k opencode "     },     {         "ProcessId":  9836,         "ParentProcessI

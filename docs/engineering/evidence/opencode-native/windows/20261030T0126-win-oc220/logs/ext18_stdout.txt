@@ -1,3 +1,0 @@
-R1: t1ans@4260ms queuedInMsgs=200 activeBefore=true interrupt={"interrupted":true}@6285ms turn2Answer=false outcomes=["interrupted"]
-R2: t1ans@2580ms queuedInMsgs=200 activeBefore=true interrupt={"interrupted":true}@4589ms turn2Answer=false outcomes=["interrupted"]
-R3: t1ans@2754ms queuedInMsgs=200 activeBefore=true interrupt={"interrupted":true}@4805ms turn2Answer=false outcomes=["interrupted"]
