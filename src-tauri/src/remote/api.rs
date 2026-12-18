@@ -5019,7 +5019,15 @@ fn choose_macos_codex_new_route(
     ax_candidate_enabled: bool,
     explicit_route: Option<&str>,
 ) -> MacosCodexNewRoute {
-    // 显式请求 `desktop_ax`：只有在应急开关打开时允许（与原生队列严格互斥）。
+    // 显式请求 `desktop_native_queue`：始终走原生队列（零自动退回 `desktop_ax`）。
+    if explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
+        return MacosCodexNewRoute::DesktopNativeQueue;
+    }
+    // 优先级 1：已证活连接的 `desktop_ipc` 始终优先（与 `codex_ax_for_new_send` 同口径）。
+    if ipc_verified_ready {
+        return MacosCodexNewRoute::DesktopIpc;
+    }
+    // 显式请求 `desktop_ax`：只有在 IPC 未证可用且应急开关打开时允许（与原生队列严格互斥）。
     if explicit_route == Some("desktop_ax") {
         if ax_candidate_enabled {
             return MacosCodexNewRoute::DesktopAx;
@@ -5029,14 +5037,6 @@ fn choose_macos_codex_new_route(
         } else {
             MacosCodexNewRoute::LegacyIpcFallback
         };
-    }
-    // 显式请求 `desktop_native_queue`：始终走原生队列（零自动退回 `desktop_ax`）。
-    if explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
-        return MacosCodexNewRoute::DesktopNativeQueue;
-    }
-    // 优先级 1：已证活连接的 `desktop_ipc` 优先。
-    if ipc_verified_ready {
-        return MacosCodexNewRoute::DesktopIpc;
     }
     // 显式请求 `desktop_ipc` 时不暗中改道到原生队列或 AX。
     if explicit_route == Some("desktop_ipc") {
@@ -5793,13 +5793,25 @@ pub async fn session_send(
             && !macos_ipc_verified_ready(&st, &session).await
         {
             use crate::services::codex_desktop_ipc::types::ControlRoute;
-            let recorded_route = req.action_id.as_deref().and_then(|action_id| {
-                st.store
+            let recorded_route = match req.action_id.as_deref() {
+                Some(action_id) => match st
+                    .store
                     .with(|conn| crate::database::dao::codex_actions::get_row(conn, action_id))
-                    .ok()
-                    .flatten()
-                    .map(|row| row.route)
-            });
+                {
+                    Ok(row) => row.map(|row| row.route),
+                    Err(_) => {
+                        return json_no_store(
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "error": "codex_send_route_changed",
+                                "reasonCode": "codex_send_route_changed",
+                                "draftMayBeKept": true,
+                            }),
+                        );
+                    }
+                },
+                None => None,
+            };
             // 已登记动作严格留在原路由；新动作或原路由为 NativeQueue 的动作走普通原生队列。
             if matches!(recorded_route, None | Some(ControlRoute::DesktopNativeQueue)) {
                 return super::ordinary_dev_native_send::session_send_ordinary(
@@ -5835,7 +5847,15 @@ pub async fn session_send(
                 .unwrap_or(true)
             })
         });
-        if has_nq_ticket || has_nq_action_row || (route_is_old && req.action_id.is_some()) {
+        #[cfg(windows)]
+        let block_old_route =
+            has_nq_ticket || has_nq_action_row || (route_is_old && req.action_id.is_some());
+        #[cfg(target_os = "macos")]
+        let block_old_route = {
+            let _ = route_is_old;
+            has_nq_ticket || has_nq_action_row
+        };
+        if block_old_route {
             return json_no_store(
                 StatusCode::CONFLICT,
                 serde_json::json!({
@@ -8182,8 +8202,12 @@ pub async fn session_send_info(
         // 资格与 POST 共用选路；只申报可尝试，不在轮询时采样 AX 或操作桌面。
         #[cfg(target_os = "macos")]
         if super::gate::extract_device(&headers).is_some()
-            && (!macos_ordinary_assembled()
-                || params.get("codexRoute").map(String::as_str) == Some("desktop_ax"))
+            && choose_macos_codex_new_route(
+                macos_ipc_verified_ready(&st, &session).await,
+                macos_ordinary_assembled(),
+                codex_ax_candidate(&session),
+                params.get("codexRoute").map(String::as_str),
+            ) == MacosCodexNewRoute::DesktopAx
             && codex_ax_for_new_send(&st, &session).await
         {
             // 与 POST 共用尚未解除的跨通道屏障；不误拦已收敛的历史记录。
@@ -32812,14 +32836,15 @@ mod macos_codex_route_truth_table_tests {
             choose_macos_codex_new_route(false, false, false, None),
             MacosCodexNewRoute::LegacyIpcFallback
         );
-        // 显式选择 desktop_ax 且开关打开：与 desktop_native_queue 严格互斥
+        // 显式选择 desktop_ax 且 IPC 未证可用、开关打开：与 desktop_native_queue 严格互斥
         assert_eq!(
             choose_macos_codex_new_route(false, true, true, Some("desktop_ax")),
             MacosCodexNewRoute::DesktopAx
         );
+        // IPC 已证可用时，优先级 1 仍胜出（与 codex_ax_for_new_send 同口径）
         assert_eq!(
             choose_macos_codex_new_route(true, true, true, Some("desktop_ax")),
-            MacosCodexNewRoute::DesktopAx
+            MacosCodexNewRoute::DesktopIpc
         );
         // 显式选择 desktop_ax 但开关关闭：不得误入 desktop_ax
         assert_eq!(

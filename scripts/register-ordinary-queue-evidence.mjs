@@ -312,13 +312,17 @@ function assertNoReparsePoint(target) {
   }
 }
 
-/** 逐段检查路径链无符号链接（macOS / POSIX 纵深防御）。 */
+/** 逐段检查路径链无符号链接（macOS / POSIX 纵深防御；悬空符号链接同样拒绝）。 */
 function assertNoSymlinkSegments(target, root) {
   const resolvedRoot = path.resolve(root);
   let current = path.resolve(target);
   while (true) {
-    if (existsSync(current)) {
+    try {
       assertNoReparsePoint(current);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
+      }
     }
     if (current === resolvedRoot) break;
     const parent = path.dirname(current);

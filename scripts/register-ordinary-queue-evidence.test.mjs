@@ -564,6 +564,15 @@ describe("T2 写入互斥与路径守卫", () => {
       /重解析点/
     );
     assert.equal(existsSync(path.join(outside, "CodexOrdinaryNativeDev", "evidence-v1.json")), false);
+
+    // 悬空符号链接（目标不存在）同样必须被拒绝
+    const danglingRoot = path.join(sandbox, "dangling-root");
+    mkdirSync(danglingRoot, { recursive: true });
+    symlinkSync(path.join(sandbox, "does-not-exist"), path.join(danglingRoot, "Tuvis"));
+    assert.throws(
+      () => registerReport({ report: validReport(), localAppDataRoot: danglingRoot }),
+      /重解析点/
+    );
   });
 
   it("cliRootForPlatform 在 macOS 下落到 ~/Library/Application Support", () => {
