@@ -7235,6 +7235,22 @@ pub async fn interrupt_turn(
     let Some(key) = resolve_session_thread(&st, &session) else {
         return not_found();
     };
+    let is_codex_app = session.agent_type == crate::session::AgentType::Codex
+        && session.form == crate::session::ProcessForm::App;
+    let operations = st.codex_control.adapter.effective_operations(&key).await;
+    let ipc_interrupt_capable = operations
+        .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+        .is_some_and(|status| {
+            status.implemented
+                && status.evidence
+                    != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
+        });
+    if crate::remote::codex_stop_escape::should_route_narrow_ui_stop(
+        is_codex_app,
+        ipc_interrupt_capable,
+    ) {
+        return narrow_ui_stop_turn(&st, &key, &session, &device_id, &device_name).await;
+    }
     match stop_current_turn(
         &st,
         &key,
@@ -7425,9 +7441,31 @@ async fn narrow_ui_stop_turn(
     let sid_poll = session.id.clone();
 
     let max_polls = (VERIFY_TIMEOUT_MS / VERIFY_POLL_INTERVAL_MS).max(1) as usize;
+    let rollout_watermark_len = |tid: &str| -> Option<u64> {
+        #[cfg(windows)]
+        {
+            return crate::services::codex_formal_history::formal_watermark_stamp(tid)
+                .map(|wm| wm.file_len);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tid;
+            None
+        }
+    };
+    let baseline = crate::remote::codex_stop_escape::PrePressBaseline {
+        saw_aborted_marker: session.turn_termination == crate::session::TurnTermination::Aborted,
+        last_activity_at: if session.last_activity_at.is_empty() {
+            None
+        } else {
+            Some(session.last_activity_at.clone())
+        },
+        watermark_len: rollout_watermark_len(&session.id),
+    };
     let outcome = tokio::task::spawn_blocking(move || {
         let paused = std::sync::atomic::AtomicBool::new(false);
         execute_narrow_stop(
+            &baseline,
             || {
                 store
                     .set_queue_pauses(&key_for_pause, "interrupt_pending", &token_for_pause, None, None)
@@ -7444,6 +7482,7 @@ async fn narrow_ui_stop_turn(
             || crate::services::codex_desktop_stop::press_stop_once(pid, title_hint.as_deref()),
             || {
                 std::thread::sleep(std::time::Duration::from_millis(VERIFY_POLL_INTERVAL_MS));
+                let watermark_len = rollout_watermark_len(&sid_poll);
                 if let Some(s) = find_session_sync(&st_poll, &sid_poll) {
                     DiskStopSnapshot {
                         saw_aborted_marker: s.turn_termination
@@ -7455,12 +7494,20 @@ async fn narrow_ui_stop_turn(
                         ),
                         has_unpaired_user_input: s.status
                             == crate::session::SessionStatus::Waiting,
+                        last_activity_at: if s.last_activity_at.is_empty() {
+                            None
+                        } else {
+                            Some(s.last_activity_at)
+                        },
+                        watermark_len,
                     }
                 } else {
                     DiskStopSnapshot {
                         saw_aborted_marker: false,
                         is_idle: false,
                         has_unpaired_user_input: false,
+                        last_activity_at: None,
+                        watermark_len,
                     }
                 }
             },

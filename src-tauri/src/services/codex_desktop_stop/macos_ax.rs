@@ -10,15 +10,43 @@
 use crate::services::codex_desktop_ax_bindings::{
     cf_equal, is_process_trusted, retain_element, AXUIElement, AxApplication, AxElementGuard,
 };
+use crate::services::codex_desktop_ipc::transport::unix::{
+    app_bundle_prefix, is_official_codex_bundle,
+};
 
 use super::{
     evaluate_window_match, is_allowed_stop_label, StopLocateStatus, StopPressOutcome,
     WindowMatchDecision, WindowTitleEntry, MAX_WALK_DEPTH, MAX_WALK_NODES,
 };
 
+/// 核验目标 PID 归属官方 `com.openai.codex` bundle（复用 transport::unix 判据）。
+fn verify_official_codex_pid(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout);
+    let trimmed = comm.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(bundle) = app_bundle_prefix(trimmed) else {
+        return false;
+    };
+    is_official_codex_bundle(&bundle)
+}
+
 /// 只读探测目标 Codex 宿主进程窗口内是否存在唯一 Stop 按钮。
 pub fn probe_stop_button(pid: i32, target_hint: Option<&str>) -> StopLocateStatus {
     if pid <= 0 {
+        return StopLocateStatus::Unavailable;
+    }
+    if !verify_official_codex_pid(pid as u32) {
         return StopLocateStatus::Unavailable;
     }
     if !is_process_trusted() {
@@ -55,6 +83,9 @@ pub fn probe_stop_button(pid: i32, target_hint: Option<&str>) -> StopLocateStatu
 /// 单次触发唯一 Stop 按钮。仅当窗口唯一且候选按钮恰好 1 个时调用 `AXPress` 一次。
 pub fn press_stop_once(pid: i32, target_hint: Option<&str>) -> StopPressOutcome {
     if pid <= 0 {
+        return StopPressOutcome::Unavailable;
+    }
+    if !verify_official_codex_pid(pid as u32) {
         return StopPressOutcome::Unavailable;
     }
     if !is_process_trusted() {

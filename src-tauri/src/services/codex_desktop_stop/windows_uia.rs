@@ -9,15 +9,22 @@
 
 #![cfg(windows)]
 
+use std::collections::HashSet;
+
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WIN32_ERROR};
 use windows::Win32::Storage::Packaging::Appx::GetPackageFullName;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     UIA_ButtonControlTypeId, UIA_InvokePatternId,
@@ -59,7 +66,7 @@ impl Drop for ComApartment {
     }
 }
 
-/// 核验目标进程是否仍存活且具有合法包身份（只读）。
+/// 核验目标进程是否仍存活且归属官方 Codex Desktop MSIX 包家族。
 fn verify_process_identity(pid: u32) -> bool {
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
@@ -78,7 +85,50 @@ fn verify_process_identity(pid: u32) -> bool {
     unsafe {
         let _ = CloseHandle(handle);
     }
-    times_ok && pkg_rc == WIN32_ERROR(0)
+    if !times_ok || pkg_rc != WIN32_ERROR(0) {
+        return false;
+    }
+    let nul_end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let pkg_name = String::from_utf16_lossy(&buf[..nul_end]);
+    pkg_name.starts_with("OpenAI.Codex_") && pkg_name.ends_with("_2p2nqsd0c76g0")
+}
+
+/// 读取节点完整 UIA RuntimeId（用于环保护与去重，防止重复节点误报 Ambiguous）。
+fn read_runtime_id(node: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let psa = unsafe { node.GetRuntimeId() }.ok()?;
+    if psa.is_null() {
+        return None;
+    }
+    let out = unsafe {
+        let dim = SafeArrayGetDim(psa);
+        let vt = SafeArrayGetVartype(psa).ok();
+        let out = if dim == 1 && vt == Some(VT_I4) {
+            let lb = SafeArrayGetLBound(psa, 1).ok();
+            let ub = SafeArrayGetUBound(psa, 1).ok();
+            match (lb, ub) {
+                (Some(l), Some(u)) if u >= l && (u - l) < 64 => {
+                    let mut ids = Vec::with_capacity((u - l + 1) as usize);
+                    let mut ok = true;
+                    for i in l..=u {
+                        let mut val: i32 = 0;
+                        if SafeArrayGetElement(psa, &i, &mut val as *mut i32 as *mut _).is_ok() {
+                            ids.push(val);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some(ids)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let _ = SafeArrayDestroy(psa);
+        out
+    };
+    out
 }
 
 struct EnumCtx {
@@ -133,6 +183,7 @@ fn find_stop_buttons(
         return Vec::new();
     };
     let mut found: Vec<IUIAutomationElement> = Vec::new();
+    let mut visited_ids: HashSet<Vec<i32>> = HashSet::new();
     let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root.clone(), 0)];
     let mut seen: usize = 0;
 
@@ -141,6 +192,12 @@ fn find_stop_buttons(
             break;
         }
         seen += 1;
+
+        if let Some(rid) = read_runtime_id(&node) {
+            if !visited_ids.insert(rid) {
+                continue;
+            }
+        }
 
         let ctrl_type = unsafe { node.CurrentControlType() }.ok();
         if ctrl_type == Some(UIA_ButtonControlTypeId) {

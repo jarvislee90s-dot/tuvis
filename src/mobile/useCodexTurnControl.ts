@@ -29,7 +29,12 @@
 //   不得清掉后继停止的计时器（否则后继永久 stopping）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
-import { interruptCodexTurn, type InterruptTurnResult, type ThreadProjection } from "./codexIpcApi";
+import {
+  interruptCodexTurn,
+  type InterruptTurnResult,
+  type StopEscapeInfo,
+  type ThreadProjection,
+} from "./codexIpcApi";
 import { ApiError } from "./api";
 import { formatInvokeError } from "../lib/invokeError";
 
@@ -120,7 +125,8 @@ function readableStopError(e: ApiError): string {
 export function useCodexTurnControl(
   projection: ThreadProjection | null | undefined,
   sessionId: string,
-  refreshProjection?: () => Promise<void>
+  refreshProjection?: () => Promise<void>,
+  stopEscapeOverride?: StopEscapeInfo
 ): CodexTurnControl {
   const [stopping, setStopping] = useState(false);
   const [result, setResult] = useState<CodexTurnStopResult | null>(null);
@@ -163,9 +169,10 @@ export function useCodexTurnControl(
     fresh && !targetMissing && typeof projectedTurnId === "string" && projectedTurnId.length > 0
       ? projectedTurnId
       : null;
+  const effectiveStopEscape = stopEscapeOverride ?? projection?.stopEscape;
   const narrowUiStopReady =
-    projection?.stopEscape?.available === true &&
-    projection?.stopEscape?.channel === "narrow_ui_stop";
+    effectiveStopEscape?.available === true &&
+    effectiveStopEscape?.channel === "narrow_ui_stop";
   const ipcCanStop = !targetResolved && turnRunning && interruptAllowed && activeTurnId !== null;
   const canStop = ipcCanStop || narrowUiStopReady;
 

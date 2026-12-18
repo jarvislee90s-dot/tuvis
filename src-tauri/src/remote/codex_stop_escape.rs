@@ -91,17 +91,50 @@ pub fn resolve_stop_escape(
     }
 }
 
+/// 统一路由入口判定（必须在检查 `expected_turn_id` 之前执行）：
+/// Codex App 且 `desktop_ipc` `interrupt` 不可用时，直接走极窄 UI Stop，
+/// 避免被 `409 no_expected_turn` 提前拦截。
+pub fn should_route_narrow_ui_stop(is_codex_app: bool, ipc_interrupt_capable: bool) -> bool {
+    is_codex_app && !ipc_interrupt_capable
+}
+
+/// 点击前采集的基线（用于阻止把「历史已中止回合」误判为本次 Stop 生效）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrePressBaseline {
+    pub saw_aborted_marker: bool,
+    pub last_activity_at: Option<String>,
+    pub watermark_len: Option<u64>,
+}
+
 /// 单次落盘核验快照。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskStopSnapshot {
     pub saw_aborted_marker: bool,
     pub is_idle: bool,
     pub has_unpaired_user_input: bool,
+    pub last_activity_at: Option<String>,
+    pub watermark_len: Option<u64>,
 }
 
 impl DiskStopSnapshot {
-    pub fn confirms_interrupted(self) -> bool {
-        self.saw_aborted_marker && self.is_idle && !self.has_unpaired_user_input
+    pub fn confirms_interrupted(&self, baseline: &PrePressBaseline) -> bool {
+        if !(self.saw_aborted_marker && self.is_idle && !self.has_unpaired_user_input) {
+            return false;
+        }
+        // 若点击前已是 Aborted，必须观察到新的落盘推进（watermark 增长或 last_activity_at 变化）。
+        if baseline.saw_aborted_marker {
+            let wm_advanced = matches!(
+                (self.watermark_len, baseline.watermark_len),
+                (Some(now), Some(prev)) if now > prev
+            );
+            let activity_advanced = match (&self.last_activity_at, &baseline.last_activity_at) {
+                (Some(now), Some(prev)) => !now.is_empty() && now != prev,
+                (Some(now), None) => !now.is_empty(),
+                _ => false,
+            };
+            return wm_advanced || activity_advanced;
+        }
+        true
     }
 }
 
@@ -132,6 +165,7 @@ pub enum NarrowStopOutcome {
 /// 3) 点击前未触发则 `retract_pause()`；
 /// 4) 已触发则有界轮询 `poll_disk()`，仅 `AbortedMarker && Idle && !unpaired` 判 `Interrupted`。
 pub fn execute_narrow_stop<FSet, FRetract, FPress, FPoll>(
+    baseline: &PrePressBaseline,
     mut set_pause: FSet,
     mut retract_pause: FRetract,
     mut press_once: FPress,
@@ -189,7 +223,7 @@ where
         StopPressOutcome::PressFailed => {
             // AXPress / Invoke 返回 false 时动作可能仍已生效：不重试、不撤回暂停、只读核验。
             for _ in 0..max_polls {
-                if poll_disk().confirms_interrupted() {
+                if poll_disk().confirms_interrupted(baseline) {
                     return NarrowStopOutcome::Interrupted {
                         queue_pause_kept: true,
                     };
@@ -204,7 +238,7 @@ where
     }
 
     for _ in 0..max_polls {
-        if poll_disk().confirms_interrupted() {
+        if poll_disk().confirms_interrupted(baseline) {
             return NarrowStopOutcome::Interrupted {
                 queue_pause_kept: true,
             };
@@ -247,9 +281,17 @@ mod tests {
     }
 
     #[test]
+    fn route_prefers_narrow_ui_before_expected_turn_when_ipc_unavailable() {
+        assert!(should_route_narrow_ui_stop(true, false));
+        assert!(!should_route_narrow_ui_stop(true, true));
+        assert!(!should_route_narrow_ui_stop(false, false));
+    }
+
+    #[test]
     fn pause_must_succeed_before_press_and_press_is_single_shot() {
         let log: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         let outcome = execute_narrow_stop(
+            &PrePressBaseline::default(),
             || {
                 log.borrow_mut().push("pause");
                 Err(())
@@ -263,6 +305,8 @@ mod tests {
                 saw_aborted_marker: true,
                 is_idle: true,
                 has_unpaired_user_input: false,
+                last_activity_at: None,
+                watermark_len: None,
             },
             3,
         );
@@ -280,6 +324,7 @@ mod tests {
     fn pre_press_refusal_retracts_pause_without_polling() {
         let log: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         let outcome = execute_narrow_stop(
+            &PrePressBaseline::default(),
             || {
                 log.borrow_mut().push("pause");
                 Ok(())
@@ -295,6 +340,8 @@ mod tests {
                     saw_aborted_marker: true,
                     is_idle: true,
                     has_unpaired_user_input: false,
+                    last_activity_at: None,
+                    watermark_len: None,
                 }
             },
             3,
@@ -314,6 +361,7 @@ mod tests {
         let mut press_count = 0usize;
         let mut poll_count = 0usize;
         let ok = execute_narrow_stop(
+            &PrePressBaseline::default(),
             || Ok(()),
             || panic!("must not retract after press"),
             || {
@@ -326,6 +374,8 @@ mod tests {
                     saw_aborted_marker: poll_count >= 2,
                     is_idle: poll_count >= 2,
                     has_unpaired_user_input: false,
+                    last_activity_at: Some("2026-12-19T00:00:02Z".into()),
+                    watermark_len: None,
                 }
             },
             4,
@@ -335,6 +385,7 @@ mod tests {
 
         // 只有 Idle 没有 AbortedMarker → uncertain
         let idle_only = execute_narrow_stop(
+            &PrePressBaseline::default(),
             || Ok(()),
             || panic!("must not retract"),
             || StopPressOutcome::Pressed,
@@ -342,6 +393,8 @@ mod tests {
                 saw_aborted_marker: false,
                 is_idle: true,
                 has_unpaired_user_input: false,
+                last_activity_at: None,
+                watermark_len: None,
             },
             2,
         );
@@ -355,6 +408,7 @@ mod tests {
 
         // 有 AbortedMarker + Idle 但仍有未配对 request_user_input → uncertain
         let unpaired = execute_narrow_stop(
+            &PrePressBaseline::default(),
             || Ok(()),
             || panic!("must not retract"),
             || StopPressOutcome::Pressed,
@@ -362,6 +416,8 @@ mod tests {
                 saw_aborted_marker: true,
                 is_idle: true,
                 has_unpaired_user_input: true,
+                last_activity_at: None,
+                watermark_len: None,
             },
             2,
         );
@@ -369,6 +425,57 @@ mod tests {
             unpaired,
             NarrowStopOutcome::Uncertain {
                 reason_code: "stop_unverified".to_string(),
+                queue_pause_kept: true,
+            }
+        );
+    }
+
+    #[test]
+    fn preexisting_aborted_state_does_not_falsely_verify_new_stop() {
+        let baseline = PrePressBaseline {
+            saw_aborted_marker: true,
+            last_activity_at: Some("2026-12-19T00:00:01Z".into()),
+            watermark_len: Some(1024),
+        };
+        let stale = execute_narrow_stop(
+            &baseline,
+            || Ok(()),
+            || panic!("must not retract"),
+            || StopPressOutcome::Pressed,
+            || DiskStopSnapshot {
+                saw_aborted_marker: true,
+                is_idle: true,
+                has_unpaired_user_input: false,
+                last_activity_at: Some("2026-12-19T00:00:01Z".into()),
+                watermark_len: Some(1024),
+            },
+            2,
+        );
+        assert_eq!(
+            stale,
+            NarrowStopOutcome::Uncertain {
+                reason_code: "stop_unverified".to_string(),
+                queue_pause_kept: true,
+            }
+        );
+
+        let advanced = execute_narrow_stop(
+            &baseline,
+            || Ok(()),
+            || panic!("must not retract"),
+            || StopPressOutcome::Pressed,
+            || DiskStopSnapshot {
+                saw_aborted_marker: true,
+                is_idle: true,
+                has_unpaired_user_input: false,
+                last_activity_at: Some("2026-12-19T00:00:05Z".into()),
+                watermark_len: Some(1280),
+            },
+            2,
+        );
+        assert_eq!(
+            advanced,
+            NarrowStopOutcome::Interrupted {
                 queue_pause_kept: true,
             }
         );

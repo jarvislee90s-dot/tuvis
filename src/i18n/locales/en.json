@@ -3493,6 +3493,20 @@
         "prioritizeErrForbidden": "Permission denied for this device; the request was rejected",
         "prioritizeErrCapability": "Remote stop capability is unavailable on this desktop build; the prioritized send cannot proceed"
       },
+      "readonlyPending": {
+        "notice": "Read-only preview (native queue cannot click options or approve directly)",
+        "kindQuestion": "Pending question",
+        "kindPlan": "Pending plan",
+        "kindApproval": "Approval notice",
+        "freeInputHint": "After stopping the current turn, you can reply in natural language",
+        "approvalWarning": "Stopping only terminates or rejects the current action and will never approve command execution",
+        "stopping": "Stopping…",
+        "stopEscapeButton": "Stop current turn and reply in natural language",
+        "disabledAxPermission": "Accessibility permission is missing; Stop is disabled only (native queue sending is unaffected)",
+        "disabledAmbiguousWindow": "Multiple indistinguishable target windows detected; Stop is disabled",
+        "disabledAmbiguousButton": "Multiple Stop buttons detected; disabled to prevent misclicks",
+        "disabledUnavailable": "Cannot safely locate a unique Stop button; Stop is disabled"
+      },
       "composer": {
         "codexAccepted": "Accepted",
         "codexNotDelivered": "Not delivered: {{reason}}",

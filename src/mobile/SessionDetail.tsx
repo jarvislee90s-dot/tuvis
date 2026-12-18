@@ -987,7 +987,13 @@ function SessionDetailContent({
   // T05：页面共享停止控制器——**单例在本层持有**，composer 主按钮/紧凑入口与
   // 队列面板打断确认共用（stopping 互斥闸防多按钮各发一次破坏性打断；结果分诊、
   // 30 秒预算、Unknown 纪律都在 hook 内）。非 App 形态投影恒 null → 惰性控制器。
-  const codexTurnControl = useCodexTurnControl(codexState, session.id, codex.refresh);
+  const [currentCodexSendInfo, setCurrentCodexSendInfo] = useState<SendInfo | null>(null);
+  const codexTurnControl = useCodexTurnControl(
+    codexState,
+    session.id,
+    codex.refresh,
+    currentCodexSendInfo?.stopEscape ?? codexState?.stopEscape
+  );
   /** 每条消息的附件上下文（同回合提示词 / 每回合 12 图预算）：以 canonical 合并顺序
    *  的 loadedMessages 为准，翻页合并后仍只按真实回合取提示词，不借上一回合。 */
   const artifactContexts = useMemo(
@@ -1596,7 +1602,6 @@ function SessionDetailContent({
       );
     }
   }, [codexState, session.id]);
-  const [currentCodexSendInfo, setCurrentCodexSendInfo] = useState<SendInfo | null>(null);
   const [nqSendInfo, setNqSendInfo] = useState<SendInfo | null>(null);
   const nqHistoryActive = nqSendInfo !== null;
   const codexProjectionActive =

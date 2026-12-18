@@ -3493,6 +3493,20 @@
         "prioritizeErrForbidden": "权限不足或设备未被授权，请求被拒绝",
         "prioritizeErrCapability": "远程停止能力不可用：当前桌面版本未验证打断能力，无法执行本次操作"
       },
+      "readonlyPending": {
+        "notice": "当前为只读展示（原生队列不支持直接点击选项/审批）",
+        "kindQuestion": "待决提问",
+        "kindPlan": "待确认计划",
+        "kindApproval": "审批等待提示",
+        "freeInputHint": "停止当前回合后，可用自然语言直接回复",
+        "approvalWarning": "停止仅代表终止/拒绝当前操作，绝不会批准执行命令",
+        "stopping": "正在停止…",
+        "stopEscapeButton": "停止当前回合，改用自然语言回复",
+        "disabledAxPermission": "未授予辅助功能权限，仅禁用停止按钮（不影响原生队列发消息）",
+        "disabledAmbiguousWindow": "存在多个无法区分的目标窗口，已禁用停止按钮",
+        "disabledAmbiguousButton": "检测到多个 Stop 按钮，为防误触已禁用",
+        "disabledUnavailable": "当前无法安全定位唯一 Stop 按钮，已禁用"
+      },
       "composer": {
         "codexAccepted": "已受理",
         "codexNotDelivered": "未送达：{{reason}}",
