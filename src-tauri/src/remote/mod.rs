@@ -23,6 +23,7 @@ pub mod codex_ax_send;
 pub mod codex_evidence;
 pub mod codex_ipc;
 pub mod codex_question_skip;
+pub mod codex_stop_escape;
 // ============================================================
 // Windows 官方 Codex App 原生队列**整族**的唯一编译谓词。
 //

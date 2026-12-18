@@ -10,6 +10,7 @@ pub mod codex_desktop_ax_macos;
 pub mod codex_desktop_ax_sample;
 pub mod codex_desktop_ax_sender;
 pub mod codex_desktop_ipc;
+pub mod codex_desktop_stop;
 // Codex rollout 正式历史与回合状态只读原语
 pub mod codex_formal_history;
 pub mod codex_desktop_window;

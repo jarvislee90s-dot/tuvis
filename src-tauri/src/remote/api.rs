@@ -8428,6 +8428,30 @@ pub async fn session_send_info(
     if hub_route {
         body["route"] = serde_json::json!("desktop_ipc");
     }
+    if codex_app_form(&session) {
+        let target_busy_or_pending = matches!(
+            session.status,
+            crate::session::SessionStatus::Processing
+                | crate::session::SessionStatus::Thinking
+                | crate::session::SessionStatus::Compacting
+                | crate::session::SessionStatus::Waiting
+        );
+        let locate_status = if !hub_route && target_busy_or_pending && session.pid > 0 {
+            Some(crate::services::codex_desktop_stop::probe_stop_button(
+                session.pid as i32,
+                session.title.as_deref(),
+            ))
+        } else {
+            None
+        };
+        let stop_escape = crate::remote::codex_stop_escape::resolve_stop_escape(
+            hub_route,
+            !hub_route,
+            target_busy_or_pending,
+            locate_status,
+        );
+        body["stopEscape"] = serde_json::json!(stop_escape);
+    }
     // 任务 8 / 评审 Blocker 1：路由提示有两种形态，前端据此决定「是否先挂原生面板」——
     //
     // * **已归原生**（`interactionRoute=opencode_native` + `interactionRouteReason`）：

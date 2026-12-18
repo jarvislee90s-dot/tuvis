@@ -4319,10 +4319,42 @@ pub async fn thread_state(
     };
     let projection = live_projection(hub, &key).await;
     // T02：发射点盖章 `projectionVersion`（与 SSE 同源；instance = hub 世系身份）。
-    json_no_store(
-        StatusCode::OK,
-        projection_json_with_version(&projection, hub.owner_boot()),
-    )
+    let mut payload = projection_json_with_version(&projection, hub.owner_boot());
+    if let Some(obj) = payload.as_object_mut() {
+        let operations = hub.adapter.effective_operations(&key).await;
+        let ipc_capable = operations
+            .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+            .is_some_and(|status| {
+                status.implemented
+                    && status.evidence
+                        != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
+            });
+        let target_busy_or_pending = matches!(
+            session.status,
+            crate::session::SessionStatus::Processing
+                | crate::session::SessionStatus::Thinking
+                | crate::session::SessionStatus::Compacting
+                | crate::session::SessionStatus::Waiting
+        );
+        let locate_status = if !ipc_capable && target_busy_or_pending && session.pid > 0 {
+            Some(crate::services::codex_desktop_stop::probe_stop_button(
+                session.pid as i32,
+                session.title.as_deref(),
+            ))
+        } else {
+            None
+        };
+        let stop_escape = crate::remote::codex_stop_escape::resolve_stop_escape(
+            ipc_capable,
+            !ipc_capable,
+            target_busy_or_pending,
+            locate_status,
+        );
+        if let Ok(val) = serde_json::to_value(stop_escape) {
+            obj.insert("stopEscape".to_string(), val);
+        }
+    }
+    json_no_store(StatusCode::OK, payload)
 }
 
 /// 活投影：ensure_thread（有界 10s）成功 → 新鲜投影；失败/超时 → 当前投影（stale）。
@@ -7216,7 +7248,15 @@ pub async fn interrupt_turn(
     .await
     {
         // 前置失败（阀值缺失 409 / 能力门 503 / 暂停写失败 500）：零帧，响应已就绪
-        Err(ready) => ready,
+        Err(ready) => {
+            if ready.status() == StatusCode::SERVICE_UNAVAILABLE
+                && session.agent_type == crate::session::AgentType::Codex
+                && session.form == crate::session::ProcessForm::App
+            {
+                return narrow_ui_stop_turn(&st, &key, &session, &device_id, &device_name).await;
+            }
+            ready
+        }
         Ok(StopTurnOutcome::NotSent {
             reason,
             envelope_id,
@@ -7347,6 +7387,195 @@ pub async fn interrupt_turn(
                     "reasonCode": reason,
                     "queuePaused": queue_pause_set,
                 }),
+            )
+        }
+    }
+}
+
+/// 任务 11-C：当 `desktop_ipc` 不可用时，为 Codex App 执行极窄 UI Stop 终止回合。
+/// 严格顺序：前置持久化 `interrupt_pending` 暂停令牌 → 单次调用 Stop →
+/// 点击前失败撤回令牌 / 已点击则有界 7s 轮询磁盘核验 `<turn_aborted>` + `Idle`。
+async fn narrow_ui_stop_turn(
+    st: &Arc<RemoteState>,
+    key: &ThreadKey,
+    session: &crate::session::Session,
+    device_id: &str,
+    device_name: &str,
+) -> Response {
+    use crate::remote::codex_stop_escape::{
+        execute_narrow_stop, DiskStopSnapshot, NarrowStopOutcome, VERIFY_POLL_INTERVAL_MS,
+        VERIFY_TIMEOUT_MS,
+    };
+
+    if session.pid == 0 {
+        return error_body(
+            StatusCode::CONFLICT,
+            "stop_ui_unavailable",
+            Some("Codex 桌面宿主进程未就绪，无法定位 Stop 按钮"),
+        );
+    }
+
+    let pause_token = crate::services::codex_desktop_ipc::types::new_uuid();
+    let store = st.codex_control.router.store().clone();
+    let key_for_pause = key.clone();
+    let token_for_pause = pause_token.clone();
+    let pid = session.pid as i32;
+    let title_hint = session.title.clone();
+    let st_poll = st.clone();
+    let sid_poll = session.id.clone();
+
+    let max_polls = (VERIFY_TIMEOUT_MS / VERIFY_POLL_INTERVAL_MS).max(1) as usize;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        execute_narrow_stop(
+            || {
+                store
+                    .set_queue_pauses(&key_for_pause, "interrupt_pending", &token_for_pause, None, None)
+                    .map(|(inserted, _)| {
+                        paused.store(inserted, std::sync::atomic::Ordering::Relaxed);
+                    })
+                    .map_err(|_| ())
+            },
+            || {
+                if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = store.clear_queue_pause_owned(&key_for_pause, &token_for_pause);
+                }
+            },
+            || crate::services::codex_desktop_stop::press_stop_once(pid, title_hint.as_deref()),
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(VERIFY_POLL_INTERVAL_MS));
+                if let Some(s) = find_session_sync(&st_poll, &sid_poll) {
+                    DiskStopSnapshot {
+                        saw_aborted_marker: s.turn_termination
+                            == crate::session::TurnTermination::Aborted,
+                        is_idle: matches!(
+                            s.status,
+                            crate::session::SessionStatus::Idle
+                                | crate::session::SessionStatus::Finished
+                        ),
+                        has_unpaired_user_input: s.status
+                            == crate::session::SessionStatus::Waiting,
+                    }
+                } else {
+                    DiskStopSnapshot {
+                        saw_aborted_marker: false,
+                        is_idle: false,
+                        has_unpaired_user_input: false,
+                    }
+                }
+            },
+            max_polls,
+        )
+    })
+    .await;
+
+    let ctx = ActionContext {
+        action_id: "interrupt-narrow-ui".to_string(),
+        device_id: device_id.to_string(),
+        device_name: device_name.to_string(),
+        kind: ActionKind::Interrupt,
+        key: key.clone(),
+    };
+
+    match outcome {
+        Ok(NarrowStopOutcome::Interrupted { queue_pause_kept }) => {
+            codex_audit(
+                st.as_ref(),
+                &ctx,
+                AUDIT_INTERRUPT,
+                &session.id,
+                None,
+                None,
+                "narrow_ui_stop:interrupted",
+            );
+            st.codex_control
+                .adapter
+                .republish_thread_projection(key)
+                .await;
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "uncertain": false,
+                    "channel": "narrow_ui_stop",
+                    "interrupted": true,
+                    "queuePaused": queue_pause_kept,
+                }),
+            )
+        }
+        Ok(NarrowStopOutcome::NoActiveTurn { reason_code }) => {
+            codex_audit(
+                st.as_ref(),
+                &ctx,
+                AUDIT_INTERRUPT,
+                &session.id,
+                None,
+                None,
+                &format!("narrow_ui_stop:no_active_turn:{reason_code}"),
+            );
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "uncertain": false,
+                    "channel": "narrow_ui_stop",
+                    "interruptedTurnId": serde_json::Value::Null,
+                    "reasonCode": reason_code,
+                    "queuePaused": false,
+                }),
+            )
+        }
+        Ok(NarrowStopOutcome::Refused {
+            reason_code,
+            requires_ax_permission,
+        }) => {
+            codex_audit(
+                st.as_ref(),
+                &ctx,
+                AUDIT_INTERRUPT,
+                &session.id,
+                None,
+                None,
+                &format!("narrow_ui_stop:refused:{reason_code}"),
+            );
+            json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": reason_code,
+                    "channel": "narrow_ui_stop",
+                    "requiresAxPermission": requires_ax_permission,
+                }),
+            )
+        }
+        Ok(NarrowStopOutcome::Uncertain {
+            reason_code,
+            queue_pause_kept,
+        }) => {
+            codex_audit(
+                st.as_ref(),
+                &ctx,
+                AUDIT_INTERRUPT,
+                &session.id,
+                None,
+                None,
+                &format!("narrow_ui_stop:uncertain:{reason_code}"),
+            );
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "uncertain": true,
+                    "channel": "narrow_ui_stop",
+                    "reasonCode": reason_code,
+                    "queuePaused": queue_pause_kept,
+                }),
+            )
+        }
+        Err(e) => {
+            log::error!("narrow_ui_stop task join error: {e}");
+            json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
             )
         }
     }
