@@ -330,7 +330,7 @@ struct SendServiceState {
     /// 凭据轮换夹具：服务端同时接受的新口令（同 PID/端口，仅凭据代际变化）。
     extra_auth: StdMutex<Option<String>>,
     directory: String,
-    contract: Value,
+    contract: StdMutex<Value>,
     /// 正式消息页：prompt 写入后追加一条 `user` 记录，供产品动作路径做
     /// `msg_<actionId>` 权威回读（Confirmed 的唯一依据）。
     messages: StdMutex<Vec<Value>>,
@@ -493,7 +493,7 @@ impl SendService {
             auth,
             extra_auth: StdMutex::new(None),
             directory: directory.to_string(),
-            contract,
+            contract: StdMutex::new(contract),
             messages: StdMutex::new(vec![json!({
                 "type": "user",
                 "id": format!("msg-{tag}-existing"),
@@ -584,6 +584,18 @@ impl SendService {
 
     fn paths(&self) -> Vec<String> {
         self.state.paths.lock().unwrap().clone()
+    }
+
+    fn contract(&self) -> Value {
+        self.state.contract.lock().unwrap().clone()
+    }
+
+    fn set_contract(&self, contract: Value) {
+        *self.state.contract.lock().unwrap() = contract;
+    }
+
+    fn prompt_file_bytes(&self) -> Vec<Vec<u8>> {
+        self.state.prompt_file_bytes.lock().unwrap().clone()
     }
 
     fn auth_header(&self) -> &str {
@@ -708,7 +720,7 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
             "/openapi.json",
             get(move || {
                 let state = Arc::clone(&openapi_state);
-                async move { Json(state.contract.clone()) }
+                async move { Json(state.contract.lock().unwrap().clone()) }
             }),
         )
         .route(
@@ -1227,7 +1239,15 @@ async fn permission_reply(
         "request_id": request_id,
         "body": body,
     }));
-    let approved = body.get("decision").and_then(Value::as_str) == Some("once");
+    let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
+    let approved = matches!(decision, "once" | "always");
+    if decision == "always" {
+        state.saved_permissions.lock().unwrap().push(json!({
+            "action": "read",
+            "resource": "*.env",
+            "projectID": "project-a",
+        }));
+    }
     state.messages.lock().unwrap().push(json!({
         "type": "tool",
         "id": format!("tool_{request_id}"),
@@ -2294,6 +2314,35 @@ async fn start_case_with_agent_write(
         .0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionFixture {
+    Injected,
+    Production,
+}
+
+async fn production_case(case: Case) -> FirstSendFixture {
+    start_case_with_policy(
+        case,
+        false,
+        true,
+        false,
+        true,
+        false,
+        AdmissionFixture::Production,
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn per_op_view_is_read_only() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    assert!(!f.binding_token.is_empty());
+    assert_eq!(f.service.writes(), 0);
+    assert_eq!(f.service.prompt_posts(), 0);
+}
+
 async fn start_case_inner(
     case: Case,
     reconnect: bool,
@@ -2301,6 +2350,32 @@ async fn start_case_inner(
     disk: bool,
     writable_agents: bool,
     arm_stop: bool,
+) -> (
+    FirstSendFixture,
+    Option<
+        Arc<multi_agents_manager_lib::services::opencode_native::projection::ClaimPostCommitHold>,
+    >,
+) {
+    start_case_with_policy(
+        case,
+        reconnect,
+        agents,
+        disk,
+        writable_agents,
+        arm_stop,
+        AdmissionFixture::Injected,
+    )
+    .await
+}
+
+async fn start_case_with_policy(
+    case: Case,
+    reconnect: bool,
+    agents: bool,
+    disk: bool,
+    writable_agents: bool,
+    arm_stop: bool,
+    policy: AdmissionFixture,
 ) -> (
     FirstSendFixture,
     Option<
@@ -2418,22 +2493,27 @@ async fn start_case_inner(
     // ESTABLISHED 连接的反向元组核对，而合成服务 listener 就在本测试进程内，
     // 所以接受方 PID 就是 `std::process::id()`。`explicit` 与生产 source parser
     // 同源：登记服务为 false，独立 B1 走 argv + 进程环境凭据为 true。
-    use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
-    state
-        .opencode_native
-        .set_windows_operation_evidence_for_tests(
-            pid,
-            std::process::id(),
-            matches!(case, Case::ExplicitB1),
-            &[
-                NativeOperationId::Send,
-                NativeOperationId::PermissionOnce,
-                NativeOperationId::PermissionReject,
-                NativeOperationId::AnswerGroup,
-                NativeOperationId::StopSession,
-                NativeOperationId::SetAgent,
-            ],
-        );
+    // Production 策略下清空隔离 Hub 与进程共享的测试证据槽，绝不注入。
+    if policy == AdmissionFixture::Injected {
+        use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
+        state
+            .opencode_native
+            .set_windows_operation_evidence_for_tests(
+                pid,
+                std::process::id(),
+                matches!(case, Case::ExplicitB1),
+                &[
+                    NativeOperationId::Send,
+                    NativeOperationId::PermissionOnce,
+                    NativeOperationId::PermissionReject,
+                    NativeOperationId::AnswerGroup,
+                    NativeOperationId::StopSession,
+                    NativeOperationId::SetAgent,
+                ],
+            );
+    } else {
+        state.opencode_native.clear_windows_test_evidence_for_tests();
+    }
 
     // 先证明产品只读入口可用，再启动真实桥/插件；这样视图失败与桥失败可区分，
     // 也不会让夹具基础设施先于产品入口掩盖红灯位置。
@@ -2459,13 +2539,20 @@ async fn start_case_inner(
     let plugin = start_plugin(&bridge_paths, &directory, BRIDGE_INCARNATION).await;
     wait_bridge_attached(&state, BRIDGE_INCARNATION).await;
     start_opencode_outbox(&state, listener_token);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !state.opencode_native.windows_bound_ready_for_tests() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("Windows outbox worker 在 5 秒内未就绪");
+    if state.opencode_native.windows_text_send_supported() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.opencode_native.windows_bound_ready_for_tests() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Windows outbox worker 在 5 秒内未就绪");
+    }
+    if policy == AdmissionFixture::Production {
+        state
+            .opencode_native
+            .assert_windows_test_evidence_empty_for_tests();
+    }
     // 桥与 worker 就绪后重新发布视图，登记完整窗口身份的本地队列凭据。
     let view = wait_view(&app, &home, &sources, case.session_id()).await;
     let binding_token = view

@@ -2990,6 +2990,41 @@ impl NativeHub {
         self.set_windows_local_queue_evidence_for_tests(window_pid, service_pid, explicit, &mapped);
     }
 
+    /// 仅测试：清空隔离 Hub 的逐操作测试证据与进程共享的本地队列测试证据。
+    /// 调用方必须持有 `fixture_serial_guard()`，避免同进程并发用例互相干扰。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn clear_windows_test_evidence_for_tests(&self) {
+        *self
+            .inner
+            .windows_send_test_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *windows_local_queue_test_evidence()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 仅测试：断言隔离 Hub 的逐操作测试证据与进程共享的本地队列测试证据均为空。
+    /// 用于 `AdmissionFixture::Production` 用例，确保未继承任何夹具注入证据。
+    #[cfg(feature = "opencode-coordinator-tests")]
+    pub fn assert_windows_test_evidence_empty_for_tests(&self) {
+        assert!(
+            self.inner
+                .windows_send_test_evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "Production fixture must not have windows_send_test_evidence injected"
+        );
+        assert!(
+            windows_local_queue_test_evidence()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "Production fixture must not have windows_local_queue_test_evidence injected"
+        );
+    }
+
     /// 仅测试：暴露准入判据，便于夹具断言 worker 是否具备启动条件。
     #[cfg(feature = "opencode-coordinator-tests")]
     pub fn windows_native_entry_available_for_tests(&self) -> bool {
@@ -3024,7 +3059,8 @@ impl NativeHub {
             .windows_send_test_evidence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .as_ref()
+            .is_some_and(|(_, _, _, operations)| !operations.is_empty())
         {
             return true;
         }
