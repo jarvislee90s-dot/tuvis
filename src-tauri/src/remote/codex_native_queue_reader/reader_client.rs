@@ -529,7 +529,7 @@ impl ProcessReaderClient {
     }
 
     /// 测试构建专用：显式指定已构建的真实 `tuvis.exe`（仅 feature 打开时存在）。
-    #[cfg(feature = "native-queue-reader-tests")]
+    #[cfg(any(feature = "native-queue-reader-tests", test))]
     pub fn with_executable_for_tests(path: impl Into<PathBuf>) -> Result<Self, ReaderClientError> {
         let path = std::path::absolute(path.into())
             .map_err(|_| ReaderClientError::HostUnavailable(HostFailure::Executable))?;

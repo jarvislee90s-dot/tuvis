@@ -64,7 +64,7 @@ pub const NQ_CLI_TIMEOUT_MS: u64 = 10_000;
 pub const NQ_CLI_PROBE_TIMEOUT_MS: u64 = 3_000;
 
 /// 票据有效期（契约 §2.2：预检到发送的一小段时间，不保留长期写权限）。
-pub const NATIVE_QUEUE_TICKET_TTL_MS: i64 = 120_000;
+pub use crate::remote::NATIVE_QUEUE_TICKET_TTL_MS;
 
 /// 已实测官方包全名（契约 §4.1 / §10.1）。
 pub const PINNED_PACKAGE_FULL_NAME: &str = "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0";

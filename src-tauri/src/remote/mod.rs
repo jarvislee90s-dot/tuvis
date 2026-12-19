@@ -43,6 +43,9 @@ pub mod codex_stop_escape;
 // 引用这一族的**任何一个调用点都必须使用同一谓词**；散布的 `#[cfg(windows)]`
 // 会在普通构建里留下悬空引用（这是 2026-12-09 实测的 75 个编译错误的根因）。
 // ============================================================
+/// 原生队列动作票据 TTL（毫秒）；供跨平台与非候选构建统一引用。
+pub const NATIVE_QUEUE_TICKET_TTL_MS: i64 = 120_000;
+
 #[cfg(all(
     any(windows, target_os = "macos"),
     debug_assertions,
@@ -59,6 +62,7 @@ pub mod codex_stop_escape;
     )
 ))]
 pub mod codex_native_queue;
+
 #[cfg(all(
     any(windows, target_os = "macos"),
     debug_assertions,
@@ -75,6 +79,7 @@ pub mod codex_native_queue;
     )
 ))]
 pub mod codex_native_queue_delivery;
+
 #[cfg(all(
     any(windows, target_os = "macos"),
     debug_assertions,
@@ -93,6 +98,7 @@ pub mod codex_native_queue_delivery;
 pub mod codex_native_queue_identity;
 // R6-0：原生队列隔离读者（宿主 + 协议 v1 + 父端监督器）。
 // 生产候选宿主复用 `tuvis` 自执行，测试构建用 `native-queue-reader-tests`。
+
 #[cfg(all(
     any(windows, target_os = "macos"),
     debug_assertions,

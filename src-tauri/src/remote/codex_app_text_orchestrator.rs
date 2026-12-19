@@ -1376,7 +1376,7 @@ fn evaluate_core(
                     crate::remote::random_hex_16(),
                     crate::remote::random_hex_16()
                 ),
-                ttl_ms: crate::remote::codex_native_queue::NATIVE_QUEUE_TICKET_TTL_MS,
+                ttl_ms: crate::remote::NATIVE_QUEUE_TICKET_TTL_MS,
             }),
         },
         Ok(TextRouteDecision::DesktopIpc(_)) => WindowsTextEvaluation::Route {
@@ -1389,7 +1389,7 @@ fn evaluate_core(
                     crate::remote::random_hex_16(),
                     crate::remote::random_hex_16()
                 ),
-                ttl_ms: crate::remote::codex_native_queue::NATIVE_QUEUE_TICKET_TTL_MS,
+                ttl_ms: crate::remote::NATIVE_QUEUE_TICKET_TTL_MS,
             }),
         },
         Ok(TextRouteDecision::Refused(refusal)) => {

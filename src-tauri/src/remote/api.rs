@@ -4436,7 +4436,7 @@ fn d24_send_info_route_view(
         // 要求两者齐全），让 POST 原样带回、不本地造票。绝不写入任何票据表——
         // 一旦落库就会构成 D24(b) 的「已登记动作事实」，反而使豁免失效。
         "actionTicket": format!("{}{}", super::random_hex_16(), super::random_hex_16()),
-        "ticketExpiresInMs": crate::remote::codex_native_queue::NATIVE_QUEUE_TICKET_TTL_MS,
+        "ticketExpiresInMs": crate::remote::NATIVE_QUEUE_TICKET_TTL_MS,
         "codexWindowsText": text,
     }))
 }
