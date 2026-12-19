@@ -341,7 +341,9 @@ impl FakePrimitives {
 
 fn count_runs(log: &[Vec<String>], args: &[&str]) -> usize {
     let wanted: Vec<String> = args.iter().map(|item| (*item).to_string()).collect();
-    log.iter().filter(|entry| entry.as_slice() == wanted.as_slice()).count()
+    log.iter()
+        .filter(|entry| entry.as_slice() == wanted.as_slice())
+        .count()
 }
 
 impl probe::OrdinaryHostPrimitives for FakePrimitives {
@@ -350,7 +352,10 @@ impl probe::OrdinaryHostPrimitives for FakePrimitives {
             let mut state = self.lock();
             state.observe_calls += 1;
             let spec = if state.observe_calls >= 2 {
-                state.second.clone().unwrap_or_else(|| state.primary.clone())
+                state
+                    .second
+                    .clone()
+                    .unwrap_or_else(|| state.primary.clone())
             } else {
                 state.primary.clone()
             };
@@ -385,11 +390,7 @@ impl probe::OrdinaryHostPrimitives for FakePrimitives {
             if install_root != state.install_root.as_path() {
                 return None;
             }
-            (
-                state.cli_bytes.clone(),
-                state.cli_stamp,
-                state.digest_fail,
-            )
+            (state.cli_bytes.clone(), state.cli_stamp, state.digest_fail)
         };
         Some(probe::OpenedCli {
             reader: Box::new(FakeReader {
@@ -476,7 +477,8 @@ impl probe::OrdinaryHostPrimitives for FakePrimitives {
 
 Options:
   --thread <THREAD>    Thread id to enqueue into
-  --message <TEXT>     Message text to enqueue".into(),
+  --message <TEXT>     Message text to enqueue"
+                    .into(),
                 stderr: String::new(),
             });
         }
@@ -525,7 +527,11 @@ impl Drop for PrimitiveGuard {
 type TestExpected = crate::remote::codex_native_queue_reader::protocol::Expected;
 type TestStartup = crate::remote::codex_native_queue_reader::windows_process::StartupScope;
 
-fn observe_now(expected: &TestExpected, startup: &TestStartup, host_generation: &str) -> cap::ObservedFacts {
+fn observe_now(
+    expected: &TestExpected,
+    startup: &TestStartup,
+    host_generation: &str,
+) -> cap::ObservedFacts {
     probe::observe_facts(
         host_generation,
         expected,
@@ -550,7 +556,9 @@ fn install_evidence_for_expected(expected: &TestExpected) {
     let formal = probe::formal_contract_from_expected(expected)
         .expect("夹具按动作绑定的 Expected 必须派生出 formal 契约");
     let evidence = cap::SemanticEvidence {
-        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText.as_str().to_string(),
+        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText
+            .as_str()
+            .to_string(),
         fingerprint: cap::contract_fingerprint(&argv, &storage, &formal),
         argv_hash: Some(cap::argv_contract_hash(&argv)),
         storage_hash: Some(cap::storage_contract_hash(&storage)),
@@ -572,8 +580,8 @@ fn kernel_fixture() -> (Fixture, Arc<FakePrimitives>, PrimitiveGuard) {
     nq::install_test_host_facts_shared(None);
     let fake = Arc::new(FakePrimitives::new());
     let guard = PrimitiveGuard::install(fake.clone());
-    let runtime = crate::remote::ordinary_dev_native_send::runtime()
-        .expect("夹具普通运行态必须已装配");
+    let runtime =
+        crate::remote::ordinary_dev_native_send::runtime().expect("夹具普通运行态必须已装配");
     let root = f._env.root.path().to_path_buf();
     let codex_home = root.join(".codex");
     let (expected, _startup) = crate::remote::ordinary_dev_native_send::bind_action_target(
@@ -761,10 +769,7 @@ fn ordinary_dev_native_send_rework_kernel_cold_probe_runs_version_and_help_exact
         "cli_sha256 必须等于替身 CLI 字节现算摘要，实际: {:?}",
         facts.host.cli_sha256
     );
-    let argv = facts
-        .argv
-        .as_ref()
-        .expect("argv 契约必须已证，实际: None");
+    let argv = facts.argv.as_ref().expect("argv 契约必须已证，实际: None");
     assert_eq!(
         cap::argv_contract_hash(argv),
         cap::argv_contract_hash(&probe::canonical_argv_contract()),
@@ -873,12 +878,17 @@ fn ordinary_dev_native_send_rework_kernel_install_generation_change_reprobes_onc
 
 /// K8：传入与实测不符的宿主代际，保守拒绝且不跑 CLI。
 #[test]
-fn ordinary_dev_native_send_rework_kernel_host_generation_mismatch_is_conservative_and_runs_no_cli() {
+fn ordinary_dev_native_send_rework_kernel_host_generation_mismatch_is_conservative_and_runs_no_cli()
+{
     let (_env, expected, startup) = kernel_bound_action();
     let fake = Arc::new(FakePrimitives::new());
     let _guard = PrimitiveGuard::install(fake.clone());
 
-    let facts = observe_now(&expected, &startup, "definitely-not-the-measured-generation");
+    let facts = observe_now(
+        &expected,
+        &startup,
+        "definitely-not-the-measured-generation",
+    );
     assert!(
         !facts.host.unique_host,
         "宿主代际不符时 unique_host 必须为 false（保守拒绝），实际: {:?}",
@@ -918,7 +928,9 @@ fn ordinary_dev_native_send_rework_kernel_concurrent_cold_requests_probe_once() 
             let startup_ref = &startup;
             let generation_ref = &generation;
             handles.push(scope.spawn(move || {
-                observe_now(expected_ref, startup_ref, generation_ref).host.cli_sha256
+                observe_now(expected_ref, startup_ref, generation_ref)
+                    .host
+                    .cli_sha256
             }));
         }
         handles
@@ -1025,7 +1037,9 @@ fn ordinary_dev_native_send_rework_kernel_stale_probe_result_is_discarded_by_gen
         let startup_ref = &startup;
         let generation_ref = &generation;
         let stale_handle = scope.spawn(move || {
-            observe_now(expected_ref, startup_ref, generation_ref).host.cli_sha256
+            observe_now(expected_ref, startup_ref, generation_ref)
+                .host
+                .cli_sha256
         });
 
         std::thread::sleep(Duration::from_millis(600));
@@ -1068,8 +1082,7 @@ fn ordinary_dev_native_send_rework_kernel_recheck_detects_same_path_object_chang
     let _guard = PrimitiveGuard::install(fake.clone());
     let original_stamp = fake.current_stamp();
 
-    let grant = probe::current_grant(None)
-        .expect("合法替身必须能取到宿主授予");
+    let grant = probe::current_grant(None).expect("合法替身必须能取到宿主授予");
     assert!(
         probe::recheck_approved_cli(&grant.approved_cli),
         "未变更时临发复核已批准 CLI 对象必须通过（true）"
@@ -1108,9 +1121,9 @@ fn ordinary_dev_native_send_rework_kernel_snapshot_carries_approved_cli_and_dete
         crate::remote::codex_native_queue_identity::capture_reader_port(),
     ) {
         Ok(snapshot) => snapshot,
-        Err(code) => panic!(
-            "合法替身下能力门必须放行并返回快照（携带已批准 CLI 对象），实际 Err({code:?})"
-        ),
+        Err(code) => {
+            panic!("合法替身下能力门必须放行并返回快照（携带已批准 CLI 对象），实际 Err({code:?})")
+        }
     };
 
     assert_eq!(
@@ -1198,9 +1211,8 @@ fn ordinary_dev_native_send_rework_kernel_superseded_probe_neither_commits_nor_a
     let new_sha = sha256_hex(&new_bytes);
 
     std::thread::scope(|scope| {
-        let stale_handle = scope.spawn(|| {
-            probe::current_grant(None).map(|grant| grant.approved_cli.sha256)
-        });
+        let stale_handle =
+            scope.spawn(|| probe::current_grant(None).map(|grant| grant.approved_cli.sha256));
 
         std::thread::sleep(Duration::from_millis(600));
         fake.set_cli_stamp_and_bytes(new_bytes.clone(), new_stamp);
@@ -1281,9 +1293,8 @@ fn ordinary_dev_native_send_rework_kernel_storage_read_does_not_hold_probe_lock(
         let expected_ref = &expected;
         let startup_ref = &startup;
         let generation_ref = &generation;
-        let slow_handle = scope.spawn(move || {
-            observe_now(expected_ref, startup_ref, generation_ref)
-        });
+        let slow_handle =
+            scope.spawn(move || observe_now(expected_ref, startup_ref, generation_ref));
 
         std::thread::sleep(Duration::from_millis(100));
         let start = std::time::Instant::now();
@@ -1397,15 +1408,13 @@ fn ordinary_dev_native_send_rework_kernel_waiter_revalidates_host_after_wakeup()
         let expected_ref = &expected;
         let startup_ref = &startup;
         let generation_ref = &generation;
-        let leader_handle = scope.spawn(move || {
-            observe_now(expected_ref, startup_ref, generation_ref)
-        });
+        let leader_handle =
+            scope.spawn(move || observe_now(expected_ref, startup_ref, generation_ref));
 
         // 后来者：先以当时的合法宿主进入等待（其廉价前置在变更前成功）。
         std::thread::sleep(Duration::from_millis(100));
-        let waiter_handle = scope.spawn(move || {
-            observe_now(expected_ref, startup_ref, generation_ref)
-        });
+        let waiter_handle =
+            scope.spawn(move || observe_now(expected_ref, startup_ref, generation_ref));
 
         // 等待期间宿主换成非官方包族宿主（后来者醒来后不得沿用旧事实）。
         std::thread::sleep(Duration::from_millis(200));
@@ -1513,7 +1522,10 @@ impl nq::NativeQueueCliExecutor for RecordingExecutor {
         }
         nq::record_cli_exec();
         assert_eq!(thread, THREAD_A, "记录执行边界必须收到已证明的原线程");
-        assert_eq!(text, "synthetic ordinary dev", "记录执行边界必须收到合成正文");
+        assert_eq!(
+            text, "synthetic ordinary dev",
+            "记录执行边界必须收到合成正文"
+        );
         assert_eq!(timeout, 10_000, "执行预算沿用既有 10s");
         nq::NativeQueueCliOutcome::Exited {
             code: 0,
@@ -1533,8 +1545,14 @@ async fn ordinary_dev_native_send_rework_flow_get_then_post_probes_once_and_exec
     assert_eq!(status, StatusCode::OK, "普通 GET 必须通过鉴权: {view}");
     assert_eq!(view["injectable"], true, "内核模式 GET 必须可发: {view}");
     assert!(view["actionTicket"].is_string(), "GET 必须签真票: {view}");
-    assert!(view["hostGenerationDigest"].is_string(), "GET 必须带宿主代际摘要: {view}");
-    assert!(view["pairingScope"].is_string(), "GET 必须带配对范围: {view}");
+    assert!(
+        view["hostGenerationDigest"].is_string(),
+        "GET 必须带宿主代际摘要: {view}"
+    );
+    assert!(
+        view["pairingScope"].is_string(),
+        "GET 必须带配对范围: {view}"
+    );
     let log_after_get = fake.run_log();
     assert_eq!(
         log_after_get,
@@ -1560,7 +1578,11 @@ async fn ordinary_dev_native_send_rework_flow_get_then_post_probes_once_and_exec
         body["status"], "desktop_native_queue_queued",
         "同票 POST 必须恰好入队一次: {body}"
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1, "POST 必须恰到达执行边界一次");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        1,
+        "POST 必须恰到达执行边界一次"
+    );
     assert_eq!(nq::cli_exec_count(), 1, "唯一执行调用计数必须为 1");
     assert_eq!(
         fake.run_log(),
@@ -1578,7 +1600,8 @@ async fn ordinary_dev_native_send_rework_flow_get_then_post_probes_once_and_exec
 
 /// F2：最后一道能力复核之后、执行之前同路径对象被替换，零派发并报对象已变。
 #[tokio::test]
-async fn ordinary_dev_native_send_rework_flow_post_same_path_object_change_after_last_gate_zero_exec() {
+async fn ordinary_dev_native_send_rework_flow_post_same_path_object_change_after_last_gate_zero_exec(
+) {
     let (f, fake, _guard) = kernel_fixture();
     let (jar, _device_id) = pair(&f.app).await;
     let (status, view) = get_info(&f, &jar).await;
@@ -1589,11 +1612,16 @@ async fn ordinary_dev_native_send_rework_flow_post_same_path_object_change_after
     let hook_fake = fake.clone();
     delivery::install_test_before_freeze_hook(Some(Box::new(move || {
         let new_bytes: Vec<u8> = b"replaced codex cli bytes".to_vec();
-        hook_fake.set_cli_stamp_and_bytes(new_bytes.clone(), stamp_for(999, new_bytes.len() as u64));
+        hook_fake
+            .set_cli_stamp_and_bytes(new_bytes.clone(), stamp_for(999, new_bytes.len() as u64));
     })));
 
     let (status, body) = post_nq(&f, &jar, &action_id, &ticket, "synthetic ordinary dev").await;
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "对象被替换后必须零派发: {status} {body}");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "对象被替换后必须零派发: {status} {body}"
+    );
     assert_eq!(nq::cli_exec_count(), 0, "对象被替换后不得执行 CLI: {body}");
     assert_eq!(
         body["status"], "desktop_native_queue_unknown",
@@ -1607,7 +1635,8 @@ async fn ordinary_dev_native_send_rework_flow_post_same_path_object_change_after
 
 /// F3：POST 前同路径对象已漂移，未证拒绝（409），零派发，账本动作数不变。
 #[tokio::test]
-async fn ordinary_dev_native_send_rework_flow_post_cli_object_drift_before_post_conflict_zero_exec() {
+async fn ordinary_dev_native_send_rework_flow_post_cli_object_drift_before_post_conflict_zero_exec()
+{
     let (f, fake, _guard) = kernel_fixture();
     let (jar, _device_id) = pair(&f.app).await;
     let (status, view) = get_info(&f, &jar).await;
@@ -1727,15 +1756,14 @@ async fn ordinary_dev_native_send_rework_flow_post_does_not_block_async_worker()
     // 冻结事务门 1 的 reader 延迟只打第一次 VerifyWatermarkA（隔离门 1，
     // 门 2 不变慢）：POST 的 async 停滞必须同时覆盖采集与冻结两段同步等待。
     let verify_calls = Arc::new(AtomicUsize::new(0));
-    let proxy: Arc<
-        dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-    > = Arc::new(DelayFirstVerifyWatermarkReader {
-        inner: Arc::new(BoundFixtureReader),
-        verify_calls,
-    });
-    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
-        Some(proxy),
-    );
+    let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =
+        Arc::new(DelayFirstVerifyWatermarkReader {
+            inner: Arc::new(BoundFixtureReader),
+            verify_calls,
+        });
+    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
+        proxy,
+    ));
 
     let recorder = start_tick_recorder();
     let start = tokio::time::Instant::now();
@@ -1779,7 +1807,10 @@ async fn ordinary_dev_native_send_rework_flow_explicit_native_route_get_uses_ord
     );
     let (status, view) = request(&f.app, "GET", &uri, &jar, None).await;
     assert_eq!(status, StatusCode::OK, "显式路由 GET 必须通过鉴权: {view}");
-    assert_eq!(view["injectable"], true, "显式路由 GET 必须走普通入口可发视图: {view}");
+    assert_eq!(
+        view["injectable"], true,
+        "显式路由 GET 必须走普通入口可发视图: {view}"
+    );
     assert_eq!(
         view["visibility"], "after_refresh",
         "显式路由 GET 必须是普通入口视图（after_refresh，不得是编排投影 realtime）: {view}"
@@ -1827,8 +1858,16 @@ async fn ordinary_dev_native_send_rework_flow_executor_receives_approved_cli_pat
         body["status"], "desktop_native_queue_queued",
         "同票 POST 必须恰好入队一次: {body}"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "记录执行边界必须恰被调用一次");
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "不得绕过记录执行边界调用其它执行替身");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "记录执行边界必须恰被调用一次"
+    );
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "不得绕过记录执行边界调用其它执行替身"
+    );
     let recorded = paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(
         recorded,
@@ -1868,7 +1907,11 @@ async fn ordinary_dev_native_send_rework_flow_post_single_collection_per_stage()
         body["status"], "desktop_native_queue_queued",
         "同票 POST 必须恰好入队一次: {body}"
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1, "POST 必须恰到达执行边界一次");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        1,
+        "POST 必须恰到达执行边界一次"
+    );
     assert_eq!(
         sampled_at_freeze.load(Ordering::SeqCst),
         4,
@@ -1963,7 +2006,11 @@ async fn ordinary_dev_native_send_rework_flow_post_holds_approved_cli_through_pr
         body["status"], "desktop_native_queue_queued",
         "同票 POST 必须恰好入队一次: {body}"
     );
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1, "记录执行边界必须恰被调用一次");
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "记录执行边界必须恰被调用一次"
+    );
     assert_eq!(
         fake.hold_calls(),
         1,
@@ -2024,15 +2071,14 @@ impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient
 async fn ordinary_dev_native_send_rework_flow_post_freeze_gate_does_not_block_async_worker() {
     let (f, _fake, _guard) = kernel_fixture();
     let verify_calls = Arc::new(AtomicUsize::new(0));
-    let proxy: Arc<
-        dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-    > = Arc::new(DelayFirstVerifyWatermarkReader {
-        inner: Arc::new(BoundFixtureReader),
-        verify_calls: verify_calls.clone(),
-    });
-    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
-        Some(proxy),
-    );
+    let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =
+        Arc::new(DelayFirstVerifyWatermarkReader {
+            inner: Arc::new(BoundFixtureReader),
+            verify_calls: verify_calls.clone(),
+        });
+    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
+        proxy,
+    ));
     let (jar, _device_id) = pair(&f.app).await;
 
     let (status, view) = get_info(&f, &jar).await;
@@ -2052,7 +2098,11 @@ async fn ordinary_dev_native_send_rework_flow_post_freeze_gate_does_not_block_as
         body["status"], "desktop_native_queue_queued",
         "同票 POST 必须恰好入队一次（证明确实经过冻结与执行）: {body}"
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1, "POST 必须恰到达执行边界一次");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        1,
+        "POST 必须恰到达执行边界一次"
+    );
     assert!(
         verify_calls.load(Ordering::SeqCst) >= 2,
         "代理必须看到至少两次 VerifyWatermarkA（门 1 + 门 2），实际: {}",
@@ -2175,7 +2225,11 @@ async fn ordinary_dev_native_send_rework_flow_explicit_native_route_with_instanc
         view["reasonCode"], "codex_send_route_changed",
         "显式路由带 instanceId 拒绝码必须为 codex_send_route_changed: {view}"
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "被拒绝后不得调用执行边界");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "被拒绝后不得调用执行边界"
+    );
     assert_eq!(nq::cli_exec_count(), 0, "被拒绝后不得产生 CLI 执行");
 }
 
@@ -2202,7 +2256,11 @@ async fn ordinary_dev_native_send_rework_flow_explicit_native_route_non_unique_a
         view["reasonCode"], "codex_send_route_changed",
         "显式路由在非唯一 App 时拒绝码必须为 codex_send_route_changed: {view}"
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "被拒绝后不得调用执行边界");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "被拒绝后不得调用执行边界"
+    );
     assert_eq!(nq::cli_exec_count(), 0, "被拒绝后不得产生 CLI 执行");
 }
 
@@ -2221,10 +2279,7 @@ async fn ordinary_dev_native_send_rework_flow_explicit_native_route_requires_dev
         StatusCode::FORBIDDEN,
         "显式路由 GET 无登录态必须被 gate 以统一空体 403 拒绝: {view}"
     );
-    assert_ne!(
-        view["injectable"], true,
-        "无登录态不得拿到可发视图: {view}"
-    );
+    assert_ne!(view["injectable"], true, "无登录态不得拿到可发视图: {view}");
     assert!(
         view["actionTicket"].is_null(),
         "无登录态不得签发 actionTicket: {view}"
@@ -2362,24 +2417,22 @@ async fn ordinary_dev_native_send_rework_flow_freeze_observes_business_clock_jum
     let mut remote_state = Arc::try_unwrap(base_state)
         .unwrap_or_else(|_| panic!("新构造的 RemoteState 尚无其它引用，必须能取出所有权"));
     let clock_for_source = clock.clone();
-    remote_state.now_source = Arc::new(move || {
-        clock_for_source.load(std::sync::atomic::Ordering::SeqCst)
-    });
+    remote_state.now_source =
+        Arc::new(move || clock_for_source.load(std::sync::atomic::Ordering::SeqCst));
     f.app = crate::remote::server::router(Arc::new(remote_state));
 
     // 门 1 期间推进时钟：超过 offer/ticket 的 TTL。
     let verify_calls = Arc::new(AtomicUsize::new(0));
-    let proxy: Arc<
-        dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-    > = Arc::new(AdvanceClockDuringFreezeGateReader {
-        inner: Arc::new(BoundFixtureReader),
-        verify_calls: verify_calls.clone(),
-        clock: clock.clone(),
-        jump_ms: crate::remote::ordinary_dev_native_send::ORDINARY_OFFER_TTL_MS + 60_000,
-    });
-    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
-        Some(proxy),
-    );
+    let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =
+        Arc::new(AdvanceClockDuringFreezeGateReader {
+            inner: Arc::new(BoundFixtureReader),
+            verify_calls: verify_calls.clone(),
+            clock: clock.clone(),
+            jump_ms: crate::remote::ordinary_dev_native_send::ORDINARY_OFFER_TTL_MS + 60_000,
+        });
+    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
+        proxy,
+    ));
 
     let (jar, _device_id) = pair(&f.app).await;
     let (status, view) = get_info(&f, &jar).await;

@@ -693,9 +693,9 @@ static STARTUP_SCOPE: std::sync::OnceLock<
         test
     )
 ))]
-fn startup_scope_slot(
-) -> &'static std::sync::Mutex<Option<crate::remote::codex_native_queue_reader::process::StartupScope>>
-{
+fn startup_scope_slot() -> &'static std::sync::Mutex<
+    Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
+> {
     STARTUP_SCOPE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
@@ -726,7 +726,7 @@ pub(crate) fn startup_scope_for_approved_paths(
     codex_home: &std::path::Path,
 ) -> Result<crate::remote::codex_native_queue_reader::process::StartupScope, NqLocatorError> {
     use crate::remote::codex_native_queue_reader::{
-        protocol::is_lower_uuid, process::StartupScope,
+        process::StartupScope, protocol::is_lower_uuid,
     };
     if !is_lower_uuid(thread_id) {
         return Err(NqLocatorError::ThreadInvalid);
@@ -781,8 +781,7 @@ pub(crate) fn set_startup_scope(
         test
     )
 ))]
-fn startup_scope(
-) -> Option<crate::remote::codex_native_queue_reader::process::StartupScope> {
+fn startup_scope() -> Option<crate::remote::codex_native_queue_reader::process::StartupScope> {
     startup_scope_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -872,8 +871,7 @@ pub(crate) fn set_reader_expected(
         test
     )
 ))]
-fn reader_expected(
-) -> Option<crate::remote::codex_native_queue_reader::protocol::Expected> {
+fn reader_expected() -> Option<crate::remote::codex_native_queue_reader::protocol::Expected> {
     #[cfg(test)]
     if let Some(expected) = TEST_READER_EXPECTED
         .lock()
@@ -1017,7 +1015,8 @@ fn open_pinned_file(
     expected_path: Option<&Path>,
     expected_id: Option<FileId>,
 ) -> Result<(std::fs::File, FileId, PathBuf), NqLocatorError> {
-    let pinned = posix_sqlite::pin_existing(path).map_err(|_| NqLocatorError::ReparseOrCrossRoot)?;
+    let pinned =
+        posix_sqlite::pin_existing(path).map_err(|_| NqLocatorError::ReparseOrCrossRoot)?;
     if let Some(exp_id) = expected_id {
         if pinned.file_id != exp_id {
             return Err(NqLocatorError::Drifted);
@@ -1237,9 +1236,11 @@ pub(crate) struct VerifiedBoundLocator {
 }
 
 #[cfg(all(test, windows))]
-static VERIFY_UNCHANGED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VERIFY_UNCHANGED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 #[cfg(all(test, windows))]
-static BOUND_VERIFIED_LOCATOR_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BOUND_VERIFIED_LOCATOR_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(test, windows))]
 pub(crate) fn reset_parent_locator_call_counters() {
@@ -1719,10 +1720,7 @@ fn run_reader_typed_with(
     >,
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
-) -> Result<
-    crate::remote::codex_native_queue_reader::protocol::ReaderSuccess,
-    NqReaderError,
-> {
+) -> Result<crate::remote::codex_native_queue_reader::protocol::ReaderSuccess, NqReaderError> {
     // M1 / 专用路径：启动范围来自**全局槽**（行为逐字不变）。
     run_reader_typed_with_scope(client, thread_id, operation, startup_scope())
 }
@@ -1740,10 +1738,7 @@ fn run_reader_typed_with_scope(
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
     startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
-) -> Result<
-    crate::remote::codex_native_queue_reader::protocol::ReaderSuccess,
-    NqReaderError,
-> {
+) -> Result<crate::remote::codex_native_queue_reader::protocol::ReaderSuccess, NqReaderError> {
     use crate::remote::codex_native_queue_reader::protocol::{ReaderOp, ReaderSuccess};
     use crate::remote::codex_native_queue_reader::reader_client::{
         run_once_with, ReaderCall, ReaderClientError,
@@ -1769,16 +1764,26 @@ fn run_reader_typed_with_scope(
     let success = outcome.result;
     let matched = matches!(
         (&success, expected_op),
-        (ReaderSuccess::ResolveApprovedA(_), ReaderOp::ResolveApprovedA)
-            | (ReaderSuccess::VerifyBoundA, ReaderOp::VerifyBoundA)
+        (
+            ReaderSuccess::ResolveApprovedA(_),
+            ReaderOp::ResolveApprovedA
+        ) | (ReaderSuccess::VerifyBoundA, ReaderOp::VerifyBoundA)
             | (ReaderSuccess::ReadMessagesA(_), ReaderOp::ReadMessagesA)
             | (ReaderSuccess::ReadBusyA(_), ReaderOp::ReadBusyA)
-            | (ReaderSuccess::CaptureWatermarkA(_), ReaderOp::CaptureWatermarkA)
+            | (
+                ReaderSuccess::CaptureWatermarkA(_),
+                ReaderOp::CaptureWatermarkA
+            )
             | (ReaderSuccess::VerifyWatermarkA, ReaderOp::VerifyWatermarkA)
-            | (ReaderSuccess::ReadAppendEvidenceA(_), ReaderOp::ReadAppendEvidenceA)
+            | (
+                ReaderSuccess::ReadAppendEvidenceA(_),
+                ReaderOp::ReadAppendEvidenceA
+            )
     );
     if !matched {
-        return Err(NqReaderError::Transport("reader_result_variant_mismatch".into()));
+        return Err(NqReaderError::Transport(
+            "reader_result_variant_mismatch".into(),
+        ));
     }
     Ok(success)
 }
@@ -1792,14 +1797,10 @@ fn run_reader_typed_with_scope(
 fn run_reader_typed(
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
-) -> Result<
-    crate::remote::codex_native_queue_reader::protocol::ReaderSuccess,
-    NqReaderError,
-> {
+) -> Result<crate::remote::codex_native_queue_reader::protocol::ReaderSuccess, NqReaderError> {
     use crate::remote::codex_native_queue_reader::reader_client::capture_reader_client;
-    let client = capture_reader_client().ok_or_else(|| {
-        NqReaderError::Transport("reader_client_unavailable".into())
-    })?;
+    let client = capture_reader_client()
+        .ok_or_else(|| NqReaderError::Transport("reader_client_unavailable".into()))?;
     run_reader_typed_with(&client, thread_id, operation)
 }
 
@@ -1808,9 +1809,9 @@ fn run_reader_typed(
 /// 纪律（设计 §1）：注入缝是**线程局部**的——把读者调用移入 `spawn_blocking`
 /// 后会落到另一个线程，线程局部缝**不可见**。调用方必须在移入前捕获本 `Arc`。
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn capture_reader_port() -> Option<
-    std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
-> {
+pub(crate) fn capture_reader_port(
+) -> Option<std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>>
+{
     crate::remote::codex_native_queue_reader::reader_client::capture_reader_client()
 }
 
@@ -1877,9 +1878,7 @@ impl NativeQueueAppThreadLocator {
                 dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
             >,
         >,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<
         (
             Self,
@@ -1887,7 +1886,7 @@ impl NativeQueueAppThreadLocator {
         ),
         NqLocatorError,
     > {
-        use crate::remote::codex_native_queue_reader::protocol::{Roots, RootsArgs, ReaderSuccess};
+        use crate::remote::codex_native_queue_reader::protocol::{ReaderSuccess, Roots, RootsArgs};
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         // 严格无损 UTF-8：不可无损表示的原始路径直接拒，绝不用 to_string_lossy
         // 造出一个能与 scope 对位成功的替换字符路径（R6 §3）。
@@ -1902,15 +1901,19 @@ impl NativeQueueAppThreadLocator {
         let Some(client) = client else {
             return Err(NqLocatorError::ThreadMissing);
         };
-        let success =
-            run_reader_typed_with_scope(&client, thread_id, ReaderOperation::ResolveApprovedA(roots), startup)
-            .map_err(|error| {
-                // 诊断：把 reader 的原始错误（含 stage）打到 stderr。`locator_error()`
-                // 会把 stage 折叠成单一 reason，排查时看不出是 state 行、rollout
-                // 首行还是 history 证明失败。
-                eprintln!("NQ_RESOLVE_RAW_ERR={error:?}");
-                error.locator_error()
-            })?;
+        let success = run_reader_typed_with_scope(
+            &client,
+            thread_id,
+            ReaderOperation::ResolveApprovedA(roots),
+            startup,
+        )
+        .map_err(|error| {
+            // 诊断：把 reader 的原始错误（含 stage）打到 stderr。`locator_error()`
+            // 会把 stage 折叠成单一 reason，排查时看不出是 state 行、rollout
+            // 首行还是 history 证明失败。
+            eprintln!("NQ_RESOLVE_RAW_ERR={error:?}");
+            error.locator_error()
+        })?;
         let ReaderSuccess::ResolveApprovedA(expected) = success else {
             return Err(NqLocatorError::ThreadMissing);
         };
@@ -2002,10 +2005,9 @@ impl NativeQueueAppThreadLocator {
 
     /// 已建立的 reader `Expected`（非 Resolve 操作的唯一入参来源）。
     #[cfg(any(windows, target_os = "macos"))]
-    fn reader_expected(&self) -> Result<
-        crate::remote::codex_native_queue_reader::protocol::Expected,
-        NqReaderError,
-    > {
+    fn reader_expected(
+        &self,
+    ) -> Result<crate::remote::codex_native_queue_reader::protocol::Expected, NqReaderError> {
         // 跨字段约束：已登记的 `Expected` 必须与本定位器的 A 逐字一致（防止
         // 运行态与读者描述错位——例如夹具换了定位器但没换 `Expected`）。
         let expected = reader_expected().ok_or(NqReaderError::NotEstablished)?;
@@ -2081,7 +2083,9 @@ impl NativeQueueAppThreadLocator {
         )?;
         match success {
             ReaderSuccess::VerifyBoundA => Ok(()),
-            _ => Err(NqReaderError::Transport("reader_result_variant_mismatch".into())),
+            _ => Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            )),
         }
     }
 
@@ -2116,9 +2120,7 @@ impl NativeQueueAppThreadLocator {
                 dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
             >,
         >,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<(), NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
@@ -2126,8 +2128,8 @@ impl NativeQueueAppThreadLocator {
         if expected.session_meta.id != self.thread_id {
             return Err(NqReaderError::NotEstablished);
         }
-        let client = client
-            .ok_or_else(|| NqReaderError::Transport("reader_client_unavailable".into()))?;
+        let client =
+            client.ok_or_else(|| NqReaderError::Transport("reader_client_unavailable".into()))?;
         let success = run_reader_typed_with_scope(
             &client,
             &self.thread_id,
@@ -2136,7 +2138,9 @@ impl NativeQueueAppThreadLocator {
         )?;
         match success {
             ReaderSuccess::VerifyBoundA => Ok(()),
-            _ => Err(NqReaderError::Transport("reader_result_variant_mismatch".into())),
+            _ => Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            )),
         }
     }
 
@@ -2169,9 +2173,7 @@ impl NativeQueueAppThreadLocator {
         >,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         limit: usize,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<MessagesPage, NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
@@ -2189,7 +2191,9 @@ impl NativeQueueAppThreadLocator {
             startup,
         )?;
         let ReaderSuccess::ReadMessagesA(page) = success else {
-            return Err(NqReaderError::Transport("reader_result_variant_mismatch".into()));
+            return Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            ));
         };
         Ok(super::content::messages_page_from_reader(page))
     }
@@ -2223,9 +2227,7 @@ impl NativeQueueAppThreadLocator {
         client: &std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
         >,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<NqBusy, NqReaderError> {
         let expected = self.reader_expected()?;
         self.read_busy_with_expected_and_scope(client, &expected, startup)
@@ -2238,11 +2240,11 @@ impl NativeQueueAppThreadLocator {
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
         >,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<NqBusy, NqReaderError> {
-        use crate::remote::codex_native_queue_reader::protocol::{BusyBasis, BusyState, ReaderSuccess};
+        use crate::remote::codex_native_queue_reader::protocol::{
+            BusyBasis, BusyState, ReaderSuccess,
+        };
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         if expected.session_meta.id != self.thread_id {
             return Err(NqReaderError::NotEstablished);
@@ -2254,7 +2256,9 @@ impl NativeQueueAppThreadLocator {
             startup,
         )?;
         let ReaderSuccess::ReadBusyA(result) = success else {
-            return Err(NqReaderError::Transport("reader_result_variant_mismatch".into()));
+            return Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            ));
         };
         // 跨字段约束：`NoEvidence` 只允许 `None` basis；`Busy/Idle` 必须有
         // `History`/`State` basis（无 basis 的状态值不可证 → 不可证不洗空闲）。
@@ -2296,9 +2300,7 @@ impl NativeQueueAppThreadLocator {
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
         >,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<crate::remote::codex_native_queue_reader::protocol::Watermark, NqReaderError> {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
@@ -2313,7 +2315,9 @@ impl NativeQueueAppThreadLocator {
             startup,
         )?;
         let ReaderSuccess::CaptureWatermarkA(watermark) = success else {
-            return Err(NqReaderError::Transport("reader_result_variant_mismatch".into()));
+            return Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            ));
         };
         Ok(watermark)
     }
@@ -2359,19 +2363,13 @@ impl NativeQueueAppThreadLocator {
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         gate: crate::remote::codex_native_queue_reader::reader_client::WatermarkGate,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
     ) -> Result<(), NqReaderError> {
         // 端口取自本线程（同步调用方所在线程）。
         let client = capture_reader_port()
             .ok_or_else(|| NqReaderError::Transport("reader_client_unavailable".into()))?;
         self.verify_watermark_with_expected_scope_and_client(
-            expected,
-            watermark,
-            gate,
-            startup,
-            &client,
+            expected, watermark, gate, startup, &client,
         )
     }
 
@@ -2383,9 +2381,7 @@ impl NativeQueueAppThreadLocator {
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         gate: crate::remote::codex_native_queue_reader::reader_client::WatermarkGate,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
         client: &std::sync::Arc<
             dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
         >,
@@ -2407,7 +2403,9 @@ impl NativeQueueAppThreadLocator {
         )?;
         match success {
             ReaderSuccess::VerifyWatermarkA => Ok(()),
-            _ => Err(NqReaderError::Transport("reader_result_variant_mismatch".into())),
+            _ => Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            )),
         }
     }
 
@@ -2416,10 +2414,8 @@ impl NativeQueueAppThreadLocator {
         &self,
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         stored_user_end: Option<u64>,
-    ) -> Result<
-        crate::remote::codex_native_queue_reader::protocol::AppendEvidence,
-        NqReaderError,
-    > {
+    ) -> Result<crate::remote::codex_native_queue_reader::protocol::AppendEvidence, NqReaderError>
+    {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         let expected = self.reader_expected()?;
@@ -2432,10 +2428,8 @@ impl NativeQueueAppThreadLocator {
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         stored_user_end: Option<u64>,
-    ) -> Result<
-        crate::remote::codex_native_queue_reader::protocol::AppendEvidence,
-        NqReaderError,
-    > {
+    ) -> Result<crate::remote::codex_native_queue_reader::protocol::AppendEvidence, NqReaderError>
+    {
         self.read_append_evidence_with_expected_and_scope(
             expected,
             watermark,
@@ -2450,13 +2444,9 @@ impl NativeQueueAppThreadLocator {
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         stored_user_end: Option<u64>,
-        startup: Option<
-            crate::remote::codex_native_queue_reader::process::StartupScope,
-        >,
-    ) -> Result<
-        crate::remote::codex_native_queue_reader::protocol::AppendEvidence,
-        NqReaderError,
-    > {
+        startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope>,
+    ) -> Result<crate::remote::codex_native_queue_reader::protocol::AppendEvidence, NqReaderError>
+    {
         use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
         use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         if expected.session_meta.id != self.thread_id {
@@ -2475,7 +2465,9 @@ impl NativeQueueAppThreadLocator {
             startup,
         )?;
         let ReaderSuccess::ReadAppendEvidenceA(evidence) = success else {
-            return Err(NqReaderError::Transport("reader_result_variant_mismatch".into()));
+            return Err(NqReaderError::Transport(
+                "reader_result_variant_mismatch".into(),
+            ));
         };
         Ok(evidence)
     }

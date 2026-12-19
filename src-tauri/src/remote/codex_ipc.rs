@@ -3719,18 +3719,14 @@ pub(crate) fn resolve_session_thread(
         test
     )
 ))]
-fn native_queue_key_from_established_a(
-    session: &crate::session::Session,
-) -> Option<ThreadKey> {
+fn native_queue_key_from_established_a(session: &crate::session::Session) -> Option<ThreadKey> {
     use crate::inject::headless::codex::thread_id_of;
     // 候选作用域：只认本轮批准的唯一 A。
     let scope = super::codex_native_queue::candidate_scope().ok()?;
     if !scope.allows(&session.id) {
         return None;
     }
-    if session.agent_type.tool_id() != "codex"
-        || session.form != crate::session::ProcessForm::App
-    {
+    if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
         return None;
     }
     let runtime = super::codex_native_queue_identity::established()?;
@@ -3759,19 +3755,19 @@ fn resolve_session_thread_key(
     }
     // Task 1 · 步骤 4：Windows NQ 候选支路在 `home_source` **之前**分出——
     // 用已建立的 A 定位描述生成 `(local, A)`，**不再按 home 重选库**。
-#[cfg(all(
-    windows,
-    debug_assertions,
-    any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        test
-    )
-))]
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
     if super::codex_native_queue::candidate_enabled() {
         return native_queue_key_from_established_a(session);
     }
@@ -3859,6 +3855,7 @@ pub(crate) const CANDIDATE_SEND_ROUTE_CHANGED: &str = "codex_send_route_changed"
         test
     )
 ))]
+#[allow(dead_code)]
 pub(crate) fn resolve_native_queue_ipc_key(
     _st: &RemoteState,
     session: &crate::session::Session,
@@ -3892,7 +3889,6 @@ pub(crate) fn resolve_native_queue_ipc_key(
     Ok(key)
 }
 
-
 /// 家族未编入时的同签名桩（编译期形态，不是运行态判断）。
 ///
 /// 普通 Windows debug/release 与 release 里不存在原生队列候选，因此
@@ -3911,6 +3907,7 @@ pub(crate) fn resolve_native_queue_ipc_key(
         test
     )
 )))]
+#[allow(dead_code)]
 pub(crate) fn resolve_native_queue_ipc_key(
     _st: &RemoteState,
     _session: &crate::session::Session,
@@ -5158,15 +5155,20 @@ async fn native_queue_action_status(
             }) {
                 Ok(_) => st.store.with(|conn| {
                     let row = crate::database::dao::codex_actions::get_row(conn, &id)?;
-                    let facts = crate::database::dao::codex_native_queue::read_native_queue_action_conn(conn, &id)?;
+                    let facts =
+                        crate::database::dao::codex_native_queue::read_native_queue_action_conn(
+                            conn, &id,
+                        )?;
                     Ok(match row {
-                        Some(row) => crate::remote::codex_native_queue_delivery::project_native_queue_action(
-                            conn,
-                            &row,
-                            facts.as_ref(),
-                        )
-                        .map(NativeQueueStatusLookup::Projection)
-                        .unwrap_or(NativeQueueStatusLookup::Missing),
+                        Some(row) => {
+                            crate::remote::codex_native_queue_delivery::project_native_queue_action(
+                                conn,
+                                &row,
+                                facts.as_ref(),
+                            )
+                            .map(NativeQueueStatusLookup::Projection)
+                            .unwrap_or(NativeQueueStatusLookup::Missing)
+                        }
                         None => NativeQueueStatusLookup::Missing,
                     })
                 }),
@@ -5193,19 +5195,19 @@ pub async fn action_status(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     // 双开误配纵深：任何查询/业务分流之前统一 503（gate 已最前置拦截）。
-#[cfg(all(
-    windows,
-    debug_assertions,
-    any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        test
-    )
-))]
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
     if let Some(response) = super::api::nq_candidate_conflict_response() {
         return response;
     }
@@ -5250,19 +5252,19 @@ pub async fn action_status(
     }
     // 原生队列候选下：`uia_thread_id` 查询面不属于本候选 → 一律同形 404
     // （与 UIA 隔离同构，零写、不泄露存在性）。
-#[cfg(all(
-    windows,
-    debug_assertions,
-    any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        test
-    )
-))]
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
     if crate::remote::codex_native_queue::candidate_enabled()
         && params.contains_key("uia_thread_id")
     {
@@ -7489,7 +7491,13 @@ async fn narrow_ui_stop_turn(
             &baseline,
             || {
                 store
-                    .set_queue_pauses(&key_for_pause, "interrupt_pending", &token_for_pause, None, None)
+                    .set_queue_pauses(
+                        &key_for_pause,
+                        "interrupt_pending",
+                        &token_for_pause,
+                        None,
+                        None,
+                    )
                     .map(|(inserted, _)| {
                         paused.store(inserted, std::sync::atomic::Ordering::Relaxed);
                     })
@@ -7502,8 +7510,10 @@ async fn narrow_ui_stop_turn(
             },
             || {
                 crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
-                let res =
-                    crate::services::codex_desktop_stop::press_stop_once(pid, title_hint.as_deref());
+                let res = crate::services::codex_desktop_stop::press_stop_once(
+                    pid,
+                    title_hint.as_deref(),
+                );
                 crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
                 res
             },
@@ -7513,7 +7523,8 @@ async fn narrow_ui_stop_turn(
                 let stop_button_gone = crate::services::codex_desktop_stop::probe_stop_button(
                     pid,
                     title_hint.as_deref(),
-                ) != crate::services::codex_desktop_stop::StopLocateStatus::Ready;
+                )
+                    != crate::services::codex_desktop_stop::StopLocateStatus::Ready;
                 if let Some(s) = find_session_sync(&st_poll, &sid_poll) {
                     DiskStopSnapshot {
                         saw_aborted_marker: s.turn_termination
@@ -7523,8 +7534,7 @@ async fn narrow_ui_stop_turn(
                             crate::session::SessionStatus::Idle
                                 | crate::session::SessionStatus::Finished
                         ),
-                        has_unpaired_user_input: s.status
-                            == crate::session::SessionStatus::Waiting,
+                        has_unpaired_user_input: s.status == crate::session::SessionStatus::Waiting,
                         last_activity_at: if s.last_activity_at.is_empty() {
                             None
                         } else {
@@ -7558,9 +7568,15 @@ async fn narrow_ui_stop_turn(
     };
 
     match outcome {
-        Ok(NarrowStopOutcome::Interrupted { queue_pause_kept: _ }) => {
+        Ok(NarrowStopOutcome::Interrupted {
+            queue_pause_kept: _,
+        }) => {
             let now = (st.now_source)();
-            let _ = st.codex_control.router.store().clear_queue_pause_owned(&key, &pause_token);
+            let _ = st
+                .codex_control
+                .router
+                .store()
+                .clear_queue_pause_owned(key, &pause_token);
             let _ = st.store.with(|conn| {
                 crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
                     conn,
@@ -7692,16 +7708,15 @@ pub async fn stop_escape_status(
     }
     let st_scan = st.clone();
     let sid_scan = session_id;
-    let session = match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan))
-        .await
-    {
-        Ok(Some(s)) => s,
-        Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
-        Err(e) => {
-            log::error!("codex/stop-escape 会话扫描任务异常: {e}");
-            return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
-        }
-    };
+    let session =
+        match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan)).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
+            Err(e) => {
+                log::error!("codex/stop-escape 会话扫描任务异常: {e}");
+                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+            }
+        };
     if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
         return error_body(
             StatusCode::CONFLICT,
@@ -7752,30 +7767,27 @@ pub async fn stop_escape_status(
         }
     };
 
-    let (barrier_blocked, queue_paused, local_queued_count) = st
-        .store
-        .with(|conn| {
-            let blocked =
-                crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
-                    conn,
-                    &session.id,
-                )
-                .unwrap_or(false);
-            let paused = crate::database::dao::codex_actions::queue_pause_conn(conn, &session.id)
-                .ok()
-                .flatten()
-                .is_some();
-            let queued_count: usize = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM codex_actions
+    let (barrier_blocked, queue_paused, local_queued_count) = st.store.with(|conn| {
+        let blocked = crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
+            conn,
+            &session.id,
+        )
+        .unwrap_or(false);
+        let paused = crate::database::dao::codex_actions::queue_pause_conn(conn, &session.id)
+            .ok()
+            .flatten()
+            .is_some();
+        let queued_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM codex_actions
                      WHERE thread_id = ?1 AND state = 'queued' AND route = 'desktop_native_queue'",
-                    [&session.id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as usize;
-            (blocked, paused, queued_count)
-        });
+                [&session.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        (blocked, paused, queued_count)
+    });
 
     json_no_store(
         StatusCode::OK,
@@ -7817,16 +7829,15 @@ pub async fn continue_turn(
     }
     let st_scan = st.clone();
     let sid_scan = session_id;
-    let session = match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan))
-        .await
-    {
-        Ok(Some(s)) => s,
-        Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
-        Err(e) => {
-            log::error!("codex/turn/continue 会话扫描任务异常: {e}");
-            return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
-        }
-    };
+    let session =
+        match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan)).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
+            Err(e) => {
+                log::error!("codex/turn/continue 会话扫描任务异常: {e}");
+                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+            }
+        };
     if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
         return error_body(
             StatusCode::CONFLICT,
@@ -7863,9 +7874,7 @@ pub async fn continue_turn(
                     title_hint.as_deref(),
                 )
             },
-            || {
-                crate::services::codex_desktop_stop::probe_stop_button(pid, title_hint.as_deref())
-            },
+            || crate::services::codex_desktop_stop::probe_stop_button(pid, title_hint.as_deref()),
             max_polls,
         )
     })

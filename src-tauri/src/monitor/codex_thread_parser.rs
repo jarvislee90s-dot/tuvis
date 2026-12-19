@@ -92,6 +92,7 @@ impl CodexThreadRoots {
 /// 不改变 [`list_recent_threads`] 普通看板模式既有的 `source NOT LIKE '{%'`
 /// 过滤（避免破坏非 NQ 场景的历史卡片展示）；严格的白名单判定集中在 NQ 正式
 /// 读链（`remote::content::read_codex_app_formal_messages_with`）执行。
+#[allow(dead_code)]
 pub(crate) fn is_codex_app_thread_source(source: &str) -> bool {
     let normalized = source.trim().to_ascii_lowercase();
     matches!(normalized.as_str(), "app" | "vscode")
@@ -1135,7 +1136,13 @@ mod tests {
         drop(state);
         let history = build_history_db(&roots.history_db);
         insert_turn(&history, UUID_A, 1, "interrupted");
-        insert_item(&history, UUID_A, 2, "userMessage", r#"{"text":"Sleep 60 秒。"}"#);
+        insert_item(
+            &history,
+            UUID_A,
+            2,
+            "userMessage",
+            r#"{"text":"Sleep 60 秒。"}"#,
+        );
         drop(history);
 
         let out = build_sessions(&roots, &fake_host(), NOW, &HashSet::new());

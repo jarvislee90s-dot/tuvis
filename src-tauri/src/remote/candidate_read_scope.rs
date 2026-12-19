@@ -171,8 +171,8 @@ pub fn scope_from_values_with_projects(
             "CANDIDATE_READ_SCOPE_INVALID: 批准数据根含 \"..\": {read_root}"
         ));
     }
-    let (root, root_identity) =
-        verify_dir_identity(root).map_err(|e| format!("CANDIDATE_READ_SCOPE_INVALID: {e}"))?;
+    let (root, root_identity) = verify_dir_identity(root)
+        .map_err(|e| format!("CANDIDATE_READ_SCOPE_INVALID: 批准数据根不可验证: {e}"))?;
     // 候选根必须与批准根一致（同一 root 语义，防脚本误配第二处）
     if let Some(candidate_root) = nonempty(candidate_root) {
         let Ok(candidate_canon) = std::path::Path::new(&candidate_root).canonicalize() else {

@@ -260,17 +260,15 @@ impl Env {
                 "INSERT INTO thread_items VALUES(?1,'turn-a','u1',1,0,?2,'userMessage')",
                 rusqlite::params![
                     THREAD_A,
-                    json!({"content":[{"type":"text","text":"ORDINARY_READ_SENTINEL"}]}).to_string()
+                    json!({"content":[{"type":"text","text":"ORDINARY_READ_SENTINEL"}]})
+                        .to_string()
                 ],
             )
             .unwrap();
         history
             .execute(
                 "INSERT INTO thread_items VALUES(?1,'turn-a','a1',2,0,?2,'agentMessage')",
-                rusqlite::params![
-                    THREAD_A,
-                    json!({"text":"ORDINARY_READ_REPLY"}).to_string()
-                ],
+                rusqlite::params![THREAD_A, json!({"text":"ORDINARY_READ_REPLY"}).to_string()],
             )
             .unwrap();
         drop(history);
@@ -313,7 +311,10 @@ impl nq::NativeQueueCliExecutor for ScriptedExecutor {
         self.calls.fetch_add(1, Ordering::SeqCst);
         nq::record_cli_exec();
         assert_eq!(thread, THREAD_A, "替身执行边界必须收到已证明的原线程");
-        assert_eq!(text, "synthetic ordinary dev", "替身执行边界必须收到合成正文");
+        assert_eq!(
+            text, "synthetic ordinary dev",
+            "替身执行边界必须收到合成正文"
+        );
         assert_eq!(timeout, 10_000, "执行预算沿用既有 10s");
         nq::NativeQueueCliOutcome::Exited {
             code: 0,
@@ -439,7 +440,10 @@ async fn request(
     let res = app.clone().oneshot(b.body(data).unwrap()).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn get_info(f: &Fixture, jar: &str) -> (StatusCode, Value) {
@@ -486,8 +490,7 @@ fn issue_fields(view: &Value) -> (String, String) {
 }
 
 /// 夹具：是否让 `CaptureWatermarkA` 失败（P0-3「水位不全」逐项取证）。
-static REFUSE_WATERMARK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static REFUSE_WATERMARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn fixture_refuses_watermark() -> bool {
     REFUSE_WATERMARK.load(Ordering::SeqCst)
@@ -579,9 +582,7 @@ fn reset_ordinary_reader_counters() {
 /// 绑定夹具读者：所有资料来自用例的隔离临时根，对真实绑定内核做同核计算。
 struct BoundFixtureReader;
 
-impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient
-    for BoundFixtureReader
-{
+impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for BoundFixtureReader {
     fn run_once(
         &self,
         call: &crate::remote::codex_native_queue_reader::reader_client::ReaderCall,
@@ -752,7 +753,9 @@ fn install_ordinary_fixture_evidence() {
     let storage = crate::remote::ordinary_dev_native_send::probe::canonical_storage_contract();
     let formal = crate::remote::ordinary_dev_native_send::probe::canonical_formal_contract();
     let evidence = cap::SemanticEvidence {
-        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText.as_str().to_string(),
+        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText
+            .as_str()
+            .to_string(),
         fingerprint: cap::contract_fingerprint(&argv, &storage, &formal),
         argv_hash: Some(cap::argv_contract_hash(&argv)),
         storage_hash: Some(cap::storage_contract_hash(&storage)),
@@ -806,13 +809,12 @@ fn install_ordinary_fixture_evidence() {
 /// 安装普通绑定夹具读者（**不**写全局 `Expected`；启动范围按夹具显式安装）。
 fn install_ordinary_binding_reader(thread_id: &str, data_root: &std::path::Path) {
     let codex_home = data_root.join(".codex");
-    let startup =
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope::new(
-            thread_id,
-            &data_root.to_string_lossy(),
-            &codex_home.to_string_lossy(),
-        )
-        .expect("fixture startup scope must be well-formed");
+    let startup = crate::remote::codex_native_queue_reader::windows_process::StartupScope::new(
+        thread_id,
+        &data_root.to_string_lossy(),
+        &codex_home.to_string_lossy(),
+    )
+    .expect("fixture startup scope must be well-formed");
     identity::install_test_startup_scope(Some(startup));
     crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
         Arc::new(BoundFixtureReader),
@@ -907,7 +909,10 @@ fn reconcile_expire_ticket(f: &Fixture, action_id: &str) {
 async fn reconcile_sign_and_post(f: &Fixture, jar: &str) -> (String, String) {
     let (status, view) = get_info(f, jar).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["codexWindowsText"]["presentation"], "native_ready", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_ready",
+        "{view}"
+    );
     let (action_id, ticket) = issue_fields(&view);
     let (status, body) = post_nq(f, jar, &action_id, &ticket, "synthetic ordinary dev").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -937,8 +942,9 @@ struct SlowAppendEvidenceReader {
 }
 
 /// 取一次 `ReaderCall` 的绑定标识（instance 侧字段名与 reader 同形）。
-fn binding_identity(call: &crate::remote::codex_native_queue_reader::reader_client::ReaderCall)
-    -> Option<(String, String, String, String)> {
+fn binding_identity(
+    call: &crate::remote::codex_native_queue_reader::reader_client::ReaderCall,
+) -> Option<(String, String, String, String)> {
     use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
     let expected = match &call.operation {
         ReaderOperation::ReadBusyA(expected) => expected,
@@ -1004,18 +1010,17 @@ async fn ordinary_dev_native_send_reconcile_status_does_not_hold_store_lock_duri
 
     let entered_append = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let append_calls = Arc::new(AtomicUsize::new(0));
-    let proxy: Arc<
-        dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-    > = Arc::new(SlowAppendEvidenceReader {
-        inner: Arc::new(BoundFixtureReader),
-        entered_append: entered_append.clone(),
-        append_calls: append_calls.clone(),
-        delay_ms: 400,
-        binding_log: Arc::new(Mutex::new(Vec::new())),
-    });
-    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(
-        Some(proxy),
-    );
+    let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =
+        Arc::new(SlowAppendEvidenceReader {
+            inner: Arc::new(BoundFixtureReader),
+            entered_append: entered_append.clone(),
+            append_calls: append_calls.clone(),
+            delay_ms: 400,
+            binding_log: Arc::new(Mutex::new(Vec::new())),
+        });
+    crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
+        proxy,
+    ));
 
     let store = f.store.clone();
     let entered_probe = entered_append.clone();
@@ -1081,8 +1086,15 @@ async fn ordinary_dev_native_send_reconcile_no_evidence_never_completes_or_clear
     );
     let (status, body) = reconcile_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["phase"], "observed_in_thread", "正基线必须先到观察阶段: {body}");
-    assert_eq!(reconcile_outstanding(&f, &action_id), 1, "观察阶段屏障必须在位");
+    assert_eq!(
+        body["phase"], "observed_in_thread",
+        "正基线必须先到观察阶段: {body}"
+    );
+    assert_eq!(
+        reconcile_outstanding(&f, &action_id),
+        1,
+        "观察阶段屏障必须在位"
+    );
 
     // 同回合补齐正式回复与完成事件，但忙闲改为 NoEvidence：不得结案、不得清屏障。
     reconcile_append_records(
@@ -1114,19 +1126,26 @@ async fn ordinary_dev_native_send_reconcile_no_evidence_never_completes_or_clear
 
 /// C-POST：普通模式过期票 POST 必须在事务内封印并返回完整 not_sent 投影。
 #[tokio::test]
-async fn ordinary_dev_native_send_reconcile_ordinary_expired_ticket_post_seals_and_returns_not_sent()
-{
+async fn ordinary_dev_native_send_reconcile_ordinary_expired_ticket_post_seals_and_returns_not_sent(
+) {
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
     let (status, view) = get_info(&f, &jar).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["codexWindowsText"]["presentation"], "native_ready", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_ready",
+        "{view}"
+    );
     let (action_id, ticket) = issue_fields(&view);
 
     reconcile_expire_ticket(&f, &action_id);
     let (status, body) = post_nq(&f, &jar, &action_id, &ticket, "synthetic ordinary dev").await;
 
-    assert_eq!(status, StatusCode::OK, "过期票 POST 必须 200: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "过期票 POST 必须 200: {status} {body}"
+    );
     assert_eq!(
         body["route"], "desktop_native_queue",
         "过期投影必须带 route: {body}"
@@ -1135,8 +1154,14 @@ async fn ordinary_dev_native_send_reconcile_ordinary_expired_ticket_post_seals_a
         body["status"], "desktop_native_queue_not_sent",
         "过期投影必须带 status=desktop_native_queue_not_sent: {body}"
     );
-    assert_eq!(body["phase"], "not_sent", "过期投影 phase 必须为 not_sent: {body}");
-    assert_eq!(body["draftMayBeKept"], true, "过期投影必须允许保留草稿: {body}");
+    assert_eq!(
+        body["phase"], "not_sent",
+        "过期投影 phase 必须为 not_sent: {body}"
+    );
+    assert_eq!(
+        body["draftMayBeKept"], true,
+        "过期投影必须允许保留草稿: {body}"
+    );
     assert_eq!(
         body["actionId"].as_str(),
         Some(action_id.as_str()),
@@ -1209,7 +1234,6 @@ async fn ordinary_dev_native_send_reconcile_ordinary_status_approved_uses_device
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "过期票查询必须零执行");
 }
 
-
 // ============================================================
 // 阶段 A · Task 4 验收锚点（计划 `2026-12-14-codex-desktop-native-control-plan.md`）
 //
@@ -1244,15 +1268,14 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
     let append_calls = Arc::new(AtomicUsize::new(0));
     let binding_log: Arc<Mutex<Vec<(String, String, String, String)>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let proxy: Arc<
-        dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-    > = Arc::new(CountingAppendEvidenceReader {
-        inner: Arc::new(BoundFixtureReader),
-        entered_append: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        append_calls: append_calls.clone(),
-        delay_ms: 0,
-        binding_log: binding_log.clone(),
-    });
+    let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =
+        Arc::new(CountingAppendEvidenceReader {
+            inner: Arc::new(BoundFixtureReader),
+            entered_append: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            append_calls: append_calls.clone(),
+            delay_ms: 0,
+            binding_log: binding_log.clone(),
+        });
     crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
         proxy,
     ));
@@ -1269,14 +1292,19 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
         "GET 对账必须恰读一次忙闲证据（复用同一绑定）"
     );
     assert_eq!(
-        append_calls.load(Ordering::SeqCst).saturating_sub(append_before),
+        append_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(append_before),
         1,
         "GET 对账必须恰读一次追加证据（复用同一绑定，不得重复绑定重读）"
     );
     // 绑定一致：这两次读取必须携带**逐字相同**的 `expected` 与 `startup`
     //（「复用同一绑定」的判别性证据——只数次数无法区分「重新绑定后再读」）。
     {
-        let log = binding_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let log = binding_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         assert_eq!(log.len(), 2, "一次对账必须恰有两条绑定读取记录: {log:?}");
         assert_eq!(log[0].0, "ReadBusyA", "第一条必须是 ReadBusyA: {log:?}");
         assert_eq!(
@@ -1296,7 +1324,10 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
             "两次读取的 startup scope 必须逐字一致: {log:?}"
         );
     }
-    binding_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    binding_log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 
     // 同票重放 POST：零二次派发，且同样各恰一次。
     let busy_before = ordinary_read_busy_calls();
@@ -1309,7 +1340,9 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
         "重放 POST 必须恰读一次忙闲证据"
     );
     assert_eq!(
-        append_calls.load(Ordering::SeqCst).saturating_sub(append_before),
+        append_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(append_before),
         1,
         "重放 POST 必须恰读一次追加证据"
     );
@@ -1317,13 +1350,25 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
     assert_eq!(nq::cli_exec_count(), 1, "重放后 CLI 执行计数仍为 1");
     // 重放同样必须复用同一绑定（与 GET 同一对，「两次读取」逐字一致）。
     {
-        let log = binding_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let log = binding_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         assert_eq!(log.len(), 2, "重放对账必须恰有两条绑定读取记录: {log:?}");
         assert_eq!(log[0].0, "ReadBusyA", "{log:?}");
         assert_eq!(log[1].0, "ReadAppendEvidenceA", "{log:?}");
-        assert_eq!(log[0].1, log[1].1, "重放两次读取的 Expected 必须一致: {log:?}");
-        assert_eq!(log[0].2, log[1].2, "重放两次读取的 rollout 路径必须一致: {log:?}");
-        assert_eq!(log[0].3, log[1].3, "重放两次读取的 startup scope 必须一致: {log:?}");
+        assert_eq!(
+            log[0].1, log[1].1,
+            "重放两次读取的 Expected 必须一致: {log:?}"
+        );
+        assert_eq!(
+            log[0].2, log[1].2,
+            "重放两次读取的 rollout 路径必须一致: {log:?}"
+        );
+        assert_eq!(
+            log[0].3, log[1].3,
+            "重放两次读取的 startup scope 必须一致: {log:?}"
+        );
     }
     crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(None);
 }
@@ -1373,7 +1418,10 @@ async fn ordinary_dev_native_send_reconcile_no_evidence_never_settles_or_clears_
     f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
     let (status, body) = reconcile_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["phase"], "replied_completed", "Idle 才允许结案: {body}");
+    assert_eq!(
+        body["phase"], "replied_completed",
+        "Idle 才允许结案: {body}"
+    );
     assert_eq!(
         reconcile_outstanding(&f, &action_id),
         0,
@@ -1394,7 +1442,11 @@ async fn ordinary_dev_native_send_expired_ticket_post_seals_and_returns_not_sent
     reconcile_expire_ticket(&f, &action_id);
     let (status, body) = post_nq(&f, &jar, &action_id, &ticket, "synthetic ordinary dev").await;
 
-    assert_eq!(status, StatusCode::OK, "过期票 POST 必须 200: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "过期票 POST 必须 200: {status} {body}"
+    );
     assert_eq!(
         body["status"], "desktop_native_queue_not_sent",
         "必须给完整 not_sent 投影: {body}"
@@ -1402,7 +1454,11 @@ async fn ordinary_dev_native_send_expired_ticket_post_seals_and_returns_not_sent
     assert_eq!(body["route"], "desktop_native_queue", "{body}");
     assert_eq!(body["phase"], "not_sent", "{body}");
     assert_eq!(body["draftMayBeKept"], true, "必须允许保留草稿: {body}");
-    assert_eq!(body["actionId"].as_str(), Some(action_id.as_str()), "{body}");
+    assert_eq!(
+        body["actionId"].as_str(),
+        Some(action_id.as_str()),
+        "{body}"
+    );
     assert_eq!(
         reconcile_disposition(&f, &action_id).as_deref(),
         Some("expired"),

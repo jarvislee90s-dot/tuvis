@@ -11,10 +11,7 @@ describe("CodexReadonlyPendingCard", () => {
     source: "rollout_readonly",
     kind: "question",
     prompt: "Which target should we deploy?",
-    options: [
-      { label: "Staging", description: "Safe check" },
-      { label: "Production" },
-    ],
+    options: [{ label: "Staging", description: "Safe check" }, { label: "Production" }],
     allowsFreeInput: true,
   };
 

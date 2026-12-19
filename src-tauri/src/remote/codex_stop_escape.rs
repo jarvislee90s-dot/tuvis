@@ -133,8 +133,9 @@ impl StopEscapeInfo {
             other => {
                 self.continue_available = false;
                 self.continue_channel = Some(ContinueEscapeChannel::None);
-                self.continue_reason_code =
-                    other.reason_code().map(|code| code.replace("stop_", "continue_"));
+                self.continue_reason_code = other
+                    .reason_code()
+                    .map(|code| code.replace("stop_", "continue_"));
             }
         }
         self
@@ -145,12 +146,16 @@ impl StopEscapeInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NarrowContinueOutcome {
     Continued,
-    NoPausedQueue { reason_code: String },
+    NoPausedQueue {
+        reason_code: String,
+    },
     Refused {
         reason_code: String,
         requires_ax_permission: bool,
     },
-    Uncertain { reason_code: String },
+    Uncertain {
+        reason_code: String,
+    },
 }
 
 /// 可测试的 Continue 执行核：单次触发（零自动重试），随后在短窗内轮询
@@ -218,9 +223,7 @@ where
     }
 
     for _ in 0..max_polls {
-        if poll_continue() == StopLocateStatus::NotFound
-            || poll_stop() == StopLocateStatus::Ready
-        {
+        if poll_continue() == StopLocateStatus::NotFound || poll_stop() == StopLocateStatus::Ready {
             return NarrowContinueOutcome::Continued;
         }
     }
@@ -250,7 +253,9 @@ pub fn resolve_stop_escape(
         StopLocateStatus::AxPermissionRequired => {
             StopEscapeInfo::unavailable("ax_permission_required", true)
         }
-        other => StopEscapeInfo::unavailable(other.reason_code().unwrap_or("stop_ui_unavailable"), false),
+        other => {
+            StopEscapeInfo::unavailable(other.reason_code().unwrap_or("stop_ui_unavailable"), false)
+        }
     }
 }
 
@@ -307,8 +312,10 @@ pub fn probe_narrow_ui_escape(
         crate::services::codex_desktop_stop::probe_stop_and_continue_buttons(pid, title_hint);
     let info = match stop_status {
         StopLocateStatus::Ready => StopEscapeInfo::narrow_ui_ready(),
-        StopLocateStatus::WindowMismatch => StopEscapeInfo::unavailable("stop_window_mismatch", false)
-            .with_continue_probe(StopLocateStatus::WindowMismatch),
+        StopLocateStatus::WindowMismatch => {
+            StopEscapeInfo::unavailable("stop_window_mismatch", false)
+                .with_continue_probe(StopLocateStatus::WindowMismatch)
+        }
         StopLocateStatus::AxPermissionRequired => {
             StopEscapeInfo::unavailable("ax_permission_required", true)
         }
@@ -500,7 +507,12 @@ mod tests {
 
     #[test]
     fn route_priority_prefers_desktop_ipc_over_narrow_ui() {
-        let info = resolve_stop_escape(true, true, true, Some(StopLocateStatus::AxPermissionRequired));
+        let info = resolve_stop_escape(
+            true,
+            true,
+            true,
+            Some(StopLocateStatus::AxPermissionRequired),
+        );
         assert_eq!(info.channel, StopEscapeChannel::DesktopIpc);
         assert!(info.available);
         assert!(!info.requires_ax_permission);
@@ -508,7 +520,12 @@ mod tests {
 
     #[test]
     fn route_honestly_reports_ax_permission_and_ambiguity() {
-        let ax = resolve_stop_escape(false, true, true, Some(StopLocateStatus::AxPermissionRequired));
+        let ax = resolve_stop_escape(
+            false,
+            true,
+            true,
+            Some(StopLocateStatus::AxPermissionRequired),
+        );
         assert!(!ax.available);
         assert!(ax.requires_ax_permission);
         assert_eq!(ax.reason_code.as_deref(), Some("ax_permission_required"));
@@ -626,7 +643,12 @@ mod tests {
             },
             4,
         );
-        assert_eq!(ok, NarrowStopOutcome::Interrupted { queue_pause_kept: true });
+        assert_eq!(
+            ok,
+            NarrowStopOutcome::Interrupted {
+                queue_pause_kept: true
+            }
+        );
         assert_eq!(press_count, 1);
 
         // 只有 Idle 没有 AbortedMarker → uncertain

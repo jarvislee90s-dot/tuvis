@@ -436,9 +436,7 @@ impl Fixture {
     }
     /// 与生产同一份持久库的 `DeviceStore`（结算 guard 直测用）。
     fn env_store(&self) -> DeviceStore {
-        DeviceStore::Owned(Arc::new(Mutex::new(
-            Connection::open(&self.path).unwrap(),
-        )))
+        DeviceStore::Owned(Arc::new(Mutex::new(Connection::open(&self.path).unwrap())))
     }
     fn reopen(&mut self) {
         let conn = Connection::open(&self.path).unwrap();
@@ -1112,7 +1110,10 @@ async fn codex_native_queue_delivery_ticket_expires_during_freeze_rolls_back() {
     assert_eq!(body["phase"], "not_sent", "{body}");
     assert_eq!(body["reasonCode"], "nq_ticket_expired");
     assert_eq!(f.action_count(), 0);
-    assert_eq!(ticket_disposition(&f, &action_id).as_deref(), Some("expired"));
+    assert_eq!(
+        ticket_disposition(&f, &action_id).as_deref(),
+        Some("expired")
+    );
     let after = f.business_snapshot();
     assert_eq!(after[3], before[3], "写撤销表不得变化");
 }
@@ -1783,7 +1784,8 @@ async fn codex_native_queue_delivery_slow_read_approval_revoked_expiry_zero_writ
     crate::database::dao::codex_native_queue::install_test_slow_rollout_hook(Some(Box::new(
         move || {
             std::fs::remove_file(
-                std::path::Path::new(&std::env::var("TUVIS_HOME").unwrap()).join(nq::APPROVED_DEVICE_FILE),
+                std::path::Path::new(&std::env::var("TUVIS_HOME").unwrap())
+                    .join(nq::APPROVED_DEVICE_FILE),
             )
             .ok();
             clock.fetch_add(120_001, Ordering::SeqCst);
@@ -2473,8 +2475,10 @@ impl ScriptReader {
         watermark: &Watermark,
         stored_user_end: Option<u64>,
     ) -> Result<AppendEvidence, ReaderClientError> {
+        use super::codex_native_queue_reader::protocol::{
+            ReaderError, ReaderErrorCode, ReaderStage,
+        };
         use crate::services::codex_formal_history::FormalAppendError;
-        use super::codex_native_queue_reader::protocol::{ReaderError, ReaderErrorCode, ReaderStage};
         let baseline = protocol_to_formal(watermark).ok_or_else(|| {
             ReaderClientError::InvalidCall(ReaderError::new(
                 ReaderErrorCode::SnapshotIncomplete,
@@ -2491,23 +2495,22 @@ impl ScriptReader {
         let mut events = Vec::with_capacity(append.events.len());
         for event in &append.events {
             events.push(match event {
-                FormalTurnEvent::UserMessage { record_end, digest } => {
-                    AppendEvent::UserMessage {
-                        record_end: *record_end,
-                        digest: Nullable(digest.as_ref().map(hex32)),
-                    }
-                }
-                FormalTurnEvent::AbortedMarker { record_end } => {
-                    AppendEvent::AbortedMarker {
-                        record_end: *record_end,
-                    }
-                }
+                FormalTurnEvent::UserMessage { record_end, digest } => AppendEvent::UserMessage {
+                    record_end: *record_end,
+                    digest: Nullable(digest.as_ref().map(hex32)),
+                },
+                FormalTurnEvent::AbortedMarker { record_end } => AppendEvent::AbortedMarker {
+                    record_end: *record_end,
+                },
                 FormalTurnEvent::FormalAssistantReply { record_end } => {
                     AppendEvent::FormalAssistantReply {
                         record_end: *record_end,
                     }
                 }
-                FormalTurnEvent::TurnStarted { record_end, turn_id } => {
+                FormalTurnEvent::TurnStarted {
+                    record_end,
+                    turn_id,
+                } => {
                     AppendEvent::TurnStarted {
                         record_end: *record_end,
                         // wire 空 ID 按**无可证 ID**编为 `Nullable(None)`。
@@ -2519,22 +2522,21 @@ impl ScriptReader {
                         ),
                     }
                 }
-                FormalTurnEvent::TurnComplete { record_end, turn_id } => {
-                    AppendEvent::TurnComplete {
-                        record_end: *record_end,
-                        turn_id: Nullable(
-                            turn_id
-                                .as_deref()
-                                .filter(|value| !value.is_empty())
-                                .map(str::to_string),
-                        ),
-                    }
-                }
-                FormalTurnEvent::MalformedRecord { record_end } => {
-                    AppendEvent::MalformedRecord {
-                        record_end: *record_end,
-                    }
-                }
+                FormalTurnEvent::TurnComplete {
+                    record_end,
+                    turn_id,
+                } => AppendEvent::TurnComplete {
+                    record_end: *record_end,
+                    turn_id: Nullable(
+                        turn_id
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                    ),
+                },
+                FormalTurnEvent::MalformedRecord { record_end } => AppendEvent::MalformedRecord {
+                    record_end: *record_end,
+                },
             });
         }
         // 原锚：请求有锚位 ⇒ 回传原位置 + 本次样本前缀摘要（越界时 `digest:null`）。
@@ -2577,7 +2579,8 @@ impl ReaderClient for ScriptReader {
     fn run_once(
         &self,
         call: &ReaderCall,
-    ) -> Result<super::codex_native_queue_reader::reader_client::ReaderOutcome, ReaderClientError> {
+    ) -> Result<super::codex_native_queue_reader::reader_client::ReaderOutcome, ReaderClientError>
+    {
         use super::codex_native_queue_reader::reader_client::ReaderOutcome;
         self.trace.record(call.operation.op());
         if let ReaderFault::Timeout = self.fault {
@@ -2677,7 +2680,12 @@ fn formal_to_protocol(watermark: &FormalWatermark) -> Watermark {
 /// 协议 `Watermark` → 父端 `FormalWatermark`。
 fn protocol_to_formal(watermark: &Watermark) -> Option<FormalWatermark> {
     let mut prefix = [0u8; 32];
-    for (index, pair) in watermark.prefix_sha256.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in watermark
+        .prefix_sha256
+        .as_bytes()
+        .chunks_exact(2)
+        .enumerate()
+    {
         let text = std::str::from_utf8(pair).ok()?;
         prefix[index] = u8::from_str_radix(text, 16).ok()?;
     }
@@ -2834,10 +2842,7 @@ fn codex_native_queue_t2_control_cancel_and_execute_are_mutually_exclusive() {
     let cancelled = delivery::DeliveryControl::new();
     assert!(cancelled.cancel(), "首次取消必须成功");
     assert!(cancelled.is_cancelled());
-    assert!(
-        !cancelled.begin_cli(),
-        "取消后不得再取得唯一 CLI 边界"
-    );
+    assert!(!cancelled.begin_cli(), "取消后不得再取得唯一 CLI 边界");
     assert!(
         !cancelled.cancel(),
         "重复取消返回 false（幂等，不重复生效）"
@@ -2883,10 +2888,7 @@ async fn codex_native_queue_t2_cancel_before_freeze_rejects_without_writes() {
     assert_eq!(audit_count(&f), audit);
     assert_eq!(f.action_count(), 0);
     f.calls(0);
-    assert!(
-        f.actions_count() == 0,
-        "不得登记原生队列行"
-    );
+    assert!(f.actions_count() == 0, "不得登记原生队列行");
 }
 
 /// 冻结已提交后取消（门 2 之前）：不启动 CLI，原动作/票据/屏障保留，
@@ -3121,10 +3123,8 @@ fn codex_native_queue_t2_gate1_wait_is_bounded_and_rejects_on_timeout() {
         fn run_once(
             &self,
             _: &ReaderCall,
-        ) -> Result<
-            super::codex_native_queue_reader::reader_client::ReaderOutcome,
-            ReaderClientError,
-        > {
+        ) -> Result<super::codex_native_queue_reader::reader_client::ReaderOutcome, ReaderClientError>
+        {
             // 明显超过门 1 + 门 2 的总预算，但不过度拖住测试进程退出。
             std::thread::sleep(std::time::Duration::from_secs(3));
             Err(ReaderClientError::CloseFailed)
@@ -3192,10 +3192,8 @@ fn codex_native_queue_t2_cancel_during_gate2_wait_discards_success_and_skips_cli
         fn run_once(
             &self,
             call: &ReaderCall,
-        ) -> Result<
-            super::codex_native_queue_reader::reader_client::ReaderOutcome,
-            ReaderClientError,
-        > {
+        ) -> Result<super::codex_native_queue_reader::reader_client::ReaderOutcome, ReaderClientError>
+        {
             let (lock, cond) = &*self.release;
             let mut released = lock.lock().unwrap();
             while !*released {
@@ -3209,10 +3207,12 @@ fn codex_native_queue_t2_cancel_during_gate2_wait_discards_success_and_skips_cli
                     ),
                 ));
             }
-            Ok(super::codex_native_queue_reader::reader_client::ReaderOutcome {
-                id: "slow-ok".to_string(),
-                result: ReaderSuccess::VerifyWatermarkA,
-            })
+            Ok(
+                super::codex_native_queue_reader::reader_client::ReaderOutcome {
+                    id: "slow-ok".to_string(),
+                    result: ReaderSuccess::VerifyWatermarkA,
+                },
+            )
         }
     }
 

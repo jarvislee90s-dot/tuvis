@@ -41,46 +41,14 @@ pub const ALLOWED_CONTINUE_LABELS: &[&str] = &["continue", "resume", "继续", "
 
 /// 一旦出现在 Continue 标签内即刻拒绝的词（防止误触审批/提交/发送/停止/引导/删除按钮）。
 const REJECTED_CONTINUE_KEYWORDS: &[&str] = &[
-    "allow",
-    "approve",
-    "accept",
-    "submit",
-    "confirm",
-    "send",
-    "stop",
-    "delete",
-    "remove",
-    "steer",
-    "允许",
-    "批准",
-    "同意",
-    "提交",
-    "确认",
-    "发送",
-    "停止",
-    "删除",
-    "引导",
+    "allow", "approve", "accept", "submit", "confirm", "send", "stop", "delete", "remove", "steer",
+    "允许", "批准", "同意", "提交", "确认", "发送", "停止", "删除", "引导",
 ];
 
 /// 一旦出现在标签内即刻拒绝的词（防止误触审批/确认/提问按钮）。
 const REJECTED_LABEL_KEYWORDS: &[&str] = &[
-    "allow",
-    "approve",
-    "accept",
-    "submit",
-    "confirm",
-    "send",
-    "continue",
-    "resume",
-    "retry",
-    "允许",
-    "批准",
-    "同意",
-    "提交",
-    "确认",
-    "发送",
-    "继续",
-    "重试",
+    "allow", "approve", "accept", "submit", "confirm", "send", "continue", "resume", "retry",
+    "允许", "批准", "同意", "提交", "确认", "发送", "继续", "重试",
 ];
 
 /// 单个候选按钮的最小只读快照。
@@ -202,8 +170,12 @@ pub fn is_allowed_continue_label(raw: &str) -> bool {
 /// 暂停态下界面同时存在两个 `title="继续"` 的按钮——
 /// 1) 队列暂停条右侧：`title="继续"`, `desc=""`
 /// 2) 输入框右下角圆形播放键：`title="继续"`, `desc="继续"`
+///
 /// 优先用 `desc` 精确命中唯一锁定右下角按钮；`desc` 为 0 时才回退 `title_only`。
-pub fn evaluate_continue_candidates(desc_matched: usize, title_only_matched: usize) -> StopLocateStatus {
+pub fn evaluate_continue_candidates(
+    desc_matched: usize,
+    title_only_matched: usize,
+) -> StopLocateStatus {
     match desc_matched {
         1 => StopLocateStatus::Ready,
         n if n > 1 => StopLocateStatus::Ambiguous,
@@ -292,10 +264,7 @@ pub fn evaluate_window_match(
     match windows.len() {
         0 => WindowMatchDecision::NotFound,
         1 => {
-            let Some(hint) = target_hint
-                .map(normalize_label)
-                .filter(|h| !h.is_empty())
-            else {
+            let Some(hint) = target_hint.map(normalize_label).filter(|h| !h.is_empty()) else {
                 return WindowMatchDecision::Unique(0);
             };
             if window_title_matches_hint(&windows[0].title, &hint) {
@@ -305,16 +274,15 @@ pub fn evaluate_window_match(
             }
         }
         _ => {
-            let Some(hint) = target_hint
-                .map(normalize_label)
-                .filter(|h| !h.is_empty())
-            else {
+            let Some(hint) = target_hint.map(normalize_label).filter(|h| !h.is_empty()) else {
                 return WindowMatchDecision::AmbiguousWindow;
             };
             let matches: Vec<usize> = windows
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, win)| window_title_matches_hint(&win.title, &hint).then_some(idx))
+                .filter_map(|(idx, win)| {
+                    window_title_matches_hint(&win.title, &hint).then_some(idx)
+                })
                 .collect();
             if matches.len() == 1 {
                 WindowMatchDecision::Unique(matches[0])
@@ -329,7 +297,7 @@ pub fn evaluate_window_match(
 pub fn probe_stop_button(pid: i32, target_hint: Option<&str>) -> StopLocateStatus {
     #[cfg(target_os = "macos")]
     {
-        return macos_ax::probe_stop_button(pid, target_hint);
+        macos_ax::probe_stop_button(pid, target_hint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -342,7 +310,7 @@ pub fn probe_stop_button(pid: i32, target_hint: Option<&str>) -> StopLocateStatu
 pub fn press_stop_once(pid: i32, target_hint: Option<&str>) -> StopPressOutcome {
     #[cfg(target_os = "macos")]
     {
-        return macos_ax::press_stop_once(pid, target_hint);
+        macos_ax::press_stop_once(pid, target_hint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -359,7 +327,7 @@ pub fn probe_stop_and_continue_buttons(
 ) -> (StopLocateStatus, StopLocateStatus) {
     #[cfg(target_os = "macos")]
     {
-        return macos_ax::probe_stop_and_continue_buttons(pid, target_hint);
+        macos_ax::probe_stop_and_continue_buttons(pid, target_hint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -372,7 +340,7 @@ pub fn probe_stop_and_continue_buttons(
 pub fn probe_continue_button(pid: i32, target_hint: Option<&str>) -> StopLocateStatus {
     #[cfg(target_os = "macos")]
     {
-        return macos_ax::probe_continue_button(pid, target_hint);
+        macos_ax::probe_continue_button(pid, target_hint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -385,7 +353,7 @@ pub fn probe_continue_button(pid: i32, target_hint: Option<&str>) -> StopLocateS
 pub fn press_continue_once(pid: i32, target_hint: Option<&str>) -> StopPressOutcome {
     #[cfg(target_os = "macos")]
     {
-        return macos_ax::press_continue_once(pid, target_hint);
+        macos_ax::press_continue_once(pid, target_hint)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -504,7 +472,12 @@ mod tests {
             WindowMatchDecision::NotFound
         );
         assert_eq!(
-            evaluate_window_match(&[WindowTitleEntry { title: "Codex".into() }], None),
+            evaluate_window_match(
+                &[WindowTitleEntry {
+                    title: "Codex".into()
+                }],
+                None
+            ),
             WindowMatchDecision::Unique(0)
         );
         let two = vec![

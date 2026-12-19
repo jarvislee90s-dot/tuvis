@@ -308,35 +308,70 @@ impl super::codex_native_queue_reader::reader_client::ReaderClient for BoundFixt
         use super::codex_native_queue_reader::protocol::{
             Nullable, ReadAppendEvidenceArgs, ReadMessagesArgs, ReaderArgs, VerifyWatermarkArgs,
         };
-        use super::codex_native_queue_reader::reader_client::{ReaderClientError, ReaderOperation, ReaderOutcome};
+        use super::codex_native_queue_reader::reader_client::{
+            ReaderClientError, ReaderOperation, ReaderOutcome,
+        };
         let args = match &call.operation {
             ReaderOperation::ResolveApprovedA(roots) => ReaderArgs::ResolveApprovedA(roots.clone()),
             ReaderOperation::VerifyBoundA(expected) => ReaderArgs::VerifyBoundA(expected.clone()),
-            ReaderOperation::ReadMessagesA { expected, limit } => ReaderArgs::ReadMessagesA(ReadMessagesArgs { expected: expected.clone(), limit: *limit }),
+            ReaderOperation::ReadMessagesA { expected, limit } => {
+                ReaderArgs::ReadMessagesA(ReadMessagesArgs {
+                    expected: expected.clone(),
+                    limit: *limit,
+                })
+            }
             ReaderOperation::ReadBusyA(expected) => ReaderArgs::ReadBusyA(expected.clone()),
-            ReaderOperation::CaptureWatermarkA(expected) => ReaderArgs::CaptureWatermarkA(expected.clone()),
-            ReaderOperation::VerifyWatermarkA { expected, watermark, .. } => ReaderArgs::VerifyWatermarkA(VerifyWatermarkArgs { expected: expected.clone(), watermark: watermark.clone() }),
-            ReaderOperation::ReadAppendEvidenceA { expected, watermark, stored_user_end } => ReaderArgs::ReadAppendEvidenceA(ReadAppendEvidenceArgs { expected: expected.clone(), watermark: watermark.clone(), stored_user_end: Nullable(*stored_user_end) }),
+            ReaderOperation::CaptureWatermarkA(expected) => {
+                ReaderArgs::CaptureWatermarkA(expected.clone())
+            }
+            ReaderOperation::VerifyWatermarkA {
+                expected,
+                watermark,
+                ..
+            } => ReaderArgs::VerifyWatermarkA(VerifyWatermarkArgs {
+                expected: expected.clone(),
+                watermark: watermark.clone(),
+            }),
+            ReaderOperation::ReadAppendEvidenceA {
+                expected,
+                watermark,
+                stored_user_end,
+            } => ReaderArgs::ReadAppendEvidenceA(ReadAppendEvidenceArgs {
+                expected: expected.clone(),
+                watermark: watermark.clone(),
+                stored_user_end: Nullable(*stored_user_end),
+            }),
         };
         struct Observer;
         impl identity::ReaderObserver for Observer {
-            fn reached(&mut self, _: identity::ReaderPoint) -> Result<(), super::codex_native_queue_reader::protocol::ReaderError> {
+            fn reached(
+                &mut self,
+                _: identity::ReaderPoint,
+            ) -> Result<(), super::codex_native_queue_reader::protocol::ReaderError> {
                 Ok(())
             }
         }
         let result = identity::execute_reader_operation(
-            identity::ReaderScope { thread_id: &call.thread_id },
+            identity::ReaderScope {
+                thread_id: &call.thread_id,
+            },
             &args,
             &mut Observer,
             &mut identity::ReaderDiagnostics::default(),
-        ).map_err(ReaderClientError::ReaderRejected)?;
-        Ok(ReaderOutcome { id: "fixture".into(), result })
+        )
+        .map_err(ReaderClientError::ReaderRejected)?;
+        Ok(ReaderOutcome {
+            id: "fixture".into(),
+            result,
+        })
     }
 }
 
 fn install_bound_fixture_reader() {
     use super::codex_native_queue_reader::protocol::{ReaderSuccess, Roots, RootsArgs};
-    use super::codex_native_queue_reader::reader_client::{ReaderCall, ReaderClient, ReaderOperation};
+    use super::codex_native_queue_reader::reader_client::{
+        ReaderCall, ReaderClient, ReaderOperation,
+    };
     let runtime = identity::established().expect("隔离定位器已建立");
     // 进程内包装层也需要**显式启动范围**（fail-closed）：由夹具从已建立的隔离
     // 定位器安装，不从请求帧反推。生产读者子进程仍只认私有 env 白名单。
@@ -348,13 +383,20 @@ fn install_bound_fixture_reader() {
     .expect("fixture startup scope must be well-formed");
     identity::install_test_startup_scope(Some(startup));
     let reader = Arc::new(BoundFixtureReader);
-    let call = ReaderCall::new(&runtime.locator.thread_id, ReaderOperation::ResolveApprovedA(RootsArgs {
-        roots: Roots {
-            data_root: runtime.locator.data_root.to_string_lossy().into_owned(),
-            codex_home: runtime.locator.codex_home.to_string_lossy().into_owned(),
-        },
-    }));
-    let ReaderSuccess::ResolveApprovedA(expected) = reader.run_once(&call).expect("真实 reader 解析隔离夹具") .result else {
+    let call = ReaderCall::new(
+        &runtime.locator.thread_id,
+        ReaderOperation::ResolveApprovedA(RootsArgs {
+            roots: Roots {
+                data_root: runtime.locator.data_root.to_string_lossy().into_owned(),
+                codex_home: runtime.locator.codex_home.to_string_lossy().into_owned(),
+            },
+        }),
+    );
+    let ReaderSuccess::ResolveApprovedA(expected) = reader
+        .run_once(&call)
+        .expect("真实 reader 解析隔离夹具")
+        .result
+    else {
         panic!("reader 未返回定位描述");
     };
     identity::install_test_reader_expected(Some(expected));
@@ -2561,7 +2603,10 @@ async fn codex_native_queue_admission_red_get_ipc_approved_key_differs_from_roll
     for (paused, expected) in [(&key, true), (&other, false)] {
         Connection::open(&f.path)
             .unwrap()
-            .execute("DELETE FROM codex_queue_pause WHERE thread_id=?1", [THREAD_A])
+            .execute(
+                "DELETE FROM codex_queue_pause WHERE thread_id=?1",
+                [THREAD_A],
+            )
             .unwrap();
         let store = DeviceStore::Owned(Arc::new(Mutex::new(Connection::open(&f.path).unwrap())));
         let mut st = state(&store, vec![session()]);
@@ -4481,7 +4526,6 @@ async fn codex_native_queue_admission_red_r4_6_post_seal_store_failure_503() {
     nq_zero_action_rows(&f);
 }
 
-
 /// P0-1 真子进程证据用的**静止 WAL** 临时夹具（主库头 2/2 + 零长 WAL + SHM 在场
 /// + journal 缺席）。资料全部来自隔离临时根，不触真实 `~/.codex`。
 ///
@@ -4521,8 +4565,15 @@ fn ordinary_static_wal_fixture_inner() -> StaticWalProbe {
         serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_A,"turn_id":"turn-a","item":{"id":"u1","type":"userMessage","content":[{"type":"text","text":"ORDINARY_SCOPE_SENTINEL"}]}}}),
         serde_json::json!({"ordinal":2,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_A,"turn_id":"turn-a","item":{"id":"a1","type":"agentMessage","text":"ORDINARY_SCOPE_REPLY"}}}),
     ];
-    let body: String = records.iter().map(|v| format!("{v}
-")).collect();
+    let body: String = records
+        .iter()
+        .map(|v| {
+            format!(
+                "{v}
+"
+            )
+        })
+        .collect();
     std::fs::write(&rollout, body).expect("写 rollout");
 
     // state：threads 索引。
@@ -4582,8 +4633,15 @@ fn ordinary_static_wal_fixture_inner() -> StaticWalProbe {
         serde_json::json!({"ordinal":0,"type":"session_meta","payload":{"id":thread_b,"cwd":"C:/synthetic","originator":"Codex Desktop"}}),
         serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":thread_b,"turn_id":"turn-b","item":{"id":"u2","type":"userMessage","content":[{"type":"text","text":"ORDINARY_SCOPE_SENTINEL_B"}]}}}),
     ];
-    let body_b: String = records_b.iter().map(|v| format!("{v}
-")).collect();
+    let body_b: String = records_b
+        .iter()
+        .map(|v| {
+            format!(
+                "{v}
+"
+            )
+        })
+        .collect();
     std::fs::write(&rollout_b, body_b).expect("写 rollout B");
     let state_b = Connection::open(&state_db).expect("state 库 B");
     state_b
@@ -4629,7 +4687,9 @@ fn ordinary_static_wal_fixture_inner() -> StaticWalProbe {
         let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
         let shm = std::path::PathBuf::from(format!("{}-shm", db.display()));
         assert!(
-            std::fs::metadata(&wal).map(|m| m.len() == 0).unwrap_or(false),
+            std::fs::metadata(&wal)
+                .map(|m| m.len() == 0)
+                .unwrap_or(false),
             "夹具必须形成零长 WAL: {}",
             wal.display()
         );
@@ -4648,4 +4708,3 @@ fn ordinary_static_wal_fixture_inner() -> StaticWalProbe {
         thread_b: "01a17628-1111-7def-8123-000000000002".to_string(),
     }
 }
-

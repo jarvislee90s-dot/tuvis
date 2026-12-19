@@ -29,14 +29,14 @@ compile_error!("native-queue-phase1-candidate 仅允许 debug 证据构建（rel
 /// 候选构建的 bundle identifier（与 scripts/tauri.candidate.conf.json 同源）。
 pub const CANDIDATE_IDENTIFIER: &str = "com.jarvis.tuvis.candidate";
 
-/// 与 Windows 专用 Tauri 配置及 `-Start` 启动器同源。
-
 /// 不可伪造的原生队列启动许可；只能由候选启动守卫成功或回环宿主测试入口签发。
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct NativeQueueStartupPermit {
     _private: (),
 }
 
+#[allow(dead_code)]
 impl NativeQueueStartupPermit {
     pub(crate) fn issue_from_guard() -> Self {
         Self { _private: () }
@@ -327,6 +327,10 @@ pub use windows_native_queue::{
     create_isolated_native_queue_e2e_run_root, ensure_isolated_native_queue_e2e_root,
 };
 
+/// 专用形态预留的监听句柄（供专用 listener 取走）。
+#[cfg(all(windows, debug_assertions))]
+#[allow(dead_code, unused_imports)]
+pub(crate) use windows_codex_native_dev::take_reserved_listener as take_windows_codex_native_dev_listener;
 /// **Windows Codex Native Dev 专用形态**（M2 Task 5）的启动守卫与产物。
 ///
 /// 与 M1 的 `verify_windows_native_queue_startup` **完全独立**：不同 identifier、
@@ -347,10 +351,6 @@ pub(crate) use windows_codex_native_dev::ScopedDevPreflightFacts;
 #[cfg(all(windows, debug_assertions))]
 #[allow(dead_code, unused_imports)]
 pub(crate) use windows_codex_native_dev::WindowsCodexNativeDevStartup;
-/// 专用形态预留的监听句柄（供专用 listener 取走）。
-#[cfg(all(windows, debug_assertions))]
-#[allow(dead_code, unused_imports)]
-pub(crate) use windows_codex_native_dev::take_reserved_listener as take_windows_codex_native_dev_listener;
 
 #[cfg(windows)]
 mod windows_candidate_common {
@@ -868,10 +868,12 @@ mod windows_native_queue {
     ///
     /// 与 UIA E2E 根规则相同，另拒绝落在 UIA 候选根形状内的路径；不要求候选
     /// 归属标记（测试宿主不接管产品候选数据根）。
-    pub fn ensure_isolated_native_queue_e2e_root(        root: &Path,
+    pub fn ensure_isolated_native_queue_e2e_root(
+        root: &Path,
         daily_home: Option<PathBuf>,
     ) -> Result<PathBuf, &'static str> {
-        let root = super::windows_candidate_common::ensure_isolated_e2e_root_with(root, daily_home, true)?;
+        let root =
+            super::windows_candidate_common::ensure_isolated_e2e_root_with(root, daily_home, true)?;
         if root
             .components()
             .any(|c| c.as_os_str() == "win-native-queue-artifacts")
@@ -1390,7 +1392,10 @@ mod windows_codex_native_dev {
     /// `TUVIS_CODEX_NATIVE_QUEUE_SEND`/`_THREAD`，专用形态**不允许**（A 来自
     /// profile 文件，不来自环境）；反过来 M1 **不允许** `TUVIS_HOME` 之外的专用
     /// 变量名，专用形态只允许 `TUVIS_HOME`。
-    fn env_verdict(entries: &[(String, String)], require_candidate: bool) -> Result<(), &'static str> {
+    fn env_verdict(
+        entries: &[(String, String)],
+        require_candidate: bool,
+    ) -> Result<(), &'static str> {
         for (name, _) in entries {
             // 其它候选的开关/端口/作用域变量在场 = 形态互斥冲突，整链零启动。
             if name.starts_with("TUVIS_CODEX_UIA_")
@@ -1434,7 +1439,11 @@ mod windows_codex_native_dev {
     /// `candidate_env` 为真（父进程带了候选环境变量）但 identifier 不对 ⇒ 误配，
     /// **不是**「没有请求专用」——fail-closed。
     fn build_identity(id: &str, debug: bool, candidate_env: bool) -> Result<bool, &'static str> {
-        match (id == WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER, debug, candidate_env) {
+        match (
+            id == WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
+            debug,
+            candidate_env,
+        ) {
             (true, true, _) => Ok(true),
             (true, false, _) => Err("windows_codex_native_dev_requires_debug"),
             (false, _, true) => Err("windows_codex_native_dev_wrong_identifier"),
@@ -1713,8 +1722,7 @@ mod windows_codex_native_dev {
         }
         env_verdict(&entries, true)?;
         let home = daily_home().ok_or("windows_codex_native_dev_daily_home_unknown")?;
-        let root = std::env::var_os("TUVIS_HOME")
-            .ok_or("windows_codex_native_dev_missing_root")?;
+        let root = std::env::var_os("TUVIS_HOME").ok_or("windows_codex_native_dev_missing_root")?;
         // 独占 lease：防双开（两个专用实例不得共用同一端口与同一根）。
         let lease = WindowsUiaLease::acquire_with_codes(
             INSTANCE_MUTEX,
@@ -1811,7 +1819,10 @@ mod windows_codex_native_dev {
         fn dedicated_build_identity_fails_closed_without_affecting_plain_launches() {
             let normal_id = "com.jarvis.tuvis";
             assert_eq!(build_identity(normal_id, true, false), Ok(false));
-            assert_eq!(build_identity(normal_id, true, true), Err("windows_codex_native_dev_wrong_identifier"));
+            assert_eq!(
+                build_identity(normal_id, true, true),
+                Err("windows_codex_native_dev_wrong_identifier")
+            );
             assert_eq!(
                 build_identity(WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER, false, false),
                 Err("windows_codex_native_dev_requires_debug")
@@ -1824,7 +1835,10 @@ mod windows_codex_native_dev {
 
         #[test]
         fn dedicated_env_whitelist_rejects_other_candidate_and_probe_switches() {
-            let ok = entries(&[("TUVIS_HOME", r"C:\Users\dev\AppData\Local\Tuvis\CodexNativeDev\runtime")]);
+            let ok = entries(&[(
+                "TUVIS_HOME",
+                r"C:\Users\dev\AppData\Local\Tuvis\CodexNativeDev\runtime",
+            )]);
             assert_eq!(env_verdict(&ok, true), Ok(()));
 
             for name in [
@@ -1868,10 +1882,7 @@ mod windows_codex_native_dev {
             let base = std::env::temp_dir().join(format!("tuvis-dev-guard-{}", std::process::id()));
             let daily = base.join("daily");
             fs::create_dir_all(daily.join(".tuvis")).unwrap();
-            let root = base
-                .join("Tuvis")
-                .join("CodexNativeDev")
-                .join("runtime");
+            let root = base.join("Tuvis").join("CodexNativeDev").join("runtime");
             fs::create_dir_all(&root).unwrap();
             // 归属标记缺失 ⇒ 拒绝。
             assert!(verify_dev_root(&root, &daily).is_err());
@@ -1890,7 +1901,11 @@ mod windows_codex_native_dev {
             fs::write(root.join(OWNER_MARKER), WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER).unwrap();
             let other = base.join("other").join("runtime");
             fs::create_dir_all(&other).unwrap();
-            fs::write(other.join(OWNER_MARKER), WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER).unwrap();
+            fs::write(
+                other.join(OWNER_MARKER),
+                WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
+            )
+            .unwrap();
             assert_eq!(
                 verify_dev_root(&other, &daily),
                 Err("windows_codex_native_dev_unsafe_root")

@@ -223,6 +223,7 @@ pub fn display_origin(
 pub const COOKIE_NAME: &str = "mam_device";
 
 /// Cookie 的作用域不包含端口。候选与日用实例禁止读写对方的凭据名。
+#[allow(dead_code)]
 const WINDOWS_UIA_COOKIE_NAME: &str = "mam_uia_candidate_device";
 
 pub(crate) fn device_cookie_name() -> &'static str {
@@ -263,6 +264,7 @@ pub fn extract_device(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// 一次 gate 存储检查的结论（复审 P0「入口绑库」）。
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum GateStoreOutcome {
     Ok,
     /// 设备行不存在 / 已吊销 / 超过 TTL。
@@ -359,6 +361,7 @@ pub(crate) fn native_queue_preflight(state: &Arc<RemoteState>) -> Option<Respons
         feature = "windows-codex-dev-scope"
     )
 )))]
+#[allow(dead_code)]
 pub(crate) fn native_queue_preflight(_state: &Arc<RemoteState>) -> Option<Response> {
     None
 }
@@ -519,18 +522,19 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     let defer_touch = false;
     // 三态判定（503 统一）：Ok(true)=有效且续期、Ok(false)=确定撤权/无行 → 403、
     // Err(_)=SQLite 锁忙/查询失败 → 503 OC_READ_BUSY，**绝不折成 403**。
-    let checked = state.store.with(
-        |c| match crate::remote::pairing::device_valid_checked(c, &device, now) {
-            Ok(true) => {
-                if approved && !defer_touch && !read_only_status {
-                    crate::remote::pairing::touch_device(c, &device, now);
+    let checked =
+        state.store.with(
+            |c| match crate::remote::pairing::device_valid_checked(c, &device, now) {
+                Ok(true) => {
+                    if approved && !defer_touch && !read_only_status {
+                        crate::remote::pairing::touch_device(c, &device, now);
+                    }
+                    Ok(true)
                 }
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(error) => Err(error),
-        },
-    );
+                Ok(false) => Ok(false),
+                Err(error) => Err(error),
+            },
+        );
     match checked {
         Ok(true) => {
             #[cfg(windows)]
@@ -639,7 +643,10 @@ fn pending_approval_for(path: &str, native_queue_candidate: bool) -> Response {
             crate::remote::codex_native_queue::HOST_ID,
         )
     } else {
-        ("nq_device_pending_approval", "windows-native-queue-candidate")
+        (
+            "nq_device_pending_approval",
+            "windows-native-queue-candidate",
+        )
     };
     #[cfg(not(all(
         windows,
@@ -653,7 +660,10 @@ fn pending_approval_for(path: &str, native_queue_candidate: bool) -> Response {
     )))]
     let (error, host_id) = {
         let _ = native_queue_candidate;
-        ("nq_device_pending_approval", "windows-native-queue-candidate")
+        (
+            "nq_device_pending_approval",
+            "windows-native-queue-candidate",
+        )
     };
     let mut response = super::api::json_no_store(
         axum::http::StatusCode::FORBIDDEN,

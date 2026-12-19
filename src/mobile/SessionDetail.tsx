@@ -3882,9 +3882,7 @@ function SessionDetailContent({
             return (
               <div data-testid="codex-windows-text-state" className="text-xs text-[var(--mut)]">
                 {prefCopy && <p data-testid="codex-windows-text-preference-on">{prefCopy}</p>}
-                {envCopy && (
-                  <p data-testid="codex-windows-text-environment-inactive">{envCopy}</p>
-                )}
+                {envCopy && <p data-testid="codex-windows-text-environment-inactive">{envCopy}</p>}
                 {presCopy && <p data-testid="codex-windows-text-presentation">{presCopy}</p>}
                 {reasonCopy && <p data-testid="codex-windows-text-reason">{reasonCopy}</p>}
                 {diagCopy && <p data-testid="codex-windows-text-diagnostic">{diagCopy}</p>}
@@ -4769,129 +4767,124 @@ function SessionDetailContent({
           </button>
         </div>
       )}
-      {!nativeConversation &&
-        !codexProjectionBody &&
-        messages !== null &&
-        messages.length > 0 && (
-          <ul className="space-y-2 pb-4">
-            {messages.map((m, index) => {
-              const stableKey = messageKeys[index] ?? `seq:${m.seq}`;
-              const collapsed = isCollapsed(m, stableKey);
-              const toggleable = isToggleable(m);
-              const isUser = m.kind === "user";
-              const msgBookmark = bookmarkByAnchor.get(messageAnchor(m));
-              const renderMedia = (item: DshMediaReference) => (
-                <DshInlineMedia
-                  key={JSON.stringify([session.dshInstanceId, session.id, item.refId])}
-                  media={item}
-                  instanceId={session.dshInstanceId}
-                  sessionId={session.id}
-                  onOpen={() => openDshMedia(item)}
-                />
-              );
-              const dshMedia = session.agentType === "dsh" ? (m.media ?? []) : [];
-              // 交付件是阅读入口，不属于可折叠的工具参数或执行过程。
-              const isDelivery = (item: DshMediaReference) =>
-                toggleable &&
-                m.kind === "tool-call" &&
-                m.toolName === "present" &&
-                item.kind === "file";
-              const deliveries = dshMedia.filter(isDelivery);
-              const inlineMedia = dshMedia.filter((item) => !isDelivery(item));
-              const mediaByRef = new Map(inlineMedia.map((media) => [media.refId, media]));
-              const body = !inlineMedia.length ? (
-                renderGenericBody(m, stableKey)
-              ) : m.blocks?.length ? (
-                <div>
-                  {m.blocks.map((block, index) => {
-                    if (block.kind === "text")
-                      return (
-                        <div key={index} className="whitespace-pre-wrap">
-                          {renderLinkifiedText(block.text)}
-                        </div>
-                      );
-                    if (block.kind !== "media") return null;
-                    const item = mediaByRef.get(block.refId);
-                    return item ? renderMedia(item) : null;
-                  })}
-                </div>
-              ) : (
-                <>
-                  {renderGenericBody(m, stableKey)}
-                  {inlineMedia.map(renderMedia)}
-                </>
-              );
-              return (
-                <li
-                  key={stableKey}
-                  data-message-id={stableKey}
-                  data-testid={`msg-${m.seq}`}
-                  data-kind={m.kind}
-                  data-seq={m.seq}
+      {!nativeConversation && !codexProjectionBody && messages !== null && messages.length > 0 && (
+        <ul className="space-y-2 pb-4">
+          {messages.map((m, index) => {
+            const stableKey = messageKeys[index] ?? `seq:${m.seq}`;
+            const collapsed = isCollapsed(m, stableKey);
+            const toggleable = isToggleable(m);
+            const isUser = m.kind === "user";
+            const msgBookmark = bookmarkByAnchor.get(messageAnchor(m));
+            const renderMedia = (item: DshMediaReference) => (
+              <DshInlineMedia
+                key={JSON.stringify([session.dshInstanceId, session.id, item.refId])}
+                media={item}
+                instanceId={session.dshInstanceId}
+                sessionId={session.id}
+                onOpen={() => openDshMedia(item)}
+              />
+            );
+            const dshMedia = session.agentType === "dsh" ? (m.media ?? []) : [];
+            // 交付件是阅读入口，不属于可折叠的工具参数或执行过程。
+            const isDelivery = (item: DshMediaReference) =>
+              toggleable &&
+              m.kind === "tool-call" &&
+              m.toolName === "present" &&
+              item.kind === "file";
+            const deliveries = dshMedia.filter(isDelivery);
+            const inlineMedia = dshMedia.filter((item) => !isDelivery(item));
+            const mediaByRef = new Map(inlineMedia.map((media) => [media.refId, media]));
+            const body = !inlineMedia.length ? (
+              renderGenericBody(m, stableKey)
+            ) : m.blocks?.length ? (
+              <div>
+                {m.blocks.map((block, index) => {
+                  if (block.kind === "text")
+                    return (
+                      <div key={index} className="whitespace-pre-wrap">
+                        {renderLinkifiedText(block.text)}
+                      </div>
+                    );
+                  if (block.kind !== "media") return null;
+                  const item = mediaByRef.get(block.refId);
+                  return item ? renderMedia(item) : null;
+                })}
+              </div>
+            ) : (
+              <>
+                {renderGenericBody(m, stableKey)}
+                {inlineMedia.map(renderMedia)}
+              </>
+            );
+            return (
+              <li
+                key={stableKey}
+                data-message-id={stableKey}
+                data-testid={`msg-${m.seq}`}
+                data-kind={m.kind}
+                data-seq={m.seq}
+                className={
+                  isUser ? "relative flex flex-col items-end" : "relative flex flex-col items-start"
+                }
+              >
+                {/* 书签角标（M3+）：该消息命中书签时在气泡左上显示色点 */}
+                {msgBookmark && (
+                  <span
+                    data-testid={`msg-bookmark-${m.seq}`}
+                    title={i18n.t("mobile.detail.bookmarkTitle", {
+                      preview: msgBookmark.preview,
+                    })}
+                    className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--pg)]"
+                    style={{ backgroundColor: msgBookmark.color }}
+                  />
+                )}
+                <div
                   className={
                     isUser
-                      ? "relative flex flex-col items-end"
-                      : "relative flex flex-col items-start"
+                      ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
+                      : "w-full"
                   }
                 >
-                  {/* 书签角标（M3+）：该消息命中书签时在气泡左上显示色点 */}
-                  {msgBookmark && (
-                    <span
-                      data-testid={`msg-bookmark-${m.seq}`}
-                      title={i18n.t("mobile.detail.bookmarkTitle", {
-                        preview: msgBookmark.preview,
-                      })}
-                      className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--pg)]"
-                      style={{ backgroundColor: msgBookmark.color }}
-                    />
+                  {toggleable ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`msg-${m.seq}-toggle`}
+                        aria-expanded={!collapsed}
+                        onClick={() => toggleCollapsed(m, stableKey)}
+                        className="fold-row-minimal"
+                      >
+                        {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                        <span className="truncate">{collapsedLabel(m)}</span>
+                      </button>
+                      {!collapsed && (
+                        <div className="fold-body-minimal" data-msg-body={m.seq}>
+                          {body}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    body
                   )}
+                  {deliveries.map(renderMedia)}
+                </div>
+                {isUser && m.content !== "" && (
                   <div
-                    className={
-                      isUser
-                        ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
-                        : "w-full"
-                    }
+                    data-testid={`user-message-copy-${m.seq}`}
+                    className="mt-1 flex w-full justify-end"
                   >
-                    {toggleable ? (
-                      <>
-                        <button
-                          type="button"
-                          data-testid={`msg-${m.seq}-toggle`}
-                          aria-expanded={!collapsed}
-                          onClick={() => toggleCollapsed(m, stableKey)}
-                          className="fold-row-minimal"
-                        >
-                          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                          <span className="truncate">{collapsedLabel(m)}</span>
-                        </button>
-                        {!collapsed && (
-                          <div className="fold-body-minimal" data-msg-body={m.seq}>
-                            {body}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      body
-                    )}
-                    {deliveries.map(renderMedia)}
+                    <CopyButton
+                      text={m.content}
+                      label={i18n.t("mobile.msgRender.copy")}
+                      variant="ghost"
+                    />
                   </div>
-                  {isUser && m.content !== "" && (
-                    <div
-                      data-testid={`user-message-copy-${m.seq}`}
-                      className="mt-1 flex w-full justify-end"
-                    >
-                      <CopyButton
-                        text={m.content}
-                        label={i18n.t("mobile.msgRender.copy")}
-                        variant="ghost"
-                      />
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </>
   );
 

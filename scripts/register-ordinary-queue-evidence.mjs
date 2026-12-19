@@ -109,7 +109,7 @@ export function parseReportJson(raw) {
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    throw new Error(`report_invalid_json:${error.message}`);
+    throw new Error(`report_invalid_json:${error.message}`, { cause: error });
   }
   // 规范 JSON 规则同样适用于整个报告（拒绝浮点/ null 值）。
   encode(parsed);
@@ -390,7 +390,7 @@ function acquireStoreLock(dir) {
         throw error;
       }
       if (Date.now() > deadline) {
-        throw new Error("evidence_store_locked");
+        throw new Error("evidence_store_locked", { cause: error });
       }
       sleepFor(STORE_LOCK_RETRY_MS);
     }

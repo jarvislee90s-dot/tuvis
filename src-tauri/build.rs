@@ -120,6 +120,7 @@ fn write_proof(path: &std::path::Path, identifier: Option<&str>) {
     let source = format!(
         "// 由 build.rs 生成，勿手改。\n\
          // 本构建是否为受控 Windows 候选：`Some(identifier)` = 是，`None` = 否。\n\
+         #[allow(dead_code)]\n\
          pub(crate) const CANDIDATE_ASSET_PROTOCOL_PROOF: Option<&str> = {value};\n"
     );
     std::fs::write(path, source).expect("write candidate asset protocol proof");

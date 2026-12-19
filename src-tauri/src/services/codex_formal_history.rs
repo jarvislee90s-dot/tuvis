@@ -1,4 +1,5 @@
 //! Codex rollout 正式历史与回合状态只读原语（供原生队列对账、身份绑定与持久化水位使用）。
+#![allow(dead_code)]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentRole {
@@ -764,12 +765,7 @@ fn capture_rollout(
     capture_rollout_with(path, baseline, StampPolicy::FormalContentOnly)
 }
 
-type ParsedRecords = (
-    String,
-    Vec<ExactUserRecord>,
-    usize,
-    u64,
-);
+type ParsedRecords = (String, Vec<ExactUserRecord>, usize, u64);
 
 fn parse_complete_records(
     bytes: &[u8],
@@ -843,12 +839,7 @@ fn parse_complete_records(
     if !checked_baseline {
         return Err(());
     }
-    Ok((
-        session_meta_id.ok_or(())?,
-        exact_users,
-        end,
-        count,
-    ))
+    Ok((session_meta_id.ok_or(())?, exact_users, end, count))
 }
 
 fn record_role(kind: &str, payload: &serde_json::Value) -> Result<Option<ContentRole>, ()> {
@@ -1020,7 +1011,8 @@ pub(crate) fn read_exact_formal_snapshot_at(
 }
 
 #[cfg(all(test, windows))]
-static PARENT_SNAPSHOT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PARENT_SNAPSHOT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 #[cfg(all(test, windows))]
 static PARENT_BUSY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1806,7 +1798,6 @@ pub(crate) fn latest_turn_running_bound(
     latest_turn_running_in(state_db, thread_id)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2428,9 +2419,8 @@ mod tests {
         );
         std::fs::write(&path, &appended).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
-        let result =
-            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64)
-                .expect("冻结前缀中的历史超长行不应阻塞追加段对账");
+        let result = read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64)
+            .expect("冻结前缀中的历史超长行不应阻塞追加段对账");
         assert_eq!(result.events.len(), 4);
     }
 }

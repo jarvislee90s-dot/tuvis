@@ -119,7 +119,8 @@ fn stat_file(file: &File) -> io::Result<(FileId, u64, Option<u64>, PathBuf)> {
     let birthtime_ns = if st.st_birthtime >= 0 {
         let sec = st.st_birthtime as u64;
         let nsec = st.st_birthtime_nsec.max(0) as u64;
-        sec.checked_mul(1_000_000_000).and_then(|s| s.checked_add(nsec))
+        sec.checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add(nsec))
     } else {
         None
     };
@@ -131,7 +132,12 @@ fn stat_file(file: &File) -> io::Result<(FileId, u64, Option<u64>, PathBuf)> {
 pub(crate) fn pin_existing(path: &Path) -> io::Result<PinnedFile> {
     reject_symlink_components(path)?;
     let cp = c_path(path)?;
-    let fd = unsafe { libc::open(cp.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            cp.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -357,8 +363,12 @@ pub(crate) fn open_readonly_guarded_existing(
                 AbsenceProbe::Present => return Err("journal_present".to_string()),
                 AbsenceProbe::Unproven(_) => return Err("journal_unproven".to_string()),
             };
-            let proof =
-                GuardProof::try_arm(main, SidecarBaseline::Absent, SidecarBaseline::Absent, journal)?;
+            let proof = GuardProof::try_arm(
+                main,
+                SidecarBaseline::Absent,
+                SidecarBaseline::Absent,
+                journal,
+            )?;
             let conn = proof
                 .open_readonly(main_path)
                 .map_err(|_| "open_readonly".to_string())?;
@@ -414,7 +424,9 @@ mod tests {
             .unwrap();
         }
         let (conn, proof) = open_readonly_guarded_existing(&db_path).unwrap();
-        let v: String = conn.query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+        let v: String = conn
+            .query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v, "ok");
         drop(conn);
         proof.release();

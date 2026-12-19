@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::protocol::{
-    is_lower_uuid, validate_posix_directory_path, ReaderError, ReaderErrorCode, ReaderStage,
-    Roots, RESERVED_ARG,
+    is_lower_uuid, validate_posix_directory_path, ReaderError, ReaderErrorCode, ReaderStage, Roots,
+    RESERVED_ARG,
 };
 
 const WAIT_SLICE_MS: u32 = 15;
@@ -69,10 +69,7 @@ impl StartupScope {
         vec![
             (APPROVED_THREAD_ENV.to_string(), self.thread_id.clone()),
             (APPROVED_DATA_ROOT_ENV.to_string(), self.data_root.clone()),
-            (
-                APPROVED_CODEX_HOME_ENV.to_string(),
-                self.codex_home.clone(),
-            ),
+            (APPROVED_CODEX_HOME_ENV.to_string(), self.codex_home.clone()),
         ]
     }
 }
@@ -151,7 +148,12 @@ impl PinnedExecutable {
 /// 固定并校验可执行文件，拒绝符号链接与目录。
 pub(crate) fn pin_executable(path: &Path) -> Result<PinnedExecutable, SpawnFailure> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| SpawnFailure::Executable)?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(SpawnFailure::Executable);
     }
@@ -282,8 +284,11 @@ fn make_pipe_cloexec() -> Result<(OwnedFd, OwnedFd), SpawnFailure> {
 
 fn verify_child_image(pid: libc::pid_t, expected: &PinnedExecutable) -> Result<(), SpawnFailure> {
     extern "C" {
-        fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32)
-            -> libc::c_int;
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
     }
     let mut buf = vec![0_u8; PROC_PIDPATHINFO_MAXSIZE];
     let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -344,8 +349,14 @@ pub(crate) fn spawn_reader_in_job(
         ready_write_for_child = Some(ready_w.as_raw_fd());
         resume_read_for_child = Some(resume_r.as_raw_fd());
         // 测试构建用环境变量告知子进程继承的 fd 号（实际 dup 到固定 fd）
-        cmd.env("TUVIS_NQ_READER_V1_READY_FD", ready_w.as_raw_fd().to_string());
-        cmd.env("TUVIS_NQ_READER_V1_RESUME_FD", resume_r.as_raw_fd().to_string());
+        cmd.env(
+            "TUVIS_NQ_READER_V1_READY_FD",
+            ready_w.as_raw_fd().to_string(),
+        );
+        cmd.env(
+            "TUVIS_NQ_READER_V1_RESUME_FD",
+            resume_r.as_raw_fd().to_string(),
+        );
     }
 
     unsafe {
@@ -456,10 +467,16 @@ impl ReaderProcess {
 
     /// 非阻塞/有界等待子进程退出。
     pub(crate) fn wait(&self, milliseconds: u32) -> io::Result<bool> {
-        if self.exit_status.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self
+            .exit_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return Ok(true);
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds));
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds));
         loop {
             let mut status = 0_i32;
             let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
@@ -510,7 +527,11 @@ impl ReaderProcess {
 
 impl Drop for ReaderProcess {
     fn drop(&mut self) {
-        let exited = self.exit_status.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let exited = self
+            .exit_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         if !exited {
             self.job.terminate();
             let mut status = 0_i32;
@@ -538,13 +559,7 @@ impl Drop for ReaderProcess {
 pub(crate) fn write_all_fd(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     let mut offset = 0_usize;
     while offset < bytes.len() {
-        let n = unsafe {
-            libc::write(
-                fd,
-                bytes[offset..].as_ptr().cast(),
-                bytes.len() - offset,
-            )
-        };
+        let n = unsafe { libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -664,7 +679,10 @@ mod tests {
     fn startup_scope_validates_and_preserves_case() {
         let id = "01234567-89ab-cdef-0123-456789abcdef";
         let scope = StartupScope::new(id, "/Users/Alice/Data", "/Users/Alice/.codex/").unwrap();
-        assert_eq!(normalize_scope_path_text("/Users/Alice/.codex/"), "/Users/Alice/.codex");
+        assert_eq!(
+            normalize_scope_path_text("/Users/Alice/.codex/"),
+            "/Users/Alice/.codex"
+        );
         assert_eq!(normalize_scope_path_text("/"), "/");
         assert_ne!(
             normalize_scope_path_text("/Users/Alice/.codex"),

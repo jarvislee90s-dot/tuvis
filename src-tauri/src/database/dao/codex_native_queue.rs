@@ -1846,7 +1846,9 @@ mod task2_completion_cas_direct_tests {
     }
 
     fn observed_row(conn: &Connection) -> NativeQueueActionFacts {
-        read_native_queue_action_conn(conn, ACTION).unwrap().unwrap()
+        read_native_queue_action_conn(conn, ACTION)
+            .unwrap()
+            .unwrap()
     }
 
     fn outstanding(conn: &Connection) -> i64 {
@@ -1903,12 +1905,7 @@ mod task2_completion_cas_direct_tests {
             ACTION,
             NativeQueuePhase::ObservedInThread,
             NativeQueuePhase::RepliedCompleted,
-            &evidence(
-                Some(USER_END),
-                Some(TURN),
-                Some(PREFIX_DIGEST),
-                Some(c),
-            ),
+            &evidence(Some(USER_END), Some(TURN), Some(PREFIX_DIGEST), Some(c)),
             now,
         )
         .unwrap()
@@ -2318,7 +2315,10 @@ mod task2_completion_cas_direct_tests {
         )
         .unwrap();
         assert!(changed, "水位边界之上 1 字节必须按契约允许结案");
-        assert_eq!(observed_row(&conn).phase, NativeQueuePhase::RepliedCompleted);
+        assert_eq!(
+            observed_row(&conn).phase,
+            NativeQueuePhase::RepliedCompleted
+        );
         assert_eq!(outstanding(&conn), 0);
     }
 
@@ -2472,8 +2472,7 @@ mod task2_completion_cas_direct_tests {
     const FREEZE_ACTION: &str = "nq-t2-cancel-action";
     const FREEZE_DEVICE: &str = "nq-t2-cancel-device";
     const FREEZE_THREAD: &str = "01a17628-1111-7def-8123-0000000000c2";
-    const FREEZE_DIGEST: &str =
-        "6a09e667f3bcc909bb2fd4c1e0e6b7f5d1f2e3a4b5c6d7e8f9a0b1c2d3e4f5a6";
+    const FREEZE_DIGEST: &str = "6a09e667f3bcc909bb2fd4c1e0e6b7f5d1f2e3a4b5c6d7e8f9a0b1c2d3e4f5a6";
     const FREEZE_GENERATION: &str =
         "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0:4242:638000000000000000";
     const FREEZE_PACKAGE: &str = "0.174.0-alpha.17";

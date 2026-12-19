@@ -2950,7 +2950,9 @@ fn open_scoped_dev_store(
         .map_err(|error| format!("codex_native_dev_store_schema_failed:{error}"))?;
     crate::database::migration::migrate(&conn)
         .map_err(|error| format!("codex_native_dev_store_migrate_failed:{error}"))?;
-    Ok(super::pairing::DeviceStore::Owned(Arc::new(Mutex::new(conn))))
+    Ok(super::pairing::DeviceStore::Owned(Arc::new(Mutex::new(
+        conn,
+    ))))
 }
 
 /// 专用库的**只读**身份与根绑定预检（缺口 5 的第一阶段）。
@@ -3086,9 +3088,7 @@ fn scoped_dev_remote_state(
             scanned_at: std::time::Instant::now(),
             relay_observations: Vec::new(),
         }),
-        confirm_source: Box::new(|_, _, _| {
-            Err("codex_native_dev_confirm_source_disabled".into())
-        }),
+        confirm_source: Box::new(|_, _, _| Err("codex_native_dev_confirm_source_disabled".into())),
         pairing_counter: Box::new(|| Vec::new()),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),
@@ -3215,10 +3215,7 @@ fn scoped_dev_canonicalize_identity(
         test
     )
 ))]
-fn scoped_dev_extract_device(
-    headers: &axum::http::HeaderMap,
-    cookie_name: &str,
-) -> Option<String> {
+fn scoped_dev_extract_device(headers: &axum::http::HeaderMap, cookie_name: &str) -> Option<String> {
     use axum::http::header;
     let prefix = format!("{cookie_name}=");
     let raw = headers
@@ -3366,7 +3363,10 @@ async fn scoped_dev_pair_status(
         );
     };
     let now = chrono::Utc::now().timestamp_millis();
-    if !state.store.with(|conn| super::pairing::device_valid(conn, &device, now)) {
+    if !state
+        .store
+        .with(|conn| super::pairing::device_valid(conn, &device, now))
+    {
         return api::json_no_store(
             axum::http::StatusCode::FORBIDDEN,
             serde_json::json!({ "error": "pairing_invalid" }),
@@ -3688,23 +3688,30 @@ impl ScopedDevServices {
                 "/session-messages",
                 axum::routing::get(scoped_dev_session_messages),
             )
-            .route("/session-send-info", axum::routing::get(api::session_send_info))
+            .route(
+                "/session-send-info",
+                axum::routing::get(api::session_send_info),
+            )
             .route("/session-send", axum::routing::post(api::session_send))
-            .route("/codex/thread", axum::routing::get(super::codex_ipc::thread_state))
+            .route(
+                "/codex/thread",
+                axum::routing::get(super::codex_ipc::thread_state),
+            )
             .route(
                 "/codex/thread/events",
                 axum::routing::get(super::codex_ipc::thread_events),
             )
-            .route("/codex/action", axum::routing::get(super::codex_ipc::action_status))
+            .route(
+                "/codex/action",
+                axum::routing::get(super::codex_ipc::action_status),
+            )
             // 内层 fallback：未知 API 路径结构性关闭（**不**裸奔 200）。
             .fallback(scoped_dev_closed)
             .layer(axum::middleware::from_fn_with_state(
                 self.state.clone(),
                 scoped_dev_gate,
             ))
-            .layer(axum::middleware::from_fn(
-                scoped_dev_cookie_name_rewrite,
-            ))
+            .layer(axum::middleware::from_fn(scoped_dev_cookie_name_rewrite))
             .layer(axum::Extension(scope))
             .with_state(self.state.clone());
         let _ = dev::DEV_ALLOWED_API_ROUTES;
@@ -3793,10 +3800,8 @@ impl ScopedDevServices {
         // 而 policy 的 `approved_thread_id` 由 `ScopedDevStartupPermit` 复核过）。
         *WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((
-            self.approved_thread_id.clone(),
-            self.scope_id.clone(),
-        ));
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((self.approved_thread_id.clone(), self.scope_id.clone()));
         log::info!("CODEX_NATIVE_DEV_LISTENING:{bound}");
         Ok(())
     }
@@ -3818,7 +3823,8 @@ impl ScopedDevServices {
         test
     )
 ))]
-static WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT: Mutex<Option<(String, String)>> = Mutex::new(None);
+static WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT: Mutex<Option<(String, String)>> =
+    Mutex::new(None);
 
 /// 读取本次专用启动的批准事实（批准 A + scope id）。未就绪 = `None`。
 #[cfg(all(
@@ -3969,20 +3975,15 @@ pub(crate) fn assemble_scoped_dev_services(
     policy: &super::windows_codex_dev_runtime::ScopedDevPolicy,
     a_locator: Arc<crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator>,
     listener: std::net::TcpListener,
-) -> Result<
-    std::sync::Arc<dyn super::windows_codex_dev_runtime::ScopedDevRuntimeServices>,
-    String,
-> {
+) -> Result<std::sync::Arc<dyn super::windows_codex_dev_runtime::ScopedDevRuntimeServices>, String>
+{
     // 统一使用**规范根**：`conn_store_bound_to_root` 的生产分支要求 `PRAGMA
     // database_list` 的 main 库规范化后逐字等于 `<root>\.tuvis\tuvis.db`，
     // 未规范化的守卫文本会因 `\\?\` 前缀差异误拒。
     let canonical_root = std::fs::canonicalize(policy.runtime_root())
         .map_err(|error| format!("codex_native_dev_store_root_canonicalize_failed:{error}"))?;
-    let store = open_scoped_dev_store(
-        policy.db_path(),
-        &canonical_root,
-        policy.db_file_identity(),
-    )?;
+    let store =
+        open_scoped_dev_store(policy.db_path(), &canonical_root, policy.db_file_identity())?;
     // 专用形态**不借** M1 的 `approved_device_for_store`（它读 M1 批准文件且受
     // `candidate_enabled()` 门控）：批准设备来自**守卫 permit 的绑定事实**，并在
     // 装配阶段用实际打开的专用库再核一次「设备行有效 + 库绑定本根」。两者任一
@@ -3996,10 +3997,7 @@ pub(crate) fn assemble_scoped_dev_services(
         })
         .then(|| policy.approved_device_id().to_owned());
     let approved_thread_id = policy.approved_thread_id().to_owned();
-    let scope_id = format!(
-        "codex-native-dev:{}",
-        policy.approved_thread_id()
-    );
+    let scope_id = format!("codex-native-dev:{}", policy.approved_thread_id());
     let state = scoped_dev_remote_state(
         store.clone(),
         a_locator,
@@ -8414,7 +8412,9 @@ pub(crate) mod tests {
                     crate::remote::pin::PinRateLimiter::global(),
                 ),
                 pin_source: Box::new(move || pin_owned.clone()),
-                now_source: std::sync::Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
+                now_source: std::sync::Arc::new(move || {
+                    now.load(std::sync::atomic::Ordering::SeqCst)
+                }),
                 via_hosts_source: via_source,
                 rate_bucket_channels_source: rate_channels,
                 home_source: Box::new(|| None),
@@ -9667,7 +9667,9 @@ pub(crate) mod tests {
                         crate::remote::pin::PinRateLimiter::global(),
                     ),
                     pin_source: Box::new(move || slot.lock().unwrap().clone()),
-                    now_source: std::sync::Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
+                    now_source: std::sync::Arc::new(move || {
+                        now.load(std::sync::atomic::Ordering::SeqCst)
+                    }),
                     via_hosts_source: Box::new(|| None),
                     rate_bucket_channels_source: Box::new(Vec::new),
                     home_source: Box::new(|| None),
@@ -43527,7 +43529,6 @@ mod nq_task1_listener_tests {
             "普通监听仍必须在绑定端口前拒绝 NQ"
         );
         super::super::codex_native_queue_identity::install_test_native_queue_runtime(None);
-
     }
 
     /// 源码级锁：NQ 专用 listener 不启动通用 SessionWatcher；普通/UIA 路径不变。
@@ -43674,22 +43675,21 @@ mod nq_task1_listener_tests {
         let root = std::env::temp_dir().join(format!("tuvis-dev-gate-{}", std::process::id()));
         let codex_home = root.join(".codex");
         std::fs::create_dir_all(&codex_home).unwrap();
-        let locator =
-            crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator {
-                data_root: root.clone(),
-                codex_home: codex_home.clone(),
-                thread_id: "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
-                state_db: codex_home.join("state_5.sqlite"),
-                history_db: codex_home.join("thread_history_1.sqlite"),
-                rollout: None,
-                state_id: (1, 1),
-                history_id: None,
-                rollout_id: None,
-                source: String::new(),
-                originator: None,
-                session_meta_id: String::new(),
-                session_meta_source: None,
-            };
+        let locator = crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator {
+            data_root: root.clone(),
+            codex_home: codex_home.clone(),
+            thread_id: "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
+            state_db: codex_home.join("state_5.sqlite"),
+            history_db: codex_home.join("thread_history_1.sqlite"),
+            rollout: None,
+            state_id: (1, 1),
+            history_id: None,
+            rollout_id: None,
+            source: String::new(),
+            originator: None,
+            session_meta_id: String::new(),
+            session_meta_source: None,
+        };
         let state = scoped_dev_remote_state(
             store,
             std::sync::Arc::new(locator),
@@ -43724,7 +43724,11 @@ mod nq_task1_listener_tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "普通 Cookie 不得认领");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "普通 Cookie 不得认领"
+        );
 
         // ② 专用 Cookie + 未批准设备 ⇒ 403 待批准。
         let response = router
@@ -43878,13 +43882,19 @@ mod nq_task1_listener_tests {
         let db = state_dir.join("tuvis.db");
         // ① 文件不存在 ⇒ 拒绝，且不创建文件。
         let missing = open_scoped_dev_store(&db, &root, Some((1, 1)));
-        assert_eq!(missing.err().as_deref(), Some("codex_native_dev_store_missing"));
+        assert_eq!(
+            missing.err().as_deref(),
+            Some("codex_native_dev_store_missing")
+        );
         assert!(!db.exists(), "预检失败不得凭空创建库文件");
 
         // ② 建立一个**空库**（无任何业务表），用错误身份调用 ⇒ 拒绝，且库不被建表。
         drop(rusqlite::Connection::open(&db).unwrap());
         let err = open_scoped_dev_store(&db, &root, Some((999, 999))).err();
-        assert_eq!(err.as_deref(), Some("codex_native_dev_store_identity_mismatch"));
+        assert_eq!(
+            err.as_deref(),
+            Some("codex_native_dev_store_identity_mismatch")
+        );
         let conn = rusqlite::Connection::open(&db).unwrap();
         let has_settings: bool = conn
             .query_row(
@@ -43920,7 +43930,6 @@ mod nq_task1_listener_tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other_root);
     }
-
 }
 
 /// 计划 `docs/engineering/plans/2026-12-10-codex-ordinary-dev-native-send.md`

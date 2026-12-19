@@ -844,7 +844,7 @@ struct ScopedView<'a> {
 fn select_new_action(input: &WindowsCodexTextInput<'_>) -> TextRouteDecision {
     let snapshot = match &input.settings {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Shared),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(snapshot) => *snapshot,
     };
     let scoped = match &input.runtime {
@@ -903,7 +903,7 @@ fn verify_original_route(
 ) -> TextRouteDecision {
     let snapshot = match &input.settings {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Shared),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(snapshot) => *snapshot,
     };
     let scoped = match &input.runtime {
@@ -954,7 +954,7 @@ fn require_shared_gates<'a>(
     // 顺序固定：先低成本认证与作用域，再昂贵正式读者事实。
     match &input.common.device_approved {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         // 批准的必须就是本次已验设备：不能拿甲设备的批准去放乙设备的动作。
         Fact::Proven(approval) if approval.approved_device_id != input.device.device_id => {
             return Err(refuse(REASON_DEVICE_NOT_APPROVED));
@@ -963,13 +963,13 @@ fn require_shared_gates<'a>(
     }
     match &input.common.thread_approved {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
 
     let store_scope = match &input.common.store_scope {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(facts) => facts,
     };
     if store_scope.scope_id != scoped.scope_id {
@@ -981,7 +981,7 @@ fn require_shared_gates<'a>(
 
     let host = match &input.common.official_host {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(facts) => facts,
     };
     if host.generation.is_empty() {
@@ -990,7 +990,7 @@ fn require_shared_gates<'a>(
 
     let binding = match &input.common.formal_binding {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(facts) => facts,
     };
     if binding.thread_id != input.session.thread_id {
@@ -999,27 +999,27 @@ fn require_shared_gates<'a>(
 
     match &input.common.idle {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
     match &input.common.formal_history {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
     match &input.common.barrier {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
     match &input.common.paused {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
     match &input.common.write_gate {
         Fact::NotChecked => return Err(TextRouteDecision::Need(FactRequest::Shared)),
-        Fact::Refused(code) => return Err(refuse(*code)),
+        Fact::Refused(code) => return Err(refuse(code)),
         Fact::Proven(_) => {}
     }
 
@@ -1049,7 +1049,7 @@ fn native_qualified(
 ) -> TextRouteDecision {
     let r6 = match &input.native.r6 {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if r6.bound_thread != input.session.thread_id {
@@ -1061,7 +1061,7 @@ fn native_qualified(
 
     let cli = match &input.native.cli {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if !cli.pin_matches {
@@ -1070,7 +1070,7 @@ fn native_qualified(
 
     let evidence = match &input.native.evidence {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if !evidence.send_semantics_current {
@@ -1094,7 +1094,7 @@ fn ipc_qualified(
 ) -> TextRouteDecision {
     let peer = match &input.ipc.peer {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Ipc),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if peer.thread_key.host_id != "local" || peer.thread_key.thread_id != input.session.thread_id {
@@ -1117,7 +1117,7 @@ fn ipc_qualified(
 
     let evidence = match &input.ipc.send_evidence {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Ipc),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     match evidence {
@@ -1139,12 +1139,12 @@ fn ipc_qualified(
 
     match &input.ipc.fresh_idle {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Ipc),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(_) => {}
     }
     match &input.ipc.pending {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Ipc),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(_) => {}
     }
 
@@ -1182,7 +1182,7 @@ fn verify_native_offer(
     // 原生票验证只消费原生自有事实；绝不询问 IPC。
     let r6 = match &input.native.r6 {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if r6.bound_thread != input.session.thread_id {
@@ -1194,7 +1194,7 @@ fn verify_native_offer(
 
     let cli = match &input.native.cli {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if !cli.pin_matches
@@ -1206,7 +1206,7 @@ fn verify_native_offer(
 
     let evidence = match &input.native.evidence {
         Fact::NotChecked => return TextRouteDecision::Need(FactRequest::Native),
-        Fact::Refused(code) => return refuse(*code),
+        Fact::Refused(code) => return refuse(code),
         Fact::Proven(facts) => facts,
     };
     if !evidence.send_semantics_current {

@@ -6831,6 +6831,7 @@ impl DesktopIpcAdapter {
     ///
     /// 先同步装载 pause/adapt 各一次（与 `projection_for_admission` 同纪律），
     /// 再走只读投影；题目显示缓存只读、不落库。
+    #[allow(dead_code)]
     pub(crate) async fn projection_read_only_for_admission(
         &self,
         key: &ThreadKey,

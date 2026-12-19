@@ -411,7 +411,7 @@ describe("Task 5 · runner 垫片可移植性与 overlay 清理", () => {
     const source = readFileSync(SHIM, "utf8");
     // 允许的唯一形式是从脚本自身位置推导（TUVIS_WORKSPACE_ROOT 或 BASH_SOURCE）。
     const forbidden = [
-      /[\s"'=:\/][A-Za-z]:[\\/](?:LLMproject|Users|home)[\\/]/,
+      /[\s"'=:/][A-Za-z]:[\\/](?:LLMproject|Users|home)[\\/]/,
       /\/e\/LLMproject\//i,
     ];
     for (const pattern of forbidden) {

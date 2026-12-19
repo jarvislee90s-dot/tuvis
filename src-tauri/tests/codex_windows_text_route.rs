@@ -150,11 +150,7 @@ fn fixture() -> Fixture {
 
 /// 用指定 hub 能力重建 state（同一库/同一会话夹具）：
 /// `capable_hub = false` → `disabled_with_store`（`send_capability_proven() == false`）。
-fn fixture_state(
-    conn: SharedConn,
-    sessions: Vec<Session>,
-    capable_hub: bool,
-) -> Arc<RemoteState> {
+fn fixture_state(conn: SharedConn, sessions: Vec<Session>, capable_hub: bool) -> Arc<RemoteState> {
     let (io, _peer) = ScriptedPeer::new();
     let adapter = Arc::new(DesktopIpcAdapter::new(
         Arc::new(StaticConnector::new(io)),
@@ -231,9 +227,9 @@ fn fixture_state(
         dsh_auto_adapt_source: Arc::new(|| true),
         desktop_language: Default::default(),
         opencode_native: Arc::new(
-            multi_agents_manager_lib::services::opencode_native::NativeHub::new(DeviceStore::Owned(
-                conn,
-            )),
+            multi_agents_manager_lib::services::opencode_native::NativeHub::new(
+                DeviceStore::Owned(conn),
+            ),
         ),
     })
 }
@@ -327,13 +323,7 @@ fn insert_action(state: &RemoteState, action_id: &str, action_state: &str, compa
                  payload_hash, client_message_id, state, route, created_at, updated_at, \
                  compat_outstanding) \
              VALUES (?1, ?2, 'iPhone', ?3, 'send', 'h', 'cmid', ?4, 'desktop_ipc', 1, 2, ?5)",
-            rusqlite::params![
-                action_id,
-                DEVICE,
-                THREAD,
-                action_state,
-                i64::from(compat)
-            ],
+            rusqlite::params![action_id, DEVICE, THREAD, action_state, i64::from(compat)],
         )
         .unwrap();
     });
@@ -364,20 +354,30 @@ async fn proven_absent_reports_ipc_compat_with_server_action_id() {
     );
     // 服务端签发 actionId（客户端不本地造幂等键）。
     assert!(
-        v["actionId"].as_str().is_some_and(|id| !id.trim().is_empty()),
+        v["actionId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty()),
         "必须下发服务端 actionId: {v}"
     );
     // GET 只读：两张票据表都零行（不签票、不登记动作）。
     let tickets: i64 = f
         .state
         .store
-        .with(|c| c.query_row("SELECT COUNT(*) FROM codex_native_queue_ticket", [], |r| r.get(0)))
+        .with(|c| {
+            c.query_row("SELECT COUNT(*) FROM codex_native_queue_ticket", [], |r| {
+                r.get(0)
+            })
+        })
         .unwrap();
     assert_eq!(tickets, 0, "GET 不签原生队列票（零写）");
     let uia: i64 = f
         .state
         .store
-        .with(|c| c.query_row("SELECT COUNT(*) FROM codex_uia_action_ticket", [], |r| r.get(0)))
+        .with(|c| {
+            c.query_row("SELECT COUNT(*) FROM codex_uia_action_ticket", [], |r| {
+                r.get(0)
+            })
+        })
         .unwrap();
     assert_eq!(uia, 0, "GET 不签 UIA 票（零写）");
     let actions: i64 = f

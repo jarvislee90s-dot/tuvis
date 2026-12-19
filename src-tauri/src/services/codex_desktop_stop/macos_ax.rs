@@ -123,7 +123,8 @@ fn locate_target_window(
     if pid <= 0 {
         return Err(StopLocateStatus::Unavailable);
     }
-    let app_pid = resolve_official_codex_app_pid(pid as u32).ok_or(StopLocateStatus::Unavailable)?;
+    let app_pid =
+        resolve_official_codex_app_pid(pid as u32).ok_or(StopLocateStatus::Unavailable)?;
     if !is_process_trusted() {
         return Err(StopLocateStatus::AxPermissionRequired);
     }
@@ -212,8 +213,7 @@ pub fn probe_stop_and_continue_buttons(
         1 => StopLocateStatus::Ready,
         _ => StopLocateStatus::Ambiguous,
     };
-    let cont_status =
-        evaluate_continue_candidates(desc_continue_count, title_only_continue_count);
+    let cont_status = evaluate_continue_candidates(desc_continue_count, title_only_continue_count);
     (stop_status, cont_status)
 }
 
@@ -244,7 +244,9 @@ unsafe fn find_stop_and_continue_counts(
         if role == "AXButton" {
             let enabled = app.attribute_bool(raw, "AXEnabled").unwrap_or(false);
             if enabled {
-                let desc = app.attribute_string(raw, "AXDescription").unwrap_or_default();
+                let desc = app
+                    .attribute_string(raw, "AXDescription")
+                    .unwrap_or_default();
                 let title = app.attribute_string(raw, "AXTitle").unwrap_or_default();
                 let is_stop = is_allowed_stop_label(&desc) || is_allowed_stop_label(&title);
                 let cont_desc = is_allowed_continue_label(&desc);
@@ -299,10 +301,11 @@ unsafe fn find_stop_buttons(app: &AxApplication, root: AXUIElement) -> Vec<AxEle
         if role == "AXButton" {
             let enabled = app.attribute_bool(raw, "AXEnabled").unwrap_or(false);
             if enabled {
-                let desc = app.attribute_string(raw, "AXDescription").unwrap_or_default();
+                let desc = app
+                    .attribute_string(raw, "AXDescription")
+                    .unwrap_or_default();
                 let title = app.attribute_string(raw, "AXTitle").unwrap_or_default();
-                let matched_label =
-                    is_allowed_stop_label(&desc) || is_allowed_stop_label(&title);
+                let matched_label = is_allowed_stop_label(&desc) || is_allowed_stop_label(&title);
                 if matched_label && app.action_names(raw).iter().any(|a| a == "AXPress") {
                     found.push(AxElementGuard::from_owned(retain_element(raw)));
                     if found.len() >= 2 {
@@ -329,7 +332,8 @@ pub fn probe_continue_button(pid: i32, target_hint: Option<&str>) -> StopLocateS
         Ok(pair) => pair,
         Err(status) => return status,
     };
-    let (desc_matches, title_only_matches) = unsafe { find_continue_buttons(&app, target_win.get()) };
+    let (desc_matches, title_only_matches) =
+        unsafe { find_continue_buttons(&app, target_win.get()) };
     evaluate_continue_candidates(desc_matches.len(), title_only_matches.len())
 }
 
@@ -339,7 +343,8 @@ pub fn press_continue_once(pid: i32, target_hint: Option<&str>) -> StopPressOutc
         Ok(pair) => pair,
         Err(status) => return locate_err_to_press_outcome(status),
     };
-    let (desc_matches, title_only_matches) = unsafe { find_continue_buttons(&app, target_win.get()) };
+    let (desc_matches, title_only_matches) =
+        unsafe { find_continue_buttons(&app, target_win.get()) };
     let target = match evaluate_continue_candidates(desc_matches.len(), title_only_matches.len()) {
         StopLocateStatus::Ready => {
             if desc_matches.len() == 1 {
@@ -385,7 +390,9 @@ unsafe fn find_continue_buttons(
         if role == "AXButton" {
             let enabled = app.attribute_bool(raw, "AXEnabled").unwrap_or(false);
             if enabled {
-                let desc = app.attribute_string(raw, "AXDescription").unwrap_or_default();
+                let desc = app
+                    .attribute_string(raw, "AXDescription")
+                    .unwrap_or_default();
                 let title = app.attribute_string(raw, "AXTitle").unwrap_or_default();
                 let desc_hit = is_allowed_continue_label(&desc);
                 let title_hit = !desc_hit && is_allowed_continue_label(&title);

@@ -44,10 +44,16 @@ fn invoke_with_startup_env(value: Value, startup: [Option<&str>; 3]) -> (i32, Va
         "TUVIS_NQ_READER_V1_APPROVED_CODEX_HOME",
     ];
     let mut command = Command::new(env!("CARGO_BIN_EXE_tuvis"));
-    command.arg("--tuvis-nq-reader-v1")
+    command
+        .arg("--tuvis-nq-reader-v1")
         .env_clear()
-        .env("TUVIS_NQ_READER_V1_SCOPE", "0123456789abcdef0123456789abcdef")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        .env(
+            "TUVIS_NQ_READER_V1_SCOPE",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (name, value) in names.into_iter().zip(startup) {
         if let Some(value) = value {
             command.env(name, value);
@@ -74,19 +80,60 @@ fn startup_scope_rejects_missing_partial_invalid_and_mismatched_before_queries()
     let home = f.roots.codex_home.as_str();
     let cases = [
         ("missing", [None, None, None], "InvalidThread"),
-        ("missing thread", [None, Some(data), Some(home)], "InvalidThread"),
-        ("missing data root", [Some(THREAD), None, Some(home)], "InvalidThread"),
-        ("missing codex home", [Some(THREAD), Some(data), None], "InvalidThread"),
-        ("invalid thread", [Some("bad"), Some(data), Some(home)], "InvalidThread"),
-        ("invalid data root", [Some(THREAD), Some("relative"), Some(home)], "InvalidThread"),
-        ("invalid codex home", [Some(THREAD), Some(data), Some("relative")], "InvalidThread"),
-        ("wrong thread", [Some("01a17628-1111-7def-8123-000000000002"), Some(data), Some(home)], "InvalidThread"),
-        ("wrong data root", [Some(THREAD), Some(home), Some(home)], "InvalidRoots"),
-        ("wrong codex home", [Some(THREAD), Some(data), Some(data)], "InvalidRoots"),
+        (
+            "missing thread",
+            [None, Some(data), Some(home)],
+            "InvalidThread",
+        ),
+        (
+            "missing data root",
+            [Some(THREAD), None, Some(home)],
+            "InvalidThread",
+        ),
+        (
+            "missing codex home",
+            [Some(THREAD), Some(data), None],
+            "InvalidThread",
+        ),
+        (
+            "invalid thread",
+            [Some("bad"), Some(data), Some(home)],
+            "InvalidThread",
+        ),
+        (
+            "invalid data root",
+            [Some(THREAD), Some("relative"), Some(home)],
+            "InvalidThread",
+        ),
+        (
+            "invalid codex home",
+            [Some(THREAD), Some(data), Some("relative")],
+            "InvalidThread",
+        ),
+        (
+            "wrong thread",
+            [
+                Some("01a17628-1111-7def-8123-000000000002"),
+                Some(data),
+                Some(home),
+            ],
+            "InvalidThread",
+        ),
+        (
+            "wrong data root",
+            [Some(THREAD), Some(home), Some(home)],
+            "InvalidRoots",
+        ),
+        (
+            "wrong codex home",
+            [Some(THREAD), Some(data), Some(data)],
+            "InvalidRoots",
+        ),
     ];
     for (case, startup, error) in cases {
         let (exit, response) = invoke_with_startup_env(
-            request("ResolveApprovedA", json!({"roots": f.roots})), startup,
+            request("ResolveApprovedA", json!({"roots": f.roots})),
+            startup,
         );
         let (expected_exit, expected_stage) = match error {
             "InvalidThread" => (11, "request"),
@@ -95,11 +142,22 @@ fn startup_scope_rejects_missing_partial_invalid_and_mismatched_before_queries()
         };
         assert_eq!(exit, expected_exit, "{case}: {response}");
         assert_eq!(response["error"]["code"], error, "{case}: {response}");
-        assert_eq!(response["error"]["stage"], expected_stage, "{case}: {response}");
+        assert_eq!(
+            response["error"]["stage"], expected_stage,
+            "{case}: {response}"
+        );
         assert!(response.get("result").is_none(), "{case}: {response}");
         assert_eq!(response["diag"]["status"], "produced", "{case}: {response}");
         assert_ne!(response["diag"]["reader_pid"], std::process::id());
-        for counter in ["state_path_access_attempts", "state_index_query_attempts", "history_body_query_attempts", "history_status_queries", "state_status_queries", "rollout_open_count", "rollout_sample_reads"] {
+        for counter in [
+            "state_path_access_attempts",
+            "state_index_query_attempts",
+            "history_body_query_attempts",
+            "history_status_queries",
+            "state_status_queries",
+            "rollout_open_count",
+            "rollout_sample_reads",
+        ] {
             assert_eq!(response["diag"][counter], 0, "{case}: {response}");
         }
     }
@@ -111,13 +169,23 @@ fn valid_startup_scope_reaches_state_path_access() {
     let f = Fixture::new();
     let (exit, response) = invoke_with_startup_env(
         request("ResolveApprovedA", json!({"roots": f.roots})),
-        [Some(THREAD), Some(&f.roots.data_root), Some(&f.roots.codex_home)],
+        [
+            Some(THREAD),
+            Some(&f.roots.data_root),
+            Some(&f.roots.codex_home),
+        ],
     );
     assert_eq!(exit, 0, "{response}");
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["diag"]["status"], "produced", "{response}");
     assert_ne!(response["diag"]["reader_pid"], std::process::id());
-    assert!(response["diag"]["state_path_access_attempts"].as_u64().unwrap() > 0, "{response}");
+    assert!(
+        response["diag"]["state_path_access_attempts"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{response}"
+    );
 }
 
 #[test]
@@ -125,9 +193,11 @@ fn p02_wal_native_writer_commits_and_checkpoints() {
     let _lock = lock();
     let f = fixture::WalFixture::new();
     for db in [&f.state_writer, &f.history_writer] {
-        let (busy, frames, checkpointed): (i64, i64, i64) = db.query_row(
-            "PRAGMA wal_checkpoint(FULL)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        ).unwrap();
+        let (busy, frames, checkpointed): (i64, i64, i64) = db
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
         assert_eq!(busy, 0);
         assert!(frames > 0);
         assert_eq!(frames, checkpointed);
@@ -139,7 +209,10 @@ fn p02_wal_resolve_reads_state_index() {
     let _lock = lock();
     let f = fixture::WalFixture::new();
     f.assert_wal_only();
-    let (exit, response) = invoke(request("ResolveApprovedA", json!({"roots":f.fixture.roots})));
+    let (exit, response) = invoke(request(
+        "ResolveApprovedA",
+        json!({"roots":f.fixture.roots}),
+    ));
     assert_eq!(exit, 0, "{response}");
     assert_eq!(response["diag"]["state_index_query_attempts"], 1);
     f.assert_wal_only();
@@ -164,14 +237,22 @@ fn p04_wal_messages_read_history_sentinels() {
     let _lock = lock();
     let f = fixture::WalFixture::new();
     f.assert_wal_only();
-    let (exit, response) = invoke(request("ReadMessagesA", json!({"expected":f.fixture.expected(),"limit":20})));
+    let (exit, response) = invoke(request(
+        "ReadMessagesA",
+        json!({"expected":f.fixture.expected(),"limit":20}),
+    ));
     assert_eq!(exit, 0, "{response}");
     let body = response["result"].to_string();
     assert!(body.contains("HISTORY_USER_SENTINEL") && body.contains("HISTORY_ASSISTANT_SENTINEL"));
     assert!(!body.contains("ROLLOUT_SENTINEL"));
     assert_eq!(response["diag"]["state_index_query_attempts"], 1);
     assert_eq!(response["diag"]["rollout_open_count"], 1);
-    assert!(response["diag"]["rollout_identity_checks"].as_u64().unwrap() >= 1);
+    assert!(
+        response["diag"]["rollout_identity_checks"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
     assert_eq!(response["diag"]["rollout_sample_reads"], 0);
     assert_eq!(response["diag"]["history_body_query_attempts"], 1);
     assert!(response["diag"]["history_body_rows"].as_u64().unwrap() > 0);
@@ -244,7 +325,12 @@ fn p04_messages_read_history_sentinels_with_nonzero_query_count() {
     assert_eq!(response["diag"]["state_index_query_attempts"], 1);
     assert_eq!(response["diag"]["history_body_query_attempts"], 1);
     assert_eq!(response["diag"]["rollout_open_count"], 1);
-    assert!(response["diag"]["rollout_identity_checks"].as_u64().unwrap() >= 1);
+    assert!(
+        response["diag"]["rollout_identity_checks"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
     assert_eq!(response["diag"]["rollout_sample_reads"], 0);
     assert!(response["diag"]["history_body_rows"].as_u64().unwrap() > 0);
 }
@@ -671,7 +757,9 @@ fn p08_oversized_projectable_row_still_rejects_whole_page() {
     let phases = response["diag"]["close_unpin_phases"]
         .as_array()
         .expect("close phases");
-    assert!(phases.iter().any(|p| p == "StateConnectionClosed"), "{response}");
+    assert!(
+        phases.iter().any(|p| p == "StateConnectionClosed"),
+        "{response}"
+    );
     f.assert_static();
 }
-

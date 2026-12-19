@@ -1035,9 +1035,7 @@ pub(crate) fn evaluate_static_admission(
 #[cfg(windows)]
 fn static_admission_verify_via_reader(
     client: Option<
-        &std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        &std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
     session: &crate::session::Session,
 ) -> Result<(), &'static str> {
@@ -1059,8 +1057,9 @@ fn static_admission_verify_via_reader(
     if rt.locator.reader_path_established() {
         let Some(client) = client else {
             // 读者路径已建立却没有端口 → 不可证，保守拒绝（绝不回落父端开库）。
-            return Err(super::codex_native_queue_identity::NqLocatorError::ThreadMissing
-                .reason_code());
+            return Err(
+                super::codex_native_queue_identity::NqLocatorError::ThreadMissing.reason_code(),
+            );
         };
         return rt
             .locator
@@ -1107,7 +1106,9 @@ async fn evaluate_static_admission_reader(
     {
         Ok(result) => result,
         // 阻塞任务异常 → 保守拒绝（不可证绝不放行）。
-        Err(_) => Err(super::codex_native_queue_identity::NqLocatorError::ThreadMissing.reason_code()),
+        Err(_) => {
+            Err(super::codex_native_queue_identity::NqLocatorError::ThreadMissing.reason_code())
+        }
     }
 }
 
@@ -1245,9 +1246,7 @@ pub(crate) fn live_host_facts(thread_id: &str) -> NativeQueueHostFacts {
 pub(crate) fn live_host_facts_with_client(
     thread_id: &str,
     reader_client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> NativeQueueHostFacts {
     #[cfg(test)]
@@ -1318,7 +1317,9 @@ impl ReconciliationFacts {
 /// 不可证（未装配 / 绑定失败 / 读失败）一律 `Err` —— 绝不洗成 Idle。
 /// 未编入普通入口特性时该模块不存在，这里保守返回 `Err`。
 #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
-fn ordinary_reconcile_busy(thread_id: &str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
+fn ordinary_reconcile_busy(
+    thread_id: &str,
+) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
     #[cfg(any(
         feature = "windows-codex-ordinary-native-dev",
         feature = "codex-ordinary-native-dev"
@@ -1337,7 +1338,9 @@ fn ordinary_reconcile_busy(thread_id: &str) -> Result<crate::remote::codex_nativ
 }
 
 #[cfg(not(all(any(windows, target_os = "macos"), debug_assertions)))]
-fn ordinary_reconcile_busy(_thread_id: &str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
+fn ordinary_reconcile_busy(
+    _thread_id: &str,
+) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
     Err("nq_locator_not_established".to_string())
 }
 
@@ -1417,11 +1420,7 @@ pub(crate) mod host_probe_kernel {
 
     /// 跨平台有界 CLI 执行：复用 `codex_native_queue_macos::run_bounded_streams`
     /// （绝对路径 + argv 数组 + 进程组超时回收，零 shell / 零 PATH）。
-    pub(crate) fn run_cli_classified(
-        exe: &Path,
-        args: &[&str],
-        timeout_ms: u64,
-    ) -> CliRunOutcome {
+    pub(crate) fn run_cli_classified(exe: &Path, args: &[&str], timeout_ms: u64) -> CliRunOutcome {
         let Ok(output) = crate::remote::codex_native_queue_macos::run_bounded_streams(
             exe,
             args,
@@ -1475,15 +1474,15 @@ pub(crate) mod host_probe_kernel {
 
 #[cfg(windows)]
 pub(crate) mod host_probe_kernel {
-/// 当前仍有 **detached 回收线程**在收尾的 CLI 子进程数。
-///
-/// `OwnedChild::drop` 在同步回收窗耗尽时把子进程交给后台线程 kill+wait；该线程
-/// 退出前本计数为正。普通形态的声明执行许可（`probe.rs::with_cli_permit`）用它
-/// 判断「上一次声明进程是否真的已经退出」，从而保证任意时刻至多一条真实存活的
-/// 声明进程，而不只是「同步调用不重叠」。
-#[cfg(windows)]
-pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+    /// 当前仍有 **detached 回收线程**在收尾的 CLI 子进程数。
+    ///
+    /// `OwnedChild::drop` 在同步回收窗耗尽时把子进程交给后台线程 kill+wait；该线程
+    /// 退出前本计数为正。普通形态的声明执行许可（`probe.rs::with_cli_permit`）用它
+    /// 判断「上一次声明进程是否真的已经退出」，从而保证任意时刻至多一条真实存活的
+    /// 声明进程，而不只是「同步调用不重叠」。
+    #[cfg(windows)]
+    pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     use super::*;
     use std::time::{Duration, Instant};
@@ -3165,8 +3164,8 @@ pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
             reset_cli_cache_for_test();
             reset_declarative_probe_spawn_count();
 
-            let cold = verified_cli("Test.Fixture.ColdHot_0", &install_root)
-                .expect("冷路径必须核验成功");
+            let cold =
+                verified_cli("Test.Fixture.ColdHot_0", &install_root).expect("冷路径必须核验成功");
             assert_eq!(cold.sha256, digest, "摘要必须是合成文件的真实摘要");
             assert_eq!(
                 declarative_probe_spawn_count(),
@@ -3174,8 +3173,8 @@ pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
                 "冷填充必须在同一持有句柄上执行 --version 与 queue --help 两次探针"
             );
 
-            let hot = verified_cli("Test.Fixture.ColdHot_0", &install_root)
-                .expect("热路径必须命中缓存");
+            let hot =
+                verified_cli("Test.Fixture.ColdHot_0", &install_root).expect("热路径必须命中缓存");
             assert_eq!(hot.sha256, cold.sha256, "热命中复用同一摘要");
             assert_eq!(
                 declarative_probe_spawn_count(),
@@ -3200,10 +3199,7 @@ pub(crate) static DETACHED_CLI_REAPERS: std::sync::atomic::AtomicU64 =
             let cold = verified_cli("Test.Fixture.Miss_0", &install_root)
                 .expect("摘要不命中仍返回核验结论（但能力位为假）");
             assert!(!cold.version_ok, "摘要不命中不得声称 --version 通过");
-            assert!(
-                !cold.queue_help_ok,
-                "摘要不命中不得声称 queue --help 通过"
-            );
+            assert!(!cold.queue_help_ok, "摘要不命中不得声称 queue --help 通过");
             assert_eq!(
                 declarative_probe_spawn_count(),
                 0,
@@ -3330,10 +3326,7 @@ pub trait NativeQueueCliExecutor {
 /// 生产 stub 与 T2 真实 executor 都经过这里，保证「底层提交次数」只有一个
 /// 计量点（不是第二套计数器）。
 pub(crate) fn cli_exec_boundary() {
-    #[cfg(all(
-        windows,
-        any(test, feature = "native-queue-e2e")
-    ))]
+    #[cfg(all(windows, any(test, feature = "native-queue-e2e")))]
     record_cli_exec();
 }
 
@@ -3825,10 +3818,7 @@ static TEST_HOST_FACTS: std::sync::Mutex<Option<NativeQueueHostFacts>> =
 ///
 /// 计数面覆盖 lib 单测与 `native-queue-e2e` 集成测试（后者以 `not(test)`
 /// 形态链接 lib，需要公开读取口供零 CLI 断言；不影响任何产品资格判定）。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-e2e")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-e2e")))]
 static CLI_EXEC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 宿主事实采集入口计数（测试期由 [`record_host_probe_call`] 递增）。
@@ -3949,28 +3939,19 @@ pub(crate) fn host_probe_call_count() -> usize {
 }
 
 /// CLI 调用边界计数 +1（只由 [`cli_exec_boundary`] 调用）。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-e2e")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-e2e")))]
 pub(crate) fn record_cli_exec() {
     CLI_EXEC_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 读取 CLI 调用边界计数（T1 期望恒 0；集成测试同款零调用断言）。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-e2e")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-e2e")))]
 pub fn cli_exec_count() -> usize {
     CLI_EXEC_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// 复位 CLI 调用边界计数（测试夹具隔离用；生产构建不存在）。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-e2e")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-e2e")))]
 pub fn reset_cli_exec_count() {
     CLI_EXEC_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
 }

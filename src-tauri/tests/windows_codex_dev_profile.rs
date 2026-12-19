@@ -893,7 +893,10 @@ fn rejection_codes_are_stable_and_non_sensitive() {
 fn bound_listen_addr_must_equal_profile_listen_ip_and_fixed_port() {
     let loopback = Ipv4Addr::new(127, 0, 0, 1);
     let expected = SocketAddr::from(([127, 0, 0, 1], d::FIXED_LISTEN_PORT));
-    assert_eq!(d::ensure_bound_listen_addr(expected, loopback), Ok(expected));
+    assert_eq!(
+        d::ensure_bound_listen_addr(expected, loopback),
+        Ok(expected)
+    );
 
     // profile.listenIp 为私有 LAN：实际地址必须是该 LAN 地址 + 19431。
     let lan = Ipv4Addr::new(192, 168, 1, 20);

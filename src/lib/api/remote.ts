@@ -88,10 +88,7 @@ export type WindowsCodexTextEnvironment =
  * `ipc_compat` = 走已验证的 Desktop IPC 文本兼容路由。**未查线程时缺席**。
  */
 export type WindowsCodexTextPresentation =
-  | "thread_ineligible"
-  | "native_ready"
-  | "native_queue_busy_local"
-  | "ipc_compat";
+  "thread_ineligible" | "native_ready" | "native_queue_busy_local" | "ipc_compat";
 
 /** M2：Windows 文本偏好的状态投影（可选 DTO）。 */
 export interface WindowsCodexTextStatus {

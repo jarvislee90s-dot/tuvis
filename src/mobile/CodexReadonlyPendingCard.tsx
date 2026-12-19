@@ -47,7 +47,7 @@ export function CodexReadonlyPendingCard({
           className="space-y-1.5 rounded-lg border border-black/10 bg-white/70 p-2.5 dark:border-white/10 dark:bg-zinc-900/70"
           data-testid={`codex-readonly-pending-item-${card.kind}`}
         >
-          <div className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-300">
+          <div className="text-xs font-semibold tracking-wide text-zinc-600 uppercase dark:text-zinc-300">
             {card.kind === "question"
               ? t("mobile.codex.readonlyPending.kindQuestion")
               : card.kind === "plan"
@@ -55,12 +55,12 @@ export function CodexReadonlyPendingCard({
                 : t("mobile.codex.readonlyPending.kindApproval")}
           </div>
 
-          <div className="whitespace-pre-wrap break-words text-sm text-zinc-900 dark:text-zinc-100">
+          <div className="text-sm break-words whitespace-pre-wrap text-zinc-900 dark:text-zinc-100">
             {card.prompt}
           </div>
 
           {card.options && card.options.length > 0 && (
-            <ul className="space-y-1 pl-4 text-xs text-zinc-700 list-disc dark:text-zinc-300">
+            <ul className="list-disc space-y-1 pl-4 text-xs text-zinc-700 dark:text-zinc-300">
               {card.options.map((opt, idx) => (
                 <li key={`${card.id}-opt-${idx}`}>
                   <span className="font-medium">{opt.label}</span>
@@ -102,9 +102,7 @@ export function CodexReadonlyPendingCard({
             : t("mobile.codex.readonlyPending.stopEscapeButton")}
         </button>
         {!canStop && (
-          <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-            {t(disableReasonKey)}
-          </p>
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-400">{t(disableReasonKey)}</p>
         )}
       </div>
     </section>

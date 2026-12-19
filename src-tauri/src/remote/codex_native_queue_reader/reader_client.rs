@@ -19,11 +19,11 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::process::{self, ReaderProcess, SpawnFailure};
 use super::protocol::{
     self, exit_code_for_error, Expected, ReaderError, ReaderErrorCode, ReaderOp, ReaderStage,
     ReaderSuccess, RootsArgs, Watermark, FRAME_LENGTH_PREFIX_BYTES, MAX_REQUEST_FRAME_BYTES,
 };
-use super::process::{self, ReaderProcess, SpawnFailure};
 
 /// 全局在飞 reader 上限（任务书 §6：最多 2 个；超限本地拒绝，不在锁内排队）。
 pub const MAX_IN_FLIGHT_READERS: usize = 2;
@@ -245,10 +245,7 @@ impl ReaderCall {
     }
 
     /// 附带本次启动认可的范围（A + 隔离资料根 + 原始 `.codex` 根）。
-    pub(crate) fn with_startup(
-        mut self,
-        startup: super::process::StartupScope,
-    ) -> Self {
+    pub(crate) fn with_startup(mut self, startup: super::process::StartupScope) -> Self {
         self.startup = Some(startup);
         self
     }
@@ -443,13 +440,12 @@ pub(crate) fn capture_reader_client() -> Option<Arc<dyn ReaderClient>> {
 
 #[cfg(not(test))]
 pub(crate) fn capture_reader_client() -> Option<Arc<dyn ReaderClient>> {
-    let client = DEFAULT_READER_CLIENT.get_or_init(|| {
-        match ProcessReaderClient::for_current_process() {
+    let client =
+        DEFAULT_READER_CLIENT.get_or_init(|| match ProcessReaderClient::for_current_process() {
             Ok(client) => Ok(Arc::new(client) as Arc<dyn ReaderClient>),
             Err(ReaderClientError::HostUnavailable(failure)) => Err(failure),
             Err(_) => Err(HostFailure::Executable),
-        }
-    });
+        });
     client.clone().ok()
 }
 
@@ -490,14 +486,12 @@ pub fn set_test_reader_startup_scope(
     data_root: &str,
     codex_home: &str,
 ) -> Result<(), ReaderClientError> {
-    let scope = process::StartupScope::new(thread_id, data_root, codex_home).ok_or_else(
-        || {
-            ReaderClientError::InvalidCall(ReaderError::new(
-                ReaderErrorCode::InvalidRequest,
-                ReaderStage::Request,
-            ))
-        },
-    )?;
+    let scope = process::StartupScope::new(thread_id, data_root, codex_home).ok_or_else(|| {
+        ReaderClientError::InvalidCall(ReaderError::new(
+            ReaderErrorCode::InvalidRequest,
+            ReaderStage::Request,
+        ))
+    })?;
     TEST_READER_STARTUP_SCOPE.with(|slot| *slot.borrow_mut() = Some(scope));
     Ok(())
 }
@@ -1033,9 +1027,7 @@ fn run_worker(context: WorkerContext) -> WorkerReport {
         let _ = close_and_observe(&child, CLEANUP_OBSERVATION_MS);
         child.close();
         drop(slot);
-        return WorkerReport {
-            result: Err(error),
-        };
+        return WorkerReport { result: Err(error) };
     }
     // 子进程已退出：排空 stdout/stderr 到 EOF，再取退出码。子进程已退出后管道
     // 写端关闭，`ReadFile` 只可能返回 0 字节或 `ERROR_BROKEN_PIPE`（其余错误由
@@ -1715,13 +1707,10 @@ mod tests {
                 }),
             })
             .unwrap();
-            let (verdict, report) = wait_for_report(
-                &rx,
-                None,
-                deadline,
-                Duration::from_millis(5),
-                || deadline + Duration::from_millis(1),
-            );
+            let (verdict, report) =
+                wait_for_report(&rx, None, deadline, Duration::from_millis(5), || {
+                    deadline + Duration::from_millis(1)
+                });
             assert_eq!(verdict, WaitVerdict::TimedOut);
             assert!(report.is_none(), "迟到报告绝不能被晋升");
         }
@@ -1732,13 +1721,8 @@ mod tests {
                 result: Err(ReaderClientError::HostUnavailable(HostFailure::Wait)),
             })
             .unwrap();
-            let (verdict, report) = wait_for_report(
-                &rx,
-                None,
-                deadline,
-                Duration::from_millis(5),
-                || started,
-            );
+            let (verdict, report) =
+                wait_for_report(&rx, None, deadline, Duration::from_millis(5), || started);
             assert_eq!(verdict, WaitVerdict::Ready);
             assert!(matches!(
                 report.map(|report| report.result),
@@ -1764,13 +1748,8 @@ mod tests {
         {
             let (tx, rx) = std::sync::mpsc::channel::<WorkerReport>();
             drop(tx);
-            let (verdict, report) = wait_for_report(
-                &rx,
-                None,
-                deadline,
-                Duration::from_millis(5),
-                || started,
-            );
+            let (verdict, report) =
+                wait_for_report(&rx, None, deadline, Duration::from_millis(5), || started);
             assert_eq!(verdict, WaitVerdict::Disconnected);
             assert!(report.is_none());
         }
@@ -1873,10 +1852,7 @@ mod tests {
         );
         assert!(cross_validate_response(&call, &ReaderSuccess::ReadMessagesA(page)).is_ok());
         // CaptureWatermarkA：FileId 与请求 expected.rollout 不一致 → 拒绝。
-        let call = ReaderCall::new(
-            thread,
-            ReaderOperation::CaptureWatermarkA(expected.clone()),
-        );
+        let call = ReaderCall::new(thread, ReaderOperation::CaptureWatermarkA(expected.clone()));
         let mut foreign = watermark.clone();
         foreign.file_id = protocol::FileId {
             volume: 7,

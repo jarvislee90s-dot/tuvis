@@ -17,8 +17,7 @@ use crate::remote::ordinary_dev_native_send::capability::{
 
 /// 证据文件相对平台应用数据根目录的固定位置（与登记脚本逐字一致）。
 #[cfg(windows)]
-pub(crate) const EVIDENCE_RELATIVE_PATH: &str =
-    r"Tuvis\CodexOrdinaryNativeDev\evidence-v1.json";
+pub(crate) const EVIDENCE_RELATIVE_PATH: &str = r"Tuvis\CodexOrdinaryNativeDev\evidence-v1.json";
 #[cfg(target_os = "macos")]
 pub(crate) const EVIDENCE_RELATIVE_PATH: &str =
     "Library/Application Support/Tuvis/CodexOrdinaryNativeDev/evidence-v1.json";
@@ -274,10 +273,7 @@ pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoa
 /// macOS 固定路径安全读取：逐段禁符号链接、`O_RDONLY | O_NOFOLLOW`、
 /// `fstat` 校验 `st_uid == geteuid()` 且 `(st_mode & 0o022) == 0`。
 #[cfg(all(not(test), target_os = "macos"))]
-fn load_from_macos_path(
-    path: &std::path::Path,
-    current_fingerprint: Option<&str>,
-) -> EvidenceLoad {
+fn load_from_macos_path(path: &std::path::Path, current_fingerprint: Option<&str>) -> EvidenceLoad {
     use std::ffi::CString;
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -374,9 +370,7 @@ fn load_from_windows_path(
     }
     let handle = match open_readonly_no_follow(path) {
         Ok(handle) => handle,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return EvidenceLoad::Absent
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EvidenceLoad::Absent,
         Err(_) => return EvidenceLoad::Unusable("evidence_corrupted"),
     };
     // 同一句柄复核：普通文件、无重解析点、大小上限。
@@ -384,7 +378,9 @@ fn load_from_windows_path(
         Ok(metadata) => metadata,
         Err(_) => return EvidenceLoad::Unusable("evidence_corrupted"),
     };
-    if has_reparse_attribute(&metadata) || !metadata.is_file() || metadata.len() > EVIDENCE_MAX_BYTES
+    if has_reparse_attribute(&metadata)
+        || !metadata.is_file()
+        || metadata.len() > EVIDENCE_MAX_BYTES
     {
         return EvidenceLoad::Unusable("evidence_corrupted");
     }
@@ -425,12 +421,12 @@ enum PathReparseState {
 fn owner_matches_process_user(file: &std::fs::File) -> bool {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TokenUser, OWNER_SECURITY_INFORMATION,
+        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
         TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};

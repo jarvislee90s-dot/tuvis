@@ -517,9 +517,7 @@ fn decode_hex32(value: &str) -> Option<[u8; 32]> {
 }
 
 fn path_text(path: &Path) -> Result<String, ReaderError> {
-    path.to_str()
-        .map(str::to_string)
-        .ok_or_else(invalid_roots)
+    path.to_str().map(str::to_string).ok_or_else(invalid_roots)
 }
 
 fn os_file_id_to_dto(id: OsFileId, stage: ReaderStage) -> Result<protocol::FileId, ReaderError> {
@@ -600,7 +598,11 @@ fn fixed_db_version(name: &str, prefix: &str) -> Option<u64> {
 }
 
 /// 非 Resolve 的固定库路径必须「父目录 = 已证 `.codex` 根 + 固定版式文件名」。
-fn fixed_db_path_matches(path_text: &str, codex_home: &Path, is_fixed_name: fn(&str) -> bool) -> bool {
+fn fixed_db_path_matches(
+    path_text: &str,
+    codex_home: &Path,
+    is_fixed_name: fn(&str) -> bool,
+) -> bool {
     let path = Path::new(path_text);
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -640,7 +642,10 @@ fn discover_fixed_roots(codex_home: &Path) -> Result<DiscoveredRoots, ReaderErro
             return Err(invalid_roots());
         }
         let entry = entry.map_err(|_| invalid_roots())?;
-        let name = entry.file_name().into_string().map_err(|_| invalid_roots())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid_roots())?;
         if name == "state.sqlite" {
             state_plain = Some(entry.path());
         } else if name == "thread_history.sqlite" {
@@ -1081,9 +1086,13 @@ fn read_thread_items(
         let row_bytes = turn_id.as_deref().map_or(0, str::len) as u64
             + item_type.len() as u64
             + item_json.len() as u64;
-        if [turn_id.as_deref().map_or(0, str::len) as u64, item_type.len() as u64, item_json.len() as u64]
-            .iter()
-            .any(|bytes| *bytes > MAX_ROW_FIELD_BYTES)
+        if [
+            turn_id.as_deref().map_or(0, str::len) as u64,
+            item_type.len() as u64,
+            item_json.len() as u64,
+        ]
+        .iter()
+        .any(|bytes| *bytes > MAX_ROW_FIELD_BYTES)
             || window_bytes.saturating_add(row_bytes) > MAX_WINDOW_BYTES
         {
             // 越限整页拒绝：不裁正文、不跳过越限行。
@@ -1293,7 +1302,10 @@ fn join_text_parts(content: Option<&serde_json::Value>) -> String {
 
 fn watermark_dto(watermark: &FormalWatermark) -> Result<protocol::Watermark, ReaderError> {
     let file_id = os_file_id_to_dto(
-        (u64::from(watermark.file_identity.0), watermark.file_identity.1),
+        (
+            u64::from(watermark.file_identity.0),
+            watermark.file_identity.1,
+        ),
         ReaderStage::Rollout,
     )?;
     Ok(protocol::Watermark {
@@ -1312,7 +1324,8 @@ fn formal_watermark_from_dto(
     if !watermark.file_id.is_nonzero() {
         return Err(watermark_generation_changed());
     }
-    let prefix_sha256 = decode_hex32(&watermark.prefix_sha256).ok_or_else(watermark_prefix_mismatch)?;
+    let prefix_sha256 =
+        decode_hex32(&watermark.prefix_sha256).ok_or_else(watermark_prefix_mismatch)?;
     Ok(FormalWatermark {
         file_identity: (watermark.file_id.volume, watermark.file_id.index),
         file_created: watermark.file_created,
@@ -1337,21 +1350,23 @@ fn append_event_dto(event: &FormalTurnEvent) -> Result<protocol::AppendEvent, Re
                 record_end: *record_end,
             }
         }
-        FormalTurnEvent::TurnStarted { record_end, turn_id } => protocol::AppendEvent::TurnStarted {
+        FormalTurnEvent::TurnStarted {
+            record_end,
+            turn_id,
+        } => protocol::AppendEvent::TurnStarted {
             record_end: *record_end,
             turn_id: protocol::Nullable(checked_turn_id(turn_id.as_deref())?),
         },
-        FormalTurnEvent::TurnComplete { record_end, turn_id } => {
-            protocol::AppendEvent::TurnComplete {
-                record_end: *record_end,
-                turn_id: protocol::Nullable(checked_turn_id(turn_id.as_deref())?),
-            }
-        }
-        FormalTurnEvent::MalformedRecord { record_end } => {
-            protocol::AppendEvent::MalformedRecord {
-                record_end: *record_end,
-            }
-        }
+        FormalTurnEvent::TurnComplete {
+            record_end,
+            turn_id,
+        } => protocol::AppendEvent::TurnComplete {
+            record_end: *record_end,
+            turn_id: protocol::Nullable(checked_turn_id(turn_id.as_deref())?),
+        },
+        FormalTurnEvent::MalformedRecord { record_end } => protocol::AppendEvent::MalformedRecord {
+            record_end: *record_end,
+        },
     })
 }
 
@@ -1396,10 +1411,7 @@ impl<'a> Session<'a> {
     // 七操作分派
     // --------------------------------------------------------
 
-    fn run(
-        &mut self,
-        args: &protocol::ReaderArgs,
-    ) -> Result<protocol::ReaderSuccess, ReaderError> {
+    fn run(&mut self, args: &protocol::ReaderArgs) -> Result<protocol::ReaderSuccess, ReaderError> {
         use protocol::ReaderArgs as Args;
         match args {
             Args::ResolveApprovedA(roots) => self.run_resolve(&roots.roots),
@@ -1603,10 +1615,7 @@ impl<'a> Session<'a> {
         let Some(row) = row else {
             return Err(not_found(ReaderStage::State));
         };
-        if row.archived != Some(0)
-            || !is_app_source(&row.source)
-            || row.source != expected.source
-        {
+        if row.archived != Some(0) || !is_app_source(&row.source) || row.source != expected.source {
             return Err(source_unproven(ReaderStage::State));
         }
         self.observer.reached(ReaderPoint::AfterStateVerified)?;
@@ -1836,7 +1845,8 @@ impl<'a> Session<'a> {
                         return Ok((false, None));
                     }
                     self.diag.history_status_queries += 1;
-                    let status = latest_turn_status(conn, self.scope.thread_id, ReaderStage::History)?;
+                    let status =
+                        latest_turn_status(conn, self.scope.thread_id, ReaderStage::History)?;
                     Ok((true, status))
                 })();
                 match outcome {
@@ -2066,8 +2076,7 @@ impl<'a> Session<'a> {
     // --------------------------------------------------------
 
     fn finish(&mut self) -> Result<(), ReaderError> {
-        self.diag
-            .phase(ReaderClosePhase::StateReadTransactionEnded);
+        self.diag.phase(ReaderClosePhase::StateReadTransactionEnded);
         // 停点失败也要继续关闭；关闭成功后返回停点错误。
         let mut observer_error = None;
         if let Err(error) = self.observer.reached(ReaderPoint::BeforeClose) {
@@ -2303,7 +2312,10 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].id, "call_exec_1");
         assert_eq!(cards[0].source, "rollout_readonly");
-        assert_eq!(cards[0].kind, super::protocol::PendingCardKind::ApprovalNotice);
+        assert_eq!(
+            cards[0].kind,
+            super::protocol::PendingCardKind::ApprovalNotice
+        );
         assert!(!cards[0].allows_free_input);
         assert!(cards[0].options.is_empty());
         assert!(cards[0].prompt.contains("rm -rf tmp"));
@@ -2347,7 +2359,10 @@ mod tests {
         let sh_cards = super::scan_pending_cards_from_tail(&shell_lines.join("\n"));
         assert_eq!(sh_cards.len(), 1);
         assert_eq!(sh_cards[0].id, "call_sh_1");
-        assert_eq!(sh_cards[0].kind, super::protocol::PendingCardKind::ApprovalNotice);
+        assert_eq!(
+            sh_cards[0].kind,
+            super::protocol::PendingCardKind::ApprovalNotice
+        );
         assert!(sh_cards[0].prompt.contains("chmod +x run.sh"));
         assert!(sh_cards[0].prompt.contains("make executable"));
     }

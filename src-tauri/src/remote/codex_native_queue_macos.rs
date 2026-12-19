@@ -25,7 +25,8 @@ use crate::services::codex_desktop_ipc::transport::unix as ipc_unix;
 /// macOS 官方宿主 TeamIdentifier（Apple Developer ID）。
 pub const OFFICIAL_TEAM_IDENTIFIER: &str = "2DC432GLL2";
 /// macOS 官方宿主签名组织。
-pub const OFFICIAL_AUTHORITY_SUBSTR: &str = "Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)";
+pub const OFFICIAL_AUTHORITY_SUBSTR: &str =
+    "Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)";
 /// macOS 官方宿主 CFBundleIdentifier。
 pub const OFFICIAL_BUNDLE_ID: &str = "com.openai.codex";
 /// 原生 CLI `queue` 命令硬截止（10s）。
@@ -111,7 +112,12 @@ pub(crate) fn capture_cli_stamp(path: &Path) -> Result<MacosCliStamp, MacosCliEr
     use std::ffi::CString;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| MacosCliError::CliMissingOrRejected)?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(MacosCliError::SymlinkEscape);
     }
@@ -203,7 +209,11 @@ pub(crate) fn verify_official_bundle_signature(bundle: &Path) -> Result<(), Maco
         };
     }
 
-    let args = ["-dv", "--verbose=2", bundle.to_str().ok_or(MacosCliError::NotOfficialBundle)?];
+    let args = [
+        "-dv",
+        "--verbose=2",
+        bundle.to_str().ok_or(MacosCliError::NotOfficialBundle)?,
+    ];
     let output = run_bounded_streams(
         Path::new("/usr/bin/codesign"),
         &args,
@@ -215,7 +225,9 @@ pub(crate) fn verify_official_bundle_signature(bundle: &Path) -> Result<(), Maco
     let text = String::from_utf8_lossy(&output.stderr);
     let ok = !output.timed_out
         && output.status_code == Some(0)
-        && text.lines().any(|line| line.trim() == format!("TeamIdentifier={OFFICIAL_TEAM_IDENTIFIER}"))
+        && text
+            .lines()
+            .any(|line| line.trim() == format!("TeamIdentifier={OFFICIAL_TEAM_IDENTIFIER}"))
         && text
             .lines()
             .any(|line| line.contains(OFFICIAL_AUTHORITY_SUBSTR));
@@ -253,7 +265,9 @@ pub(crate) fn probe_verified_macos_cli() -> Result<VerifiedMacosCli, MacosCliErr
 }
 
 /// 根据活体进程可执行文件路径定位并核验官方 `.app` 包与原生 CLI。
-pub(crate) fn verified_cli_for_process_exe(exe_path: &str) -> Result<VerifiedMacosCli, MacosCliError> {
+pub(crate) fn verified_cli_for_process_exe(
+    exe_path: &str,
+) -> Result<VerifiedMacosCli, MacosCliError> {
     let bundle = ipc_unix::app_bundle_prefix(exe_path).ok_or(MacosCliError::NotOfficialBundle)?;
     verify_official_bundle_signature(&bundle)?;
     let path = macos_native_cli_in_bundle(&bundle)?;

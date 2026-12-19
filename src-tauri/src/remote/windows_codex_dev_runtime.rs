@@ -520,10 +520,9 @@ pub fn approved_device_id_in(runtime_root: &Path) -> Result<String, ProfileError
     if file_type.is_symlink() || !file_type.is_file() {
         return Err(ProfileError::ApprovalMissing);
     }
-    let canonical_root = std::fs::canonicalize(runtime_root)
-        .map_err(|_| ProfileError::RuntimeRootNotIsolated)?;
-    let canonical_path =
-        std::fs::canonicalize(&path).map_err(|_| ProfileError::ApprovalMissing)?;
+    let canonical_root =
+        std::fs::canonicalize(runtime_root).map_err(|_| ProfileError::RuntimeRootNotIsolated)?;
+    let canonical_path = std::fs::canonicalize(&path).map_err(|_| ProfileError::ApprovalMissing)?;
     if !canonical_path.starts_with(&canonical_root) {
         return Err(ProfileError::ApprovalMissing);
     }
@@ -951,7 +950,10 @@ impl ScopedDevPolicy {
             return Err(ProfileError::PermitBindingMismatch);
         }
         // DB 身份与批准设备必须由守卫链实际取得（不是占位值）。
-        if permit.db_file_identity().is_none_or(|(volume, index)| volume == 0 || index == 0) {
+        if permit
+            .db_file_identity()
+            .is_none_or(|(volume, index)| volume == 0 || index == 0)
+        {
             return Err(ProfileError::PermitBindingMismatch);
         }
         if permit.approved_device_id().is_empty() {
@@ -1110,12 +1112,7 @@ impl DevOfferBook {
     /// 返回摘要记录的克隆而不是借锁内的引用：锁是短临界区，调用方不应把
     /// `MutexGuard` 生命周期泄漏到外层；记录本身只含摘要/绑定字段，克隆不复制
     /// token 明文。
-    pub fn find(
-        &self,
-        digest: &str,
-        device_id: &str,
-        now_ms: i64,
-    ) -> Option<DevOfferRecord> {
+    pub fn find(&self, digest: &str, device_id: &str, now_ms: i64) -> Option<DevOfferRecord> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
             .iter()
@@ -1130,7 +1127,10 @@ impl DevOfferBook {
     /// 当前在用（未过期）offer 数。
     pub fn live_count(&self, now_ms: i64) -> usize {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.iter().filter(|entry| entry.expires_at_ms > now_ms).count()
+        entries
+            .iter()
+            .filter(|entry| entry.expires_at_ms > now_ms)
+            .count()
     }
 }
 
@@ -1152,9 +1152,7 @@ pub trait ScopedDevRuntimeServices: Send + Sync {
     /// 构造专用 router（最小 `/m` 面 + 结构性关闭）。
     ///
     /// **未挂/不允许的路由一律结构性关闭**；未命中请求**绝不**落到普通 router。
-    fn build_router(
-        self: std::sync::Arc<Self>,
-    ) -> Result<axum::Router, DevRuntimeError>;
+    fn build_router(self: std::sync::Arc<Self>) -> Result<axum::Router, DevRuntimeError>;
 
     /// 启动恢复：在 `axum::serve` 与 ready 状态**之前**同步完成持久动作恢复。
     ///
@@ -1253,9 +1251,7 @@ impl WindowsCodexDevRuntime {
 
     /// 递增设置 epoch（撤销未登记资格；不改动作行、不触发探测/投递）。
     pub fn bump_epoch(&self) -> u64 {
-        self.epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 
     /// 专用 offer 簿。
@@ -1316,10 +1312,7 @@ impl std::error::Error for DevRuntimeError {}
 pub fn windows_codex_native_dev_router(
     runtime: std::sync::Arc<WindowsCodexDevRuntime>,
 ) -> Result<axum::Router, DevRuntimeError> {
-    let services = runtime
-        .services
-        .clone()
-        .ok_or(DevRuntimeError::NotWired)?;
+    let services = runtime.services.clone().ok_or(DevRuntimeError::NotWired)?;
     services.build_router()
 }
 
@@ -1331,10 +1324,7 @@ pub fn windows_codex_native_dev_router(
 pub async fn serve_windows_codex_native_dev_listener(
     runtime: std::sync::Arc<WindowsCodexDevRuntime>,
 ) -> Result<(), DevRuntimeError> {
-    let services = runtime
-        .services
-        .clone()
-        .ok_or(DevRuntimeError::NotWired)?;
+    let services = runtime.services.clone().ok_or(DevRuntimeError::NotWired)?;
     services.recover_pending_actions()?;
     services.serve_listener()
 }

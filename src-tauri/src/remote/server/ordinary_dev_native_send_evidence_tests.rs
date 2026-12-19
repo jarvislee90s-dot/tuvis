@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 /// 旧契约指纹（契约演进前的 F）。
 const OLD_FINGERPRINT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// 当前契约指纹（契约演进后的 F，本组用例的「当前 F」）。
-const CURRENT_FINGERPRINT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const CURRENT_FINGERPRINT: &str =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// 直接转发到运行端的 `(operation, current F)` 检索入口。
 fn parse_evidence_for(json: &str, current_fingerprint: &str) -> EvidenceLoad {
@@ -284,8 +285,8 @@ fn ordinary_dev_native_send_evidence_parse_queue_usage_sorts_required_params_by_
 
 /// 可选段参数不得进 `required_params`，也不得被当作 `forbidden_params`。
 #[test]
-fn ordinary_dev_native_send_evidence_parse_queue_usage_ignores_optional_segment_when_checking_forbidden()
-{
+fn ordinary_dev_native_send_evidence_parse_queue_usage_ignores_optional_segment_when_checking_forbidden(
+) {
     let help = "Usage: codex queue --thread <THREAD> --message <TEXT> [--idle-timeout <SECONDS>]\n\nOptions:\n  --thread <THREAD>  线程 id\n  --message <TEXT>  消息文本\n  --idle-timeout <SECONDS>  空闲超时（可选）\n";
 
     let contract = probe::parse_queue_usage(help).expect("带可选段的帮助必须能解析");
@@ -458,8 +459,7 @@ fn ordinary_dev_native_send_evidence_canonical_and_observed_contract_shapes_matc
 
     // —— 正式记录契约：由合法 Expected 派生 vs 黄金向量 ——
     use crate::remote::codex_native_queue_reader::protocol::{
-        Expected, FileId, LocatedObject, MaybeAbsentObject, Nullable, Roots,
-        SessionMetaExpectation,
+        Expected, FileId, LocatedObject, MaybeAbsentObject, Nullable, Roots, SessionMetaExpectation,
     };
     let expected = Expected {
         roots: Roots {
@@ -653,7 +653,10 @@ fn ordinary_dev_native_send_capability_multi_f_and_scoped_revoke() {
         );
     }
     let pending = cap::evaluate_one(cap::OrdinaryCapability::EnqueueLoadedIdleText, &facts, None);
-    assert!(!pending.allowed, "无当前 F 证据时写能力必须拒绝: {pending:?}");
+    assert!(
+        !pending.allowed,
+        "无当前 F 证据时写能力必须拒绝: {pending:?}"
+    );
     assert_eq!(
         pending.diagnostic_code,
         Some("write_evidence_pending"),
@@ -824,8 +827,7 @@ fn task3_expected() -> crate::remote::codex_native_queue_reader::protocol::Expec
 #[test]
 fn ordinary_dev_native_send_export_observed_contracts_json_matches_fingerprint() {
     let facts = task3_facts();
-    let json = probe::export_observed_contracts_json(&facts)
-        .expect("三项契约齐备的观测必须能导出");
+    let json = probe::export_observed_contracts_json(&facts).expect("三项契约齐备的观测必须能导出");
     let view: serde_json::Value = serde_json::from_str(&json).expect("导出必须是合法 JSON");
 
     // 三项契约与四个摘要字段齐备。

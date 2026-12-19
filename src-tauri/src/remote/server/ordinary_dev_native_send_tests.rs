@@ -261,17 +261,15 @@ impl Env {
                 "INSERT INTO thread_items VALUES(?1,'turn-a','u1',1,0,?2,'userMessage')",
                 rusqlite::params![
                     THREAD_A,
-                    json!({"content":[{"type":"text","text":"ORDINARY_READ_SENTINEL"}]}).to_string()
+                    json!({"content":[{"type":"text","text":"ORDINARY_READ_SENTINEL"}]})
+                        .to_string()
                 ],
             )
             .unwrap();
         history
             .execute(
                 "INSERT INTO thread_items VALUES(?1,'turn-a','a1',2,0,?2,'agentMessage')",
-                rusqlite::params![
-                    THREAD_A,
-                    json!({"text":"ORDINARY_READ_REPLY"}).to_string()
-                ],
+                rusqlite::params![THREAD_A, json!({"text":"ORDINARY_READ_REPLY"}).to_string()],
             )
             .unwrap();
         drop(history);
@@ -450,7 +448,9 @@ impl Fixture {
     }
 
     fn offer_count(&self) -> usize {
-        crate::remote::ordinary_dev_native_send::active_offer_count((chrono::Utc::now()).timestamp_millis())
+        crate::remote::ordinary_dev_native_send::active_offer_count(
+            (chrono::Utc::now()).timestamp_millis(),
+        )
     }
 
     /// 夹具读者的忙闲三态（真实 reader 路径按它返回）。
@@ -549,7 +549,10 @@ async fn request(
     let res = app.clone().oneshot(b.body(data).unwrap()).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn hex64(v: &Value) -> bool {
@@ -601,7 +604,10 @@ async fn ordinary_dev_native_send_red_unhinted_get_then_post() {
             .is_some(),
         "actionId 必须是真实账本主键: {view}"
     );
-    assert!(hex64(&view["actionTicket"]), "actionTicket 必须是真票: {view}");
+    assert!(
+        hex64(&view["actionTicket"]),
+        "actionTicket 必须是真票: {view}"
+    );
     assert_eq!(view["ticketExpiresInMs"], 120_000, "{view}");
     assert!(view["pairingScope"].is_string(), "{view}");
     assert_eq!(view["hostId"], "local", "{view}");
@@ -609,7 +615,11 @@ async fn ordinary_dev_native_send_red_unhinted_get_then_post() {
 
     // GET 的账本事实：恰一张未消费原票、零动作、零执行器调用。
     let (tickets, unconsumed, actions) = f.ledger_counts();
-    assert_eq!((tickets, unconsumed, actions), (1, 1, 0), "GET 必须只签一张真票");
+    assert_eq!(
+        (tickets, unconsumed, actions),
+        (1, 1, 0),
+        "GET 必须只签一张真票"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "GET 不得调用执行边界");
     assert_eq!(nq::cli_exec_count(), 0, "GET 不得产生 CLI 调用");
 
@@ -657,8 +667,7 @@ async fn ordinary_dev_native_send_red_unhinted_get_then_post() {
 // ============================================================
 
 /// 夹具：是否让 `CaptureWatermarkA` 失败（P0-3「水位不全」逐项取证）。
-static REFUSE_WATERMARK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static REFUSE_WATERMARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn fixture_refuses_watermark() -> bool {
     REFUSE_WATERMARK.load(Ordering::SeqCst)
@@ -739,9 +748,7 @@ fn reset_ordinary_reader_counters() {
 /// 绑定夹具读者：所有资料来自用例的隔离临时根，对真实绑定内核做同核计算。
 struct BoundFixtureReader;
 
-impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient
-    for BoundFixtureReader
-{
+impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for BoundFixtureReader {
     fn run_once(
         &self,
         call: &crate::remote::codex_native_queue_reader::reader_client::ReaderCall,
@@ -914,9 +921,7 @@ fn current_test_observation() -> crate::remote::ordinary_dev_native_send::probe:
         facts: cap::ObservedFacts {
             host: cap::HostFacts {
                 unique_host: true,
-                package_full_name: Some(
-                    "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".into(),
-                ),
+                package_full_name: Some("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".into()),
                 package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
                 cli_in_package: true,
                 cli_identity_proven: true,
@@ -956,7 +961,9 @@ fn install_ordinary_fixture_evidence() {
     let storage = crate::remote::ordinary_dev_native_send::probe::canonical_storage_contract();
     let formal = crate::remote::ordinary_dev_native_send::probe::canonical_formal_contract();
     let evidence = cap::SemanticEvidence {
-        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText.as_str().to_string(),
+        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText
+            .as_str()
+            .to_string(),
         fingerprint: cap::contract_fingerprint(&argv, &storage, &formal),
         argv_hash: Some(cap::argv_contract_hash(&argv)),
         storage_hash: Some(cap::storage_contract_hash(&storage)),
@@ -1010,13 +1017,12 @@ fn install_ordinary_fixture_evidence() {
 /// 安装普通绑定夹具读者（**不**写全局 `Expected`；启动范围按夹具显式安装）。
 fn install_ordinary_binding_reader(thread_id: &str, data_root: &std::path::Path) {
     let codex_home = data_root.join(".codex");
-    let startup =
-        crate::remote::codex_native_queue_reader::windows_process::StartupScope::new(
-            thread_id,
-            &data_root.to_string_lossy(),
-            &codex_home.to_string_lossy(),
-        )
-        .expect("fixture startup scope must be well-formed");
+    let startup = crate::remote::codex_native_queue_reader::windows_process::StartupScope::new(
+        thread_id,
+        &data_root.to_string_lossy(),
+        &codex_home.to_string_lossy(),
+    )
+    .expect("fixture startup scope must be well-formed");
     identity::install_test_startup_scope(Some(startup));
     crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client(Some(
         Arc::new(BoundFixtureReader),
@@ -1046,7 +1052,10 @@ fn ordinary_dev_native_send_binding_concurrent_cards_do_not_cross() {
     let codex_home = data_root.join(".codex");
     // 第一次绑定 A：拿到按动作持有的 Expected。
     let (ea, _ea_scope) = crate::remote::ordinary_dev_native_send::bind_action_target(
-        &runtime, &data_root, &codex_home, THREAD_A,
+        &runtime,
+        &data_root,
+        &codex_home,
+        THREAD_A,
     )
     .expect("A 绑定必须成功");
     // 换卡：夹具读者按**本次动作**的启动范围重装（生产由 bind_action_target 从
@@ -1054,7 +1063,10 @@ fn ordinary_dev_native_send_binding_concurrent_cards_do_not_cross() {
     install_ordinary_binding_reader(THREAD_B, &data_root);
     // 第二次绑定 B：必须**不**影响已持有的 A 的 Expected（不串线）。
     let (eb, _eb_scope) = crate::remote::ordinary_dev_native_send::bind_action_target(
-        &runtime, &data_root, &codex_home, THREAD_B,
+        &runtime,
+        &data_root,
+        &codex_home,
+        THREAD_B,
     )
     .expect("B 绑定必须成功");
 
@@ -1070,7 +1082,10 @@ fn ordinary_dev_native_send_binding_concurrent_cards_do_not_cross() {
     };
     assert_eq!(norm(std::path::Path::new(&ea.rollout.path)), norm(&a));
     assert_eq!(norm(std::path::Path::new(&eb.rollout.path)), norm(&b));
-    assert_ne!(ea.rollout.path, eb.rollout.path, "两张卡不得指向同一 rollout");
+    assert_ne!(
+        ea.rollout.path, eb.rollout.path,
+        "两张卡不得指向同一 rollout"
+    );
     // 关键：两张卡没有通过全局槽相互覆盖（全局槽未被写入）。
     assert!(
         identity::established().is_none(),
@@ -1101,7 +1116,10 @@ fn ordinary_dev_native_send_binding_rejects_untrusted_targets_before_resolving()
     // ① 空线程：词法直接拒，不启动读者。
     assert_eq!(
         crate::remote::ordinary_dev_native_send::bind_action_target(
-            &runtime, &data_root, &codex_home, "  "
+            &runtime,
+            &data_root,
+            &codex_home,
+            "  "
         ),
         Err(crate::remote::ordinary_dev_native_send::BindError::ThreadNotProven)
     );
@@ -1278,7 +1296,10 @@ async fn ordinary_dev_native_send_http_wrong_thread_zero_dispatch() {
     // 普通 GET 的资格拒绝按既有边界返回 200 + injectable:false（与 M1/专用同口径）。
     assert_eq!(status, StatusCode::OK, "资格拒绝仍是 200: {view}");
     assert_eq!(view["injectable"], false, "未证明的卡不得可发: {view}");
-    assert_eq!(view["codexWindowsText"]["presentation"], "thread_ineligible", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "thread_ineligible",
+        "{view}"
+    );
     assert!(view["actionTicket"].is_null(), "{view}");
     assert_eq!(before, f.ledger_counts(), "错卡不得写票");
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
@@ -1324,7 +1345,10 @@ async fn ordinary_dev_native_send_http_generation_change_zero_dispatch() {
     let (action_id, ticket) = issue_fields(&view);
     crate::remote::ordinary_dev_native_send::revoke_all_offers();
     let (status, body) = post_nq(&f, &jar, &action_id, &ticket, "synthetic ordinary dev").await;
-    assert!(status.is_client_error(), "设置变化后 offer 失效须拒: {body}");
+    assert!(
+        status.is_client_error(),
+        "设置变化后 offer 失效须拒: {body}"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "设置变化零派发");
 
     // (b) 宿主代际变化：票上冻结代际与当前不符。
@@ -1441,9 +1465,7 @@ p0_3_gate_case!(
 );
 p0_3_gate_case!(
     ordinary_dev_native_send_p0_3_gate_busy_unproven,
-    |f: &Fixture| f.set_reader_busy(
-        crate::remote::codex_native_queue_identity::NqBusy::NoEvidence
-    )
+    |f: &Fixture| f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::NoEvidence)
 );
 #[tokio::test]
 async fn ordinary_dev_native_send_p0_3_gate_thread_busy() {
@@ -1452,23 +1474,33 @@ async fn ordinary_dev_native_send_p0_3_gate_thread_busy() {
     f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
     let (status, view) = get_info(&f, &jar).await;
     assert_eq!(status, StatusCode::OK, "忙时本地队列仍是 200: {view}");
-    assert_eq!(view["injectable"], true, "Task 8 忙时允许入 Tuvis 本地队列: {view}");
-    assert_eq!(view["queueLocalOnly"], true, "忙时仅入本地队列: {view}");
-    assert_eq!(view["reasonCode"], "nq_thread_busy", "忙时原因码仍保留: {view}");
     assert_eq!(
-        view["codexWindowsText"]["presentation"],
-        "native_queue_busy_local",
+        view["injectable"], true,
+        "Task 8 忙时允许入 Tuvis 本地队列: {view}"
+    );
+    assert_eq!(view["queueLocalOnly"], true, "忙时仅入本地队列: {view}");
+    assert_eq!(
+        view["reasonCode"], "nq_thread_busy",
+        "忙时原因码仍保留: {view}"
+    );
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_queue_busy_local",
         "忙时展示态应为 native_queue_busy_local: {view}"
     );
-    assert!(view["actionTicket"].is_string(), "忙时本地队列需签发有效票据: {view}");
+    assert!(
+        view["actionTicket"].is_string(),
+        "忙时本地队列需签发有效票据: {view}"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "忙时入本地队零 CLI 派发");
 }
 p0_3_gate_case!(
     ordinary_dev_native_send_p0_3_gate_cli_unverified,
     |f: &Fixture| f.set_host_cli_unverified()
 );
-p0_3_gate_case!(ordinary_dev_native_send_p0_3_gate_barrier_present, |f: &Fixture| f
-    .arm_barrier());
+p0_3_gate_case!(
+    ordinary_dev_native_send_p0_3_gate_barrier_present,
+    |f: &Fixture| f.arm_barrier()
+);
 #[tokio::test]
 async fn ordinary_dev_native_send_p0_3_gate_queue_paused() {
     let f = Fixture::new();
@@ -1476,15 +1508,24 @@ async fn ordinary_dev_native_send_p0_3_gate_queue_paused() {
     f.pause_queue();
     let (status, view) = get_info(&f, &jar).await;
     assert_eq!(status, StatusCode::OK, "暂停态本地队列仍是 200: {view}");
-    assert_eq!(view["injectable"], true, "暂停态新消息允许入 Tuvis 本地队列: {view}");
+    assert_eq!(
+        view["injectable"], true,
+        "暂停态新消息允许入 Tuvis 本地队列: {view}"
+    );
     assert_eq!(view["queueLocalOnly"], true, "暂停态仅入本地队列: {view}");
     assert_eq!(
-        view["codexWindowsText"]["presentation"],
-        "native_queue_busy_local",
+        view["codexWindowsText"]["presentation"], "native_queue_busy_local",
         "暂停态展示态应为 native_queue_busy_local: {view}"
     );
-    assert!(view["actionTicket"].is_string(), "暂停态本地队列需签发有效票据: {view}");
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "暂停态入本地队零 CLI 派发");
+    assert!(
+        view["actionTicket"].is_string(),
+        "暂停态本地队列需签发有效票据: {view}"
+    );
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "暂停态入本地队零 CLI 派发"
+    );
 }
 
 /// P0-3：真实设置写入（`apply_windows_codex_text_status` 的写入口）推进 epoch
@@ -1561,7 +1602,10 @@ async fn ordinary_dev_native_send_p0_4_nq_ticket_cannot_switch_route() {
             "NQ 票不得借 {route} 重放: {status} {body}"
         );
         // 精确断言：只有普通实例的原票围栏会产生这个 reasonCode。
-        let code = body["reasonCode"].as_str().or(body["error"].as_str()).unwrap_or("");
+        let code = body["reasonCode"]
+            .as_str()
+            .or(body["error"].as_str())
+            .unwrap_or("");
         assert_eq!(
             code, "codex_send_route_changed",
             "{route} 必须由原票围栏拒绝（而不是被别的门兜底）: {status} {body}"
@@ -1586,8 +1630,14 @@ async fn ordinary_dev_native_send_p0_4_nq_ticket_cannot_switch_route() {
     )
     .await;
     eprintln!("P04_NOROUTE STATUS={status} BODY={body}");
-    assert!(status.is_client_error(), "缺路由的 NQ 票必须拒: {status} {body}");
-    let code = body["reasonCode"].as_str().or(body["error"].as_str()).unwrap_or("");
+    assert!(
+        status.is_client_error(),
+        "缺路由的 NQ 票必须拒: {status} {body}"
+    );
+    let code = body["reasonCode"]
+        .as_str()
+        .or(body["error"].as_str())
+        .unwrap_or("");
     assert_eq!(
         code, "codex_send_route_changed",
         "缺路由必须由原票围栏拒绝: {status} {body}"
@@ -1616,9 +1666,13 @@ async fn ordinary_dev_native_send_p0_2_legal_post_skips_m1_ipc_resolution() {
         "普通 POST 不得调用 M1 IPC 解析"
     );
     // 到达冻结事务并走共用内核：动作行 + NQ 动作事实都在。
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1, "必须到达唯一执行边界一次");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        1,
+        "必须到达唯一执行边界一次"
+    );
     assert_eq!(f.action_count(), 1, "必须经过冻结事务登记动作");
-} 
+}
 
 /// P0-7：启动资格的三项条件逐项验证（core 单独编入**不**授予运行许可）。
 #[test]
@@ -1690,11 +1744,7 @@ fn reset_ordinary_read_calls() {
     ORDINARY_READ_CALLS.store(0, Ordering::SeqCst);
 }
 
-async fn get_messages(
-    f: &Fixture,
-    jar: &str,
-    query: &str,
-) -> (StatusCode, Value) {
+async fn get_messages(f: &Fixture, jar: &str, query: &str) -> (StatusCode, Value) {
     request(
         &f.app,
         "GET",
@@ -1718,7 +1768,11 @@ async fn ordinary_dev_native_send_p0_6_messages_go_through_reader() {
     reset_ordinary_read_calls();
 
     let (status, body) = get_messages(&f, &jar, "limit=10").await;
-    assert_eq!(status, StatusCode::OK, "普通卡正文必须可读: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "普通卡正文必须可读: {status} {body}"
+    );
     let text = body.to_string();
     assert!(
         text.contains("ORDINARY_READ_SENTINEL"),
@@ -1741,8 +1795,7 @@ async fn ordinary_dev_native_send_p0_6_sqlite_bypass_rejected() {
     let (jar, _) = pair(&f.app).await;
     reset_ordinary_read_calls();
 
-    let (status, body) =
-        get_messages(&f, &jar, "limit=10&codex_saved_source=thread_history").await;
+    let (status, body) = get_messages(&f, &jar, "limit=10&codex_saved_source=thread_history").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -1771,9 +1824,7 @@ async fn ordinary_dev_native_send_p0_6_reader_failure_never_falls_back() {
 
     // 让 reader 端口整体失败（模拟读者不可用/拒绝）：正文**不得**从父端回退。
     struct RefusingReader;
-    impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient
-        for RefusingReader
-    {
+    impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for RefusingReader {
         fn run_once(
             &self,
             _: &crate::remote::codex_native_queue_reader::reader_client::ReaderCall,
@@ -1884,9 +1935,11 @@ async fn ordinary_dev_native_send_p0_5_unready_never_reports_native_ready() {
 /// 它先做纯判定，资格不成立时立即返回、`touched_store == false`。
 #[test]
 fn ordinary_dev_native_send_p0_7_startup_matrix_never_touches_store() {
-    use crate::remote::ordinary_dev_native_send::{startup_install_if_eligible, StartupInstallOutcome};
     use crate::candidate_guard::{
         CANDIDATE_IDENTIFIER, WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER, WINDOWS_NATIVE_QUEUE_IDENTIFIER,
+    };
+    use crate::remote::ordinary_dev_native_send::{
+        startup_install_if_eligible, StartupInstallOutcome,
     };
     let ordinary_id = "com.jarvis.tuvis";
     let rejected = StartupInstallOutcome {
@@ -2000,10 +2053,7 @@ async fn ordinary_dev_native_send_restart_invalidates_unregistered_ticket() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "重启后零重派");
     // 账本不新增票据（旧票仍在，仍未被消费）。
     let tickets_after = f.ledger_counts();
-    assert_eq!(
-        tickets_after.0, tickets_before.0,
-        "重启后不得新增票据"
-    );
+    assert_eq!(tickets_after.0, tickets_before.0, "重启后不得新增票据");
     let disposition: Option<String> = Connection::open(&f.path)
         .unwrap()
         .query_row(
@@ -2034,7 +2084,13 @@ async fn ordinary_dev_native_send_same_ticket_true_concurrent_single_dispatch() 
         "codexRoute": nq::ROUTE,
     });
     let (a, b) = tokio::join!(
-        request(&f.app, "POST", "/m/api/v1/session-send", &jar, Some(body.clone())),
+        request(
+            &f.app,
+            "POST",
+            "/m/api/v1/session-send",
+            &jar,
+            Some(body.clone())
+        ),
         request(&f.app, "POST", "/m/api/v1/session-send", &jar, Some(body)),
     );
     // 至少一个成功受理；合计**恰好一次**执行边界调用。
@@ -2177,7 +2233,11 @@ async fn ordinary_dev_native_send_repair_task2_raw_root_reaches_reader_verbatim(
             "raw 无 verbatim 前缀时 recorded 也不得带 verbatim 前缀: {recorded:?}"
         );
     }
-    assert_eq!(status, StatusCode::OK, "原始根正文必须可读: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "原始根正文必须可读: {status} {body}"
+    );
     assert!(
         body.to_string().contains("ORDINARY_READ_SENTINEL"),
         "必须读回夹具正文哨兵: {body}"
@@ -2221,12 +2281,7 @@ fn ordinary_dev_native_send_repair_task2_root_rejects_equal_parent_and_codex_hom
     let raw_db_path = store_dir.join("tuvis.db");
     let conn = open_materialized_store(&raw_db_path);
     std::fs::create_dir_all(&store_dir).unwrap();
-    assert_install_rejected(
-        &conn,
-        &raw_db_path,
-        &store_dir,
-        "父目录与 codex_home 相等",
-    );
+    assert_install_rejected(&conn, &raw_db_path, &store_dir, "父目录与 codex_home 相等");
 }
 
 #[test]
@@ -2312,12 +2367,7 @@ fn ordinary_dev_native_send_repair_task2_root_rejects_illegal_raw_paths() {
     let relative = PathBuf::from("relative-store").join("tuvis.db");
     assert_install_rejected(&conn, &relative, &codex_home, "raw_db_path 是相对路径");
 
-    let dotdot = env
-        .root
-        .path()
-        .join("sub")
-        .join("..")
-        .join("tuvis.db");
+    let dotdot = env.root.path().join("sub").join("..").join("tuvis.db");
     assert_install_rejected(&conn, &dotdot, &codex_home, "raw_db_path 含 .. 组件");
 
     let empty = PathBuf::new();
@@ -2333,7 +2383,11 @@ async fn ordinary_dev_native_send_repair_task2_busy_reader_still_reads_without_b
     reset_ordinary_reader_counters();
 
     let (status, body) = get_messages(&f, &jar, "limit=10").await;
-    assert_eq!(status, StatusCode::OK, "Busy 时正文必须可读: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Busy 时正文必须可读: {status} {body}"
+    );
     assert!(
         body.to_string().contains("ORDINARY_READ_SENTINEL"),
         "Busy 时必须读回夹具正文哨兵: {body}"
@@ -2359,7 +2413,8 @@ async fn ordinary_dev_native_send_repair_task2_busy_reader_still_reads_without_b
 
 /// P1-2：App 置 NoEvidence 时正文仍可读（忙闲不可证不阻断已提交记录读取）。
 #[tokio::test]
-async fn ordinary_dev_native_send_repair_task2_noevidence_reader_still_reads_without_busy_or_watermark() {
+async fn ordinary_dev_native_send_repair_task2_noevidence_reader_still_reads_without_busy_or_watermark(
+) {
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
     f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::NoEvidence);
@@ -2681,8 +2736,7 @@ mod capability_policy {
 
     /// 与登记脚本黄金向量共用（JS 侧 `register-ordinary-queue-evidence.test.mjs`
     /// 同值）：领域串 + 排序规范 JSON 的 SHA-256。
-    const GOLDEN_F: &str =
-        "71c1060a174b1d1c070ad4f2a770c7ff46d0814994897e1ba8e7f19e7c317e1a";
+    const GOLDEN_F: &str = "71c1060a174b1d1c070ad4f2a770c7ff46d0814994897e1ba8e7f19e7c317e1a";
     const GOLDEN_ARGV_HASH: &str =
         "09555f71b677683c32dc64083bf449d979df47c216cc26f11eb68cb1f82d2951";
     const GOLDEN_FORMAL_HASH: &str =
@@ -2691,8 +2745,7 @@ mod capability_policy {
         "2ec74bf4a8c065b0cae0139ec308600df75f9e54a0a82320b0e2ffab7355e8e3";
     const NEW_PACKAGE_FULL_NAME: &str = "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0";
     const NEW_CLI_VERSION: &str = "0.177.1";
-    const NEW_CLI_SHA256: &str =
-        "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef";
+    const NEW_CLI_SHA256: &str = "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef";
 
     fn baseline_argv() -> ArgvContract {
         // 与生产 `probe::canonical_argv_contract()` 同形（`required_params` 按
@@ -2760,7 +2813,10 @@ mod capability_policy {
                 },
                 StorageTable {
                     name: "queued_thread_revisions".into(),
-                    columns: vec![col("revision", "INTEGER", true), col("thread_id", "TEXT", false)],
+                    columns: vec![
+                        col("revision", "INTEGER", true),
+                        col("thread_id", "TEXT", false),
+                    ],
                 },
             ],
         }
@@ -2805,9 +2861,7 @@ mod capability_policy {
         ObservedFacts {
             host: HostFacts {
                 unique_host: true,
-                package_full_name: Some(
-                    "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".into(),
-                ),
+                package_full_name: Some("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".into()),
                 package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
                 cli_in_package: true,
                 cli_identity_proven: true,
@@ -2845,9 +2899,7 @@ mod capability_policy {
         report: &'a CapabilityReport,
         capability: OrdinaryCapability,
     ) -> &'a CapabilityConclusion {
-        report
-            .get(capability)
-            .expect("报告必须覆盖全部六项能力")
+        report.get(capability).expect("报告必须覆盖全部六项能力")
     }
 
     fn assert_allowed(report: &CapabilityReport, capability: OrdinaryCapability) {
@@ -2896,10 +2948,7 @@ mod capability_policy {
         );
         for capability in OrdinaryCapability::ALL {
             assert_allowed(&report_before, capability);
-            assert_allowed(
-                &report_after,
-                capability,
-            );
+            assert_allowed(&report_after, capability);
         }
     }
 
@@ -2914,7 +2963,8 @@ mod capability_policy {
             .storage
             .as_mut()
             .expect("夹具 storage 必须在场")
-            .tables[0].columns[3]
+            .tables[0]
+            .columns[3]
             .column_type = "TEXT".into();
 
         let report = evaluate_all(&changed, Some(&evidence));
@@ -2958,11 +3008,7 @@ mod capability_policy {
                 assert_allowed(&report, capability);
             }
         }
-        let single = evaluate_one(
-            OrdinaryCapability::EnqueueLoadedIdleText,
-            &facts,
-            None,
-        );
+        let single = evaluate_one(OrdinaryCapability::EnqueueLoadedIdleText, &facts, None);
         assert_eq!(
             single, *write,
             "evaluate_one 与 evaluate_all 的结论必须一致"
@@ -3256,24 +3302,22 @@ mod capability_policy {
     fn ordinary_dev_native_send_capability_golden_vector_field_order_and_rejections() {
         // 跨端黄金向量：Rust 与登记脚本共用同一 F 与三项分项摘要。
         assert_eq!(
-            contract_fingerprint(
-                &baseline_argv(),
-                &baseline_storage(),
-                &baseline_formal()
-            ),
+            contract_fingerprint(&baseline_argv(), &baseline_storage(), &baseline_formal()),
             GOLDEN_F,
             "契约指纹须与登记脚本黄金向量一致"
         );
         assert_eq!(argv_contract_hash(&baseline_argv()), GOLDEN_ARGV_HASH);
-        assert_eq!(storage_contract_hash(&baseline_storage()), GOLDEN_STORAGE_HASH);
+        assert_eq!(
+            storage_contract_hash(&baseline_storage()),
+            GOLDEN_STORAGE_HASH
+        );
         assert_eq!(formal_contract_hash(&baseline_formal()), GOLDEN_FORMAL_HASH);
 
         // 字段序无关：键序不同的等价 argv 对象解析后分项摘要相同。
         // 与生产 canonical argv 同序（`--message` 在前，按参数名排序）。
         let ordered = r#"{"subcommand":"queue","requiredParams":[{"name":"--message","valueName":"TEXT","required":true,"semantic":"message text"},{"name":"--thread","valueName":"THREAD","required":true,"semantic":"thread id"}],"forbiddenParams":["--resume","--remote","--profile","--strict-config"]}"#;
         let shuffled = r#"{"forbiddenParams":["--resume","--remote","--profile","--strict-config"],"requiredParams":[{"semantic":"message text","required":true,"valueName":"TEXT","name":"--message"},{"semantic":"thread id","required":true,"valueName":"THREAD","name":"--thread"}],"subcommand":"queue"}"#;
-        let first: ArgvContract =
-            serde_json::from_str(ordered).expect("基线 argv JSON 必须可解析");
+        let first: ArgvContract = serde_json::from_str(ordered).expect("基线 argv JSON 必须可解析");
         let second: ArgvContract =
             serde_json::from_str(shuffled).expect("乱序 argv JSON 必须可解析");
         assert_eq!(
@@ -3304,7 +3348,8 @@ mod capability_policy {
             "嵌套重复键必须拒绝"
         );
         // 未知字段拒绝（契约解析层 deny_unknown_fields）。
-        let with_unknown = r#"{"subcommand":"queue","requiredParams":[],"forbiddenParams":[],"bogusField":1}"#;
+        let with_unknown =
+            r#"{"subcommand":"queue","requiredParams":[],"forbiddenParams":[],"bogusField":1}"#;
         assert!(
             serde_json::from_str::<ArgvContract>(with_unknown).is_err(),
             "未知字段必须拒绝（不得猜测接受）"
@@ -3433,7 +3478,10 @@ fn repair_task4_outstanding(f: &Fixture, action_id: &str) -> i64 {
 async fn repair_task4_sign_and_post(f: &Fixture, jar: &str) -> (String, String) {
     let (status, view) = get_info(f, jar).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["codexWindowsText"]["presentation"], "native_ready", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_ready",
+        "{view}"
+    );
     let (action_id, ticket) = issue_fields(&view);
     let (status, body) = post_nq(f, jar, &action_id, &ticket, "synthetic ordinary dev").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3446,12 +3494,16 @@ async fn repair_task4_sign_and_post(f: &Fixture, jar: &str) -> (String, String) 
 /// 同一回合正式回复 + `task_complete` 后才 `replied_completed` 并解除屏障；
 /// 全程执行计数恒 1（绝不二次派发）。（P1-3 主用例）
 #[tokio::test]
-async fn ordinary_dev_native_send_repair_task4_action_get_advances_observed_then_replied_without_redispatch()
-{
+async fn ordinary_dev_native_send_repair_task4_action_get_advances_observed_then_replied_without_redispatch(
+) {
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
     let (action_id, ticket) = repair_task4_sign_and_post(&f, &jar).await;
-    assert_eq!(repair_task4_outstanding(&f, &action_id), 1, "受理后屏障在位");
+    assert_eq!(
+        repair_task4_outstanding(&f, &action_id),
+        1,
+        "受理后屏障在位"
+    );
 
     // 同一回合开始 + 只有用户记录、无回复：GET 认领到线程内，但**不结案**。
     // （`task_started` 与 delivery 测试 late-reply 序列同形——回合关系判定需要
@@ -3465,8 +3517,15 @@ async fn ordinary_dev_native_send_repair_task4_action_get_advances_observed_then
     );
     let (status, body) = repair_task4_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["phase"], "observed_in_thread", "仅见用户记录不得结案: {body}");
-    assert_eq!(repair_task4_outstanding(&f, &action_id), 1, "观察阶段屏障不得解除");
+    assert_eq!(
+        body["phase"], "observed_in_thread",
+        "仅见用户记录不得结案: {body}"
+    );
+    assert_eq!(
+        repair_task4_outstanding(&f, &action_id),
+        1,
+        "观察阶段屏障不得解除"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1, "对账 GET 绝不二次派发");
     assert_eq!(nq::cli_exec_count(), 1);
 
@@ -3477,7 +3536,10 @@ async fn ordinary_dev_native_send_repair_task4_action_get_advances_observed_then
     );
     let (status, body) = repair_task4_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["phase"], "observed_in_thread", "无完成事件不得结案: {body}");
+    assert_eq!(
+        body["phase"], "observed_in_thread",
+        "无完成事件不得结案: {body}"
+    );
     assert_eq!(repair_task4_outstanding(&f, &action_id), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1, "仍不得二次派发");
 
@@ -3489,7 +3551,11 @@ async fn ordinary_dev_native_send_repair_task4_action_get_advances_observed_then
     let (status, body) = repair_task4_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["phase"], "replied_completed", "{body}");
-    assert_eq!(repair_task4_outstanding(&f, &action_id), 0, "结案后屏障必须解除");
+    assert_eq!(
+        repair_task4_outstanding(&f, &action_id),
+        0,
+        "结案后屏障必须解除"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1, "结案绝不二次派发");
     assert_eq!(nq::cli_exec_count(), 1);
 }
@@ -3509,7 +3575,11 @@ async fn ordinary_dev_native_send_repair_task4_busy_observable_never_concludes()
         body["phase"], "queued_waiting",
         "Busy 对账不得推进阶段（保持不变）: {body}"
     );
-    assert_eq!(repair_task4_outstanding(&f, &action_id), 1, "Busy 不得解除屏障");
+    assert_eq!(
+        repair_task4_outstanding(&f, &action_id),
+        1,
+        "Busy 不得解除屏障"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1, "Busy 对账零新增执行");
     assert_eq!(nq::cli_exec_count(), 1);
 
@@ -3522,7 +3592,10 @@ async fn ordinary_dev_native_send_repair_task4_busy_observable_never_concludes()
     );
     let (status, body) = repair_task4_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["phase"], "observed_in_thread", "Idle+证据必须推进: {body}");
+    assert_eq!(
+        body["phase"], "observed_in_thread",
+        "Idle+证据必须推进: {body}"
+    );
     assert_eq!(repair_task4_outstanding(&f, &action_id), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
@@ -3599,8 +3672,8 @@ async fn ordinary_dev_native_send_repair_task4_restart_recovers_binding_without_
 
 /// ④ 无新证据重放：同一 GET 连续调用，第二次不得新增执行、动作数不变。
 #[tokio::test]
-async fn ordinary_dev_native_send_repair_task4_action_get_replay_without_new_evidence_no_redispatch()
-{
+async fn ordinary_dev_native_send_repair_task4_action_get_replay_without_new_evidence_no_redispatch(
+) {
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
     let (action_id, ticket) = repair_task4_sign_and_post(&f, &jar).await;
@@ -3616,7 +3689,10 @@ async fn ordinary_dev_native_send_repair_task4_action_get_replay_without_new_evi
 
     let (status, second) = repair_task4_get_action(&f, &jar, &action_id, &ticket).await;
     assert_eq!(status, StatusCode::OK, "{second}");
-    assert_eq!(second["phase"], "observed_in_thread", "无新证据不得越级推进: {second}");
+    assert_eq!(
+        second["phase"], "observed_in_thread",
+        "无新证据不得越级推进: {second}"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1, "重放 GET 绝不新增执行");
     assert_eq!(nq::cli_exec_count(), 1);
     assert_eq!(
@@ -3630,7 +3706,15 @@ async fn ordinary_dev_native_send_repair_task4_action_get_replay_without_new_evi
 /// 取响应中与「是否被普通策略接管」相关的业务字段子集（比较装配/未装配同口径）。
 fn repair_task4_business_fields(view: &Value) -> Value {
     let mut out = serde_json::Map::new();
-    for key in ["injectable", "reasonCode", "route", "channels", "visibility", "textOnly", "error"] {
+    for key in [
+        "injectable",
+        "reasonCode",
+        "route",
+        "channels",
+        "visibility",
+        "textOnly",
+        "error",
+    ] {
         if let Some(value) = view.get(key) {
             out.insert(key.to_string(), value.clone());
         }
@@ -3676,7 +3760,11 @@ async fn ordinary_dev_native_send_repair_task4_get_takeover_skips_non_codex_app_
         repair_task4_business_fields(&view_before),
         "非 Codex App 业务字段必须与未装配时一致: before={view_before} after={view}"
     );
-    assert_eq!(ordinary_resolve_calls(), 0, "非目标不得触发 ResolveApprovedA");
+    assert_eq!(
+        ordinary_resolve_calls(),
+        0,
+        "非目标不得触发 ResolveApprovedA"
+    );
     assert_eq!(ordinary_read_calls(), 0, "非目标不得触发 ReadMessagesA");
     assert_eq!(ordinary_read_busy_calls(), 0, "非目标不得触发 ReadBusyA");
     assert_eq!(
@@ -3713,7 +3801,11 @@ async fn ordinary_dev_native_send_repair_task4_get_takeover_double_app_never_iss
     assert_eq!(ordinary_resolve_calls(), 0, "双 App 歧义零 Resolve");
     assert_eq!(ordinary_read_calls(), 0, "双 App 歧义零 ReadMessages");
     assert_eq!(ordinary_read_busy_calls(), 0, "双 App 歧义零 ReadBusy");
-    assert_eq!(ordinary_capture_watermark_calls(), 0, "双 App 歧义零水位捕获");
+    assert_eq!(
+        ordinary_capture_watermark_calls(),
+        0,
+        "双 App 歧义零水位捕获"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -3744,7 +3836,11 @@ async fn ordinary_dev_native_send_repair_task4_get_nonempty_instance_id_never_is
     assert_eq!(ledger_before, f.ledger_counts(), "非空 instanceId 不得写票");
     assert_eq!(ordinary_resolve_calls(), 0, "非空 instanceId 零 Resolve");
     assert_eq!(ordinary_read_busy_calls(), 0, "非空 instanceId 零 ReadBusy");
-    assert_eq!(ordinary_capture_watermark_calls(), 0, "非空 instanceId 零水位捕获");
+    assert_eq!(
+        ordinary_capture_watermark_calls(),
+        0,
+        "非空 instanceId 零水位捕获"
+    );
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -3794,17 +3890,25 @@ async fn ordinary_dev_native_send_repair_task4_get_blank_instance_id_same_as_mis
 /// ⑥ GET 后漂移再 POST：签票后线程变 Busy ⇒ 同票 POST 零执行、无错误终态
 /// （不登记动作、不把阶段写成失败；原票保持未消费语义）。
 #[tokio::test]
-async fn ordinary_dev_native_send_repair_task4_get_then_busy_drift_post_zero_dispatch_no_terminal() {
+async fn ordinary_dev_native_send_repair_task4_get_then_busy_drift_post_zero_dispatch_no_terminal()
+{
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
     let (_, view) = get_info(&f, &jar).await;
-    assert_eq!(view["codexWindowsText"]["presentation"], "native_ready", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_ready",
+        "{view}"
+    );
     let (action_id, ticket) = issue_fields(&view);
 
     // GET 之后漂移：线程变忙。
     f.set_reader_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
     let (status, body) = post_nq(&f, &jar, &action_id, &ticket, "synthetic ordinary dev").await;
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "Busy 漂移后 POST 零执行: {status} {body}");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "Busy 漂移后 POST 零执行: {status} {body}"
+    );
     assert_eq!(nq::cli_exec_count(), 0, "Busy 漂移后零 CLI");
     assert_ne!(
         body["phase"], "queued_waiting",
@@ -3908,7 +4012,10 @@ async fn ordinary_dev_native_send_capability_snapshot_read_unaffected_by_evidenc
     // 对照：写侧 GET 此刻拿不到票（gate 已关闭）……
     let (status, view) = get_info(&f, &jar).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["injectable"], false, "证据撤销+契约漂移时写侧必须关闭: {view}");
+    assert_eq!(
+        view["injectable"], false,
+        "证据撤销+契约漂移时写侧必须关闭: {view}"
+    );
     assert!(view["actionTicket"].is_null(), "写侧关闭时不得签票: {view}");
 
     // ……但正文读取完全不受影响：200 + 哨兵，且确实经读者。
@@ -3931,8 +4038,7 @@ async fn ordinary_dev_native_send_capability_snapshot_read_unaffected_by_evidenc
 }
 
 /// 另一份同包 CLI 摘要（与夹具钉值不同，64 位小写 hex）。
-const SNAPSHOT_CLI_SHA_B: &str =
-    "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef";
+const SNAPSHOT_CLI_SHA_B: &str = "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef";
 
 /// 直调 gate 的夹具：隔离根 + 按动作绑定 + 基线（canonical）观测与匹配证据。
 fn capability_snapshot_bound_action() -> (
@@ -4029,7 +4135,8 @@ fn ordinary_dev_native_send_capability_snapshot_fingerprint_tracks_storage_obser
         .storage
         .as_mut()
         .expect("夹具 storage 契约必须在场")
-        .tables[0].columns[0]
+        .tables[0]
+        .columns[0]
         .column_type = "DRIFTED_COLUMN_TYPE".into();
     let drifted_storage = observed.facts.storage.clone().expect("storage 必须在场");
     crate::remote::ordinary_dev_native_send::probe::install_test_observation(Some(observed));
@@ -4063,8 +4170,7 @@ fn ordinary_dev_native_send_capability_snapshot_carries_host_and_cli_identity() 
     let (_env, expected, startup) = capability_snapshot_bound_action();
 
     // A：夹具默认身份（PINNED_CLI_SHA256 + 基线包全名）。
-    let snap_a = capability_snapshot_gate(&expected, &startup)
-        .expect("A 身份必须放行并返回快照");
+    let snap_a = capability_snapshot_gate(&expected, &startup).expect("A 身份必须放行并返回快照");
     assert_eq!(
         snap_a.cli_sha256, PINNED_CLI_SHA256,
         "快照 cli_sha256 必须等于本次实测的同包 CLI 摘要 A"
@@ -4073,8 +4179,7 @@ fn ordinary_dev_native_send_capability_snapshot_carries_host_and_cli_identity() 
     assert_eq!(snap_a.cli_version, "0.174.0-alpha.17");
     assert!(!snap_a.host_generation.is_empty());
     assert_eq!(
-        snap_a.host_generation,
-        "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0:123:42",
+        snap_a.host_generation, "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0:123:42",
         "快照宿主代际必须等于注入宿主事实拼出的实测代际（包全名:pid:创建时间）"
     );
 
@@ -4103,8 +4208,7 @@ fn ordinary_dev_native_send_capability_snapshot_carries_host_and_cli_identity() 
     nq::install_test_host_facts(Some(facts_b.clone()));
     nq::install_test_host_facts_shared(Some(facts_b));
 
-    let snap_b = capability_snapshot_gate(&expected, &startup)
-        .expect("B 身份必须放行并返回快照");
+    let snap_b = capability_snapshot_gate(&expected, &startup).expect("B 身份必须放行并返回快照");
     assert_eq!(
         snap_b.cli_sha256, SNAPSHOT_CLI_SHA_B,
         "快照 cli_sha256 必须跟随本次实测摘要 B"
@@ -4117,8 +4221,7 @@ fn ordinary_dev_native_send_capability_snapshot_carries_host_and_cli_identity() 
     assert_eq!(snap_b.package_version, "26.1209.2770.0");
     assert_eq!(snap_b.cli_version, "0.177.1");
     assert_eq!(
-        snap_b.host_generation,
-        "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0:456:43",
+        snap_b.host_generation, "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0:456:43",
         "快照宿主代际必须跟随注入宿主事实 B 的包全名/pid/创建时间"
     );
 
@@ -4130,10 +4233,8 @@ fn ordinary_dev_native_send_capability_snapshot_carries_host_and_cli_identity() 
 fn ordinary_dev_native_send_capability_snapshot_probe_generation_increments() {
     let (_env, expected, startup) = capability_snapshot_bound_action();
 
-    let first = capability_snapshot_gate(&expected, &startup)
-        .expect("第一次 gate 必须返回快照");
-    let second = capability_snapshot_gate(&expected, &startup)
-        .expect("第二次 gate 必须返回快照");
+    let first = capability_snapshot_gate(&expected, &startup).expect("第一次 gate 必须返回快照");
+    let second = capability_snapshot_gate(&expected, &startup).expect("第二次 gate 必须返回快照");
     assert!(
         second.probe_generation > first.probe_generation,
         "探测代际必须严格递增: {} -> {}",
@@ -4186,8 +4287,7 @@ async fn ordinary_dev_native_send_capability_snapshot_evidence_some_to_none_deni
     let (jar, _) = pair(&f.app).await;
 
     // 签票前从同一夹具直接取快照：证据在场 ⇒ evidence_fingerprint 为 Some。
-    let runtime =
-        crate::remote::ordinary_dev_native_send::runtime().expect("夹具运行态必须已装配");
+    let runtime = crate::remote::ordinary_dev_native_send::runtime().expect("夹具运行态必须已装配");
     let root = f._env.root.path().to_path_buf();
     let codex_home = root.join(".codex");
     let (expected, startup) = crate::remote::ordinary_dev_native_send::bind_action_target(
@@ -4197,8 +4297,7 @@ async fn ordinary_dev_native_send_capability_snapshot_evidence_some_to_none_deni
         THREAD_A,
     )
     .expect("夹具按动作绑定必须成功");
-    let snap = capability_snapshot_gate(&expected, &startup)
-        .expect("证据在场时 gate 必须返回快照");
+    let snap = capability_snapshot_gate(&expected, &startup).expect("证据在场时 gate 必须返回快照");
     assert!(
         snap.evidence_fingerprint.is_some(),
         "证据在场时快照 evidence_fingerprint 必须为 Some"
@@ -4211,7 +4310,10 @@ async fn ordinary_dev_native_send_capability_snapshot_evidence_some_to_none_deni
     // GET 签票冻结该快照。
     let (status, view) = get_info(&f, &jar).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["codexWindowsText"]["presentation"], "native_ready", "{view}");
+    assert_eq!(
+        view["codexWindowsText"]["presentation"], "native_ready",
+        "{view}"
+    );
     let (action_id, ticket) = issue_fields(&view);
 
     // 本地撤销证据：证据指纹由 Some 变 None，gate 必须关闭。
@@ -4245,7 +4347,10 @@ async fn ordinary_dev_native_send_capability_snapshot_evidence_some_to_none_deni
 // 并固定产出 reader 实际消费的全部列。本组断言全部只用合成数据。
 
 /// 构造最小合法 `Expected`（合成路径，零真实 IO）。
-fn formal_expected(source: &str, originator: &str) -> crate::remote::codex_native_queue_reader::protocol::Expected {
+fn formal_expected(
+    source: &str,
+    originator: &str,
+) -> crate::remote::codex_native_queue_reader::protocol::Expected {
     use crate::remote::codex_native_queue_reader::protocol::{
         FileId, LocatedObject, MaybeAbsentObject, Nullable, Roots, SessionMetaExpectation,
     };
@@ -4254,18 +4359,30 @@ fn formal_expected(source: &str, originator: &str) -> crate::remote::codex_nativ
             data_root: r"C:\synthetic\tuvis-data".into(),
             codex_home: r"C:\synthetic\tuvis-data\.codex".into(),
         },
-        root_id: FileId { volume: 1, index: 1 },
+        root_id: FileId {
+            volume: 1,
+            index: 1,
+        },
         state: LocatedObject {
             path: r"C:\synthetic\tuvis-data\.codex\state_5.sqlite".into(),
-            file_id: FileId { volume: 1, index: 2 },
+            file_id: FileId {
+                volume: 1,
+                index: 2,
+            },
         },
         history: MaybeAbsentObject {
             path: r"C:\synthetic\tuvis-data\.codex\thread_history_1.sqlite".into(),
-            file_id: Nullable(Some(FileId { volume: 1, index: 3 })),
+            file_id: Nullable(Some(FileId {
+                volume: 1,
+                index: 3,
+            })),
         },
         rollout: LocatedObject {
             path: format!(r"C:\synthetic\tuvis-data\.codex\sessions\rollout-{THREAD_A}.jsonl"),
-            file_id: FileId { volume: 1, index: 4 },
+            file_id: FileId {
+                volume: 1,
+                index: 4,
+            },
         },
         source: source.into(),
         originator: originator.into(),
@@ -4280,10 +4397,9 @@ fn formal_expected(source: &str, originator: &str) -> crate::remote::codex_nativ
 #[test]
 fn ordinary_dev_native_send_capability_formal_reader_proof_complete_includes_all_history_columns() {
     let expected = formal_expected("app", "Codex Desktop");
-    let contract = crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(
-        &expected,
-    )
-    .expect("证明齐全（app + Codex Desktop + 路径非空）必须产出正式契约");
+    let contract =
+        crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(&expected)
+            .expect("证明齐全（app + Codex Desktop + 路径非空）必须产出正式契约");
     // 逐列对照 `bound.rs` 的两条查询：`read_thread_items` SELECT 与
     // `thread_turns.status`。七列是并集，**不含** `item_id`（声明了但未被消费）。
     for column in [
@@ -4371,10 +4487,8 @@ fn ordinary_dev_native_send_capability_formal_rollout_or_session_meta_blank_reje
     let mut by_rollout = formal_expected("app", "Codex Desktop");
     by_rollout.rollout.path = "  ".into();
     assert!(
-        crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(
-            &by_rollout
-        )
-        .is_none(),
+        crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(&by_rollout)
+            .is_none(),
         "rollout 路径为空必须拒绝"
     );
     let mut by_meta = formal_expected("app", "Codex Desktop");
@@ -4433,10 +4547,9 @@ fn ordinary_dev_native_send_capability_formal_source_guard_no_parent_reopen() {
 #[test]
 fn ordinary_dev_native_send_capability_formal_originator_measured_value_enters_contract() {
     let desktop = formal_expected("app", "Codex Desktop");
-    let contract = crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(
-        &desktop,
-    )
-    .expect("Codex Desktop 必须产出契约");
+    let contract =
+        crate::remote::ordinary_dev_native_send::probe::formal_contract_from_expected(&desktop)
+            .expect("Codex Desktop 必须产出契约");
     // F 里用**规范化类别**（不是原串）：两个合法原串同属「官方桌面 App 正式来源」
     // 这一个语义类别，共享同一份语义证据；原串本体的逐字校验在上游做。
     assert_eq!(
@@ -4569,7 +4682,8 @@ async fn ordinary_dev_native_send_capability_readproof_read_success_signs_ticket
 /// 不得借旧票完成派发。若健康状态下根本拿不到票（夹具异常），本场景
 /// 跳过并明示（正向签票行为由 ② 与既有用例覆盖），不作假断言。
 #[tokio::test]
-async fn ordinary_dev_native_send_capability_readproof_read_failure_old_ticket_post_zero_dispatch() {
+async fn ordinary_dev_native_send_capability_readproof_read_failure_old_ticket_post_zero_dispatch()
+{
     let f = Fixture::new();
     let (jar, _) = pair(&f.app).await;
 
@@ -4625,7 +4739,8 @@ fn ordinary_dev_native_send_capability_readproof_source_guard_gate_reads_message
         env!("CARGO_MANIFEST_DIR"),
         "/src/remote/ordinary_dev_native_send.rs"
     );
-    let source_src = std::fs::read_to_string(path).expect("ordinary_dev_native_send.rs 必须可读（源码守卫）");
+    let source_src =
+        std::fs::read_to_string(path).expect("ordinary_dev_native_send.rs 必须可读（源码守卫）");
     let start = source_src
         .find("fn ordinary_write_capability_gate")
         .expect("ordinary_write_capability_gate 必须存在");
@@ -4663,10 +4778,12 @@ fn ordinary_dev_native_send_capability_argv_legal_help_accepted_with_exactly_two
 Options:
   --thread <THREAD>    Thread id to enqueue into
   --message <TEXT>     Message text to enqueue";
-    let parsed =
-        crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(synthetic_help)
-            .expect("合法 queue 帮助必须被接受");
-    assert_eq!(parsed.subcommand, "queue", "子命令必须逐字为 queue: {parsed:?}");
+    let parsed = crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(synthetic_help)
+        .expect("合法 queue 帮助必须被接受");
+    assert_eq!(
+        parsed.subcommand, "queue",
+        "子命令必须逐字为 queue: {parsed:?}"
+    );
     assert_eq!(
         parsed.required_params.len(),
         2,
@@ -4750,8 +4867,7 @@ fn ordinary_dev_native_send_capability_argv_equals_form_rejected() {
 /// B1-2 ⑦：同一参数重复 `--thread` ⇒ 必须拒绝。
 #[test]
 fn ordinary_dev_native_send_capability_argv_duplicate_thread_flag_rejected() {
-    let synthetic_help =
-        "Usage: codex queue --thread <THREAD> --thread <TEXT2> --message <TEXT>";
+    let synthetic_help = "Usage: codex queue --thread <THREAD> --thread <TEXT2> --message <TEXT>";
     assert_eq!(
         crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(synthetic_help),
         None,
@@ -4773,8 +4889,7 @@ fn ordinary_dev_native_send_capability_argv_optional_message_flag_rejected() {
 /// B1-2 ⑨：禁止参数 `--resume` ⇒ 必须拒绝。
 #[test]
 fn ordinary_dev_native_send_capability_argv_forbidden_resume_flag_rejected() {
-    let synthetic_help =
-        "Usage: codex queue --thread <THREAD> --message <TEXT> --resume <ID>";
+    let synthetic_help = "Usage: codex queue --thread <THREAD> --message <TEXT> --resume <ID>";
     assert_eq!(
         crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(synthetic_help),
         None,
@@ -4811,7 +4926,8 @@ fn ordinary_dev_native_send_capability_argv_missing_usage_line_rejected() {
 /// 全部条件 ⇒ 得到与正常声明相同的契约，F 比对也发现不了。
 #[test]
 fn ordinary_dev_native_send_capability_argv_continuation_extra_positional_rejected() {
-    let help = "Usage: codex queue --thread <THREAD> --message <TEXT>\n                   <ACCOUNT>\n";
+    let help =
+        "Usage: codex queue --thread <THREAD> --message <TEXT>\n                   <ACCOUNT>\n";
     assert!(
         crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(help).is_none(),
         "折行后的额外位置参数 <ACCOUNT> 必须拒绝"
@@ -4821,7 +4937,8 @@ fn ordinary_dev_native_send_capability_argv_continuation_extra_positional_reject
 /// B1-2 补：折行续行里的**禁止参数**同样必须拒绝。
 #[test]
 fn ordinary_dev_native_send_capability_argv_continuation_forbidden_flag_rejected() {
-    let help = "Usage: codex queue --thread <THREAD> --message <TEXT>\n                   --resume <ID>\n";
+    let help =
+        "Usage: codex queue --thread <THREAD> --message <TEXT>\n                   --resume <ID>\n";
     assert!(
         crate::remote::ordinary_dev_native_send::probe::parse_queue_usage(help).is_none(),
         "折行后的 --resume 必须拒绝"
@@ -4899,7 +5016,9 @@ fn ordinary_dev_native_send_capability_new_version_package_passes_ordinary_gate(
             host_alive_and_appx_verified: true,
             // 新版 CLI 版本（与 M1 钉定的 0.174.0-alpha.17 不同）。
             cli_version: Some("0.177.1".into()),
-            cli_sha256: Some("c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef".into()),
+            cli_sha256: Some(
+                "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef".into(),
+            ),
         },
         argv: Some(argv),
         storage: Some(storage),
@@ -4910,7 +5029,9 @@ fn ordinary_dev_native_send_capability_new_version_package_passes_ordinary_gate(
         },
     };
     let evidence = cap::SemanticEvidence {
-        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText.as_str().to_string(),
+        operation: cap::OrdinaryCapability::EnqueueLoadedIdleText
+            .as_str()
+            .to_string(),
         fingerprint: cap::contract_fingerprint(
             facts.argv.as_ref().expect("argv"),
             facts.storage.as_ref().expect("storage"),
@@ -4919,8 +5040,12 @@ fn ordinary_dev_native_send_capability_new_version_package_passes_ordinary_gate(
         // 登记脚本总会写出三项分项摘要；夹具必须同形，否则会被
         // `section_matches`（要求摘要存在且一致）判为未证。
         argv_hash: Some(cap::argv_contract_hash(facts.argv.as_ref().expect("argv"))),
-        storage_hash: Some(cap::storage_contract_hash(facts.storage.as_ref().expect("storage"))),
-        formal_hash: Some(cap::formal_contract_hash(facts.formal.as_ref().expect("formal"))),
+        storage_hash: Some(cap::storage_contract_hash(
+            facts.storage.as_ref().expect("storage"),
+        )),
+        formal_hash: Some(cap::formal_contract_hash(
+            facts.formal.as_ref().expect("formal"),
+        )),
         revoked: false,
         rule_version: cap::CONTRACT_RULE_VERSION,
     };
@@ -5003,9 +5128,7 @@ async fn ordinary_dev_native_send_summary_fields_use_domain_separated_digests() 
     let digest = view["hostGenerationDigest"]
         .as_str()
         .expect("普通入口必须下发 hostGenerationDigest");
-    let action_id = view["actionId"]
-        .as_str()
-        .expect("GET 必须签票（actionId）");
+    let action_id = view["actionId"].as_str().expect("GET 必须签票（actionId）");
     let offer = crate::remote::ordinary_dev_native_send::peek_offer(action_id)
         .expect("GET 签出的票必须能在 offer 簿中查到");
     let expected_digest =
@@ -5212,10 +5335,7 @@ fn ordinary_dev_native_send_recovery_gate_is_unrecovered_until_ready() {
 #[tokio::test]
 async fn ordinary_dev_native_send_attachment_allows_workspace_path_references() {
     let project = tempfile::tempdir().unwrap();
-    let att_dir = project
-        .path()
-        .join(".tuvis-attachments")
-        .join(THREAD_A);
+    let att_dir = project.path().join(".tuvis-attachments").join(THREAD_A);
     std::fs::create_dir_all(&att_dir).unwrap();
     let img_path = att_dir.join("shot.png");
     let file_path = att_dir.join("notes.txt");
@@ -5237,7 +5357,10 @@ async fn ordinary_dev_native_send_attachment_allows_workspace_path_references() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["textOnly"], false, "普通原生队列应开放路径型附件: {view}");
+    assert_eq!(
+        view["textOnly"], false,
+        "普通原生队列应开放路径型附件: {view}"
+    );
     assert_eq!(view["attachmentUploadOnly"], false, "{view}");
     assert_eq!(view["attachmentReferenceMode"], "local_path", "{view}");
     assert!(
@@ -5268,7 +5391,11 @@ async fn ordinary_dev_native_send_attachment_allows_workspace_path_references() 
         })),
     )
     .await;
-    assert_eq!(post_status, StatusCode::OK, "合法项目路径型附件应放行: {post_body}");
+    assert_eq!(
+        post_status,
+        StatusCode::OK,
+        "合法项目路径型附件应放行: {post_body}"
+    );
     assert_eq!(post_body["phase"], "queued_waiting", "{post_body}");
     assert_eq!(nq::cli_exec_count(), 1, "应恰好执行一次 codex queue");
 }
@@ -5279,10 +5406,7 @@ async fn ordinary_dev_native_send_attachment_rejects_escaped_or_reparse_paths() 
     let outside = tempfile::tempdir().unwrap();
     let outside_file = outside.path().join("secret.txt");
     std::fs::write(&outside_file, b"secret").unwrap();
-    let att_dir = project
-        .path()
-        .join(".tuvis-attachments")
-        .join(THREAD_A);
+    let att_dir = project.path().join(".tuvis-attachments").join(THREAD_A);
     std::fs::create_dir_all(&att_dir).unwrap();
 
     let mut a = session();
@@ -5321,7 +5445,11 @@ async fn ordinary_dev_native_send_attachment_rejects_escaped_or_reparse_paths() 
         })),
     )
     .await;
-    assert_eq!(post_status, StatusCode::CONFLICT, "越界附件路径必须拒 409: {post_body}");
+    assert_eq!(
+        post_status,
+        StatusCode::CONFLICT,
+        "越界附件路径必须拒 409: {post_body}"
+    );
     assert_eq!(nq::cli_exec_count(), 0, "越界拒绝不得执行 CLI");
 }
 
@@ -5344,7 +5472,10 @@ async fn ordinary_dev_native_send_busy_enqueues_to_local_queue_zero_cli() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["injectable"], true, "忙时应允许入 Tuvis 本地队列: {view}");
+    assert_eq!(
+        view["injectable"], true,
+        "忙时应允许入 Tuvis 本地队列: {view}"
+    );
     assert_eq!(view["queueLocalOnly"], true, "{view}");
     assert_eq!(
         view["codexWindowsText"]["presentation"], "native_queue_busy_local",
@@ -5367,7 +5498,11 @@ async fn ordinary_dev_native_send_busy_enqueues_to_local_queue_zero_cli() {
         })),
     )
     .await;
-    assert_eq!(post_status, StatusCode::OK, "忙时入本地队应成功: {post_body}");
+    assert_eq!(
+        post_status,
+        StatusCode::OK,
+        "忙时入本地队应成功: {post_body}"
+    );
     assert_eq!(
         post_body["status"], "desktop_native_queue_local_queued",
         "{post_body}"
@@ -5439,7 +5574,11 @@ async fn ordinary_dev_native_send_local_queue_retract_and_edit_before_claim() {
         })),
     )
     .await;
-    assert_eq!(edit_st, StatusCode::OK, "未 claim 前应允许编辑: {edit_body}");
+    assert_eq!(
+        edit_st,
+        StatusCode::OK,
+        "未 claim 前应允许编辑: {edit_body}"
+    );
     assert_eq!(edit_body["text"], "edited second queued", "{edit_body}");
 
     // 撤回第一条
@@ -5464,7 +5603,11 @@ async fn ordinary_dev_native_send_local_queue_retract_and_edit_before_claim() {
     assert_eq!(nq::cli_exec_count(), 1, "只应派发未撤回的那 1 条");
     let conn = Connection::open(&f.path).unwrap();
     let s0: String = conn
-        .query_row("SELECT state FROM codex_actions WHERE action_id=?1", [&ids[0]], |r| r.get(0))
+        .query_row(
+            "SELECT state FROM codex_actions WHERE action_id=?1",
+            [&ids[0]],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(s0, "cancelled");
 }
@@ -5589,12 +5732,18 @@ async fn ordinary_dev_native_send_local_queue_respects_pause_and_barrier() {
     // 重启恢复：未 claim 的 queued 项仍留在本地队
     let recovered = f
         .store
-        .with(|conn| crate::remote::codex_native_queue_delivery::recover_native_queue_actions(conn, 1000))
+        .with(|conn| {
+            crate::remote::codex_native_queue_delivery::recover_native_queue_actions(conn, 1000)
+        })
         .unwrap();
     assert_eq!(recovered, 0);
     let conn = Connection::open(&f.path).unwrap();
     let row_state: String = conn
-        .query_row("SELECT state FROM codex_actions WHERE action_id=?1", [&action_id], |r| r.get(0))
+        .query_row(
+            "SELECT state FROM codex_actions WHERE action_id=?1",
+            [&action_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(row_state, "queued", "重启后未 claim 项应留在本地队");
 }
@@ -5632,7 +5781,10 @@ async fn ordinary_dev_native_send_local_queue_fifo_prevents_jump_when_idle() {
     let (info_st2, view2) = get_info(&f, &jar).await;
     assert_eq!(info_st2, StatusCode::OK);
     assert_eq!(view2["injectable"], true);
-    assert_eq!(view2["queueLocalOnly"], true, "已有本地待发项时新消息不得插队直发: {view2}");
+    assert_eq!(
+        view2["queueLocalOnly"], true,
+        "已有本地待发项时新消息不得插队直发: {view2}"
+    );
     assert_eq!(
         view2["codexWindowsText"]["presentation"],
         "native_queue_busy_local"
@@ -5642,7 +5794,11 @@ async fn ordinary_dev_native_send_local_queue_fifo_prevents_jump_when_idle() {
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(res2["status"], "desktop_native_queue_local_queued");
     assert_eq!(res2["position"], 2);
-    assert_eq!(nq::cli_exec_count(), 0, "两条均应留在本地队列，零 CLI 插队派发");
+    assert_eq!(
+        nq::cli_exec_count(),
+        0,
+        "两条均应留在本地队列，零 CLI 插队派发"
+    );
 }
 
 #[tokio::test]
@@ -5657,14 +5813,16 @@ async fn ordinary_dev_native_send_local_queue_paused_allows_local_enqueue_zero_c
     let (info_st, view) = get_info(&f, &jar).await;
     assert_eq!(info_st, StatusCode::OK);
     assert_eq!(view["injectable"], true);
-    assert_eq!(view["queueLocalOnly"], true, "暂停态新消息应入本地队: {view}");
+    assert_eq!(
+        view["queueLocalOnly"], true,
+        "暂停态新消息应入本地队: {view}"
+    );
     assert_eq!(
         view["codexWindowsText"]["presentation"],
         "native_queue_busy_local"
     );
     let (action_id, ticket) = issue_fields(&view);
-    let (send_st, send_body) =
-        post_nq(&f, &jar, &action_id, &ticket, "queued-while-paused").await;
+    let (send_st, send_body) = post_nq(&f, &jar, &action_id, &ticket, "queued-while-paused").await;
     assert_eq!(send_st, StatusCode::OK);
     assert_eq!(send_body["status"], "desktop_native_queue_local_queued");
     assert_eq!(nq::cli_exec_count(), 0, "暂停态入本地队零 CLI 派发");
@@ -5745,21 +5903,30 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
     let (info_st, view) = get_info(&f, &jar).await;
     assert_eq!(info_st, StatusCode::OK, "{view}");
-    assert_eq!(view["injectable"], true, "正常在跑回合应允许继续入本地队: {view}");
+    assert_eq!(
+        view["injectable"], true,
+        "正常在跑回合应允许继续入本地队: {view}"
+    );
     assert_eq!(view["queueLocalOnly"], true, "{view}");
     assert_eq!(view["textOnly"], false, "{view}");
     assert_eq!(
-        view["codexWindowsText"]["presentation"],
-        "native_queue_busy_local",
+        view["codexWindowsText"]["presentation"], "native_queue_busy_local",
         "{view}"
     );
 
     // 2) POST /session-send（含路径型附件）应零 CLI 成功入 Tuvis 本地队列
     let (action_id, ticket) = issue_fields(&view);
-    let msg = format!("<image path=\"{}\">\n等前一条跑完再发", img_path.to_string_lossy());
+    let msg = format!(
+        "<image path=\"{}\">\n等前一条跑完再发",
+        img_path.to_string_lossy()
+    );
     *f.expected_text.lock().unwrap() = msg.clone();
     let (post_st, post_body) = post_nq(&f, &jar, &action_id, &ticket, &msg).await;
-    assert_eq!(post_st, StatusCode::OK, "在跑回合期间应允许入本地队: {post_body}");
+    assert_eq!(
+        post_st,
+        StatusCode::OK,
+        "在跑回合期间应允许入本地队: {post_body}"
+    );
     assert_eq!(post_body["status"], "desktop_native_queue_local_queued");
     assert_eq!(nq::cli_exec_count(), 0, "入本地队必须零 CLI 派发");
 
@@ -5787,7 +5954,11 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     let did_work_after =
         crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st_arc).await;
     assert!(did_work_after, "前一条结案清屏障后应自动派发本地队首");
-    assert_eq!(nq::cli_exec_count(), 1, "清屏障后应通过一次 codex queue 派发");
+    assert_eq!(
+        nq::cli_exec_count(),
+        1,
+        "清屏障后应通过一次 codex queue 派发"
+    );
 
     // 先让自动派发的本地队首结案清屏障，再单独验证 unk-1 的屏障查询与人工解除
     {
@@ -5820,9 +5991,15 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     }
     let (unk_st, unk_view) = get_info(&f, &jar).await;
     assert_eq!(unk_st, StatusCode::OK);
-    assert_eq!(unk_view["injectable"], false, "unknown 屏障必须继续拦截: {unk_view}");
+    assert_eq!(
+        unk_view["injectable"], false,
+        "unknown 屏障必须继续拦截: {unk_view}"
+    );
     assert_eq!(unk_view["reasonCode"], "nq_action_unresolved", "{unk_view}");
-    assert_eq!(unk_view["textOnly"], false, "普通模式拒绝视图也必须保持 textOnly=false: {unk_view}");
+    assert_eq!(
+        unk_view["textOnly"], false,
+        "普通模式拒绝视图也必须保持 textOnly=false: {unk_view}"
+    );
 
     // 6) GET /codex/queue 应返回 native_delivery_unknown（非 compat_outstanding）+ barrierActionIds，
     //    且 POST /codex/queue/force-continue 在普通模式未连 Desktop IPC 时也能解除该屏障并恢复可发
@@ -5835,8 +6012,15 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
     )
     .await;
     assert_eq!(q_st, StatusCode::OK, "{q_view}");
-    assert_eq!(q_view["blockedReasonCode"], "native_delivery_unknown", "{q_view}");
-    assert_eq!(q_view["barrierActionIds"], serde_json::json!(["unk-1"]), "{q_view}");
+    assert_eq!(
+        q_view["blockedReasonCode"], "native_delivery_unknown",
+        "{q_view}"
+    );
+    assert_eq!(
+        q_view["barrierActionIds"],
+        serde_json::json!(["unk-1"]),
+        "{q_view}"
+    );
 
     let (fc_st, fc_body) = request(
         &f.app,
@@ -5846,7 +6030,11 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
         Some(json!({ "actionId": "unk-1" })),
     )
     .await;
-    assert_eq!(fc_st, StatusCode::OK, "普通模式人工解除 unknown 屏障应成功: {fc_body}");
+    assert_eq!(
+        fc_st,
+        StatusCode::OK,
+        "普通模式人工解除 unknown 屏障应成功: {fc_body}"
+    );
 
     let (act_st, act_body) = request(
         &f.app,
@@ -5864,7 +6052,10 @@ async fn ordinary_dev_native_send_local_queue_allows_enqueue_during_observed_in_
 
     let (after_st, after_view) = get_info(&f, &jar).await;
     assert_eq!(after_st, StatusCode::OK);
-    assert_eq!(after_view["injectable"], true, "人工解除 unknown 屏障后应恢复可发: {after_view}");
+    assert_eq!(
+        after_view["injectable"], true,
+        "人工解除 unknown 屏障后应恢复可发: {after_view}"
+    );
 }
 
 #[tokio::test]

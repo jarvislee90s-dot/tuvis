@@ -12,8 +12,8 @@ pub mod codex_desktop_ax_sender;
 pub mod codex_desktop_ipc;
 pub mod codex_desktop_stop;
 // Codex rollout 正式历史与回合状态只读原语
-pub mod codex_formal_history;
 pub mod codex_desktop_window;
+pub mod codex_formal_history;
 // DSH Desktop 远控控制面（T01：契约样本、领域 DTO 与错误边界）
 pub(crate) mod codex_question_skip;
 pub mod dsh_control;

@@ -1260,6 +1260,7 @@ pub(crate) fn read_session_messages_with_form(
 /// 类别码；**绝不**把 `session_id`、`threads.source` 或 rollout 内容写进错误
 /// 文本/日志。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum CodexAppFormalReadError {
     /// `session_id` 为空或含非法字符（调用方 404，与既有行为一致）。
     SessionIdInvalid,
@@ -1272,6 +1273,7 @@ pub(crate) enum CodexAppFormalReadError {
 
 impl CodexAppFormalReadError {
     /// 脱敏 reason code（只用于日志，不含任何线程/来源标识）。
+    #[allow(dead_code)]
     pub(crate) fn reason_code(self) -> &'static str {
         match self {
             Self::SessionIdInvalid => "codex_app_session_id_invalid",
@@ -1297,6 +1299,7 @@ impl CodexAppFormalReadError {
 ///
 /// 失败按 [`CodexAppFormalReadError`] 类型化返回：`SourceUnproven` → 403；
 /// `ThreadMissing` / `SessionIdInvalid` → 404。
+#[allow(dead_code)]
 pub(crate) fn read_codex_app_formal_messages_with(
     home: &Path,
     session_id: &str,
@@ -1344,6 +1347,7 @@ pub(crate) fn read_codex_app_formal_messages_with(
 
 /// 首行 `session_meta` 的可绑定身份（定位器复核时逐字段对位）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) struct CodexAppRolloutIdentity {
     pub session_meta_id: String,
     pub source: Option<String>,
@@ -1355,6 +1359,7 @@ pub(crate) struct CodexAppRolloutIdentity {
 /// 与 [`verify_codex_app_rollout_source`] 同一判据，但把 `session_meta.id`、
 /// `payload.source`、`payload.originator` 一并返回，供定位器在打开正文前
 /// 逐字段绑定；任何字段缺失/类型非法/值不在白名单 → `SourceUnproven`。
+#[allow(dead_code)]
 pub(crate) fn verify_codex_app_rollout_identity(
     rollout_path: Option<&str>,
     session_id: &str,
@@ -1377,6 +1382,7 @@ pub(crate) fn verify_codex_app_rollout_identity(
 ///
 /// 打开后立即委托 [`verify_codex_app_rollout_identity_from_file`]，与 NQ 绑定
 /// 读链共享同一判据。
+#[allow(dead_code)]
 pub(crate) fn verify_codex_app_rollout_identity_at(
     path: &Path,
     session_id: &str,
@@ -1391,6 +1397,7 @@ pub(crate) fn verify_codex_app_rollout_identity_at(
 ///
 /// 先 `seek(0)`，从该句柄最多读 64 KiB 首行；解析/校验后（含失败路径）复位
 /// `seek(0)`。**绝不再按路径 `File::open`**：同一句柄即同一已绑定对象。
+#[allow(dead_code)]
 pub(crate) fn verify_codex_app_rollout_identity_from_file(
     file: &mut std::fs::File,
     session_id: &str,
@@ -1458,6 +1465,7 @@ pub(crate) fn verify_codex_app_rollout_identity_from_file(
 /// 53 条 `threads.source='vscode'` 的 rollout 中两者各占 5 条，前者是桌面 App
 /// 真实 originator 之一，误拒会挡掉真实 A）；`codex_cli_rs` / `codex_vscode` 与
 /// 任何未知字符串（含 `source == "app"` 场景）一律来源未证。
+#[allow(dead_code)]
 pub(crate) fn verify_codex_app_rollout_source(
     rollout_path: Option<&str>,
     session_id: &str,
@@ -1471,6 +1479,7 @@ pub(crate) fn verify_codex_app_rollout_source(
 /// 读前 `seek(0)`，读后（成功或失败）复位 `seek(0)`；句柄始终由调用方持有，
 /// 绝不按路径重开。单行超过上限时只读到上限前缀，JSON 解析必然失败——调用方
 /// 按来源未证拒绝。
+#[allow(dead_code)]
 fn read_bounded_first_line_from_file(file: &mut std::fs::File, cap: u64) -> Option<String> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -3643,6 +3652,7 @@ fn read_codex_rollout_with(
 
 /// 从 rollout 尾部 JSONL 文本只读提取待决卡片（复用 `codex_parser` 口径）。
 /// 供 `read_codex_rollout_with`（常驻编译）与 `codex_native_queue_identity::bound` 共用。
+#[allow(dead_code)]
 pub(crate) fn scan_pending_cards_from_tail(tail: &str) -> Vec<PendingCardSnapshot> {
     scan_pending_cards_from_lines(tail.lines())
 }
@@ -4153,15 +4163,13 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                             .get("id")
                             .and_then(|x| x.as_str())
                             .map(|id| format!("codex:msg:{id}"));
-                        out.extend(
-                            SessionMessage::assistant_text(text, ts)
-                                .into_iter()
-                                .map(|message| {
-                                    message
-                                        .with_turn_id(turn_id.clone())
-                                        .with_event_id(event_id.clone())
-                                }),
-                        );
+                        out.extend(SessionMessage::assistant_text(text, ts).into_iter().map(
+                            |message| {
+                                message
+                                    .with_turn_id(turn_id)
+                                    .with_event_id(event_id.clone())
+                            },
+                        ));
                     } else {
                         out.push(SessionMessage::text(role, text, ts).with_turn_id(turn_id));
                     }
@@ -4318,6 +4326,7 @@ fn parse_patch_header(line: &str) -> Option<(&'static str, String)> {
 /// 与 [`read_codex_thread_with`] 的区别：后者按 home 重新选最新版本
 /// （`thread_history_N.sqlite`），会在核对后漂移；本入口只打开调用方（定位器）
 /// 传入的同一个文件，绝不重新发现历史库。非 NQ 的旧 UIA 调用者语义不变。
+#[allow(dead_code)]
 pub(crate) fn read_codex_thread_from_history_db(
     history_db: &Path,
     session_id: &str,
@@ -4335,6 +4344,7 @@ pub(crate) fn read_codex_thread_from_history_db(
 /// 直接复用 [`read_codex_thread_rows`]，绝不再按路径打开 DB：调用方持有钉句柄
 /// 与已打开的只读连接，校验与查询消费同一对象。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn read_codex_thread_rows_bound(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -4430,9 +4440,7 @@ pub(crate) fn messages_page_from_reader(
             kind: match card.kind {
                 reader_protocol::PendingCardKind::Question => PendingCardKind::Question,
                 reader_protocol::PendingCardKind::Plan => PendingCardKind::Plan,
-                reader_protocol::PendingCardKind::ApprovalNotice => {
-                    PendingCardKind::ApprovalNotice
-                }
+                reader_protocol::PendingCardKind::ApprovalNotice => PendingCardKind::ApprovalNotice,
             },
             prompt: card.prompt,
             options: card
@@ -4498,7 +4506,8 @@ fn read_codex_thread_rows(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
         ));
     };
-    let (mut items, raw_truncated): (Vec<(Option<String>, String, String, Option<i64>)>, bool) =
+    type ThreadItemRow = (Option<String>, String, String, Option<i64>);
+    let (mut items, raw_truncated): (Vec<ThreadItemRow>, bool) =
         collect_sql_page(rows, false, line_budget(limit))?;
     if items.is_empty() {
         return Err(format!(

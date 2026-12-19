@@ -457,7 +457,8 @@ type Receipt =
   | {
       /** **macOS AX 直写回执**（阶段一）：五档互不替代，除 delivered 外一律保留草稿。 */
       kind: "desktopAx";
-      variant: "delivered" | "notTouched" | "touchedNotSubmitted" | "maybeSubmitted" | "unavailable";
+      variant:
+        "delivered" | "notTouched" | "touchedNotSubmitted" | "maybeSubmitted" | "unavailable";
       actionId?: string;
       text: string;
       reasonCode?: string;
@@ -839,7 +840,9 @@ function jumpUnavailableCopy(reason: string): string {
 function isSessionRunning(status: SessionStatus | undefined): boolean {
   return status === "processing" || status === "thinking" || status === "compacting";
 }
-function nativeActionTicket(info: SendInfo | null): { actionId: string; actionTicket: string } | null {
+function nativeActionTicket(
+  info: SendInfo | null
+): { actionId: string; actionTicket: string } | null {
   if (!info?.actionId?.trim() || !info.actionTicket?.trim()) return null;
   return { actionId: info.actionId, actionTicket: info.actionTicket };
 }
@@ -2660,7 +2663,10 @@ export default function MessageComposer({
     )
       return;
     consumedEditRef.current = editDraft;
-    if (editHasConflict(editDraft) || pendingEdits.some((draft) => draft.sessionId === session.id)) {
+    if (
+      editHasConflict(editDraft) ||
+      pendingEdits.some((draft) => draft.sessionId === session.id)
+    ) {
       if (!onEditDraftConsumed) setPendingEdits((current) => [...current, editDraft]);
     } else {
       consumedActionIdsRef.current.add(editDraft.actionId);
@@ -3497,8 +3503,7 @@ export default function MessageComposer({
       allowSettledRetry?: boolean;
     }) => {
       const body = text.trim();
-      const directWriteRoute =
-        isAxRoute(sendInfo) || isNativeQueueRoute(sendInfo);
+      const directWriteRoute = isAxRoute(sendInfo) || isNativeQueueRoute(sendInfo);
       const m2Qualified = m2WindowsTextQualified(sendInfo);
       if (
         !body ||
@@ -5404,7 +5409,15 @@ export default function MessageComposer({
         inputRef.current?.focus();
       });
     },
-    [busy, retractWithOutcome, setText, setAttachments, setQueueOnlyNext, setPendingEdits, session.id]
+    [
+      busy,
+      retractWithOutcome,
+      setText,
+      setAttachments,
+      setQueueOnlyNext,
+      setPendingEdits,
+      session.id,
+    ]
   );
 
   const handleEdit = useCallback(
@@ -5437,7 +5450,7 @@ export default function MessageComposer({
   const attachmentUnavailableCopy = (() => {
     if (!attachmentUnavailable) return null;
     if (sendInfo?.textOnly === true || isNativeQueueRoute(sendInfo)) {
-      return i18n.t("errors.uiaTextOnly");
+      return i18n.t("mobile.uiaTextOnly");
     }
     return i18n.t("errors.dshAttachmentMacosUnsafe");
   })();
@@ -5990,8 +6003,7 @@ export default function MessageComposer({
             className={
               receipt.variant === "delivered"
                 ? "rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
-                : receipt.variant === "touchedNotSubmitted" ||
-                    receipt.variant === "maybeSubmitted"
+                : receipt.variant === "touchedNotSubmitted" || receipt.variant === "maybeSubmitted"
                   ? "rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
                   : "rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
             }
@@ -6517,7 +6529,10 @@ export default function MessageComposer({
           className="mb-2 flex flex-wrap items-center gap-2 text-xs"
         >
           <span>{i18n.t("mobile.codex.queue.editDraftConflict")}</span>
-          <span data-testid="composer-edit-preview" className="max-w-full truncate text-[var(--tx)]">
+          <span
+            data-testid="composer-edit-preview"
+            className="max-w-full truncate text-[var(--tx)]"
+          >
             {pendingEdit.text}
           </span>
           <button
@@ -6969,30 +6984,32 @@ export default function MessageComposer({
                         : "bg-[var(--cb)] text-[var(--mut)]"
                     }`}
                   >
-                    {uploading
-                      ? a.total && a.loaded === a.total
-                        ? i18n.t("mobile.composer.uploadAwaitingReceipt", { name: a.name })
-                        : i18n.t("mobile.composer.uploadUploading", { name: a.name })
-                      : a.status === "failed"
-                        ? i18n.t("mobile.composer.uploadFailed", {
-                            name: a.name,
-                            error: a.error ?? "",
-                          })
-                        : a.uploadOnly && (a.attachmentId || a.path) && onPreviewAttachment
-                          ? (
-                              <button
-                                type="button"
-                                className="underline"
-                                onClick={() =>
-                                  a.attachmentId
-                                    ? onPreviewAttachment(a.name, a.attachmentId)
-                                    : onPreviewAttachment(a.path!)
-                                }
-                              >
-                                {a.name}
-                              </button>
-                            )
-                          : a.name}
+                    {uploading ? (
+                      a.total && a.loaded === a.total ? (
+                        i18n.t("mobile.composer.uploadAwaitingReceipt", { name: a.name })
+                      ) : (
+                        i18n.t("mobile.composer.uploadUploading", { name: a.name })
+                      )
+                    ) : a.status === "failed" ? (
+                      i18n.t("mobile.composer.uploadFailed", {
+                        name: a.name,
+                        error: a.error ?? "",
+                      })
+                    ) : a.uploadOnly && (a.attachmentId || a.path) && onPreviewAttachment ? (
+                      <button
+                        type="button"
+                        className="underline"
+                        onClick={() =>
+                          a.attachmentId
+                            ? onPreviewAttachment(a.name, a.attachmentId)
+                            : onPreviewAttachment(a.path!)
+                        }
+                      >
+                        {a.name}
+                      </button>
+                    ) : (
+                      a.name
+                    )}
                     {a.uploadOnly && a.status === "ready" && (
                       <span>{i18n.t("mobile.composer.uploadedNotSent")}</span>
                     )}

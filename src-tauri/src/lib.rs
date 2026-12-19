@@ -119,6 +119,7 @@ fn append_startup_panic(path: &std::path::Path, info: impl std::fmt::Display) {
 /// 刻意不接收请求 URI：不解析路径、不访问磁盘，也不复用 Tauri 内置 asset
 /// 协议的文件读取实现。候选配置虽然启用 `assetProtocol`（满足编译期
 /// `protocol-asset` 特性门），运行期一律返回空体 403。
+#[allow(dead_code)]
 fn candidate_asset_denied_response() -> http::Response<Vec<u8>> {
     http::Response::builder()
         .status(http::StatusCode::FORBIDDEN)
@@ -127,6 +128,7 @@ fn candidate_asset_denied_response() -> http::Response<Vec<u8>> {
 }
 
 /// 候选 asset 协议处理器：忽略请求内容，固定走拒绝响应。
+#[allow(dead_code)]
 fn candidate_asset_protocol_response(_request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
     candidate_asset_denied_response()
 }
@@ -160,6 +162,7 @@ include!(concat!(
 ///    对象形式（`{"allow":[]}`）或非空 scope 都不满足隔离前提。
 ///
 /// 不满足时调用方应拒绝启动，而不是回退到内置 asset 处理器。
+#[allow(dead_code)]
 fn candidate_asset_protocol_is_deny_all(
     proof: Option<&str>,
     expected_identifier: &str,
@@ -373,8 +376,8 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
             };
             // 正式读者：ResolveApprovedA + VerifyBoundA 都在受控阻塞边界内同步完成，
             // 任一失败即拒绝（不得把「未装配/超时」当成可发送）。
-            let locator =
-                windows_codex_dev_resolve_locator(&runtime_root, &home, &thread_id).map_err(|error| {
+            let locator = windows_codex_dev_resolve_locator(&runtime_root, &home, &thread_id)
+                .map_err(|error| {
                     log::error!("codex_native_dev_reader_resolve_failed: {error}");
                     // 专用启动是受控诊断形态：把真实 reason 打到 stderr，
                     // 否则启动失败只剩一个固定串，无法定位是哪个 reader 阶段拒绝。
@@ -411,9 +414,9 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
     }
     // 正式读者已在范围内前置检查里完成 Resolve + VerifyBoundA；这里只取回同一份
     // 定位器（不重新解析、不再开库）。
-    let locator = preflight_locator
-        .take()
-        .unwrap_or_else(|| candidate_guard::exit_as_candidate("codex_native_dev_reader_not_verified"));
+    let locator = preflight_locator.take().unwrap_or_else(|| {
+        candidate_guard::exit_as_candidate("codex_native_dev_reader_not_verified")
+    });
     // 所有运行层事实均已逐项证明后再走统一核验，第一拒绝层保持固定顺序。
     // 检查项来自**本链实际完成的门**（每一门失败都已在上方 exit，走到这里即已证）：
     // 装配、隔离根、批准（读库成功）、端口（已预约且地址断言通过）、正式读者。
@@ -424,11 +427,9 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
         listener_addr_verified: dev::CheckOutcome::Proven,
         reader_verified: dev::CheckOutcome::Proven,
     };
-    if let Err(error) = dev::verify_declared_profile(
-        &profile,
-        &dev::SystemLocalIpv4Ownership,
-        &checks,
-    ) {
+    if let Err(error) =
+        dev::verify_declared_profile(&profile, &dev::SystemLocalIpv4Ownership, &checks)
+    {
         candidate_guard::exit_as_candidate(&error.to_string());
     }
 
@@ -586,12 +587,12 @@ pub fn run() {
         // 认可的启动范围：**不**从 HTTP / SQLite 记录 / argv 用户参数 / PATH 取得。
         // 父端 canonicalize 会吞掉「原始根路径」检查，所以这里传**原始**文本
         // （`home.join(".codex")`），由 reader 侧逐字 + 归一双重核对。
-        let home = dirs::home_dir()
-            .unwrap_or_else(|| candidate_guard::exit_as_candidate("nq_codex_home_override_forbidden"));
+        let home = dirs::home_dir().unwrap_or_else(|| {
+            candidate_guard::exit_as_candidate("nq_codex_home_override_forbidden")
+        });
         let raw_codex_home = home.join(".codex");
-        let data_root = remote::codex_native_queue::candidate_data_root_isolated().unwrap_or_else(
-            |code| candidate_guard::exit_as_candidate(code),
-        );
+        let data_root = remote::codex_native_queue::candidate_data_root_isolated()
+            .unwrap_or_else(|code| candidate_guard::exit_as_candidate(code));
         // 严格无损 UTF-8：原始根任一不可无损表示即拒，绝不用 to_string_lossy
         // 把替换字符写进授权范围（R6 §3）。
         let startup = remote::codex_native_queue_identity::startup_scope_for_approved_paths(
@@ -1405,7 +1406,11 @@ mod candidate_asset_protocol_tests {
         // 即使运行时 `enable` 为 false（codegen 的真实行为），也必须通过。
         for identifier in [UIA, DEV] {
             assert!(
-                candidate_asset_protocol_is_deny_all(Some(identifier), identifier, &config_with(identifier, empty())),
+                candidate_asset_protocol_is_deny_all(
+                    Some(identifier),
+                    identifier,
+                    &config_with(identifier, empty())
+                ),
                 "{identifier} 应通过"
             );
         }
@@ -1421,7 +1426,11 @@ mod candidate_asset_protocol_tests {
         }
 
         // 负例：无构建期证明。
-        assert!(!candidate_asset_protocol_is_deny_all(None, UIA, &config_with(UIA, empty())));
+        assert!(!candidate_asset_protocol_is_deny_all(
+            None,
+            UIA,
+            &config_with(UIA, empty())
+        ));
 
         // 负例：串用另一个候选的证明。
         assert!(!candidate_asset_protocol_is_deny_all(
@@ -1485,7 +1494,11 @@ mod candidate_asset_protocol_tests {
             // 只为断言「显式声明」；文件内容由 cargo 的 include_str! 固定在编译期。
             let raw = include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json");
             let overlay: serde_json::Value = serde_json::from_str(raw).unwrap();
-            assert_eq!(overlay["identifier"], serde_json::json!(identifier), "{path}");
+            assert_eq!(
+                overlay["identifier"],
+                serde_json::json!(identifier),
+                "{path}"
+            );
             let asset = overlay["app"]["security"]["assetProtocol"].clone();
             assert_eq!(asset["enable"], serde_json::json!(true), "{path}");
             assert_eq!(asset["scope"], serde_json::json!([]), "{path}");

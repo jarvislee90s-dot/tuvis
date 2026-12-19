@@ -404,8 +404,8 @@ impl SemanticEvidence {
 /// **拒绝**浮点、`null` 值与重复键（含任意嵌套层级）。
 pub(crate) fn canonical_json(raw: &str) -> Result<String, CanonicalJsonError> {
     reject_duplicate_keys(raw)?;
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|error| CanonicalJsonError::Invalid(error.to_string()))?;
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|error| CanonicalJsonError::Invalid(error.to_string()))?;
     canonicalize_value(&value)
 }
 
@@ -739,9 +739,11 @@ pub(crate) fn evaluate_one(
                     };
                 }
             }
-            let (Some(argv), Some(storage), Some(formal)) =
-                (facts.argv.as_ref(), facts.storage.as_ref(), facts.formal.as_ref())
-            else {
+            let (Some(argv), Some(storage), Some(formal)) = (
+                facts.argv.as_ref(),
+                facts.storage.as_ref(),
+                facts.formal.as_ref(),
+            ) else {
                 return CapabilityConclusion::deny(
                     capability,
                     ORDINARY_WRITE_EVIDENCE_PENDING,
@@ -844,7 +846,11 @@ pub(crate) fn evaluate_all(
     facts: &ObservedFacts,
     evidence: Option<&SemanticEvidence>,
 ) -> CapabilityReport {
-    let fingerprint = match (facts.argv.as_ref(), facts.storage.as_ref(), facts.formal.as_ref()) {
+    let fingerprint = match (
+        facts.argv.as_ref(),
+        facts.storage.as_ref(),
+        facts.formal.as_ref(),
+    ) {
         (Some(argv), Some(storage), Some(formal)) => {
             Some(contract_fingerprint(argv, storage, formal))
         }

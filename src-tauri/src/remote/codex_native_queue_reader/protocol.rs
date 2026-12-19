@@ -887,15 +887,24 @@ impl<'de> Deserialize<'de> for SessionMessageBlock {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = WireMessageBlock::deserialize(deserializer)?;
         match (wire.kind, wire.text, wire.ref_id, wire.turn_id) {
-            (MessageBlockKind::Text, WireField::Value(text), WireField::Missing, WireField::Missing) => {
-                Ok(Self::Text { text })
-            }
-            (MessageBlockKind::Media, WireField::Missing, WireField::Value(ref_id), WireField::Missing) => {
-                Ok(Self::Media { ref_id })
-            }
-            (MessageBlockKind::Turn, WireField::Missing, WireField::Missing, WireField::Value(turn_id)) => {
-                Ok(Self::Turn { turn_id })
-            }
+            (
+                MessageBlockKind::Text,
+                WireField::Value(text),
+                WireField::Missing,
+                WireField::Missing,
+            ) => Ok(Self::Text { text }),
+            (
+                MessageBlockKind::Media,
+                WireField::Missing,
+                WireField::Value(ref_id),
+                WireField::Missing,
+            ) => Ok(Self::Media { ref_id }),
+            (
+                MessageBlockKind::Turn,
+                WireField::Missing,
+                WireField::Missing,
+                WireField::Value(turn_id),
+            ) => Ok(Self::Turn { turn_id }),
             _ => Err(D::Error::custom("invalid message block shape")),
         }
     }
@@ -1021,16 +1030,18 @@ impl<'de> Deserialize<'de> for AppendEvent {
         let wire = WireAppendEvent::deserialize(deserializer)?;
         match (wire.kind, wire.digest, wire.turn_id) {
             // UserMessage：`digest` 字段必须出现（可显式 null）；`turn_id` 必须缺席。
-            (AppendEventKind::UserMessage, digest @ (WireField::Null | WireField::Value(_)), WireField::Missing) => {
-                Ok(Self::UserMessage {
-                    record_end: wire.record_end,
-                    digest: match digest {
-                        WireField::Null => Nullable(None),
-                        WireField::Value(value) => Nullable(Some(value)),
-                        WireField::Missing => unreachable!(),
-                    },
-                })
-            }
+            (
+                AppendEventKind::UserMessage,
+                digest @ (WireField::Null | WireField::Value(_)),
+                WireField::Missing,
+            ) => Ok(Self::UserMessage {
+                record_end: wire.record_end,
+                digest: match digest {
+                    WireField::Null => Nullable(None),
+                    WireField::Value(value) => Nullable(Some(value)),
+                    WireField::Missing => unreachable!(),
+                },
+            }),
             (AppendEventKind::AbortedMarker, WireField::Missing, WireField::Missing) => {
                 Ok(Self::AbortedMarker {
                     record_end: wire.record_end,
@@ -1043,26 +1054,30 @@ impl<'de> Deserialize<'de> for AppendEvent {
             }
             // TurnStarted / TurnComplete：`turn_id` 字段必须出现（可显式 null）；
             // `digest` 必须缺席。
-            (AppendEventKind::TurnStarted, WireField::Missing, turn_id @ (WireField::Null | WireField::Value(_))) => {
-                Ok(Self::TurnStarted {
-                    record_end: wire.record_end,
-                    turn_id: match turn_id {
-                        WireField::Null => Nullable(None),
-                        WireField::Value(value) => Nullable(Some(value)),
-                        WireField::Missing => unreachable!(),
-                    },
-                })
-            }
-            (AppendEventKind::TurnComplete, WireField::Missing, turn_id @ (WireField::Null | WireField::Value(_))) => {
-                Ok(Self::TurnComplete {
-                    record_end: wire.record_end,
-                    turn_id: match turn_id {
-                        WireField::Null => Nullable(None),
-                        WireField::Value(value) => Nullable(Some(value)),
-                        WireField::Missing => unreachable!(),
-                    },
-                })
-            }
+            (
+                AppendEventKind::TurnStarted,
+                WireField::Missing,
+                turn_id @ (WireField::Null | WireField::Value(_)),
+            ) => Ok(Self::TurnStarted {
+                record_end: wire.record_end,
+                turn_id: match turn_id {
+                    WireField::Null => Nullable(None),
+                    WireField::Value(value) => Nullable(Some(value)),
+                    WireField::Missing => unreachable!(),
+                },
+            }),
+            (
+                AppendEventKind::TurnComplete,
+                WireField::Missing,
+                turn_id @ (WireField::Null | WireField::Value(_)),
+            ) => Ok(Self::TurnComplete {
+                record_end: wire.record_end,
+                turn_id: match turn_id {
+                    WireField::Null => Nullable(None),
+                    WireField::Value(value) => Nullable(Some(value)),
+                    WireField::Missing => unreachable!(),
+                },
+            }),
             (AppendEventKind::MalformedRecord, WireField::Missing, WireField::Missing) => {
                 Ok(Self::MalformedRecord {
                     record_end: wire.record_end,
@@ -1673,7 +1688,9 @@ mod tests {
         assert!(validate_posix_directory_path("/"));
         assert!(validate_posix_directory_path("/Users/alice/.codex"));
         assert!(validate_posix_directory_path("/Users/alice/.codex/"));
-        assert!(validate_posix_file_path("/Users/alice/.codex/state_5.sqlite"));
+        assert!(validate_posix_file_path(
+            "/Users/alice/.codex/state_5.sqlite"
+        ));
         assert!(!validate_posix_file_path("/"));
         assert!(!validate_posix_file_path("/Users/alice/.codex/"));
         assert!(!validate_posix_directory_path("relative/path"));
@@ -1735,10 +1752,13 @@ mod tests {
         // 越界 + digest:null → 放行（R6 §7 原位置回传）。
         assert_eq!(
             validate_append_evidence(
-                &base(Some(UserAnchor {
-                    record_end: 150,
-                    digest: Nullable(None),
-                }), None),
+                &base(
+                    Some(UserAnchor {
+                        record_end: 150,
+                        digest: Nullable(None),
+                    }),
+                    None
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Ok(())
@@ -1746,10 +1766,13 @@ mod tests {
         // 越界 + 有摘要 → 拒绝（摘要证明不了越界位置）。
         assert_eq!(
             validate_append_evidence(
-                &base(Some(UserAnchor {
-                    record_end: 150,
-                    digest: Nullable(Some(hex.clone())),
-                }), None),
+                &base(
+                    Some(UserAnchor {
+                        record_end: 150,
+                        digest: Nullable(Some(hex.clone())),
+                    }),
+                    None
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Err(ResponseParseError::ResultShape)
@@ -1757,10 +1780,13 @@ mod tests {
         // 边界内 + 有摘要 → 放行。
         assert_eq!(
             validate_append_evidence(
-                &base(Some(UserAnchor {
-                    record_end: 40,
-                    digest: Nullable(Some(hex.clone())),
-                }), None),
+                &base(
+                    Some(UserAnchor {
+                        record_end: 40,
+                        digest: Nullable(Some(hex.clone())),
+                    }),
+                    None
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Ok(())
@@ -1768,10 +1794,13 @@ mod tests {
         // 候选摘要为空 → 拒绝。
         assert_eq!(
             validate_append_evidence(
-                &base(None, Some(UserAnchor {
-                    record_end: 40,
-                    digest: Nullable(None),
-                })),
+                &base(
+                    None,
+                    Some(UserAnchor {
+                        record_end: 40,
+                        digest: Nullable(None),
+                    })
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Err(ResponseParseError::ResultShape)
@@ -1779,10 +1808,13 @@ mod tests {
         // 候选越界 → 拒绝。
         assert_eq!(
             validate_append_evidence(
-                &base(None, Some(UserAnchor {
-                    record_end: 150,
-                    digest: Nullable(Some(hex.clone())),
-                })),
+                &base(
+                    None,
+                    Some(UserAnchor {
+                        record_end: 150,
+                        digest: Nullable(Some(hex.clone())),
+                    })
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Err(ResponseParseError::ResultShape)
@@ -1790,19 +1822,25 @@ mod tests {
         // 候选没有对应事件 → 拒绝（「唯一候选」只在恰有一条 UserMessage 时存在）。
         assert_eq!(
             validate_append_evidence(
-                &base(None, Some(UserAnchor {
-                    record_end: 60,
-                    digest: Nullable(Some(hex.clone())),
-                })),
+                &base(
+                    None,
+                    Some(UserAnchor {
+                        record_end: 60,
+                        digest: Nullable(Some(hex.clone())),
+                    })
+                ),
                 "01234567-89ab-cdef-0123-456789abcdef",
             ),
             Err(ResponseParseError::ResultShape)
         );
         // 恰有一条同位用户消息 → 放行。
-        let mut evidence = base(None, Some(UserAnchor {
-            record_end: 60,
-            digest: Nullable(Some(hex.clone())),
-        }));
+        let mut evidence = base(
+            None,
+            Some(UserAnchor {
+                record_end: 60,
+                digest: Nullable(Some(hex.clone())),
+            }),
+        );
         evidence.events.push(AppendEvent::UserMessage {
             record_end: 60,
             digest: Nullable(Some(hex)),
@@ -1884,7 +1922,11 @@ mod tests {
         let unbound_null = br#"{"v":1,"id":null,"op":null,"ok":false,"error":{"code":"ProtocolViolation","stage":"request"}}"#;
         assert!(matches!(
             parse_response_frame(unbound_null),
-            Ok(ParsedResponse::Error { id: None, op: None, .. })
+            Ok(ParsedResponse::Error {
+                id: None,
+                op: None,
+                ..
+            })
         ));
         let unbound_missing =
             br#"{"v":1,"ok":false,"error":{"code":"ProtocolViolation","stage":"request"}}"#;
@@ -1917,10 +1959,10 @@ mod tests {
         .is_err());
         assert!(serde_json::from_str::<SessionMessageBlock>(r#"{"kind":"text"}"#).is_err());
         // UserMessage：digest 缺席非法；显式 null 合法。
-        assert!(serde_json::from_str::<AppendEvent>(
-            r#"{"kind":"UserMessage","record_end":10}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<AppendEvent>(r#"{"kind":"UserMessage","record_end":10}"#)
+                .is_err()
+        );
         assert_eq!(
             serde_json::from_str::<AppendEvent>(
                 r#"{"kind":"UserMessage","record_end":10,"digest":null}"#
@@ -1936,15 +1978,15 @@ mod tests {
             r#"{"kind":"AbortedMarker","record_end":10,"digest":null}"#
         )
         .is_err());
-        assert!(serde_json::from_str::<AppendEvent>(
-            r#"{"kind":"AbortedMarker","record_end":10}"#
-        )
-        .is_ok());
+        assert!(
+            serde_json::from_str::<AppendEvent>(r#"{"kind":"AbortedMarker","record_end":10}"#)
+                .is_ok()
+        );
         // TurnStarted：turn_id 缺席非法；显式 null 合法。
-        assert!(serde_json::from_str::<AppendEvent>(
-            r#"{"kind":"TurnStarted","record_end":10}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<AppendEvent>(r#"{"kind":"TurnStarted","record_end":10}"#)
+                .is_err()
+        );
         assert_eq!(
             serde_json::from_str::<AppendEvent>(
                 r#"{"kind":"TurnStarted","record_end":10,"turn_id":null}"#

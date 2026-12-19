@@ -630,18 +630,37 @@ pub fn read_file_safe_candidate(
 #[cfg(unix)]
 pub(super) fn open_verified_dir_identity(path: &Path) -> Result<(PathBuf, u64, u64), String> {
     use std::os::unix::fs::MetadataExt as _;
-    let canon = path
-        .canonicalize()
-        .map_err(|e| format!("目录不可解析 {}: {e}", path.display()))?;
-    let components = snapshot_file_components(&canon)
-        .map_err(|e| format!("目录组件快照失败 {}: {}", canon.display(), e.message()))?;
-    let opened = open_verified_components(&components)
-        .map_err(|e| format!("目录受控打开失败 {}: {}", canon.display(), e.message()))?;
-    let meta = opened
-        .metadata()
-        .map_err(|e| format!("读取目录身份失败 {}: {e}", canon.display()))?;
+    let canon = path.canonicalize().map_err(|e| {
+        format!(
+            "CANDIDATE_READ_SCOPE_INVALID: 目录不可解析 {}: {e}",
+            path.display()
+        )
+    })?;
+    let components = snapshot_file_components(&canon).map_err(|e| {
+        format!(
+            "CANDIDATE_READ_SCOPE_INVALID: 目录组件快照失败 {}: {}",
+            canon.display(),
+            e.message()
+        )
+    })?;
+    let opened = open_verified_components(&components).map_err(|e| {
+        format!(
+            "CANDIDATE_READ_SCOPE_INVALID: 目录受控打开失败 {}: {}",
+            canon.display(),
+            e.message()
+        )
+    })?;
+    let meta = opened.metadata().map_err(|e| {
+        format!(
+            "CANDIDATE_READ_SCOPE_INVALID: 读取目录身份失败 {}: {e}",
+            canon.display()
+        )
+    })?;
     if !meta.is_dir() {
-        return Err(format!("路径不是目录: {}", canon.display()));
+        return Err(format!(
+            "CANDIDATE_READ_SCOPE_INVALID: 路径不是目录: {}",
+            canon.display()
+        ));
     }
     Ok((canon, meta.dev(), meta.ino()))
 }

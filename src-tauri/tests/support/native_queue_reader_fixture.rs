@@ -33,30 +33,56 @@ impl WalFixture {
         let state_writer = Connection::open(&fixture.state).unwrap();
         let history_writer = Connection::open(&fixture.history).unwrap();
         state_writer.execute_batch("DELETE FROM threads;").unwrap();
-        history_writer.execute_batch("DELETE FROM thread_turns; DELETE FROM thread_items;").unwrap();
+        history_writer
+            .execute_batch("DELETE FROM thread_turns; DELETE FROM thread_items;")
+            .unwrap();
         for db in [&state_writer, &history_writer] {
-            let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+            let mode: String = db
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .unwrap();
             assert_eq!(mode, "wal");
-            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;").unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
         }
         let state_baseline = std::fs::read(&fixture.state).unwrap();
         let history_baseline = std::fs::read(&fixture.history).unwrap();
-        state_writer.execute("INSERT INTO threads VALUES(?1,'app',0,?2)", params![THREAD, text(&fixture.rollout)]).unwrap();
+        state_writer
+            .execute(
+                "INSERT INTO threads VALUES(?1,'app',0,?2)",
+                params![THREAD, text(&fixture.rollout)],
+            )
+            .unwrap();
         history_writer.execute_batch("BEGIN").unwrap();
         history_writer.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,status) VALUES(?1,'turn-a',1,'completed')", [THREAD]).unwrap();
         history_writer.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type) VALUES(?1,'turn-a','u1',1,0,?2,'userMessage')", params![THREAD,json!({"content":[{"type":"text","text":"HISTORY_USER_SENTINEL"}]}).to_string()]).unwrap();
         history_writer.execute("INSERT INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type) VALUES(?1,'turn-a','a1',2,0,?2,'agentMessage')", params![THREAD,json!({"text":"HISTORY_ASSISTANT_SENTINEL"}).to_string()]).unwrap();
         history_writer.execute_batch("COMMIT").unwrap();
-        let result = Self { fixture, state_writer, history_writer, state_baseline, history_baseline };
+        let result = Self {
+            fixture,
+            state_writer,
+            history_writer,
+            state_baseline,
+            history_baseline,
+        };
         result.assert_wal_only();
         result
     }
 
     pub fn assert_wal_only(&self) {
-        for (path, baseline) in [(&self.fixture.state, &self.state_baseline), (&self.fixture.history, &self.history_baseline)] {
+        for (path, baseline) in [
+            (&self.fixture.state, &self.state_baseline),
+            (&self.fixture.history, &self.history_baseline),
+        ] {
             assert_eq!(&std::fs::read(path).unwrap(), baseline, "主库在提交后变化");
-            assert!(std::fs::metadata(format!("{}-wal", path.display())).unwrap().len() > 32);
-            assert!(std::fs::metadata(format!("{}-shm", path.display())).unwrap().is_file());
+            assert!(
+                std::fs::metadata(format!("{}-wal", path.display()))
+                    .unwrap()
+                    .len()
+                    > 32
+            );
+            assert!(std::fs::metadata(format!("{}-shm", path.display()))
+                .unwrap()
+                .is_file());
         }
     }
 }
@@ -155,7 +181,8 @@ impl StaticWalFixture {
         )
         .unwrap();
         // 重新写回主库并截零 WAL，保持「主库头 2/2 + 零长 WAL」的静止形态。
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
         drop(db);
     }
 
@@ -173,8 +200,7 @@ fn init_static_wal(path: &Path) -> Connection {
         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
         .unwrap();
     assert_eq!(mode, "wal", "fixture must run in WAL mode");
-    db.execute_batch("PRAGMA wal_autocheckpoint=0;")
-        .unwrap();
+    db.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .unwrap();
     db
@@ -237,7 +263,10 @@ fn assert_db_shape(path: &Path, expect_shm: bool) {
 fn assert_absent(path: &Path, label: &str) {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("{label} must be provably absent: {}: {error}", path.display()),
+        Err(error) => panic!(
+            "{label} must be provably absent: {}: {error}",
+            path.display()
+        ),
         Ok(_) => panic!("{label} must be absent: {}", path.display()),
     }
 }

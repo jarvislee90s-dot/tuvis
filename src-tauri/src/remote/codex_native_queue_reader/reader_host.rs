@@ -22,12 +22,12 @@ use windows::Win32::Storage::FileSystem::{GetFileType, ReadFile, WriteFile, FILE
 #[cfg(windows)]
 use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-use crate::remote::codex_native_queue_identity::{
-    execute_reader_operation, ReaderDiagnostics, ReaderObserver, ReaderPoint, ReaderScope,
-};
 use super::protocol::{
     self, exit_code, exit_code_for_error, ReaderError, ReaderErrorCode, ReaderStage, ReaderSuccess,
     ValidatedRequest, FRAME_LENGTH_PREFIX_BYTES, MAX_REQUEST_FRAME_BYTES, RESERVED_ARG,
+};
+use crate::remote::codex_native_queue_identity::{
+    execute_reader_operation, ReaderDiagnostics, ReaderObserver, ReaderPoint, ReaderScope,
 };
 
 /// `main.rs` 第一分支入口：识别唯一保留参数。
@@ -80,13 +80,11 @@ fn run() -> i32 {
     if let Some(test) = &request.test {
         if test.checkpoint.0 == Some(protocol::ReaderCheckpoint::AfterRequestDecoded) {
             if !protocol::ReaderCheckpoint::AfterRequestDecoded.is_wired() {
-                let error = ReaderError::new(protocol::ReaderErrorCode::InvalidRequest, ReaderStage::Request);
-                return finish_with_diag(
-                    Some(&request.id),
-                    Some(request.op),
-                    &error,
-                    None,
+                let error = ReaderError::new(
+                    protocol::ReaderErrorCode::InvalidRequest,
+                    ReaderStage::Request,
                 );
+                return finish_with_diag(Some(&request.id), Some(request.op), &error, None);
             }
             if let Err(error) = run_checkpoint(protocol::ReaderCheckpoint::AfterRequestDecoded) {
                 return finish_with_diag(Some(&request.id), Some(request.op), &error, None);
@@ -124,12 +122,8 @@ fn run() -> i32 {
         },
         Err(error) => {
             let exit = exit_code_for_error(&error);
-            match protocol::encode_error_payload(
-                Some(&request.id),
-                Some(request.op),
-                &error,
-                diag,
-            ) {
+            match protocol::encode_error_payload(Some(&request.id), Some(request.op), &error, diag)
+            {
                 Ok(payload) if payload.len() <= protocol::MAX_RESPONSE_BYTES_RESOLVE => {
                     if write_payload(&payload).is_ok() {
                         exit

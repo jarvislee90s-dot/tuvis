@@ -429,9 +429,7 @@ fn build_state(store: &DeviceStore, home: PathBuf, messages: Messages) -> Arc<Re
                 waiting_count: 0,
             }
         }),
-        confirm_source: Box::new(|_, _, _| {
-            Err("native_queue_e2e_confirm_source_disabled".into())
-        }),
+        confirm_source: Box::new(|_, _, _| Err("native_queue_e2e_confirm_source_disabled".into())),
         board_snapshot_source: None,
         fresh_session_snapshot: Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot {
             data: crate::session::SessionsResponse {

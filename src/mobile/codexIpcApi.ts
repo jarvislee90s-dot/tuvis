@@ -1434,10 +1434,9 @@ export async function fetchCodexStopEscape(
   sessionId: string
 ): Promise<CodexStopEscapeSnapshot | null> {
   try {
-    const r = await fetch(
-      `${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`,
-      { method: "GET" }
-    );
+    const r = await fetch(`${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+      method: "GET",
+    });
     if (!r.ok) return null;
     const raw = (await r.json()) as {
       stopEscape?: StopEscapeInfo;

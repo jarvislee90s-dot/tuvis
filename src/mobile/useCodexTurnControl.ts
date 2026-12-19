@@ -175,8 +175,7 @@ export function useCodexTurnControl(
   const targetMissing = targetResolved && !resolvedTarget.awaitingProjection;
   const effectiveStopEscape = stopEscapeOverride ?? projection?.stopEscape;
   const narrowUiStopReady =
-    effectiveStopEscape?.available === true &&
-    effectiveStopEscape?.channel === "narrow_ui_stop";
+    effectiveStopEscape?.available === true && effectiveStopEscape?.channel === "narrow_ui_stop";
   const narrowUiContinueReady =
     !narrowUiStopReady &&
     effectiveStopEscape?.continueAvailable === true &&
@@ -212,7 +211,8 @@ export function useCodexTurnControl(
     // 冻结目标非空。不满足 → 零请求返回 refused——绝不回退成「不带 turnId 的请求，
     // 让服务器选它当时的回合」（队列入口的 canInterrupt 来自独立 queue GET，投影
     // stale 时它仍可能为 true，门必须在目标这一侧兜住）。
-    if (activeTurnId === null && !narrowUiStopReady) return { kind: "refused", reason: "no_target" };
+    if (activeTurnId === null && !narrowUiStopReady)
+      return { kind: "refused", reason: "no_target" };
     if (!canStop) return { kind: "refused", reason: "not_allowed" };
     const sid = sessionId;
     // **点击时刻冻结目标**：此后投影变化（镜像出现 turn B）不影响本次请求

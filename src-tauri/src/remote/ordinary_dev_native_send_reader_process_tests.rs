@@ -11,9 +11,7 @@
 
 #![cfg(all(windows, debug_assertions))]
 
-use crate::remote::codex_native_queue_reader::protocol::{
-    self, ReaderSuccess, RootsArgs,
-};
+use crate::remote::codex_native_queue_reader::protocol::{self, ReaderSuccess, RootsArgs};
 use crate::remote::codex_native_queue_reader::reader_client::{
     ProcessReaderClient, ReaderCall, ReaderClient, ReaderOperation,
 };
@@ -113,13 +111,18 @@ fn ordinary_reader_scope_reaches_child_process() {
     let codex_home = fixture.roots.codex_home.clone();
     let bin = reader_bin();
     assert!(bin.is_file(), "reader 宿主必须已构建: {}", bin.display());
-    let client = Arc::new(
-        ProcessReaderClient::with_executable_for_tests(&bin).expect("真实 reader 端口"),
-    );
+    let client =
+        Arc::new(ProcessReaderClient::with_executable_for_tests(&bin).expect("真实 reader 端口"));
     let scope = StartupScope::new(THREAD, &data_root, &codex_home).expect("scope 形状合法");
 
-    let resolved = resolve(&client, &data_root, &codex_home, THREAD, Some(scope.clone()))
-        .expect("显式 scope 下真实子进程必须 Resolve 成功");
+    let resolved = resolve(
+        &client,
+        &data_root,
+        &codex_home,
+        THREAD,
+        Some(scope.clone()),
+    )
+    .expect("显式 scope 下真实子进程必须 Resolve 成功");
     let ReaderSuccess::ResolveApprovedA(expected) = resolved else {
         panic!("Resolve 必须返回期望描述");
     };
@@ -142,10 +145,7 @@ fn ordinary_reader_scope_reaches_child_process() {
     let ReaderSuccess::ReadMessagesA(page) = read else {
         panic!("ReadMessagesA 必须返回正文页");
     };
-    assert!(
-        !page.messages.is_empty(),
-        "必须读回本卡正文（不得是空页）"
-    );
+    assert!(!page.messages.is_empty(), "必须读回本卡正文（不得是空页）");
 }
 
 /// 反例：**缺 scope** ⇒ 真子进程在首个资料访问前拒绝。
@@ -158,8 +158,8 @@ fn ordinary_reader_without_scope_is_rejected_before_opening_anything() {
     let client = Arc::new(
         ProcessReaderClient::with_executable_for_tests(reader_bin()).expect("真实 reader 端口"),
     );
-    let error = resolve(&client, &data_root, &codex_home, THREAD, None)
-        .expect_err("缺 scope 必须被拒");
+    let error =
+        resolve(&client, &data_root, &codex_home, THREAD, None).expect_err("缺 scope 必须被拒");
     assert!(
         error.contains("InvalidThread") && error.contains("Request"),
         "必须是首个资料访问前的 InvalidThread/Request: {error}"
@@ -335,8 +335,12 @@ fn ordinary_reader_production_path_two_cards_overlap_with_own_sentinels() {
     // 两卡各自的按动作 scope（同根、不同线程）。
     let scope_a = StartupScope::new(THREAD, &fixture.roots.data_root, &fixture.roots.codex_home)
         .expect("scope A 合法");
-    let scope_b = StartupScope::new(&thread_b, &fixture.roots.data_root, &fixture.roots.codex_home)
-        .expect("scope B 合法");
+    let scope_b = StartupScope::new(
+        &thread_b,
+        &fixture.roots.data_root,
+        &fixture.roots.codex_home,
+    )
+    .expect("scope B 合法");
 
     // 屏障 2 方：两个线程都就绪后同时出发（真重叠）。
     let barrier = Arc::new(Barrier::new(2));
@@ -384,7 +388,8 @@ fn ordinary_reader_production_path_two_cards_overlap_with_own_sentinels() {
     for (thread, text) in &results {
         if thread == THREAD {
             assert!(
-                text.contains("ORDINARY_SCOPE_SENTINEL") && !text.contains("ORDINARY_SCOPE_SENTINEL_B"),
+                text.contains("ORDINARY_SCOPE_SENTINEL")
+                    && !text.contains("ORDINARY_SCOPE_SENTINEL_B"),
                 "A 卡必须只读回 A 的哨兵: {text}"
             );
         } else {
@@ -429,8 +434,8 @@ fn ordinary_reader_process_production_path_raw_root_verbatim() {
     let client: Arc<dyn ReaderClient> = Arc::new(
         ProcessReaderClient::with_executable_for_tests(reader_bin()).expect("真实 reader 端口"),
     );
-    let scope = StartupScope::new(THREAD, &data_root_raw, &codex_home_raw)
-        .expect("原始根 scope 形状合法");
+    let scope =
+        StartupScope::new(THREAD, &data_root_raw, &codex_home_raw).expect("原始根 scope 形状合法");
 
     let (locator, expected) =
         NativeQueueAppThreadLocator::resolve_via_reader_unregistered_with_client(
@@ -471,8 +476,8 @@ fn ordinary_reader_process_canonical_parent_substitution_rejected_invalid_roots(
     let client = Arc::new(
         ProcessReaderClient::with_executable_for_tests(reader_bin()).expect("真实 reader 端口"),
     );
-    let scope_raw = StartupScope::new(THREAD, &data_root_raw, &codex_home_raw)
-        .expect("原始根 scope 形状合法");
+    let scope_raw =
+        StartupScope::new(THREAD, &data_root_raw, &codex_home_raw).expect("原始根 scope 形状合法");
 
     let canonical_parent = std::fs::canonicalize(
         std::path::PathBuf::from(&data_root_raw)

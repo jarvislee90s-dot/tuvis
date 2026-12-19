@@ -9,7 +9,6 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import CodexAdaptSheet from "@/mobile/CodexAdaptSheet";
-import type { SendInfo } from "@/mobile/api";
 import type { CodexAdaptDetails, CodexEffectiveOperations } from "@/mobile/codexIpcApi";
 
 const fetchCodexAdaptStatus = vi.fn();

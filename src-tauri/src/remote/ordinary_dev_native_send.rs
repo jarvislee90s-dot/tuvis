@@ -43,16 +43,17 @@ use crate::remote::codex_native_queue_reader::protocol::Expected;
 
 /// 普通形态的逐能力准入纯策略（计划 Task 3）。
 pub(crate) mod capability;
-/// 普通形态的只读能力探测（计划 Task 3）。
-pub(crate) mod probe;
 /// 普通形态的可信语义证据装载（计划 Task 3）。
 pub(crate) mod evidence;
+/// 普通形态的只读能力探测（计划 Task 3）。
+pub(crate) mod probe;
 
 // B1：写能力快照从策略模块 re-export（调用方与测试都按本模块路径引用）。
 pub(crate) use capability::OrdinaryCapabilitySnapshot;
 
 /// 单动作 offer 的存活上限（与既有 NQ 票一致：120s）。
-pub(crate) const ORDINARY_OFFER_TTL_MS: i64 = crate::remote::codex_native_queue::NATIVE_QUEUE_TICKET_TTL_MS;
+pub(crate) const ORDINARY_OFFER_TTL_MS: i64 =
+    crate::remote::codex_native_queue::NATIVE_QUEUE_TICKET_TTL_MS;
 
 /// 测试夹具使用的中性设置 epoch（生产由设置快照提供）。
 #[cfg(test)]
@@ -175,7 +176,8 @@ impl OfferBookInner {
     fn insert(&mut self, offer: OrdinaryOffer, now: i64) -> bool {
         self.entries.retain(|entry| entry.expires_at > now);
         // 同一 actionId 不得重复占用（重签只允许替换同 id 的旧条目）。
-        self.entries.retain(|entry| entry.action_id != offer.action_id);
+        self.entries
+            .retain(|entry| entry.action_id != offer.action_id);
         let same_thread_count = self
             .entries
             .iter()
@@ -519,9 +521,7 @@ impl PartialEq for StoreMainProof {
 /// 用 `SQLITE_FCNTL_MAINDB` 核对文件控制号指向 `main`，再
 /// `SQLITE_FCNTL_WIN32_GET_HANDLE` 取底 VFS 句柄。取不到即 `None`（不可证）。
 #[cfg(windows)]
-fn actual_main_handle_proof(
-    conn: &rusqlite::Connection,
-) -> Option<StoreMainProof> {
+fn actual_main_handle_proof(conn: &rusqlite::Connection) -> Option<StoreMainProof> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
@@ -540,9 +540,7 @@ fn actual_main_handle_proof(
             (&mut raw as *mut *mut std::ffi::c_void).cast(),
         )
     };
-    if rc != rusqlite::ffi::SQLITE_OK
-        || raw.is_null()
-        || raw == usize::MAX as *mut std::ffi::c_void
+    if rc != rusqlite::ffi::SQLITE_OK || raw.is_null() || raw == usize::MAX as *mut std::ffi::c_void
     {
         return None;
     }
@@ -612,7 +610,11 @@ fn main_object_proof(path: &std::path::Path) -> Option<StoreMainProof> {
     }
     let mut buffer = [0u16; 1024];
     let len = unsafe {
-        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer, FILE_NAME_NORMALIZED)
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle()),
+            &mut buffer,
+            FILE_NAME_NORMALIZED,
+        )
     };
     if len == 0 || len as usize >= buffer.len() {
         return None;
@@ -725,8 +727,7 @@ fn dir_object_identity(path: &std::path::Path) -> Option<(u32, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    (index != 0 && info.dwVolumeSerialNumber != 0)
-        .then_some((info.dwVolumeSerialNumber, index))
+    (index != 0 && info.dwVolumeSerialNumber != 0).then_some((info.dwVolumeSerialNumber, index))
 }
 
 #[cfg(target_os = "macos")]
@@ -931,9 +932,7 @@ pub(crate) fn scope_id_for(start_generation: u64, store_root_id: &str) -> String
 ///
 /// 返回 `false` = 簿满或已过期，调用方必须**不发布**成功投影。
 pub(crate) fn publish_offer(offer: OrdinaryOffer, now: i64) -> bool {
-    let mut inner = book()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut inner = book().lock().unwrap_or_else(|error| error.into_inner());
     // **同一把簿锁内**复核 epoch：设置写入在「签票评估之后、本函数之前」推进过
     // epoch 时，这张带旧 epoch 的 offer 不得入簿（否则它会绕过撤销窗口生效）。
     let Some(runtime) = runtime() else {
@@ -983,9 +982,7 @@ pub(crate) fn active_offer_count(now: i64) -> usize {
 ///
 /// 返回撤销条数。只清内存簿，不写账本、不删持久事实。
 pub(crate) fn revoke_all_offers() -> usize {
-    let mut inner = book()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut inner = book().lock().unwrap_or_else(|error| error.into_inner());
     let count = inner.entries.len();
     inner.entries.clear();
     count
@@ -1022,9 +1019,7 @@ impl BindError {
             Self::ThreadNotProven => crate::remote::codex_native_queue::NQ_THREAD_NOT_APPROVED,
             Self::RootUnproven => crate::remote::codex_native_queue::NQ_DATA_ROOT_NOT_ISOLATED,
             Self::ThreadBusy => crate::remote::codex_native_queue::NQ_THREAD_BUSY,
-            Self::ThreadIdleUnproven => {
-                crate::remote::codex_native_queue::NQ_THREAD_IDLE_UNPROVEN
-            }
+            Self::ThreadIdleUnproven => crate::remote::codex_native_queue::NQ_THREAD_IDLE_UNPROVEN,
             Self::FormalHistoryUnavailable => {
                 crate::remote::codex_native_queue::NQ_FORMAL_HISTORY_UNAVAILABLE
             }
@@ -1071,9 +1066,7 @@ pub(crate) fn bind_action_target_with(
     codex_home: &std::path::Path,
     thread_id: &str,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> Result<
     (
@@ -1098,9 +1091,7 @@ pub(crate) fn bind_action_target_for_send_with(
     codex_home: &std::path::Path,
     thread_id: &str,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> Result<
     (
@@ -1142,9 +1133,7 @@ pub(crate) fn bind_action_target_readonly(
     codex_home: &std::path::Path,
     thread_id: &str,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> Result<
     (
@@ -1164,9 +1153,7 @@ pub(crate) fn bind_action_target_readonly(
     }
     // P0-1：按**本次动作**构造私有启动范围（不从全局槽取、不写全局槽）。
     let startup = crate::remote::codex_native_queue_identity::startup_scope_for_approved_paths(
-        thread_id,
-        data_root,
-        codex_home,
+        thread_id, data_root, codex_home,
     )
     .map_err(|_| BindError::ThreadNotProven)?;
     // 真实读者 Resolve + 交叉校验（路径文本、A、来源、首行、对象身份在读者侧完成）。
@@ -1180,18 +1167,18 @@ pub(crate) fn bind_action_target_readonly(
             Some(startup.clone()),
         )
         .map_err(|error| match error {
-                crate::remote::codex_native_queue_identity::NqLocatorError::ThreadInvalid
-                | crate::remote::codex_native_queue_identity::NqLocatorError::ThreadMissing => {
-                    BindError::ThreadNotProven
-                }
-                crate::remote::codex_native_queue_identity::NqLocatorError::DataRootNotIsolated
-                | crate::remote::codex_native_queue_identity::NqLocatorError::CodexHomeInvalid
-                | crate::remote::codex_native_queue_identity::NqLocatorError::SourceUnproven
-                | crate::remote::codex_native_queue_identity::NqLocatorError::ReparseOrCrossRoot
-                | crate::remote::codex_native_queue_identity::NqLocatorError::Drifted => {
-                    BindError::RootUnproven
-                }
-            })?;
+            crate::remote::codex_native_queue_identity::NqLocatorError::ThreadInvalid
+            | crate::remote::codex_native_queue_identity::NqLocatorError::ThreadMissing => {
+                BindError::ThreadNotProven
+            }
+            crate::remote::codex_native_queue_identity::NqLocatorError::DataRootNotIsolated
+            | crate::remote::codex_native_queue_identity::NqLocatorError::CodexHomeInvalid
+            | crate::remote::codex_native_queue_identity::NqLocatorError::SourceUnproven
+            | crate::remote::codex_native_queue_identity::NqLocatorError::ReparseOrCrossRoot
+            | crate::remote::codex_native_queue_identity::NqLocatorError::Drifted => {
+                BindError::RootUnproven
+            }
+        })?;
     // 绑定复核（`VerifyBoundA`）：同一动作的 scope 与 Expected 一并下传。
     locator
         .verify_bound_with_expected_and_client(&expected, client, Some(startup.clone()))
@@ -1241,8 +1228,8 @@ pub(crate) fn validate_path_reference_attachments(
     {
         return false;
     }
-    let att_root = std::path::Path::new(session_cwd)
-        .join(crate::remote::attachments::ATTACHMENT_DIR_NAME);
+    let att_root =
+        std::path::Path::new(session_cwd).join(crate::remote::attachments::ATTACHMENT_DIR_NAME);
     let session_dir = att_root.join(session_id);
     if !no_reparse_at(&att_root) || !no_reparse_at(&session_dir) {
         return false;
@@ -1357,8 +1344,14 @@ pub(crate) async fn send_info_ordinary(
     // 不再各自重读（避免「评估用 A 快照、投影用 B 快照」互相矛盾）。
     let evaluated = tokio::task::spawn_blocking(move || {
         let mut probe = PreferencesProbe::default();
-        let outcome =
-            evaluate_eligibility(&eval_store, &eval_device, &eval_session, client, eval_now, &mut probe);
+        let outcome = evaluate_eligibility(
+            &eval_store,
+            &eval_device,
+            &eval_session,
+            client,
+            eval_now,
+            &mut probe,
+        );
         (outcome, probe)
     })
     .await;
@@ -1395,7 +1388,7 @@ pub(crate) async fn send_info_ordinary(
                     None,
                     None,
                 ),
-            ))
+            ));
         }
     };
     let (
@@ -1430,31 +1423,33 @@ pub(crate) async fn send_info_ordinary(
     // 签真票：复用现有 DAO 与原票字段（action_id / digest / 设备 / 目标 / 路由 /
     // 宿主代际 / 包 / CLI / 到期）。簿满或账本失败**不发布**可发投影。
     let now = (st.now_source)();
-    let minted = st.store.with(|conn| -> rusqlite::Result<Option<(String, String, String)>> {
-        let action_id = crate::services::codex_desktop_ipc::types::new_uuid();
-        let token = format!(
-            "{}{}",
-            crate::remote::random_hex_16(),
-            crate::remote::random_hex_16()
-        );
-        let digest = crate::remote::codex_native_queue::ticket_digest(&token);
-        crate::database::dao::codex_actions::mint_native_queue_ticket_conn(
-            conn,
-            &crate::database::dao::codex_actions::NativeQueueTicketIdentity {
-                action_id: &action_id,
-                digest: &digest,
-                device_id,
-                thread_id: &session.id,
-                host_id: crate::remote::codex_native_queue::HOST_ID,
-            },
-            &host_generation,
-            // P0-3：包/CLI 版本来自**真实**宿主事实的准入结论（不是常量）。
-            &package_version,
-            &cli_version,
-            now.saturating_add(ORDINARY_OFFER_TTL_MS),
-        )?;
-        Ok(Some((action_id, token, digest)))
-    });
+    let minted = st.store.with(
+        |conn| -> rusqlite::Result<Option<(String, String, String)>> {
+            let action_id = crate::services::codex_desktop_ipc::types::new_uuid();
+            let token = format!(
+                "{}{}",
+                crate::remote::random_hex_16(),
+                crate::remote::random_hex_16()
+            );
+            let digest = crate::remote::codex_native_queue::ticket_digest(&token);
+            crate::database::dao::codex_actions::mint_native_queue_ticket_conn(
+                conn,
+                &crate::database::dao::codex_actions::NativeQueueTicketIdentity {
+                    action_id: &action_id,
+                    digest: &digest,
+                    device_id,
+                    thread_id: &session.id,
+                    host_id: crate::remote::codex_native_queue::HOST_ID,
+                },
+                &host_generation,
+                // P0-3：包/CLI 版本来自**真实**宿主事实的准入结论（不是常量）。
+                &package_version,
+                &cli_version,
+                now.saturating_add(ORDINARY_OFFER_TTL_MS),
+            )?;
+            Ok(Some((action_id, token, digest)))
+        },
+    );
     let (action_id, token, digest) = match minted {
         Ok(Some(minted)) => minted,
         Ok(None) => {
@@ -1717,11 +1712,14 @@ pub(crate) async fn session_send_ordinary(
     session: &crate::session::Session,
     req: &crate::remote::api::SessionSendReq,
 ) -> axum::response::Response {
-    use axum::http::StatusCode;
     use crate::remote::codex_native_queue_delivery::DeliveryEntry;
+    use axum::http::StatusCode;
 
     let Some(runtime) = runtime() else {
-        return json(StatusCode::SERVICE_UNAVAILABLE, "codex_windows_native_not_assembled");
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "codex_windows_native_not_assembled",
+        );
     };
     // 目标形态：只接受 Codex App 会话，且不接受 instanceId（纯文本单目标）。
     if session.agent_type.tool_id() != "codex"
@@ -1737,8 +1735,16 @@ pub(crate) async fn session_send_ordinary(
     {
         return json(StatusCode::CONFLICT, "codex_send_route_changed");
     }
-    let Some(action_id) = req.action_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
-        return json(StatusCode::NOT_FOUND, crate::remote::codex_native_queue::NQ_TICKET_INVALID);
+    let Some(action_id) = req
+        .action_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return json(
+            StatusCode::NOT_FOUND,
+            crate::remote::codex_native_queue::NQ_TICKET_INVALID,
+        );
     };
     let Some(token) = req
         .action_ticket
@@ -1746,7 +1752,10 @@ pub(crate) async fn session_send_ordinary(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     else {
-        return json(StatusCode::NOT_FOUND, crate::remote::codex_native_queue::NQ_TICKET_INVALID);
+        return json(
+            StatusCode::NOT_FOUND,
+            crate::remote::codex_native_queue::NQ_TICKET_INVALID,
+        );
     };
 
     // [1] 已登记动作：只读重放（绝不重派）。
@@ -1794,14 +1803,13 @@ pub(crate) async fn session_send_ordinary(
                 // 误落 unknown。封印与批准/时钟复核在同一 `IMMEDIATE` 事务内完成
                 // （普通形态的批准口径 = 设备有效且未吊销）。
                 let digest = crate::remote::codex_native_queue::ticket_digest(token);
-                let identity =
-                    crate::database::dao::codex_actions::NativeQueueTicketIdentity {
-                        action_id,
-                        digest: &digest,
-                        device_id,
-                        thread_id: &session.id,
-                        host_id: crate::remote::codex_native_queue::HOST_ID,
-                    };
+                let identity = crate::database::dao::codex_actions::NativeQueueTicketIdentity {
+                    action_id,
+                    digest: &digest,
+                    device_id,
+                    thread_id: &session.id,
+                    host_id: crate::remote::codex_native_queue::HOST_ID,
+                };
                 let sealed = st.store.with(|conn| {
                     crate::database::dao::codex_actions::inspect_or_expire_native_queue_ticket_conn(
                         conn,
@@ -1847,10 +1855,8 @@ pub(crate) async fn session_send_ordinary(
             // 变化**才报代际变化；宿主缺失 / CLI 未证 / 探针暂不可用 / 阻塞任务
             // 异常一律按未证拒绝，不冒充代际变化。
             let expected_generation = ticket.host_generation.clone();
-            let current = ordinary_blocking(move || {
-                probe::current_grant(Some(&expected_generation))
-            })
-            .await;
+            let current =
+                ordinary_blocking(move || probe::current_grant(Some(&expected_generation))).await;
             match current {
                 Ok(Ok(_grant)) => {}
                 Ok(Err(probe::GrantRefusal::GenerationChanged)) => {
@@ -2175,9 +2181,7 @@ pub(crate) fn evaluate_eligibility(
     device_id: &str,
     session: &crate::session::Session,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
     // 业务时钟（与请求同源；设备时效等判定用它，测试可注入推进）。
     now: i64,
@@ -2191,9 +2195,7 @@ pub(crate) fn evaluate_eligibility(
     if !native_ready_allowed() {
         return Err(EligibilityError::NotAssembled);
     }
-    if session.agent_type.tool_id() != "codex"
-        || session.form != crate::session::ProcessForm::App
-    {
+    if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
         return Err(EligibilityError::NotAppSession);
     }
     // 1) 设置快照（checked read；不可证不洗缺省）。
@@ -2317,16 +2319,13 @@ pub(crate) fn evaluate_eligibility(
     // 7) 逐能力准入（计划 Task 3 Step 4）：写能力必须由「观测 + 语义证据」
     //    的同一结论放行；未取得证据 ⇒ 不签票（`nq_write_evidence_pending`）。
     //    B1：gate 返回**本次真实观测快照**，由调用方原样冻结（不得重算）。
-    let capability = ordinary_write_capability_gate(
-        &host_generation,
-        &expected,
-        &startup,
-        client,
-    )
-    .map_err(|(reason_code, diagnostic_code)| EligibilityError::CapabilityGate {
-        reason_code,
-        diagnostic_code,
-    })?;
+    let capability = ordinary_write_capability_gate(&host_generation, &expected, &startup, client)
+        .map_err(
+            |(reason_code, diagnostic_code)| EligibilityError::CapabilityGate {
+                reason_code,
+                diagnostic_code,
+            },
+        )?;
     Ok(OrdinaryEligibility {
         host_generation,
         package_version,
@@ -2372,9 +2371,7 @@ pub(crate) fn ordinary_write_capability_gate(
     expected: &Expected,
     startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> Result<capability::OrdinaryCapabilitySnapshot, (&'static str, &'static str)> {
     use crate::remote::ordinary_dev_native_send::capability as cap;
@@ -2414,13 +2411,12 @@ pub(crate) fn ordinary_write_capability_gate(
             .unwrap_or(cap::ORDINARY_WRITE_EVIDENCE_PENDING);
         let conclusion_diag = conclusion.and_then(|c| c.diagnostic_code);
         // 前置能力未过时保留其细码；仅在等待语义证据时用 evidence_revoked / evidence_corrupted 细化。
-        let diagnostic_code = if conclusion_diag == Some("write_evidence_pending")
-            || conclusion_diag.is_none()
-        {
-            evidence_diagnostic.unwrap_or("write_evidence_pending")
-        } else {
-            conclusion_diag.unwrap_or("write_evidence_pending")
-        };
+        let diagnostic_code =
+            if conclusion_diag == Some("write_evidence_pending") || conclusion_diag.is_none() {
+                evidence_diagnostic.unwrap_or("write_evidence_pending")
+            } else {
+                conclusion_diag.unwrap_or("write_evidence_pending")
+            };
         return Err((reason_code, diagnostic_code));
     }
     // ③ 冻结本次**真实观测**（B1：不得用规则常量重算 F）。版本一律取**实测值**
@@ -2431,13 +2427,19 @@ pub(crate) fn ordinary_write_capability_gate(
         .as_deref()
         .and_then(|full| full.split('_').nth(1))
         .filter(|value| !value.is_empty())
-        .ok_or((cap::ORDINARY_WRITE_EVIDENCE_PENDING, "package_cli_unverified"))?;
+        .ok_or((
+            cap::ORDINARY_WRITE_EVIDENCE_PENDING,
+            "package_cli_unverified",
+        ))?;
     let cli_version = facts
         .host
         .cli_version
         .as_deref()
         .filter(|value| !value.is_empty())
-        .ok_or((cap::ORDINARY_WRITE_EVIDENCE_PENDING, "package_cli_unverified"))?;
+        .ok_or((
+            cap::ORDINARY_WRITE_EVIDENCE_PENDING,
+            "package_cli_unverified",
+        ))?;
     // ③b B1-1a：**实际执行一次 ReadMessagesA** 作为正式记录契约证据。
     //
     // 为什么必需：`Expected` 只证明对象绑定与首行身份，不证明「正文真的读得
@@ -2477,15 +2479,17 @@ pub(crate) fn ordinary_write_capability_gate(
                 "package_cli_unverified",
             ))
         }
-        (false, None) => probe::current_grant(Some(host_generation))
-            .map_err(|refusal| {
-                let diag = match refusal {
-                    probe::GrantRefusal::HostUnproven => "host_unproven",
-                    _ => "package_cli_unverified",
-                };
-                (refusal.reason_code(), diag)
-            })?
-            .approved_cli,
+        (false, None) => {
+            probe::current_grant(Some(host_generation))
+                .map_err(|refusal| {
+                    let diag = match refusal {
+                        probe::GrantRefusal::HostUnproven => "host_unproven",
+                        _ => "package_cli_unverified",
+                    };
+                    (refusal.reason_code(), diag)
+                })?
+                .approved_cli
+        }
     };
     cap::snapshot_from_observed(
         &facts,
@@ -2495,7 +2499,10 @@ pub(crate) fn ordinary_write_capability_gate(
         &approved_cli,
         semantic,
     )
-    .ok_or((cap::ORDINARY_WRITE_EVIDENCE_PENDING, "write_evidence_pending"))
+    .ok_or((
+        cap::ORDINARY_WRITE_EVIDENCE_PENDING,
+        "write_evidence_pending",
+    ))
 }
 
 // ============================================================
@@ -2863,9 +2870,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
         #[cfg(not(test))]
         let _ = st.store.with(|conn| {
             crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
-                conn,
-                &thread_id,
-                now,
+                conn, &thread_id, now,
             )
         });
         let barrier_active = st
@@ -2928,9 +2933,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
         #[cfg(not(test))]
         let _ = st.store.with(|conn| {
             crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
-                conn,
-                &thread_id,
-                now,
+                conn, &thread_id, now,
             )
         });
         let st_for_session = st.clone();
@@ -2967,8 +2970,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
             ) {
                 let _ = st.store.with(|conn| {
                     crate::database::dao::codex_actions::clear_interrupt_pending_pause_conn(
-                        conn,
-                        &thread_id,
+                        conn, &thread_id,
                     )
                 });
             }

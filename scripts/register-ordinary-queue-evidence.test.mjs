@@ -535,11 +535,13 @@ describe("T2 写入互斥与路径守卫", () => {
     assert.equal(requiredScopeForPlatform("darwin"), MACOS_REQUIRED_SCOPE);
     assert.equal(requiredScopeForPlatform("win32"), WINDOWS_REQUIRED_SCOPE);
     assert.throws(
-      () => validateReport({ ...validReport(), scope: WINDOWS_REQUIRED_SCOPE }, { platform: "darwin" }),
+      () =>
+        validateReport({ ...validReport(), scope: WINDOWS_REQUIRED_SCOPE }, { platform: "darwin" }),
       /report_scope_mismatch/
     );
     assert.throws(
-      () => validateReport({ ...validReport(), scope: MACOS_REQUIRED_SCOPE }, { platform: "win32" }),
+      () =>
+        validateReport({ ...validReport(), scope: MACOS_REQUIRED_SCOPE }, { platform: "win32" }),
       /report_scope_mismatch/
     );
   });
@@ -563,7 +565,10 @@ describe("T2 写入互斥与路径守卫", () => {
       () => registerReport({ report: validReport(), localAppDataRoot: symlinkRoot }),
       /重解析点/
     );
-    assert.equal(existsSync(path.join(outside, "CodexOrdinaryNativeDev", "evidence-v1.json")), false);
+    assert.equal(
+      existsSync(path.join(outside, "CodexOrdinaryNativeDev", "evidence-v1.json")),
+      false
+    );
 
     // 悬空符号链接（目标不存在）同样必须被拒绝
     const danglingRoot = path.join(sandbox, "dangling-root");

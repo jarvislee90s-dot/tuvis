@@ -2061,9 +2061,7 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
     const retractBtn = await screen.findByTestId(`codex-queue-retract-${actionId}`);
     fireEvent.click(retractBtn);
     await waitFor(() => expect(retractCalls).toBe(1));
-    await waitFor(() =>
-      expect(screen.queryByTestId(`codex-queue-row-${actionId}`)).toBeNull()
-    );
+    await waitFor(() => expect(screen.queryByTestId(`codex-queue-row-${actionId}`)).toBeNull());
   });
 
   it("CodexQueuePanel 支持 barrierActionIds + native_delivery_unknown 渲染人工继续按钮并触发解除", async () => {
@@ -2103,11 +2101,7 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <CodexQueuePanel
-        sessionId="A"
-        refreshSignal={0}
-        onQueueStateChanged={onQueueStateChanged}
-      />
+      <CodexQueuePanel sessionId="A" refreshSignal={0} onQueueStateChanged={onQueueStateChanged} />
     );
     await screen.findByTestId("codex-queue-blocked");
     expect(screen.getByTestId("codex-queue-blocked")).toHaveAttribute(
@@ -2269,10 +2263,9 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
         );
       }
       if (url.includes("/m/api/v1/codex/action")) {
-        return new Response(
-          JSON.stringify({ ...projection("unknown"), barrierReleased: true }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify({ ...projection("unknown"), barrierReleased: true }), {
+          status: 200,
+        });
       }
       return new Response("{}", { status: 404 });
     });

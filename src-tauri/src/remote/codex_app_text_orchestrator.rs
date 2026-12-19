@@ -46,20 +46,19 @@ use std::sync::Mutex;
 
 use crate::remote::codex_app_text_route::{
     assembly_from_absent_evidence, select_windows_codex_app_text_route, AbsentProofEvidence,
-    AssemblyState, AssemblyUnavailable, BarrierClear, CodexAppSession, CommonFacts,
-    DeviceApproval, DispatchIntent, Fact, FactRequest, FormalBindingFacts, FormalHistoryProof,
-    IdleProof, IpcFacts, IpcFreshIdle, IpcNoPending, IpcPeerFacts, IpcSendEvidence,
-    NativeAssembly, NativeCliFacts, NativeFacts, NativePerOpEvidence, NativeTicketPin, NotPaused,
-    OfficialHostFacts, OrdinaryWindowsDevRef, OriginalOffer, R6Facts, R6Stage, RuntimePolicyRef,
-    ScopedDevRef,
+    AssemblyState, AssemblyUnavailable, BarrierClear, CodexAppSession, CommonFacts, DeviceApproval,
+    DispatchIntent, Fact, FactRequest, FormalBindingFacts, FormalHistoryProof, IdleProof, IpcFacts,
+    IpcFreshIdle, IpcNoPending, IpcPeerFacts, IpcSendEvidence, NativeAssembly, NativeCliFacts,
+    NativeFacts, NativePerOpEvidence, NativeTicketPin, NotPaused, OfficialHostFacts,
+    OrdinaryWindowsDevRef, OriginalOffer, R6Facts, R6Stage, RuntimePolicyRef, ScopedDevRef,
     SessionForm, SettingsSnapshot, StoreScopeFacts, TextRoute, TextRouteDecision, ThreadApproval,
-    ThreadKeyRef, VerifiedDevice, WindowsCodexTextInput, WriteGateOpen,
-    REASON_ACTION_UNRESOLVED, REASON_CAPABILITY_UNAVAILABLE, REASON_CAPABILITY_UNVERIFIED,
-    REASON_DATA_ROOT_NOT_ISOLATED, REASON_DEVICE_NOT_APPROVED, REASON_ENV_INACTIVE,
-    REASON_FORMAL_HISTORY_UNAVAILABLE, REASON_NOT_APP_SESSION, REASON_OFFICIAL_HOST_MISSING,
-    REASON_PACKAGE_CLI_UNVERIFIED, REASON_QUEUE_PAUSED, REASON_ROUTE_CHANGED,
-    REASON_SETTINGS_UNAVAILABLE, REASON_TICKET_STORE_UNAVAILABLE, REASON_THREAD_BUSY,
-    REASON_THREAD_IDLE_UNPROVEN, REASON_THREAD_NOT_APPROVED, REASON_WRITE_GATED,
+    ThreadKeyRef, VerifiedDevice, WindowsCodexTextInput, WriteGateOpen, REASON_ACTION_UNRESOLVED,
+    REASON_CAPABILITY_UNAVAILABLE, REASON_CAPABILITY_UNVERIFIED, REASON_DATA_ROOT_NOT_ISOLATED,
+    REASON_DEVICE_NOT_APPROVED, REASON_ENV_INACTIVE, REASON_FORMAL_HISTORY_UNAVAILABLE,
+    REASON_NOT_APP_SESSION, REASON_OFFICIAL_HOST_MISSING, REASON_PACKAGE_CLI_UNVERIFIED,
+    REASON_QUEUE_PAUSED, REASON_ROUTE_CHANGED, REASON_SETTINGS_UNAVAILABLE, REASON_THREAD_BUSY,
+    REASON_THREAD_IDLE_UNPROVEN, REASON_THREAD_NOT_APPROVED, REASON_TICKET_STORE_UNAVAILABLE,
+    REASON_WRITE_GATED,
 };
 use crate::remote::server::RemoteState;
 use crate::session::Session;
@@ -773,17 +772,18 @@ fn probe_shared_reader_production(session: &Session) -> SharedReaderProbe {
         return unavailable(REASON_DATA_ROOT_NOT_ISOLATED);
     };
     let Some(home) = dirs::home_dir() else {
-        return unavailable(crate::remote::codex_native_queue_identity::NqLocatorError::CodexHomeInvalid.reason_code());
+        return unavailable(
+            crate::remote::codex_native_queue_identity::NqLocatorError::CodexHomeInvalid
+                .reason_code(),
+        );
     };
     let codex_home = home.join(".codex");
-    let locator = match NativeQueueAppThreadLocator::resolve_via_reader(
-        &data_root,
-        &codex_home,
-        &session.id,
-    ) {
-        Ok(locator) => locator,
-        Err(error) => return unavailable(error.reason_code()),
-    };
+    let locator =
+        match NativeQueueAppThreadLocator::resolve_via_reader(&data_root, &codex_home, &session.id)
+        {
+            Ok(locator) => locator,
+            Err(error) => return unavailable(error.reason_code()),
+        };
     // 一次 R6 绑定复核（VerifyBoundA）。
     if let Err(error) = locator.verify_via_reader_with(&client) {
         return unavailable(error.locator_error().reason_code());
@@ -887,11 +887,11 @@ fn native_assembly_state() -> AssemblyState {
         }
     }
     match crate::remote::api::native_sender_assembly() {
-        crate::remote::api::NativeSenderAssembly::Available => AssemblyState::Present(
-            NativeAssembly {
+        crate::remote::api::NativeSenderAssembly::Available => {
+            AssemblyState::Present(NativeAssembly {
                 sender_entry: "codex-native-dev-sender",
-            },
-        ),
+            })
+        }
         crate::remote::api::NativeSenderAssembly::ProvenAbsent => {
             assembly_from_absent_evidence(&absent_evidence())
         }
@@ -1159,12 +1159,10 @@ fn build_input<'a>(facts: &'a OwnedFacts, ctx: &InputContext<'a>) -> WindowsCode
             None => Fact::NotChecked,
         },
         send_evidence: match (facts.ipc_peer.as_ref(), facts.ipc_send.as_ref()) {
-            (Some(Ok(peer)), Some(Ok(()))) => {
-                Fact::proven(IpcSendEvidence::ActualSendSemantics {
-                    host_generation: peer.host_generation.as_str(),
-                    connection_generation: peer.connection_generation.as_str(),
-                })
-            }
+            (Some(Ok(peer)), Some(Ok(()))) => Fact::proven(IpcSendEvidence::ActualSendSemantics {
+                host_generation: peer.host_generation.as_str(),
+                connection_generation: peer.connection_generation.as_str(),
+            }),
             (Some(Err(code)), _) => Fact::refused(code),
             (_, Some(Err(code))) => Fact::refused(code),
             _ => Fact::NotChecked,
@@ -1597,8 +1595,8 @@ pub(crate) fn session_send_gate(
     match evaluation {
         // 原生路由：交既有 NQ 分支；IPC 路由：交既有 D24 门改道。
         WindowsTextEvaluation::Route { .. } => None,
-        WindowsTextEvaluation::Refused { reason_code } => Some(axum::response::IntoResponse::into_response(
-            super::api::json_no_store(
+        WindowsTextEvaluation::Refused { reason_code } => Some(
+            axum::response::IntoResponse::into_response(super::api::json_no_store(
                 axum::http::StatusCode::CONFLICT,
                 serde_json::json!({
                     "error": reason_code,
@@ -1606,8 +1604,8 @@ pub(crate) fn session_send_gate(
                     "route": "desktop_native_queue",
                     "draftMayBeKept": true,
                 }),
-            ),
-        )),
+            )),
+        ),
     }
 }
 
@@ -1664,12 +1662,11 @@ pub(crate) fn send_info_projection(
     });
     match evaluation {
         WindowsTextEvaluation::Route { route, ticket } => {
-            text["presentation"] = serde_json::json!(presentation_of(
-                &WindowsTextEvaluation::Route {
+            text["presentation"] =
+                serde_json::json!(presentation_of(&WindowsTextEvaluation::Route {
                     route,
                     ticket: None,
-                }
-            ));
+                }));
             text["reasonCode"] = serde_json::Value::Null;
             let route_wire = route_wire(route);
             let mut view = serde_json::json!({
@@ -1715,7 +1712,6 @@ pub(crate) fn presentation_of(evaluation: &WindowsTextEvaluation) -> &'static st
         WindowsTextEvaluation::Refused { .. } => "thread_ineligible",
     }
 }
-
 
 // ============================================================
 // 测试：编排层的路由结论与 D24 边界
@@ -1800,7 +1796,6 @@ mod tests {
         crate::remote::server::tests::test_state()
     }
 
-
     #[test]
     fn native_ready_when_scoped_dev_and_native_qualified() {
         let e = evaluate(baseline());
@@ -1837,17 +1832,39 @@ mod tests {
     #[test]
     fn fault_reasons_never_produce_desktop_ipc() {
         let cases: Vec<(&str, fn(&mut WindowsTextTestFacts))> = vec![
-            ("线程忙", |f: &mut WindowsTextTestFacts| f.thread_busy = Some(true)),
-            ("空闲不可证", |f: &mut WindowsTextTestFacts| f.thread_busy = None),
-            ("正式历史不完整", |f: &mut WindowsTextTestFacts| f.formal_complete = false),
-            ("宿主代际不可证", |f: &mut WindowsTextTestFacts| f.host_generation = None),
-            ("存在未决屏障", |f: &mut WindowsTextTestFacts| f.barrier_present = true),
-            ("队列暂停", |f: &mut WindowsTextTestFacts| f.queue_paused = true),
-            ("共享写门关闭", |f: &mut WindowsTextTestFacts| f.write_gate_open = false),
-            ("IPC 发送能力未证", |f: &mut WindowsTextTestFacts| f.ipc_send_proven = false),
-            ("IPC peer 不合格", |f: &mut WindowsTextTestFacts| f.ipc_peer_ok = false),
-            ("设备未批准", |f: &mut WindowsTextTestFacts| f.approved_device = None),
-            ("设置不可读", |f: &mut WindowsTextTestFacts| f.settings_unavailable = true),
+            ("线程忙", |f: &mut WindowsTextTestFacts| {
+                f.thread_busy = Some(true)
+            }),
+            ("空闲不可证", |f: &mut WindowsTextTestFacts| {
+                f.thread_busy = None
+            }),
+            ("正式历史不完整", |f: &mut WindowsTextTestFacts| {
+                f.formal_complete = false
+            }),
+            ("宿主代际不可证", |f: &mut WindowsTextTestFacts| {
+                f.host_generation = None
+            }),
+            ("存在未决屏障", |f: &mut WindowsTextTestFacts| {
+                f.barrier_present = true
+            }),
+            ("队列暂停", |f: &mut WindowsTextTestFacts| {
+                f.queue_paused = true
+            }),
+            ("共享写门关闭", |f: &mut WindowsTextTestFacts| {
+                f.write_gate_open = false
+            }),
+            ("IPC 发送能力未证", |f: &mut WindowsTextTestFacts| {
+                f.ipc_send_proven = false
+            }),
+            ("IPC peer 不合格", |f: &mut WindowsTextTestFacts| {
+                f.ipc_peer_ok = false
+            }),
+            ("设备未批准", |f: &mut WindowsTextTestFacts| {
+                f.approved_device = None
+            }),
+            ("设置不可读", |f: &mut WindowsTextTestFacts| {
+                f.settings_unavailable = true
+            }),
         ];
         for (label, mutate) in cases {
             let mut f = baseline();

@@ -74,7 +74,7 @@ pub mod codex_native_queue;
         test
     )
 ))]
-pub mod codex_native_queue_identity;
+pub mod codex_native_queue_delivery;
 #[cfg(all(
     any(windows, target_os = "macos"),
     debug_assertions,
@@ -90,7 +90,7 @@ pub mod codex_native_queue_identity;
         test
     )
 ))]
-pub mod codex_native_queue_delivery;
+pub mod codex_native_queue_identity;
 // R6-0：原生队列隔离读者（宿主 + 协议 v1 + 父端监督器）。
 // 生产候选宿主复用 `tuvis` 自执行，测试构建用 `native-queue-reader-tests`。
 #[cfg(all(
@@ -149,13 +149,25 @@ compile_error!("codex-native-queue-core is only allowed in Windows/macOS debug b
     not(all(any(windows, target_os = "macos"), debug_assertions))
 ))]
 compile_error!("codex-ordinary-native-dev is only allowed in Windows/macOS debug builds");
-#[cfg(all(feature = "windows-codex-dev-policy", not(all(windows, debug_assertions))))]
+#[cfg(all(
+    feature = "windows-codex-dev-policy",
+    not(all(windows, debug_assertions))
+))]
 compile_error!("windows-codex-dev-policy is only allowed in Windows debug builds");
-#[cfg(all(feature = "windows-codex-dev-scope", not(all(windows, debug_assertions))))]
+#[cfg(all(
+    feature = "windows-codex-dev-scope",
+    not(all(windows, debug_assertions))
+))]
 compile_error!("windows-codex-dev-scope is only allowed in Windows debug builds");
-#[cfg(all(feature = "windows-codex-native-dev", not(all(windows, debug_assertions))))]
+#[cfg(all(
+    feature = "windows-codex-native-dev",
+    not(all(windows, debug_assertions))
+))]
 compile_error!("windows-codex-native-dev is only allowed in Windows debug builds");
-#[cfg(all(feature = "windows-codex-native-core", not(all(windows, debug_assertions))))]
+#[cfg(all(
+    feature = "windows-codex-native-core",
+    not(all(windows, debug_assertions))
+))]
 compile_error!("windows-codex-native-core is only allowed in Windows debug builds");
 #[cfg(all(
     feature = "windows-codex-ordinary-native-dev",
@@ -212,8 +224,6 @@ mod codex_native_queue_admission_tests;
 mod codex_native_queue_delivery_tests;
 // P0-1 真子进程证据（Task 5R）：普通 dev 的逐动作 reader scope。
 // 与 37 项历史基线分列（不同过滤名），不改既有断言。
-#[cfg(all(test, windows, debug_assertions))]
-mod ordinary_dev_native_send_reader_process_tests;
 pub mod console_capability;
 pub mod console_lifecycle;
 pub mod console_mount;
@@ -223,6 +233,8 @@ pub mod dsh_subagent_source;
 pub mod events;
 pub mod files;
 pub mod gate;
+#[cfg(all(test, windows, debug_assertions))]
+mod ordinary_dev_native_send_reader_process_tests;
 // 三终端语言自适应（2026-10-22）：桌面语言内存源（C-3）+ 配对设备语言手动记账（C-5）
 pub mod language;
 pub mod named;
@@ -671,11 +683,9 @@ pub struct WindowsCodexTextPreferences {
 pub fn read_windows_codex_text_settings_conn(
     conn: &rusqlite::Connection,
 ) -> Result<WindowsCodexTextPreferences, WindowsCodexTextSettingsUnavailable> {
-    let native_raw = crate::database::dao::settings::try_get_setting_conn(
-        conn,
-        KEY_CODEX_WINDOWS_NATIVE_THREAD,
-    )
-    .map_err(|_| WindowsCodexTextSettingsUnavailable)?;
+    let native_raw =
+        crate::database::dao::settings::try_get_setting_conn(conn, KEY_CODEX_WINDOWS_NATIVE_THREAD)
+            .map_err(|_| WindowsCodexTextSettingsUnavailable)?;
     let compat_raw = crate::database::dao::settings::try_get_setting_conn(
         conn,
         KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
@@ -719,10 +729,7 @@ pub fn windows_codex_text_snapshot_conn(
 ///
 /// 读取不可证（SQL 失败）时：`preferences` 缺席并给出 `settingsUnavailable` 标记，
 /// **不**伪造缺省值——前端据此呈现「无法读取发送设置」。
-pub fn apply_windows_codex_text_status(
-    st: &mut serde_json::Value,
-    conn: &rusqlite::Connection,
-) {
+pub fn apply_windows_codex_text_status(st: &mut serde_json::Value, conn: &rusqlite::Connection) {
     match read_windows_codex_text_settings_conn(conn) {
         Ok(prefs) => {
             st["codexWindowsText"] = serde_json::json!({
@@ -771,8 +778,9 @@ fn set_windows_codex_text_preference_core(
 ) -> Result<bool, String> {
     let raw = if enabled { "true" } else { "false" };
     // 同值 no-op：不重写、不通知（避免无谓的 epoch 抖动）。
-    let current = crate::database::dao::settings::try_get_setting_conn(conn, pref.settings_key())
-        .map_err(|e| format!("CODEX_WINDOWS_TEXT_PREF_READ_FAILED: 读取发送偏好失败: {e}"))?;
+    let current =
+        crate::database::dao::settings::try_get_setting_conn(conn, pref.settings_key())
+            .map_err(|e| format!("CODEX_WINDOWS_TEXT_PREF_READ_FAILED: 读取发送偏好失败: {e}"))?;
     if current.as_deref().map(str::trim) == Some(raw) {
         return Ok(false);
     }
@@ -800,15 +808,12 @@ fn set_windows_codex_text_preference_core(
 /// 写侧恒 `"true"` / `"false"` 显式两值；相同值是 no-op。写失败返回 `Err`，
 /// 前端如实提示「未能保存设置」——不假装成功。
 #[tauri::command]
-pub fn remote_set_windows_codex_text_preference(
-    kind: String,
-    enabled: bool,
-) -> Result<(), String> {
-    let pref = WindowsCodexTextPreference::from_wire_name(&kind)
-        .ok_or_else(|| format!("CODEX_WINDOWS_TEXT_PREF_UNKNOWN_KIND: 未知的 Windows 文本偏好: {kind}"))?;
-    let changed = pairing::DeviceStore::global().with(|c| {
-        set_windows_codex_text_preference_core(c, pref, enabled, events::audit)
+pub fn remote_set_windows_codex_text_preference(kind: String, enabled: bool) -> Result<(), String> {
+    let pref = WindowsCodexTextPreference::from_wire_name(&kind).ok_or_else(|| {
+        format!("CODEX_WINDOWS_TEXT_PREF_UNKNOWN_KIND: 未知的 Windows 文本偏好: {kind}")
     })?;
+    let changed = pairing::DeviceStore::global()
+        .with(|c| set_windows_codex_text_preference_core(c, pref, enabled, events::audit))?;
     // P0-3：真实设置成功变化时推进设置 epoch，并撤销**未登记** offer。
     //
     // 只在本进程已装配普通运行许可时推进（专用/M1/发行构建不消费该 epoch）。
@@ -7242,7 +7247,10 @@ mod tests {
     /// （native 开 / compat 关）——不把旧自动适配迁移成兼容开。
     #[test]
     fn codex_windows_text_defaults_are_independent_of_auto_adapt() {
-        assert_eq!(KEY_CODEX_WINDOWS_NATIVE_THREAD, "remote.codex_windows_native_thread");
+        assert_eq!(
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "remote.codex_windows_native_thread"
+        );
         assert_eq!(
             KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
             "remote.codex_windows_ipc_text_compat"
@@ -7291,8 +7299,14 @@ mod tests {
         assert_eq!(parse_explicit_bool(Some(" true ")), Some(true));
         assert_eq!(parse_explicit_bool(Some("false")), Some(false));
         // 与旧自动适配词法同源：同一输入两个函数给同一结论。
-        assert_eq!(parse_explicit_bool(Some(" true ")), auto_adapt_setting_from(Some(" true ")));
-        assert_eq!(parse_explicit_bool(Some("TRUE")), auto_adapt_setting_from(Some("TRUE")));
+        assert_eq!(
+            parse_explicit_bool(Some(" true ")),
+            auto_adapt_setting_from(Some(" true "))
+        );
+        assert_eq!(
+            parse_explicit_bool(Some("TRUE")),
+            auto_adapt_setting_from(Some("TRUE"))
+        );
     }
 
     /// 显式值被尊重；写侧恒写 `"true"` / `"false"` 显式两值（写过后即永久尊重，
@@ -7301,16 +7315,32 @@ mod tests {
     fn codex_windows_text_explicit_values_are_respected() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn).unwrap();
-        crate::database::dao::settings::set_setting_conn(&conn, KEY_CODEX_WINDOWS_NATIVE_THREAD, "false");
-        crate::database::dao::settings::set_setting_conn(&conn, KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT, "true");
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "false",
+        );
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "true",
+        );
         let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
         assert_eq!(prefs.native_thread.explicit, Some(false));
         assert!(!prefs.native_thread.effective);
         assert_eq!(prefs.ipc_text_compat.explicit, Some(true));
         assert!(prefs.ipc_text_compat.effective);
         // 乱串 = 视同未写（回落各自缺省，不是「关」也不是「开」）。
-        crate::database::dao::settings::set_setting_conn(&conn, KEY_CODEX_WINDOWS_NATIVE_THREAD, "yes");
-        crate::database::dao::settings::set_setting_conn(&conn, KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT, "on");
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "yes",
+        );
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "on",
+        );
         let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
         assert_eq!(prefs.native_thread.explicit, None);
         assert!(prefs.native_thread.effective, "乱串视同未写 → 缺省开");
@@ -7336,8 +7366,11 @@ mod tests {
         .unwrap();
         assert!(changed, "首次写入是真变更");
         assert_eq!(
-            crate::database::dao::settings::get_setting_conn(&conn, KEY_CODEX_WINDOWS_NATIVE_THREAD)
-                .as_deref(),
+            crate::database::dao::settings::get_setting_conn(
+                &conn,
+                KEY_CODEX_WINDOWS_NATIVE_THREAD
+            )
+            .as_deref(),
             Some("false"),
             "关 = 显式 false"
         );
@@ -7364,8 +7397,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::database::dao::settings::get_setting_conn(&conn, KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT)
-                .as_deref(),
+            crate::database::dao::settings::get_setting_conn(
+                &conn,
+                KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT
+            )
+            .as_deref(),
             Some("true")
         );
 
@@ -7412,7 +7448,11 @@ mod tests {
             serde_json::json!(null)
         );
 
-        crate::database::dao::settings::set_setting_conn(&conn, KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT, "true");
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "true",
+        );
         let mut st = serde_json::json!({});
         apply_windows_codex_text_status(&mut st, &conn);
         assert_eq!(
@@ -11229,8 +11269,7 @@ mod ordinary_dev_production_startup_tests {
             crate::remote::ordinary_dev_native_send::native_ready_allowed(),
             "经 mod.rs 生产启动后普通 dev 必须完成恢复并放行 native_ready_allowed"
         );
-        let mut prefs_probe =
-            crate::remote::ordinary_dev_native_send::PreferencesProbe::default();
+        let mut prefs_probe = crate::remote::ordinary_dev_native_send::PreferencesProbe::default();
         let probe_session = crate::session::Session {
             id: "01a17628-1111-7def-8123-000000000001".into(),
             agent_type: crate::session::AgentType::Codex,

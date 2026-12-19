@@ -760,7 +760,15 @@ export default function CodexQueuePanel({
         onQueueStateChanged?.();
       }
     }
-  }, [disconnected, operationBusy, sessionId, view, load, onQueueStateChanged, stopQueueObservation]);
+  }, [
+    disconnected,
+    operationBusy,
+    sessionId,
+    view,
+    load,
+    onQueueStateChanged,
+    stopQueueObservation,
+  ]);
 
   // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
@@ -1288,9 +1296,7 @@ export default function CodexQueuePanel({
                   )
                 )}
                 {/* T06：插队（仅 queued 行；desktop_native_queue 本地队列严禁插队）。 */}
-                {!disconnected &&
-                  a.state === "queued" &&
-                  !isNativeQueueAction(a) && (
+                {!disconnected && a.state === "queued" && !isNativeQueueAction(a) && (
                   <button
                     type="button"
                     data-testid={`codex-queue-prioritize-${a.actionId}`}
@@ -1307,18 +1313,18 @@ export default function CodexQueuePanel({
                 {a.state === "queued" &&
                   (isNativeQueueAction(a) || onEditDraft) &&
                   inlineEditId !== a.actionId && (
-                  <button
-                    type="button"
-                    data-testid={`codex-queue-edit-${a.actionId}`}
-                    disabled={operationBusy}
-                    onClick={() => {
-                      void requestEdit(a.actionId);
-                    }}
-                    className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
-                  >
-                    {i18n.t("mobile.codex.queue.edit")}
-                  </button>
-                )}
+                    <button
+                      type="button"
+                      data-testid={`codex-queue-edit-${a.actionId}`}
+                      disabled={operationBusy}
+                      onClick={() => {
+                        void requestEdit(a.actionId);
+                      }}
+                      className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+                    >
+                      {i18n.t("mobile.codex.queue.edit")}
+                    </button>
+                  )}
                 {/* 撤回：仅 queued 可撤；**没有通用插队/重试入口**（注释见文件头） */}
                 {a.state === "queued" && (
                   <button

@@ -31,16 +31,16 @@ mod reader_host;
 // Task 1：启动范围对位（父端私有启动描述 + reader 侧核对）需要从
 // `codex_native_queue_identity`（绑定内核的父模块）访问，故提升为 `pub(crate)`；
 // 其余内容仍是模块私有，不构成对外 API。
-#[cfg(windows)]
-pub(crate) mod windows_process;
 #[cfg(target_os = "macos")]
 pub(crate) mod posix_process;
+#[cfg(windows)]
+pub(crate) mod windows_process;
 
 // 跨平台统一进程层别名：Windows 委托 `windows_process`，macOS 委托 `posix_process`。
-#[cfg(windows)]
-pub(crate) use windows_process as process;
 #[cfg(target_os = "macos")]
 pub(crate) use posix_process as process;
+#[cfg(windows)]
+pub(crate) use windows_process as process;
 
 pub use protocol::RESERVED_ARG;
 pub use reader_host::dispatch_process_args;

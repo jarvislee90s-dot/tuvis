@@ -3910,6 +3910,7 @@ pub(crate) fn bad_request() -> Response {
 
 /// `w4Purpose` 字段存在但形态不可用（显式 `null`）——独立的 400 码，便于
 /// 手机端与链测试区分「普通发送缺参」与「用途分支形态坏了」。
+#[allow(dead_code)]
 pub(crate) fn w4_purpose_field_error() -> Response {
     json_no_store(
         StatusCode::BAD_REQUEST,
@@ -3981,6 +3982,7 @@ pub(crate) enum NativeSenderAssembly {
     /// 构建）：只有这种状态才有资格进入 D24 豁免判定。
     ProvenAbsent,
     /// 无法证明「未装配」：候选未建立、运行态未知或其它不可证状态。按 D23 拒绝。
+    #[allow(dead_code)]
     Unavailable,
 }
 
@@ -4074,28 +4076,20 @@ pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
 ///
 /// **不进入任何产品构建**（`native-queue-reader-tests` 只在 Windows debug 允许），
 /// 且只影响本进程内 `ctx` 判据，不改变任何资格/批准/投递逻辑。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-reader-tests")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
 thread_local! {
     static TEST_NATIVE_SENDER_ASSEMBLY: std::cell::RefCell<Option<NativeSenderAssembly>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-reader-tests")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
+#[allow(dead_code)]
 fn test_native_sender_assembly() -> Option<NativeSenderAssembly> {
     TEST_NATIVE_SENDER_ASSEMBLY.with(|slot| *slot.borrow())
 }
 
 /// 安装/清除测试装配判据（`None` = 恢复真实判据）。
-#[cfg(all(
-    windows,
-    any(test, feature = "native-queue-reader-tests")
-))]
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
 pub fn install_test_native_sender_assembly(value: Option<bool>) {
     TEST_NATIVE_SENDER_ASSEMBLY.with(|slot| {
         *slot.borrow_mut() = value.map(|proven_absent| {
@@ -4108,10 +4102,8 @@ pub fn install_test_native_sender_assembly(value: Option<bool>) {
     });
 }
 
-#[cfg(not(all(
-    windows,
-    any(test, feature = "native-queue-reader-tests")
-)))]
+#[cfg(not(all(windows, any(test, feature = "native-queue-reader-tests"))))]
+#[allow(dead_code)]
 fn test_native_sender_assembly() -> Option<NativeSenderAssembly> {
     None
 }
@@ -4135,11 +4127,7 @@ pub(crate) fn native_queue_route_unavailable_response() -> Response {
 /// `codex_actions` / 原生队列票据与动作 / UIA 票据与 W4 用途 / 越队授权 /
 /// 写撤销标记 / DSH 动作，以及线程级未决屏障与兼容 fence。
 /// 查询失败同样按「无法证明未登记」拒绝（fail-closed）。
-fn action_has_persistent_facts(
-    st: &RemoteState,
-    thread_id: &str,
-    action_id: &str,
-) -> bool {
+fn action_has_persistent_facts(st: &RemoteState, thread_id: &str, action_id: &str) -> bool {
     if action_id.is_empty() {
         return true;
     }
@@ -4291,10 +4279,7 @@ fn d24_send_info_refusal(
     if st
         .store
         .with(|conn| {
-            crate::database::dao::codex_actions::native_queue_thread_barrier_conn(
-                conn,
-                &session.id,
-            )
+            crate::database::dao::codex_actions::native_queue_thread_barrier_conn(conn, &session.id)
         })
         .unwrap_or(true)
     {
@@ -4535,7 +4520,6 @@ pub(super) fn unique_file_session(
 ) -> Result<Option<crate::session::Session>, ()> {
     let mut matches = sessions.into_iter().filter(|session| {
         session.id == session_id
-
             && match instance {
                 None => true,
                 Some(id) => {
@@ -4593,7 +4577,6 @@ fn find_request_session_in_snapshot(
     sessions.retain(|session| {
         session.id == session_id
             && agent_filter.is_none_or(|tool| session.agent_type.tool_id() == tool)
-
     });
     if let Some(id) = instance_id {
         let mut matches = sessions.into_iter().filter(|s| {
@@ -5777,10 +5760,7 @@ pub async fn session_send(
         // 显式原生路由：走普通同票内核（唯一合法通道，评估拒绝直接返回，零退回 AX）。
         if req.codex_route.as_deref() == Some(crate::remote::codex_native_queue::ROUTE) {
             return super::ordinary_dev_native_send::session_send_ordinary(
-                &st,
-                &device_id,
-                &session,
-                &req,
+                &st, &device_id, &session, &req,
             )
             .await;
         }
@@ -5814,12 +5794,12 @@ pub async fn session_send(
                 None => None,
             };
             // 已登记动作严格留在原路由；新动作或原路由为 NativeQueue 的动作走普通原生队列。
-            if matches!(recorded_route, None | Some(ControlRoute::DesktopNativeQueue)) {
+            if matches!(
+                recorded_route,
+                None | Some(ControlRoute::DesktopNativeQueue)
+            ) {
                 return super::ordinary_dev_native_send::session_send_ordinary(
-                    &st,
-                    &device_id,
-                    &session,
-                    &req,
+                    &st, &device_id, &session, &req,
                 )
                 .await;
             }
@@ -5834,9 +5814,10 @@ pub async fn session_send(
         // 三种都必须在任何旧路由产生副作用之前拒绝。拒绝体与「查不到」同形，
         // **不泄露**他人动作是否存在。
         let has_nq_ticket = req.action_ticket.is_some();
-        let route_is_old = req.codex_route.as_deref().is_some_and(|route| {
-            route != crate::remote::codex_native_queue::ROUTE
-        });
+        let route_is_old = req
+            .codex_route
+            .as_deref()
+            .is_some_and(|route| route != crate::remote::codex_native_queue::ROUTE);
         let has_nq_action_row = req.action_id.as_deref().is_some_and(|action_id| {
             st.store.with(|conn| {
                 conn.query_row(
@@ -5876,18 +5857,18 @@ pub async fn session_send(
     #[cfg(windows)]
     if req.codex_route.as_deref() == Some("desktop_native_queue") {
         let action_id = req.action_id.as_deref().map(str::trim).unwrap_or("");
-        let already_registered = !action_id.is_empty()
-            && action_has_persistent_facts(&st, &session.id, action_id);
+        let already_registered =
+            !action_id.is_empty() && action_has_persistent_facts(&st, &session.id, action_id);
         let intent = if already_registered {
             crate::remote::codex_app_text_route::DispatchIntent::VerifyOriginalRoute(
                 crate::remote::codex_app_text_route::OriginalOffer {
-                route: crate::remote::codex_app_text_route::TextRoute::NativeQueue,
-                scope_id: "",
-                settings_epoch: 0,
-                host_generation: "",
-                connection_generation: None,
-                ipc_thread_key: None,
-                native_pin: None,
+                    route: crate::remote::codex_app_text_route::TextRoute::NativeQueue,
+                    scope_id: "",
+                    settings_epoch: 0,
+                    host_generation: "",
+                    connection_generation: None,
+                    ipc_thread_key: None,
+                    native_pin: None,
                 },
             )
         } else {
@@ -7452,6 +7433,7 @@ pub async fn session_send_info(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     /// 普通 Windows dev 接管入口是否编入本构建。
+    #[allow(dead_code)]
     const ORDINARY_ENTRY_COMPILED: bool = cfg!(all(
         windows,
         debug_assertions,
@@ -7603,7 +7585,6 @@ pub async fn session_send_info(
     let with_scope = |status, mut view: serde_json::Value| {
         if let Some(device) = super::gate::extract_device(&headers) {
             view["dshRetryScope"] = serde_json::json!(dsh_retry_device_scope(&device));
-
         }
         json_no_store(status, view)
     };
@@ -7718,10 +7699,8 @@ pub async fn session_send_info(
                     ),
                 );
             }
-            return match super::ordinary_dev_native_send::send_info_ordinary(
-                &st, &device, &session,
-            )
-            .await
+            return match super::ordinary_dev_native_send::send_info_ordinary(&st, &device, &session)
+                .await
             {
                 Some((status, view)) => with_scope(status, view),
                 None => json_no_store(
@@ -7735,12 +7714,8 @@ pub async fn session_send_info(
         }
         if explicit_route.is_none() && ordinary_assembled {
             let ipc_ready = macos_ipc_verified_ready(&st, &session).await;
-            let decision = choose_macos_codex_new_route(
-                ipc_ready,
-                true,
-                codex_ax_candidate(&session),
-                None,
-            );
+            let decision =
+                choose_macos_codex_new_route(ipc_ready, true, codex_ax_candidate(&session), None);
             if decision == MacosCodexNewRoute::DesktopNativeQueue {
                 if let Some(device) = super::gate::extract_device(&headers) {
                     if unique_codex_app && !params.contains_key("instanceId") {
@@ -7865,10 +7840,8 @@ pub async fn session_send_info(
                     ),
                 );
             }
-            return match super::ordinary_dev_native_send::send_info_ordinary(
-                &st, &device, &session,
-            )
-            .await
+            return match super::ordinary_dev_native_send::send_info_ordinary(&st, &device, &session)
+                .await
             {
                 Some((status, view)) => with_scope(status, view),
                 None => json_no_store(
@@ -7882,10 +7855,7 @@ pub async fn session_send_info(
         }
         if let Some(device) = super::gate::extract_device(&headers) {
             if let Some(view) = super::codex_app_text_orchestrator::send_info_projection(
-                &st,
-                &device,
-                &session,
-                "codex",
+                &st, &device, &session, "codex",
             ) {
                 return with_scope(StatusCode::OK, view);
             }
@@ -8324,8 +8294,7 @@ pub async fn session_send_info(
                 test
             )
         )))]
-        let gate_ipc_key =
-            super::codex_ipc::resolve_session_thread(&st, &session);
+        let gate_ipc_key = super::codex_ipc::resolve_session_thread(&st, &session);
         if let Some(key) = gate_ipc_key {
             let (determinable, _busy, pending) = st.codex_control.adapter.send_gate_snapshot(&key);
             if determinable && pending {
@@ -9382,7 +9351,9 @@ pub async fn session_attachment(
                     serde_json::json!({ "error": "no_session" }),
                 );
             }
-            Ok(Err(SessionSendLookupError::Ambiguous | SessionSendLookupError::Failed)) if codex_staging => {
+            Ok(Err(SessionSendLookupError::Ambiguous | SessionSendLookupError::Failed))
+                if codex_staging =>
+            {
                 return json_no_store(
                     StatusCode::FORBIDDEN,
                     serde_json::json!({ "error": "ambiguous_session" }),
@@ -13917,7 +13888,6 @@ pub async fn sessions_archived(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-
     let days = match params.get("days").and_then(|s| s.parse::<i64>().ok()) {
         Some(3) => 3,
         Some(7) => 7,

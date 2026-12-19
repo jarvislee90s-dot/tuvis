@@ -48,23 +48,21 @@ use crate::database::dao::codex_actions::ActionRow;
 use crate::database::dao::codex_actions::{get_row, queue_pause_conn};
 use crate::database::dao::codex_native_queue::recover_interrupted_native_queue_conn;
 #[cfg(any(windows, target_os = "macos"))]
+use crate::database::dao::codex_native_queue::WatermarkPrecheck;
+#[cfg(any(windows, target_os = "macos"))]
 use crate::database::dao::codex_native_queue::{
     advance_native_queue_phase_conn, freeze_claimed_local_native_queue_action_conn,
-    freeze_native_queue_action_conn,
-    read_native_queue_action_conn, read_native_queue_observed_prefix_digest_conn,
-    settle_native_queue_conn, NativeQueueCompletionEvidence, NativeQueueExpectedAnchor,
-    NativeQueueFreezeOutcome, NativeQueueFreezeRequest, NativeQueuePhaseEvidence,
-    NativeQueueSettleFacts,
+    freeze_native_queue_action_conn, read_native_queue_action_conn,
+    read_native_queue_observed_prefix_digest_conn, settle_native_queue_conn,
+    NativeQueueCompletionEvidence, NativeQueueExpectedAnchor, NativeQueueFreezeOutcome,
+    NativeQueueFreezeRequest, NativeQueuePhaseEvidence, NativeQueueSettleFacts,
 };
-#[cfg(any(windows, target_os = "macos"))]
-use crate::database::dao::codex_native_queue::WatermarkPrecheck;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue::{
     candidate_enabled, candidate_scope, dual_candidate_conflict, evaluate_native_queue_admission,
     ticket_digest, NativeQueueAdmission, NativeQueueCliExecutor, NativeQueueCliOutcome,
-    NativeQueueHostFacts,
-    NativeQueueRefusal, NQ_ACTION_UNRESOLVED, NQ_CANDIDATE_CONFLICT, NQ_CLI_TIMEOUT,
-    NQ_FORMAL_HISTORY_UNAVAILABLE, NQ_HOST_GENERATION_CHANGED, NQ_IPC_PREEMPTED,
+    NativeQueueHostFacts, NativeQueueRefusal, NQ_ACTION_UNRESOLVED, NQ_CANDIDATE_CONFLICT,
+    NQ_CLI_TIMEOUT, NQ_FORMAL_HISTORY_UNAVAILABLE, NQ_HOST_GENERATION_CHANGED, NQ_IPC_PREEMPTED,
     NQ_PACKAGE_CLI_UNVERIFIED, NQ_SCOPE_INVALID, NQ_TICKET_EXPIRED,
 };
 use crate::services::codex_desktop_ipc::types::ControlRoute;
@@ -73,7 +71,7 @@ use crate::services::codex_formal_history::FormalWatermark;
 // Task 2（设计 §1/§3）：父端与隔离读者的窄 DTO 转换与 typed 调用面。
 // 父端**只**造 `ReaderCall`、核 `ReaderSuccess` 变体；不实现 SQL、不持有句柄。
 #[cfg(any(windows, target_os = "macos"))]
-use crate::remote::codex_native_queue_identity::{NqReaderError, NativeQueueAppThreadLocator};
+use crate::remote::codex_native_queue_identity::{NativeQueueAppThreadLocator, NqReaderError};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::remote::codex_native_queue_reader::protocol::{
     AppendEvidence, FileId, Nullable, Watermark,
@@ -423,7 +421,9 @@ pub(crate) fn verify_watermark_bounded_for_test(
     let Some(locator) = established_locator(thread_id) else {
         return false;
     };
-    verify_watermark_bounded(&locator, None, None, thread_id, watermark, gate, control, None)
+    verify_watermark_bounded(
+        &locator, None, None, thread_id, watermark, gate, control, None,
+    )
 }
 
 /// 冻结提交后的结算所有权。
@@ -559,9 +559,7 @@ fn verify_watermark_bounded(
     gate: WatermarkGate,
     control: &DeliveryControl,
     carried: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> bool {
     if control.is_cancelled() {
@@ -842,17 +840,7 @@ pub(crate) async fn deliver_ordinary_local_queued_action(
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
 ) -> NativeQueueDeliveryOutcome {
     deliver_native_queue_action_inner(
-        st,
-        device_id,
-        thread_id,
-        session,
-        action_id,
-        None,
-        raw_text,
-        now,
-        entry,
-        clock,
-        true,
+        st, device_id, thread_id, session, action_id, None, raw_text, now, entry, clock, true,
     )
     .await
 }
@@ -972,9 +960,9 @@ async fn deliver_native_queue_action_inner(
         // 时间必须与请求同一来源（`now` 来自调用方业务时钟；测试会注入推进它）。
         // 这里若改写 `Utc::now()`，注入时钟的测试就会出现「前置用系统时间、
         // 事务用注入时间」的三重时钟不一致。
-        let valid = st.store.with(|conn| {
-            crate::remote::pairing::device_valid(conn, device_id, now)
-        });
+        let valid = st
+            .store
+            .with(|conn| crate::remote::pairing::device_valid(conn, device_id, now));
         if !valid {
             return NativeQueueDeliveryOutcome::Forbidden;
         }
@@ -1011,37 +999,36 @@ async fn deliver_native_queue_action_inner(
     // = 走全局槽，M1 行为逐字不变）。
     let ordinary_expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected> =
         match &entry {
-        DeliveryEntry::Candidate => None,
-        #[cfg(all(
-            any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
-        ))]
-        DeliveryEntry::Ordinary { expected, .. } => Some(expected.clone()),
-    };
-    let ordinary_startup: Option<
-        crate::remote::codex_native_queue_reader::process::StartupScope,
-    > = match &entry {
-        DeliveryEntry::Candidate => None,
-        #[cfg(all(
-            any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
-        ))]
-        DeliveryEntry::Ordinary { startup, .. } => Some(startup.clone()),
-    };
+            DeliveryEntry::Candidate => None,
+            #[cfg(all(
+                any(windows, target_os = "macos"),
+                debug_assertions,
+                any(
+                    feature = "windows-codex-native-core",
+                    feature = "windows-codex-ordinary-native-dev",
+                    feature = "codex-native-queue-core",
+                    feature = "codex-ordinary-native-dev",
+                    test
+                )
+            ))]
+            DeliveryEntry::Ordinary { expected, .. } => Some(expected.clone()),
+        };
+    let ordinary_startup: Option<crate::remote::codex_native_queue_reader::process::StartupScope> =
+        match &entry {
+            DeliveryEntry::Candidate => None,
+            #[cfg(all(
+                any(windows, target_os = "macos"),
+                debug_assertions,
+                any(
+                    feature = "windows-codex-native-core",
+                    feature = "windows-codex-ordinary-native-dev",
+                    feature = "codex-native-queue-core",
+                    feature = "codex-ordinary-native-dev",
+                    test
+                )
+            ))]
+            DeliveryEntry::Ordinary { startup, .. } => Some(startup.clone()),
+        };
     // 普通：单飞锁内核对（同一能力门单趟重观测 + typed Idle）。
     //
     // 进程 / reader 的同步调用全部在有界阻塞边界内完成，绝不占住 async worker。
@@ -1058,30 +1045,30 @@ async fn deliver_native_queue_action_inner(
             test
         )
     ))]
-    let ordinary_fresh = if let (
-        DeliveryEntry::Ordinary { capability, .. },
-        Some(expected),
-        Some(startup),
-    ) = (&entry, ordinary_expected.as_ref(), ordinary_startup.as_ref())
-    {
-        let capability = capability.clone();
-        let expected = expected.clone();
-        let startup = startup.clone();
-        let lock_thread = thread_id.to_string();
-        // 读者端口是线程局部注入缝：必须在移入阻塞边界**之前**捕获。
-        let lock_client = crate::remote::codex_native_queue_identity::capture_reader_port();
-        let checked = delivery_blocking(move || {
-            ordinary_lock_check(&capability, &expected, &startup, &lock_thread, lock_client)
-        })
-        .await;
-        match checked {
-            Ok(Ok(fresh)) => Some(fresh),
-            Ok(Err(outcome)) => return outcome,
-            Err(()) => return NativeQueueDeliveryOutcome::Conflict(NQ_PACKAGE_CLI_UNVERIFIED),
-        }
-    } else {
-        None
-    };
+    let ordinary_fresh =
+        if let (DeliveryEntry::Ordinary { capability, .. }, Some(expected), Some(startup)) = (
+            &entry,
+            ordinary_expected.as_ref(),
+            ordinary_startup.as_ref(),
+        ) {
+            let capability = capability.clone();
+            let expected = expected.clone();
+            let startup = startup.clone();
+            let lock_thread = thread_id.to_string();
+            // 读者端口是线程局部注入缝：必须在移入阻塞边界**之前**捕获。
+            let lock_client = crate::remote::codex_native_queue_identity::capture_reader_port();
+            let checked = delivery_blocking(move || {
+                ordinary_lock_check(&capability, &expected, &startup, &lock_thread, lock_client)
+            })
+            .await;
+            match checked {
+                Ok(Ok(fresh)) => Some(fresh),
+                Ok(Err(outcome)) => return outcome,
+                Err(()) => return NativeQueueDeliveryOutcome::Conflict(NQ_PACKAGE_CLI_UNVERIFIED),
+            }
+        } else {
+            None
+        };
     // 暂停早于冻结：暂停行在场 → 0 写、0 CLI（保留草稿）。
     match st.store.with(|conn| queue_pause_conn(conn, thread_id)) {
         Ok(None) => {}
@@ -1291,12 +1278,8 @@ async fn deliver_native_queue_action_inner(
         // WatermarkChanged 等）不得写任何结案 CAS，否则可能干扰真正持有该动作
         // 的结算方。
         let result = owned.run(&st.store, &*st.now_source);
-        let mut guard = DeliverySettlementGuard::new(
-            control.clone(),
-            st.store.clone(),
-            action_id,
-            now,
-        );
+        let mut guard =
+            DeliverySettlementGuard::new(control.clone(), st.store.clone(), action_id, now);
         guard.mark_unfrozen();
         if matches!(result, Ok(NativeQueueFreezeOutcome::Frozen(_))) {
             guard.mark_frozen();
@@ -1318,12 +1301,8 @@ async fn deliver_native_queue_action_inner(
         let settle_action = action_id.to_string();
         let handoff = delivery_blocking(move || {
             // 结算责任归阻塞线程：提交成 `Frozen` 立即转「已冻结」，随结果交还。
-            let mut guard = DeliverySettlementGuard::new(
-                settle_control,
-                settle_store,
-                &settle_action,
-                now,
-            );
+            let mut guard =
+                DeliverySettlementGuard::new(settle_control, settle_store, &settle_action, now);
             guard.mark_unfrozen();
             let result = owned.run(&freeze_store, &*freeze_clock);
             if matches!(result, Ok(NativeQueueFreezeOutcome::Frozen(_))) {
@@ -1665,9 +1644,7 @@ impl OwnedFreezeArgs {
 
 /// [5] 写前冻结单次 IMMEDIATE 事务（线性化点；任一失败整事务回滚）。
 #[cfg(any(windows, target_os = "macos"))]
-fn run_freeze_transaction(
-    input: &FreezeInput<'_>,
-) -> rusqlite::Result<NativeQueueFreezeOutcome> {
+fn run_freeze_transaction(input: &FreezeInput<'_>) -> rusqlite::Result<NativeQueueFreezeOutcome> {
     // 批准判据按入口形态：M1 用隔离根批准文件（逐字不变）；普通 dev 用
     // **设备表有效且未吊销**（与普通配对认证同一口径），在冻结事务内再核一次
     // 以防撤权竞态。
@@ -1702,8 +1679,7 @@ fn run_freeze_transaction(
             )
             .map(|(revoked, seen)| {
                 // 用事务内实时业务时钟（与 DAO 的 device_valid 复核同源）。
-                revoked == 0
-                    && (input.now_source)() - seen <= crate::remote::pairing::DEVICE_TTL_MS
+                revoked == 0 && (input.now_source)() - seen <= crate::remote::pairing::DEVICE_TTL_MS
             })
             .unwrap_or(false)
         },
@@ -1785,8 +1761,9 @@ fn settle_unknown_or_store_unavailable(
         .with(|conn| settle_native_queue_conn(conn, action_id, &settle, (st.now_source)()));
     match settled {
         // 1. CAS 命中：已按 unknown 收敛，取真实投影。
-        Ok(1) => reload_projection(st, action_id)
-            .unwrap_or(NativeQueueDeliveryOutcome::StoreUnavailable),
+        Ok(1) => {
+            reload_projection(st, action_id).unwrap_or(NativeQueueDeliveryOutcome::StoreUnavailable)
+        }
         // 4. 账本不可读：结果未知。
         Err(_) => NativeQueueDeliveryOutcome::StoreUnavailable,
         // 2/3. CAS 零行：动作可能存在（已有事实）也可能不存在（已回滚）。
@@ -2297,9 +2274,7 @@ fn formal_watermark_from_protocol(watermark: &Watermark) -> Option<FormalWaterma
 /// 64 位小写 hex → 32 字节（严校长度与字符集；绝不对 hex 文本再哈希）。
 #[cfg(any(windows, target_os = "macos"))]
 fn decode_hex32(value: &str) -> Option<[u8; 32]> {
-    use crate::remote::codex_native_queue_reader::protocol::{
-        is_lower_hex, SHA256_HEX_LEN,
-    };
+    use crate::remote::codex_native_queue_reader::protocol::{is_lower_hex, SHA256_HEX_LEN};
     if !is_lower_hex(value, SHA256_HEX_LEN) {
         return None;
     }
@@ -2327,9 +2302,7 @@ fn verify_watermark_via_reader(
     watermark: &FormalWatermark,
     gate: WatermarkGate,
     carried: Option<
-        &std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        &std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> bool {
     if locator.thread_id != thread_id {
@@ -2469,9 +2442,7 @@ fn ordinary_lock_check(
     startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     thread_id: &str,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
 ) -> Result<
     crate::remote::ordinary_dev_native_send::OrdinaryCapabilitySnapshot,
@@ -2492,25 +2463,23 @@ fn ordinary_lock_check(
         ));
     }
     // 冻结前再按路径核一次已批准对象（廉价；冻结后另有受控持有）。
-    if !crate::remote::ordinary_dev_native_send::probe::recheck_approved_cli(&fresh.approved_cli)
-    {
+    if !crate::remote::ordinary_dev_native_send::probe::recheck_approved_cli(&fresh.approved_cli) {
         return Err(NativeQueueDeliveryOutcome::Conflict(
             NQ_PACKAGE_CLI_UNVERIFIED,
         ));
     }
     let busy_client =
         client.ok_or_else(|| NativeQueueDeliveryOutcome::Conflict(NQ_THREAD_IDLE_UNPROVEN))?;
-    let busy_locator =
-        NativeQueueAppThreadLocator::from_expected_for_ordinary(expected, thread_id);
+    let busy_locator = NativeQueueAppThreadLocator::from_expected_for_ordinary(expected, thread_id);
     match busy_locator.read_busy_with_expected_and_scope(
         &busy_client,
         expected,
         Some(startup.clone()),
     ) {
         Ok(crate::remote::codex_native_queue_identity::NqBusy::Idle) => Ok(fresh),
-        Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy) => Err(
-            NativeQueueDeliveryOutcome::Conflict(NQ_THREAD_BUSY),
-        ),
+        Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy) => {
+            Err(NativeQueueDeliveryOutcome::Conflict(NQ_THREAD_BUSY))
+        }
         _ => Err(NativeQueueDeliveryOutcome::Conflict(
             NQ_THREAD_IDLE_UNPROVEN,
         )),
@@ -2527,8 +2496,7 @@ async fn probe_host_facts(thread_id: &str) -> NativeQueueHostFacts {
     #[cfg(test)]
     {
         let _ = thread_id;
-        crate::remote::codex_native_queue::test_host_facts()
-            .unwrap_or_else(conservative_host_facts)
+        crate::remote::codex_native_queue::test_host_facts().unwrap_or_else(conservative_host_facts)
     }
     #[cfg(all(not(test), feature = "native-queue-e2e"))]
     {
@@ -2757,7 +2725,14 @@ pub(crate) fn reconcile_native_queue_history_prepared(
     let Some(facts) = read_native_queue_action_conn(conn, action_id)? else {
         return Ok(None);
     };
-    reconcile_with_facts(conn, &facts, current_host_generation, busy, now, prepared_append)
+    reconcile_with_facts(
+        conn,
+        &facts,
+        current_host_generation,
+        busy,
+        now,
+        prepared_append,
+    )
 }
 
 /// 非 Windows：本候选不启用，保持只读无操作。
@@ -2908,9 +2883,7 @@ fn reader_append_reason(error: &NqReaderError) -> Option<&'static str> {
     use crate::remote::codex_native_queue_reader::protocol::ReaderErrorCode;
     match error {
         NqReaderError::Rejected(reader_error) => match reader_error.code {
-            ReaderErrorCode::WatermarkGenerationChanged => {
-                Some(REASON_ROLLOUT_GENERATION_CHANGED)
-            }
+            ReaderErrorCode::WatermarkGenerationChanged => Some(REASON_ROLLOUT_GENERATION_CHANGED),
             ReaderErrorCode::WatermarkPrefixMismatch | ReaderErrorCode::AppendPrefixMismatch => {
                 Some(REASON_ROLLOUT_PREFIX_MISMATCH)
             }
@@ -2984,10 +2957,16 @@ fn reconcile_events(
     }
 
     // 先处理任何不可归类的证据：损坏记录与中止标记一律保守 unknown。
-    if events.iter().any(|event| matches!(event, MalformedRecord { .. })) {
+    if events
+        .iter()
+        .any(|event| matches!(event, MalformedRecord { .. }))
+    {
         return advance_to_unknown(conn, facts, REASON_ROLLOUT_MALFORMED, now);
     }
-    if events.iter().any(|event| matches!(event, AbortedMarker { .. })) {
+    if events
+        .iter()
+        .any(|event| matches!(event, AbortedMarker { .. }))
+    {
         return advance_to_unknown(conn, facts, REASON_TURN_ABORTED, now);
     }
 
@@ -3074,10 +3053,7 @@ fn reconcile_events(
     let users: Vec<(u64, Option<String>)> = events
         .iter()
         .filter_map(|event| match event {
-            UserMessage {
-                record_end,
-                digest,
-            } => Some((*record_end, digest.0.clone())),
+            UserMessage { record_end, digest } => Some((*record_end, digest.0.clone())),
             _ => None,
         })
         .collect();
@@ -3651,18 +3627,27 @@ fn hex_of_digest(digest: &[u8; 32]) -> String {
 // 测试缝（Windows 测试构建或 `native-queue-e2e` 回环宿主；生产默认构建不依赖）
 // ============================================================
 
-#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
+#[cfg(any(
+    all(test, any(windows, target_os = "macos")),
+    all(any(windows, target_os = "macos"), feature = "native-queue-e2e")
+))]
 static TEST_BEFORE_FREEZE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
-#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
+#[cfg(any(
+    all(test, any(windows, target_os = "macos")),
+    all(any(windows, target_os = "macos"), feature = "native-queue-e2e")
+))]
 pub(crate) fn install_test_before_freeze_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
     *TEST_BEFORE_FREEZE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-#[cfg(any(all(test, any(windows, target_os = "macos")), all(any(windows, target_os = "macos"), feature = "native-queue-e2e")))]
+#[cfg(any(
+    all(test, any(windows, target_os = "macos")),
+    all(any(windows, target_os = "macos"), feature = "native-queue-e2e")
+))]
 fn run_test_before_freeze_hook() {
     let hook = TEST_BEFORE_FREEZE_HOOK
         .lock()

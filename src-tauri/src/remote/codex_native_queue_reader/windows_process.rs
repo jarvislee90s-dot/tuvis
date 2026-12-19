@@ -95,11 +95,7 @@ pub(crate) struct StartupScope {
 
 impl StartupScope {
     /// 校验三个字段的词法形状（父端发前本地拒绝）。
-    pub fn new(
-        thread_id: &str,
-        data_root: &str,
-        codex_home: &str,
-    ) -> Option<Self> {
+    pub fn new(thread_id: &str, data_root: &str, codex_home: &str) -> Option<Self> {
         if !super::protocol::is_lower_uuid(thread_id) {
             return None;
         }
@@ -120,10 +116,7 @@ impl StartupScope {
         vec![
             (APPROVED_THREAD_ENV.to_string(), self.thread_id.clone()),
             (APPROVED_DATA_ROOT_ENV.to_string(), self.data_root.clone()),
-            (
-                APPROVED_CODEX_HOME_ENV.to_string(),
-                self.codex_home.clone(),
-            ),
+            (APPROVED_CODEX_HOME_ENV.to_string(), self.codex_home.clone()),
         ]
     }
 }
@@ -527,8 +520,12 @@ pub(crate) fn spawn_reader_in_job(
     // 持有到本函数返回之后；这里核对子进程实际映像的 FileId 与 pin 的对象一致，
     // 并复核最终路径。路径文本相同但对象已被替换（rename+recreate）会被 FileId
     // 失配抓住。
-    verify_process_image(process.raw(), executable.file_id(), executable.path.as_path())
-        .map_err(|_| SpawnFailure::ImageIdentity)?;
+    verify_process_image(
+        process.raw(),
+        executable.file_id(),
+        executable.path.as_path(),
+    )
+    .map_err(|_| SpawnFailure::ImageIdentity)?;
 
     // 先挂 Job（上方已 AssignProcessToJobObject）再放行；放行后子进程会主动读
     // 请求，父端写入不会因匿名管道缓冲小于 32 KiB 帧而死锁。
@@ -837,10 +834,7 @@ pub(crate) enum PipeReadEnd {
 /// `error` 是 Win32 调用返回的 `HRESULT`（`HRESULT::from_win32(code)` 形态）：
 /// 只有 `read == 0`（确定 EOF）与 `ERROR_BROKEN_PIPE`（匿名管道写端全部关闭）
 /// 视为关闭；其余任何错误一律 `Failed`——截断响应绝不能被当成正常帧结束。
-pub(crate) fn classify_pipe_read(
-    read: u32,
-    error: Option<windows::core::HRESULT>,
-) -> PipeReadEnd {
+pub(crate) fn classify_pipe_read(read: u32, error: Option<windows::core::HRESULT>) -> PipeReadEnd {
     match error {
         Some(error)
             if error

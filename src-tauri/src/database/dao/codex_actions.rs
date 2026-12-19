@@ -824,7 +824,7 @@ fn insert_reserved_in_tx(
     now_ms: i64,
 ) -> rusqlite::Result<Option<ActionRow>> {
     // 已存在 → 不覆盖（调用方按 Duplicate 处理）。
-    if get_row(&tx, action_id)?.is_some() {
+    if get_row(tx, action_id)?.is_some() {
         return Ok(None);
     }
     if matches!(route, ControlRoute::DesktopAx | ControlRoute::DesktopUia)
@@ -838,7 +838,7 @@ fn insert_reserved_in_tx(
         return Ok(None);
     }
     insert_action_conn_signed(
-        &tx,
+        tx,
         action_id,
         device_id,
         device_name,
@@ -862,7 +862,7 @@ fn insert_reserved_in_tx(
         // 刚插入却 CAS 不到，只可能是并发删/改 —— 回滚，不留半截行。
         return Ok(None);
     }
-    let Some(row) = get_row(&tx, action_id)? else {
+    let Some(row) = get_row(tx, action_id)? else {
         return Ok(None);
     };
     if route == ControlRoute::DesktopUia {
@@ -872,7 +872,7 @@ fn insert_reserved_in_tx(
         )?;
     }
     super::write_audit::record_conn_checked(
-        &tx,
+        tx,
         now_ms,
         &row.device_id,
         &row.device_name,
@@ -1492,7 +1492,7 @@ pub(crate) fn finish_queued_refusal_conn(
 /// 同 ID 已存在 → `Ok(None)`；调用方必须回放既有行，绝不覆盖。
 // 2026-12-04 复审 P1-C：W4 结案不再经本入口直写墓碑（必须走统一结案事务，
 /// 核对用途/原票/冻结摘要）；函数保留给不含 W4 用途的调用方与测试。
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn insert_uia_not_sent_tombstone_conn(
     conn: &Connection,
     action_id: &str,
@@ -1536,7 +1536,7 @@ fn insert_uia_not_sent_tombstone_in_tx(
     }
     let client_message_id = crate::services::codex_desktop_ipc::types::new_uuid();
     insert_action_conn_signed(
-        &tx,
+        tx,
         action_id,
         device_id,
         device_name,
@@ -1588,6 +1588,7 @@ pub(crate) enum UiaTicketStatus {
     Expired,
 }
 
+#[allow(dead_code)]
 pub(crate) fn mint_uia_ticket_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -1676,6 +1677,7 @@ pub(crate) fn close_expired_uia_ticket_conn(
 // ============================================================
 
 /// 原生队列票据身份（与 UIA 票据同形；摘要由调用方按域分离计算）。
+#[allow(dead_code)]
 pub(crate) struct NativeQueueTicketIdentity<'a> {
     pub action_id: &'a str,
     pub digest: &'a str,
@@ -1686,6 +1688,7 @@ pub(crate) struct NativeQueueTicketIdentity<'a> {
 
 /// 一次票据读回的冻结事实。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) struct NativeQueueTicketRow {
     pub host_generation: String,
     pub package_version: String,
@@ -1695,6 +1698,7 @@ pub(crate) struct NativeQueueTicketRow {
 }
 
 /// 签发一行原生队列票据。拒绝覆盖已有 `codex_actions` 行（不抢既有动作身份）。
+#[allow(dead_code)]
 pub(crate) fn mint_native_queue_ticket_conn(
     conn: &Connection,
     ticket: &NativeQueueTicketIdentity<'_>,
@@ -1732,6 +1736,7 @@ pub(crate) fn mint_native_queue_ticket_conn(
 /// 按「动作 ID + 票据摘要 + 设备 + 线程 + 宿主」精确读回票据事实。
 ///
 /// 任一不符即 `None`（零泄露：不区分「不存在」与「归属不符」）。
+#[allow(dead_code)]
 pub(crate) fn read_native_queue_ticket_conn(
     conn: &Connection,
     ticket: &NativeQueueTicketIdentity<'_>,
@@ -1762,6 +1767,7 @@ pub(crate) fn read_native_queue_ticket_conn(
 }
 
 /// 过期封印：只允许 `disposition IS NULL` 的行一次性置 `'expired'`（单调，不覆盖）。
+#[allow(dead_code)]
 pub(crate) fn mark_native_queue_ticket_expired_conn(
     conn: &Connection,
     action_id: &str,
@@ -1776,6 +1782,7 @@ pub(crate) fn mark_native_queue_ticket_expired_conn(
 /// 单次 `IMMEDIATE` 事务内完成的票据检查/过期封印结论（契约 §4.2 第 12 行）。
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum NativeQueueTicketInspection {
     /// 无行，或归属/摘要/路由不符（零泄露：不区分不存在与不属于本请求）；
     /// 亦覆盖「未封印票但派发写权已撤销」（零写、不封印、不报 `not_sent`）。
@@ -1830,6 +1837,7 @@ fn run_test_before_ticket_inspect_tx_hook() {
 /// 原生队列票据原子到期封印（仅当 `now >= expires_at` 且恰更新 1 行时返回 `Ok(true)`）。
 ///
 /// 失权（撤回批准/设备失效）不得调用本函数；更新行数不为 1 时返回 `Err`，绝不降级为 `not_sent`。
+#[allow(dead_code)]
 pub(crate) fn seal_native_queue_ticket_if_expired_in_tx(
     tx: &rusqlite::Transaction<'_>,
     action_id: &str,
@@ -1857,6 +1865,7 @@ pub(crate) fn seal_native_queue_ticket_if_expired_in_tx(
 /// 调用方必须整事务回滚。
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum NativeQueueTicketSeal {
     /// 本机批准已撤销或批准设备与请求设备不符：零写回滚。
     ApprovalRevoked,
@@ -1886,6 +1895,7 @@ pub(crate) enum NativeQueueTicketSeal {
 /// 批准闭包与时钟一律在事务内消费：绝不复用 handler 事务外的批准结论或旧采样
 /// 时间（P1-4：消除「预检通过 → 事务开始」之间的撤权/时钟越界竞态）。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
     tx: &rusqlite::Transaction<'_>,
     action_id: &str,
@@ -1929,6 +1939,7 @@ pub(crate) fn seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
 ///   向上报错（handler 映射为 `503 nq_ticket_store_unavailable`），绝不伪报
 ///   未发送。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn inspect_or_expire_native_queue_ticket_conn(
     conn: &Connection,
     ticket: &NativeQueueTicketIdentity<'_>,
@@ -1985,6 +1996,7 @@ pub(crate) fn inspect_or_expire_native_queue_ticket_conn(
 /// * `compat_outstanding=1` 且未被强制释放；
 /// * `state IN ('queued','reserved')`——排队/占用中的动作同样可能尚未结算，
 ///   不能因为兼容位为 0 就放行新消息（T1c-2 复审 P1-1）。
+#[allow(dead_code)]
 pub(crate) fn native_queue_dispatch_barrier_conn(
     conn: &Connection,
     thread_id: &str,
@@ -2002,6 +2014,7 @@ pub(crate) fn native_queue_dispatch_barrier_conn(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn native_queue_dispatch_barrier_except_action_conn(
     conn: &Connection,
     thread_id: &str,
@@ -2021,6 +2034,7 @@ pub(crate) fn native_queue_dispatch_barrier_except_action_conn(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn has_active_in_flight_nq_turn_conn(
     conn: &Connection,
     thread_id: &str,
@@ -2122,6 +2136,7 @@ pub(crate) fn clear_interrupt_pending_pause_conn(
     )
 }
 
+#[allow(dead_code, clippy::large_enum_variant)]
 pub(crate) enum LocalQueueEnqueueOutcome {
     Enqueued { row: ActionRow, position: usize },
     BarrierPresent,
@@ -2129,7 +2144,7 @@ pub(crate) enum LocalQueueEnqueueOutcome {
     TicketInvalid,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn enqueue_native_queue_local_conn(
     conn: &Connection,
     action_id: &str,
@@ -2204,8 +2219,9 @@ pub(crate) fn enqueue_native_queue_local_conn(
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LocalQueueEditOutcome {
-    Updated(ActionRow),
+    Updated(#[allow(dead_code)] ActionRow),
     AlreadyClaimed,
     NotFound,
 }
@@ -2237,7 +2253,14 @@ pub(crate) fn edit_native_queue_local_conn(
         "UPDATE codex_actions SET queued_text = ?1, payload_hash = ?2, updated_at = ?3 \
          WHERE action_id = ?4 AND device_id = ?5 AND thread_id = ?6 \
            AND route = 'desktop_native_queue' AND state = 'queued'",
-        params![new_text, new_payload_hash, now_ms, action_id, device_id, thread_id],
+        params![
+            new_text,
+            new_payload_hash,
+            now_ms,
+            action_id,
+            device_id,
+            thread_id
+        ],
     )?;
     if updated != 1 {
         return Ok(LocalQueueEditOutcome::AlreadyClaimed);
@@ -2261,6 +2284,7 @@ pub(crate) fn edit_native_queue_local_conn(
     Ok(LocalQueueEditOutcome::Updated(row))
 }
 
+#[allow(dead_code)]
 pub(crate) fn threads_with_native_queue_local_work_conn(
     conn: &Connection,
 ) -> rusqlite::Result<Vec<String>> {
@@ -2273,6 +2297,7 @@ pub(crate) fn threads_with_native_queue_local_work_conn(
     rows.collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn next_native_queue_local_conn(
     conn: &Connection,
     thread_id: &str,
@@ -2998,6 +3023,7 @@ pub(crate) fn current_uia_ticket_expires_conn(
 ///
 /// 记录本身表示**可能已调用** `SetForegroundWindow`（调用前先落库），不是
 /// 置前成功证据；成功与否由现场回查决定。
+#[allow(dead_code)]
 pub(crate) fn uia_foreground_attempted_conn(
     conn: &Connection,
     action_id: &str,

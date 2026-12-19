@@ -15,7 +15,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
-import CodexSendRecoveryPanel from "@/mobile/CodexSendRecovery";
 import CodexQueuePanel from "@/mobile/CodexQueuePanel";
 import { createWorkspaceStore } from "@/mobile/workspace-state";
 import type { SendInfo } from "@/mobile/api";

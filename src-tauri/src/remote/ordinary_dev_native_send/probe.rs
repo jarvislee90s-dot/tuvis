@@ -10,20 +10,20 @@
 //!
 //! 本模块只产出 [`ObservedFacts`]；判定一律走 `capability::evaluate_*`。
 
+#[cfg(all(not(test), target_os = "macos"))]
+use crate::remote::ordinary_dev_native_send::capability::OFFICIAL_MACOS_BUNDLE_ID;
 use crate::remote::ordinary_dev_native_send::capability::{
     is_official_host_family, ApprovedCli, ArgvContract, ArgvParam, CliObjectStamp, FormalContract,
     HostFacts, ObservedFacts, RuntimeFacts, StorageColumn, StorageContract, StorageMigration,
     StorageTable, CONTRACT_RULE_VERSION,
 };
-#[cfg(all(not(test), target_os = "macos"))]
-use crate::remote::ordinary_dev_native_send::capability::OFFICIAL_MACOS_BUNDLE_ID;
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Condvar, Mutex};
 #[cfg(test)]
 use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 探测缓存键（只决定何时重探，不参与授权）。
@@ -87,9 +87,7 @@ pub(crate) fn observe_facts(
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
     startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
     runtime: RuntimeFacts,
 ) -> ObservedFacts {
@@ -104,9 +102,7 @@ pub(crate) fn observe_with_cli(
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
     startup: &crate::remote::codex_native_queue_reader::process::StartupScope,
     client: Option<
-        std::sync::Arc<
-            dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient,
-        >,
+        std::sync::Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient>,
     >,
     runtime: RuntimeFacts,
 ) -> ObservedApproval {
@@ -181,7 +177,11 @@ fn conservative_facts(flags: (bool, bool, bool)) -> ObservedFacts {
         },
         argv: None,
         storage: None,
-        formal: if formal_ok { Some(default_formal()) } else { None },
+        formal: if formal_ok {
+            Some(default_formal())
+        } else {
+            None
+        },
         runtime: RuntimeFacts::default(),
     }
 }
@@ -280,10 +280,7 @@ fn stamp_of_handle(file: &std::fs::File) -> Option<CliObjectStamp> {
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
-    if info.dwFileAttributes
-        & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
-        != 0
-    {
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
         return None;
     }
     let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
@@ -706,7 +703,8 @@ const PROBE_BACKOFF_BASE_DEFAULT_MS: u64 = 2_000;
 const PROBE_BACKOFF_MAX_MS: u64 = 30_000;
 
 #[cfg(test)]
-static PROBE_WAIT_BUDGET_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROBE_WAIT_BUDGET_TEST_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static PROBE_BACKOFF_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -715,7 +713,11 @@ fn probe_wait_budget() -> Duration {
     let test_ms = PROBE_WAIT_BUDGET_TEST_MS.load(Ordering::SeqCst);
     #[cfg(not(test))]
     let test_ms = 0u64;
-    Duration::from_millis(if test_ms == 0 { PROBE_WAIT_BUDGET_DEFAULT_MS } else { test_ms })
+    Duration::from_millis(if test_ms == 0 {
+        PROBE_WAIT_BUDGET_DEFAULT_MS
+    } else {
+        test_ms
+    })
 }
 
 fn probe_backoff_base() -> Duration {
@@ -1385,7 +1387,12 @@ fn finish_probe(
     // 本次冷探针失败 ⇒ 本请求**不得**从历史成功缓存恢复授权：那会让一次真实的
     // 现测失败被旧缓存掩盖。同一安装键的成功缓存同时失效（下次必须重探）。
     let failed = cold.is_err();
-    if failed && state.install.as_ref().is_some_and(|cached| cheap.matches(cached)) {
+    if failed
+        && state
+            .install
+            .as_ref()
+            .is_some_and(|cached| cheap.matches(cached))
+    {
         state.install = None;
     }
     let install = if failed {
@@ -1832,9 +1839,7 @@ pub(crate) fn current_grant(
     #[cfg(not(test))]
     {
         grant_from_collection(
-            with_primitives(|primitives| {
-                collect(primitives, None, expected_host_generation)
-            }),
+            with_primitives(|primitives| collect(primitives, None, expected_host_generation)),
             expected_host_generation,
         )
     }
@@ -1855,9 +1860,7 @@ pub(crate) fn recheck_approved_cli(cli: &ApprovedCli) -> bool {
     }
     #[cfg(not(test))]
     {
-        with_primitives(|primitives| {
-            primitives.object_stamp_at(&cli.path) == Some(cli.stamp)
-        })
+        with_primitives(|primitives| primitives.object_stamp_at(&cli.path) == Some(cli.stamp))
     }
 }
 
@@ -1949,18 +1952,12 @@ impl CliObjectReader for UnheldObject {
 pub(crate) fn first_version_token(text: &str) -> Option<String> {
     text.split_whitespace()
         .map(|token| {
-            token.trim_matches(|ch: char| {
-                !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-'
-            })
+            token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-')
         })
         .find(|token| {
             let mut parts = token.split('.');
             let is_num = |part: &str| {
-                !part.is_empty()
-                    && part
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_digit())
+                !part.is_empty() && part.chars().next().is_some_and(|c| c.is_ascii_digit())
             };
             is_num(parts.next().unwrap_or(""))
                 && is_num(parts.next().unwrap_or(""))
@@ -2009,9 +2006,7 @@ pub(crate) fn parse_queue_usage(stdout: &str) -> Option<ArgvContract> {
         block.push_str(line.trim());
     }
     let usage = block.as_str();
-    let after_usage = usage
-        .strip_prefix("Usage:")
-        .map(str::trim_start)?;
+    let after_usage = usage.strip_prefix("Usage:").map(str::trim_start)?;
     // **严格语法解析**（不接受任何无法解释的 token）：
     //   Usage: <program> queue --thread <THREAD> --message <TEXT> [OPTIONS]
     //
@@ -2106,12 +2101,7 @@ pub(crate) fn parse_queue_usage(stdout: &str) -> Option<ArgvContract> {
     if !help_declares_option(stdout, "--thread") || !help_declares_option(stdout, "--message") {
         return None;
     }
-    let forbidden = [
-        "--resume",
-        "--remote",
-        "--profile",
-        "--strict-config",
-    ];
+    let forbidden = ["--resume", "--remote", "--profile", "--strict-config"];
     // 禁止参数出现在**目标参数块**才拒：可选段里的同名参数（如
     // `[--profile <PROFILE>]`）未被消费，形状变化不影响 `--thread` /
     // `--message` 的语义，不得因此误杀整份帮助（计划 Task 3 Step 4.3）。
@@ -2338,10 +2328,9 @@ pub(crate) fn read_queue_storage_contract(codex_home: &std::path::Path) -> Optio
     }
     let before_stamp = stamp_at_path(&db_path)?;
     // 受控只读打开（受控原语内部已做伴随基线证明与代理 VFS 守门）。
-    let (conn, proof) = crate::remote::codex_native_queue_identity::open_readonly_guarded_existing(
-        &db_path,
-    )
-    .ok()?;
+    let (conn, proof) =
+        crate::remote::codex_native_queue_identity::open_readonly_guarded_existing(&db_path)
+            .ok()?;
     let contract = read_queue_storage_contract_from_conn(&conn);
     // 顺序纪律：先关连接，再释放 proof（pins 必须在连接关闭后 drop）。
     let _ = conn.close();
@@ -2354,22 +2343,25 @@ pub(crate) fn read_queue_storage_contract(codex_home: &std::path::Path) -> Optio
 }
 
 /// 从已打开的受控只读连接读取迁移表与两张表结构。
-fn read_queue_storage_contract_from_conn(
-    conn: &rusqlite::Connection,
-) -> Option<StorageContract> {
+fn read_queue_storage_contract_from_conn(conn: &rusqlite::Connection) -> Option<StorageContract> {
     // 迁移表：只取成功迁移（`success = 1`）。
     let mut migrations = Vec::new();
     let mut statement = conn
         .prepare("SELECT version, description, checksum FROM _sqlx_migrations WHERE success = 1 ORDER BY version")
         .ok()?;
-    let rows = statement.query_map([], |row| {
-        Ok(StorageMigration {
-            version: row.get::<_, i64>(0)?,
-            description: row.get::<_, String>(1)?,
-            checksum: row.get::<_, Option<Vec<u8>>>(2).ok().flatten().map(hex_encode),
+    let rows = statement
+        .query_map([], |row| {
+            Ok(StorageMigration {
+                version: row.get::<_, i64>(0)?,
+                description: row.get::<_, String>(1)?,
+                checksum: row
+                    .get::<_, Option<Vec<u8>>>(2)
+                    .ok()
+                    .flatten()
+                    .map(hex_encode),
+            })
         })
-    })
-    .ok()?;
+        .ok()?;
     for row in rows {
         migrations.push(row.ok()?);
     }
@@ -2385,9 +2377,7 @@ fn read_queue_storage_contract_from_conn(
 
 /// 读一张表的列定义（保持 `pragma table_info` 的列序）。
 fn read_table_contract(conn: &rusqlite::Connection, table: &str) -> Option<StorageTable> {
-    let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .ok()?;
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})")).ok()?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -2462,9 +2452,7 @@ pub(crate) fn formal_contract_from_expected(
         return None;
     }
     // rollout 路径与 session_meta 首行必须对位（reader 已证；这里再核一次形状）。
-    if expected.rollout.path.trim().is_empty()
-        || expected.session_meta.id.trim().is_empty()
-    {
+    if expected.rollout.path.trim().is_empty() || expected.session_meta.id.trim().is_empty() {
         return None;
     }
     Some(FormalContract {
@@ -2652,7 +2640,10 @@ pub(crate) fn canonical_storage_contract() -> StorageContract {
             },
             StorageTable {
                 name: "queued_thread_revisions".into(),
-                columns: vec![column("revision", "INTEGER", true), column("thread_id", "TEXT", false)],
+                columns: vec![
+                    column("revision", "INTEGER", true),
+                    column("thread_id", "TEXT", false),
+                ],
             },
         ],
     }
@@ -2699,8 +2690,8 @@ pub(crate) fn export_observed_contracts_json(facts: &ObservedFacts) -> Option<St
 mod macos_probe_tests {
     use super::*;
     use crate::remote::ordinary_dev_native_send::capability::{
-        evaluate_one, OrdinaryCapability, OFFICIAL_MACOS_BUNDLE_ID,
-        OFFICIAL_PACKAGE_FAMILY, ORDINARY_WRITE_EVIDENCE_PENDING,
+        evaluate_one, OrdinaryCapability, OFFICIAL_MACOS_BUNDLE_ID, OFFICIAL_PACKAGE_FAMILY,
+        ORDINARY_WRITE_EVIDENCE_PENDING,
     };
     use std::ffi::OsString;
     use std::os::unix::fs::symlink;
@@ -2756,10 +2747,7 @@ mod macos_probe_tests {
         assert_eq!(
             macos_official_host_filter(
                 main_exe,
-                &[
-                    OsString::from(main_exe),
-                    OsString::from("--type=renderer"),
-                ],
+                &[OsString::from(main_exe), OsString::from("--type=renderer"),],
             ),
             None
         );
@@ -2831,7 +2819,12 @@ mod macos_probe_tests {
     fn cheap_pass_accepts_macos_bundle_id_and_rejects_wrong_family_or_exe() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("RenamedDesktop.app");
-        write_info_plist(&bundle, OFFICIAL_MACOS_BUNDLE_ID, "ChatGPT", "26.1215.40051");
+        write_info_plist(
+            &bundle,
+            OFFICIAL_MACOS_BUNDLE_ID,
+            "ChatGPT",
+            "26.1215.40051",
+        );
         let exe = bundle.join("Contents/MacOS/ChatGPT");
         let other_exe = bundle.join("Contents/MacOS/Other");
         write_macho_stub(&exe);
@@ -2860,14 +2853,20 @@ mod macos_probe_tests {
             },
             image_override: None,
         };
-        assert_eq!(cheap_pass(&wrong_family).err(), Some(CheapRefusal::FamilyMismatch));
+        assert_eq!(
+            cheap_pass(&wrong_family).err(),
+            Some(CheapRefusal::FamilyMismatch)
+        );
 
         let wrong_exe = FakeMacosPrimitives {
             bundle,
             observed: ok.observed.clone(),
             image_override: Some(other_exe),
         };
-        assert_eq!(cheap_pass(&wrong_exe).err(), Some(CheapRefusal::HostUnproven));
+        assert_eq!(
+            cheap_pass(&wrong_exe).err(),
+            Some(CheapRefusal::HostUnproven)
+        );
     }
 
     #[test]
@@ -2893,7 +2892,10 @@ mod macos_probe_tests {
         };
         let conclusion = evaluate_one(OrdinaryCapability::EnqueueLoadedIdleText, &facts, None);
         assert!(!conclusion.allowed);
-        assert_eq!(conclusion.reason_code, Some(ORDINARY_WRITE_EVIDENCE_PENDING));
+        assert_eq!(
+            conclusion.reason_code,
+            Some(ORDINARY_WRITE_EVIDENCE_PENDING)
+        );
         assert_eq!(conclusion.diagnostic_code, Some("write_evidence_pending"));
         assert_ne!(conclusion.reason_code, Some("capability_unverified"));
         assert_ne!(conclusion.diagnostic_code, Some("capability_unverified"));
