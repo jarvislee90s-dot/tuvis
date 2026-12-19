@@ -5287,6 +5287,9 @@ pub async fn session_send_info(
         let injectable = route_status
             .as_ref()
             .is_some_and(|status| status.writable && !status.blocked);
+        let native_owned = route_status
+            .as_ref()
+            .is_some_and(|status| !status.binding_required);
         let route_reason = route_status
             .as_ref()
             .and_then(|status| status.reason)
@@ -5302,7 +5305,7 @@ pub async fn session_send_info(
                 "readCapabilities": read_capabilities,
                 "openCodeRouting": { "policy": "native_only", "platform": "windows",
                     "connection": if injectable { "ready" } else if ready { "read_only" } else { "unavailable" },
-                    "nativeOwned": injectable, "legacyAllowed": false,
+                    "nativeOwned": native_owned, "legacyAllowed": false,
                     "reasonCode": if injectable {
                         serde_json::Value::Null
                     } else if ready {

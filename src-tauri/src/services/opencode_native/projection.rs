@@ -1360,6 +1360,9 @@ struct Snapshot {
     pending_unavailable: Option<String>,
     forms_unavailable: Option<String>,
     permissions_unavailable: Option<String>,
+    messages_unavailable: Option<String>,
+    inbox_unavailable: Option<String>,
+    agents_unavailable: Option<String>,
     inbox: Vec<InboxView>,
     runtime_state: String,
     service_url: String,
@@ -1387,6 +1390,9 @@ struct RawSnapshot {
     pending_unavailable: Option<String>,
     forms_unavailable: Option<String>,
     permissions_unavailable: Option<String>,
+    messages_unavailable: Option<String>,
+    inbox_unavailable: Option<String>,
+    agents_unavailable: Option<String>,
     message_ids: BTreeMap<i64, String>,
     tool_call_ids: BTreeMap<i64, String>,
     question_answers: BTreeMap<i64, Vec<NativeFormAnswerView>>,
@@ -1441,6 +1447,9 @@ pub(crate) struct DispatchSnapshot {
     pub permissions_trusted: bool,
     pub forms_unavailable: Option<String>,
     pub permissions_unavailable: Option<String>,
+    pub messages_unavailable: Option<String>,
+    pub inbox_unavailable: Option<String>,
+    pub agents_unavailable: Option<String>,
     /// 原生 inbox 项。
     pub inbox: Vec<InboxView>,
 }
@@ -4243,6 +4252,9 @@ impl NativeHub {
             permissions_trusted: raw.permissions_trusted,
             forms_unavailable: raw.forms_unavailable.clone(),
             permissions_unavailable: raw.permissions_unavailable.clone(),
+            messages_unavailable: raw.messages_unavailable.clone(),
+            inbox_unavailable: raw.inbox_unavailable.clone(),
+            agents_unavailable: raw.agents_unavailable.clone(),
             inbox: raw.inbox,
         })
     }
@@ -7175,6 +7187,9 @@ impl HubInner {
             pending_unavailable: raw.pending_unavailable,
             forms_unavailable: raw.forms_unavailable,
             permissions_unavailable: raw.permissions_unavailable,
+            messages_unavailable: raw.messages_unavailable,
+            inbox_unavailable: raw.inbox_unavailable,
+            agents_unavailable: raw.agents_unavailable,
             inbox: raw.inbox,
             runtime_state: raw.runtime_state,
             service_url: raw.service_url,
@@ -7265,9 +7280,22 @@ impl HubInner {
         let (permission_rules, permission_rules_known) = permission_rules_from(&native);
         let model = session_model_from(&native);
         let capabilities = &source.capabilities;
+        let mut messages_unavailable = None;
         let (records, complete, oversize_stopped) =
             if capability_allowed(capabilities, NativeOperationId::ReadMessages) {
-                read_records(&source.client, &target).await?
+                match read_records(&source.client, &target).await {
+                    Ok(result) => result,
+                    Err(error)
+                        if error.code == codes::OC_UNAUTHORIZED
+                            || is_session_binding_failure(&error) =>
+                    {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        messages_unavailable = Some(error.code);
+                        (Vec::new(), false, false)
+                    }
+                }
             } else {
                 // 关掉只读消息：不给历史，也不声称「读完整」（不可作投递证据）。
                 (Vec::new(), false, false)
@@ -7278,7 +7306,11 @@ impl HubInner {
         } else {
             None
         };
-        let runtime_state = runtime_state(&records);
+        let runtime_state = if messages_unavailable.is_some() {
+            "unknown".to_string()
+        } else {
+            runtime_state(&records)
+        };
         let scoped_binding =
             binding_scope
                 .zip(native_scope)
@@ -7337,11 +7369,25 @@ impl HubInner {
         let pending_unavailable = forms_unavailable
             .clone()
             .or_else(|| permissions_unavailable.clone());
+        let mut inbox_unavailable = None;
         let inbox = if capability_allowed(capabilities, NativeOperationId::ReadInbox) {
-            read_inbox(&source.client, &target).await?
+            match read_inbox(&source.client, &target).await {
+                Ok(items) => items,
+                Err(error)
+                    if error.code == codes::OC_UNAUTHORIZED
+                        || is_session_binding_failure(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(error) => {
+                    inbox_unavailable = Some(error.code);
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
+        let agents_unavailable = None;
         Ok(RawSnapshot {
             #[cfg(windows)]
             native_project_id: project_id.map(str::to_owned),
@@ -7365,6 +7411,9 @@ impl HubInner {
             pending_unavailable,
             forms_unavailable,
             permissions_unavailable,
+            messages_unavailable,
+            inbox_unavailable,
+            agents_unavailable,
             message_ids: projection.message_ids,
             tool_call_ids: projection.tool_call_ids,
             question_answers: projection.question_answers,
@@ -7477,6 +7526,9 @@ impl HubInner {
                 && prev.pending == snapshot.pending
                 && prev.forms_unavailable == snapshot.forms_unavailable
                 && prev.permissions_unavailable == snapshot.permissions_unavailable
+                && prev.messages_unavailable == snapshot.messages_unavailable
+                && prev.inbox_unavailable == snapshot.inbox_unavailable
+                && prev.agents_unavailable == snapshot.agents_unavailable
                 && prev.inbox == snapshot.inbox
                 && prev.runtime_state == snapshot.runtime_state
                 && prev.binding_token == snapshot.binding_token;
@@ -7517,6 +7569,44 @@ impl HubInner {
                 }
             }
         }
+        // pending 任一列表读失败时，阻断依赖 pending 终验的新发送（但不影响已核验的另一列表与绑定态）。
+        if let Some(pending_err) = snapshot
+            .forms_unavailable
+            .as_deref()
+            .or(snapshot.permissions_unavailable.as_deref())
+        {
+            if let Some(capability) = effective_capabilities.get_mut(&NativeOperationId::Send) {
+                if capability.allowed {
+                    capability.allowed = false;
+                    capability.reason_code = Some(pending_err.to_owned());
+                }
+            }
+        }
+        if let Some(forms_err) = snapshot.forms_unavailable.as_deref() {
+            if let Some(capability) =
+                effective_capabilities.get_mut(&NativeOperationId::AnswerGroup)
+            {
+                if capability.allowed {
+                    capability.allowed = false;
+                    capability.reason_code = Some(forms_err.to_owned());
+                }
+            }
+        }
+        if let Some(perm_err) = snapshot.permissions_unavailable.as_deref() {
+            for op in [
+                NativeOperationId::PermissionOnce,
+                NativeOperationId::PermissionReject,
+                NativeOperationId::PermissionAlways,
+            ] {
+                if let Some(capability) = effective_capabilities.get_mut(&op) {
+                    if capability.allowed {
+                        capability.allowed = false;
+                        capability.reason_code = Some(perm_err.to_owned());
+                    }
+                }
+            }
+        }
+        let operation_decisions = build_operation_decisions(&effective_capabilities, snapshot.as_ref());
         // 审批决定词与本次发布的能力表同源：Windows 的 `effective_capabilities`
         // 已在 `/view` 发布前按**当前选中窗口**的即时准入证据逐操作叠加
         // （`windows_window_capabilities`），未绑定门控也在上面收紧；因此
@@ -7572,6 +7662,10 @@ impl HubInner {
             pending_unavailable: snapshot.pending_unavailable.clone(),
             forms_unavailable: snapshot.forms_unavailable.clone(),
             permissions_unavailable: snapshot.permissions_unavailable.clone(),
+            messages_unavailable: snapshot.messages_unavailable.clone(),
+            inbox_unavailable: snapshot.inbox_unavailable.clone(),
+            agents_unavailable: snapshot.agents_unavailable.clone(),
+            operation_decisions,
             inbox: snapshot.inbox.clone(),
             runtime_state: snapshot.runtime_state.clone(),
             model: snapshot.model.clone(),
@@ -8629,6 +8723,126 @@ fn pending_with_effective_decisions(
             form @ PendingView::Form { .. } => form.clone(),
         })
         .collect()
+}
+
+fn build_operation_decisions(
+    capabilities: &Capabilities,
+    snapshot: &Snapshot,
+) -> BTreeMap<String, super::types::OperationDecision> {
+    use super::types::{Compatibility, OperationDecision};
+    let mut decisions = BTreeMap::new();
+    for id in NativeOperationId::ALL {
+        let decision = match capabilities.get(&id) {
+            Some(cap) => {
+                let compatibility = if cap.allowed {
+                    Compatibility::Supported
+                } else {
+                    match cap.reason_code.as_deref() {
+                        Some(
+                            codes::OC_CONTRACT_MISSING
+                            | codes::OC_COMMAND_UNSUPPORTED
+                            | codes::OC_FORM_UNSUPPORTED
+                            | codes::OC_ANSWER_UNSUPPORTED,
+                        ) => Compatibility::Unsupported,
+                        _ => Compatibility::Supported,
+                    }
+                };
+                OperationDecision {
+                    compatibility,
+                    allowed: cap.allowed,
+                    reason_code: cap.reason_code.clone(),
+                }
+            }
+            None => OperationDecision {
+                compatibility: Compatibility::Unknown,
+                allowed: false,
+                reason_code: Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            },
+        };
+        decisions.insert(id.as_str().to_owned(), decision);
+    }
+
+    let send_decision = decisions.get(NativeOperationId::Send.as_str()).cloned();
+    let pending_blocked = snapshot
+        .forms_unavailable
+        .clone()
+        .or_else(|| snapshot.permissions_unavailable.clone());
+
+    // attachments: 跟随 Send 的当前许可与 pending 守卫；不单独放宽。
+    let (att_allowed, att_reason, att_compat) = match &send_decision {
+        Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+        None => (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unknown,
+        ),
+    };
+    decisions.insert(
+        "attachments".to_owned(),
+        OperationDecision {
+            compatibility: att_compat,
+            allowed: att_allowed,
+            reason_code: att_reason,
+        },
+    );
+
+    // steer: 跟随 Send，但保留只读/未准入隔离（若 pending 失败则阻断）。
+    let (steer_allowed, steer_reason, steer_compat) = if cfg!(windows) {
+        (
+            false,
+            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+            Compatibility::Unknown,
+        )
+    } else {
+        match &send_decision {
+            Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+            None => (
+                false,
+                Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                Compatibility::Unknown,
+            ),
+        }
+    };
+    decisions.insert(
+        "steer".to_owned(),
+        OperationDecision {
+            compatibility: steer_compat,
+            allowed: steer_allowed,
+            reason_code: steer_reason,
+        },
+    );
+
+    // prioritize_outbox / rebind_outbox: 若 pending 任一源不可用，则保守阻断。
+    for extra in ["prioritize_outbox", "rebind_outbox"] {
+        let (allowed, reason_code, compatibility) = if let Some(ref code) = pending_blocked {
+            (false, Some(code.clone()), Compatibility::Supported)
+        } else if cfg!(windows) {
+            (
+                false,
+                Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                Compatibility::Unknown,
+            )
+        } else {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        };
+        decisions.insert(
+            extra.to_owned(),
+            OperationDecision {
+                compatibility,
+                allowed,
+                reason_code,
+            },
+        );
+    }
+
+    decisions
 }
 
 /// 会话级/全局 pending 列表项 → 可展示字段。

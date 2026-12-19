@@ -111,6 +111,11 @@ pub struct NativeRouteView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) windows_admission_evidence:
         Option<crate::services::opencode_native::windows_admission::WindowsAdmissionEvidence>,
+    /// macOS 只读取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。
+    #[cfg(not(windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) macos_admission_evidence:
+        Option<crate::services::opencode_native::types::MacosAdmissionEvidence>,
 }
 
 /// 五路由的公共前置：设备身份（403 防御）→ 会话解析（**只**经 `session_source` 缝）
@@ -3660,6 +3665,28 @@ pub async fn native_view_with(
                 route_version: claim.route_version,
                 #[cfg(windows)]
                 windows_admission_evidence: None,
+                #[cfg(not(windows))]
+                macos_admission_evidence: Some(
+                    crate::services::opencode_native::types::MacosAdmissionEvidence {
+                        observer_state: if claim.owned {
+                            "observed".to_owned()
+                        } else {
+                            "unobserved".to_owned()
+                        },
+                        h02_applicable: cfg!(target_os = "macos"),
+                        verification_state: if claim.owned {
+                            "preflight_ok".to_owned()
+                        } else {
+                            "unverified".to_owned()
+                        },
+                        bridge_state: if cfg!(target_os = "macos") {
+                            "unix_bridge".to_owned()
+                        } else {
+                            "absent".to_owned()
+                        },
+                        reason_code: claim.declined_reason.map(str::to_owned),
+                    },
+                ),
             };
             json_no_store(
                 StatusCode::OK,

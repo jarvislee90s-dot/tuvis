@@ -310,6 +310,38 @@ pub struct NativeReadCapabilities {
     pub reconnect_command: bool,
 }
 
+/// 逐操作结构/语义兼容性（不等于此刻是否允许发起写入）。
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Compatibility {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// 逐操作统一视图决策：`compatibility` 描述结构/语义支持；`allowed` 描述此刻是否
+/// 允许发起（真正写入时仍会独立终验）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OperationDecision {
+    pub compatibility: Compatibility,
+    pub allowed: bool,
+    pub reason_code: Option<String>,
+}
+
+/// macOS 归属取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, PartialEq, Eq, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MacosAdmissionEvidence {
+    pub observer_state: String,
+    pub h02_applicable: bool,
+    pub verification_state: String,
+    pub bridge_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
 /// 手机可见的原生视图：不透传服务认证、raw permissions、任意 metadata。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,6 +398,14 @@ pub struct PublicNativeView {
     pub forms_unavailable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) operation_decisions: BTreeMap<String, OperationDecision>,
     pub inbox: Vec<InboxView>,
     pub runtime_state: String,
     /// Session.Info.permissions 的原始规则；**不是**合并后的最终有效权限。

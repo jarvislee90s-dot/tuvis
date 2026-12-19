@@ -3016,6 +3016,10 @@ mod tests {
             pending_unavailable: None,
             forms_unavailable: None,
             permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
+            operation_decisions: BTreeMap::new(),
             inbox: vec![InboxView {
                 id: "msg_1885e0f70001tnqXIovOVgHuZh".into(),
                 text: "FIXTURE-QUEUED-ITEM".into(),

@@ -4154,6 +4154,9 @@ impl NativeHub {
             permissions_trusted: raw.permissions_trusted,
             forms_unavailable: raw.forms_unavailable.clone(),
             permissions_unavailable: raw.permissions_unavailable.clone(),
+            messages_unavailable: raw.messages_unavailable.clone(),
+            inbox_unavailable: raw.inbox_unavailable.clone(),
+            agents_unavailable: raw.agents_unavailable.clone(),
             inbox: raw.inbox,
         })
     }
@@ -4373,6 +4376,9 @@ impl NativeHub {
                 permissions_trusted: raw.permissions_trusted,
                 forms_unavailable: raw.forms_unavailable.clone(),
                 permissions_unavailable: raw.permissions_unavailable.clone(),
+                messages_unavailable: raw.messages_unavailable.clone(),
+                inbox_unavailable: raw.inbox_unavailable.clone(),
+                agents_unavailable: raw.agents_unavailable.clone(),
                 inbox: raw.inbox,
             },
             source,
@@ -4433,6 +4439,9 @@ impl NativeHub {
             permissions_trusted: raw.permissions_trusted,
             forms_unavailable: raw.forms_unavailable.clone(),
             permissions_unavailable: raw.permissions_unavailable.clone(),
+            messages_unavailable: raw.messages_unavailable.clone(),
+            inbox_unavailable: raw.inbox_unavailable.clone(),
+            agents_unavailable: raw.agents_unavailable.clone(),
             inbox: raw.inbox,
         })
     }
@@ -5568,9 +5577,18 @@ impl NativeHub {
         // OpenAPI 与桥会话确认，不消费任何写计划、不以写表非空或 worker ready
         // 为前提。任何互证事实在读取期间变化都返回 None（不返回“已证”）。
         let target = raw.target.clone();
-        let admission_evidence = self
-            .windows_admission_evidence(&scoped, &window, tui_creation, &source, peer, &target)
-            .await;
+        let (admission_evidence, fresh_capabilities) = self
+            .windows_admission_evidence_with_capabilities(
+                &scoped,
+                &window,
+                tui_creation,
+                &source,
+                peer,
+                &target,
+            )
+            .await
+            .map(|(evidence, capabilities)| (Some(evidence), Some(capabilities)))
+            .unwrap_or((None, None));
         // 只读路由裁决（Current/Invalid/Busy）：可写 = 摘要在场且本代 ready、
         // 桥已确认、Send 逐操作放行，且既有逐窗路由（若有）与当前已核验目标全等；
         // 首次发送前无行 = 可首发、version 诚实为 None。Busy 只继承同身份上次
@@ -5627,8 +5645,9 @@ impl NativeHub {
         // 逐窗写准入只叠加到本次发布的快照，不回写服务级来源（消除同服务多窗
         // 顺序依赖；证据缺失时写能力失败关闭）。
         let mut raw = raw;
+        let contract_capabilities = fresh_capabilities.as_ref().unwrap_or(&raw.capabilities);
         raw.capabilities =
-            windows_window_capabilities(&raw.capabilities, admission_evidence.as_ref());
+            windows_window_capabilities(contract_capabilities, admission_evidence.as_ref());
         let project_id = raw.native_project_id.clone();
         // 与路由裁决同一身份来源：队列凭据的窗口身份直接复用本次 RouteKey。
         let window_identity = route_identity
@@ -5696,6 +5715,18 @@ impl NativeHub {
                 && evidence.bridge == "confirmed"
                 && evidence.ownership == "verified"
         });
+        // Send 契约支持度：缺失时返回契约原因码，而不是误报归属未证。
+        let send_contract_supported = evidence.is_some_and(|evidence| {
+            evidence.operations.iter().any(|operation| {
+                operation.operation == NativeOperationId::Send.as_str()
+                    && operation.contract_supported
+            })
+        });
+        let send_blocked_reason = if !send_contract_supported && ownership_verified {
+            codes::OC_CONTRACT_MISSING
+        } else {
+            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED
+        };
         // Send 准入：只描述纯文本 Queue Send 这一个操作。缺失时不得连带关闭
         // 审批/答题/停止/模式等独立获准的逐操作能力。
         let send_admitted = evidence.is_some_and(|evidence| {
@@ -5714,11 +5745,11 @@ impl NativeHub {
             // 任何逐操作证据，整表关闭。
             binding_required: true,
         };
-        // 公共归属已证、个别操作（含 Send）未准入：如实不可写，但**不要求**
-        // 重新绑定；写入口须按能力表逐项判定，不得整表禁用。
+        // 公共归属已证、个别操作（含 Send）未准入或契约缺失：如实不可写，但
+        // **不要求**重新绑定；写入口须按能力表逐项判定，不得整表禁用。
         let blocked_owned = |version: Option<i64>| WindowsViewRouteStatus {
             writable: false,
-            reason: Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED),
+            reason: Some(send_blocked_reason),
             version,
             blocked: true,
             binding_required: false,
@@ -5868,6 +5899,28 @@ impl NativeHub {
         peer: VerifiedPeer,
         target: &NativeTarget,
     ) -> Option<WindowsAdmissionEvidence> {
+        self.windows_admission_evidence_with_capabilities(
+            session,
+            window,
+            tui_creation,
+            source,
+            peer,
+            target,
+        )
+        .await
+        .map(|(evidence, _)| evidence)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn windows_admission_evidence_with_capabilities(
+        &self,
+        session: &Session,
+        window: &super::super::binding_gate::LockedWindow,
+        tui_creation: u64,
+        source: &Arc<Source>,
+        peer: VerifiedPeer,
+        target: &NativeTarget,
+    ) -> Option<(WindowsAdmissionEvidence, Capabilities)> {
         // 只对明确选中且身份唯一的原窗出摘要，同 SID 其它窗不能代签。
         let opened = self.windows_opened_sessions(Some(&session.id));
         if selected_window_identity(&opened, Some((window, tui_creation))).is_err() {
@@ -5976,23 +6029,26 @@ impl NativeHub {
             .contract_sha256
             .clone()
             .unwrap_or_else(|| super::super::client::contract_sha256(&openapi));
-        Some(WindowsAdmissionEvidence {
-            version: 1,
-            launch_form: base.launch_form,
-            service_topology: base.service_topology,
-            tui_sha256: base.tui_sha256,
-            service_sha256: base.service_sha256,
-            contract_sha256,
-            operations,
-            bridge: bridge.to_owned(),
-            bridge_reason,
-            ownership: if base.selected_window_unique && base.service_creation_matches {
-                "verified".to_owned()
-            } else {
-                "unverified".to_owned()
+        Some((
+            WindowsAdmissionEvidence {
+                version: 1,
+                launch_form: base.launch_form,
+                service_topology: base.service_topology,
+                tui_sha256: base.tui_sha256,
+                service_sha256: base.service_sha256,
+                contract_sha256,
+                operations,
+                bridge: bridge.to_owned(),
+                bridge_reason,
+                ownership: if base.selected_window_unique && base.service_creation_matches {
+                    "verified".to_owned()
+                } else {
+                    "unverified".to_owned()
+                },
+                generation_ready: base.generation_ready,
             },
-            generation_ready: base.generation_ready,
-        })
+            capabilities,
+        ))
     }
 }
 

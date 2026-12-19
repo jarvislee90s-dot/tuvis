@@ -388,6 +388,18 @@ struct SendServiceState {
     fail_agent_write: AtomicBool,
     emit_agent_switch_record: AtomicBool,
     agent_read_hold: StdMutex<Option<(String, Arc<BridgeStartHold>)>>,
+    messages_fault: StdMutex<Option<ReadFault>>,
+    agents_fault: StdMutex<Option<ReadFault>>,
+    inbox_fault: StdMutex<Option<ReadFault>>,
+    forms_http_fault: StdMutex<Option<ReadFault>>,
+    permissions_http_fault: StdMutex<Option<ReadFault>>,
+}
+
+/// 单读源 HTTP 故障形态（Task T3 部分读失败隔离用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadFault {
+    Http500,
+    MalformedJson,
 }
 
 /// 表单 detail 的归属破坏形态（只影响 `/api/session/{id}/form/{form_id}`）。
@@ -536,6 +548,11 @@ impl SendService {
             fail_agent_write: AtomicBool::new(false),
             emit_agent_switch_record: AtomicBool::new(false),
             agent_read_hold: StdMutex::new(None),
+            messages_fault: StdMutex::new(None),
+            agents_fault: StdMutex::new(None),
+            inbox_fault: StdMutex::new(None),
+            forms_http_fault: StdMutex::new(None),
+            permissions_http_fault: StdMutex::new(None),
         });
         let app = send_service_router(Arc::clone(&state));
         let task = tokio::spawn(async move {
@@ -765,11 +782,26 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
             get(move || {
                 let state = Arc::clone(&messages_state);
                 async move {
+                    match *state.messages_fault.lock().unwrap() {
+                        Some(ReadFault::Http500) => {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        Some(ReadFault::MalformedJson) => {
+                            return (
+                                StatusCode::OK,
+                                [("content-type", "application/json")],
+                                "{not-json",
+                            )
+                                .into_response();
+                        }
+                        None => {}
+                    }
                     Json(json!({
                         "data": state.messages.lock().unwrap().clone(),
                         // 文档尾页：`cursor: null` = 无下一页（投影 complete=true）。
                         "cursor": null,
                     }))
+                    .into_response()
                 }
             }),
         )
@@ -782,6 +814,20 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                 >| {
                     let state = Arc::clone(&state);
                     async move {
+                        match *state.agents_fault.lock().unwrap() {
+                            Some(ReadFault::Http500) => {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            Some(ReadFault::MalformedJson) => {
+                                return (
+                                    StatusCode::OK,
+                                    [("content-type", "application/json")],
+                                    "{not-json",
+                                )
+                                    .into_response();
+                            }
+                            None => {}
+                        }
                         if query.get("location[directory]") != Some(&state.directory) {
                             return StatusCode::BAD_REQUEST.into_response();
                         }
@@ -915,7 +961,23 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                 let state = Arc::clone(&state);
                 move || {
                     let state = Arc::clone(&state);
-                    async move { Json(json!({ "data": state.inbox.lock().unwrap().clone() })) }
+                    async move {
+                        match *state.inbox_fault.lock().unwrap() {
+                            Some(ReadFault::Http500) => {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            Some(ReadFault::MalformedJson) => {
+                                return (
+                                    StatusCode::OK,
+                                    [("content-type", "application/json")],
+                                    "{not-json",
+                                )
+                                    .into_response();
+                            }
+                            None => {}
+                        }
+                        Json(json!({ "data": state.inbox.lock().unwrap().clone() })).into_response()
+                    }
                 }
             }),
         )
@@ -1058,6 +1120,26 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
 /// 列表不能当作「没有待处理」的证据。这里把三种破坏形态做成可注入的负例。
 /// `kind` 决定读哪张列表的独立故障态——表单/审批互不影响。
 fn pending_reply(state: Arc<SendServiceState>, kind: PendingKind) -> Response {
+    let http_fault = match kind {
+        PendingKind::Forms => *state.forms_http_fault.lock().unwrap(),
+        PendingKind::Permissions => *state.permissions_http_fault.lock().unwrap(),
+    };
+    match http_fault {
+        Some(ReadFault::Http500) => {
+            state.pending_fault_responses.fetch_add(1, Ordering::SeqCst);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Some(ReadFault::MalformedJson) => {
+            state.pending_fault_responses.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                "{not-json",
+            )
+                .into_response();
+        }
+        None => {}
+    }
     // 先各自取值，避免把锁 guard 的借用带出语句；独立故障优先，缺省回落到
     // 兼容旧用例的共享 pending_fault。
     let specific = match kind {
@@ -2418,6 +2500,130 @@ async fn per_op_absent_bridge_keeps_every_remote_write_false() {
         }
     }
     assert_eq!(service.writes(), 0);
+}
+
+fn check_pending_projection(view: &serde_json::Value, expected: bool) {
+    assert_eq!(view["capabilities"]["send"]["allowed"], expected);
+    assert_eq!(view["capabilities"]["answer_group"]["allowed"], false);
+    assert_eq!(view["capabilities"]["permission_once"]["allowed"], true);
+    assert_eq!(view["bindingRequired"], false);
+}
+
+#[tokio::test]
+async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    f.service
+        .seed_assistant_message("msg-t3-ok", "正文仍可读");
+    *f.service.state.inbox.lock().unwrap() = vec![json!({
+        "type": "user",
+        "id": "inb-t3-1",
+        "delivery": "queue",
+        "text": "排队项仍可读",
+    })];
+
+    // 1. messages 500：视图仍 200，不能伪装成 idle，也不能把整份视图丢掉
+    *f.service.state.messages_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    assert_eq!(view["sessionId"].as_str(), Some(sid.as_str()));
+    assert_eq!(view["complete"], false, "messages 500 不得标记 complete=true: {view}");
+    assert_ne!(
+        view["runtimeState"].as_str(),
+        Some("idle"),
+        "messages 500 不得伪装成 idle: {view}"
+    );
+    assert_eq!(
+        view["inbox"].as_array().map(|items| items.len()),
+        Some(1),
+        "messages 500 不得影响 inbox 读取: {view}"
+    );
+    *f.service.state.messages_fault.lock().unwrap() = None;
+
+    // 2. inbox 500：视图仍 200，正文仍可读，不能伪装成已撤回/空队列
+    *f.service.state.inbox_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(body.contains("正文仍可读"), "inbox 500 不得丢弃正文: {view}");
+    assert!(
+        view.get("inboxUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "inbox 500 必须显式标出 inboxUnavailable: {view}"
+    );
+    *f.service.state.inbox_fault.lock().unwrap() = None;
+
+    // 3. forms 500：权限仍可读，formsUnavailable 标出，send 被阻断
+    *f.service.state.forms_http_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(body.contains("正文仍可读"), "forms 500 不得丢弃正文: {view}");
+    assert!(
+        view.get("formsUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "forms 500 必须标出 formsUnavailable: {view}"
+    );
+    assert!(
+        view.get("permissionsUnavailable").is_none()
+            || view["permissionsUnavailable"].is_null(),
+        "forms 500 不得污染 permissionsUnavailable: {view}"
+    );
+    check_pending_projection(&view, false);
+    *f.service.state.forms_http_fault.lock().unwrap() = None;
+
+    // 4. permissions 500：表单仍可读，permissionsUnavailable 标出
+    *f.service.state.permissions_http_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(
+        body.contains("正文仍可读"),
+        "permissions 500 不得丢弃正文: {view}"
+    );
+    assert!(
+        view.get("permissionsUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "permissions 500 必须标出 permissionsUnavailable: {view}"
+    );
+    assert!(
+        view.get("formsUnavailable").is_none() || view["formsUnavailable"].is_null(),
+        "permissions 500 不得污染 formsUnavailable: {view}"
+    );
+    *f.service.state.permissions_http_fault.lock().unwrap() = None;
+
+    // 5. agents 500：视图仍 200，正文仍可读
+    *f.service.state.agents_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(body.contains("正文仍可读"), "agents 500 不得丢弃正文: {view}");
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn per_op_missing_form_submit_contract_keeps_send_and_permission_allowed() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+
+    // 仅移除表单提交契约（/api/session/{sessionID}/form/{formID}/reply），保留其它契约。
+    let mut contract = f.service.contract();
+    if let Some(paths) = contract.get_mut("paths").and_then(Value::as_object_mut) {
+        paths.remove("/api/session/{sessionID}/form/{formID}/reply");
+    }
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    check_pending_projection(&view, true);
+    assert_eq!(
+        view["capabilities"]["answer_group"]["reasonCode"].as_str(),
+        Some("OC_CONTRACT_MISSING")
+    );
+    assert_eq!(
+        view["operationDecisions"]["answer_group"]["compatibility"].as_str(),
+        Some("unsupported")
+    );
+    assert_eq!(f.service.writes(), 0);
 }
 
 async fn start_case_inner(

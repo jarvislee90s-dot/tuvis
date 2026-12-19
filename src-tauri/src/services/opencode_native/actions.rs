@@ -13107,6 +13107,9 @@ mod tests {
             permissions_trusted: false,
             forms_unavailable: None,
             permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
             inbox: Vec::new(),
         }
     }
