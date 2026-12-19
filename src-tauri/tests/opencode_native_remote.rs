@@ -10616,3 +10616,110 @@ async fn per_op_mac_projection_unregistered_preserves_reads_and_blocks_writes() 
     let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
 }
+
+#[tokio::test]
+async fn per_op_mac_revision_stale_capability_rejected_before_probe() {
+    let _serial = serial();
+    let f = build_fixture("per-op-mac-rev-stale").await;
+    let (_, body) = get(&f.app, &format!("/m/api/v1/opencode/view?session_id={SESSION}"), COOKIE).await;
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    assert!(view["capabilityRevision"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/m/api/v1/opencode/actions")
+        .header(header::COOKIE, COOKIE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-opencode-capability-revision", "cap-v1-stale")
+        .body(Body::from(gate_send_body("act_mac_rev_stale", &token, &[])))
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&bytes));
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["reasonCode"], "OC_BINDING_STALE");
+    assert_eq!(f.peer.probe_writes(), 0, "stale revision must not run H02 probe");
+    assert_eq!(f.peer.prompt_writes(), 0, "stale revision must not write upstream");
+}
+
+#[tokio::test]
+async fn per_op_mac_revision_missing_and_duplicate_headers_rejected_before_probe() {
+    let _serial = serial();
+    let f = build_fixture("per-op-mac-rev-hdrs").await;
+    let (_, body) = get(&f.app, &format!("/m/api/v1/opencode/view?session_id={SESSION}"), COOKIE).await;
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let cap = view["capabilityRevision"].as_str().expect("capabilityRevision").to_string();
+
+    // Missing header -> 409 OC_BINDING_STALE
+    let (s_missing, r_missing) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_mac_rev_missing", &token, &[]),
+    )
+    .await;
+    assert_eq!(s_missing, 409, "{r_missing}");
+    let body_missing: serde_json::Value = serde_json::from_str(&r_missing).unwrap();
+    assert_eq!(body_missing["reasonCode"], "OC_BINDING_STALE");
+
+    // Duplicate header -> 400 Bad Request
+    let mut dup = Request::builder()
+        .method("POST")
+        .uri("/m/api/v1/opencode/actions")
+        .header(header::COOKIE, COOKIE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-opencode-capability-revision", &cap)
+        .body(Body::from(gate_send_body("act_mac_rev_dup", &token, &[])))
+        .unwrap();
+    dup.headers_mut().append(
+        axum::http::header::HeaderName::from_static("x-opencode-capability-revision"),
+        axum::http::HeaderValue::from_str(&cap).unwrap(),
+    );
+    let resp = f.app.clone().oneshot(dup).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(f.peer.probe_writes(), 0);
+    assert_eq!(f.peer.prompt_writes(), 0);
+}
+
+#[tokio::test]
+async fn per_op_mac_revision_existing_action_readback_survives_stale_header() {
+    let _serial = serial();
+    let f = build_fixture("per-op-mac-rev-replay").await;
+    let (_, body) = get(&f.app, &format!("/m/api/v1/opencode/view?session_id={SESSION}"), COOKIE).await;
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let cap = view["capabilityRevision"].as_str().expect("capabilityRevision").to_string();
+    let action_id = "act_mac_rev_replay";
+    let payload = gate_send_body(action_id, &token, &[]);
+
+    // Seed an already-submitted action directly via store so we verify readback bypasses new write revision check.
+    let command: multi_agents_manager_lib::services::opencode_native::NativeCommand =
+        serde_json::from_str(&payload).unwrap();
+    let target = f
+        .state
+        .opencode_native
+        .cached_target_for_binding(SESSION, &token)
+        .expect("cached target");
+    let store = f.state.opencode_native.action_store();
+    let _ = store.reserve(
+        DEVICE_ID,
+        &target,
+        &command,
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/m/api/v1/opencode/actions")
+        .header(header::COOKIE, COOKIE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-opencode-capability-revision", "cap-v1-stale-after-submit")
+        .body(Body::from(payload))
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "existing action readback must succeed with stale revision (current={cap})");
+    assert_eq!(f.peer.probe_writes(), 0);
+    assert_eq!(f.peer.prompt_writes(), 0);
+}

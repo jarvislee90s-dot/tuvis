@@ -1707,7 +1707,7 @@ struct HubInner {
     prioritize_pairs: Mutex<HashMap<String, String>>,
     /// 已发布桥的所属代际。桥只发布到创建它的生命周期代际，读取/停机均先核对此值。
     ownership: std::sync::Mutex<OwnershipState>,
-    observed_revisions: Mutex<HashMap<(String, String, String), CachedRevisionSnapshot>>,
+    observed_revisions: Mutex<ObservedRevisionCache>,
     /// 每个 hub 的同代启动闸：BridgeRuntime::start 在闸内串行，后到者复用已发布 runtime。
     bridge_start: tokio::sync::Mutex<()>,
     /// Windows 的真实 HTTP 已绑定代际（0 = 未绑定）。它挂在 hub 上，避免另建全局真相。
@@ -1833,6 +1833,41 @@ pub(crate) struct CachedRevisionSnapshot {
     pub capability_revision: String,
     pub turn_object_revision: Option<String>,
     pub inbox_revisions: BTreeMap<String, String>,
+}
+
+const MAX_OBSERVED_REVISIONS: usize = 256;
+
+#[derive(Default)]
+struct ObservedRevisionCache {
+    order: std::collections::VecDeque<(String, String, String)>,
+    entries: HashMap<(String, String, String), CachedRevisionSnapshot>,
+}
+
+impl ObservedRevisionCache {
+    fn insert(&mut self, key: (String, String, String), snapshot: CachedRevisionSnapshot) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        }
+        while self.entries.len() >= MAX_OBSERVED_REVISIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, snapshot);
+    }
+
+    fn get(&self, key: &(String, String, String)) -> Option<&CachedRevisionSnapshot> {
+        self.entries.get(key)
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
 }
 
 /// 原生只读投影中枢。
@@ -2258,6 +2293,69 @@ impl NativeHub {
                 ),
                 snapshot,
             );
+    }
+
+    /// T4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源与投影事实计算 `capabilityRevision`。
+    #[cfg(not(windows))]
+    pub(crate) fn compute_mac_capability_revision(
+        &self,
+        device_id: &str,
+        view: &PublicNativeView,
+        route_version: Option<i64>,
+    ) -> String {
+        let (listener_generation, service_started_at_ms, explicit, service_version, project_id) = {
+            let state = self.inner.state_lock();
+            let source = state.source.as_ref();
+            let started = source
+                .map(|s| s.descriptor.runtime.started_at_ms)
+                .unwrap_or(0);
+            let explicit = source.is_some_and(|s| s.descriptor.explicit);
+            let version = source
+                .map(|s| s.descriptor.version.clone())
+                .unwrap_or_default();
+            let project_id = state
+                .sessions
+                .get(&view.session_id)
+                .and_then(|entry| entry.snapshot.as_ref())
+                .and_then(|snap| snap.native_project_id.clone())
+                .unwrap_or_default();
+            (state.source_revision, started, explicit, version, project_id)
+        };
+        let window_binding = format!(
+            "{}:{}",
+            if view.desktop_bound {
+                "desktop_bound"
+            } else {
+                "desktop_unbound"
+            },
+            if explicit { "explicit" } else { "managed" }
+        );
+        let contract_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
+        let contract_digest =
+            super::types::revision_digest("oc-mac-contract-v1", &[&contract_json]);
+        let version_digest = if service_version.is_empty() {
+            String::new()
+        } else {
+            super::types::revision_digest("oc-mac-build-v1", &[&service_version])
+        };
+        let input = super::types::CapabilityRevisionInput {
+            platform: "macos",
+            window_binding: &window_binding,
+            device_id,
+            listener_generation,
+            service_id: view.service_id.as_deref().unwrap_or_default(),
+            service_pid: view.service_pid.unwrap_or_default(),
+            service_started_at_ms,
+            service_creation: service_started_at_ms.max(0) as u64,
+            project_id: &project_id,
+            directory: view.directory.as_deref().unwrap_or_default(),
+            route_version,
+            tui_sha256: &version_digest,
+            service_sha256: &version_digest,
+            contract_sha256: &contract_digest,
+            rule_revision: super::types::ADMISSION_RULE_REVISION,
+        };
+        super::types::compute_capability_revision(&input)
     }
 
     /// T4（A04）：读取某设备/会话/绑定令牌最近一次已发布的修订快照。
@@ -3949,7 +4047,7 @@ impl NativeHub {
                     #[cfg(windows)]
                     receipts: HashMap::new(),
                 }),
-                observed_revisions: Mutex::new(HashMap::new()),
+                observed_revisions: Mutex::new(ObservedRevisionCache::default()),
                 bridge_start: tokio::sync::Mutex::new(()),
                 #[cfg(windows)]
                 bridge_listener: std::sync::atomic::AtomicU64::new(0),
@@ -6675,6 +6773,10 @@ impl HubInner {
         // 代际与状态在同一把锁内推进：ensure_pump/commit 看到的
         // epoch 与 source/pump 永远属于同一代，不出现「新代际 + 旧 source」。
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(pump) = state.pump.take() {
             let _ = pump.cancel.send(true);
             if let Some(handle) = pump.handle {

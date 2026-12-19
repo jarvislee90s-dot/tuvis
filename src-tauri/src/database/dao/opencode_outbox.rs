@@ -589,7 +589,6 @@ pub(crate) fn windows_post_write_anchors_current(
 
 /// T4（A04）：队列行冻结的目标/作用域/路由版本/契约摘要/修订号证据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct OutboxFrozenEvidence {
     pub target_json: Option<String>,
     pub scope: Option<String>,
@@ -600,7 +599,6 @@ pub(crate) struct OutboxFrozenEvidence {
 }
 
 /// T4（A04）：写入队列行的冻结证据（仅填空，不覆盖已有冻结记录）。
-#[allow(dead_code)]
 pub(crate) fn set_frozen_evidence_conn(
     conn: &Connection,
     action_id: &str,
@@ -1059,6 +1057,38 @@ fn enqueue_with_window_guards(
     if inserted != 1 {
         return Err(rusqlite::Error::StatementChangedRows(inserted));
     }
+    // T4（A04）：入队时同事务冻结目标/作用域/修订号证据（缺失的字段保持 NULL）。
+    let (target_json, capability_revision, object_revision): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = tx
+        .query_row(
+            "SELECT json_object('serviceId',service_id,'runtimePid',runtime_pid,\
+                    'runtimeStartedAtMs',runtime_started_at_ms,'directory',directory),\
+                    capability_revision, object_revision \
+             FROM opencode_native_actions WHERE action_id=?1",
+            [&command.action_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
+    let route_version: Option<i64> = tx
+        .query_row(
+            "SELECT route_version FROM opencode_native_routes WHERE session_id=?1",
+            [&command.session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let frozen_evidence = OutboxFrozenEvidence {
+        target_json,
+        scope: None,
+        route_version,
+        contract_sha256: None,
+        object_revision,
+        capability_revision,
+    };
+    set_frozen_evidence_conn(tx, &command.action_id, &frozen_evidence)?;
     if !scoped {
         tx.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_native_actions a WHERE a.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [&command.action_id])?;
     }

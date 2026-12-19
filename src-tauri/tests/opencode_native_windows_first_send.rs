@@ -3500,7 +3500,29 @@ fn send_body(session_id: &str, binding: &str, action_id: &str, text: &str) -> St
 }
 
 async fn post_action(f: &FirstSendFixture, body: String) -> (StatusCode, String) {
-    post_action_app(&f.app, body).await
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let sid = parsed["sessionId"].as_str().unwrap_or(&f.session_id);
+    let kind = parsed["operation"]["kind"].as_str().unwrap_or_default();
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, sid).await;
+    let cap = (v_status == StatusCode::OK)
+        .then(|| view["capabilityRevision"].as_str())
+        .flatten();
+    let obj = (v_status == StatusCode::OK)
+        .then(|| match kind {
+            "stop_session" => view["objectRevision"].as_str(),
+            "retract" | "promote_inbox" => {
+                let item_id = parsed["operation"]["itemId"].as_str();
+                view["inbox"].as_array().and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item["id"].as_str() == item_id)
+                        .and_then(|item| item["objectRevision"].as_str())
+                })
+            }
+            _ => None,
+        })
+        .flatten();
+    call(&f.app, req_with_revisions(COOKIE, body, cap, obj, None)).await
 }
 
 async fn post_action_app(app: &Router, body: String) -> (StatusCode, String) {
@@ -4444,16 +4466,7 @@ async fn assert_first_send(case: Case) {
         }
     })
     .to_string();
-    let (status, response) = call(
-        &f.app,
-        opencode_http::req(
-            "POST",
-            "/m/api/v1/opencode/actions",
-            Some(COOKIE),
-            Some(body),
-        ),
-    )
-    .await;
+    let (status, response) = post_action(&f, body).await;
     assert_eq!(
         status,
         StatusCode::OK,

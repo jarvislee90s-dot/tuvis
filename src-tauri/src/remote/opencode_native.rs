@@ -3820,33 +3820,11 @@ pub async fn native_view_with(
             let mut view = view;
             #[cfg(not(windows))]
             {
-                let cap_input = crate::services::opencode_native::types::CapabilityRevisionInput {
-                    platform: "macos",
-                    window_binding: if view.desktop_bound {
-                        "desktop_bound"
-                    } else {
-                        "desktop_unbound"
-                    },
-                    device_id: &ctx.device_id,
-                    listener_generation: 0,
-                    service_id: view.service_id.as_deref().unwrap_or_default(),
-                    service_pid: view.service_pid.unwrap_or_default(),
-                    service_started_at_ms: 0,
-                    service_creation: 0,
-                    project_id: "",
-                    directory: view.directory.as_deref().unwrap_or_default(),
-                    route_version: claim.route_version,
-                    tui_sha256: "",
-                    service_sha256: "",
-                    contract_sha256: "",
-                    rule_revision:
-                        crate::services::opencode_native::types::ADMISSION_RULE_REVISION,
-                };
-                view.capability_revision = Some(
-                    crate::services::opencode_native::types::compute_capability_revision(
-                        &cap_input,
-                    ),
-                );
+                view.capability_revision = Some(st.opencode_native.compute_mac_capability_revision(
+                    &ctx.device_id,
+                    &view,
+                    claim.route_version,
+                ));
                 st.opencode_native
                     .record_observed_revisions(&ctx.device_id, &view);
             }
@@ -4311,25 +4289,23 @@ pub async fn native_action_execute(
         Err(resp) => return resp,
     };
     let remote_enabled = crate::services::opencode_native::policy::remote_enabled(&st.store);
-    // 两个平台关闭后都保留原属主动作回读；不把已有动作误报为未发送。
-    if cfg!(windows) || !remote_enabled {
-        match st
-            .opencode_native
-            .existing_command_outcome(&device_id, &command)
-        {
-            Ok(Some(view)) => {
-                // B-0：附件墓碑的同 ID 重试仍按确定拒绝回执（不退成 200 ActionView）。
-                if let Some(response) = attachment_refused_tombstone_response(&view) {
-                    return response;
-                }
-                return action_response(view);
+    // 两个平台均先回读原属主已有动作，再校验新写修订号；避免已提交重试被陈旧修订号挡回。
+    match st
+        .opencode_native
+        .existing_command_outcome(&device_id, &command)
+    {
+        Ok(Some(view)) => {
+            // B-0：附件墓碑的同 ID 重试仍按确定拒绝回执（不退成 200 ActionView）。
+            if let Some(response) = attachment_refused_tombstone_response(&view) {
+                return response;
             }
-            Ok(None) => {}
-            Err(error)
-                if error.code
-                    == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {}
-            Err(error) => return native_error_response(&error),
+            return action_response(view);
         }
+        Ok(None) => {}
+        Err(error)
+            if error.code
+                == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {}
+        Err(error) => return native_error_response(&error),
     }
     use crate::services::opencode_native::types::NativeOperation;
     let local_only = match &command.operation {
@@ -4435,14 +4411,16 @@ pub async fn native_action_execute(
             .await
         {
             Ok(view) => {
-                let _ = st.store.with(|conn| {
+                if let Err(err) = st.store.with(|conn| {
                     crate::database::dao::opencode_actions::record_revisions_conn(
                         conn,
                         &action_id,
                         observed_revisions.capability_revision.as_deref(),
                         observed_revisions.object_revision.as_deref(),
                     )
-                });
+                }) {
+                    log::warn!("opencode action revision persistence failed: {err}");
+                }
                 json_no_store(
                     StatusCode::OK,
                     serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
@@ -4549,10 +4527,22 @@ pub async fn native_action_execute(
             .execute_pinned(&actor, &ctx.session, command, ctx.expected_target.as_ref())
             .await
         {
-            Ok(view) => json_no_store(
-                StatusCode::OK,
-                serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
-            ),
+            Ok(view) => {
+                if let Err(err) = st.store.with(|conn| {
+                    crate::database::dao::opencode_actions::record_revisions_conn(
+                        conn,
+                        &action_id,
+                        observed_revisions.capability_revision.as_deref(),
+                        observed_revisions.object_revision.as_deref(),
+                    )
+                }) {
+                    log::warn!("opencode action revision persistence failed: {err}");
+                }
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
             Err(err) => {
                 attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &err)
                     .unwrap_or_else(|| native_error_response(&err))
