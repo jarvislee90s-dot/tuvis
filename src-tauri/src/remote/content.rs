@@ -3632,10 +3632,301 @@ fn read_codex_rollout_with(
             pg = projected;
         }
     }
+    if !metadata_only && pg.pending_cards.is_empty() {
+        pg.pending_cards = scan_pending_cards_from_lines(lines.iter().map(String::as_str));
+    }
     // 会话产物批（2026-10-13）：cwd 作相对路径产物的解析基准。这里会**再读一次**
     // rollout 首行（rollout_session_id 已读过一次）——每请求 1 次、微秒级，代价可忽略
     pg.cwd = rollout_session_cwd(&f);
     Ok((pg, metadata_only))
+}
+
+/// 从 rollout 尾部 JSONL 文本只读提取待决卡片（复用 `codex_parser` 口径）。
+/// 供 `read_codex_rollout_with`（常驻编译）与 `codex_native_queue_identity::bound` 共用。
+pub(crate) fn scan_pending_cards_from_tail(tail: &str) -> Vec<PendingCardSnapshot> {
+    scan_pending_cards_from_lines(tail.lines())
+}
+
+fn scan_pending_cards_from_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Vec<PendingCardSnapshot> {
+    use crate::monitor::app_status::unpaired_user_input_call_ids;
+    use crate::monitor::codex_parser::{
+        arguments_have_questions_shape, CODEX_TURN_ABORTED_MARKER, USER_INPUT_TOOL_NAMES,
+    };
+
+    struct CallRecord {
+        call_id: String,
+        prompt: String,
+        options: Vec<PendingCardOption>,
+        allows_free_input: bool,
+    }
+
+    let upsert_approval = |list: &mut Vec<PendingCardSnapshot>, card: PendingCardSnapshot| {
+        if let Some(existing) = list.iter_mut().find(|c| c.id == card.id) {
+            *existing = card;
+        } else {
+            list.push(card);
+        }
+    };
+
+    let mut calls: Vec<CallRecord> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut pending_plan: Option<PendingCardSnapshot> = None;
+    let mut pending_approvals: Vec<PendingCardSnapshot> = Vec::new();
+    let mut turn_idx: u64 = 0;
+
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let entry_type = entry
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let Some(payload) = entry.get("payload") else {
+            continue;
+        };
+        let payload_type = payload
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        match entry_type {
+            "event_msg" => match payload_type {
+                "task_started" => {
+                    turn_idx += 1;
+                    pending_plan = None;
+                    pending_approvals.clear();
+                }
+                "task_complete" | "turn_aborted" => {
+                    calls.clear();
+                    outputs.clear();
+                    pending_plan = None;
+                    pending_approvals.clear();
+                }
+                "exec_approval_request" | "request_approval" | "apply_patch_approval_request" => {
+                    let id = payload
+                        .get("call_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("approval-pending")
+                        .to_string();
+                    let prompt = payload
+                        .get("command")
+                        .or_else(|| payload.get("reason"))
+                        .or_else(|| payload.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Command approval requested")
+                        .to_string();
+                    upsert_approval(
+                        &mut pending_approvals,
+                        PendingCardSnapshot {
+                            id,
+                            source: "rollout_readonly".to_string(),
+                            kind: PendingCardKind::ApprovalNotice,
+                            prompt,
+                            options: Vec::new(),
+                            allows_free_input: false,
+                        },
+                    );
+                }
+                _ => {}
+            },
+            "response_item" => match payload_type {
+                "function_call" => {
+                    let name = payload
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let args_str = payload
+                        .get("arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if matches!(name, "exec_command" | "shell_command") {
+                        let Ok(args) = serde_json::from_str::<serde_json::Value>(args_str) else {
+                            continue;
+                        };
+                        if args.get("sandbox_permissions").and_then(|v| v.as_str())
+                            == Some("require_escalated")
+                        {
+                            let Some(call_id) = payload.get("call_id").and_then(|v| v.as_str())
+                            else {
+                                continue;
+                            };
+                            let cmd = args
+                                .get("cmd")
+                                .or_else(|| args.get("command"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Command approval requested");
+                            let justification = args
+                                .get("justification")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let prompt = match justification {
+                                Some(j) => format!("{cmd}\n{j}"),
+                                None => cmd.to_string(),
+                            };
+                            upsert_approval(
+                                &mut pending_approvals,
+                                PendingCardSnapshot {
+                                    id: call_id.to_string(),
+                                    source: "rollout_readonly".to_string(),
+                                    kind: PendingCardKind::ApprovalNotice,
+                                    prompt,
+                                    options: Vec::new(),
+                                    allows_free_input: false,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    let by_name = USER_INPUT_TOOL_NAMES.contains(&name);
+                    let by_shape = arguments_have_questions_shape(args_str);
+                    if !(by_name || by_shape) {
+                        continue;
+                    }
+                    let Some(call_id) = payload.get("call_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let (prompt, options, allows_free_input) = parse_question_card_fields(args_str);
+                    calls.push(CallRecord {
+                        call_id: call_id.to_string(),
+                        prompt,
+                        options,
+                        allows_free_input,
+                    });
+                }
+                "function_call_output" => {
+                    if let Some(call_id) = payload.get("call_id").and_then(|v| v.as_str()) {
+                        outputs.push(call_id.to_string());
+                        pending_approvals.retain(|card| card.id != call_id);
+                    }
+                }
+                "message" => {
+                    let role = payload
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let text = extract_response_message_text(payload);
+                    if role == "user" {
+                        if text.starts_with(CODEX_TURN_ABORTED_MARKER) {
+                            calls.clear();
+                            outputs.clear();
+                            pending_plan = None;
+                            pending_approvals.clear();
+                        } else if !text.trim().is_empty() {
+                            pending_plan = None;
+                        }
+                    } else if role == "assistant" {
+                        if let Some((_preamble, plan)) = split_proposed_plan(&text) {
+                            pending_plan = Some(PendingCardSnapshot {
+                                id: format!("plan-{}", turn_idx),
+                                source: "rollout_readonly".to_string(),
+                                kind: PendingCardKind::Plan,
+                                prompt: plan,
+                                options: Vec::new(),
+                                allows_free_input: true,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let unpaired: std::collections::HashSet<String> = {
+        let call_refs: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
+        let output_refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        unpaired_user_input_call_ids(&call_refs, &output_refs)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    for call in calls {
+        if unpaired.contains(&call.call_id) {
+            out.push(PendingCardSnapshot {
+                id: call.call_id,
+                source: "rollout_readonly".to_string(),
+                kind: PendingCardKind::Question,
+                prompt: call.prompt,
+                options: call.options,
+                allows_free_input: call.allows_free_input,
+            });
+        }
+    }
+    out.extend(pending_approvals);
+    if let Some(plan) = pending_plan {
+        out.push(plan);
+    }
+    out
+}
+
+fn parse_question_card_fields(args_str: &str) -> (String, Vec<PendingCardOption>, bool) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_str) else {
+        return (String::new(), Vec::new(), true);
+    };
+    let Some(first) = v
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return (String::new(), Vec::new(), true);
+    };
+    let prompt = first
+        .get("question")
+        .and_then(|q| q.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let options = first
+        .get("options")
+        .and_then(|o| o.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let label = item.get("label")?.as_str()?.to_string();
+                    let description = item
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .map(String::from);
+                    Some(PendingCardOption { label, description })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let allows_free_input = first
+        .get("allowFreeInput")
+        .or_else(|| first.get("allow_free_input"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    (prompt, options, allows_free_input)
+}
+
+fn extract_response_message_text(payload: &serde_json::Value) -> String {
+    let Some(content) = payload.get("content") else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    String::new()
 }
 
 /// Codex 用户图片附件第二抽取源（#69）：rollout `event_msg` 行的 local_images
