@@ -7268,10 +7268,12 @@ pub async fn interrupt_turn(
                 && status.evidence
                     != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
         });
-    if crate::remote::codex_stop_escape::should_route_narrow_ui_stop(
-        is_codex_app,
-        ipc_interrupt_capable,
-    ) {
+    if cfg!(target_os = "macos")
+        && crate::remote::codex_stop_escape::should_route_narrow_ui_stop(
+            is_codex_app,
+            ipc_interrupt_capable,
+        )
+    {
         return narrow_ui_stop_turn(&st, &key, &session, &device_id, &device_name).await;
     }
     match stop_current_turn(
@@ -7288,7 +7290,8 @@ pub async fn interrupt_turn(
     {
         // 前置失败（阀值缺失 409 / 能力门 503 / 暂停写失败 500）：零帧，响应已就绪
         Err(ready) => {
-            if ready.status() == StatusCode::SERVICE_UNAVAILABLE
+            if cfg!(target_os = "macos")
+                && ready.status() == StatusCode::SERVICE_UNAVAILABLE
                 && session.agent_type == crate::session::AgentType::Codex
                 && session.form == crate::session::ProcessForm::App
             {
@@ -7434,6 +7437,7 @@ pub async fn interrupt_turn(
 /// 任务 11-C：当 `desktop_ipc` 不可用时，为 Codex App 执行极窄 UI Stop 终止回合。
 /// 严格顺序：前置持久化 `interrupt_pending` 暂停令牌 → 单次调用 Stop →
 /// 点击前失败撤回令牌 / 已点击则有界 7s 轮询磁盘核验 `<turn_aborted>` + `Idle`。
+#[allow(dead_code)]
 async fn narrow_ui_stop_turn(
     st: &Arc<RemoteState>,
     key: &ThreadKey,
