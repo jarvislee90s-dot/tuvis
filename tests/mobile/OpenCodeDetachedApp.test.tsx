@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import { currentPairingEpoch } from "@/mobile/pairing-epoch";
 import i18n from "@/i18n";
@@ -64,6 +64,9 @@ async function restoreInHistory() {
   const reads = vi.fn();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.includes("/m/api/v1/pair/status")) {
+      return Response.json({ paired: true, approved: true, hostId: "fixture-host" });
+    }
     if (url.includes("/sessions-archived")) {
       reads();
       return Response.json({
@@ -122,6 +125,17 @@ vi.mock("@/mobile/SessionDetail", async () => {
   return { default: MockDetail };
 });
 
+beforeEach(() => {
+  controls.board = {} as BoardControls;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/m/api/v1/pair/status")) {
+      return Response.json({ paired: true, approved: true, hostId: "fixture-host" });
+    }
+    return Response.json({});
+  });
+});
+
 afterEach(() => {
   cleanup();
   controls.mounts = 0;
@@ -129,8 +143,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态", () => {
+it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态", async () => {
   render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
   act(() => {
     controls.board.onPaired();
     controls.board.onHostIdentity("fixture-host");
@@ -164,8 +179,9 @@ it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态"
 });
 
 describe("App 扫描行 → 原生行升级", () => {
-  it("同 PID 同进程代际的扫描行升级为原生行并清除脱离态", () => {
+  it("同 PID 同进程代际的扫描行升级为原生行并清除脱离态", async () => {
     render(<App />);
+    await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
     const scan = {
       id: "same-generation",
       agentType: "opencode",
@@ -191,8 +207,9 @@ describe("App 扫描行 → 原生行升级", () => {
     expect(controls.detail.windowDetached).toBe(false);
   });
 
-  it("同 PID 不同进程代际的扫描行不被新原生行自动升级", () => {
+  it("同 PID 不同进程代际的扫描行不被新原生行自动升级", async () => {
     render(<App />);
+    await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
     const scan = {
       id: "new-generation",
       agentType: "opencode",
@@ -222,6 +239,7 @@ describe("App 扫描行 → 原生行升级", () => {
 
 it("历史工作区不自动跳转，退出后可显式打开已有缓存中的精确窗口", async () => {
   render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
   const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
   const target = { ...other, windowIdentity: "target", pid: 3 };
   act(() => {
@@ -240,6 +258,7 @@ it("历史工作区不自动跳转，退出后可显式打开已有缓存中的�
 
 it("历史工作区刷新同 SID 多窗时不抢导航，退出后仅进入指定窗口", async () => {
   render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
   const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
   const target = { ...other, windowIdentity: "target", pid: 3 };
   act(() => {
@@ -262,6 +281,7 @@ it("历史工作区刷新同 SID 多窗时不抢导航，退出后仅进入指�
 
 it("目标窗口尚未出现时不进入同 SID 的兄弟窗口", async () => {
   render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
   const other = { id: "same", agentType: "opencode", windowIdentity: "other", pid: 2 };
   const target = { ...other, windowIdentity: "target", pid: 3 };
   act(() => {
@@ -280,8 +300,9 @@ it("目标窗口尚未出现时不进入同 SID 的兄弟窗口", async () => {
   expect(controls.detail.session).toEqual(target);
 });
 
-it("保留脱离窗口的详情，仅在显式重选且精确窗口出现后切换", () => {
+it("保留脱离窗口的详情，仅在显式重选且精确窗口出现后切换", async () => {
   render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
   const old = { id: "same", agentType: "opencode", windowIdentity: "old", pid: 1 };
   const other = { ...old, windowIdentity: "other", pid: 2 };
   const target = { ...old, windowIdentity: "new", pid: 3 };

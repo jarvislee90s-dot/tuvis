@@ -626,10 +626,17 @@ describe("FilePreview 定位最近引用（Task 7）", () => {
   it("P1-UPLOAD：stagedAttachmentId 走受控 /session-attachment/preview 而不调用通用 /file", async () => {
     const fetchSpy = vi.fn(
       async () =>
-        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        })
+        new Response(
+          new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89,
+          ]),
+          {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          }
+        )
     );
     vi.stubGlobal("fetch", fetchSpy);
     const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);

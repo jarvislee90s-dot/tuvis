@@ -258,7 +258,8 @@ describe("同 Cookie 恢复批准不清手机草稿", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (init?.method && init.method !== "GET") writes.push(`${init.method} ${url}`);
+        if (init?.method && init.method !== "GET" && !url.endsWith("/session-stop/preview"))
+          writes.push(`${init.method} ${url}`);
         if (url === "/m/api/v1/pair/status") {
           statusCalls += 1;
           // mode=pending：第 2 拍 403 触发的状态查询与等待页首拍都返回待批准，
@@ -305,7 +306,12 @@ describe("同 Cookie 恢复批准不清手机草稿", () => {
         }
         if (url.includes("/m/api/v1/host")) {
           return Response.json({
-            host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+            host: {
+              hostId: "board-test-host",
+              name: "JARVIS-Mac",
+              platform: "macos",
+              version: "0.4.1",
+            },
             enabledTools: ["claude"],
             installedTools: ["claude"],
           });
@@ -334,6 +340,7 @@ describe("同 Cookie 恢复批准不清手机草稿", () => {
   };
 
   const enterDetailWithDraft = async (text: string) => {
+    await flush();
     await flush();
     await flush();
     expect(screen.getByText("demo-proj")).toBeTruthy();

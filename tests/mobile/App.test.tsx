@@ -49,11 +49,17 @@ function installSse(snapshot: SessionsResponse) {
 describe("刷新恢复待本机批准", () => {
   it.each([404, 405, 403])("旧后端状态端点返回 %s 时回落看板探测", async (status) => {
     installSse(okSessions(2));
-    const fetchMock = vi.fn(async (url: string) =>
-      url === "/m/api/v1/pair/status"
-        ? new Response(null, { status })
-        : Response.json(okSessions(2))
-    );
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/m/api/v1/pair/status") return new Response(null, { status });
+      if (url.includes("/m/api/v1/host")) {
+        return Response.json({
+          host: { hostId: "host-a", name: "Mac", platform: "macos", version: "0.7.1" },
+          enabledTools: [],
+          installedTools: [],
+        });
+      }
+      return Response.json(okSessions(2));
+    });
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
     expect(await screen.findByText("2 个会话")).toBeTruthy();
@@ -63,11 +69,19 @@ describe("刷新恢复待本机批准", () => {
 
   it("刷新时已批准直接进入看板", async () => {
     installSse(okSessions(2));
-    const fetchMock = vi.fn(async (url: string) =>
-      url === "/m/api/v1/pair/status"
-        ? Response.json({ paired: true, approved: true, hostId: "local" })
-        : Response.json(okSessions(2))
-    );
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/m/api/v1/pair/status") {
+        return Response.json({ paired: true, approved: true, hostId: "local" });
+      }
+      if (url.includes("/m/api/v1/host")) {
+        return Response.json({
+          host: { hostId: "host-a", name: "Mac", platform: "macos", version: "0.7.1" },
+          enabledTools: [],
+          installedTools: [],
+        });
+      }
+      return Response.json(okSessions(2));
+    });
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
     expect(await screen.findByText("2 个会话")).toBeTruthy();
@@ -127,6 +141,13 @@ describe("App 配对状态机：旧 /pair/status 迟到失效响应", () => {
         return sessionCalls === 1
           ? Response.json(okSessions(2))
           : new Response(null, { status: 403 });
+      }
+      if (url.includes("/m/api/v1/host")) {
+        return Response.json({
+          host: { hostId: "host-a", name: "Mac", platform: "macos", version: "0.7.1" },
+          enabledTools: [],
+          installedTools: [],
+        });
       }
       return Response.json(okSessions(2));
     });
@@ -213,6 +234,9 @@ describe("App 配对状态机：探测成功 → 配对页卸载（已配对设�
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url === "/m/api/v1/pair/status") {
+          return Response.json({ paired: true, approved: true, hostId: "host-a" });
+        }
         if (url === "/m/api/v1/host") {
           hostCalls += 1;
           const hostId = hostCalls === 1 ? "host-a" : "host-b";

@@ -122,6 +122,7 @@ describe("C04 身份退化与换主机", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/m/api/v1/pair/status")) return new Response("{}", { status: 404 });
         if (url.endsWith("/host")) {
           hostCalls += 1;
           if (hostCalls === 1) return host();
@@ -482,6 +483,7 @@ describe("C04 首帧身份同步竞态", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/m/api/v1/pair/status")) return new Response("{}", { status: 404 });
         if (url.endsWith("/host")) {
           hostCalls += 1;
           if (hostCalls === 1) return host();

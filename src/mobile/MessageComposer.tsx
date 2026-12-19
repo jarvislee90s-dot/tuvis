@@ -2919,6 +2919,7 @@ export default function MessageComposer({
   const sendInfoSequenceRef = useRef(0);
   const sendInfoAppliedRef = useRef(0);
   const sendInfoInvalidEpochRef = useRef<number | null>(null);
+  const [sendInfoInvalidEpoch, setSendInfoInvalidEpoch] = useState<number | null>(null);
   const sendInfoLifecycleRef = useRef(0);
   useLayoutEffect(() => {
     const lifecycle = ++sendInfoLifecycleRef.current;
@@ -2965,6 +2966,7 @@ export default function MessageComposer({
           return;
         if (info === null) {
           sendInfoInvalidEpochRef.current = pairingEpoch;
+          setSendInfoInvalidEpoch(pairingEpoch);
           setSendInfo(null);
           onSendInfo?.(null);
           setInfoReady(false);
@@ -2983,6 +2985,7 @@ export default function MessageComposer({
           JSON.stringify([
             session.id,
             session.agentType ?? null,
+            session.form ?? null,
             session.dshInstanceId,
             session.windowIdentity,
           ])
@@ -3061,6 +3064,7 @@ export default function MessageComposer({
           return;
         if (info === null) {
           sendInfoInvalidEpochRef.current = pairingEpoch;
+          setSendInfoInvalidEpoch(pairingEpoch);
           setInfoReady(false);
           setSendInfo(null);
           onSendInfo?.(null);
@@ -3079,6 +3083,7 @@ export default function MessageComposer({
           JSON.stringify([
             session.id,
             session.agentType ?? null,
+            session.form ?? null,
             session.dshInstanceId,
             session.windowIdentity,
           ])
@@ -3930,6 +3935,7 @@ export default function MessageComposer({
         // - `none` → 原 `sessionSend` 路径（零回归）。
         //
         // 拦截时输入框内容**保留**（与 failed 态同口径：用户可复制到卡片输入框或终端）。
+        const myTargetGeneration = targetGenerationRef.current;
         const presence = await probeCardPresence();
         // R7（F6 前端半边）：前探也是异步边界——恢复后先核**发送归属**（代际），
         // 再写 cardPresence 或分流。A 前探挂起、B 先开始后 A 迟到返回（真实可达：
@@ -3939,7 +3945,8 @@ export default function MessageComposer({
         // 既有 F6 语义（f6_probe：探测晚到 → 发送照发 → 迟到回执不覆盖面板），
         // 本发预算的写状态闸在下游回执点（myExpired）。
         // F05 修复轮 1：换配对同样作废——探测返回后绝不向 B 发写请求。
-        if (staleEpoch() || stalePairing()) return;
+        if (staleEpoch() || stalePairing() || targetGenerationRef.current !== myTargetGeneration)
+          return;
         setCardPresence(presence);
         if (presence === "approve") {
           if (!settleOwned("not_sent")) return;
@@ -5746,7 +5753,11 @@ export default function MessageComposer({
           />
         </>
       );
-    if (!allowLocalDraft && session.agentType !== "codex") {
+    if (
+      (!allowLocalDraft && session.agentType !== "codex") ||
+      sendInfoInvalidEpoch === currentPairingEpoch() ||
+      Boolean(sendOutcome?.terminal)
+    ) {
       if (!sendOutcome?.terminal || !isPairingEpochCurrent(sendOutcome.pairingEpoch))
         return dshReceiptCards.length ? dshReceiptCards : null;
       return (

@@ -137,6 +137,13 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
       ) {
         counters.detailReads += 1;
       }
+      if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+        return options.getSessionsStatus() === "forbidden"
+          ? new Response(JSON.stringify({ error: "pairing_invalid" }), { status: 401 })
+          : new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-a" }), {
+              status: 200,
+            });
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) return options.getHost();
       if (url.pathname.endsWith("/m/api/v1/sessions")) {
         counters.sessionsReads += 1;
@@ -420,6 +427,11 @@ describe("C04：已确认主机的非空快照隔离", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/m/api/v1/pair/status")) {
+          return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-a" }), {
+            status: 200,
+          });
+        }
         if (path.endsWith("/m/api/v1/host")) return hostResponse("host-a");
         if (path.endsWith("/m/api/v1/sessions")) {
           reads += 1;
@@ -431,6 +443,14 @@ describe("C04：已确认主机的非空快照隔离", () => {
     render(<App />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(screen.getByText("host-a")).toBeTruthy();
     expect(screen.getByText("A 快照")).toBeTruthy();
@@ -1428,6 +1448,11 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), "http://localhost");
+        if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+          return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-a" }), {
+            status: 200,
+          });
+        }
         if (url.pathname.endsWith("/m/api/v1/host")) {
           hostCalls += 1;
           // 第 1 次给 A；第 2 次（身份门触发的复核）挂起，模拟 B 的 host 身份晚到；
@@ -1445,7 +1470,18 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     try {
       render(<App />);
       await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      });
+      await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
         await Promise.resolve();
       });
 
