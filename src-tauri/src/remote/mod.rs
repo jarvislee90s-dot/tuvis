@@ -6,10 +6,230 @@ pub mod appearance;
 #[cfg(test)]
 pub mod attachment_fixtures;
 pub mod attachments;
+pub mod candidate_read_scope;
 pub mod codex_adapt;
+// Windows Codex App 纯文本新动作路由策略（M2 dev 原生优先）：纯判定，不读 SQLite、
+// 不启动 reader、不找 PID。GET/POST 共用同一判定，避免两处各写一套排序。
+pub mod codex_app_text_route;
+// Windows Codex App 纯文本路由的**唯一生产编排入口**：把纯策略的
+// `Need(FactRequest)` 循环接到真实设置/批准/宿主/R6/IPC 事实上，GET 与 POST
+// 共用（见模块文档「票据取舍」与「取证缺口」）。
+#[cfg(windows)]
+pub mod codex_app_text_orchestrator;
+#[cfg(target_os = "macos")]
+pub mod codex_ax_send;
+// Windows UIA 纯文本候选（默认关闭，TUVIS_CODEX_UIA_SEND=1 且调试构建才参与选路）：
+// 与 macOS AX 共用账本语义但独立 route（desktop_uia），不伪装成 DesktopAx
 pub mod codex_evidence;
 pub mod codex_ipc;
 pub mod codex_question_skip;
+pub mod codex_stop_escape;
+// ============================================================
+// Windows 官方 Codex App 原生队列**整族**的唯一编译谓词。
+//
+// 为什么整族同门：这一族（`codex_native_queue` / `_identity` / `_delivery` /
+// `_reader`）内部互相引用，且读者模块的 DTO、trait 是另外三者的输入类型。
+// 只要三者中任一被无条件编入而读者缺席，就会得到「cannot find
+// `codex_native_queue_reader`」——普通 Windows debug/release 因此无法构建。
+//
+// 语义上也必须整族同门：M2 的 `ProvenAbsent`（「本构建没有原生发送器」）
+// 要求它是**可证明的编译事实**，而不是运行态探测。普通构建里若还编着原生
+// 发送器代码，`ProvenAbsent` 就不成立。因此：
+// * 普通 Windows debug、全部 Windows release、非 Windows：**整族不编入**；
+// * `cfg(test)`（lib 单测）照旧编入，T1/T2 用例不受影响；
+// * 四个显式 feature 各自的含义见 `Cargo.toml` 与
+//   `docs/engineering/decisions/2026-12-09-codex-native-task4-5-dev-routing-design.md` §2。
+//
+// 引用这一族的**任何一个调用点都必须使用同一谓词**；散布的 `#[cfg(windows)]`
+// 会在普通构建里留下悬空引用（这是 2026-12-09 实测的 75 个编译错误的根因）。
+// ============================================================
+/// 原生队列动作票据 TTL（毫秒）；供跨平台与非候选构建统一引用。
+pub const NATIVE_QUEUE_TICKET_TTL_MS: i64 = 120_000;
+
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue;
+
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue_delivery;
+
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue_identity;
+// R6-0：原生队列隔离读者（宿主 + 协议 v1 + 父端监督器）。
+// 生产候选宿主复用 `tuvis` 自执行，测试构建用 `native-queue-reader-tests`。
+
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue_reader;
+// 测试读者特性只允许 debug 构建；release 下即使模块被 cfg 排除也必须拒编。
+// 文案用英文（编译期诊断非上屏文案；与仓库既有四处英文 compile_error 同型，且不误触
+// `scripts/check-error-codes.mjs` 的裸中文错误串棘轮）。
+#[cfg(all(
+    feature = "native-queue-reader-tests",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("native-queue-reader-tests is only allowed in Windows/macOS debug test builds");
+// ============================================================
+// M2 · Windows Codex App dev 文本路由的**编译期**能力边界门
+//
+// 设计依据：`docs/engineering/decisions/2026-12-09-codex-native-task4-5-dev-routing-design.md`
+// §2「什么是正向未装配」——三道边界（`windows-codex-dev-policy` /
+// `windows-codex-dev-scope` / `windows-codex-native-dev`）用 Cargo feature 表达，
+// 依赖关系由 `Cargo.toml` 的 `depends_on` 表达（scope ⊃ policy，native-dev ⊃ scope）。
+//
+// **编译门（Windows debug only）**：三者都只在 Windows debug 允许；release 显式
+// `compile_error!` 拒绝——与 `native-queue-reader-tests`（本文件 :42-43）、
+// `candidate_guard.rs:26-27` 的既有形态同型。
+//
+// **文案用英文**：编译期诊断不是上屏文案（用户看不到 rustc 的这条），而
+// `scripts/check-error-codes.mjs` 的「裸中文错误串棘轮」只针对**上屏**错误串——
+// 英文写法与仓库既有四处英文 compile_error（`codex_control/mod.rs`、
+// `dsh_control/mod.rs`、`opencode_native/mod.rs`、`zcode_control/mod.rs`）同型，
+// 且不会误触那条棘轮。
+//
+// **为什么必须编译期**：普通构建未编 feature、`candidate_enabled()==false`、
+// reader 找不到/超时/崩溃、资料不可证、CLI 探测失败——**任何一项单独出现都不能**
+// 生成 `ProvenAbsent`。「本构建没有原生发送器」必须是可证明的事实，而不是「没跑起来」。
+// ============================================================
+#[cfg(all(
+    feature = "codex-native-queue-core",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("codex-native-queue-core is only allowed in Windows/macOS debug builds");
+#[cfg(all(
+    feature = "codex-ordinary-native-dev",
+    not(all(any(windows, target_os = "macos"), debug_assertions))
+))]
+compile_error!("codex-ordinary-native-dev is only allowed in Windows/macOS debug builds");
+#[cfg(all(
+    feature = "windows-codex-dev-policy",
+    not(all(windows, debug_assertions))
+))]
+compile_error!("windows-codex-dev-policy is only allowed in Windows debug builds");
+#[cfg(all(
+    feature = "windows-codex-dev-scope",
+    not(all(windows, debug_assertions))
+))]
+compile_error!("windows-codex-dev-scope is only allowed in Windows debug builds");
+#[cfg(all(
+    feature = "windows-codex-native-dev",
+    not(all(windows, debug_assertions))
+))]
+compile_error!("windows-codex-native-dev is only allowed in Windows debug builds");
+#[cfg(all(
+    feature = "windows-codex-native-core",
+    not(all(windows, debug_assertions))
+))]
+compile_error!("windows-codex-native-core is only allowed in Windows debug builds");
+#[cfg(all(
+    feature = "windows-codex-ordinary-native-dev",
+    not(all(windows, debug_assertions))
+))]
+compile_error!("windows-codex-ordinary-native-dev is only allowed in Windows debug builds");
+#[cfg(all(windows, feature = "native-queue-e2e", not(test)))]
+pub mod native_queue_e2e_host;
+
+/// **编译期能力边界的三个只读标志**（M2 dev 文本路由）。
+///
+/// 这三个值是**编译事实**，不是运行态探测：
+/// - `DEV_POLICY`：本构建编入了 `windows-codex-dev-policy`（普通 Windows dev 显示
+///   偏好并关闭该文本新写路径）；
+/// - `DEV_SCOPE`：本构建编入了 `windows-codex-dev-scope`（含正式读者及独立 scope）；
+/// - `NATIVE_DEV`：本构建编入了 `windows-codex-native-dev`（含原生发送执行器）。
+///
+/// **它们单独都不足以生成 `ProvenAbsent`**：`ProvenAbsent` 还要求专用守卫已完成、
+/// 正式 reader/A 已建立、启动目标是核准的无原生发送器构建、运行态候选开关已启用、
+/// 正式资料可证、同包 CLI 探测成功（见
+/// `codex_app_text_route::AbsentProofEvidence::all_satisfied`）。
+/// 普通构建未编 feature、`candidate_enabled()==false`、reader 失败、资料不可证、
+/// CLI 探测失败——都**不能**单独生成它。
+///
+/// `cfg!(feature = ...)` 是编译期常量，release 分支已被本文件的 `compile_error!`
+/// 拒绝（非 Windows debug 编入这三个 feature 直接编译失败）。
+pub const WINDOWS_CODEX_DEV_POLICY_COMPILED: bool = cfg!(feature = "windows-codex-dev-policy");
+/// 编译时 `windows-codex-dev-scope` 是否为真（独立 scope + 正式读者的能力边界）。
+pub const WINDOWS_CODEX_DEV_SCOPE_COMPILED: bool = cfg!(feature = "windows-codex-dev-scope");
+/// 编译时 `windows-codex-native-dev` 是否为真（原生发送执行器已编入）。
+pub const WINDOWS_CODEX_NATIVE_DEV_COMPILED: bool = cfg!(feature = "windows-codex-native-dev");
+/// 编译时共用原生执行内核是否编入（专用与普通 dev 共用，**不**构成正向装配证明）。
+///
+/// 2026-12-10 拆分：`windows-codex-native-core` / `windows-codex-ordinary-native-dev`
+/// 都让内核进入二进制，但两者都不建立 M1 全局运行态、也不装配专用 `ScopedDev`
+/// 路由门。`ProvenAbsent` 的严格条件（scope 真 + native-dev 假 + 启动目标核准 +
+/// 正式 reader/A 已建立）保持不变；「scope 真、native-dev 假」但编入 core 的构建
+/// 必须按 `Unavailable` 处理，不得判正向未装配。
+pub const WINDOWS_CODEX_NATIVE_CORE_COMPILED: bool = cfg!(any(
+    feature = "windows-codex-native-core",
+    feature = "windows-codex-ordinary-native-dev",
+    feature = "windows-codex-native-dev"
+));
+/// 编译时普通 Windows dev 原生运行策略是否编入。
+pub const WINDOWS_CODEX_ORDINARY_NATIVE_DEV_COMPILED: bool =
+    cfg!(feature = "windows-codex-ordinary-native-dev");
+
+// T1 RED 测试组（真实 gate/router + 临时 SQLite + 真实 PIN cookie）由
+// test-engineer 在本文件后续填充；本步只登记模块。
+#[cfg(all(test, windows))]
+mod codex_native_queue_admission_tests;
+// T2 RED/GREEN 测试组（真实 Axum + 临时磁盘 SQLite + 脚本化 CLI executor）。
+#[cfg(all(test, windows))]
+mod codex_native_queue_delivery_tests;
+// P0-1 真子进程证据（Task 5R）：普通 dev 的逐动作 reader scope。
+// 与 37 项历史基线分列（不同过滤名），不改既有断言。
 pub mod console_capability;
 pub mod console_lifecycle;
 pub mod console_mount;
@@ -19,6 +239,8 @@ pub mod dsh_subagent_source;
 pub mod events;
 pub mod files;
 pub mod gate;
+#[cfg(all(test, windows, debug_assertions))]
+mod ordinary_dev_native_send_reader_process_tests;
 // 三终端语言自适应（2026-10-22）：桌面语言内存源（C-3）+ 配对设备语言手动记账（C-5）
 pub mod language;
 pub mod named;
@@ -26,10 +248,43 @@ pub mod opencode_native;
 pub mod pairing;
 pub mod pin;
 pub mod power;
+// 普通 Windows / macOS dev 的原生文本发送运行策略（计划 Task 3–4）：按动作持有 reader
+// 绑定与有界 offer，不碰 M1 全局单例、不建专用 profile。门与内核族一致。
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod ordinary_dev_native_send;
+// macOS 官方宿主探测与原生 CLI 执行器（TeamIdentifier + Mach-O + 拒 bin/codex shell 包装）。
+#[cfg(all(
+    target_os = "macos",
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue_macos;
 pub mod server;
 pub mod tailscale;
 pub mod tunnel;
 pub mod watcher;
+// Windows Codex Native Dev 专用运行策略（M2 Task 5）：profile 解析、三态分流、
+// 固定端口 19431 / 固定根 / 专用 Cookie，与专用 router-listener 接线点。
+// 纯逻辑可跨平台编译，仅 Windows debug 编入。
+#[cfg(all(windows, debug_assertions))]
+pub mod windows_codex_dev_runtime;
 #[cfg(windows)]
 mod windows_http_drain;
 // ZCode 官方控制手机 API（T7.1 B2a）：连接/会话只读投影，注册在既有配对 gate nest 内
@@ -91,6 +346,32 @@ pub const KEY_AUTO_ADAPT: &str = "remote.codex_auto_adapt";
 /// T08：**首次提示已展示**（移动端轻提示只出现一次；与桌面设置同源，不随 build
 /// 重置）。值口径：`"true"` = 已展示；其余/缺键 = 未展示。
 pub const KEY_AUTO_ADAPT_HINT_SEEN: &str = "remote.codex_auto_adapt_hint_seen";
+/// **Windows Codex App 原线程发送偏好（M2 dev 原生优先）**：缺省 **开**。
+///
+/// 值口径三态（与 [`KEY_AUTO_ADAPT`] 同形）：缺键 = 未显式写过 → 生效值 `true`；
+/// `"true"` / `"false"` = 用户显式选择，一律尊重；乱串 = 视同未写。写侧恒写
+/// `"true"` / `"false"` 显式两值。
+///
+/// **与 [`KEY_AUTO_ADAPT`] 语义正交**：旧「Desktop IPC 自动适配」只负责**探测**
+/// （按当前连接与逐项契约检查 IPC 能力），**不据此推断用户同意文本兼容**。
+/// 新库、已有库都不做迁移——已有 `remote.codex_auto_adapt` 记录的用户，升级后
+/// 本键仍取缺省（开）。
+///
+/// 消费方：Windows dev 文本路由的原生优先请求（`codex_app_text_route` 的
+/// `SettingsSnapshot.native_thread`）、`remote_status.codexWindowsText` 下发。
+pub const KEY_CODEX_WINDOWS_NATIVE_THREAD: &str = "remote.codex_windows_native_thread";
+/// **Windows Desktop IPC 文本兼容偏好（M2）**：缺省 **关**。
+///
+/// 值口径三态：缺键 = 未显式写过 → 生效值 `false`；`"true"` / `"false"` = 用户
+/// 显式选择，一律尊重；乱串 = 视同未写。写侧恒写 `"true"` / `"false"` 显式两值。
+///
+/// **与 [`KEY_AUTO_ADAPT`] 语义正交**，**且不把旧自动适配迁移成兼容开**：本键只
+/// 表示「允许在**原生明确关闭或已确认未装配**时尝试同实例 IPC 文本兼容路由」，
+/// 不控制探测、已有动作查询或其它 IPC 操作。
+///
+/// 消费方：`codex_app_text_route` 的 `SettingsSnapshot.ipc_text_compat`、
+/// `remote_status.codexWindowsText` 下发。
+pub const KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT: &str = "remote.codex_windows_ipc_text_compat";
 /// 兼容发送前置未满足时的拒绝文案（前端置灰提示同源一句；后端是最终裁决）
 pub const COMPAT_SEND_NEEDS_PROBE_MSG: &str =
     "COMPAT_SEND_NEEDS_PROBE: 需先完成只读探测（该 Codex 桌面版本的读链尚未取证）";
@@ -196,12 +477,12 @@ pub fn compat_send_enabled_from(v: Option<&str>) -> bool {
 
 /// **自动适配三态解析（纯函数，S1 单点）**：`None` = 未显式写过（缺键/乱串）→
 /// 生效值取缺省**开**；`Some(true/false)` = 用户显式选择，一律尊重。
+///
+/// M2 起**薄包装** [`parse_explicit_bool`]（设计 §1「宜提取私有
+/// `parse_explicit_bool` 并保留旧函数作薄包装」）——两个设置共用同一份词法，
+/// 避免「同一台机器上两个开关对同一个值给出不同结论」。
 pub fn auto_adapt_setting_from(v: Option<&str>) -> Option<bool> {
-    match v.map(str::trim) {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
-    }
+    parse_explicit_bool(v)
 }
 
 /// 自动适配**生效值**读取（store 缝版本）：缺键 = 缺省开。发送门与状态装配共用
@@ -305,8 +586,268 @@ pub async fn codex_adapt_status() -> Result<serde_json::Value, String> {
             crate::database::dao::settings::get_setting_conn(c, KEY_AUTO_ADAPT).as_deref(),
         )
     });
-    let status = hub.adapter.adapt_status(explicit).await;
-    serde_json::to_value(status).map_err(|e| format!("codex_adapt_status: {e}"))
+    let status = hub.adapter.adapt_status_cached(explicit).await;
+    let mut value = serde_json::to_value(status).map_err(|e| format!("codex_adapt_status: {e}"))?;
+    value["desktopObservation"] = serde_json::json!(hub.adapter.desktop_observation(None).await);
+    Ok(value)
+}
+
+// ============================================================
+// M2 dev 文本路由：Windows Codex App 的两个**正交**偏好设置
+//
+// 设计依据：`docs/engineering/decisions/2026-12-09-codex-native-task4-5-dev-routing-design.md`
+// §1「设置契约与所有权」；计划 `docs/engineering/plans/2026-12-09-codex-windows-native-dev-a-to-a.md`
+// §2 路由契约。
+//
+// **与旧「Desktop IPC 自动适配」（`KEY_AUTO_ADAPT`）语义正交**：旧开关只管**探测**
+// （按当前连接与逐项契约检查 IPC 能力），**不据此推断用户同意文本兼容**。这里既
+// 不读旧键推断新键，也不把旧键迁移成新键的显式值——已有 `remote.codex_auto_adapt`
+// 记录的用户升级后两个新键仍取缺省（native 开 / compat 关）。
+//
+// **三态**：缺键 = 未显式写过 → 生效值取各键缺省；`"true"` / `"false"` = 用户
+// 显式选择，一律尊重；乱串 = 视同未写。词法与 `auto_adapt_setting_from` 完全一致
+// （先 `trim`，仅小写真值），避免两处分叉。
+// ============================================================
+
+/// **三态布尔解析（纯函数，单点）**：先 `trim`，仅小写 `"true"` / `"false"` 为显式
+/// 值；缺键、空串、`TRUE`、其它乱串一律 `None`（视同未写）。
+///
+/// 与 [`auto_adapt_setting_from`] 词法逐字一致——两个设置共用这一份词法，避免
+/// 「同一台机器上两个开关对同一个值给出不同结论」。
+pub fn parse_explicit_bool(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Windows 文本路由的两个偏好键（**封闭枚举**，不接受任意 KV 键）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsCodexTextPreference {
+    /// 优先发到 Windows Codex App 原线程（缺省开）。
+    NativeThread,
+    /// 允许 Windows Desktop IPC 文本兼容（缺省关）。
+    IpcTextCompat,
+}
+
+impl WindowsCodexTextPreference {
+    /// 稳定的 wire 名（前端与移动端投影共用同一拼写）。
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::NativeThread => "native_thread",
+            Self::IpcTextCompat => "ipc_text_compat",
+        }
+    }
+
+    /// 从 wire 名解析（未知值 → `None`，调用方必须拒绝，不猜）。
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        match name {
+            "native_thread" => Some(Self::NativeThread),
+            "ipc_text_compat" => Some(Self::IpcTextCompat),
+            _ => None,
+        }
+    }
+
+    /// 该键的 settings 键名。
+    pub fn settings_key(self) -> &'static str {
+        match self {
+            Self::NativeThread => KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            Self::IpcTextCompat => KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+        }
+    }
+
+    /// 该键的缺省生效值（缺键 / 乱串时使用）。
+    pub fn default_effective(self) -> bool {
+        match self {
+            Self::NativeThread => true,
+            Self::IpcTextCompat => false,
+        }
+    }
+}
+
+/// **设置快照读取失败**（可证缺失 ≠ 缺键）。
+///
+/// SQL / 连接失败必须**不可证**（`codex_windows_text_settings_unavailable`），
+/// 不得冒充「缺键 → 缺省值」——洗成缺省会让一次存储故障看起来像用户的显式选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsCodexTextSettingsUnavailable;
+
+/// 两个偏好的**生效值 + 显式标记**快照（与 `codex_app_text_route::Preference` 同形）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsCodexTextPreferences {
+    pub native_thread: codex_app_text_route::Preference,
+    pub ipc_text_compat: codex_app_text_route::Preference,
+}
+
+/// 读取两个偏好（**checked read**，同一 Store 连接的短读临界区）。
+///
+/// 用 `try_get_setting_conn` 而不是 best-effort 的 `get_setting_conn`：SQL/连接失败
+/// 是**不可证**，必须与「缺键」区分开（见 [`WindowsCodexTextSettingsUnavailable`]）。
+///
+/// 返回 `Err` 即不可证——调用方不得用缺省值冒充。
+pub fn read_windows_codex_text_settings_conn(
+    conn: &rusqlite::Connection,
+) -> Result<WindowsCodexTextPreferences, WindowsCodexTextSettingsUnavailable> {
+    let native_raw =
+        crate::database::dao::settings::try_get_setting_conn(conn, KEY_CODEX_WINDOWS_NATIVE_THREAD)
+            .map_err(|_| WindowsCodexTextSettingsUnavailable)?;
+    let compat_raw = crate::database::dao::settings::try_get_setting_conn(
+        conn,
+        KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+    )
+    .map_err(|_| WindowsCodexTextSettingsUnavailable)?;
+    Ok(WindowsCodexTextPreferences {
+        native_thread: codex_app_text_route::Preference {
+            effective: parse_explicit_bool(native_raw.as_deref())
+                .unwrap_or(WindowsCodexTextPreference::NativeThread.default_effective()),
+            explicit: parse_explicit_bool(native_raw.as_deref()),
+        },
+        ipc_text_compat: codex_app_text_route::Preference {
+            effective: parse_explicit_bool(compat_raw.as_deref())
+                .unwrap_or(WindowsCodexTextPreference::IpcTextCompat.default_effective()),
+            explicit: parse_explicit_bool(compat_raw.as_deref()),
+        },
+    })
+}
+
+/// 把两个偏好读成**纯策略层**的设置快照（epoch 由调用方给）。
+///
+/// 不可证时返回 `Err`——策略层据此给 `codex_windows_text_settings_unavailable`，
+/// 绝不洗成缺省。
+pub fn windows_codex_text_snapshot_conn(
+    conn: &rusqlite::Connection,
+    epoch: u64,
+) -> Result<codex_app_text_route::SettingsSnapshot, WindowsCodexTextSettingsUnavailable> {
+    let prefs = read_windows_codex_text_settings_conn(conn)?;
+    Ok(codex_app_text_route::SettingsSnapshot::from_explicit(
+        epoch,
+        prefs.native_thread.explicit,
+        prefs.ipc_text_compat.explicit,
+    ))
+}
+
+/// **Windows 文本偏好的状态下发装配（可测缝）**。
+///
+/// `remote_status.codexWindowsText` 的唯一装配点：两偏好的 `{effective, explicit}`
+/// 两件事实。**不装配任何路由判定**——路由是 GET/POST 时按需证据算出来的，
+/// 这里只投影「用户偏好 + 是否显式写过」。
+///
+/// 读取不可证（SQL 失败）时：`preferences` 缺席并给出 `settingsUnavailable` 标记，
+/// **不**伪造缺省值——前端据此呈现「无法读取发送设置」。
+pub fn apply_windows_codex_text_status(st: &mut serde_json::Value, conn: &rusqlite::Connection) {
+    match read_windows_codex_text_settings_conn(conn) {
+        Ok(prefs) => {
+            st["codexWindowsText"] = serde_json::json!({
+                "preferences": {
+                    "nativeThread": {
+                        "effective": prefs.native_thread.effective,
+                        "explicit": prefs.native_thread.explicit,
+                    },
+                    "ipcTextCompat": {
+                        "effective": prefs.ipc_text_compat.effective,
+                        "explicit": prefs.ipc_text_compat.explicit,
+                    },
+                },
+            });
+        }
+        Err(_) => {
+            // 不可证：不给缺省偏好（前端据「无 preferences」如实呈现读取失败）。
+            st["codexWindowsText"] = serde_json::json!({
+                "settingsUnavailable": true,
+            });
+        }
+    }
+}
+
+/// 偏好写入内核（**可测核**；conn 与审计出口以参数注入）。
+///
+/// 恒写显式两值（`"true"` / `"false"`）——写过后即成为「显式选择」，永远被尊重。
+/// 相同显式值是 no-op（不重写、不重发通知）。写失败**必须回传**（`Err`）——
+/// 「报成功 = 真的落库」。
+///
+/// 不触发探测、不改设备批准、不登记/改道任何已登记动作：偏好只影响**冻结前**的新动作。
+#[cfg(test)]
+pub(crate) fn set_windows_codex_text_preference_core_for_test(
+    conn: &rusqlite::Connection,
+    pref: WindowsCodexTextPreference,
+    enabled: bool,
+) -> Result<bool, String> {
+    set_windows_codex_text_preference_core(conn, pref, enabled, |_, _| {})
+}
+
+fn set_windows_codex_text_preference_core(
+    conn: &rusqlite::Connection,
+    pref: WindowsCodexTextPreference,
+    enabled: bool,
+    audit: impl FnOnce(&str, &str),
+) -> Result<bool, String> {
+    let raw = if enabled { "true" } else { "false" };
+    // 同值 no-op：不重写、不通知（避免无谓的 epoch 抖动）。
+    let current =
+        crate::database::dao::settings::try_get_setting_conn(conn, pref.settings_key())
+            .map_err(|e| format!("CODEX_WINDOWS_TEXT_PREF_READ_FAILED: 读取发送偏好失败: {e}"))?;
+    if current.as_deref().map(str::trim) == Some(raw) {
+        return Ok(false);
+    }
+    crate::database::dao::settings::try_set_setting_conn(conn, pref.settings_key(), raw)
+        .map_err(|e| format!("CODEX_WINDOWS_TEXT_PREF_WRITE_FAILED: 写入发送偏好失败: {e}"))?;
+    audit(
+        "codex_windows_text_preference_set",
+        &format!("{}={}", pref.wire_name(), enabled),
+    );
+    events::emit_ui(
+        "remote-changed",
+        serde_json::json!({
+            "codexWindowsTextPreference": pref.wire_name(),
+            "codexWindowsTextPreferenceValue": enabled,
+        }),
+    );
+    Ok(true)
+}
+
+/// **Windows 文本偏好写入（桌面设置页的唯一写入口）**。
+///
+/// `kind` 封闭于 `native_thread` / `ipc_text_compat`——**不接受任意 KV 键**，
+/// 未知 kind 一律拒绝（不猜、不落库）。
+///
+/// 写侧恒 `"true"` / `"false"` 显式两值；相同值是 no-op。写失败返回 `Err`，
+/// 前端如实提示「未能保存设置」——不假装成功。
+#[tauri::command]
+pub fn remote_set_windows_codex_text_preference(kind: String, enabled: bool) -> Result<(), String> {
+    let pref = WindowsCodexTextPreference::from_wire_name(&kind).ok_or_else(|| {
+        format!("CODEX_WINDOWS_TEXT_PREF_UNKNOWN_KIND: 未知的 Windows 文本偏好: {kind}")
+    })?;
+    let changed = pairing::DeviceStore::global()
+        .with(|c| set_windows_codex_text_preference_core(c, pref, enabled, events::audit))?;
+    // P0-3：真实设置成功变化时推进设置 epoch，并撤销**未登记** offer。
+    //
+    // 只在本进程已装配普通运行许可时推进（专用/M1/发行构建不消费该 epoch）。
+    // 已登记动作**不受**偏好变化影响（其核对只走持久证据原路），因此这里只清
+    // 内存簿，不改动作行、不改设备批准、不触发探测或投递。
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-ordinary-native-dev"
+        )
+    ))]
+    if changed {
+        if let Some(runtime) = crate::remote::ordinary_dev_native_send::runtime() {
+            runtime.advance_settings_epoch();
+        }
+    }
+    #[cfg(not(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-ordinary-native-dev"
+        )
+    )))]
+    let _ = changed;
+    Ok(())
 }
 
 /// 兼容发送开关读取（**store 缝版本**）：直用调用方传入的 conn（锁内只做这一条
@@ -1101,11 +1642,40 @@ pub(crate) fn pairing_device_store() -> Option<pairing::DeviceStore> {
     Some(STATE.store.clone())
 }
 
-/// 测试专用：把进程级 STATE 的原生 Hub 换成隔离 Hub。
-///
-/// `RemoteState` 不可 Clone，且它的其它字段在测试进程里都是惰性/空实现，
-/// 所以这里用 `Arc::get_mut` 就地替换；若已有别的 Arc 引用，退化为重建一份
-/// 只含该 Hub 的 STATE（测试进程内不会有并发读者）。
+/// NQ 生产候选的 A 专用会话源（Task 1）：只经已建立运行态的定位器返回批准线程 A，
+/// 零通用历史扫描、零 B/其它工具正文打开。运行态未建立（普通实例 / Mac AX / UIA）
+/// 恒 `None`，调用方逐字沿用既有扫描路径。
+pub(crate) fn nq_a_session_source() -> Option<crate::session::SessionsResponse> {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    {
+        codex_native_queue_identity::established().map(|rt| rt.locator.a_session_source())
+    }
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    )))]
+    {
+        None
+    }
+}
+
 /// 测试专用：把进程级 STATE 的原生 Hub 换成隔离 Hub。
 ///
 /// `Lazy` 不可变，因此用进程内一次性 `Mutex<Option<Arc<RemoteState>>>` 覆盖槽；
@@ -1168,25 +1738,30 @@ pub(crate) fn restore_server_intent_for_tests(previous: u64) {
 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
 pub(crate) static SERVER_GLOBAL_FIXTURE_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
-
 static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
     std::sync::Arc::new(server::RemoteState {
         // 远程端外观配置读源（2026-10-05 UI 改版）：生产 = settings KV 单行 JSON
         //（桌面外观配置器经 set_setting 命令写入）；未配置 → None → 端点回落默认值
         ui_config_source: Box::new(|| crate::database::get_setting("remote_ui_config")),
-        // P8 数据同源：显示路径读扫描总线的成功快照（初始化首扫未发布时等待；之后不触发
-        // 补扫，陈旧上限 = 档位）
-        session_source: Box::new(crate::adapter::scan_bus::current_or_scan),
+        // NQ 候选（Task 1）：A 专用源优先，绝不启动通用历史扫描；普通实例仍读扫描
+        // 总线成功快照，候选读取范围生效时按批准会话白名单过滤。
+        session_source: Box::new(|| {
+            if let Some(resp) = nq_a_session_source() {
+                return resp;
+            }
+            let snap = crate::adapter::scan_bus::current_or_scan();
+            scope_filter_sessions(snap)
+        }),
         // 看板与 SSE 首帧同源：行、冻结创建身份和版本从同一份 Arc 取出。
         board_snapshot_source: Some(Box::new(crate::adapter::scan_bus::current_board_snapshot)),
-        // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）；超时按现有
-        // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）。
-        //
-        // **R03 修复轮 3（Blocker 1）**：本闭包一次调用同时交出 data/epoch/degraded/
-        // scanned_at（`FreshSnapshot`）。自动接力的降级门从**这一份**判，不再去读
-        // `scan_bus::snapshot()` 的第二份快照——超时降级时那份多半是健康的，门会
-        // 形同虚设。
+        // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）。
         fresh_session_snapshot: Box::new(|mode| {
+            if let Some(resp) = nq_a_session_source() {
+                let snap = crate::adapter::scan_bus::current_snapshot_or_arc();
+                let mut out = crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap);
+                out.data = resp;
+                return out;
+            }
             let snap = match mode {
                 server::FreshSessionMode::Cached => crate::adapter::scan_bus::ensure_fresh(
                     std::time::Duration::from_secs(2),
@@ -1204,10 +1779,9 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
                     snap.degraded
                 );
             }
-            // F01（review 修复轮次 4）：派发闸门边界不再取本次决策快照版本，改为
-            // 正文注入写入成功后读 `scan_bus::scan_epoch()`（见 queue 的
-            // `note_dispatch_committed`）——注入完成前启动的扫描不得成为证据。
-            crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap)
+            let mut out = crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap);
+            out.data = scope_filter_sessions(out.data);
+            out
         }),
         // C7 配对不确定信号缝（spec §5）：运行进程 (工具, 项目) 表 = sysinfo 全量
         // 快照 + 桌面跳转门同款收集函数（同一实现单点，桌面门零改动）。非 Windows
@@ -1344,8 +1918,11 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // M3 Task 7：会话内容同源直调（八工具统一出口 content::read_session_messages，
         // 注入缝供端点测试；生产签名 fn(&str,&str,usize) 与 trait 对象形态一致）
         // B2.3 复审：确认链单独走**严格读源**（读失败返回 Err，不吞成空页）
+        // 候选读取范围：scope 生效时只读批准根 + 批准会话，越界/未配置一律拒绝。
         confirm_source: Box::new(content::read_session_messages_strict),
-        message_source: Box::new(content::read_session_messages),
+        message_source: Box::new(|agent: &str, sid: &str, limit: usize| {
+            scope_read_messages(agent, sid, limit)
+        }),
         // M3 Task 8：文件路径源同源直调（files::extract_file_paths 内部复用 content
         // 层读取，注入缝供端点测试）
         path_source: Box::new(files::extract_file_paths),
@@ -1433,7 +2010,7 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         }),
         // CLI 会话硬杀缝（/session-close 与桌面 kill_session 同内核）
         session_close: std::sync::Arc::new(crate::commands::session::kill_pid),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         // via 判定的隧道域名源（生产 = 三通道快照分拣；M5 A5）。零豁免后 gate 不再
         // 消费隧道域名（豁免判定已随 2026-10-06 §G2 退役），本缝**仅供 via 装饰标注**
         via_hosts_source: Box::new(via_hosts_from_snapshot),
@@ -1442,8 +2019,10 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // 未声明的通道（如 tailscale Funnel）结构性回落全局桶（见 gate::rate_bucket_key）
         rate_bucket_channels_source: Box::new(rate_bucket_channels_from_snapshot),
         // M5 P2-a 追记：敏感黑名单的主目录基准（真实 home；取不到时 read_file_safe
-        // 走全段保守匹配分支）
-        home_source: Box::new(real_home_dir),
+        // 走全段保守匹配分支）。
+        // 候选读取范围：scope 生效时恒返回批准根——显式 SQLite 读取与文件预览都
+        // 无法指向真实 home。
+        home_source: Box::new(scope_home_dir),
         // 三终端语言自适应（C-3）：桌面当前语言内存源（前端经 set_desktop_language
         // 命令推送；STATE 单例持有，推送与 /host 下发同源）
         desktop_language: language::LanguageSource::default(),
@@ -1878,6 +2457,64 @@ fn channel_hosts(c: &tunnel::ChannelStatus) -> Vec<String> {
 /// `read_file_safe` 随之走全段保守匹配分支（fail-closed）。
 fn real_home_dir() -> Option<String> {
     dirs::home_dir().and_then(|h| h.to_str().map(str::to_string))
+}
+
+/// 候选读取范围生效时按批准会话白名单过滤扫描快照；Invalid 策略过滤为空
+///（fail-closed）；非候选（Absent）原样返回（日用零变化）。
+fn scope_filter_sessions(
+    mut snapshot: crate::session::SessionsResponse,
+) -> crate::session::SessionsResponse {
+    match candidate_read_scope::policy() {
+        candidate_read_scope::CandidatePolicy::Absent => {}
+        candidate_read_scope::CandidatePolicy::Active(scope) => {
+            snapshot
+                .sessions
+                .retain(|s| scope.allows(s.agent_type.tool_id(), &s.id));
+            snapshot.total_count = snapshot.sessions.len();
+            snapshot.waiting_count = snapshot
+                .sessions
+                .iter()
+                .filter(|s| matches!(s.status, crate::session::SessionStatus::Waiting))
+                .count();
+        }
+        candidate_read_scope::CandidatePolicy::Invalid(_) => {
+            snapshot.sessions.clear();
+            snapshot.total_count = 0;
+            snapshot.waiting_count = 0;
+        }
+    }
+    snapshot
+}
+
+/// 读链 home：Active → 批准根；Invalid → None（拒绝）；Absent → 真实 home。
+fn scope_home_dir() -> Option<String> {
+    match candidate_read_scope::policy() {
+        candidate_read_scope::CandidatePolicy::Active(scope) => scope.home_string(),
+        candidate_read_scope::CandidatePolicy::Invalid(_) => None,
+        candidate_read_scope::CandidatePolicy::Absent => real_home_dir(),
+    }
+}
+
+/// 正文读链：Active → 批准根 + 批准会话；Invalid → 拒绝；Absent → 生产基线。
+fn scope_read_messages(
+    agent_type: &str,
+    session_id: &str,
+    limit: usize,
+) -> Result<content::MessagesPage, String> {
+    match candidate_read_scope::policy() {
+        candidate_read_scope::CandidatePolicy::Active(scope) => {
+            if !scope.allows(agent_type, session_id) {
+                return Err(format!(
+                    "CANDIDATE_READ_SCOPE_DENIED: 会话不在候选批准范围内: {agent_type}/{session_id}"
+                ));
+            }
+            content::read_session_messages_with(&scope.root, agent_type, session_id, limit)
+        }
+        candidate_read_scope::CandidatePolicy::Invalid(error) => Err(error.clone()),
+        candidate_read_scope::CandidatePolicy::Absent => {
+            content::read_session_messages(agent_type, session_id, limit)
+        }
+    }
 }
 
 /// 最近一次解析成功的命名地址（P2-c 自动记忆，tunnel.rs 摄取点写入）
@@ -2892,9 +3529,30 @@ pub(crate) async fn run_server_task_with_revision(
             if setup_hub.http_bound_token() == 0 {
                 setup_state.codex_control.stop();
                 crate::inject::queue::abort_flush_loop();
+                #[cfg(all(
+                    windows,
+                    debug_assertions,
+                    any(
+                        feature = "windows-codex-native-core",
+                        feature = "windows-codex-ordinary-native-dev"
+                    )
+                ))]
+                ordinary_dev_native_send::abort_ordinary_flush_loop();
             }
         }
     };
+    server::run_ordinary_dev_recovery(&state);
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
+        )
+    ))]
+    ordinary_dev_native_send::spawn_ordinary_flush_loop(state.clone());
     #[cfg(windows)]
     serve_control.spawn_setup(setup_future);
     #[cfg(not(windows))]
@@ -3653,6 +4311,17 @@ fn stop_server_core(
     // 后、落账前」+ stop→start 间隙丢失的跃迁事件。abort_flush_loop 自取
     // FLUSH_LOOP_HANDLE 自己的锁，与 SERVER_HANDLE 不嵌套（两把锁不嵌套纪律保持）
     crate::inject::queue::abort_flush_loop();
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
+        )
+    ))]
+    ordinary_dev_native_send::abort_ordinary_flush_loop();
     // M4 T0a：停止 = 已建立 SSE 连接即时断开。热重启路径同样断——监听没了连接必死，
     // 显式断开让注册表即刻一致，不依赖任务 abort 的 Drop 时序
     disconnect_all();
@@ -3807,7 +4476,7 @@ fn prepare_stop(
             }
         },
         move || {
-            let _ = st_store.with(pairing::revoke_all); // 吊销失败仅忽略，不阻断停机
+            let _ = st_store.revoke_all_gated(); // 吊销失败仅忽略，不阻断停机
         },
         stop_channels,
         // M4 T3：电源锁随远程关闭释放（caffeinate kill / 执行状态清除 + 磁盘代设还原）
@@ -4489,12 +5158,30 @@ where
     Ok(())
 }
 
+#[cfg(windows)]
+#[allow(dead_code)]
+const CANDIDATE_TOGGLE_DISABLED: &str =
+    "CANDIDATE_TOGGLE_DISABLED: The Windows candidate listener is managed by the candidate process. Exit the candidate to stop it.";
+
 /// 开关远程接入（前端设置页 invoke）：写设置 SSOT 后启停服务器（失败回滚见 toggle_core）。
 /// M5 A4 吊销收窄：关闭走 stop_server_explicit_close（停服务 + 隧道全停，不吊销——2026-09-18 裁决）；开启分支
 /// 不 stop。M5 A5 总开关恢复逻辑：开启成功 → 按各通道 KV 恢复隧道 + PIN 自动生成
 /// （关闭 = 全停，重开按各卡状态恢复——用户裁决）
 #[tauri::command]
 pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if codex_native_queue::candidate_enabled() {
+        return Err(CANDIDATE_TOGGLE_DISABLED.into());
+    }
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let revision = AtomicU64::new(0);
     // 关闭/回滚时要认领的隧道 owner：关闭路径填关闭前的旧 owner；开启路径由
@@ -4536,18 +5223,11 @@ pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
     }
     let _operation = LISTENER_OPERATION.lock().await;
     if enabled {
-        // 票号复核、代际发布与隧道 owner 激活必须在同一 SERVER_HANDLE 临界区：
-        // 锁外检查会被随后登记的新关闭越过，导致旧开启覆盖新关闭意图。
-        // 锁仍须持有：票号复核与 revision 发布必须原子（未用值用 _guard）。
         let _guard = SERVER_HANDLE.lock().unwrap();
         if MASTER_REQUEST_TICKET.load(SeqCst) != ticket {
             return Err("REMOTE_LISTENER_INTENT_CHANGED".into());
         }
         let next = (SERVER_INTENT_REVISION.load(SeqCst) & !1).wrapping_add(2) | 1;
-        // 不在此处预判复用/创建：复用与创建由 start_server_core 在持句柄锁的
-        // 实际提交点决定，owner 也在那里绑定。入口预判会因 bind/自退竞态与
-        // 实际路径不一致，导致旧监听捕获旧 owner 而隧道换新代，或新监听无 owner。
-        // 失败回滚的 owner 由实际创建点回写（见 start_server_with_mode）。
         tunnel_owner_to_stop.store(u64::MAX, SeqCst);
         SERVER_INTENT_REVISION.store(next, SeqCst);
         revision.store(next, SeqCst);
@@ -4702,6 +5382,47 @@ fn status_enabled(db_enabled: bool, handle_alive: bool) -> bool {
     db_enabled && handle_alive
 }
 
+/// Windows 候选只发布自己的 LAN 监听和配对信息，不读常规通道配置或隧道快照。
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+fn windows_uia_candidate_status_payload(
+    listening_port: Option<u16>,
+    lan_ips: impl FnOnce() -> Vec<String>,
+    pairing_settings: impl FnOnce() -> (usize, Option<String>),
+) -> serde_json::Value {
+    let live = listening_port.is_some();
+    let flags = ChannelFlags {
+        lan: live,
+        ..ChannelFlags::default()
+    };
+    let lan = listening_port.map_or_else(Vec::new, |port| lan_urls_for("0.0.0.0", lan_ips(), port));
+    let (max_devices, pin) = if live {
+        pairing_settings()
+    } else {
+        (max_devices_from(None), None)
+    };
+    let mut channels = channels_payload(
+        live,
+        flags,
+        listening_port.unwrap_or(0),
+        lan,
+        &tunnel::TunnelStatus::default(),
+        &tunnel::ChannelStatus::default(),
+        tailscale::Reachability::Unverified,
+    );
+    if !live {
+        // 仍保留前端要求的 string 形状，但绝不把占位端口发布成配对地址。
+        channels["local"]["address"] = serde_json::json!("");
+    }
+    serde_json::json!({
+        "enabled": live,
+        "toggleDisabled": true,
+        "maxDevices": max_devices,
+        "channels": channels,
+        "pin": pin,
+    })
+}
+
 /// 设置页状态展示：enabled / maxDevices / channels（四通道状态）/ pin / host 载荷。
 /// M3 Task 1 追加 host（P8a 版本 + P8b 本机名 + P8d enabledTools 数据源）
 /// M5 A5 追加 channels（四通道状态）+ pin（当前访问密码）；
@@ -4710,6 +5431,23 @@ fn status_enabled(db_enabled: bool, handle_alive: bool) -> bool {
 /// channels），随本任务删除——地址载荷只保留 channels 一条通路，不再双轨漂移
 #[tauri::command]
 pub fn remote_status() -> serde_json::Value {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if codex_native_queue::candidate_enabled() {
+        return windows_uia_candidate_status_payload(
+            server::windows_native_queue_candidate_listening_port(),
+            local_lan_ips,
+            || (max_devices_from_kv(), pin::get_pin()),
+        );
+    }
     // 展示层：派生 bind + 设置端口（派生值恒合法，unwrap_or 仅端口解析的兜底口径）
     let (bind, port) = bind_and_port().unwrap_or_else(|e| {
         log::warn!("remote_status: 设置里的绑定地址非法，按默认展示: {e}");
@@ -4753,6 +5491,10 @@ pub fn remote_status() -> serde_json::Value {
     // S1：自动适配（新设置）设置真值 + 显式标记（设置页初值；完整适配状态 DTO 走
     // `codex_adapt_status` 命令——remote_status 轮询热路径不装配 hub 运行态）。
     pairing::DeviceStore::global().with(|c| apply_codex_auto_adapt_status(&mut st, c));
+    // M2：Windows Codex App 纯文本路由的两个**正交**偏好（native 开 / compat 关）。
+    // 只投影偏好与「是否显式写过」——**不装配任何路由判定**（路由由 GET/POST 按需
+    // 证据算出）。读取不可证时只给 `settingsUnavailable` 标记，不伪造缺省偏好。
+    pairing::DeviceStore::global().with(|c| apply_windows_codex_text_status(&mut st, c));
     // M5 A5：通道开关（read_channels 含惰性迁移）+ 隧道双通道快照 + tailscale 快照
     let chans = read_channels();
     let tun = tunnel::snapshot();
@@ -5123,7 +5865,7 @@ pub fn remote_revoke_device(id: String) -> Result<(), String> {
             crate::services::codex_question_skip::live::LiveFactKey::Device(id.clone()),
         )
         .ok();
-    let result = STATE.store.with(|c| pairing::revoke_device(c, &id));
+    let result = STATE.store.revoke_device_gated(&id);
     if let Some(update) = update {
         let observed = match &result {
             Ok(_) => Ok(
@@ -5176,10 +5918,7 @@ fn revoke_all_and_disconnect() -> Result<(usize, usize), String> {
                 .ok()
         })
         .collect();
-    let result = STATE
-        .store
-        .with(pairing::revoke_all)
-        .map_err(|e| e.to_string());
+    let result = STATE.store.revoke_all_gated();
     let revoked_ok = result.is_ok();
     for update in tickets {
         let observed = if revoked_ok {
@@ -5353,7 +6092,7 @@ fn ensure_pin_core(
 }
 
 /// PIN 自动生成（总开关开启 / 任一对外通道开启时调用）：返回是否新生成
-fn ensure_pin_auto() -> bool {
+pub(crate) fn ensure_pin_auto() -> bool {
     ensure_pin_core(pin::get_pin(), pin::generate_pin, pin::set_pin)
 }
 
@@ -6504,6 +7243,273 @@ mod tests {
             Some("true")
         );
         assert_eq!(log.borrow().len(), 2, "两次翻转都留审计");
+    }
+
+    // ============================================================
+    // M2：Windows Codex App 纯文本路由的两个正交偏好
+    // （过滤器前缀：`codex_windows_text_`）
+    // ============================================================
+
+    /// 两个新键的缺省与旧自动适配键**完全正交**：已有 `remote.codex_auto_adapt`
+    /// 记录（缺失 / true / false / 乱串）的用户，升级后两个新键仍取缺省
+    /// （native 开 / compat 关）——不把旧自动适配迁移成兼容开。
+    #[test]
+    fn codex_windows_text_defaults_are_independent_of_auto_adapt() {
+        assert_eq!(
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "remote.codex_windows_native_thread"
+        );
+        assert_eq!(
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "remote.codex_windows_ipc_text_compat"
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+
+        // 旧键的四种取值 × 新键一律取缺省。
+        for legacy in [None, Some("true"), Some("false"), Some("garbage")] {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::database::schema::init(&conn).unwrap();
+            if let Some(v) = legacy {
+                crate::database::dao::settings::set_setting_conn(&conn, KEY_AUTO_ADAPT, v);
+            }
+            let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
+            assert!(
+                prefs.native_thread.effective,
+                "原生偏好缺省开（旧自动适配={legacy:?} 不得影响）"
+            );
+            assert_eq!(prefs.native_thread.explicit, None);
+            assert!(
+                !prefs.ipc_text_compat.effective,
+                "IPC 文本兼容缺省关（旧自动适配={legacy:?} 不得迁移成兼容开）"
+            );
+            assert_eq!(prefs.ipc_text_compat.explicit, None);
+        }
+        // 旧「兼容发送（实验）」键同样不得成为新键的缺省来源。
+        crate::database::dao::settings::set_setting_conn(&conn, KEY_COMPAT_SEND, "true");
+        let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
+        assert!(!prefs.ipc_text_compat.effective);
+        assert!(prefs.native_thread.effective);
+    }
+
+    /// 三态词法：缺键 / 空串 / `TRUE` / 其它乱串 = 未显式写过；`" true "` 与
+    /// `"false"` 是显式选择。词法与旧 `auto_adapt_setting_from` 逐字一致。
+    #[test]
+    fn codex_windows_text_tri_state_parsing() {
+        assert_eq!(parse_explicit_bool(None), None);
+        assert_eq!(parse_explicit_bool(Some("")), None);
+        assert_eq!(parse_explicit_bool(Some("   ")), None);
+        assert_eq!(parse_explicit_bool(Some("TRUE")), None, "只认小写真值");
+        assert_eq!(parse_explicit_bool(Some("True")), None);
+        assert_eq!(parse_explicit_bool(Some("1")), None, "不认第二真值");
+        assert_eq!(parse_explicit_bool(Some("0")), None);
+        assert_eq!(parse_explicit_bool(Some("yes")), None);
+        assert_eq!(parse_explicit_bool(Some(" true ")), Some(true));
+        assert_eq!(parse_explicit_bool(Some("false")), Some(false));
+        // 与旧自动适配词法同源：同一输入两个函数给同一结论。
+        assert_eq!(
+            parse_explicit_bool(Some(" true ")),
+            auto_adapt_setting_from(Some(" true "))
+        );
+        assert_eq!(
+            parse_explicit_bool(Some("TRUE")),
+            auto_adapt_setting_from(Some("TRUE"))
+        );
+    }
+
+    /// 显式值被尊重；写侧恒写 `"true"` / `"false"` 显式两值（写过后即永久尊重，
+    /// 不因回到缺省而被覆盖）。
+    #[test]
+    fn codex_windows_text_explicit_values_are_respected() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "false",
+        );
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "true",
+        );
+        let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
+        assert_eq!(prefs.native_thread.explicit, Some(false));
+        assert!(!prefs.native_thread.effective);
+        assert_eq!(prefs.ipc_text_compat.explicit, Some(true));
+        assert!(prefs.ipc_text_compat.effective);
+        // 乱串 = 视同未写（回落各自缺省，不是「关」也不是「开」）。
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_NATIVE_THREAD,
+            "yes",
+        );
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "on",
+        );
+        let prefs = read_windows_codex_text_settings_conn(&conn).unwrap();
+        assert_eq!(prefs.native_thread.explicit, None);
+        assert!(prefs.native_thread.effective, "乱串视同未写 → 缺省开");
+        assert_eq!(prefs.ipc_text_compat.explicit, None);
+        assert!(!prefs.ipc_text_compat.effective, "乱串视同未写 → 缺省关");
+    }
+
+    /// 写入内核：恒写显式两值；相同值是 no-op（不重写、不重发通知）；未知 kind
+    /// 在命令层被拒（不落库）。
+    #[test]
+    fn codex_windows_text_preference_write_is_explicit_and_idempotent() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+
+        let log2 = log.clone();
+        let changed = set_windows_codex_text_preference_core(
+            &conn,
+            WindowsCodexTextPreference::NativeThread,
+            false,
+            |action, _| log2.borrow_mut().push(action.to_string()),
+        )
+        .unwrap();
+        assert!(changed, "首次写入是真变更");
+        assert_eq!(
+            crate::database::dao::settings::get_setting_conn(
+                &conn,
+                KEY_CODEX_WINDOWS_NATIVE_THREAD
+            )
+            .as_deref(),
+            Some("false"),
+            "关 = 显式 false"
+        );
+
+        // 同值 no-op：不重写、不重发通知。
+        let log3 = log.clone();
+        let changed = set_windows_codex_text_preference_core(
+            &conn,
+            WindowsCodexTextPreference::NativeThread,
+            false,
+            |action, _| log3.borrow_mut().push(action.to_string()),
+        )
+        .unwrap();
+        assert!(!changed, "相同显式值是 no-op");
+        assert_eq!(log.borrow().len(), 1, "no-op 不重复留审计");
+
+        // 另一个键独立。
+        let log4 = log.clone();
+        set_windows_codex_text_preference_core(
+            &conn,
+            WindowsCodexTextPreference::IpcTextCompat,
+            true,
+            |action, _| log4.borrow_mut().push(action.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::database::dao::settings::get_setting_conn(
+                &conn,
+                KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT
+            )
+            .as_deref(),
+            Some("true")
+        );
+
+        // 未知 kind 被拒。
+        assert_eq!(
+            WindowsCodexTextPreference::from_wire_name("remote.codex_auto_adapt"),
+            None,
+            "不接受任意 KV 键"
+        );
+        assert_eq!(
+            WindowsCodexTextPreference::from_wire_name("native_thread"),
+            Some(WindowsCodexTextPreference::NativeThread)
+        );
+        assert_eq!(
+            WindowsCodexTextPreference::from_wire_name("ipc_text_compat"),
+            Some(WindowsCodexTextPreference::IpcTextCompat)
+        );
+    }
+
+    /// 状态装配形状：`remote_status.codexWindowsText.preferences.{nativeThread,
+    /// ipcTextCompat}.{effective, explicit}`。
+    #[test]
+    fn codex_windows_text_status_payload_shape() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        let mut st = serde_json::json!({});
+        apply_windows_codex_text_status(&mut st, &conn);
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["nativeThread"]["effective"],
+            serde_json::json!(true),
+            "缺省开"
+        );
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["nativeThread"]["explicit"],
+            serde_json::json!(null)
+        );
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["ipcTextCompat"]["effective"],
+            serde_json::json!(false),
+            "缺省关"
+        );
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["ipcTextCompat"]["explicit"],
+            serde_json::json!(null)
+        );
+
+        crate::database::dao::settings::set_setting_conn(
+            &conn,
+            KEY_CODEX_WINDOWS_IPC_TEXT_COMPAT,
+            "true",
+        );
+        let mut st = serde_json::json!({});
+        apply_windows_codex_text_status(&mut st, &conn);
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["ipcTextCompat"]["effective"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            st["codexWindowsText"]["preferences"]["ipcTextCompat"]["explicit"],
+            serde_json::json!(true)
+        );
+    }
+
+    /// **读取不可证 ≠ 缺键**：无 `settings` 表时 checked read 必须报错，
+    /// 不得洗成缺省偏好（缺省伪装成用户的显式选择 = 谎报）。
+    #[test]
+    fn codex_windows_text_settings_read_failure_is_not_a_missing_key() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(
+            read_windows_codex_text_settings_conn(&conn).is_err(),
+            "无 settings 表时读取必须不可证"
+        );
+        let mut st = serde_json::json!({});
+        apply_windows_codex_text_status(&mut st, &conn);
+        assert_eq!(
+            st["codexWindowsText"]["settingsUnavailable"],
+            serde_json::json!(true)
+        );
+        assert!(
+            st["codexWindowsText"].get("preferences").is_none(),
+            "不可证时不得伪造缺省偏好"
+        );
+    }
+
+    /// 设置快照（策略层入口）：不可证时返回 `Err`，绝不洗成缺省。
+    #[test]
+    fn codex_windows_text_snapshot_reports_unavailable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(windows_codex_text_snapshot_conn(&conn, 7).is_err());
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        let snap = windows_codex_text_snapshot_conn(&conn, 7).unwrap();
+        assert_eq!(snap.epoch, 7);
+        assert!(snap.native_thread.effective);
+        assert_eq!(snap.native_thread.explicit, None);
+        assert!(!snap.ipc_text_compat.effective);
+        assert_eq!(snap.ipc_text_compat.explicit, None);
+        assert!(snap.requests_native_priority(), "缺省请求原生优先");
+        assert!(!snap.compat_explicitly_on(), "缺省不触发兼容查询");
     }
 
     /// 终审 F9/R4：翻转内核的**通知**（notify(bool)）——开启与关闭都通知适配器
@@ -9044,6 +10050,52 @@ mod tests {
 mod host_tests {
     use super::*;
 
+    #[test]
+    fn windows_uia_candidate_status_uses_only_live_port_and_candidate_pairing() {
+        let status = windows_uia_candidate_status_payload(
+            Some(48123),
+            || vec!["192.0.2.10".into(), "198.51.100.20".into()],
+            || (3, Some("7654".into())),
+        );
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["toggleDisabled"], true);
+        assert_eq!(
+            status["channels"]["local"]["address"],
+            "http://127.0.0.1:48123/m"
+        );
+        assert_eq!(status["channels"]["lan"]["running"], true);
+        assert_eq!(
+            status["channels"]["lan"]["addresses"],
+            serde_json::json!(["http://192.0.2.10:48123/m", "http://198.51.100.20:48123/m"])
+        );
+        for channel in ["quick", "named", "tailscale"] {
+            assert_eq!(status["channels"][channel]["enabled"], false);
+            assert_eq!(status["channels"][channel]["running"], false);
+            assert!(status["channels"][channel]["address"].is_null());
+        }
+        assert_eq!(status["pin"], "7654");
+        assert_eq!(status["maxDevices"], 3);
+    }
+
+    #[test]
+    fn windows_uia_candidate_status_without_listener_does_not_read_pairing_or_publish_addresses() {
+        let status = windows_uia_candidate_status_payload(
+            None,
+            || panic!("stopped candidate must not enumerate LAN addresses"),
+            || panic!("stopped candidate must not read a pairing store"),
+        );
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["toggleDisabled"], true);
+        assert_eq!(status["channels"]["local"]["running"], false);
+        assert_eq!(status["channels"]["local"]["address"], "");
+        assert_eq!(status["channels"]["lan"]["running"], false);
+        assert_eq!(
+            status["channels"]["lan"]["addresses"],
+            serde_json::json!([])
+        );
+        assert!(status["pin"].is_null());
+    }
+
     /// 计划测试名保留：remote_status 的 host 载荷断言落在纯函数 host_payload 上
     /// （零 DB 接触——remote_status 本体是读 settings DAO 的薄装配，集成路径不测）
     #[test]
@@ -9901,5 +10953,380 @@ mod zcode_wiring_tests {
             1,
             "关停/重连不得重新授权（JWT 保留）"
         );
+    }
+}
+
+// ==== Task 1（RED → GREEN）：NQ 生产候选真正只读取获准线程 A ====
+#[cfg(all(windows, test))]
+mod nq_a_only_source_tests {
+    use super::*;
+    use crate::remote::codex_native_queue_identity as identity;
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+
+    const THREAD_A: &str = "01a17628-1111-7def-8123-000000000001";
+    const THREAD_B: &str = "01a17628-1111-7def-8123-000000000002";
+    const B_BODY: &str = "NQ-TASK1-B-BODY-SENTINEL";
+    const OTHER_BODY: &str = "NQ-TASK1-OTHER-HISTORY-SENTINEL";
+
+    /// 同时落 A、B 与另一工具历史夹具的真正磁盘隔离根。任何通用扫描一旦发生，
+    /// 这些正文都会被打开；A 专用源则完全不碰它们。
+    struct NqEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        root: tempfile::TempDir,
+        old: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl NqEnv {
+        fn new() -> Self {
+            let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("隔离根");
+            let tuvis = root.path().join(".tuvis");
+            std::fs::create_dir(&tuvis).expect(".tuvis");
+            let keys = [
+                "TUVIS_HOME",
+                super::codex_native_queue::ENV_SEND,
+                super::codex_native_queue::ENV_THREAD,
+                "TUVIS_CODEX_UIA_SEND",
+                "TUVIS_CODEX_UIA_THREADS",
+                "CODEX_HOME",
+            ];
+            let old = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            std::env::set_var("TUVIS_HOME", root.path());
+            std::env::set_var(super::codex_native_queue::ENV_SEND, "1");
+            std::env::set_var(super::codex_native_queue::ENV_THREAD, THREAD_A);
+            std::env::remove_var("TUVIS_CODEX_UIA_SEND");
+            std::env::remove_var("TUVIS_CODEX_UIA_THREADS");
+            std::env::remove_var("CODEX_HOME");
+
+            let codex_home = root.path().join(".codex");
+            let sessions = codex_home.join("sessions/2026/12/07");
+            std::fs::create_dir_all(&sessions).expect("sessions 目录");
+            let rollout_a = sessions.join(format!("rollout-a-{THREAD_A}.jsonl"));
+            let rollout_b = sessions.join(format!("rollout-b-{THREAD_B}.jsonl"));
+            std::fs::write(
+                &rollout_a,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({"ordinal":0,"type":"session_meta","payload":{"id":THREAD_A,"originator":"Codex Desktop","cwd":"C:/tmp/a"}}),
+                    serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_A,"item":{"type":"userMessage","text":"A-BODY"}}})
+                ),
+            )
+            .expect("A rollout");
+            std::fs::write(
+                &rollout_b,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({"ordinal":0,"type":"session_meta","payload":{"id":THREAD_B,"originator":"Codex Desktop","cwd":"C:/tmp/b"}}),
+                    serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_B,"item":{"type":"userMessage","text":B_BODY}}})
+                ),
+            )
+            .expect("B rollout");
+            let db = Connection::open(codex_home.join("state_5.sqlite")).expect("state db");
+            db.execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, archived INTEGER, rollout_path TEXT NOT NULL); DELETE FROM threads;",
+            )
+            .expect("threads 表");
+            for (id, path) in [(THREAD_A, &rollout_a), (THREAD_B, &rollout_b)] {
+                db.execute(
+                    "INSERT INTO threads VALUES(?1,'app',0,?2)",
+                    rusqlite::params![id, path.to_string_lossy()],
+                )
+                .expect("线程行");
+            }
+            drop(db);
+            let other = root.path().join(".dsh/sessions/other.jsonl");
+            std::fs::create_dir_all(other.parent().unwrap()).expect("dsh 目录");
+            std::fs::write(&other, OTHER_BODY).expect("另一工具历史");
+
+            let locator = identity::NativeQueueAppThreadLocator::resolve_with_roots(
+                PathBuf::from(root.path()),
+                codex_home,
+                THREAD_A,
+            )
+            .expect("A 定位器");
+            identity::install_test_native_queue_runtime(Some(identity::NativeQueueRuntime {
+                locator,
+                test_only: true,
+            }));
+            Self {
+                _lock: lock,
+                root,
+                old,
+            }
+        }
+    }
+
+    impl Drop for NqEnv {
+        fn drop(&mut self) {
+            identity::install_test_native_queue_runtime(None);
+            for (key, previous) in &self.old {
+                match previous {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = &self.root;
+        }
+    }
+
+    /// 造一份「通用历史扫描产物」——含 B 与另一工具的卡，绝不含 A。
+    /// 旧实现把它过滤成 A（或空）后才交前端；新实现必须压根不消费它。
+    fn generic_scan_snapshot() -> crate::session::SessionsResponse {
+        crate::session::SessionsResponse {
+            sessions: [
+                (THREAD_B, crate::session::AgentType::Codex),
+                ("other-tool-history", crate::session::AgentType::Claude),
+            ]
+            .into_iter()
+            .map(|(id, agent_type)| crate::session::Session {
+                id: id.to_string(),
+                agent_type,
+                project_name: String::new(),
+                project_path: String::new(),
+                title: None,
+                git_branch: None,
+                github_url: None,
+                status: crate::session::SessionStatus::Idle,
+                last_message: Some(format!("{B_BODY}/{OTHER_BODY}")),
+                last_message_role: None,
+                last_message_subagent_report: false,
+                flap_from_subagent_activity: false,
+                last_activity_at: String::new(),
+                pid: 0,
+                cpu_usage: 0.0,
+                active_subagent_count: 0,
+                form: crate::session::ProcessForm::App,
+                jump_supported: false,
+                unread: false,
+                unread_turned_green_at_ms: None,
+                dsh_instance_id: None,
+                dsh_subagent: None,
+                turn_termination: crate::session::TurnTermination::Unknown,
+            })
+            .collect(),
+            total_count: 2,
+            waiting_count: 0,
+        }
+    }
+
+    /// 生产装配入口（STATE）的显示源必须是 A 专用源：通用快照只有 B/另一工具时，
+    /// 结果只能是 A 本人；不得把通用扫描结果过滤成 A（那样 B 正文已经被打开）。
+    #[test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    fn nq_task1_child_production_state_display_source_is_a_only_not_filtered_generic_scan() {
+        let env = NqEnv::new();
+        assert!(
+            super::codex_native_queue::candidate_enabled(),
+            "前置：NQ 测试运行态已建立"
+        );
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::reset_for_test();
+        crate::adapter::scan_bus::publish_for_test(generic_scan_snapshot);
+        let st = state_for_test();
+        let display = (st.session_source)();
+        assert_eq!(
+            display.sessions.len(),
+            1,
+            "NQ 候选只列批准线程 A，实际：{display:?}"
+        );
+        assert_eq!(display.sessions[0].id, THREAD_A);
+        let json = serde_json::to_string(&display).expect("序列化");
+        assert!(!json.contains(THREAD_B), "B 不得出现在 NQ 会话源");
+        assert!(!json.contains(B_BODY), "B 正文不得被 NQ 会话源打开");
+        assert!(
+            !json.contains(OTHER_BODY),
+            "另一工具历史不得被 NQ 会话源打开"
+        );
+        assert_eq!(crate::adapter::scan_bus::scan_total(), 0);
+        let _ = env;
+    }
+
+    /// 生产装配入口的动作源（领票 / 写前复核）必须是 A 专用源：通用快照只有
+    /// B/另一工具时结果仍只能是 A，零通用扫描、零 B/另一工具历史打开。
+    /// 不在此处制造过期快照等待——全局 NQ 运行态的在场窗口越短，越不会污染并行用例。
+    #[test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    fn nq_task1_child_production_state_action_source_is_a_only_not_filtered_generic_scan() {
+        let env = NqEnv::new();
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::reset_for_test();
+        crate::adapter::scan_bus::publish_for_test(generic_scan_snapshot);
+        let st = state_for_test();
+        let action = st.fresh_session_source();
+        assert_eq!(action.sessions.len(), 1, "动作路径只允许 A");
+        assert_eq!(action.sessions[0].id, THREAD_A);
+        assert!(!serde_json::to_string(&action).unwrap().contains(B_BODY));
+        assert_eq!(crate::adapter::scan_bus::scan_total(), 0);
+        let _ = env;
+    }
+
+    /// Task 1 总入口（并行安全）：全局 NQ 运行态是进程级单例，若在本进程的
+    /// 并行用例里安装会让其它非候选端点误判为候选（403/503）。因此上面 7 条
+    /// 真正触碰运行态的用例标记 `#[ignore]`，由本 runner 在**独立子进程**里
+    /// 串行重放；生产装配/路由/端点入口全部在子进程内原样执行。
+    #[test]
+    fn nq_task1_subprocess_runner() {
+        let exe = std::env::current_exe().expect("测试进程路径");
+        let output = std::process::Command::new(exe)
+            .env_remove("TUVIS_CODEX_UIA_SEND")
+            .env_remove("TUVIS_CODEX_NATIVE_QUEUE_SEND")
+            .args(["--ignored", "nq_task1_child", "--test-threads=1"])
+            .output()
+            .expect("启动 NQ 子进程");
+        assert!(
+            output.status.success(),
+            "NQ A 专用源子进程用例必须全绿：\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("7 passed") && !stdout.contains("FAILED"),
+            "7 条子进程用例必须全部命中：{stdout}"
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ordinary_dev_production_startup_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn ordinary_dev_native_send_production_startup_recovers_before_serve_on() {
+        let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let tuvis_dir = tmp.path().join(".tuvis");
+        std::fs::create_dir_all(&tuvis_dir).unwrap();
+        let db_path = tuvis_dir.join("tuvis.db");
+        let codex_home = tmp.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS ordinary_startup_probe(x INTEGER);")
+            .unwrap();
+        let _runtime = crate::remote::ordinary_dev_native_send::install_runtime_from_sources(
+            crate::remote::ordinary_dev_native_send::StartupSources {
+                conn: &conn,
+                raw_db_path: &db_path,
+                codex_home: &codex_home,
+            },
+        )
+        .expect("普通 dev 装配必须成功");
+        crate::remote::ordinary_dev_native_send::mark_recoverable_for_test_unrecovered();
+        assert!(
+            !crate::remote::ordinary_dev_native_send::native_ready_allowed(),
+            "启动前必须处于未恢复态"
+        );
+
+        let store = crate::remote::pairing::DeviceStore::memory();
+        let hub = Arc::new(crate::services::opencode_native::NativeHub::new(
+            store.clone(),
+        ));
+        let state = Arc::new(crate::remote::server::test_remote_state_with_native_hub(
+            Arc::clone(&hub),
+        ));
+        let published = Arc::new(AtomicBool::new(false));
+        let listener_token = Arc::new(AtomicU64::new(0));
+        let reserved_token = Arc::new(AtomicU64::new(hub.reserve_http_bound_token()));
+        let prev_intent = SERVER_INTENT_REVISION.swap(1, Ordering::SeqCst);
+        let dummy_task = tauri::async_runtime::spawn(std::future::pending::<()>());
+        let prev_handle = SERVER_HANDLE.lock().unwrap().replace(ServerHandle {
+            task: dummy_task,
+            listener_epoch: Arc::clone(&listener_token),
+            reserved_listener_token: Arc::clone(&reserved_token),
+            tunnel_owner: 0,
+        });
+        let setup_done = Arc::new(tokio::sync::Notify::new());
+        let setup_signal = Arc::clone(&setup_done);
+        let setup: Arc<ServerSetupFn> = Arc::new(move |_| {
+            setup_signal.notify_one();
+        });
+
+        let task = tokio::spawn(run_server_task(
+            "127.0.0.1".to_string(),
+            0,
+            Arc::clone(&hub),
+            state,
+            false,
+            || Box::pin(async { Ok(()) }),
+            |_| {},
+            setup,
+            |_| {},
+            Arc::clone(&published),
+            Arc::clone(&listener_token),
+            Arc::clone(&reserved_token),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), setup_done.notified())
+            .await
+            .expect("生产启动路径必须在 5s 内进入 serve_on");
+        assert!(
+            published.load(Ordering::SeqCst),
+            "生产启动路径必须已发布监听"
+        );
+        assert!(
+            crate::remote::ordinary_dev_native_send::native_ready_allowed(),
+            "经 mod.rs 生产启动后普通 dev 必须完成恢复并放行 native_ready_allowed"
+        );
+        let mut prefs_probe = crate::remote::ordinary_dev_native_send::PreferencesProbe::default();
+        let probe_session = crate::session::Session {
+            id: "01a17628-1111-7def-8123-000000000001".into(),
+            agent_type: crate::session::AgentType::Codex,
+            project_name: String::new(),
+            project_path: String::new(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: crate::session::SessionStatus::Idle,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: String::new(),
+            pid: 1,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: crate::session::ProcessForm::App,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+            turn_termination: crate::session::TurnTermination::Unknown,
+        };
+        let eligibility = crate::remote::ordinary_dev_native_send::evaluate_eligibility(
+            &store,
+            "dev-1",
+            &probe_session,
+            None,
+            1_700_000_000_000,
+            &mut prefs_probe,
+        );
+        assert!(
+            !matches!(
+                eligibility,
+                Err(crate::remote::ordinary_dev_native_send::EligibilityError::NotAssembled)
+            ),
+            "恢复后不得再报 NotAssembled: {eligibility:?}"
+        );
+
+        task.abort();
+        let _ = task.await;
+        if let Some(handle) = SERVER_HANDLE.lock().unwrap().take() {
+            handle.abort();
+        }
+        *SERVER_HANDLE.lock().unwrap() = prev_handle;
+        SERVER_INTENT_REVISION.store(prev_intent, Ordering::SeqCst);
+        crate::remote::ordinary_dev_native_send::reset_runtime();
     }
 }

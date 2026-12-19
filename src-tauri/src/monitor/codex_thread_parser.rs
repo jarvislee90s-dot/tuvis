@@ -83,6 +83,21 @@ impl CodexThreadRoots {
     }
 }
 
+/// Codex App 正式线程来源白名单（NQ 正向归属证明；复审 R3-P1-1）。
+///
+/// **只做正向证明**：trim + 小写后仅接受明确的 App/Desktop 来源
+/// （`"app"`、`"vscode"`）；`"cli"`、`"exec"`、subagent JSON（`{...}`）、空串与
+/// 任何未知字符串一律拒绝（fail-closed）。
+///
+/// 不改变 [`list_recent_threads`] 普通看板模式既有的 `source NOT LIKE '{%'`
+/// 过滤（避免破坏非 NQ 场景的历史卡片展示）；严格的白名单判定集中在 NQ 正式
+/// 读链（`remote::content::read_codex_app_formal_messages_with`）执行。
+#[allow(dead_code)]
+pub(crate) fn is_codex_app_thread_source(source: &str) -> bool {
+    let normalized = source.trim().to_ascii_lowercase();
+    matches!(normalized.as_str(), "app" | "vscode")
+}
+
 /// 取目录下 `{prefix}{N}.sqlite` 中版本号 N 最大者（文件名带版本号，升级 state_5 →
 /// state_6 不破；按数值比较避免 state_10 < state_9 的字典序陷阱）。无匹配 → None。
 /// **`pub(crate)`（Task 9）**：H8 的队列库发现（`queue_` 前缀）复用同一份版本号发现口径，
@@ -124,21 +139,38 @@ pub fn build_sessions(
     now_s: i64,
     cli_claimed_ids: &HashSet<String>,
 ) -> Vec<Session> {
+    build_sessions_with_conflicts(roots, host, now_s, cli_claimed_ids).0
+}
+
+/// 同 [`build_sessions`]，但同时返回被 `cli_claimed_ids` 抑制的 Desktop 同 ID 列表，
+/// 供候选 `/file` 在展示层抑制之前保留 CLI/Desktop 冲突证据。
+pub fn build_sessions_with_conflicts(
+    roots: &CodexThreadRoots,
+    host: &AgentProcess,
+    now_s: i64,
+    cli_claimed_ids: &HashSet<String>,
+) -> (Vec<Session>, Vec<String>) {
     // 会话真相源打不开 → 整体降级为空（缺库/锁死/损坏不影响其他工具）
     let Some(conn) = open_readonly_with_timeout(&roots.state_db) else {
         debug!("Codex threads: state db 不可读，跳过 {:?}", roots.state_db);
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let threads = list_recent_threads(&conn, now_s);
+    let suppressed_conflicts: Vec<String> = threads
+        .iter()
+        .filter(|t| cli_claimed_ids.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
     // 内容投影库可选：缺失/锁死只损失精确状态推导，不阻卡
     let history = open_readonly_with_timeout(&roots.history_db);
     let descendants = load_descendant_activity(&conn, now_s);
 
-    threads
+    let sessions = threads
         .iter()
         .filter(|t| !cli_claimed_ids.contains(&t.id))
         .filter_map(|t| build_one(history.as_ref(), t, &descendants, host, now_s))
-        .collect()
+        .collect();
+    (sessions, suppressed_conflicts)
 }
 
 /// 近期会话枚举：24h 窗口 + archived 过滤 + 排除 subagent 源（source 为 JSON 结构
@@ -360,6 +392,11 @@ fn build_one(
     status = overlay_stale_with_descendants(status, age_ms, activity);
     if latest_turn.as_deref() == Some("failed") {
         status = SessionStatus::Finished;
+    }
+    // 被用户/宿主主动打断的回合不再是运行中/思考中（与 codex_parser TurnAborted -> Idle 同义），
+    // 否则尾部遗留的 userMessage 会让侧边栏永久卡在「思考中」。
+    if latest_turn.as_deref() == Some("interrupted") {
+        status = SessionStatus::Idle;
     }
     // R03-2：回合结束证据来自 `thread_turns.status`（宿主写下的生命周期事实）：
     // `completed → Completed`、`failed → Failed`、`interrupted → Aborted`；
@@ -973,6 +1010,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_sessions_with_conflicts_preserves_cli_claimed_desktop_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = fixture_roots(tmp.path());
+        let now_s = 1_700_000_000;
+        let conn = build_state_db(&roots.state_db);
+        insert_thread(
+            &conn,
+            "shared-cli-desktop-id",
+            tmp.path().to_str().unwrap(),
+            "shared",
+            now_s - 5,
+            false,
+            "app",
+            "",
+            "",
+        );
+        insert_thread(
+            &conn,
+            "desktop-only-id",
+            tmp.path().to_str().unwrap(),
+            "desktop-only",
+            now_s - 5,
+            false,
+            "app",
+            "",
+            "",
+        );
+        drop(conn);
+        let mut claimed = HashSet::new();
+        claimed.insert("shared-cli-desktop-id".to_string());
+        let host = fake_host();
+        let (sessions, conflicts) = build_sessions_with_conflicts(&roots, &host, now_s, &claimed);
+        assert_eq!(sessions.len(), 1, "展示层仍只出 desktop-only-id");
+        assert_eq!(sessions[0].id, "desktop-only-id");
+        assert_eq!(
+            conflicts,
+            vec!["shared-cli-desktop-id".to_string()],
+            "被 cli_claimed_ids 抑制的同 ID 冲突证据必须独立保留"
+        );
+    }
+
     // ===== R03-2（2026-11-27）：回合结束证据 =====
     //
     // `latest_turn`（thread_turns.status）是宿主写下的生命周期事实：
@@ -1034,5 +1113,41 @@ mod tests {
             TurnTermination::Unknown,
             "无 turns 投影（时间兜底 Idle）不得冒充 Completed"
         );
+    }
+
+    #[test]
+    fn interrupted_turn_overrides_trailing_user_message_to_idle() {
+        use crate::session::TurnTermination;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = fixture_roots(tmp.path());
+        let state = build_state_db(&roots.state_db);
+        insert_thread(
+            &state,
+            UUID_A,
+            "/tmp/proj",
+            "hi",
+            NOW - 5,
+            false,
+            "vscode",
+            "",
+            "",
+        );
+        drop(state);
+        let history = build_history_db(&roots.history_db);
+        insert_turn(&history, UUID_A, 1, "interrupted");
+        insert_item(
+            &history,
+            UUID_A,
+            2,
+            "userMessage",
+            r#"{"text":"Sleep 60 秒。"}"#,
+        );
+        drop(history);
+
+        let out = build_sessions(&roots, &fake_host(), NOW, &HashSet::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, SessionStatus::Idle);
+        assert_eq!(out[0].turn_termination, TurnTermination::Aborted);
     }
 }

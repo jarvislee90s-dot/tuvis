@@ -23,6 +23,10 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
+/// T4 4.4：W4 本机验收入口（**仅** Windows debug 候选构建编译）。
+///
+/// 这些命令只存在于候选桌面的 Tauri 命令面；移动 HTTP 路由没有对应入口，手机
+/// 无法触达。运行期还要求候选开关、两条批准原线程作用域与桌面本机批准设备
 /// 应用进程本次运行的稳定标识（进程内恒定、跨进程重启必变；首调时刻的纳秒时间戳）。
 /// 桌宠「物理坠落」按应用重启归位（2026-10-13 用户裁决）：前端启动时拿它比对
 /// localStorage 的运行标记，不一致 ⇒ 新一轮运行 ⇒ gravity 重置为关（会话内可再开）。
@@ -85,21 +89,576 @@ fn refresh_tray(
     plugins::system_tray::update_tray_with_presets_labeled(&app, &labels)
 }
 
+fn open_startup_log(home: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let dir = home.join(".tuvis").join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let log = dir.join("mam.log");
+    // 5MB 日志轮转只作用于所选根。
+    if std::fs::metadata(&log).is_ok_and(|meta| meta.len() > 5 * 1024 * 1024) {
+        let _ = std::fs::rename(&log, dir.join("mam.log.old"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+}
+
+fn append_startup_panic(path: &std::path::Path, info: impl std::fmt::Display) {
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(log, "[PANIC] {info}");
+    }
+}
+
+/// 候选构建的 asset 协议固定拒绝响应（架构裁决 D）。
+///
+/// 刻意不接收请求 URI：不解析路径、不访问磁盘，也不复用 Tauri 内置 asset
+/// 协议的文件读取实现。候选配置虽然启用 `assetProtocol`（满足编译期
+/// `protocol-asset` 特性门），运行期一律返回空体 403。
+#[allow(dead_code)]
+fn candidate_asset_denied_response() -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(http::StatusCode::FORBIDDEN)
+        .body(Vec::new())
+        .expect("static 403 response must be constructible")
+}
+
+/// 候选 asset 协议处理器：忽略请求内容，固定走拒绝响应。
+#[allow(dead_code)]
+fn candidate_asset_protocol_response(_request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
+    candidate_asset_denied_response()
+}
+
+// 构建期写入的候选装配证明：`Some(identifier)` 表示本构建正是该受控候选，
+// `None` 表示不是这两个 Windows 候选之一。由 `build.rs` 在读取**本次有效合并
+// 配置**（含 `TAURI_CONFIG` overlay）后生成。
+//
+// 证明只说明「构建时的配置合格」，不能替代运行时对实际 Context 的核对；
+// 两者必须同时成立。
+include!(concat!(
+    env!("OUT_DIR"),
+    "/candidate_asset_protocol_proof.rs"
+));
+
+/// 候选 asset 协议装配是否满足隔离前提。
+///
+/// ## 为什么不再读 `assetProtocol.enable`
+///
+/// `tauri-utils` 的 codegen（`impl ToTokens for AssetProtocolConfig`）只发出
+/// `scope`，其余字段走 `..Default::default()`——因此 `generate_context!()` 嵌进
+/// 运行时的 `enable` **恒为 `false`**，任何读取它的断言都必然失败。`enable` 的真实
+/// 消费者只有构建期的 `Config::features()`（`enable == true` → 要求
+/// `protocol-asset` feature），所以它的证明放在 `build.rs`（见
+/// `CANDIDATE_ASSET_PROTOCOL_PROOF`）。
+///
+/// 运行时只核对三件事，缺一即拒：
+/// 1. 本构建为该候选生成了证明；
+/// 2. 实际交给 builder 的 Context 身份就是该候选；
+/// 3. 该 Context 的 scope 恰为字面空数组（`FsScope::AllowedPaths([])`）——
+///    对象形式（`{"allow":[]}`）或非空 scope 都不满足隔离前提。
+///
+/// 不满足时调用方应拒绝启动，而不是回退到内置 asset 处理器。
+#[allow(dead_code)]
+fn candidate_asset_protocol_is_deny_all(
+    proof: Option<&str>,
+    expected_identifier: &str,
+    config: &tauri::utils::config::Config,
+) -> bool {
+    proof == Some(expected_identifier)
+        && config.identifier == expected_identifier
+        && matches!(
+            &config.app.security.asset_protocol.scope,
+            tauri::utils::config::FsScope::AllowedPaths(paths) if paths.is_empty()
+        )
+}
+
+// =============================================================================
+// M2 Task 5 · Windows Codex Native Dev 专用启动（仅 Windows debug）
+// =============================================================================
+
+/// 专用形态的编译期装配事实：只有完整 `windows-codex-native-dev` 才是 NativeDev。
+/// 其余构建不签发完整装配 permit，专用启动在这里拒绝，不生成任何可信发送能力。
+///
+/// `dead_code`：非原生队列族构建只走下面的「已声明失败」桩，本函数在那里不被调用。
+#[cfg(all(windows, debug_assertions))]
+#[allow(dead_code)]
+fn windows_codex_dev_build_assembly() -> remote::windows_codex_dev_runtime::BuildAssembly {
+    if cfg!(feature = "windows-codex-native-dev") {
+        remote::windows_codex_dev_runtime::BuildAssembly::NativeDev
+    } else {
+        remote::windows_codex_dev_runtime::BuildAssembly::ScopedWithoutNativeSender
+    }
+}
+
+/// 运行根必须逐字等于 `%LOCALAPPDATA%\Tuvis\CodexNativeDev\runtime` 的规范化结果。
+#[cfg(all(windows, debug_assertions))]
+#[allow(dead_code)]
+fn windows_codex_dev_root_isolated(
+    local_app_data: &std::path::Path,
+    runtime_root: &std::path::Path,
+) -> bool {
+    use remote::windows_codex_dev_runtime as dev;
+
+    let Ok(expected) = dev::runtime_root_for(local_app_data) else {
+        return false;
+    };
+    let (Ok(expected), Ok(actual)) = (
+        std::fs::canonicalize(expected),
+        std::fs::canonicalize(runtime_root),
+    ) else {
+        return false;
+    };
+    expected == actual
+}
+
+/// 专用批准文件必须对位专用库：文件来自本机固定根，设备行在专用库中有效且未吊销。
+///
+/// 返回批准设备 ID（供守卫签发 permit 时携带绑定事实）；任一核验失败 → `None`。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn windows_codex_dev_approval_bound(runtime_root: &std::path::Path) -> Option<String> {
+    use remote::windows_codex_dev_runtime as dev;
+
+    // Windows 规范路径带 `\\?\` 前缀；统一成同一份规范根再核对，避免
+    // 「同一目录、两种文本」在 DB 绑定检查里误拒。
+    let runtime_root = std::fs::canonicalize(runtime_root).ok()?;
+    let device_id = dev::approved_device_id_in(&runtime_root).ok()?;
+    let db_path = runtime_root
+        .join(dev::STATE_DIR_NAME)
+        .join(dev::DB_FILE_NAME);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    if !remote::codex_native_queue::conn_store_bound_to_root(&conn, &runtime_root) {
+        return None;
+    }
+    remote::pairing::device_valid(&conn, &device_id, chrono::Utc::now().timestamp_millis())
+        .then_some(device_id)
+}
+
+/// 正式读者解析并证明批准 A。读者模块只在专用 scope / 既有候选特性下编入；
+/// 未编入时明确拒绝，绝不把「未装配」当成可发送。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn windows_codex_dev_resolve_locator(
+    runtime_root: &std::path::Path,
+    home: &std::path::Path,
+    thread_id: &str,
+) -> Result<std::sync::Arc<remote::codex_native_queue_identity::NativeQueueAppThreadLocator>, String>
+{
+    // 原始 `~/.codex` 文本由守卫认可后传入，父端不从 HTTP / SQLite / argv 换根。
+    let raw_codex_home = home.join(".codex");
+    // 专用 dev 路径也必须先登记本次启动认可的范围：否则 reader 子进程拿不到
+    // APPROVED_* 私有环境白名单，按 fail-closed 直接拒绝（不得从请求帧反推授权）。
+    // data_root 用守卫认可的隔离运行根，与下面 resolve_via_reader 的入参逐字一致。
+    let startup = remote::codex_native_queue_identity::startup_scope_for_approved_paths(
+        thread_id,
+        runtime_root,
+        &raw_codex_home,
+    )
+    .map_err(|error| error.reason_code().to_owned())?;
+    remote::codex_native_queue_identity::set_startup_scope(startup);
+    remote::codex_native_queue_identity::NativeQueueAppThreadLocator::resolve_via_reader(
+        runtime_root,
+        &raw_codex_home,
+        thread_id,
+    )
+    .map(std::sync::Arc::new)
+    .map_err(|error| error.reason_code().to_owned())
+}
+
+/// 专用入口（**原生队列族构建**）：返回 `true` 表示本次进程已被专用形态接管，
+/// 调用方必须立即返回，绝不 fallthrough 到普通建库、监听恢复、scan 或 Tauri
+/// 托盘/后台任务。
+///
+/// 本函数引用 `codex_native_queue_identity`（正式读者/定位器），因此必须与原生
+/// 队列族使用**同一编译谓词 P**；未编入该族的构建走下面的「已声明失败」桩。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
+    use remote::windows_codex_dev_runtime as dev;
+
+    let identifier = context.config().identifier.as_str();
+    // M1 / 旧 Mac 候选有各自的启动守卫；M2 profile 不得越过它们的分流，
+    // 否则一个已声明但损坏的 M2 profile 会阻断旧候选。
+    if identifier == candidate_guard::WINDOWS_NATIVE_QUEUE_IDENTIFIER
+        || identifier == candidate_guard::CANDIDATE_IDENTIFIER
+    {
+        return false;
+    }
+    let dedicated = identifier == candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER;
+    let resolved = match dev::profile_state_from_system() {
+        Ok(state) => state,
+        // 普通 Windows dev 仍允许「本机根本没有 LOCALAPPDATA」沿用旧行为；
+        // 专用 identifier 下同条件属于已请求的失败，必须由显式入口自检拦住。
+        Err(dev::ProfileError::LocalAppDataUnavailable) if !dedicated => return false,
+        Err(error) => candidate_guard::exit_as_candidate(&error.to_string()),
+    };
+    // 显式 identifier 只接受 Declared；普通 identifier 遇到 Declared 也必须拒绝，
+    // 避免带有效 profile 却以普通 identifier 启动成公网实例。
+    let plan = if dedicated {
+        dev::plan_explicit_entry(Ok(resolved.clone()))
+    } else {
+        dev::plan_default_entry(Ok(resolved.clone()))
+    }
+    .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error.to_string()));
+    if plan == dev::DevLaunchPlan::NormalDev {
+        return false;
+    }
+    if !dedicated {
+        candidate_guard::exit_as_candidate("windows_codex_native_dev_identifier_mismatch");
+    }
+    let profile = resolved
+        .profile()
+        .expect("Declared 状态必带 profile")
+        .clone();
+    let local_app_data = dev::local_app_data_from(std::env::var_os("LOCALAPPDATA").as_deref())
+        .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error.to_string()));
+    let runtime_root = dev::runtime_root_for(&local_app_data)
+        .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error.to_string()));
+    let assembly = windows_codex_dev_build_assembly();
+
+    // 守卫先核 identifier/环境/独占根/**profile.listenIp:19431 绑定**，再调用本
+    // 范围内前置检查（批准 + R6 正式读者），返回绑定事实；任一项失败都释放预留
+    // listener，绝不落回普通入口。
+    let home = dirs::home_dir().unwrap_or_else(|| {
+        candidate_guard::exit_as_candidate("windows_codex_native_dev_home_unknown")
+    });
+    let thread_id = profile.thread_id.clone();
+    let listen_ip = profile.listen_ip;
+    // 正式读者在守卫范围内前置检查内完成（Resolve + VerifyBoundA）；定位器经
+    // 本局部变量交回，不写全局单例、不重新解析。
+    let mut preflight_locator: Option<
+        std::sync::Arc<remote::codex_native_queue_identity::NativeQueueAppThreadLocator>,
+    > = None;
+    let mut startup = candidate_guard::verify_windows_codex_native_dev_startup_with_ip(
+        identifier,
+        dirs::home_dir,
+        || {
+            if assembly != dev::BuildAssembly::NativeDev {
+                return Err("codex_native_dev_build_not_assembled");
+            }
+            if !windows_codex_dev_root_isolated(&local_app_data, &runtime_root) {
+                return Err("codex_native_dev_root_not_isolated");
+            }
+            let Some(approved_device_id) = windows_codex_dev_approval_bound(&runtime_root) else {
+                return Err("codex_native_dev_approval_missing");
+            };
+            // 正式读者：ResolveApprovedA + VerifyBoundA 都在受控阻塞边界内同步完成，
+            // 任一失败即拒绝（不得把「未装配/超时」当成可发送）。
+            let locator = windows_codex_dev_resolve_locator(&runtime_root, &home, &thread_id)
+                .map_err(|error| {
+                    log::error!("codex_native_dev_reader_resolve_failed: {error}");
+                    // 专用启动是受控诊断形态：把真实 reason 打到 stderr，
+                    // 否则启动失败只剩一个固定串，无法定位是哪个 reader 阶段拒绝。
+                    eprintln!("CODEX_NATIVE_DEV_READER_RESOLVE_FAILED={error}");
+                    "codex_native_dev_reader_not_verified"
+                })?;
+            let reader_client = remote::codex_native_queue_identity::capture_reader_port()
+                .ok_or("codex_native_dev_reader_port_unavailable")?;
+            locator
+                .verify_via_reader_with(&reader_client)
+                .map_err(|error| {
+                    let reason = error.locator_error().reason_code();
+                    log::error!("codex_native_dev_reader_verify_failed: {reason}");
+                    eprintln!("CODEX_NATIVE_DEV_READER_VERIFY_FAILED={reason}");
+                    "codex_native_dev_reader_not_verified"
+                })?;
+            preflight_locator = Some(locator);
+            Ok(candidate_guard::ScopedDevPreflightFacts {
+                approved_device_id,
+                approved_thread_id: thread_id.clone(),
+                reader_resolve_verified: true,
+                reader_verify_bound_verified: true,
+            })
+        },
+        listen_ip,
+        std::env::args_os().nth(1).is_some(),
+    )
+    .unwrap_or_else(|error| candidate_guard::exit_as_candidate(error))
+    .unwrap_or_else(|| candidate_guard::exit_as_candidate("windows_codex_native_dev_not_selected"));
+
+    let proven_root = startup.root.clone();
+    if !windows_codex_dev_root_isolated(&local_app_data, &proven_root) {
+        candidate_guard::exit_as_candidate("codex_native_dev_root_not_isolated");
+    }
+    // 正式读者已在范围内前置检查里完成 Resolve + VerifyBoundA；这里只取回同一份
+    // 定位器（不重新解析、不再开库）。
+    let locator = preflight_locator.take().unwrap_or_else(|| {
+        candidate_guard::exit_as_candidate("codex_native_dev_reader_not_verified")
+    });
+    // 所有运行层事实均已逐项证明后再走统一核验，第一拒绝层保持固定顺序。
+    // 检查项来自**本链实际完成的门**（每一门失败都已在上方 exit，走到这里即已证）：
+    // 装配、隔离根、批准（读库成功）、端口（已预约且地址断言通过）、正式读者。
+    let checks = dev::DeclaredProfileChecks {
+        build_assembled: dev::CheckOutcome::Proven,
+        runtime_root_isolated: dev::CheckOutcome::Proven,
+        device_approval_bound: dev::CheckOutcome::Proven,
+        listener_addr_verified: dev::CheckOutcome::Proven,
+        reader_verified: dev::CheckOutcome::Proven,
+    };
+    if let Err(error) =
+        dev::verify_declared_profile(&profile, &dev::SystemLocalIpv4Ownership, &checks)
+    {
+        candidate_guard::exit_as_candidate(&error.to_string());
+    }
+
+    // 预留 listener 先取出（随后 `startup.permit` 会被移动进策略；不能半边移动）。
+    let listener = startup
+        .take_listener()
+        .unwrap_or_else(|| candidate_guard::exit_as_candidate("codex_native_dev_listener_missing"));
+    let policy = dev::ScopedDevPolicy::new(startup.permit.clone(), &local_app_data, profile)
+        .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error.to_string()));
+    // 就绪断言（缺口 1）：预留 listener 的实际地址必须逐字等于
+    // `profile.listenIp:19431`；不匹配即拒绝，绝不发布 ready。
+    let expected_addr = policy.listen_addr();
+    let actual_addr = listener.local_addr().unwrap_or_else(|error| {
+        candidate_guard::exit_as_candidate(&format!(
+            "codex_native_dev_listener_addr_unverified:{error}"
+        ))
+    });
+    if let Err(error) = dev::ensure_bound_listen_addr(actual_addr, policy.profile().listen_ip) {
+        candidate_guard::exit_as_candidate(&error.to_string());
+    }
+    if actual_addr != expected_addr {
+        candidate_guard::exit_as_candidate("codex_native_dev_listener_addr_mismatch");
+    }
+    // `assemble_scoped_dev_services` 把预留的 std listener 转成 tokio listener，
+    // 必须在 Tokio runtime 上下文内完成（与既有 M1 bind/listener 装配同纪律）。
+    let services = tauri::async_runtime::block_on(async {
+        remote::server::assemble_scoped_dev_services(&policy, locator, listener)
+    })
+    .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error));
+    let runtime = std::sync::Arc::new(dev::WindowsCodexDevRuntime::assemble(
+        policy,
+        services,
+        app_run_id(),
+    ));
+
+    // 专用 context 只用于专用 Tauri 外壳；asset 协议固定 403，不读任何本地文件。
+    let dedicated_context = app_tauri_context();
+    if !candidate_asset_protocol_is_deny_all(
+        CANDIDATE_ASSET_PROTOCOL_PROOF,
+        candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER,
+        dedicated_context.config(),
+    ) {
+        candidate_guard::exit_as_candidate(
+            "windows_codex_native_dev_asset_protocol_must_be_enabled_with_empty_scope",
+        );
+    }
+    let runtime_for_setup = runtime.clone();
+    let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("asset", |_context, request| {
+            candidate_asset_protocol_response(request)
+        })
+        .setup(move |app| {
+            app.manage(runtime_for_setup.clone());
+            let served = tauri::async_runtime::block_on(async move {
+                dev::serve_windows_codex_native_dev_listener(runtime_for_setup).await
+            });
+            if let Err(error) = served {
+                candidate_guard::exit_as_candidate(error.code());
+            }
+            // 就绪断言：实际监听地址必须逐字等于 profile.listenIp:19431。
+            // 恢复失败时 serve_listener 不会执行（且状态槽被清空），这里必然不等。
+            let expected = dev::listen_addr_for(listen_ip);
+            if remote::server::windows_codex_native_dev_listening_addr() != Some(expected) {
+                candidate_guard::exit_as_candidate("codex_native_dev_listener_not_live");
+            }
+            Ok(())
+        });
+    let app = builder
+        .build(dedicated_context)
+        .expect("error while building windows codex native dev application");
+    app.run(move |_app, event| {
+        // 持有 lease 直到进程退出；专用形态不运行普通退出清理/隧道关闭。
+        let _startup_lease = &startup;
+        if matches!(event, tauri::RunEvent::Exit) {
+            // 普通 cleanup 会触碰日用资源与隧道，专用形态刻意不执行。
+        }
+    });
+    true
+}
+
+/// **成对 cfg 桩**：未编入原生队列族（谓词 P 为假）的构建里，专用入口不可能
+/// 成立——本构建没有正式读者/原生发送器，专用 profile 即使声明也只能是「已声明
+/// 的失败」，绝不能降级成普通公网实例。这里返回 `false`（未接管）且**不改变**
+/// 普通 dev 的任何行为；真实形态核验由启动器/`dev-preflight` 在入口侧拒绝。
+#[cfg(all(windows, debug_assertions))]
+#[cfg(not(any(
+    feature = "native-queue-phase1-candidate",
+    feature = "native-queue-reader-tests",
+    feature = "native-queue-e2e",
+    feature = "windows-codex-dev-scope",
+    test
+)))]
+fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
+    // 专用 identifier 但本构建没有原生队列族（无正式读者/原生发送器）：
+    // 这是「已声明的失败」，**不得**静默降级成普通公网实例（那会让一个声明了
+    // 专用运行的构建以普通 dev 形态监听 9420 并沿用日用配对库）。
+    if context.config().identifier == candidate_guard::WINDOWS_CODEX_NATIVE_DEV_IDENTIFIER {
+        candidate_guard::exit_as_candidate("codex_native_dev_build_not_assembled");
+    }
+    false
+}
+
+fn app_tauri_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 候选隔离启动守卫（2026-11-13 裁决）：先取 Tauri Context 识别 identifier，
     // 候选构建在任何日志/数据库/资源/Hook/桥接/远程恢复**之前**核验隔离启动条件；
     // 不满足 → 「请通过候选启动脚本打开」并立即退出。真实构建 identifier 不同，
     // 本分支恒跳过（行为零变化）。
-    let context = tauri::generate_context!();
-    if context.config().identifier == candidate_guard::CANDIDATE_IDENTIFIER {
+    let context = app_tauri_context();
+    // =============================================================================
+    // M2 Task 5 · Windows Codex Native Dev **专用启动分支**
+    // =============================================================================
+    // 位置纪律：在**任何日志、普通建库、监听恢复、scan 或 Tauri 副作用之前**走本
+    // 分支，**避免 fallthrough**——专用形态**不**落回普通模式（那会把「已声明的
+    // 专用」悄悄降级成普通公网实例）。
+    //
+    // 本分支**不**做的事：
+    // * 不 `remote::STATE.clone()`（专用实例持有独立 Store 与 A 源）；
+    // * 不翻转 `candidate_enabled()`（普通路径行为零变化）；
+    // * 不写 `codex_native_queue_identity` 的全局单例（M2 不在 `establish` 写全局
+    //   ——A 由**专用上下文**持有）；
+    // * 不挂普通托盘写控制、不启用普通后台恢复、不启动通用 scan_bus。
+    #[cfg(all(windows, debug_assertions))]
+    if run_windows_codex_native_dev(&context) {
+        // 专用形态已接管本次进程：正常返回即结束 run()（**不**继续普通启动链）。
+        return;
+    }
+    // 原生队列第一阶段候选（T4）：把隔离启动守卫放在**任何日志/建库/扫描/监听
+    // 之前**。只有 `native-queue-phase1-candidate` 证据构建编译本分支；普通构建
+    // 与 UIA 候选不编入，行为逐字不变。守卫失败按受控启动错误退出（stderr +
+    // 立即退出），绝不落回普通模式或沿用日用数据根。成功后保留句柄（实例互斥 +
+    // 已预留的 19430 监听）直到进程结束，并在启动服务时交付该监听。
+    #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
+    let native_queue_startup = candidate_guard::verify_windows_native_queue_startup(
+        &context.config().identifier,
+        dirs::home_dir,
+        || Ok(()),
+    )
+    .unwrap_or_else(|error| candidate_guard::exit_as_candidate(error));
+    #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
+    if native_queue_startup.is_some() {
+        let scope = remote::codex_native_queue::candidate_scope()
+            .unwrap_or_else(|_| candidate_guard::exit_as_candidate("nq_scope_invalid"));
+        // Task 1 · 步骤 3：走**真实读者子进程**（`ResolveApprovedA`）解析并证明
+        // 批准线程 A，父端只拿到期望定位描述（路径 + FileId + 来源 + 首行对位）。
+        //
+        // 启动范围（隔离资料根 + **原始**默认 `.codex` 根）只来自启动 guard
+        // 认可的启动范围：**不**从 HTTP / SQLite 记录 / argv 用户参数 / PATH 取得。
+        // 父端 canonicalize 会吞掉「原始根路径」检查，所以这里传**原始**文本
+        // （`home.join(".codex")`），由 reader 侧逐字 + 归一双重核对。
+        let home = dirs::home_dir().unwrap_or_else(|| {
+            candidate_guard::exit_as_candidate("nq_codex_home_override_forbidden")
+        });
+        let raw_codex_home = home.join(".codex");
+        let data_root = remote::codex_native_queue::candidate_data_root_isolated()
+            .unwrap_or_else(|code| candidate_guard::exit_as_candidate(code));
+        // 严格无损 UTF-8：原始根任一不可无损表示即拒，绝不用 to_string_lossy
+        // 把替换字符写进授权范围（R6 §3）。
+        let startup = remote::codex_native_queue_identity::startup_scope_for_approved_paths(
+            &scope.thread_id,
+            &data_root,
+            &raw_codex_home,
+        )
+        .unwrap_or_else(|error| candidate_guard::exit_as_candidate(error.reason_code()));
+        // 登记本次启动认可的范围：后续每次读者调用都把它放进本次子进程的
+        // 私有环境白名单，reader 在**首个文件打开前**对位请求的 A/roots。
+        remote::codex_native_queue_identity::set_startup_scope(startup);
+        let locator =
+            remote::codex_native_queue_identity::NativeQueueAppThreadLocator::resolve_via_reader(
+                &data_root,
+                &raw_codex_home,
+                &scope.thread_id,
+            )
+            .unwrap_or_else(|e| candidate_guard::exit_as_candidate(e.reason_code()));
+        // 只有**干净结果**才建立运行态；启动拒绝**不退普通模式**（按启动错误退出）。
+        let permit = candidate_guard::NativeQueueStartupPermit::issue_from_guard();
+        remote::codex_native_queue_identity::establish(
+            permit,
+            remote::codex_native_queue_identity::NativeQueueRuntime {
+                locator,
+                test_only: false,
+            },
+        )
+        .unwrap_or_else(|e| candidate_guard::exit_as_candidate(e));
+    }
+    #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
+    let native_queue_root = native_queue_startup
+        .as_ref()
+        .map(|startup| startup.root.clone());
+    #[cfg(not(all(windows, feature = "native-queue-phase1-candidate")))]
+    let native_queue_root: Option<std::path::PathBuf> = None;
+    let native_queue_candidate = native_queue_root.is_some();
+    let isolated_candidate = native_queue_candidate;
+    let candidate_isolated_root = native_queue_root.clone();
+    #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
+    let mut native_queue_listener = if native_queue_candidate {
+        Some(
+            tauri::async_runtime::block_on(
+                crate::remote::server::bind_windows_native_queue_candidate_listener(),
+            )
+            .unwrap_or_else(|error| candidate_guard::exit_as_candidate(&error)),
+        )
+    } else {
+        None
+    };
+    let candidate_policy = if context.config().identifier == candidate_guard::CANDIDATE_IDENTIFIER {
+        if !cfg!(debug_assertions) {
+            candidate_guard::exit_as_candidate(
+                "候选构建仅支持 debug 模式，禁止以 release 形态启动",
+            );
+        }
+        remote::candidate_read_scope::mark_candidate_build();
         let env = candidate_guard::CandidateStartupEnv::from_process_env();
         if let Err(error) =
             candidate_guard::verify_candidate_startup(&env, std::env::current_exe().ok())
         {
             candidate_guard::exit_as_candidate(&error);
         }
-    }
+        // 启动核验通过后立即固定 CandidatePolicy（含批准根与项目目录的 dev/ino），
+        // 避免延迟到首次 /file 读取才固定而被启动后替换的目录绕过。
+        Some(remote::candidate_read_scope::policy())
+    } else {
+        None
+    };
     // 日志**写文件**而非 stderr（2026-10-03 终端污染事故）：debug exe 以分离方式
     // 启动时没有自己的控制台，AttachConsole 读屏/注入期间其它线程的 stderr 写入
     // 会落进**被附加的外部终端**（活体实证：claude TUI 表单行被 兔维斯 WARN 日志
@@ -107,69 +666,99 @@ pub fn run() {
     // 且日志可回查。文件打不开（权限等）→ 回落 stderr（旧行为）。
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    let opened = dirs::home_dir().and_then(|h| {
-        let dir = h.join(".tuvis").join("logs");
-        let _ = std::fs::create_dir_all(&dir);
-        let log = dir.join("mam.log");
-        // **5MB 轮转**（评审 M4）：info 级每轮扫描都有行，无上限会无限膨胀——
-        // 超限把当前文件挪去 mam.log.old（单代轮转，够回查）再重新开
-        if let Ok(meta) = std::fs::metadata(&log) {
-            if meta.len() > 5 * 1024 * 1024 {
-                let _ = std::fs::rename(&log, dir.join("mam.log.old"));
-            }
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .ok()
-    });
-    let _ = match opened {
+    let log_home = candidate_isolated_root.or_else(dirs::home_dir);
+    let opened = log_home.as_deref().and_then(|h| open_startup_log(h).ok());
+    let logger_init = match opened {
         Some(file) => builder
             .target(env_logger::Target::Pipe(Box::new(file)))
             .try_init(),
-        None => builder.try_init(), // 回落 stderr：终端污染可能复发（M4 申报——可检测）
+        None if native_queue_candidate => {
+            candidate_guard::exit_as_candidate("windows_native_queue_candidate_log_open_failed")
+        }
+        None => builder.try_init(), // 日用保留 stderr 回落。
     };
+    if native_queue_candidate && logger_init.is_err() {
+        candidate_guard::exit_as_candidate("windows_native_queue_candidate_log_init_failed");
+    }
+    if let Some(error) = remote::candidate_read_scope::fixed_invalid_error(candidate_policy) {
+        log::error!("候选读取范围配置非法，读链按全拒策略运行: {error}");
+    }
     // **panic 消息也写日志文件**（评审 M3）：默认 panic hook 写 stderr，AttachConsole
     // 竞态下同样会污染外部终端。包一层：先落文件再交还原 hook。
-    let panic_target = dirs::home_dir().map(|h| h.join(".tuvis").join("logs").join("mam.log"));
+    let panic_target = log_home.map(|h| h.join(".tuvis").join("logs").join("mam.log"));
     // 默认 hook 在**非 panicking 时**先取下保存——hook 内调用 take_hook 在新版
     // Rust 会 panic（cannot modify the panic hook from a panicking thread），
     // 递归 panic 直接 abort 且吞掉真实错误（12:47 启动实录）
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(path) = &panic_target {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "[PANIC] {info}");
-            }
+            append_startup_panic(path, info);
         }
         default_hook(info);
     }));
     database::init();
-    // 后台增量导入（仅导入 DB 中不存在的 name）+ 补链，不阻塞启动
-    std::thread::spawn(|| {
-        // 清扫 .import-staging 崩溃残留（issue #32-3）：必须先于增量导入/补链执行，
-        // 二者可能耗时数秒，期间 IPC 已可用、用户可能已发起导入，晚清扫会误删活跃暂存区
-        services::pet::sweep_staging();
-        // 预设 v2：孤儿暂存回移 + 注册表回填（先于导入/补链，保证表口径就绪）
-        services::preset::stash::recover_orphans();
-        for msg in services::preset::check_snapshot_invariants() {
-            log::warn!("预设快照不变量违背: {}", msg);
-        }
-        services::resource::backfill_registry();
-        // 预设 v2（spec §13）：账本-磁盘漂移扫描，启动时 warn 收口
-        for d in services::resource::reconcile::scan_drift() {
-            log::warn!("[漂移{}] {} {}", d.kind, d.extension_id, d.path);
-        }
-        services::auto_import_extensions(false);
-        services::sync_imported_skill_links();
-    });
-    monitor::hooks::register_all_hooks();
+
+    // =============================================================================
+    // 普通 Windows dev · 原生文本发送运行许可装配（P0-7）
+    // =============================================================================
+    // 位置纪律：**必须在所有候选/专用守卫判完之后**（此处），且满足**三项同时成立**
+    // 才从实际 Store 装配：
+    //   ① 编译期：编入了**普通入口**特性（`windows-codex-ordinary-native-dev`）——
+    //      单凭 `windows-codex-native-core` 只编能力，**不授予**运行许可；
+    //   ② identifier 是普通 Windows 实例（不是 M1/UIA/Mac 候选、不是专用 dev）；
+    //   ③ 候选互斥已判完：M1 与 UIA 候选都未接管本次进程（会提前 return/exit）。
+    // 错误候选先拒绝，**不**在判定前触碰惰性 DB（那会先迁移/建库）。
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-ordinary-native-dev"
+        )
+    ))]
+    {
+        let identifier = context.config().identifier.as_str();
+        // 资格判定是**纯函数**（不碰 DB）；不成立就直接跳过，绝不先访问惰性库。
+        // 生产路径固定走 `startup_install_if_eligible`：它先判定、后访问 Store，
+        // 与启动矩阵测试断言的是**同一个**入口。
+        // 记录装配结果（不再 `let _ =` 丢弃）：装配失败必须能在启动日志里查到，
+        // 否则「运行态没起来」只能靠后续请求 503 反推。
+        let installed = remote::ordinary_dev_native_send::startup_install_if_eligible(
+            cfg!(any(
+                feature = "windows-codex-ordinary-native-dev",
+                feature = "codex-ordinary-native-dev"
+            )),
+            identifier,
+            isolated_candidate,
+        );
+        log::info!(
+            "普通 dev 原生队列装配结果: installed={} touched_store={}",
+            installed.installed,
+            installed.touched_store
+        );
+    }
+    // Windows 候选不自动导入日用资源、补链或向真实工具注册 Hook。
+    if !isolated_candidate {
+        // 后台增量导入（仅导入 DB 中不存在的 name）+ 补链，不阻塞启动
+        std::thread::spawn(|| {
+            // 清扫 .import-staging 崩溃残留（issue #32-3）：必须先于增量导入/补链执行，
+            // 二者可能耗时数秒，期间 IPC 已可用、用户可能已发起导入，晚清扫会误删活跃暂存区
+            services::pet::sweep_staging();
+            // 预设 v2：孤儿暂存回移 + 注册表回填（先于导入/补链，保证表口径就绪）
+            services::preset::stash::recover_orphans();
+            for msg in services::preset::check_snapshot_invariants() {
+                log::warn!("预设快照不变量违背: {}", msg);
+            }
+            services::resource::backfill_registry();
+            // 预设 v2（spec §13）：账本-磁盘漂移扫描，启动时 warn 收口
+            for d in services::resource::reconcile::scan_drift() {
+                log::warn!("[漂移{}] {} {}", d.kind, d.extension_id, d.path);
+            }
+            services::auto_import_extensions(false);
+            services::sync_imported_skill_links();
+        });
+        monitor::hooks::register_all_hooks();
+    }
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -179,7 +768,7 @@ pub fn run() {
                 let _ = window.show();
             }
         }))
-        .setup(|app| {
+        .setup(move |app| {
             // 开机自启静默面（2026-10-11）：自启注册项带 --tuvis-autostart 识别参数，
             // 检测到 → 主窗口不弹（托盘常驻，需要时从托盘点开）。手动启动无此参数，
             // 永远正常显窗；桌宠不受影响（按其自身开关照常出现）。窗口虽以
@@ -191,28 +780,100 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-            // 在 dev 模式下自动打开 devtools，启用 CDP 远程调试
+            // 在 dev 模式下自动打开 devtools，启用 CDP 远程调试。
+            // F0 探针要求 Tuvis 保持真后台：devtools 是独立可见窗口，会抢焦点，
+            // 只有 Windows debug 的 F0 探针环境会跳过，macOS 不消费该变量。
             #[cfg(debug_assertions)]
+            if !isolated_candidate
+                && candidate_guard::should_open_debug_devtools(cfg!(windows), false)
             {
                 if let Some(window) = app.get_webview_window("main") {
                     window.open_devtools();
                 }
             }
+            // macOS AX 通道：可选地在启动时**主动请求**辅助功能权限。
+            //
+            // 为什么需要这条：本机 macOS 的「隐私与安全性」面板不列「辅助功能」，
+            // 无法手动把裸二进制加进去；只有 App 自己调用带 prompt 的
+            // `AXIsProcessTrustedWithOptions`，系统才会弹出授权对话框并把本进程
+            // 加进 TCC 列表。
+            //
+            // 只在 `TUVIS_CODEX_AX_REQUEST_TRUST=1` 时触发——正常启动不弹任何对话框。
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            if std::env::var("TUVIS_CODEX_AX_REQUEST_TRUST").as_deref() == Ok("1") {
+                crate::services::codex_desktop_ax_bindings::request_trust_with_prompt();
+            }
             // 桌宠窗口：延迟创建（spec §4.1）。不能在 setup 里立即建——Windows 上主窗口
             // WebView2 控制器初始化期存在竞态，立即创建会偶发 E_INVALIDARG 且被
             // tauri 吞错成幽灵窗口（详见 commands/pet.rs 模块注释）；延迟 800ms 避开
-            let pet_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                if let Err(e) = commands::pet::create_pet_window(&pet_handle) {
-                    log::warn!("pet window create failed: {}", e);
-                }
-            });
+            if !isolated_candidate {
+                let pet_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    if let Err(e) = commands::pet::create_pet_window(&pet_handle) {
+                        log::warn!("pet window create failed: {}", e);
+                    }
+                });
+            }
             // M4：全局句柄落位（先于 restore_on_launch——隧道自启即可发通知）
             let _ = crate::remote::events::APP_HANDLE.set(app.handle().clone());
             // 会话扫描总线必须早于远控 listener 恢复：首个远程读取即使撞上首扫，
             // 也会等待成功快照，而不会把初始化中的 degraded 空结果当成真实空列表。
+            // Task 1：NQ 生产候选在启动通用扫描之前完成分流——已建立运行态即只读取
+            // 获准线程 A 的专用源，绝不启动通用历史扫描（B / 其它工具历史零打开）。
+            // 普通实例、Mac AX 与 UIA 候选逐字保留原启动顺序与行为。
+            #[cfg(all(
+                windows,
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            ))]
+            if crate::remote::codex_native_queue_identity::established().is_some() {
+                log::info!("native_queue_a_only_session_source: 已跳过通用 scan_bus");
+            } else {
+                crate::adapter::scan_bus::start(app.handle().clone());
+            }
+            #[cfg(not(all(
+                windows,
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )))]
             crate::adapter::scan_bus::start(app.handle().clone());
+            #[cfg(all(windows, feature = "native-queue-phase1-candidate"))]
+            if native_queue_candidate {
+                app.manage(tauri::async_runtime::block_on(async {
+                    crate::remote::install_zcode_hub()
+                }));
+                let _ = crate::remote::ensure_pin_auto();
+                let listener = native_queue_listener
+                    .take()
+                    .expect("candidate listener was reserved before initialization");
+                if let Err(error) = tauri::async_runtime::block_on(async move {
+                    crate::remote::server::serve_windows_native_queue_candidate_listener(listener)
+                }) {
+                    log::error!("windows_native_queue_candidate_listener_failed: {error}");
+                    candidate_guard::exit_as_candidate(&error);
+                }
+                if crate::remote::server::windows_native_queue_candidate_listening_port()
+                    != candidate_guard::windows_native_queue_candidate_port()
+                {
+                    candidate_guard::exit_as_candidate(
+                        "windows_native_queue_candidate_listener_not_live",
+                    );
+                }
+                return Ok(());
+            }
             // R1（OpenCode 看板窗口观察）：异步采集 TUI 只读插件的路由读数入快照缓存
             // （monitor::opencode_observation），find_sessions 同步消费——失败静默降级
             // 为无观察，不影响扫描主链路
@@ -541,6 +1202,9 @@ pub fn run() {
         // S1：自动适配（新设置，缺省开）+ 适配状态 DTO
         remote::remote_toggle_codex_auto_adapt,
         remote::codex_adapt_status,
+        // M2：Windows Codex App 文本两键偏好（原生线程优先 / Desktop IPC 文本兼容）。
+        // 桌面设置页的唯一写入口；未注册时真实点击会 invoke 失败（浏览器 mock 掩盖）。
+        remote::remote_set_windows_codex_text_preference,
         // M7 W5：桌面端写审计查看（最近 N 条，只读）
         inject::inject_list_audit,
         // 用量域（计划①）：采集 / 大看板 / 记录页 / CSV / 设置读写
@@ -641,8 +1305,8 @@ pub fn run() {
     let app = builder
         .build(context)
         .expect("error while building tauri application");
-    app.run(|_app, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(move |_app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
             exit_cleanup();
         }
     });
@@ -676,6 +1340,207 @@ pub(crate) fn exit_cleanup() {
     let killed = crate::inject::headless::runner::shutdown_inflight();
     if killed > 0 {
         log::info!("退出：已终结 {killed} 个在飞无头进程树");
+    }
+}
+
+#[cfg(test)]
+mod candidate_asset_protocol_tests {
+    use super::*;
+    use tauri::utils::config::{AssetProtocolConfig, FsScope};
+
+    fn request(uri: &str) -> http::Request<Vec<u8>> {
+        http::Request::builder().uri(uri).body(Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn candidate_asset_protocol_is_fixed_403_with_empty_body() {
+        for uri in [
+            "asset://localhost/C:/Windows/win.ini",
+            "asset://localhost/../../etc/passwd",
+            "https://asset.localhost/%2e%2e/%2e%2e/secret",
+        ] {
+            let response = candidate_asset_protocol_response(request(uri));
+            assert_eq!(response.status(), http::StatusCode::FORBIDDEN, "{uri}");
+            assert!(response.body().is_empty(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn candidate_asset_protocol_never_reads_the_requested_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"candidate-asset-sentinel").unwrap();
+        let uri = format!(
+            "asset://localhost/{}",
+            secret.to_string_lossy().replace('\\', "/")
+        );
+        let response = candidate_asset_protocol_response(request(&uri));
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+        assert!(response.body().is_empty());
+        assert!(!response.body().starts_with(b"candidate-asset-sentinel"));
+    }
+
+    /// 构造一份只用于谓词测试的最小配置。
+    ///
+    /// 注意：这里刻意把 `enable` 设成 **false** —— 运行时 Context 里的 `enable`
+    /// 恒为 false（codegen 丢弃该字段），谓词不得依赖它。
+    fn config_with(identifier: &str, scope: FsScope) -> tauri::utils::config::Config {
+        let mut config: tauri::utils::config::Config =
+            serde_json::from_value(serde_json::json!({"identifier": identifier})).unwrap();
+        config.app.security.asset_protocol = AssetProtocolConfig {
+            enable: false,
+            scope,
+        };
+        config
+    }
+
+    #[test]
+    fn candidate_asset_protocol_requires_proof_identity_and_empty_list_scope() {
+        const UIA: &str = "com.jarvis.tuvis.windows-uia-candidate";
+        const DEV: &str = "com.jarvis.tuvis.windows-codex-native-dev";
+        let empty = || FsScope::AllowedPaths(Vec::new());
+
+        // 正例：证明匹配 + Context 身份匹配 + 字面空数组 scope。
+        // 即使运行时 `enable` 为 false（codegen 的真实行为），也必须通过。
+        for identifier in [UIA, DEV] {
+            assert!(
+                candidate_asset_protocol_is_deny_all(
+                    Some(identifier),
+                    identifier,
+                    &config_with(identifier, empty())
+                ),
+                "{identifier} 应通过"
+            );
+        }
+
+        // 正例：把运行时 enable 改成 true，结论不变（该字段不参与判定）。
+        for identifier in [UIA, DEV] {
+            let mut config = config_with(identifier, empty());
+            config.app.security.asset_protocol.enable = true;
+            assert!(
+                candidate_asset_protocol_is_deny_all(Some(identifier), identifier, &config),
+                "{identifier} 在 enable=true 时结论应不变"
+            );
+        }
+
+        // 负例：无构建期证明。
+        assert!(!candidate_asset_protocol_is_deny_all(
+            None,
+            UIA,
+            &config_with(UIA, empty())
+        ));
+
+        // 负例：串用另一个候选的证明。
+        assert!(!candidate_asset_protocol_is_deny_all(
+            Some(DEV),
+            UIA,
+            &config_with(UIA, empty())
+        ));
+        assert!(!candidate_asset_protocol_is_deny_all(
+            Some(UIA),
+            DEV,
+            &config_with(DEV, empty())
+        ));
+
+        // 负例：Context 身份失配（证明说的候选 ≠ 实际 Context 的 identifier）。
+        assert!(!candidate_asset_protocol_is_deny_all(
+            Some(UIA),
+            UIA,
+            &config_with(DEV, empty())
+        ));
+
+        // 负例：非空 scope。即使 enable=true 也不得放行。
+        for identifier in [UIA, DEV] {
+            let mut config = config_with(
+                identifier,
+                FsScope::AllowedPaths(vec![std::path::PathBuf::from("$HOME/.tuvis/pets/**")]),
+            );
+            config.app.security.asset_protocol.enable = true;
+            assert!(
+                !candidate_asset_protocol_is_deny_all(Some(identifier), identifier, &config),
+                "{identifier} 非空 scope 必须拒绝"
+            );
+        }
+
+        // 负例：对象形式的空 scope（`{"allow":[]}` 反序列化成 `FsScope::Scope`）。
+        for identifier in [UIA, DEV] {
+            let mut config = config_with(
+                identifier,
+                FsScope::Scope {
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    require_literal_leading_dot: None,
+                },
+            );
+            config.app.security.asset_protocol.enable = true;
+            assert!(
+                !candidate_asset_protocol_is_deny_all(Some(identifier), identifier, &config),
+                "{identifier} 对象形式空 scope 必须拒绝"
+            );
+        }
+    }
+
+    /// 两份受控 overlay 都必须显式写 `enable: true` 与 `scope: []`。
+    ///
+    /// 类型化配置无法区分「显式写出」与「来自默认值」，所以这里直接查源码 JSON。
+    #[test]
+    fn candidate_overlays_declare_explicit_deny_all_asset_protocol() {
+        let (path, identifier) = (
+            "../../scripts/tauri.windows-codex-native-dev.conf.json",
+            "com.jarvis.tuvis.windows-codex-native-dev",
+        );
+        // 只为断言「显式声明」；文件内容由 cargo 的 include_str! 固定在编译期。
+        let raw = include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json");
+        let overlay: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            overlay["identifier"],
+            serde_json::json!(identifier),
+            "{path}"
+        );
+        let asset = overlay["app"]["security"]["assetProtocol"].clone();
+        assert_eq!(asset["enable"], serde_json::json!(true), "{path}");
+        assert_eq!(asset["scope"], serde_json::json!([]), "{path}");
+    }
+
+    /// 本构建的证明与运行时守卫必须一致：候选构建 → 证明匹配且守卫通过；
+    /// 非候选构建 → 证明为 None 且守卫对任何候选都拒绝。
+    #[test]
+    fn candidate_asset_protocol_proof_matches_this_build() {
+        let candidates = ["com.jarvis.tuvis.windows-codex-native-dev"];
+        let context: tauri::Context<tauri::Wry> = super::app_tauri_context();
+        let runtime_identifier = context.config().identifier.clone();
+        let is_candidate = candidates.contains(&runtime_identifier.as_str());
+
+        if is_candidate {
+            assert_eq!(
+                CANDIDATE_ASSET_PROTOCOL_PROOF,
+                Some(runtime_identifier.as_str()),
+                "候选构建必须生成与自身 identifier 匹配的证明"
+            );
+            assert!(
+                candidate_asset_protocol_is_deny_all(
+                    CANDIDATE_ASSET_PROTOCOL_PROOF,
+                    CANDIDATE_ASSET_PROTOCOL_PROOF.expect("候选构建必有证明"),
+                    context.config(),
+                ),
+                "候选构建的证明、Context 身份与空 scope 必须同时成立"
+            );
+        } else {
+            assert_eq!(
+                CANDIDATE_ASSET_PROTOCOL_PROOF, None,
+                "非候选构建不得生成候选证明"
+            );
+            for identifier in candidates {
+                assert!(
+                    !candidate_asset_protocol_is_deny_all(
+                        CANDIDATE_ASSET_PROTOCOL_PROOF,
+                        identifier,
+                        &config_with(identifier, FsScope::AllowedPaths(Vec::new())),
+                    ),
+                    "非候选构建对 {identifier} 必须拒绝"
+                );
+            }
+        }
     }
 }
 
@@ -737,6 +1602,30 @@ mod scan_bus_start_order_tests {
         assert!(
             attributor < resume && resume < auth_serve,
             "启动恢复必须先于授权域装配段（attributor 之后）：{attributor} < {resume} < {auth_serve}"
+        );
+    }
+}
+
+// ==== Task 1：启动阶段 NQ 分流的源码级锁 ====
+#[cfg(test)]
+mod nq_task1_startup_split_tests {
+    #[test]
+    fn nq_split_precedes_generic_scan_bus_start() {
+        let src = include_str!("lib.rs");
+        let nq = src
+            .find("codex_native_queue_identity::established().is_some()")
+            .expect("启动阶段必须先判 NQ 运行态");
+        let scan = src
+            .find("crate::adapter::scan_bus::start(app.handle().clone())")
+            .expect("普通实例仍须启动通用 Scan Bus");
+        let remote = src.find("crate::remote::restore_on_launch();").unwrap();
+        assert!(nq < scan, "NQ 分流必须早于通用 scan_bus::start");
+        assert!(scan < remote, "普通路径启动顺序不得改变");
+
+        let assembly = include_str!("remote/mod.rs");
+        assert!(
+            assembly.contains("established().map(|rt| rt.locator.a_session_source())"),
+            "生产装配必须以已建立运行态的定位器提供 A 专用会话源"
         );
     }
 }

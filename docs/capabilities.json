@@ -1,6 +1,6 @@
 {
   "$comment": "能力矩阵唯一维护源。中英 README 由 pnpm sync:capabilities 生成；官网按同名应用 tag 同步此文件。支持状态、名称、备注和单元格说明只在此修改。",
-  "updated": "2026-12-14",
+  "updated": "2026-12-19",
   "legend": {
     "yes": "✅ 支持",
     "partial": "◐ 部分",
@@ -168,8 +168,8 @@
             "dsh": "yes",
             "openclaw": "no"
           },
-          "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex APP 走 Desktop IPC（按操作契约逐项开放），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 OpenCode v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
-          "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex APP uses Desktop IPC, opened per operation against its contract; OpenCode uses the official native channel (complete on macOS; per-operation admission for the registered OpenCode v2.4.3 managed service on Windows, with explicit `--server` read-only); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
+          "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex App 优先 Desktop IPC，不可用时走官方原生队列 `codex queue`（支持文本、路径附件与忙时本地队列；macOS 另提供极窄 AX 停止/继续，Windows 零 UIA），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 OpenCode v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
+          "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex App prefers Desktop IPC and falls back to the official native `codex queue` channel (text, workspace path attachments and busy local queue; macOS adds narrow AX stop/continue while Windows stays zero-UIA); OpenCode uses the official native channel (complete on macOS; per-operation admission for the registered OpenCode v2.4.3 managed service on Windows, with explicit `--server` read-only); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
         },
         {
           "name": "手机 · 新建会话",
@@ -328,8 +328,8 @@
         "en": "terminal injection (experimental)"
       },
       "codex": {
-        "zh": "CLI 终端注入 / APP 桌面 IPC",
-        "en": "CLI terminal injection / APP Desktop IPC"
+        "zh": "CLI 终端注入 / App 桌面 IPC · 原生队列",
+        "en": "CLI terminal injection / App Desktop IPC · native queue"
       },
       "opencode": {
         "zh": "原生通道 · Windows 逐操作",
@@ -369,8 +369,8 @@
   },
   "notes": {
     "codex": {
-      "zh": "Codex CLI 通过终端操作，仅在能核验答题面板时提供答题卡。Codex App 通过桌面 IPC 按会话开放命令、文件和权限审批、异步问答及待发队列。",
-      "en": "Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App uses desktop IPC for command, file and permission approvals, asynchronous questions and queued messages where supported by the session."
+      "zh": "Codex CLI 通过终端操作，仅在能核验答题面板时提供答题卡。Codex App 优先走桌面 IPC；IPC 不可用时支持官方原生队列 `codex queue`（纯文本、工作区路径附件、忙时 Tuvis 本地队列自动接力，开发模式启用并受证据门控）。macOS 额外提供严格窗口标题对位的极窄 AX 停止/继续与三态自动续发；Windows 已清理 UIA 停止/继续路径，保持零 UIA。",
+      "en": "Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App prefers desktop IPC and falls back to the official native `codex queue` channel (plain text, workspace path attachments, and busy local queue auto-handoff, enabled in dev mode under evidence gates). macOS also provides title-verified narrow AX stop/continue and three-state auto-resume; Windows removes UIA stop/continue and stays zero-UIA."
     },
     "dshPlatform": {
       "zh": "DSH 支持原生问答与官方控制台。已核验的 macOS 官方包仅对 Bash 的 `workspace-write` 和 `danger-full-access` 提供允许一次或拒绝，计划和整段授权仍在官方端处理。Windows 原生操控和 macOS Web 写入待验证，Windows Web 暂不支持实例绑定。",

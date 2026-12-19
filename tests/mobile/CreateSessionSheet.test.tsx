@@ -190,6 +190,12 @@ function installFetch() {
       if (routes.projectsStatus) return new Response("", { status: routes.projectsStatus });
       return new Response(JSON.stringify({ projects: routes.projects ?? [] }), { status: 200 });
     }
+    if (url.includes("/m/api/v1/pair/status")) {
+      return new Response(
+        JSON.stringify({ paired: true, approved: true, hostId: routes.hostId ?? "host-test" }),
+        { status: 200 }
+      );
+    }
     if (url.includes("/m/api/v1/host")) {
       return new Response(
         JSON.stringify({
@@ -3086,6 +3092,11 @@ describe("Board 新建会话入口", () => {
           { status: 200 }
         );
       }
+      if (url === "/m/api/v1/pair/status") {
+        return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-r08" }), {
+          status: 200,
+        });
+      }
       if (url === "/m/api/v1/host") {
         return new Response(
           JSON.stringify({
@@ -3216,6 +3227,11 @@ describe("Board 新建会话入口", () => {
           { status: 200 }
         );
       }
+      if (url === "/m/api/v1/pair/status") {
+        return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-r08" }), {
+          status: 200,
+        });
+      }
       if (url === "/m/api/v1/host") {
         return new Response(
           JSON.stringify({
@@ -3325,6 +3341,11 @@ describe("Board 新建会话入口", () => {
     vi.stubGlobal("EventSource", ScriptedEventSource);
     const f = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url === "/m/api/v1/pair/status") {
+        return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-r08" }), {
+          status: 200,
+        });
+      }
       if (url === "/m/api/v1/host") {
         return new Response(
           JSON.stringify({
@@ -3447,6 +3468,11 @@ describe("C05 关闭期间迟到的 done", () => {
           JSON.stringify({ taskId: 1, requestId: originalRequestId, hasActiveSession: false }),
           { status: 200 }
         );
+      }
+      if (url === "/m/api/v1/pair/status") {
+        return new Response(JSON.stringify({ paired: true, approved: true, hostId: "host-r08" }), {
+          status: 200,
+        });
       }
       if (url === "/m/api/v1/host") {
         return new Response(

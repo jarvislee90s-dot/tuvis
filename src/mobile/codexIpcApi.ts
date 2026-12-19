@@ -30,7 +30,13 @@ export type CodexActionState =
   "queued" | "reserved" | "accepted" | "rejected" | "unknown" | "cancelled";
 
 /** 控制路由。`headless_compat` 仅普通消息可降级；审批/回答绝不降级为普通消息。 */
-export type ControlRoute = "desktop_ipc" | "headless_compat" | "none";
+export type ControlRoute =
+  | "desktop_ipc"
+  | "desktop_ax"
+  | "desktop_uia"
+  | "desktop_native_queue"
+  | "headless_compat"
+  | "none";
 
 /** 能力档位（spec F8）：用户看到的是实际能力。`read_only` = #172 解耦新增的只读档
  *  （读链已取证、写未开放；旧后端不会下发该值）。 */
@@ -174,6 +180,9 @@ export interface ActionReceipt {
 
 /** 动作视图（不携带正文/答案）。position = 当前设备视角的 FIFO 位置（1 起）。 */
 export interface CodexActionView {
+  route?: ControlRoute;
+  status?: string;
+  reasonCode?: string;
   actionId: string;
   state: CodexActionState;
   position: number | null;
@@ -188,6 +197,25 @@ export interface CodexActionView {
    *  有值，accepted/unknown/cancelled 行为 undefined。剥签名/单行化/截断等
    *  展示规约在 CodexQueuePanel.queueRowPreview。 */
   textPreview?: string;
+  /* ===== Windows 原生队列（`desktop_native_queue`）阶段投影 =====
+   * 旧后端/其它通道缺省 → undefined，前端不猜；`phase` 与 HTTP `status`
+   * （`desktop_native_queue_*`）二选一成对出现。`cliQueueId` 只证明 CLI 受理，
+   * 绝不表示送达；`mightHaveSubmitted`/`draftMayBeKept`/`needsDesktopConfirmation`
+   * 是服务端结算事实，前端按原值展示，不自行反推。 */
+  phase?:
+    | "local_queued"
+    | "about_to_spawn"
+    | "not_sent"
+    | "queued_waiting"
+    | "observed_in_thread"
+    | "replied_completed"
+    | "unknown";
+  cliQueueId?: string | null;
+  mightHaveSubmitted?: boolean;
+  draftMayBeKept?: boolean;
+  needsDesktopConfirmation?: boolean;
+  /** 人工通过 `force-continue` 解除后的 `unknown` 屏障标记；前端据此清理旧本地恢复锚。 */
+  barrierReleased?: boolean;
 }
 
 /** S3 投递阶段（`CodexActionView.stage`；serde snake_case）。 */
@@ -202,6 +230,8 @@ export interface CodexQueueView {
   actions: CodexActionView[];
   blockedReasonCode: string | null;
   blockedActionIds?: string[];
+  /** 后端 `CodexQueueView.barrier_action_ids` 实际序列化为 `barrierActionIds`。 */
+  barrierActionIds?: string[];
   canInterrupt?: boolean;
   /** 当前线程存在暂停行。旧后端可能省略暂停字段。 */
   queuePaused?: boolean;
@@ -531,6 +561,43 @@ export interface ThreadProjection {
   /** T03：新鲜镜像同次观察的活动回合 id（「停止本轮」按钮的目标；**不替代后端
    *  writer 校验**）。idle/unknown/stale/旧载荷 → undefined/null（不猜）。 */
   activeTurnId?: string | null;
+  /** 任务 11-C：极窄 Stop 逃生通道状态（只读）。 */
+  stopEscape?: StopEscapeInfo;
+}
+
+/** 任务 11-C：`GET /session-send-info` 与 `GET /codex/thread` 下发的只读 Stop/Continue 逃生状态。 */
+export interface StopEscapeInfo {
+  available: boolean;
+  channel: "desktop_ipc" | "narrow_ui_stop" | "none";
+  reasonCode?: string;
+  requiresAxPermission: boolean;
+  continueAvailable?: boolean;
+  continueChannel?: "narrow_ui_continue" | "none";
+  continueReasonCode?: string | null;
+  composerState?: "normal" | "running_stop" | "paused_continue" | "window_mismatch";
+}
+
+export interface ContinueTurnResult {
+  ok: boolean;
+  continued: boolean;
+  uncertain: boolean;
+  channel?: "narrow_ui_continue";
+  reasonCode: string | null;
+}
+
+/** 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。 */
+export interface PendingCardOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingCardSnapshot {
+  id: string;
+  source: string;
+  kind: "question" | "plan" | "approval_notice";
+  prompt: string;
+  options?: PendingCardOption[];
+  allowsFreeInput: boolean;
 }
 
 /** 同代只读消息页状态（与 Rust `MessagesPageStatus` 逐字对齐；非正常状态不得
@@ -563,12 +630,15 @@ export const CODEX_ACTION_VERIFY_PATH = "/m/api/v1/codex/action/verify";
 export const CODEX_ACTION_MANUAL_RESUME_PATH = "/m/api/v1/codex/action/manual-resume";
 export const CODEX_QUEUE_PATH = "/m/api/v1/codex/queue";
 export const CODEX_QUEUE_RETRACT_PATH = "/m/api/v1/codex/queue/retract";
+/** 暂停本地队列派发。 */
+export const CODEX_QUEUE_PAUSE_PATH = "/m/api/v1/codex/queue/pause";
 /** S2：打断后持久暂停的唯一解除出口。 */
 export const CODEX_QUEUE_RESUME_PATH = "/m/api/v1/codex/queue/resume";
 export const CODEX_QUEUE_FORCE_CONTINUE_PATH = "/m/api/v1/codex/queue/force-continue";
 /** T06：已入队消息的显式优先处理（越队派发既有 queued 行；不接受正文副本）。 */
 export const CODEX_QUEUE_PRIORITIZE_PATH = "/m/api/v1/codex/queue/prioritize";
 export const CODEX_TURN_INTERRUPT_PATH = "/m/api/v1/codex/turn/interrupt";
+export const CODEX_TURN_CONTINUE_PATH = "/m/api/v1/codex/turn/continue";
 /** F03：异步题正式答题（独立动作；不进普通消息 FIFO）。 */
 export const CODEX_ASYNC_ANSWER_PATH = "/m/api/v1/codex/async-answer";
 /** F08：适配详情（只读）与开关（与桌面设置同源）。 */
@@ -1209,14 +1279,22 @@ export async function respondCodexPending(body: PendingResponseBody): Promise<Ac
 // ==== 动作查询 / 队列 ====
 
 /** 查询动作状态（只读核对；404 = 其他设备的动作/不存在 → ApiError）。
- *  `signal`：可选取消信号（T1 自动轮询的单次 10s 时限/换锚取消用）。 */
+ *  `signal`：可选取消信号（T1 自动轮询的单次 10s 时限/换锚取消用）。
+ *  `nqThreadId`/`actionTicket`：Windows 原生队列的批准线程（`nq_thread_id`）与
+ *  服务端签发票据（复用 `action_ticket`）；不传即不出现。 */
 export async function fetchCodexAction(
-  actionId: string,
-  signal?: AbortSignal
+  actionId: string | undefined,
+  signal?: AbortSignal,
+  nqThreadId?: string,
+  actionTicket?: string
 ): Promise<CodexActionView> {
   let r: Response;
   try {
-    r = await fetch(`${CODEX_ACTION_PATH}?${new URLSearchParams({ action_id: actionId })}`, {
+    const params = new URLSearchParams();
+    if (actionId !== undefined) params.set("action_id", actionId);
+    if (nqThreadId !== undefined) params.set("nq_thread_id", nqThreadId);
+    if (actionTicket !== undefined) params.set("action_ticket", actionTicket);
+    r = await fetch(`${CODEX_ACTION_PATH}?${params}`, {
       signal,
     });
   } catch (e) {
@@ -1297,6 +1375,10 @@ export interface InterruptTurnResult {
   expectedTurnId: string | null;
   /** uncertain=true 时的机器码（timeout / caller_dropped 等）；其余为 null。 */
   reasonCode?: string | null;
+  /** 任务 11-C：narrow_ui_stop 通道返回字段。 */
+  channel?: "desktop_ipc" | "narrow_ui_stop";
+  interrupted?: boolean;
+  queuePaused?: boolean;
 }
 
 /** 打断桌面 Codex 当前回合（2026-10-21 新增）。
@@ -1331,6 +1413,70 @@ export async function interruptCodexTurn(
     uncertain: raw.uncertain === true,
     interruptedTurnId: raw.interruptedTurnId ?? null,
     expectedTurnId: raw.expectedTurnId ?? null,
+    reasonCode: raw.reasonCode ?? null,
+    ...(raw.channel ? { channel: raw.channel } : {}),
+    ...(raw.interrupted !== undefined ? { interrupted: raw.interrupted === true } : {}),
+    ...(raw.queuePaused !== undefined ? { queuePaused: raw.queuePaused === true } : {}),
+  };
+}
+
+const CODEX_STOP_ESCAPE_PATH = "/m/api/v1/codex/stop-escape";
+
+export interface CodexStopEscapeSnapshot {
+  stopEscape: StopEscapeInfo;
+  barrierBlocked?: boolean;
+  queuePaused?: boolean;
+  localQueuedCount?: number;
+}
+
+/** 零副作用只读三态探测：查询当前 Codex App 会话的 Stop / Continue / 窗口对位与队列摘要。 */
+export async function fetchCodexStopEscape(
+  sessionId: string
+): Promise<CodexStopEscapeSnapshot | null> {
+  try {
+    const r = await fetch(`${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+      method: "GET",
+    });
+    if (!r.ok) return null;
+    const raw = (await r.json()) as {
+      stopEscape?: StopEscapeInfo;
+      barrierBlocked?: boolean;
+      queuePaused?: boolean;
+      localQueuedCount?: number;
+    };
+    if (!raw.stopEscape) return null;
+    return {
+      stopEscape: raw.stopEscape,
+      ...(typeof raw.barrierBlocked === "boolean" ? { barrierBlocked: raw.barrierBlocked } : {}),
+      ...(typeof raw.queuePaused === "boolean" ? { queuePaused: raw.queuePaused } : {}),
+      ...(typeof raw.localQueuedCount === "number"
+        ? { localQueuedCount: raw.localQueuedCount }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 极窄 Continue：单次触发 Codex Desktop 暂停态下的唯一 `▶ 继续` 按钮，恢复内部队列消费。 */
+export async function continueCodexTurn(sessionId: string): Promise<ContinueTurnResult> {
+  let r: Response;
+  try {
+    r = await fetch(CODEX_TURN_CONTINUE_PATH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+  } catch (e) {
+    throw networkFail("codex/turn/continue", e);
+  }
+  if (!r.ok) throw await toApiError("codex/turn/continue", r);
+  const raw = (await r.json()) as Partial<ContinueTurnResult>;
+  return {
+    ok: raw.ok === true,
+    continued: raw.continued === true,
+    uncertain: raw.uncertain === true,
+    ...(raw.channel ? { channel: raw.channel } : {}),
     reasonCode: raw.reasonCode ?? null,
   };
 }
@@ -1428,6 +1574,23 @@ export async function manualResumeCodexAction(
   }
   if (!r.ok) throw await toApiError("codex/action/manual-resume", r);
   return (await r.json()) as CodexManualResumeResult;
+}
+
+export async function pauseCodexQueue(
+  sessionId: string
+): Promise<{ ok: boolean; queuePaused: boolean }> {
+  let r: Response;
+  try {
+    r = await fetch(CODEX_QUEUE_PAUSE_PATH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+  } catch (e) {
+    throw networkFail("codex/queue/pause", e);
+  }
+  if (!r.ok) throw await toApiError("codex/queue/pause", r);
+  return (await r.json()) as { ok: boolean; queuePaused: boolean };
 }
 
 /**
@@ -1536,6 +1699,8 @@ export function newActionId(): string {
 
 /** 适配详情（GET /codex/adapt-status；**不携包路径/源码**）。 */
 export interface CodexAdaptDetails {
+  desktopObservation?: import("@/lib/api/remote").CodexDesktopObservation;
+  resultUnknown?: boolean | null;
   sessionId: string;
   systemVersion: string;
   tuvisVersion: string;
@@ -1592,6 +1757,8 @@ function asAdaptDetails(v: unknown): CodexAdaptDetails {
     autoAdaptEnabled: d.autoAdaptEnabled,
     hintSeen: d.hintSeen,
     effectiveOperations: asEffectiveOperations(d.effectiveOperations),
+    desktopObservation: d.desktopObservation,
+    resultUnknown: typeof d.resultUnknown === "boolean" ? d.resultUnknown : null,
     lastFailure:
       d.lastFailure && typeof d.lastFailure === "object"
         ? {
@@ -1707,21 +1874,24 @@ export async function answerCodexAsyncGroup(
   return receipt;
 }
 
-/** queued→cancelled CAS 成功才返回可编辑正文；409 不得回填。 */
+/** queued→cancelled CAS 成功才返回可编辑正文；传 text 时为本地队列就地编辑。409 不得回填。 */
 export async function editCodexQueueMessage(
   sessionId: string,
-  actionId: string
-): Promise<{ actionId: string; text: string }> {
+  actionId: string,
+  text?: string
+): Promise<{ actionId: string; text: string; state?: string }> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/codex/queue/edit", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, actionId }),
+      body: JSON.stringify(
+        text !== undefined ? { sessionId, actionId, text } : { sessionId, actionId }
+      ),
     });
   } catch (e) {
     throw networkFail("codex/queue/edit", e);
   }
   if (!r.ok) throw await toApiError("codex/queue/edit", r);
-  return (await r.json()) as { actionId: string; text: string };
+  return (await r.json()) as { actionId: string; text: string; state?: string };
 }

@@ -41,10 +41,12 @@ import {
   fetchCodexQueue,
   forceContinueCodexAction,
   editCodexQueueMessage,
+  pauseCodexQueue,
   prioritizeCodexQueueMessage,
   resumeCodexQueue,
   retractCodexAction,
   type CodexActionState,
+  type CodexActionView,
   type CodexPrioritizeResult,
   type CodexQueueView,
 } from "./codexIpcApi";
@@ -72,7 +74,17 @@ const QUEUE_OBSERVE_WINDOW_MS = 12000;
 const MANUAL_STOP_PAUSE_RECOVERY_MS = 30_000;
 
 /** 动作状态 → 展示词（snake_case wire 词 → 用户可读；unknown 如实「结果未知」） */
-function stateLabel(s: CodexActionState): string {
+function stateLabel(s: CodexActionState, phase?: CodexActionView["phase"]): string {
+  switch (phase) {
+    case "queued_waiting":
+      return i18n.t("mobile.codex.composer.desktopNativeQueue_queued");
+    case "observed_in_thread":
+      return i18n.t("mobile.codex.composer.desktopNativeQueue_observed");
+    case "replied_completed":
+      return i18n.t("mobile.codex.composer.desktopNativeQueue_replied");
+    case "about_to_spawn":
+      return i18n.t("mobile.codex.composer.desktopNativeQueue_pending");
+  }
   switch (s) {
     case "queued":
       return i18n.t("mobile.codex.queue.stateQueued");
@@ -316,17 +328,30 @@ export default function CodexQueuePanel({
   onQueueStateChanged,
   turnControl,
   onEditDraft,
+  draftRevision,
   keepEditDraftOnUnmount = false,
+  disconnected = false,
   hasDraft = false,
   readOnly = false,
+  nativeQueueMode = false,
 }: {
-  onEditDraft?: (draft: { sessionId: string; actionId: string; text: string }) => void;
+  onEditDraft?: (draft: {
+    sessionId: string;
+    actionId: string;
+    text: string;
+    sourceDraftRevision?: number;
+  }) => void;
+  draftRevision?: number;
+  /** 由按会话持有草稿的父组件接收已成功取回的正文。 */
   /** 当前 Composer 是否有正文或附件草稿；true 时必须先确认再执行撤回取回。 */
   hasDraft?: boolean;
   /** **T05 / Blocker 2**：发送主权未证（partial 外部绑定）时，本面板只读：
    *  取回编辑/撤回/解除屏障/恢复队列/插队一律不发出任何写请求。 */
   readOnly?: boolean;
   keepEditDraftOnUnmount?: boolean;
+  /** P1-LOCAL-QUEUE：桌面端未连接/无活投影时，仅允许查看、转草稿与撤回未派发项，
+   *  不提供恢复派发、人工强行继续或插队。 */
+  disconnected?: boolean;
   sessionId: string;
   /** R11：外部刷新信号（单调递增 tick）。每次递增 → 去抖重拉一次队列视图；
    *  触发源：a) 投影跃迁（SessionDetail）；b) 发送入队回执（MessageComposer）。
@@ -338,6 +363,9 @@ export default function CodexQueuePanel({
   onQueueStateChanged?: () => void;
   /** 页面共享停止状态：插队确认冻结回合目标，停止在飞时锁住行操作。 */
   turnControl?: CodexTurnControl;
+  /** 由 SessionDetail 根据 send-info 显式传入：后端 CodexActionView 未序列化 route 时
+   *  仍可将普通原生队列视为 desktop_native_queue（隐藏不支持的「立即发送」，启用本地行内编辑）。 */
+  nativeQueueMode?: boolean;
 }) {
   const [view, setView] = useState<CodexQueueView | null>(null);
   const [manualStopPauseRecovery, setManualStopPauseRecovery] = useState(false);
@@ -356,8 +384,22 @@ export default function CodexQueuePanel({
   const [forceBusy, setForceBusy] = useState(false);
   /** S5：恢复队列进行中（POST /codex/queue/resume = 打断后持久暂停的唯一解除出口） */
   const [resumeBusy, setResumeBusy] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [inlineEditId, setInlineEditId] = useState<string | null>(null);
+  const [inlineEditText, setInlineEditText] = useState("");
   /** T06：优先处理的确认臂（哪个 queued 行处于确认态；未确认不发任何请求） */
   const [prioritizeArmedId, setPrioritizeArmedId] = useState<string | null>(null);
+  /* eslint-disable react-hooks/refs -- 断联必须当帧生效：队列 tick 在断联瞬间
+     到达时会读它决定是否继续轮询/发起操作。 */
+  const disconnectedRef = useRef(disconnected);
+  disconnectedRef.current = disconnected;
+  /* eslint-enable react-hooks/refs */
+  useEffect(() => {
+    if (disconnected) {
+      setPrioritizeArmedId(null);
+      setForceArmed(false);
+    }
+  }, [disconnected]);
   /** 取回编辑的草稿冲突确认目标；确认前不得调用 editCodexQueueMessage。 */
   const [editArmedId, setEditArmedId] = useState<string | null>(null);
   /** 每次挂载默认展开。收起只隐藏界面，刷新和空队列自隐都保留用户选择，
@@ -366,7 +408,12 @@ export default function CodexQueuePanel({
   /** T06：优先处理请求在飞（按行禁用；回执关联原 actionId） */
   const [prioritizeBusyId, setPrioritizeBusyId] = useState<string | null>(null);
   const operationBusy =
-    readOnly || busyId !== null || forceBusy || resumeBusy || prioritizeBusyId !== null;
+    readOnly ||
+    busyId !== null ||
+    forceBusy ||
+    resumeBusy ||
+    pauseBusy ||
+    prioritizeBusyId !== null;
   /** 乱序防护（R11）：请求序号——每次发起 +1，响应落地时不再是最新序号即作废
    *  （先发后至的响应不得覆盖后发请求的结果） */
   const seqRef = useRef(0);
@@ -503,19 +550,65 @@ export default function CodexQueuePanel({
     }, delay);
   }, [refreshSignal, load]);
 
+  // 原生队列本地排队/暂停/屏障期间轻轮询同步：后台 `flush_ordinary_local_queue_once`
+  // 自动派发或屏障/暂停在后台解除时，无外部 SSE 推帧也须主动感知并同步 send-info。
+  const prevNativeQueueStateSigRef = useRef<string | null>(null);
+  const nativeQueuedCount =
+    nativeQueueMode && view !== null
+      ? view.actions.filter((action) => action.state === "queued").length
+      : null;
+  const nativeQueueStateSig =
+    nativeQueueMode && view !== null && nativeQueuedCount !== null
+      ? `${nativeQueuedCount}|${view.queuePaused === true}|${view.blockedReasonCode ?? ""}`
+      : null;
+  useEffect(() => {
+    prevNativeQueueStateSigRef.current = null;
+  }, [sessionId]);
+  useEffect(() => {
+    if (!nativeQueueMode || nativeQueueStateSig === null) return;
+    const prev = prevNativeQueueStateSigRef.current;
+    prevNativeQueueStateSigRef.current = nativeQueueStateSig;
+    if (prev !== null && prev !== nativeQueueStateSig) {
+      onQueueStateChanged?.();
+    }
+  }, [nativeQueueMode, nativeQueueStateSig, onQueueStateChanged]);
+
+  const hasActiveNativeLocalQueued =
+    nativeQueueMode &&
+    view !== null &&
+    (view.actions.some((action) => action.state === "queued") ||
+      view.queuePaused === true ||
+      Boolean(view.blockedReasonCode));
+  useEffect(() => {
+    if (!hasActiveNativeLocalQueued || inlineEditId !== null || operationBusy) return;
+    const interval = setInterval(() => {
+      void load();
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [hasActiveNativeLocalQueued, inlineEditId, operationBusy, load]);
+
   const edit = async (actionId: string) => {
     if (readOnly) return;
     const target = view?.actions.find((action) => action.actionId === actionId);
     if (target?.state !== "queued" || (hasDraft && editArmedId !== actionId)) return;
     if (operationBusy) return;
     const sid = sessionId;
+    const capturedDraftRevision = draftRevision;
     stopQueueObservation();
     setBusyId(actionId);
     setNote(null);
     try {
       const result = await editCodexQueueMessage(sid, actionId);
+      if (result.actionId !== actionId) return;
       if (sessionRef.current !== sid && !keepEditDraftOnUnmount) return;
-      onEditDraft?.({ sessionId: sid, ...result });
+      onEditDraft?.({
+        sessionId: sid,
+        actionId: result.actionId,
+        text: result.text,
+        ...(capturedDraftRevision !== undefined
+          ? { sourceDraftRevision: capturedDraftRevision }
+          : {}),
+      });
     } catch (e) {
       if (sessionRef.current !== sid) return;
       setNote(
@@ -531,12 +624,55 @@ export default function CodexQueuePanel({
     }
   };
 
+  const isNativeQueueAction = (action: CodexActionView) =>
+    nativeQueueMode || action.route === "desktop_native_queue";
+
   const requestEdit = (actionId: string) => {
+    const target = view?.actions.find((action) => action.actionId === actionId);
+    if (target && isNativeQueueAction(target)) {
+      setNote(null);
+      setInlineEditId(actionId);
+      setInlineEditText(target.textPreview ?? "");
+      return;
+    }
     if (hasDraft) {
       setEditArmedId(actionId);
       return;
     }
     void edit(actionId);
+  };
+
+  const saveInlineEdit = async (actionId: string) => {
+    if (readOnly || operationBusy) return;
+    const sid = sessionId;
+    stopQueueObservation();
+    setBusyId(actionId);
+    setNote(null);
+    try {
+      await editCodexQueueMessage(sid, actionId, inlineEditText);
+      if (sessionRef.current !== sid) return;
+      setInlineEditId(null);
+      setInlineEditText("");
+    } catch (e) {
+      if (sessionRef.current !== sid) return;
+      if (e instanceof ApiError && e.status === 409) {
+        setInlineEditId(null);
+        setInlineEditText("");
+        setNote(i18n.t("mobile.codex.queue.alreadyClaimed"));
+      } else {
+        setNote(
+          i18n.t("mobile.codex.queue.editFailed", {
+            message: e instanceof ApiError ? apiErrorReason(e) : String(e),
+          })
+        );
+      }
+    } finally {
+      if (sessionRef.current === sid) {
+        setBusyId(null);
+        await load();
+        onQueueStateChanged?.();
+      }
+    }
   };
 
   const retract = useCallback(
@@ -582,8 +718,11 @@ export default function CodexQueuePanel({
   }, [readOnly]);
 
   const forceContinue = useCallback(async () => {
-    if (operationBusy) return;
-    const ids = view?.blockedActionIds ?? [];
+    if (disconnectedRef.current || disconnected || operationBusy) return;
+    const sid = sessionId;
+    const ids = view?.blockedActionIds?.length
+      ? view.blockedActionIds
+      : (view?.barrierActionIds ?? []);
     setForceArmed(false);
     if (ids.length === 0) return;
     // F05 修复轮 2：整批解除冻结配对代际——换主机后不再 POST 后续 id、不重拉
@@ -594,7 +733,13 @@ export default function CodexQueuePanel({
     setNote(null);
     try {
       for (const id of ids) {
-        if (stalePairing() || readOnlyRef.current) return;
+        if (
+          stalePairing() ||
+          readOnlyRef.current ||
+          disconnectedRef.current ||
+          sessionRef.current !== sid
+        )
+          return;
         try {
           await forceContinueCodexAction(id);
           if (stalePairing()) return;
@@ -602,24 +747,34 @@ export default function CodexQueuePanel({
           if (stalePairing()) return;
           if (!isPerIdSettledRefusal(e)) throw e; // 真失败：中断，剩余未解除
         }
+        if (disconnectedRef.current || sessionRef.current !== sid) break;
       }
     } catch (e) {
-      if (stalePairing()) return;
+      if (stalePairing() || sessionRef.current !== sid) return;
       const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
       setNote(i18n.t("mobile.codex.queue.forceContinueFailed", { message }));
     } finally {
-      if (!stalePairing()) {
+      if (!stalePairing() && sessionRef.current === sid) {
         setForceBusy(false);
         await load();
+        onQueueStateChanged?.();
       }
     }
-  }, [operationBusy, view, load, stopQueueObservation]);
+  }, [
+    disconnected,
+    operationBusy,
+    sessionId,
+    view,
+    load,
+    onQueueStateChanged,
+    stopQueueObservation,
+  ]);
 
   // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
     const pauseToken = view?.queuePauseToken;
-    if (operationBusy || !pauseToken) return;
+    if (disconnectedRef.current || disconnected || operationBusy || !pauseToken) return;
     stopQueueObservation();
     setResumeBusy(true);
     setNote(null);
@@ -635,6 +790,7 @@ export default function CodexQueuePanel({
       onQueueStateChanged?.();
     }
   }, [
+    disconnected,
     operationBusy,
     sessionId,
     view?.queuePauseToken,
@@ -642,6 +798,23 @@ export default function CodexQueuePanel({
     onQueueStateChanged,
     stopQueueObservation,
   ]);
+
+  const pauseQueue = useCallback(async () => {
+    if (disconnectedRef.current || disconnected || operationBusy) return;
+    stopQueueObservation();
+    setPauseBusy(true);
+    setNote(null);
+    try {
+      await pauseCodexQueue(sessionId);
+    } catch (e) {
+      const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
+      setNote(i18n.t("mobile.codex.queue.pauseFailed", { message }));
+    } finally {
+      setPauseBusy(false);
+      await load();
+      onQueueStateChanged?.();
+    }
+  }, [disconnected, operationBusy, sessionId, load, onQueueStateChanged, stopQueueObservation]);
 
   const observeQueue = useCallback(
     (isCurrent: () => boolean) => {
@@ -676,7 +849,7 @@ export default function CodexQueuePanel({
   // 的行；本入口只对单条显式触发，不提供/不暗示 FIFO 拖动排序。
   const prioritize = useCallback(
     async (actionId: string) => {
-      if (operationBusy) return;
+      if (disconnectedRef.current || disconnected || operationBusy) return;
       const armedId = prioritizeArmedId;
       setPrioritizeArmedId(null);
       if (armedId !== actionId) return; // 确认臂与执行按钮必须同一条
@@ -773,6 +946,7 @@ export default function CodexQueuePanel({
         if (note === null) prioritySnapshotRef.current = null;
         // 自动 FIFO 可在插队被拒或派发结果未知后接手。短窗只观察队列，仍可见后续回队。
         if (
+          !disconnectedRef.current &&
           matches &&
           ((queuedRefusal &&
             ["busy_before_write", "barrier_outstanding", "dispatch_in_flight"].includes(
@@ -802,6 +976,7 @@ export default function CodexQueuePanel({
       if (note !== null) setNote(note);
     },
     [
+      disconnected,
       operationBusy,
       prioritizeArmedId,
       turnControl,
@@ -843,10 +1018,13 @@ export default function CodexQueuePanel({
   }
   // 人工解除按钮仅两类**无自动恢复路径**的阻塞态可见（native_turn_pending 等待
   // Turn 终态自动继续，不提供）；靶向清单来自服务端 blockedActionIds
+  const resolvedBlockedActionIds = view.blockedActionIds?.length
+    ? view.blockedActionIds
+    : (view.barrierActionIds ?? []);
   const canForceContinue =
     (view.blockedReasonCode === "native_delivery_unknown" ||
       view.blockedReasonCode === "compat_outstanding") &&
-    (view.blockedActionIds?.length ?? 0) > 0;
+    resolvedBlockedActionIds.length > 0;
   // T05：共享停止控制器的在飞闸（composer 停止入口在飞时，本面板打断臂同样锁住
   // ——同一破坏性动作不出现第二条并发指令）
   const stopGated = turnControl?.stopping === true;
@@ -871,6 +1049,9 @@ export default function CodexQueuePanel({
   // 正常屏障（native_turn_pending，回合终态会自动释放），把它说成「待人工核对」
   // 指向一个根本不存在的解除动作。同理，清单读取降级为空不能反证无需核对：阻塞
   // 码由另一路独立派生，声称 Unknown/兼容时仍如实提示；两者并存时核对原因优先。
+  const hasNativeLocalQueued = view.actions.some(
+    (a) => isNativeQueueAction(a) && a.state === "queued"
+  );
   const queuedCount = view.actions.filter((a) => a.state === "queued").length;
   const needsManualVerify =
     view.blockedReasonCode === "native_delivery_unknown" ||
@@ -908,9 +1089,30 @@ export default function CodexQueuePanel({
           data-awaiting-turn={awaitingTurn || undefined}
           className="text-xs text-[var(--mut)]"
         >
+          {hasNativeLocalQueued ? (
+            <>
+              <span data-testid="codex-queue-local-label" className="font-medium text-[var(--tx)]">
+                {i18n.t("mobile.codex.queue.localQueueLabel")}
+              </span>
+              {" · "}
+            </>
+          ) : null}
           {i18n.t("mobile.codex.queue.summaryCount", { n: queuedCount })} ·{" "}
           {i18n.t(summaryStatusKey)}
         </span>
+        {!disconnected && hasNativeLocalQueued && view.queuePaused !== true && (
+          <button
+            type="button"
+            data-testid="codex-queue-pause"
+            disabled={operationBusy}
+            onClick={() => {
+              void pauseQueue();
+            }}
+            className="rounded-full border border-amber-500/50 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:text-amber-300"
+          >
+            {i18n.t("mobile.codex.queue.pauseDispatch")}
+          </button>
+        )}
         <button
           type="button"
           data-testid="codex-queue-toggle"
@@ -948,7 +1150,7 @@ export default function CodexQueuePanel({
                       : "mobile.codex.queue.pausedNote"
                   )}
                 </p>
-                {(!stopPauseAutoResumes || manualStopPauseRecovery) && (
+                {!disconnected && (!stopPauseAutoResumes || manualStopPauseRecovery) && (
                   <button
                     type="button"
                     data-testid="codex-queue-resume"
@@ -963,10 +1165,18 @@ export default function CodexQueuePanel({
                 )}
               </div>
             )}
+          {disconnected && view.actions.some((a) => a.state === "queued") && (
+            <p
+              data-testid="codex-queue-local-paused"
+              className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.codex.queue.localPausedDisconnected")}
+            </p>
+          )}
           {/* 人工解除（无出口屏障复审 Important）：两步确认——未确认不发任何请求；
           文案如实说明风险（消息可能实际已投出，继续后续消息可能造成重复内容）。
           人工解除是显式覆盖，「无自动恢复路径」的说明语义不变。 */}
-          {canForceContinue && !forceArmed && (
+          {!disconnected && canForceContinue && !forceArmed && (
             <button
               type="button"
               data-testid="codex-queue-force-continue"
@@ -980,7 +1190,7 @@ export default function CodexQueuePanel({
               {i18n.t("mobile.codex.queue.forceContinue")}
             </button>
           )}
-          {canForceContinue && forceArmed && (
+          {!disconnected && canForceContinue && forceArmed && (
             <span
               data-testid="codex-queue-force-confirm"
               className="mt-1 flex w-full flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300"
@@ -1025,35 +1235,68 @@ export default function CodexQueuePanel({
                   （cancelled/unknown 等终态如实留痕，无重试/插队入口） */}
                   {a.state === "queued" && a.position !== null && a.position >= 1
                     ? i18n.t("mobile.codex.queue.position", { n: a.position })
-                    : stateLabel(a.state)}
+                    : stateLabel(a.state, a.phase)}
                 </span>
                 {/* P4 + P6：正文预览。P6（2026-10-31 用户要求）起与位次/长度/按钮
                 同排一行：`min-w-0 flex-1 truncate` 占据剩余空间并在超宽时省略，
                 按钮 `shrink-0` 永不被挤出屏幕。旧后端缺省 / accepted/unknown 行
                 为 undefined → 不渲染（前端不猜）。*/}
-                {typeof a.textPreview === "string" && a.textPreview !== "" && (
-                  <>
-                    <span
-                      data-testid={`codex-queue-preview-${a.actionId}`}
-                      className="min-w-0 flex-1 truncate text-[var(--mut)]"
+                {inlineEditId === a.actionId ? (
+                  <span className="flex min-w-0 flex-1 items-center gap-1">
+                    <input
+                      type="text"
+                      data-testid={`codex-queue-edit-input-${a.actionId}`}
+                      value={inlineEditText}
+                      onChange={(e) => setInlineEditText(e.target.value)}
+                      className="min-w-0 flex-1 rounded border border-[var(--bd)] bg-[var(--bg)] px-2 py-0.5 text-xs text-[var(--tx)]"
+                    />
+                    <button
+                      type="button"
+                      data-testid={`codex-queue-edit-save-${a.actionId}`}
+                      disabled={operationBusy || inlineEditText.trim() === ""}
+                      onClick={() => {
+                        void saveInlineEdit(a.actionId);
+                      }}
+                      className="shrink-0 rounded-full bg-[var(--btnp)] px-2 py-0.5 text-xs text-white disabled:opacity-40"
                     >
-                      {queueRowPreview(a.textPreview)}
-                    </span>
-                    <span
-                      data-testid={`codex-queue-length-${a.actionId}`}
-                      className="shrink-0 text-[10px] text-[var(--mut)] tabular-nums opacity-70"
+                      {i18n.t("mobile.codex.queue.editSave")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`codex-queue-edit-cancel-${a.actionId}`}
+                      disabled={operationBusy}
+                      onClick={() => {
+                        setInlineEditId(null);
+                        setInlineEditText("");
+                      }}
+                      className="shrink-0 rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
                     >
-                      {i18n.t("mobile.codex.queue.lengthChars", {
-                        n: queueRowLength(a.textPreview),
-                      })}
-                    </span>
-                  </>
+                      {i18n.t("mobile.codex.queue.editCancel")}
+                    </button>
+                  </span>
+                ) : (
+                  typeof a.textPreview === "string" &&
+                  a.textPreview !== "" && (
+                    <>
+                      <span
+                        data-testid={`codex-queue-preview-${a.actionId}`}
+                        className="min-w-0 flex-1 truncate text-[var(--mut)]"
+                      >
+                        {queueRowPreview(a.textPreview)}
+                      </span>
+                      <span
+                        data-testid={`codex-queue-length-${a.actionId}`}
+                        className="shrink-0 text-[10px] text-[var(--mut)] tabular-nums opacity-70"
+                      >
+                        {i18n.t("mobile.codex.queue.lengthChars", {
+                          n: queueRowLength(a.textPreview),
+                        })}
+                      </span>
+                    </>
+                  )
                 )}
-                {/* T06：插队（仅 queued 行；两步确认——运行中先确认停止该回合，
-                暂停空闲仅确认本条越队；共享停止入口在飞时同样锁住）。这不是
-                FIFO 拖动排序：只对单条显式触发，越队授权由服务端按原 action
-                一次性发放，其余行位次原样。 */}
-                {a.state === "queued" && (
+                {/* T06：插队（仅 queued 行；desktop_native_queue 本地队列严禁插队）。 */}
+                {!disconnected && a.state === "queued" && !isNativeQueueAction(a) && (
                   <button
                     type="button"
                     data-testid={`codex-queue-prioritize-${a.actionId}`}
@@ -1067,19 +1310,21 @@ export default function CodexQueuePanel({
                     {i18n.t("mobile.codex.queue.prioritize")}
                   </button>
                 )}
-                {a.state === "queued" && onEditDraft && (
-                  <button
-                    type="button"
-                    data-testid={`codex-queue-edit-${a.actionId}`}
-                    disabled={operationBusy}
-                    onClick={() => {
-                      void requestEdit(a.actionId);
-                    }}
-                    className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
-                  >
-                    {i18n.t("mobile.codex.queue.edit")}
-                  </button>
-                )}
+                {a.state === "queued" &&
+                  (isNativeQueueAction(a) || onEditDraft) &&
+                  inlineEditId !== a.actionId && (
+                    <button
+                      type="button"
+                      data-testid={`codex-queue-edit-${a.actionId}`}
+                      disabled={operationBusy}
+                      onClick={() => {
+                        void requestEdit(a.actionId);
+                      }}
+                      className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+                    >
+                      {i18n.t("mobile.codex.queue.edit")}
+                    </button>
+                  )}
                 {/* 撤回：仅 queued 可撤；**没有通用插队/重试入口**（注释见文件头） */}
                 {a.state === "queued" && (
                   <button
@@ -1132,8 +1377,14 @@ export default function CodexQueuePanel({
           {/* T06：优先处理确认臂（两步确认；文案按运行态分流——运行中披露停止风险，
           暂停空闲只确认越队；未确认不发任何请求） */}
           {(() => {
+            if (disconnected) return null;
             const armedRow = prioritizeArmedId
-              ? view.actions.find((a) => a.actionId === prioritizeArmedId && a.state === "queued")
+              ? view.actions.find(
+                  (a) =>
+                    a.actionId === prioritizeArmedId &&
+                    a.state === "queued" &&
+                    !isNativeQueueAction(a)
+                )
               : null;
             if (armedRow == null) return null;
             const stopRisk = turnControl?.turnRunning === true;

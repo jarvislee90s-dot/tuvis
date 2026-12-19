@@ -1106,7 +1106,7 @@ async fn e2e_http_full_chain() {
         // 全局 PIN 限速桶（#119 的 remote-gate-zero-exemption 新增；取值照抄其余各处惯例）
         global_pin_limiter: std::sync::Mutex::new(PinRateLimiter::global()),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         // 配对限速的「通道来源」缝（#119 取代了旧的 `tunnel_hosts_source`）。
         // **类型形状与旧字段不同，不是纯改名**：旧的 `Fn() -> Option<Vec<String>>`，
         // 新的 `Fn() -> Vec<RateBucketChannel>`（**没有 Option**、元素类型也不同）。

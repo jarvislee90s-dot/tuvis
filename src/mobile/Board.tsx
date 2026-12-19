@@ -533,7 +533,7 @@ export default function Board({
   // 403 判定配对失效，不参与快照版本比较。只接受本次挂载和当前配对的响应。
   const invalidatePairing = useCallback(
     (epoch: number) => {
-      if (pairingInvalidatedRef.current || !isPairingEpochCurrent(epoch)) return;
+      if (!isPairingEpochCurrent(epoch)) return;
       pairingInvalidatedRef.current = true;
       onUnpaired(epoch);
     },
