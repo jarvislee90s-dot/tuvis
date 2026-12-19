@@ -21,7 +21,7 @@
 
 // 本套件只覆盖 Windows GET 侧 D24 判据（`native_sender_assembly()` 的分支形态
 // 在非 Windows 编译期恒 `ProvenAbsent`，那里的断言无意义）。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "native-queue-reader-tests"))]
 
 use multi_agents_manager_lib::remote::api::install_test_native_sender_assembly;
 use multi_agents_manager_lib::remote::codex_ipc::CodexControlHub;
@@ -126,6 +126,7 @@ fn codex_app_session() -> Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        turn_termination: None,
     }
 }
 
@@ -180,13 +181,24 @@ fn fixture_state(conn: SharedConn, sessions: Vec<Session>, capable_hub: bool) ->
                 waiting_count: 0,
             })
         },
-        fresh_session_source: {
+        board_snapshot_source: None,
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
-            Box::new(move || SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
-            })
+            Box::new(
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: SessionsResponse {
+                        sessions: sessions.clone(),
+                        total_count: sessions.len(),
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                    window_creations: Default::default(),
+                    version: 1,
+                },
+            )
         },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
@@ -196,6 +208,7 @@ fn fixture_state(conn: SharedConn, sessions: Vec<Session>, capable_hub: bool) ->
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         host_source: Box::new(|| serde_json::json!({ "host": { "name": "t" } })),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -216,7 +229,9 @@ fn fixture_state(conn: SharedConn, sessions: Vec<Session>, capable_hub: bool) ->
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
