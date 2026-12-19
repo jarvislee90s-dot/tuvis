@@ -436,7 +436,7 @@ fn remote_state_for(
         pin_limiter: Mutex::new(app::remote::pin::PinRateLimiter::new()),
         global_pin_limiter: Mutex::new(app::remote::pin::PinRateLimiter::global()),
         pin_source: Box::new(|| None),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         injector: Arc::new(NoInjector),

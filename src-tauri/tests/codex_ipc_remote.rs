@@ -236,6 +236,7 @@ fn question_message_page(
     _session_id: &str,
 ) -> multi_agents_manager_lib::remote::content::MessagesPage {
     multi_agents_manager_lib::remote::content::MessagesPage {
+        pending_cards: Vec::new(),
         messages: vec![multi_agents_manager_lib::remote::content::SessionMessage {
             seq: 0,
             role: "assistant".into(),

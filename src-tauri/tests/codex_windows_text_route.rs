@@ -206,7 +206,7 @@ fn fixture_state(conn: SharedConn, sessions: Vec<Session>, capable_hub: bool) ->
             multi_agents_manager_lib::remote::pin::PinRateLimiter::global(),
         ),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         // 会话号本身是 UUID 形态 → `resolve_thread(None, sid)` 仍可解析出同 ID
