@@ -403,16 +403,13 @@ pub(crate) fn conn_store_bound_to_root(conn: &rusqlite::Connection, root: &Path)
             let Ok(db) = std::fs::canonicalize(file) else {
                 return false;
             };
-            if !db.starts_with(root) {
-                return false;
-            }
             #[cfg(not(test))]
             {
-                db == root.join(".tuvis").join("tuvis.db")
+                db.starts_with(root) && db == root.join(".tuvis").join("tuvis.db")
             }
             #[cfg(test)]
             {
-                true
+                db.starts_with(root)
             }
         }
         None => cfg!(test),

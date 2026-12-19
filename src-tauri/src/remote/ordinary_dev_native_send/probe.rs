@@ -2804,7 +2804,7 @@ mod macos_probe_tests {
             let actual = self.image_override.as_deref().unwrap_or(image);
             same_file_identity_posix(actual, expected)
         }
-        fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+        fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
             open_macos_cli_in_bundle(install_root)
         }
         fn object_stamp_at(&self, path: &Path) -> Option<CliObjectStamp> {
