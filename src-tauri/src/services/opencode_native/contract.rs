@@ -16,18 +16,20 @@ use super::types::{
     NativeOperationId, OperationAvailability,
 };
 
-const PROMPT_PATH: &str = "/api/session/{sessionID}/prompt";
-const MESSAGE_PATH: &str = "/api/session/{sessionID}/message";
-const INBOX_PATH: &str = "/api/session/{sessionID}/inbox";
-const INBOX_ITEM_PATH: &str = "/api/session/{sessionID}/inbox/{inboxID}";
-const FORM_LIST_PATH: &str = "/api/session/{sessionID}/form";
-const FORM_REPLY_PATH: &str = "/api/session/{sessionID}/form/{formID}/reply";
-const PERMISSION_LIST_PATH: &str = "/api/session/{sessionID}/permission";
-const PERMISSION_REPLY_PATH: &str = "/api/session/{sessionID}/permission/{requestID}/reply";
-const PERMISSION_SAVED_PATH: &str = "/api/permission/saved";
-const INTERRUPT_PATH: &str = "/api/session/{sessionID}/interrupt";
-const AGENT_PATH: &str = "/api/session/{sessionID}/agent";
-const AGENT_LIST_PATH: &str = "/api/agent";
+pub(crate) mod operation;
+
+pub(super) const PROMPT_PATH: &str = "/api/session/{sessionID}/prompt";
+pub(super) const MESSAGE_PATH: &str = "/api/session/{sessionID}/message";
+pub(super) const INBOX_PATH: &str = "/api/session/{sessionID}/inbox";
+pub(super) const INBOX_ITEM_PATH: &str = "/api/session/{sessionID}/inbox/{inboxID}";
+pub(super) const FORM_LIST_PATH: &str = "/api/session/{sessionID}/form";
+pub(super) const FORM_REPLY_PATH: &str = "/api/session/{sessionID}/form/{formID}/reply";
+pub(super) const PERMISSION_LIST_PATH: &str = "/api/session/{sessionID}/permission";
+pub(super) const PERMISSION_REPLY_PATH: &str = "/api/session/{sessionID}/permission/{requestID}/reply";
+pub(super) const PERMISSION_SAVED_PATH: &str = "/api/permission/saved";
+pub(super) const INTERRUPT_PATH: &str = "/api/session/{sessionID}/interrupt";
+pub(super) const AGENT_PATH: &str = "/api/session/{sessionID}/agent";
+pub(super) const AGENT_LIST_PATH: &str = "/api/agent";
 
 /// 逐操作能力判定（纯函数，零 IO）。
 pub fn evaluate_contract(openapi: &Value) -> Capabilities {
@@ -92,140 +94,10 @@ pub fn evaluate_contract(openapi: &Value) -> Capabilities {
         && saved_permissions_readable(openapi);
 
     let mut caps = Capabilities::new();
-    let session_path = "/api/session/{sessionID}";
-    let session_parameters_compatible = openapi
-        .get("paths")
-        .and_then(|paths| paths.get(session_path))
-        .is_some_and(|path| {
-            path.get("$ref").is_none()
-                && path
-                    .get("parameters")
-                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
-        })
-        && operation(openapi, session_path, "get")
-            .and_then(|op| op.get("parameters"))
-            .and_then(Value::as_array)
-            .is_some_and(|parameters| {
-                let mut keys = std::collections::HashSet::new();
-                let valid = parameters.iter().all(|parameter| {
-                    resolve(openapi, parameter).is_some_and(|parameter| {
-                        let name = parameter.get("name").and_then(Value::as_str);
-                        let location = parameter.get("in").and_then(Value::as_str);
-                        name.zip(location).is_some_and(|key| keys.insert(key))
-                            && parameter.get("required").is_none_or(Value::is_boolean)
-                            && parameter.get("content").is_none()
-                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
-                                || (name == Some("sessionID") && location == Some("path")))
-                    })
-                });
-                valid && keys.contains(&("sessionID", "path"))
-            });
-    let session_readable = session_parameters_compatible
-        && operation(openapi, session_path, "get")
-            .and_then(success_json_schema)
-            .and_then(|schema| schema_property(openapi, schema, "data"))
-            .is_some_and(|data| {
-                data.get("type").and_then(Value::as_str) == Some("object")
-                    && schema_property(openapi, data, "id")
-                        .is_some_and(|id| id.get("type").and_then(Value::as_str) == Some("string"))
-                    && schema_property(openapi, data, "location")
-                        .and_then(|location| schema_property(openapi, location, "directory"))
-                        .is_some_and(|directory| {
-                            directory.get("type").and_then(Value::as_str) == Some("string")
-                        })
-            });
-    let agent_scope_readable = operation(openapi, AGENT_LIST_PATH, "get")
-        .and_then(success_json_schema)
-        .and_then(|schema| schema_property(openapi, schema, "location"))
-        .filter(|location| location.get("type").and_then(Value::as_str) == Some("object"))
-        .and_then(|location| schema_property(openapi, location, "directory"))
-        .is_some_and(|directory| directory.get("type").and_then(Value::as_str) == Some("string"));
-    // Path Item 级参数尚未实现合并；未知定义不能被操作级参数掩盖。
-    let path_parameters_clear = openapi
-        .get("paths")
-        .and_then(|paths| paths.get(AGENT_LIST_PATH))
-        .is_some_and(|path| {
-            path.get("$ref").is_none()
-                && path
-                    .get("parameters")
-                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
-        });
-    let agent_query_compatible = path_parameters_clear
-        && operation(openapi, AGENT_LIST_PATH, "get")
-            .and_then(|op| op.get("parameters"))
-            .and_then(Value::as_array)
-            .is_some_and(|parameters| {
-                let mut keys = std::collections::HashSet::new();
-                parameters.iter().all(|parameter| {
-                    resolve(openapi, parameter).is_some_and(|parameter| {
-                        let name = parameter.get("name").and_then(Value::as_str);
-                        let location = parameter.get("in").and_then(Value::as_str);
-                        let required_valid =
-                            parameter.get("required").is_none_or(Value::is_boolean);
-                        // 未验证的额外查询参数可能经 explode 与实际键冲突。
-                        let overlapping = location == Some("query") && name != Some("location");
-                        name.zip(location).is_some_and(|pair| keys.insert(pair))
-                            && !overlapping
-                            && required_valid
-                            && parameter.get("content").is_none()
-                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
-                                || (location == Some("query") && name == Some("location")))
-                    })
-                }) && parameters.iter().any(|parameter| {
-                    let Some(parameter) = resolve(openapi, parameter) else {
-                        return false;
-                    };
-                    parameter.get("name").and_then(Value::as_str) == Some("location")
-                        && parameter.get("in").and_then(Value::as_str) == Some("query")
-                        && parameter.get("style").and_then(Value::as_str) == Some("deepObject")
-                        && parameter.get("explode").and_then(Value::as_bool) == Some(true)
-                        && parameter
-                            .get("schema")
-                            .is_some_and(|schema| location_query_schema(openapi, schema))
-                })
-            });
-    let agents_readable = operation(openapi, AGENT_LIST_PATH, "get")
-        .and_then(success_json_schema)
-        .and_then(|schema| resolve(openapi, schema))
-        .and_then(|schema| schema.get("properties"))
-        .and_then(|properties| properties.get("data"))
-        .filter(|data| strict_agent_array_schema(openapi, data))
-        .and_then(|data| resolve(openapi, data))
-        .and_then(|data| data.get("items"))
-        .filter(|items| !schema_ref_has_constraints(items))
-        .and_then(|items| resolve(openapi, items))
-        .is_some_and(|item| {
-            item.get("type").and_then(Value::as_str) == Some("object")
-                && item
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_some_and(|required| {
-                        ["id", "name", "mode", "hidden"]
-                            .iter()
-                            .all(|name| has_word(required, name))
-                    })
-                && ["id", "name", "mode"].iter().all(|name| {
-                    schema_property(openapi, item, name).is_some_and(|field| {
-                        field.get("type").and_then(Value::as_str) == Some("string")
-                    })
-                })
-                && schema_property(openapi, item, "hidden").is_some_and(|field| {
-                    field.get("type").and_then(Value::as_str) == Some("boolean")
-                })
-                && schema_property(openapi, item, "mode")
-                    .and_then(|mode| mode.get("enum"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|values| {
-                        !values.is_empty()
-                            && values.iter().all(|value| {
-                                matches!(value.as_str(), Some("primary" | "subagent" | "all"))
-                            })
-                    })
-        });
     caps.insert(
         NativeOperationId::ReadAgents,
         verdict(
-            session_readable && agent_scope_readable && agent_query_compatible && agents_readable,
+            read_agents_allowed(openapi),
             "GET session object and GET /api/agent list",
             "missing session object or agent list read contract",
         ),
@@ -579,7 +451,141 @@ fn has_any(raw: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|key| raw.get(*key).is_some())
 }
 
-fn verdict(allowed: bool, present: &str, missing: &str) -> OperationAvailability {
+pub(super) fn read_agents_allowed(openapi: &Value) -> bool {
+    let session_path = "/api/session/{sessionID}";
+    let session_parameters_compatible = openapi
+        .get("paths")
+        .and_then(|paths| paths.get(session_path))
+        .is_some_and(|path| {
+            path.get("$ref").is_none()
+                && path
+                    .get("parameters")
+                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
+        })
+        && operation(openapi, session_path, "get")
+            .and_then(|op| op.get("parameters"))
+            .and_then(Value::as_array)
+            .is_some_and(|parameters| {
+                let mut keys = std::collections::HashSet::new();
+                let valid = parameters.iter().all(|parameter| {
+                    resolve(openapi, parameter).is_some_and(|parameter| {
+                        let name = parameter.get("name").and_then(Value::as_str);
+                        let location = parameter.get("in").and_then(Value::as_str);
+                        name.zip(location).is_some_and(|key| keys.insert(key))
+                            && parameter.get("required").is_none_or(Value::is_boolean)
+                            && parameter.get("content").is_none()
+                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
+                                || (name == Some("sessionID") && location == Some("path")))
+                    })
+                });
+                valid && keys.contains(&("sessionID", "path"))
+            });
+    let session_readable = session_parameters_compatible
+        && operation(openapi, session_path, "get")
+            .and_then(success_json_schema)
+            .and_then(|schema| schema_property(openapi, schema, "data"))
+            .is_some_and(|data| {
+                data.get("type").and_then(Value::as_str) == Some("object")
+                    && schema_property(openapi, data, "id")
+                        .is_some_and(|id| id.get("type").and_then(Value::as_str) == Some("string"))
+                    && schema_property(openapi, data, "location")
+                        .and_then(|location| schema_property(openapi, location, "directory"))
+                        .is_some_and(|directory| {
+                            directory.get("type").and_then(Value::as_str) == Some("string")
+                        })
+            });
+    let agent_scope_readable = operation(openapi, AGENT_LIST_PATH, "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| schema_property(openapi, schema, "location"))
+        .filter(|location| location.get("type").and_then(Value::as_str) == Some("object"))
+        .and_then(|location| schema_property(openapi, location, "directory"))
+        .is_some_and(|directory| directory.get("type").and_then(Value::as_str) == Some("string"));
+    // Path Item 级参数尚未实现合并；未知定义不能被操作级参数掩盖。
+    let path_parameters_clear = openapi
+        .get("paths")
+        .and_then(|paths| paths.get(AGENT_LIST_PATH))
+        .is_some_and(|path| {
+            path.get("$ref").is_none()
+                && path
+                    .get("parameters")
+                    .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
+        });
+    let agent_query_compatible = path_parameters_clear
+        && operation(openapi, AGENT_LIST_PATH, "get")
+            .and_then(|op| op.get("parameters"))
+            .and_then(Value::as_array)
+            .is_some_and(|parameters| {
+                let mut keys = std::collections::HashSet::new();
+                parameters.iter().all(|parameter| {
+                    resolve(openapi, parameter).is_some_and(|parameter| {
+                        let name = parameter.get("name").and_then(Value::as_str);
+                        let location = parameter.get("in").and_then(Value::as_str);
+                        let required_valid =
+                            parameter.get("required").is_none_or(Value::is_boolean);
+                        // 未验证的额外查询参数可能经 explode 与实际键冲突。
+                        let overlapping = location == Some("query") && name != Some("location");
+                        name.zip(location).is_some_and(|pair| keys.insert(pair))
+                            && !overlapping
+                            && required_valid
+                            && parameter.get("content").is_none()
+                            && (parameter.get("required").and_then(Value::as_bool) != Some(true)
+                                || (location == Some("query") && name == Some("location")))
+                    })
+                }) && parameters.iter().any(|parameter| {
+                    let Some(parameter) = resolve(openapi, parameter) else {
+                        return false;
+                    };
+                    parameter.get("name").and_then(Value::as_str) == Some("location")
+                        && parameter.get("in").and_then(Value::as_str) == Some("query")
+                        && parameter.get("style").and_then(Value::as_str) == Some("deepObject")
+                        && parameter.get("explode").and_then(Value::as_bool) == Some(true)
+                        && parameter
+                            .get("schema")
+                            .is_some_and(|schema| location_query_schema(openapi, schema))
+                })
+            });
+    let agents_readable = operation(openapi, AGENT_LIST_PATH, "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| resolve(openapi, schema))
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.get("data"))
+        .filter(|data| strict_agent_array_schema(openapi, data))
+        .and_then(|data| resolve(openapi, data))
+        .and_then(|data| data.get("items"))
+        .filter(|items| !schema_ref_has_constraints(items))
+        .and_then(|items| resolve(openapi, items))
+        .is_some_and(|item| {
+            item.get("type").and_then(Value::as_str) == Some("object")
+                && item
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|required| {
+                        ["id", "name", "mode", "hidden"]
+                            .iter()
+                            .all(|name| has_word(required, name))
+                    })
+                && ["id", "name", "mode"].iter().all(|name| {
+                    schema_property(openapi, item, name).is_some_and(|field| {
+                        field.get("type").and_then(Value::as_str) == Some("string")
+                    })
+                })
+                && schema_property(openapi, item, "hidden").is_some_and(|field| {
+                    field.get("type").and_then(Value::as_str) == Some("boolean")
+                })
+                && schema_property(openapi, item, "mode")
+                    .and_then(|mode| mode.get("enum"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| {
+                        !values.is_empty()
+                            && values.iter().all(|value| {
+                                matches!(value.as_str(), Some("primary" | "subagent" | "all"))
+                            })
+                    })
+        });
+    session_readable && agent_scope_readable && agent_query_compatible && agents_readable
+}
+
+pub(super) fn verdict(allowed: bool, present: &str, missing: &str) -> OperationAvailability {
     OperationAvailability {
         allowed,
         evidence: if allowed { present } else { missing }.to_string(),
@@ -587,7 +593,7 @@ fn verdict(allowed: bool, present: &str, missing: &str) -> OperationAvailability
     }
 }
 
-fn operation<'a>(doc: &'a Value, path: &str, method: &str) -> Option<&'a Value> {
+pub(super) fn operation<'a>(doc: &'a Value, path: &str, method: &str) -> Option<&'a Value> {
     doc.get("paths")?.get(path)?.get(method)
 }
 
@@ -595,14 +601,14 @@ fn schema_by_name<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
     doc.get("components")?.get("schemas")?.get(name)
 }
 
-fn request_schema(op: &Value) -> Option<&Value> {
+pub(super) fn request_schema(op: &Value) -> Option<&Value> {
     op.get("requestBody")?
         .get("content")?
         .get("application/json")?
         .get("schema")
 }
 
-fn success_json_schema(op: &Value) -> Option<&Value> {
+pub(super) fn success_json_schema(op: &Value) -> Option<&Value> {
     op.get("responses")?
         .as_object()?
         .iter()
@@ -615,7 +621,7 @@ fn success_json_schema(op: &Value) -> Option<&Value> {
         })
 }
 
-fn has_success_response(op: &Value) -> bool {
+pub(super) fn has_success_response(op: &Value) -> bool {
     op.get("responses")
         .and_then(Value::as_object)
         .is_some_and(|map| map.keys().any(|status| status.starts_with('2')))
@@ -626,7 +632,7 @@ fn has_success_response(op: &Value) -> bool {
 /// `client_message_id` 是 `Confirmed` 的唯一确定性依据：请求体必须接受 `id`
 /// （有 `properties.id`，或未用 `additionalProperties: false` 封死），2xx 必须在
 /// 顶层或 `data` 对象内回显 `id`（真实 2.0.22 使用 `data` 信封，`data` 可本地 `$ref`）。
-fn correlation_id_gaps(doc: &Value) -> Vec<&'static str> {
+pub(super) fn correlation_id_gaps(doc: &Value) -> Vec<&'static str> {
     let prompt = operation(doc, PROMPT_PATH, "post");
     let request_accepts_id = prompt
         .and_then(request_schema)
@@ -667,7 +673,7 @@ fn correlation_id_gaps(doc: &Value) -> Vec<&'static str> {
 /// 本地 `$ref` 解析：只认 `#/...` 形式的文档内指针（真实文档既可内联也可引用）。
 /// 远程/相对引用（`other.json#/...`、`https://...`、`#anchor`）一律不可解析——
 /// 不按最后一段猜名字，猜错会把不可用契约判成可用。
-fn resolve<'a>(doc: &'a Value, schema: &'a Value) -> Option<&'a Value> {
+pub(super) fn resolve<'a>(doc: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     match schema.get("$ref") {
         None => Some(schema),
         Some(Value::String(reference)) => doc.pointer(reference.strip_prefix('#')?),
@@ -676,7 +682,7 @@ fn resolve<'a>(doc: &'a Value, schema: &'a Value) -> Option<&'a Value> {
 }
 
 /// 无法证明 `$ref` 同级约束时保守拒绝，避免丢失 Schema Object 的限制。
-fn schema_ref_has_constraints(schema: &Value) -> bool {
+pub(super) fn schema_ref_has_constraints(schema: &Value) -> bool {
     schema.get("$ref").is_some()
         && schema.as_object().is_some_and(|object| {
             object
@@ -686,7 +692,7 @@ fn schema_ref_has_constraints(schema: &Value) -> bool {
 }
 
 /// 判断调用方实际提供的 location.directory 能否满足查询对象。
-fn location_query_schema(doc: &Value, schema: &Value) -> bool {
+pub(super) fn location_query_schema(doc: &Value, schema: &Value) -> bool {
     location_query_schema_depth(doc, schema, 0, &mut 128)
 }
 
@@ -823,13 +829,13 @@ fn string_query_schema_depth(doc: &Value, schema: &Value, depth: u8, budget: &mu
     }
 }
 
-fn schema_property<'a>(doc: &'a Value, schema: &'a Value, name: &str) -> Option<&'a Value> {
+pub(super) fn schema_property<'a>(doc: &'a Value, schema: &'a Value, name: &str) -> Option<&'a Value> {
     let field = resolve(doc, schema)?.get("properties")?.get(name)?;
     resolve(doc, field)
 }
 
 /// 3.1 允许 `type: ["array"]`，数组也可能藏在 `anyOf`/`oneOf` 分支里。
-fn is_array_schema(doc: &Value, schema: &Value) -> bool {
+pub(super) fn is_array_schema(doc: &Value, schema: &Value) -> bool {
     is_array_schema_bounded(doc, schema, 0, &mut 128)
 }
 
@@ -865,7 +871,7 @@ fn is_array_schema_bounded(doc: &Value, schema: &Value, depth: u8, budget: &mut 
 }
 
 /// 模式读取仅放行可直接证明为数组的响应，避免共享兼容规则误报。
-fn strict_agent_array_schema(doc: &Value, schema: &Value) -> bool {
+pub(super) fn strict_agent_array_schema(doc: &Value, schema: &Value) -> bool {
     if schema_ref_has_constraints(schema) {
         return false;
     }
@@ -880,7 +886,7 @@ fn strict_agent_array_schema(doc: &Value, schema: &Value) -> bool {
 }
 
 /// 列表读：2xx JSON 响应体带 `data` 数组（本端消费的唯一形状）。
-fn list_readable(doc: &Value, path: &str) -> bool {
+pub(super) fn list_readable(doc: &Value, path: &str) -> bool {
     operation(doc, path, "get")
         .and_then(success_json_schema)
         .and_then(|schema| resolve(doc, schema))
@@ -890,7 +896,7 @@ fn list_readable(doc: &Value, path: &str) -> bool {
 }
 
 /// inbox 项上的 delivery 枚举（优先响应内联，回退具名组件）。
-fn delivery_words(doc: &Value) -> Option<&Vec<Value>> {
+pub(super) fn delivery_words(doc: &Value) -> Option<&Vec<Value>> {
     operation(doc, INBOX_PATH, "get")
         .and_then(success_json_schema)
         .and_then(|schema| resolve(doc, schema))
@@ -908,7 +914,7 @@ fn delivery_words(doc: &Value) -> Option<&Vec<Value>> {
 }
 
 /// 审批决定词（优先 reply 请求体内联，回退具名组件）。
-fn decision_words(doc: &Value) -> Option<&Vec<Value>> {
+pub(super) fn decision_words(doc: &Value) -> Option<&Vec<Value>> {
     operation(doc, PERMISSION_REPLY_PATH, "post")
         .and_then(request_schema)
         .and_then(|schema| resolve(doc, schema))
@@ -921,19 +927,19 @@ fn decision_words(doc: &Value) -> Option<&Vec<Value>> {
 }
 
 /// 词集合是否只含本端 `DeliveryKind` 认识的词（穷尽判断，不是「含有即可」）。
-fn only_delivery_words(words: &[Value]) -> bool {
+pub(super) fn only_delivery_words(words: &[Value]) -> bool {
     words
         .iter()
         .all(|word| matches!(word.as_str(), Some("queue") | Some("steer")))
 }
 
 /// 出现 {queue,steer} 之外的词：运行期 `DeliveryKind` 反序列化会失败，不能当已知。
-fn has_foreign_delivery_word(doc: &Value) -> bool {
+pub(super) fn has_foreign_delivery_word(doc: &Value) -> bool {
     delivery_words(doc).is_some_and(|words| !only_delivery_words(words))
 }
 
 /// 表单详情必须能给出本端消费的 `id`（`parse_form` 必需）与 `fields`。
-fn form_detail_known(doc: &Value) -> bool {
+pub(super) fn form_detail_known(doc: &Value) -> bool {
     schema_by_name(doc, "Form.Detail")
         .and_then(|s| s.get("properties"))
         .is_some_and(|properties| {
@@ -942,7 +948,7 @@ fn form_detail_known(doc: &Value) -> bool {
 }
 
 /// 审批请求必须给出视图实际消费的 `id` 与 `action`；`resources` 可选，存在时必须是数组。
-fn permission_request_known(doc: &Value) -> bool {
+pub(super) fn permission_request_known(doc: &Value) -> bool {
     schema_by_name(doc, "Permission.Request")
         .and_then(|s| s.get("properties"))
         .is_some_and(|properties| {
@@ -961,7 +967,7 @@ fn permission_request_known(doc: &Value) -> bool {
 ///
 /// 写后核对依赖这些字段与查询参数；形状缺任一项就无法证明永久规则属于本项目，
 /// 必须 fail-closed。
-fn saved_permissions_readable(doc: &Value) -> bool {
+pub(super) fn saved_permissions_readable(doc: &Value) -> bool {
     let items_ok = operation(doc, PERMISSION_SAVED_PATH, "get")
         .and_then(success_json_schema)
         .and_then(|schema| resolve(doc, schema))
@@ -1033,7 +1039,7 @@ fn enum_words<'a>(doc: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
     schema_by_name(doc, name)?.get("enum")?.as_array()
 }
 
-fn has_word(values: &[Value], word: &str) -> bool {
+pub(super) fn has_word(values: &[Value], word: &str) -> bool {
     values.iter().any(|value| value.as_str() == Some(word))
 }
 
@@ -1061,6 +1067,232 @@ mod tests {
         );
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path}: {e}"))
+    }
+
+    fn allowed_set(caps: &Capabilities) -> std::collections::BTreeSet<NativeOperationId> {
+        caps.iter()
+            .filter_map(|(id, availability)| availability.allowed.then_some(*id))
+            .collect()
+    }
+
+    fn symmetric_diff(
+        before: &std::collections::BTreeSet<NativeOperationId>,
+        after: &std::collections::BTreeSet<NativeOperationId>,
+    ) -> std::collections::BTreeSet<NativeOperationId> {
+        before.symmetric_difference(after).copied().collect()
+    }
+
+    #[test]
+    fn per_op_queue_does_not_require_steer() {
+        let mut doc = fixture("per-op-full.json");
+        let before = super::operation::evaluate_operation_contract(&doc);
+        assert!(before.steer && before.attachments);
+        assert!(allowed(&before.operations, NativeOperationId::PromoteInbox));
+        doc["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["queue"]);
+        let prompt = &mut doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"];
+        prompt["properties"]["delivery"]["enum"] = json!(["queue"]);
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(allowed(&facts.operations, NativeOperationId::Send));
+        assert!(!facts.steer);
+        assert!(!allowed(&facts.operations, NativeOperationId::PromoteInbox));
+    }
+
+    #[test]
+    fn per_op_mutations_isolate_dependent_operations() {
+        let baseline = fixture("per-op-full.json");
+        let base_facts = super::operation::evaluate_operation_contract(&baseline);
+        let base_allowed = allowed_set(&base_facts.operations);
+        assert_eq!(
+            base_allowed,
+            NativeOperationId::ALL.into_iter().collect(),
+            "per-op-full.json 基线必须放行全部 13 个操作"
+        );
+        assert!(base_facts.attachments);
+        assert!(base_facts.steer);
+        assert!(base_facts.forms_readable);
+        assert!(base_facts.permissions_readable);
+
+        // 1. 移除 steer：仅关闭 PromoteInbox（steer fact 变 false），Send 仍可用。
+        let mut no_steer = baseline.clone();
+        assert!(no_steer["components"]["schemas"]["Session.Inbox.Delivery"]["enum"].is_array());
+        no_steer["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["queue"]);
+        no_steer["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"]["enum"] = json!(["queue"]);
+        let facts = super::operation::evaluate_operation_contract(&no_steer);
+        assert!(!facts.steer);
+        assert!(facts.attachments);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::PromoteInbox].into_iter().collect()
+        );
+
+        // 2. 移除 files：仅 attachments fact 变 false，纯文本 Send 等操作集合零变化。
+        let mut no_files = baseline.clone();
+        assert!(no_files["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("files")
+            .is_some());
+        let facts = super::operation::evaluate_operation_contract(&no_files);
+        assert!(!facts.attachments);
+        assert!(facts.steer);
+        assert!(symmetric_diff(&base_allowed, &allowed_set(&facts.operations)).is_empty());
+
+        // 3. 移除 /api/permission/saved：仅关闭 PermissionAlways。
+        let mut no_saved = baseline.clone();
+        assert!(no_saved["paths"]
+            .as_object_mut()
+            .unwrap()
+            .remove("/api/permission/saved")
+            .is_some());
+        let facts = super::operation::evaluate_operation_contract(&no_saved);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::PermissionAlways].into_iter().collect()
+        );
+
+        // 4. 移除 form reply：仅关闭 AnswerGroup。
+        let mut no_form_reply = baseline.clone();
+        assert!(no_form_reply["components"]["schemas"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Form.Reply")
+            .is_some());
+        let facts = super::operation::evaluate_operation_contract(&no_form_reply);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::AnswerGroup].into_iter().collect()
+        );
+
+        // 5. 移除模式写（POST /api/session/{sessionID}/agent）：仅关闭 SetAgent。
+        let mut no_mode_write = baseline.clone();
+        assert!(no_mode_write["paths"]["/api/session/{sessionID}/agent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("post")
+            .is_some());
+        let facts = super::operation::evaluate_operation_contract(&no_mode_write);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::SetAgent].into_iter().collect()
+        );
+
+        // 6. 移除 correlation ID 回显：仅关闭 Send（原因码 OC_CONTRACT_ID_UNSUPPORTED）。
+        let mut no_id_echo = baseline.clone();
+        no_id_echo["paths"]["/api/session/{sessionID}/prompt"]["post"]["responses"]["200"]
+            ["content"]["application/json"]["schema"] = json!({
+            "type": "object",
+            "properties": {
+                "sessionID": { "type": "string" }
+            }
+        });
+        let facts = super::operation::evaluate_operation_contract(&no_id_echo);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::Send].into_iter().collect()
+        );
+        assert_eq!(
+            facts.operations[&NativeOperationId::Send]
+                .reason_code
+                .as_deref(),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn per_op_additive_descriptions_optionals_and_unprovideable_required() {
+        let baseline = fixture("per-op-full.json");
+        let base_facts = super::operation::evaluate_operation_contract(&baseline);
+        let base_allowed = allowed_set(&base_facts.operations);
+        assert_eq!(base_allowed, NativeOperationId::ALL.into_iter().collect());
+
+        // 添加描述与无关可选字段：允许集合与 facts 完全不变。
+        let mut cosmetic = baseline.clone();
+        cosmetic["info"]["description"] = json!("updated wording");
+        cosmetic["paths"]["/api/session/{sessionID}/prompt"]["post"]["description"] =
+            json!("new prose");
+        cosmetic["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["futureOptional"] =
+            json!({ "type": "string" });
+        cosmetic["paths"]["/api/session/{sessionID}/agent"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["futureOptional"] =
+            json!({ "type": "boolean" });
+        let cosmetic_facts = super::operation::evaluate_operation_contract(&cosmetic);
+        assert_eq!(base_allowed, allowed_set(&cosmetic_facts.operations));
+        assert_eq!(base_facts.attachments, cosmetic_facts.attachments);
+        assert_eq!(base_facts.steer, cosmetic_facts.steer);
+
+        // 给 SetAgent 增加客户端无法提供的必填字段：仅关闭 SetAgent。
+        let mut set_agent_req = baseline.clone();
+        let req = set_agent_req["paths"]["/api/session/{sessionID}/agent"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["required"]
+            .as_array_mut()
+            .unwrap();
+        req.push(json!("workspaceToken"));
+        let facts = super::operation::evaluate_operation_contract(&set_agent_req);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::SetAgent].into_iter().collect()
+        );
+
+        // 给 Send 增加客户端无法提供的必填字段：仅关闭 Send。
+        let mut send_req = baseline.clone();
+        let req = send_req["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["required"]
+            .as_array_mut()
+            .unwrap();
+        req.push(json!("workspaceToken"));
+        let facts = super::operation::evaluate_operation_contract(&send_req);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&facts.operations)),
+            [NativeOperationId::Send].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn foreign_delivery_word_distinguishes_request_vs_response_end() {
+        let baseline = fixture("per-op-full.json");
+        let base_facts = super::operation::evaluate_operation_contract(&baseline);
+        let base_allowed = allowed_set(&base_facts.operations);
+        assert_eq!(base_allowed, NativeOperationId::ALL.into_iter().collect());
+
+        // 请求端多出未知 delivery 词（但仍含 queue/steer）：客户端不发该词，可忽略，能力不变。
+        let mut extra_request_word = baseline.clone();
+        extra_request_word["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["properties"]["delivery"]["enum"] =
+            json!(["queue", "steer", "broadcast"]);
+        let req_facts = super::operation::evaluate_operation_contract(&extra_request_word);
+        assert_eq!(base_allowed, allowed_set(&req_facts.operations));
+        assert!(allowed(&req_facts.operations, NativeOperationId::Send));
+        assert!(allowed(&req_facts.operations, NativeOperationId::ReadInbox));
+
+        // 响应端（Session.Inbox.Delivery）多出未知词：实际消费的解码器会失败，
+        // 只关闭依赖该解码器的操作（Send / ReadInbox / Retract / PromoteInbox）。
+        let mut extra_response_word = baseline;
+        extra_response_word["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] =
+            json!(["queue", "steer", "broadcast"]);
+        let resp_facts = super::operation::evaluate_operation_contract(&extra_response_word);
+        assert_eq!(
+            symmetric_diff(&base_allowed, &allowed_set(&resp_facts.operations)),
+            [
+                NativeOperationId::Send,
+                NativeOperationId::ReadInbox,
+                NativeOperationId::Retract,
+                NativeOperationId::PromoteInbox,
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(allowed(
+            &resp_facts.operations,
+            NativeOperationId::ReadMessages
+        ));
+        assert!(allowed(
+            &resp_facts.operations,
+            NativeOperationId::ReadPending
+        ));
     }
 
     fn allowed(caps: &Capabilities, id: NativeOperationId) -> bool {
