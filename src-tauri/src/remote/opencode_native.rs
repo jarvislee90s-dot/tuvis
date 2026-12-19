@@ -3674,11 +3674,7 @@ pub async fn native_view_with(
                             "unobserved".to_owned()
                         },
                         h02_applicable: cfg!(target_os = "macos"),
-                        verification_state: if claim.owned {
-                            "preflight_ok".to_owned()
-                        } else {
-                            "unverified".to_owned()
-                        },
+                        verification_state: "unexecuted".to_owned(),
                         bridge_state: if cfg!(target_os = "macos") {
                             "unix_bridge".to_owned()
                         } else {

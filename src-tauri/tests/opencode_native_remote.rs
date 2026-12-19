@@ -10551,3 +10551,68 @@ async fn per_op_mac_queue_cold_recovery_after_window_loss() {
     assert_eq!(state, "queued", "待发项留在原目标");
     assert!(reason.is_some(), "拒绝原因落账");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_projection_registered_preflight_keeps_live_ack_unexecuted() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "已登记 macOS 视图应成功：{view}");
+    assert_eq!(view["route"], "opencode_native");
+    assert!(
+        view["operationDecisions"].is_object(),
+        "operationDecisions 必须在场：{view}"
+    );
+    let evidence = &view["macosAdmissionEvidence"];
+    assert_eq!(
+        evidence["verificationState"], "unexecuted",
+        "只读视图不得声称已执行实时 ACK 验证：{evidence}"
+    );
+    assert!(evidence.get("pid").is_none(), "不得泄漏敏感 PID：{evidence}");
+    assert!(
+        evidence.get("password").is_none() && evidence.get("token").is_none(),
+        "不得泄漏凭据或可重放令牌：{evidence}"
+    );
+    assert_eq!(f.peer.probe_writes(), 0, "只读投影不得发起探针");
+    assert_eq!(f.peer.prompt_writes(), 0, "只读投影不得产生用户会话写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_projection_unregistered_preserves_reads_and_blocks_writes() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    f.set_gate_binary_sha(GATE_LOCKED_PID, GATE_UNREGISTERED_SHA);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "未登记 macOS 构建仍应保留只读视图：{view}");
+    assert_eq!(
+        view["capabilities"]["read_messages"]["allowed"], true,
+        "只读能力必须保留：{view}"
+    );
+    let decisions = view["operationDecisions"]
+        .as_object()
+        .expect("operationDecisions 应为对象");
+    assert!(
+        decisions.contains_key("send"),
+        "operationDecisions 应含 send：{view}"
+    );
+    assert_eq!(
+        view["macosAdmissionEvidence"]["verificationState"], "unexecuted",
+        "未登记构建不得声称已执行实时 ACK：{view}"
+    );
+    assert_eq!(f.peer.probe_writes(), 0, "零探针写");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_proj_unreg", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "未登记构建远端写必须拒绝：{reply}");
+    let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
+}

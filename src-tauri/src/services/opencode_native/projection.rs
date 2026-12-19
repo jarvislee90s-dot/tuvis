@@ -7286,8 +7286,8 @@ impl HubInner {
                 match read_records(&source.client, &target).await {
                     Ok(result) => result,
                     Err(error)
-                        if error.code == codes::OC_UNAUTHORIZED
-                            || is_session_binding_failure(&error) =>
+                        if is_session_binding_failure(&error)
+                            || error.code == codes::OC_DIRECTORY_MISMATCH =>
                     {
                         return Err(error)
                     }
@@ -7374,8 +7374,8 @@ impl HubInner {
             match read_inbox(&source.client, &target).await {
                 Ok(items) => items,
                 Err(error)
-                    if error.code == codes::OC_UNAUTHORIZED
-                        || is_session_binding_failure(&error) =>
+                    if is_session_binding_failure(&error)
+                        || error.code == codes::OC_DIRECTORY_MISMATCH =>
                 {
                     return Err(error)
                 }
@@ -8346,7 +8346,10 @@ fn merge_record(records: &mut Vec<Value>, seen: &mut HashMap<String, usize>, ite
 }
 
 fn is_session_binding_failure(error: &NativeError) -> bool {
-    error.code == codes::OC_DIRECTORY_MISMATCH && error.message.contains("session binding")
+    matches!(
+        error.code.as_str(),
+        codes::OC_UNAUTHORIZED | codes::OC_SESSION_MISMATCH | codes::OC_DIRECTORY_UNRESOLVED
+    ) || (error.code == codes::OC_DIRECTORY_MISMATCH && error.message.contains("session binding"))
 }
 
 /// pending 表单：会话级端点优先，不可用时回退全局读（必须带绑定目录）。
@@ -8814,8 +8817,11 @@ fn build_operation_decisions(
 
     // prioritize_outbox / rebind_outbox: 若 pending 任一源不可用，则保守阻断。
     for extra in ["prioritize_outbox", "rebind_outbox"] {
+        let base_compat = send_decision
+            .as_ref()
+            .map_or(Compatibility::Unknown, |send| send.compatibility);
         let (allowed, reason_code, compatibility) = if let Some(ref code) = pending_blocked {
-            (false, Some(code.clone()), Compatibility::Supported)
+            (false, Some(code.clone()), base_compat)
         } else if cfg!(windows) {
             (
                 false,
