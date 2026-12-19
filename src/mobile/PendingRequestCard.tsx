@@ -1081,6 +1081,14 @@ export default function PendingRequestCard({
           {i18n.t("mobile.codex.pending.writeLocked")}
         </p>
       )}
+      {writeLocked && (
+        <p
+          data-testid="pending-stale-note"
+          className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.codex.pending.staleSnapshotNote")}
+        </p>
+      )}
     </InteractiveCard>
   );
 }

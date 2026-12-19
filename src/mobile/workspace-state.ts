@@ -26,7 +26,7 @@ export type WorkspacePreviewMode = "split" | "split-h" | "fullscreen";
 /** 预览 sheet 内选中态（可序列化）：none = 看板态；file/subagent = 二级内容 */
 export type WorkspacePreviewOpen =
   | { kind: "none" }
-  | { kind: "file"; path: string; mediaRefId?: string }
+  | { kind: "file"; path: string; mediaRefId?: string; stagedAttachmentId?: string }
   | { kind: "subagent"; id: string };
 
 /** 预览区可持久化的最小状态（SessionDetail.PreviewState 的同形物）：

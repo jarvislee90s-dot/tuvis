@@ -854,6 +854,9 @@ function installFetch(options: { subagents?: boolean } = {}): void {
       "https://ui2.example"
     );
     handled.push(url.pathname);
+    if (url.pathname === "/m/api/v1/pair/status") {
+      return okJson({ paired: true, approved: true, hostId: HOST });
+    }
     if (url.pathname === "/m/api/v1/host") {
       return okJson({
         host: { hostId: HOST, name: "UI2-Mac", platform: "macos", version: "0.4.1" },

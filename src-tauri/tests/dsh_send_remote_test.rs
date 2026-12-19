@@ -383,7 +383,7 @@ async fn fixture_impl(
             multi_agents_manager_lib::remote::pin::PinRateLimiter::global(),
         ),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| 0),
+        now_source: std::sync::Arc::new(|| 0),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),

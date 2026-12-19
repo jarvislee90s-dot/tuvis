@@ -19,7 +19,8 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use std::sync::Arc;
+#[allow(unused_imports)]
+use std::sync::{Arc, Mutex};
 
 use super::api;
 
@@ -135,6 +136,22 @@ async fn static_fallback(uri: axum::http::Uri) -> Response {
         Some(rest) => serve_asset(rest).await,
         None => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
     }
+}
+
+/// `/m/api/v1/`（裸前缀 + 尾斜杠）入口：nest catch-all 不匹配它，故显式收口。
+///
+/// 普通模式与 UIA 候选保持固定 403（零写、零库读）。NQ 候选下先复用 `gate`
+/// 的**同一**最前置门（双开冲突 → 隔离根 → 实际打开库绑定）：错根/错库与其它
+/// `/m/api/v1/*` 路由一致返回 `503 nq_data_root_not_isolated`；合法根 + 正确库
+/// 时仍是无凭据 403（不引入 Cookie 放行，未授权语义不变）。第五轮复审 P0。
+async fn bare_api_prefix_entry(
+    axum::extract::State(_state): axum::extract::State<Arc<RemoteState>>,
+) -> Response {
+    #[cfg(windows)]
+    if let Some(response) = super::gate::native_queue_preflight(&_state) {
+        return response;
+    }
+    axum::http::StatusCode::FORBIDDEN.into_response()
 }
 
 /// /m 入口（配对页/看板壳）。产物文件是 mobile.html（见 MOBILE_ENTRY 注释）
@@ -1677,7 +1694,9 @@ pub struct RemoteState {
     pub pin_source: Box<dyn Fn() -> Option<String> + Send + Sync>,
     /// 时钟注入缝（M5 A3）：生产 = chrono 毫秒；测试注入可推进原子量——限速锁定
     /// 到期测试用它推进时间（与 pairing 时代 state_with_clock 同目的，零 sleep）
-    pub now_source: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// 业务时钟。用 `Arc` 而非 `Box`：冻结事务要把它**共享**给阻塞闭包（可克隆），
+    /// 让事务内的实时读数与请求同一来源——包括注入时钟在事务执行期间的跳变。
+    pub now_source: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     /// via 分通道域名注入缝（M5 A3，/pair/pin 配对时刻消费）：生产 = snapshot 按
     /// mode 分拣 quick/named/tailscale 域名；测试注入固定域名。**纯展示**（via 为
     /// 装饰标注，零豁免后不再参与任何安全判定，2026-10-06 §G2）——**限速不得消费本缝**
@@ -1807,11 +1826,161 @@ impl RemoteState {
 /// API 子路由：业务端点 + /pair/pin + 内层 fallback（未知 API 路径直接 403）+ gate 内层 layer。
 /// 注意：gate 在 `with_state` 之前 `layer`，故它包裹的是**本子路由已注册的全部端点与 fallback**；
 /// 之后 Task 7 从外部追加的静态路由不在本子路由内，天然不过闸（结构隔离，非顺序巧合）。
-fn api_router(
+pub type CandidatePolicySource =
+    Arc<dyn Fn() -> super::candidate_read_scope::CandidatePolicy + Send + Sync>;
+
+pub type RawFileSessionSource =
+    Arc<dyn Fn() -> Option<crate::adapter::scan_bus::RawFileSessionIdentity> + Send + Sync>;
+
+/// `/events` 的装配来源。
+///
+/// 生产恒为 [`EventsMount::Production`]。`uia-e2e` 测试宿主改用
+/// [`EventsMount::Synthetic`]：首帧与跃迁都来自注入的合成源，**不调用**
+/// `scan_bus::ensure_fresh`，因此不会触发真实会话扫描；断流重试与轮询仍走同一
+/// gate 与 `/sessions` 读面。
+pub(crate) enum EventsMount {
+    Production,
+    /// 测试宿主显式选择不挂 `/events`（手机端按既有降级路径轮询）。
+    #[allow(dead_code)]
+    Disabled,
+    #[cfg(all(windows, feature = "native-queue-e2e"))]
+    Synthetic(SyntheticEventsSource),
+}
+
+/// 合成事件源：快照帧与跃迁订阅都由测试宿主注入。
+///
+/// `snapshot` 返回**完整**快照帧（已含 version），因此本层不再读 scan_bus。
+#[cfg(all(windows, feature = "native-queue-e2e"))]
+#[derive(Clone)]
+pub(crate) struct SyntheticEventsSource {
+    snapshot: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    transitions: Arc<
+        dyn Fn() -> tokio::sync::broadcast::Receiver<super::watcher::TransitionEvent> + Send + Sync,
+    >,
+    /// `uia-e2e` 负例装配专用：在合成范围过滤**之外**再套一层显式帧判据。
+    /// 生产实时事件保护（`api::events` 的形态门）不经此字段，语义不变；
+    /// 缺省 `None` 时既有合成调用方零行为变化（只多一次恒真判断）。
+    frame_filter: Option<Arc<dyn Fn(&super::watcher::TransitionEvent) -> bool + Send + Sync>>,
+}
+
+#[cfg(all(windows, feature = "native-queue-e2e"))]
+impl SyntheticEventsSource {
+    pub(crate) fn new(
+        snapshot: impl Fn() -> serde_json::Value + Send + Sync + 'static,
+        transitions: impl Fn() -> tokio::sync::broadcast::Receiver<super::watcher::TransitionEvent>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            snapshot: Arc::new(snapshot),
+            transitions: Arc::new(transitions),
+            frame_filter: None,
+        }
+    }
+
+    /// 测试装配：给合成 `/events` 再加一层显式帧判据（返回 `false` 即零帧）。
+    /// 只由 `uia-e2e` 负例装配调用；既有调用方不设置即保持原语义。
+    #[allow(dead_code)]
+    pub(crate) fn with_frame_filter(
+        mut self,
+        filter: impl Fn(&super::watcher::TransitionEvent) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.frame_filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// 供路由挂载：把源打包进 handler（axum handler 只能有无状态参数，源经闭包捕获）。
+    pub(crate) fn events_handler(self) -> axum::routing::MethodRouter<Arc<RemoteState>> {
+        let source = self;
+        axum::routing::get(
+            move |axum::extract::State(st): axum::extract::State<Arc<RemoteState>>,
+                  headers: axum::http::HeaderMap| {
+                let source = source.clone();
+                async move { synthetic_events(st, headers, source).await }
+            },
+        )
+    }
+}
+
+/// 合成 `/events` 处理器：与生产端点同一 gate/连接注册形状，只替换快照与跃迁
+/// 来源；不调用 `scan_bus`，不触发真实会话扫描。
+#[cfg(all(windows, feature = "native-queue-e2e"))]
+async fn synthetic_events(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    source: SyntheticEventsSource,
+) -> Response {
+    use futures::StreamExt as _;
+    // 先订阅、后取快照（与生产端点同一顺序纪律）。
+    let rx = (source.transitions)();
+    let device = super::gate::extract_device(&headers).unwrap_or_default();
+    let (conn_guard, close_rx) = SseConnGuard::register_for(&st.sse_registry, &device, 0);
+    let snapshot_json = serde_json::to_string(&(source.snapshot)())
+        .unwrap_or_else(|_| "{\"sessions\":[],\"totalCount\":0,\"waitingCount\":0}".to_string());
+    // 负例装配的附加帧判据（缺省 None = 恒真）：克隆进流闭包，帧必须**真正
+    // 流经**本项目合成范围过滤后仍被接受才可能到达浏览器。
+    let frame_filter = source.frame_filter.clone();
+    let initial = futures::stream::once(async move {
+        Ok(axum::response::sse::Event::default()
+            .event("snapshot")
+            .data(snapshot_json))
+    });
+    let transitions = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |msg| {
+        let frame_filter = frame_filter.clone();
+        async move {
+            // 合成源只转发批准范围内的 A/B 会话（合成数据不越界）。这里**不**套用
+            // `codex_uia_scope::blocks_attachment_upload()`：该保护针对生产端无法
+            // 区分 CLI/App 的事件（附件上传等入口），保留在 `api::events`；测试宿主
+            // 转发的是进程内已批准的合成 Codex App 来源，候选 scope 开启正是运行
+            // 条件（若叠加该保护会把整批合成 transition 滤空）。
+            let e = msg.ok()?;
+            if !api::candidate_scope_allows_session(&e.agent_type, &e.session_id) {
+                return None;
+            }
+            if let Some(filter) = frame_filter.as_deref() {
+                if !filter(&e) {
+                    return None;
+                }
+            }
+            serde_json::to_string(&e).ok().map(|data| {
+                Ok(axum::response::sse::Event::default()
+                    .event("transition")
+                    .data(data))
+            })
+        }
+    });
+    type SseStream = std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
+                + Send,
+        >,
+    >;
+    let inner: SseStream = Box::pin(initial.chain(transitions).take_until(close_rx));
+    let cleaned = CleanupStream {
+        inner,
+        _conn: conn_guard,
+    };
+    axum::response::Sse::new(cleaned)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+/// API 子路由装配内核。
+///
+/// `mount` 决定 `/events` 的来源：
+/// * [`EventsMount::Production`]：生产 `api::events`（首帧走 `scan_bus::ensure_fresh`）；
+/// * [`EventsMount::Disabled`]：不挂 `/events`（手机端按既有降级路径轮询 `/sessions`）；
+/// * [`EventsMount::Synthetic`]：仅 `uia-e2e` 测试宿主——首帧取注入的合成快照，
+///   之后只转发注入的合成跃迁，**绝不**调用 `scan_bus`，因此不触发真实会话扫描。
+fn api_router_with_events(
     state: Arc<RemoteState>,
     roots: super::files::ProtectedFileRoots,
+    policy_source: CandidatePolicySource,
+    raw_sessions_source: RawFileSessionSource,
+    mount: EventsMount,
 ) -> Router<Arc<RemoteState>> {
-    Router::new()
+    let api = Router::new()
         .route("/sessions", get(api::sessions))
         .route("/host", get(api::host))
         // T09：DSH 动作只读查询（hub 在远程层的真实消费点）
@@ -1921,10 +2090,17 @@ fn api_router(
         // 实测速率）。读 Host 推断、可被伪造、允许不准、**永不得进安全判定**
         // （不变量 §G1 推论③，见 api::channel_info 注释）；gate 由本子路由的
         // 内层 layer 结构性覆盖
-        .route("/channel", get(api::channel_info))
-        // /events（M3 Task 6）：SSE 长连接，gate 由本子路由的 layer 结构性覆盖
-        // （与其余端点同一内层 gate，不需要额外 middleware）
-        .route("/events", get(api::events_with_owner))
+        .route("/channel", get(api::channel_info));
+    // /events（M3 Task 6）：SSE 长连接，gate 由本子路由的 layer 结构性覆盖
+    // （与其余端点同一内层 gate，不需要额外 middleware）。测试宿主按需省略或
+    // 换合成源（见 [`EventsMount`]）。
+    let api = match mount {
+        EventsMount::Production => api.route("/events", get(api::events_with_owner)),
+        EventsMount::Disabled => api,
+        #[cfg(all(windows, feature = "native-queue-e2e"))]
+        EventsMount::Synthetic(source) => api.route("/events", get(source.events_handler())),
+    };
+    api
         // /session-messages（M3 Task 7）：单会话内容读取（C2 后端，八工具统一出口）
         .route("/session-messages", get(api::guarded_session_messages))
         .route(
@@ -2032,6 +2208,7 @@ fn api_router(
             post(super::codex_ipc::queue_force_continue),
         )
         // S2：打断后队列持久暂停的唯一恢复出口（用户显式「继续发送」）
+        .route("/codex/queue/pause", post(super::codex_ipc::queue_pause))
         .route("/codex/queue/resume", post(super::codex_ipc::queue_resume))
         // T06：已入队消息的显式优先处理闭环（确认停止 → 一次性越队授权恰好一帧；
         // 旧队列保持暂停，不接受正文副本）
@@ -2064,6 +2241,14 @@ fn api_router(
         .route(
             "/codex/turn/interrupt",
             post(super::codex_ipc::interrupt_turn),
+        )
+        .route(
+            "/codex/turn/continue",
+            post(super::codex_ipc::continue_turn),
+        )
+        .route(
+            "/codex/stop-escape",
+            get(super::codex_ipc::stop_escape_status),
         )
         // M8 Task 11：审批端点（红卡一键批准/拒绝——选项可用性 + 按键应答；PIN 门禁
         // 内层 gate 结构性覆盖，新端点不需要各自鉴权代码）
@@ -2103,6 +2288,19 @@ fn api_router(
             post(api::session_attachment)
                 .layer::<_, std::convert::Infallible>(axum::Extension(roots)),
         )
+        .merge({
+            #[cfg(target_os = "macos")]
+            {
+                Router::new().route(
+                    "/session-attachment/preview",
+                    get(api::session_attachment_preview),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Router::new()
+            }
+        })
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
         .route("/session-open", post(api::session_open))
@@ -2142,6 +2340,10 @@ fn api_router(
         // /pair/pin 精确相等；旧 /pair 直通与 /pair/* 审批路由已删除，未知路径落
         // 内层 fallback 403）
         .route("/pair/pin", post(api::pair_pin))
+        // T1 1.1：已配对设备自身的最小状态查询——候选里唯一允许**未批准**设备
+        // 通过 gate 的路径（只回 approved/hostId，零业务数据；手机据此区分
+        // 「待本机批准」与「设备失效」）。
+        .route("/pair/status", get(api::pair_status))
         // 任务 8：OpenCode 原生交互候选路由（view/events/actions/verify）——与既有
         // 端点同一 api_router、同一配对门内层 gate（结构性覆盖，无需各自鉴权代码）。
         // 生产门禁在 handler 内（macOS + 验证开关 + 唯一绑定 + 契约可读）。
@@ -2150,6 +2352,8 @@ fn api_router(
         // `/m/api/v1/nope` 会落到外层 fallback（Task 7 的静态兜底 → 200 静态内容），
         // 绕开"所有 /m/api/* 过 gate（403）"这条安全不变量（评审实测确认）
         .fallback(|| async { axum::http::StatusCode::FORBIDDEN })
+        .layer(axum::Extension(policy_source))
+        .layer(axum::Extension(raw_sessions_source))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             super::gate::gate,
@@ -2167,20 +2371,101 @@ pub fn router_with_file_roots(
     state: Arc<RemoteState>,
     roots: super::files::ProtectedFileRoots,
 ) -> Router {
+    router_with_candidate_scope(
+        state,
+        roots,
+        Arc::new(|| super::candidate_read_scope::policy().clone()),
+        Arc::new(|| None),
+    )
+}
+
+pub fn router_with_candidate_scope(
+    state: Arc<RemoteState>,
+    roots: super::files::ProtectedFileRoots,
+    policy_source: CandidatePolicySource,
+    raw_sessions_source: RawFileSessionSource,
+) -> Router {
+    router_with_candidate_scope_events(
+        state,
+        roots,
+        policy_source,
+        raw_sessions_source,
+        EventsMount::Production,
+    )
+}
+
+fn router_with_candidate_scope_events(
+    state: Arc<RemoteState>,
+    roots: super::files::ProtectedFileRoots,
+    policy_source: CandidatePolicySource,
+    raw_sessions_source: RawFileSessionSource,
+    mount: EventsMount,
+) -> Router {
     Router::new()
-        .nest("/m/api/v1", api_router(state.clone(), roots))
+        .nest(
+            "/m/api/v1",
+            api_router_with_events(
+                state.clone(),
+                roots,
+                policy_source,
+                raw_sessions_source,
+                mount,
+            ),
+        )
         // 裸前缀带尾斜杠 `/m/api/v1/` 实测**不**匹配 nest 的 catch-all（matchit 的 `{*rest}`
         // 要求至少一个非空段，也不做尾斜杠归一化），会落到外层静态 fallback → 200。
-        // 与"所有 /m/api/* 过 gate（403）"冲突，故显式 403 收口（any：方法无关一律 403）。
+        // 与"所有 /m/api/* 过 gate（403）"冲突，故显式收口（any：方法无关）。
+        // 第五轮复审 P0：普通/UIA 模式仍固定 403；NQ 候选先进 `gate` 同源前置门，
+        // 错根/错库返回 `503 nq_data_root_not_isolated`（合法根+正确库仍 403）。
         // 终审修复轮保留了此条（未并入 static_fallback）：它挂在 router() 上，对**任意**
         // 外层 fallback 装配（含测试/未来变体的自定义 fallback）结构性生效，不依赖
         // static_fallback 分流的实现自觉；其余 /m/api 变体（裸前缀 / 尾斜杠 / 未知版本）
         // 由 static_fallback 的字面收口兜住
-        .route(
-            "/m/api/v1/",
-            axum::routing::any(|| async { axum::http::StatusCode::FORBIDDEN }),
-        )
+        .route("/m/api/v1/", axum::routing::any(bare_api_prefix_entry))
         .with_state(state)
+}
+
+/// T5 5.4 同候选回环宿主的装配：与 `start_windows_uia_candidate` 的实际监听
+/// 形态逐字相同（`router()` + `/m` + 顶层静态 fallback，不挂同源控制台子树），
+/// 唯一差别是 `/events` 的源：测试宿主不读真实 home，不能走
+/// `scan_bus::ensure_fresh`。`synthetic_events` 为 `Some` 时挂合成 `/events`
+/// （快照/跃迁都由调用方注入）；为 `None` 时省略该端点，手机端按既有降级路径
+/// 在两次失败后改走 `/sessions` 轮询。两者都不触发真实会话扫描。
+///
+/// 仅 `uia-e2e` 测试进程编译；不影响候选/发行默认路径。
+#[cfg(all(windows, feature = "native-queue-e2e"))]
+pub(crate) fn e2e_candidate_router(
+    state: Arc<RemoteState>,
+    synthetic_events: Option<SyntheticEventsSource>,
+) -> Router {
+    let mount = match synthetic_events {
+        Some(source) => EventsMount::Synthetic(source),
+        None => EventsMount::Disabled,
+    };
+    router_with_candidate_scope_events(
+        state,
+        Arc::new(|| Ok(Vec::new())),
+        Arc::new(|| super::candidate_read_scope::policy().clone()),
+        Arc::new(|| None),
+        mount,
+    )
+    .route("/m", get(mobile_index))
+    .fallback(static_fallback)
+}
+
+/// 候选回环自检专用 router：只装配与生产同源的移动入口 `/m` 与顶层静态
+/// fallback（含 `/m/api/*` 403 收口），不挂 `RemoteState`、API nest、gate 或
+/// 事件源。回环自检只核对嵌入的 `dist-mobile` 资产逐字节一致，不能因为测试
+/// 而触发真实会话扫描、配对库/codex 状态惰性装配或其他副作用。
+///
+/// 仅 `candidate-selfcheck` 测试特性编译（默认关闭，不进入候选/发行特性组）；
+/// 由 `tests/candidate_loopback_selfcheck.rs` 在临时回环端口 serve。
+#[cfg(feature = "candidate-selfcheck")]
+#[doc(hidden)]
+pub fn candidate_selfcheck_app() -> Router {
+    Router::new()
+        .route("/m", get(mobile_index))
+        .fallback(static_fallback)
 }
 
 fn production_file_roots() -> Result<Vec<std::path::PathBuf>, String> {
@@ -2259,17 +2544,1487 @@ pub fn router_with_static(state: Arc<RemoteState>) -> Router {
         .dsh_console_mount
         .clone()
         .unwrap_or_else(|| Arc::clone(super::console_mount::production()));
-    let router = router_with_file_roots(state, Arc::new(production_file_roots))
-        .route("/m", get(mobile_index))
-        // H09：控制台同源挂载。**独立子树**，不经过 `/m/api/v1` 的 gate，也不认
-        // `mam_device` cookie——授权只由 `/console/<capability>/` 的路径令牌承担，
-        // 且所有响应强制 opaque sandbox CSP（见 `console_mount` 模块文档）。
-        .merge(super::console_mount::router(mount))
-        .fallback(static_fallback);
+    let router = router_with_candidate_scope(
+        state,
+        Arc::new(production_file_roots),
+        Arc::new(|| super::candidate_read_scope::policy().clone()),
+        Arc::new(|| Some(crate::adapter::scan_bus::current_or_scan_raw_identity())),
+    )
+    .route("/m", get(mobile_index))
+    // H09：控制台同源挂载。**独立子树**，不经过 `/m/api/v1` 的 gate，也不认
+    // `mam_device` cookie——授权只由 `/console/<capability>/` 的路径令牌承担，
+    // 且所有响应强制 opaque sandbox CSP（见 `console_mount` 模块文档）。
+    .merge(super::console_mount::router(mount))
+    .fallback(static_fallback);
     // Windows 停服需要等在途响应（含 SSE 流）结束，不能只等 axum 父任务退出。
     #[cfg(windows)]
     let router = super::windows_http_drain::track_connections_layer(router);
     router
+}
+
+/// 合成 Mac 交测进程只挂可审计的入口：不启动生产 watcher、派发器和旧 IPC，
+/// 不将生产全盘预览或 SSE 挂到这个进程。发布构建不含此装配。
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[doc(hidden)]
+pub fn mac_p1_fixture_router(
+    state: Arc<RemoteState>,
+    advance: Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>,
+) -> Router {
+    use axum::routing::{get, post};
+    let api = Router::new()
+        .route("/pair/pin", post(api::pair_pin))
+        .route("/sessions", get(api::sessions))
+        .route("/host", get(api::host))
+        .route("/ui-config", get(api::ui_config))
+        .route("/channel", get(api::channel_info))
+        .route("/session-messages", get(api::session_messages))
+        .route("/session-send-info", get(api::session_send_info))
+        .route(
+            "/codex/adapt-status",
+            get(super::codex_adapt::codex_adapt_status),
+        )
+        .route("/session-attachment", post(mac_p1_fixture_upload))
+        .route(
+            "/session-attachment/preview",
+            get(api::session_attachment_preview),
+        )
+        .route("/file", get(mac_p1_fixture_file))
+        .route(
+            "/fixture/advance",
+            post(move || async move {
+                match tokio::task::spawn_blocking(move || advance()).await {
+                    Ok(Ok(())) => axum::http::StatusCode::NO_CONTENT,
+                    _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                }
+            }),
+        )
+        .fallback(|| async { axum::http::StatusCode::FORBIDDEN })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::gate::gate,
+        ));
+    Router::new()
+        .nest("/m/api/v1", api)
+        .route("/m", get(mobile_index))
+        .fallback(static_fallback)
+        .route("/m/p1-fixture", get(|| async {
+            axum::response::Html(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Mac P1 合成夹具</title><h1>Mac P1 合成夹具</h1><p>先在此浏览器打开 <a href="/m/">Tuvis 配对页</a> 完成配对。</p><button id="advance">给合成 A 增加一条落盘回复</button><p id="status" role="status"></p><script>document.getElementById('advance').onclick=async()=>{const r=await fetch('/m/api/v1/fixture/advance',{method:'POST'});document.getElementById('status').textContent=r.ok?'合成 A 已更新。在手机刷新 A。':'更新失败，请先完成配对。'}</script></html>"#)
+        }))
+        .layer(axum::middleware::from_fn(mac_p1_fixture_cookie))
+        .with_state(state)
+}
+
+/// 浏览器 cookie 不按端口隔离。用独立名字与生产门禁/配对处理器适配，不读写日用凭据。
+#[cfg(all(target_os = "macos", debug_assertions))]
+async fn mac_p1_fixture_cookie(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::{header, HeaderValue};
+    const FIXTURE: &str = "tuvis_mac_p1_device";
+    let value = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find_map(|(name, value)| (name == FIXTURE).then_some(value))
+        .and_then(|value| {
+            HeaderValue::from_str(&format!("{}={value}", super::gate::COOKIE_NAME)).ok()
+        });
+    req.headers_mut().remove(header::COOKIE);
+    if let Some(value) = value {
+        req.headers_mut().insert(header::COOKIE, value);
+    }
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    let renamed = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| {
+            let (name, rest) = value.to_str().ok()?.split_once('=')?;
+            if name != super::gate::COOKIE_NAME {
+                return None;
+            }
+            HeaderValue::from_str(&format!("{FIXTURE}={rest}")).ok()
+        })
+        .collect::<Vec<_>>();
+    headers.remove(header::SET_COOKIE);
+    for value in renamed {
+        headers.append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+async fn mac_p1_fixture_upload(
+    axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    raw: axum::extract::RawQuery,
+    query: axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: axum::body::Body,
+) -> Response {
+    if query.get("interaction_route").map(String::as_str) != Some("codex_desktop_staging") {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    api::session_attachment(axum::extract::State(state), None, headers, raw, query, body).await
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+async fn mac_p1_fixture_file(
+    axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
+    query: axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let sid = query.get("session_id").ok_or(StatusCode::BAD_REQUEST)?;
+    let path = std::path::Path::new(query.get("path").ok_or(StatusCode::BAD_REQUEST)?);
+    let session = (state.session_source)()
+        .sessions
+        .into_iter()
+        .find(|session| &session.id == sid)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let base = super::attachments::attachment_dir(std::path::Path::new(&session.project_path), sid);
+    let name = path
+        .strip_prefix(&base)
+        .ok()
+        .and_then(|name| {
+            let mut parts = name.components();
+            match (parts.next(), parts.next()) {
+                (Some(std::path::Component::Normal(name)), None) => Some(name.to_owned()),
+                _ => None,
+            }
+        })
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let exact = base.join(name);
+    let outcome = tokio::task::spawn_blocking(move || {
+        match super::files::read_fixture_file(exact.to_str().unwrap_or_default()) {
+            Ok((bytes, mime)) => api::FileReadOutcome::Found(bytes, mime),
+            Err(error) => api::FileReadOutcome::Rejected(error),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    api::file_read_response(outcome)
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+static WINDOWS_NATIVE_QUEUE_LISTENER: std::sync::Mutex<Option<(u16, tokio::task::JoinHandle<()>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub fn windows_native_queue_candidate_listening_port() -> Option<u16> {
+    let mut slot = WINDOWS_NATIVE_QUEUE_LISTENER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|(_, task)| task.is_finished()) {
+        *slot = None;
+    }
+    slot.as_ref().map(|(port, _)| *port)
+}
+
+/// **原生队列整族编译谓词 P**（与 `remote/mod.rs` 顶部注释逐字一致）：
+/// 本模块里引用 `codex_native_queue` / `_identity` / `_delivery` / `_reader`
+/// 的每个调用点都使用同一谓词（裸 `#[cfg(windows)]` 会在普通构建留下悬空引用）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+#[allow(dead_code)]
+pub(crate) struct WindowsNativeQueueCandidateListener {
+    listener: Option<tokio::net::TcpListener>,
+    port: u16,
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+#[allow(dead_code)]
+pub(crate) async fn bind_windows_native_queue_candidate_listener(
+) -> Result<WindowsNativeQueueCandidateListener, String> {
+    let port = crate::candidate_guard::windows_native_queue_candidate_port()
+        .ok_or_else(|| "NQ_CANDIDATE_STARTUP_NOT_VERIFIED".to_string())?;
+    let listener = crate::candidate_guard::take_windows_native_queue_candidate_listener()
+        .ok_or_else(|| "NQ_CANDIDATE_RESERVED_LISTENER_MISSING".to_string())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("NQ_CANDIDATE_BIND_FAIL:{port}:{e}"))?;
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .map_err(|e| format!("NQ_CANDIDATE_BIND_FAIL:{port}:{e}"))?;
+    Ok(WindowsNativeQueueCandidateListener {
+        listener: Some(listener),
+        port,
+    })
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+#[allow(dead_code)]
+fn recover_native_queue_on_startup(state: &RemoteState) -> Result<(), String> {
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        let now = (state.now_source)();
+        match state.store.with(|conn| {
+            crate::remote::codex_native_queue_delivery::recover_native_queue_actions(conn, now)
+        }) {
+            Ok(0) => {}
+            Ok(converged) => log::warn!("NQ_RECOVERED_INTERRUPTED:{converged}"),
+            Err(error) => return Err(format!("NQ_RECOVERY_FAILED:{error}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+#[allow(dead_code)]
+pub(crate) fn serve_windows_native_queue_candidate_listener(
+    mut reserved: WindowsNativeQueueCandidateListener,
+) -> Result<(), String> {
+    let listener = reserved
+        .listener
+        .take()
+        .ok_or_else(|| "NQ_CANDIDATE_LISTEN_ALREADY_STARTED".to_string())?;
+    let port = reserved.port;
+    let state = super::STATE.clone();
+    recover_native_queue_on_startup(&state)?;
+    let app = router(state)
+        .route("/m", get(mobile_index))
+        .fallback(static_fallback);
+    // Task 1：NQ 生产候选只读 A 专用会话源，不启动轮询 scan_bus 共享快照的
+    // SessionWatcher（那会把 B/其它工具的跃迁广播给候选设备）。普通/UIA 路径不变。
+    if super::codex_native_queue_identity::established().is_none() {
+        super::watcher::SessionWatcher::start();
+    }
+    let task = tokio::spawn(async move {
+        if let Err(error) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        {
+            log::error!("NQ_CANDIDATE_SERVE_FAIL:{error}");
+        }
+    });
+    *WINDOWS_NATIVE_QUEUE_LISTENER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((port, task));
+    log::info!("NQ_CANDIDATE_LISTENING:{port}");
+    Ok(())
+}
+
+// =============================================================================
+// M2 Task 5 · Windows Codex Native Dev 专用 router / listener
+// =============================================================================
+//
+// **与普通 `router()` / `serve()` 完全隔离**：
+// * 专用实例**不 `STATE.clone()`**——它自己持有独立 Store、独立 A 源、独立 epoch；
+// * 专用 router **不翻转** `candidate_enabled()`，普通 `remote::STATE` 行为零变化；
+// * 专用 scope wrapper **不借** `gate::device_cookie_name()` 的全局分支认领 Cookie
+//   ——它用**显式参数**（`mam_nq_dev_device`）解析设备凭据；
+// * 未挂/不允许的路由**结构性关闭**（文件/附件、问答/审批、终端、控制台、后台
+//   worker、任意文件静态，含 API 裸前缀/未知版本），**绝不**把未命中请求降到
+//   普通 router。
+//
+// 专用 router 复用连接总闸门的**会话校验 / 认证 / 吊销 / 同源 / 请求校验**，
+// 但命名空间、库、批准与 A 源**全部经参数传入**。
+
+/// 专用形态的服务束实现：持有专用独立 Store、A 专用源与专用 router 装配。
+///
+/// **不借全局 DB**：专用 Store 是 `DeviceStore::Owned`，落在
+/// `<runtime>/.tuvis/tuvis.db`（专用根下的独立库）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub(crate) struct ScopedDevServices {
+    /// 专用独立 Store（**不是** `remote::STATE.store`）。
+    store: super::pairing::DeviceStore,
+    /// 专用 router 的状态（独立 RemoteState：独立 store + A 专用源）。
+    state: Arc<RemoteState>,
+    /// 专用设备 Cookie 名（`mam_nq_dev_device`）。
+    device_cookie_name: &'static str,
+    /// 本机批准设备（未批准时 `None`）。
+    approved_device: Option<String>,
+    /// 批准 A。
+    approved_thread_id: String,
+    /// 专用 scope 标识（票据/代际绑定用）。
+    scope_id: String,
+    /// 专用 listener 的预留句柄（由守卫阶段取得）。
+    listener: Mutex<Option<tokio::net::TcpListener>>,
+    /// 专用监听端口（固定 19431）。
+    port: u16,
+}
+
+/// 专用独立 Store 的构造：**先只读预检，再允许建表/迁移**（缺口 5）。
+///
+/// 顺序（不可颠倒）：
+/// 1. 库文件必须**已存在**（专用根下批准/配对先发生，库不可能由本函数凭空创建）；
+/// 2. **只读**打开（`SQLITE_OPEN_READ_ONLY` + 只读 URI），核：
+///    * `PRAGMA database_list` 的 `main` 库路径 = 本策略的 `<root>\.tuvis\tuvis.db`；
+///    * 文件身份 `(volume, file index)` 与守卫 permit 携带的一致；
+///    * 库内根绑定（`conn_store_bound_to_root`）成立。
+/// 3. 预检通过后才以读写方式打开，按 **schema → migration** 顺序建表（调用序与
+///    `database::init()` 一致；顺序颠倒会报 "no such table: extensions"）。
+///
+/// 因此任何身份/根核验失败都发生在**第一次写**之前：拒绝路径不产生已迁移的
+/// 半成品库（库文件与 schema 保持调用前形态）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn open_scoped_dev_store(
+    db_path: &std::path::Path,
+    approved_root: &std::path::Path,
+    expected_file_identity: Option<(u64, u64)>,
+) -> Result<super::pairing::DeviceStore, String> {
+    if !db_path.is_file() {
+        return Err("codex_native_dev_store_missing".to_string());
+    }
+    preflight_scoped_dev_store(db_path, approved_root, expected_file_identity)?;
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|error| format!("codex_native_dev_store_open_failed:{error}"))?;
+    crate::database::schema::init(&conn)
+        .map_err(|error| format!("codex_native_dev_store_schema_failed:{error}"))?;
+    crate::database::migration::migrate(&conn)
+        .map_err(|error| format!("codex_native_dev_store_migrate_failed:{error}"))?;
+    Ok(super::pairing::DeviceStore::Owned(Arc::new(Mutex::new(
+        conn,
+    ))))
+}
+
+/// 专用库的**只读**身份与根绑定预检（缺口 5 的第一阶段）。
+///
+/// 只读打开时 SQLite 不会创建文件、不会改写 schema；任何一项不匹配都直接 `Err`，
+/// 调用方在**建表/迁移之前**终止。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn preflight_scoped_dev_store(
+    db_path: &std::path::Path,
+    approved_root: &std::path::Path,
+    expected_file_identity: Option<(u64, u64)>,
+) -> Result<(), String> {
+    // 磁盘身份：与守卫 permit 携带的身份逐项比对（拒绝换库/同名替换/换卷）。
+    let Some(expected) = expected_file_identity else {
+        return Err("codex_native_dev_store_identity_missing".to_string());
+    };
+    if scoped_dev_file_identity(db_path).as_ref() != Some(&expected) {
+        return Err("codex_native_dev_store_identity_mismatch".to_string());
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags)
+        .map_err(|error| format!("codex_native_dev_store_readonly_open_failed:{error}"))?;
+    if !crate::remote::codex_native_queue::conn_store_bound_to_root(&conn, approved_root) {
+        return Err("codex_native_dev_store_root_mismatch".to_string());
+    }
+    Ok(())
+}
+
+/// 专用 DB 文件的磁盘身份 `(volume serial, file index)`（只读句柄）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn scoped_dev_file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` 持有有效句柄；GetFileInformationByHandle 只填充输出结构。
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information).ok()?;
+    }
+    let volume = information.dwVolumeSerialNumber as u64;
+    let index = ((information.nFileIndexHigh as u64) << 32) | information.nFileIndexLow as u64;
+    (volume != 0 && index != 0).then_some((volume, index))
+}
+
+/// 构造专用独立 `RemoteState`。
+///
+/// **纪律**（设计 §5）：
+/// * `store` = 专用独立库；
+/// * `session_source` / `fresh_session_source` = **A 专用源**（只返回批准的 A，
+///   零通用历史扫描、零补扫）；
+/// * `message_source` = A 专用正式消息读源；
+/// * `codex_control` = 专用独立 hub（同样用专用 Store）；
+/// * `dsh_control` = **禁用** hub（专用形态不挂 DSH 远控面）；
+/// * `injector` / `resume_spawner` = 不可用（专用形态不发终端注入、不开窗）；
+/// * `path_source` / `archive_*` / `board_*` / `unread_*` = 空源（专用形态不读
+///   文件、不归档、不动看板）；
+/// * `home_source` = 专用根（**不是**用户真实 home）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn scoped_dev_remote_state(
+    store: super::pairing::DeviceStore,
+    a_locator: Arc<crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator>,
+    approved_thread_id: String,
+    runtime_root: std::path::PathBuf,
+) -> Arc<RemoteState> {
+    let a_for_sessions = a_locator.clone();
+    let a_for_fresh = a_locator.clone();
+    // ---- 缺口 2：专用正式消息源**只走隔离读者**，绝不回落父端开库 ----
+    //
+    // 读者端口是**线程局部**注入缝（`cfg(test)`）——必须在进入 `spawn_blocking`
+    // 之前捕获并随闭包持有。捕获失败 ⇒ 源直接 `Err`（不回落
+    // `a_locator.read_formal_messages`，那会由父端打开 history 库，违反 reader 边界）。
+    let message_locator = a_locator.clone();
+    let message_reader_port = {
+        #[cfg(windows)]
+        {
+            crate::remote::codex_native_queue_identity::capture_reader_port()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
+    let approved_for_messages = approved_thread_id.clone();
+    // `pin_source` 是 Box<dyn Fn>，会独占捕获一个 store 克隆；不能把字段列表里
+    // 后续还要用的 `store` 直接 move 进去。
+    let pin_store = store.clone();
+    let home_for_scope = runtime_root.to_string_lossy().into_owned();
+    Arc::new(RemoteState {
+        // A 专用会话源：只返回批准的 A，零通用扫描、零补扫请求。
+        session_source: Box::new(move || a_for_sessions.a_session_source()),
+        board_snapshot_source: None,
+        fresh_session_snapshot: Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot {
+            data: a_for_fresh.a_session_source(),
+            window_creations: Default::default(),
+            version: 0,
+            epoch: 0,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
+        }),
+        confirm_source: Box::new(|_, _, _| Err("codex_native_dev_confirm_source_disabled".into())),
+        pairing_counter: Box::new(Vec::new),
+        board_hidden_ids: Box::new(Vec::new),
+        board_hidden_hide: Arc::new(|_| 0),
+        board_hidden_unhide: Arc::new(|_| 0),
+        // 专用形态不改未读池：缝签名返回 `()`，不是 `Result`。
+        unread_mark_read: Arc::new(|_, _, _| ()),
+        session_close: Arc::new(|_| Err("codex_native_dev_session_close_disabled".into())),
+        store: store.clone(),
+        host_source: Box::new(|| serde_json::json!({})),
+        // A 专用正式消息源：只读 A，别的会话一律拒绝；**正文只来自隔离读者**
+        // （`ReadMessagesA`）。端口缺席/调用失败一律 `Err`——不得回落到通用历史，
+        // 不得让父端打开 history 库。
+        message_source: Box::new(move |tool: &str, sid: &str, limit: usize| {
+            if tool != "codex" || sid != approved_for_messages {
+                return Err("codex_native_dev_thread_not_approved".into());
+            }
+            let Some(client) = message_reader_port.as_ref() else {
+                return Err("codex_native_dev_reader_port_unavailable".into());
+            };
+            message_locator
+                .read_messages_via_reader_with(client, limit)
+                .map_err(|error| {
+                    // 只投影既有稳定 reason code，不泄漏会话/路径/正文。
+                    format!(
+                        "codex_native_dev_reader_failed:{}",
+                        error.locator_error().reason_code()
+                    )
+                })
+        }),
+        // 专用形态关闭文件路径读取：按 `PathSourceFn` 的三参签名返回空表 + 未截断。
+        path_source: Box::new(|_, _, _| (Vec::new(), false)),
+        watcher_tx: super::watcher::event_sender(),
+        sse_registry: Arc::new(SseRegistry::default()),
+        max_devices_source: Box::new(|| 1),
+        pin_limiter: Mutex::new(crate::remote::pin::PinRateLimiter::new()),
+        global_pin_limiter: Mutex::new(crate::remote::pin::PinRateLimiter::global()),
+        // PIN 源读**专用库**（不读日用全局库）。
+        pin_source: Box::new(move || {
+            pin_store.with(|conn| {
+                crate::database::dao::settings::get_setting_conn(conn, "remote.access_pin")
+            })
+        }),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
+        via_hosts_source: Box::new(|| None),
+        rate_bucket_channels_source: Box::new(Default::default),
+        // 专用形态**不发终端注入、不开窗**：注入器与 resume 缝全部关闭。
+        injector: Arc::new(crate::inject::engine::RealInjector),
+        resume_spawner: Arc::new(|_| Err("codex_native_dev_resume_disabled".into())),
+        archive_source: Box::new(Vec::new),
+        // 专用形态不动归档：缝签名直接返回删除计数 `usize`。
+        archive_delete: Arc::new(|_| 0),
+        confirm_probe: Arc::new(|_, _, _| false),
+        dialog_probe: Arc::new(|_, _| None),
+        screen_probe: Arc::new(|_, _| None),
+        capability_table: crate::inject::capability::new_table(),
+        create_hub: Arc::new(CreateTaskHub::stub()),
+        // 读取范围基准 = 专用根（**不是**用户真实 home）。
+        home_source: Box::new(move || Some(home_for_scope.clone())),
+        ui_config_source: Box::new(|| None),
+        subagent_source: std::collections::HashMap::new(),
+        subagent_message_source: std::collections::HashMap::new(),
+        // 专用独立 hub：动作账本与设备表同在专用库。
+        codex_control: Arc::new(super::codex_ipc::CodexControlHub::production(store.clone())),
+        // DSH 远控面在专用形态**整体关闭**。
+        dsh_control: crate::services::dsh_control::DshControlHub::disabled_arc(),
+        dsh_console_mount: None,
+        dsh_console_upstream_source: None,
+        dsh_auto_adapt_source: Arc::new(|| false),
+        desktop_language: super::language::LanguageSource::default(),
+        opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(store)),
+    })
+}
+
+/// 专用形态把**已核验的专用设备身份**交给下游 handler 的唯一出口（缺口 3）。
+///
+/// 下游 `device_identity` 只认 `gate::device_cookie_name()`（专用进程里 = 日用规范
+/// 名），并不知道专用 Cookie 名。这里在**通过专用库 + 专用批准**核验后，把请求的
+/// Cookie 头**整体替换**成单一规范名凭据：
+/// * 客户端带来的任何规范名 Cookie 一律丢弃（防走私：不能同时用 `mam_device`
+///   冒充另一设备）；
+/// * 下游拿到的设备就是本机批准设备，且 `state.store` 是专用库——不可能回看普通
+///   配对库。
+///
+/// 失败（构造头失败）→ 403，不继续。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+#[allow(clippy::result_large_err)]
+fn scoped_dev_canonicalize_identity(
+    req: &mut axum::extract::Request,
+    device: &str,
+) -> Result<(), Response> {
+    use axum::http::{header, HeaderValue};
+    let canonical = super::gate::device_cookie_name();
+    let value = format!("{canonical}={device}");
+    let Ok(value) = HeaderValue::from_str(&value) else {
+        return Err(axum::http::StatusCode::FORBIDDEN.into_response());
+    };
+    let headers = req.headers_mut();
+    headers.remove(header::COOKIE);
+    headers.insert(header::COOKIE, value);
+    Ok(())
+}
+
+/// 专用形态的**设备凭据解析**（**不借** `gate::device_cookie_name()` 的全局分支）。
+///
+/// 只认专用 Cookie 名 `mam_nq_dev_device`；日用 `mam_device` 与 M1
+/// `mam_nq_candidate_device` 都**不**认领（端口不隔离 Cookie 名，必须显式区分）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn scoped_dev_extract_device(headers: &axum::http::HeaderMap, cookie_name: &str) -> Option<String> {
+    use axum::http::header;
+    let prefix = format!("{cookie_name}=");
+    let raw = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .map(str::trim)
+        .find_map(|value| value.strip_prefix(prefix.as_str()))?;
+    let value = raw.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// 专用形态的**连接总闸门**：会话校验、认证、吊销与批准判定。
+///
+/// 与普通 `gate` 同纪律（不变量 G1：请求头/来源地址/进程归属**不得**参与鉴权判定），
+/// 但**判据全部来自专用库与专用批准文件**：
+/// * `/pair/pin` 是换凭据入口（PIN 即凭据），放行；
+/// * `/pair/status` 允许**未批准**的已配对设备通过（只回它自己的等待状态）；
+/// * 其余端点要求：设备行存在 + 未吊销 + 未过期 **且** 该设备**就是**本机批准
+///   的设备；
+/// * 线程参数必须**逐字等于**批准的 A。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_gate(
+    axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
+    axum::Extension(scope): axum::Extension<Arc<ScopedDevScope>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let pair_pin_route = path == "/pair/pin" && method == axum::http::Method::POST;
+    let pair_status_route = path == "/pair/status" && method == axum::http::Method::GET;
+    if pair_pin_route {
+        return next.run(req).await;
+    }
+    let Some(device) = scoped_dev_extract_device(req.headers(), scope.device_cookie_name) else {
+        return if pair_status_route {
+            api::json_no_store(
+                axum::http::StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "pairing_invalid" }),
+            )
+        } else {
+            axum::http::StatusCode::FORBIDDEN.into_response()
+        };
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let approved = scope.approved_device.as_deref() == Some(device.as_str());
+    // 有效判定与滑动续期合并进**同一个** with 闭包（`with` 持锁不可重入）。
+    let outcome = state.store.with(|conn| {
+        let valid = super::pairing::device_valid(conn, &device, now);
+        if valid && approved && !pair_status_route {
+            super::pairing::touch_device(conn, &device, now);
+        }
+        valid
+    });
+    if !outcome {
+        return if pair_status_route {
+            api::json_no_store(
+                axum::http::StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "pairing_invalid" }),
+            )
+        } else {
+            axum::http::StatusCode::FORBIDDEN.into_response()
+        };
+    }
+    if !approved && !pair_status_route {
+        // 已配对、待本机批准：结构化 403（不含 A、会话数据或票据）。
+        return api::json_no_store(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "codex_native_dev_device_pending_approval" }),
+        );
+    }
+    // ---- 缺口 3：专用 Cookie 必须对应「专用批准设备 + 专用 scope」----
+    //
+    // 走到这里的请求已同时满足：专用 Cookie 名命中、专用库里该设备行有效；
+    // 非 pair/status 还要求它与本机批准文件逐字一致。下面把请求凭据**规范成
+    // 专用进程的规范 Cookie 名**，让下游 handler（`device_identity` /
+    // `pair_status`）只看到这一个已核验设备：
+    // * 下游读的是 `state.store`（专用库），不可能回看普通配对库；
+    // * 客户端自带的规范名 Cookie 被整体丢弃，无法走私第二身份。
+    let mut req = req;
+    if let Err(response) = scoped_dev_canonicalize_identity(&mut req, &device) {
+        return response;
+    }
+    // 线程族端点的 `session_id` 必须**逐字等于**批准的 A（不猜、不放宽）。
+    if matches!(
+        path.as_str(),
+        "/codex/thread" | "/codex/thread/messages" | "/codex/thread/events"
+    ) {
+        #[derive(serde::Deserialize)]
+        struct ThreadSessionQuery {
+            session_id: Option<String>,
+        }
+        let requested = axum::extract::Query::<ThreadSessionQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|axum::extract::Query(query)| query.session_id)
+            .map(|value| value.trim().to_string());
+        if requested.as_deref() != Some(scope.approved_thread_id.as_str()) {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// 专用 `/pair/status`：只回**本设备自身**的配对状态。
+///
+/// 与普通 `api::pair_status` 的差别：批准判定只来自**专用 scope**（批准文件 +
+/// 专用库），绝不回看普通配对库，也不受普通 `candidate_enabled()` 分支影响。
+/// gate 已把 Cookie 规范成唯一设备名，这里只做只读判定。
+///
+/// 门控必须与 `ScopedDevScope` 定义逐字一致：该 handler 的类型签名引用
+/// `Arc<ScopedDevScope>`，类型未编入时本函数也必须一起消失，否则普通
+/// Windows debug/release 会因悬空类型而无法构建。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_pair_status(
+    axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
+    axum::Extension(scope): axum::Extension<Arc<ScopedDevScope>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(device) = super::gate::extract_device(&headers) else {
+        return api::json_no_store(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "forbidden" }),
+        );
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    if !state
+        .store
+        .with(|conn| super::pairing::device_valid(conn, &device, now))
+    {
+        return api::json_no_store(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "pairing_invalid" }),
+        );
+    }
+    let approved = scope.approved_device.as_deref() == Some(device.as_str());
+    api::json_no_store(
+        axum::http::StatusCode::OK,
+        serde_json::json!({
+            "paired": true,
+            "approved": approved,
+            "hostId": "local",
+            "candidateMode": "codex_native_dev",
+        }),
+    )
+}
+
+/// 专用形态的**正式历史只读**端点（`GET /m/api/v1/session-messages`）。
+///
+/// ## 为什么不能复用共享 handler
+///
+/// 共享 `api::session_messages` 在 App 形态下会经 `read_session_messages_core_for_form`
+/// → `candidate_read_scope` / `st.home_source` 打开「隔离运行根」下的历史库。专用
+/// 实例**不设全局 `candidate_enabled()`**（专用与 M1 隔离是设计），那条路径于是既
+/// 找不到库（404），也绕过了已在 `scoped_dev_remote_state` 里装好的 reader-only
+/// `message_source`——后者才是专用形态唯一允许的正文来源（`ReadMessagesA`）。
+///
+/// ## 安全边界（不放宽）
+///
+/// * 设备鉴权已由 `scoped_dev_gate` 前置完成（批准设备 + 专用 Store），这里只复核
+///   会话资格：`agent_type == "codex"` 且 `session_id` 逐字等于批准线程 A。
+/// * 拒绝显式选择父端 SQLite 读源（`codex_saved_source=thread_history`）与
+///   `instanceId`：专用形态不允许父端开库。
+/// * 读者失败**只返回失败**，不回退父端开库、rollout 或普通 router。
+///
+/// 门控必须与 `ScopedDevScope` 定义**逐字一致**：本 handler 的类型签名引用
+/// `Arc<ScopedDevScope>`，类型未编入时本函数也必须一起消失（2026-12-10 实测
+/// `--features hook-listener,windows-codex-dev-policy` 单编即因缺此门失败）。
+/// 注意：这里**不得**加入普通 dev 的两个新特性——`ScopedDevScope` 只在专用门内
+/// 存在，普通构建编入本函数会重新引入悬空类型。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_session_messages(
+    axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
+    axum::Extension(scope): axum::Extension<Arc<ScopedDevScope>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    use axum::response::IntoResponse;
+    let bad_request = || {
+        api::json_no_store(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "bad_request" }),
+        )
+    };
+    let Some(agent) = params
+        .get("agent_type")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return bad_request();
+    };
+    let Some(session_id) = params
+        .get("session_id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return bad_request();
+    };
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 1000);
+
+    // 只接受批准线程 A 的 codex 正式源。
+    if agent != "codex" || session_id != scope.approved_thread_id {
+        return api::json_no_store(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "forbidden" }),
+        );
+    }
+    // 专用形态禁止父端开库：显式 SQLite 读源与实例选择一律拒绝。
+    if params
+        .get("codex_saved_source")
+        .is_some_and(|value| value == "thread_history")
+        || params.contains_key("instanceId")
+    {
+        return api::json_no_store(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "forbidden" }),
+        );
+    }
+
+    // reader-only 读源：`spawn_blocking` 内同步调用隔离读者（预算在读者侧）。
+    // 失败只投影稳定 reason code，不泄漏会话/路径/正文，也不回退其它读源。
+    let state_for_read = state.clone();
+    let agent_owned = agent.to_owned();
+    let sid_owned = session_id.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        api::read_session_messages_core(&state_for_read, &agent_owned, &sid_owned, limit)
+    })
+    .await;
+    let page = match read {
+        Ok(Ok(page)) => page,
+        Ok(Err(reason)) => {
+            // 只记脱敏 reason code 到日志（不含会话/路径/正文）；对外维持既有
+            // `history_unavailable`，不把兜底定位错误变成新契约。
+            log::warn!("专用 dev 正式历史读取失败: reason={reason}");
+            return api::json_no_store(
+                axum::http::StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "history_unavailable" }),
+            );
+        }
+        Err(_) => {
+            log::error!("专用 dev 正式历史读取任务异常: reason=codex_app_read_task_failed");
+            return api::json_no_store(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "read_task_failed" }),
+            );
+        }
+    };
+
+    // 响应形状与共享 handler 一致（`messages`/`truncated` + 可选
+    // `codexSavedSource`/`olderBefore`），并保留 `no-store`。
+    let mut payload = serde_json::json!({
+        "messages": page.messages,
+        "truncated": page.truncated,
+    });
+    if let Some(source) = page.codex_saved_source {
+        payload["codexSavedSource"] = serde_json::json!(source);
+    }
+    if let Some(cursor) = page.older_before {
+        payload["olderBefore"] = serde_json::json!(cursor);
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::Json(payload),
+    )
+        .into_response()
+}
+
+/// 专用形态的**Cookie 名重写**中间件（缺口 3 的另一半）。
+///
+/// `api::pair_pin` 下发凭据时统一用 `gate::device_cookie_name()`（专用进程里是
+/// 日用规范名）。专用 listener 必须只下发**专用** Cookie 名
+/// `mam_nq_dev_device`，否则手机拿到的凭据名与专用 gate 的解析名不一致。
+///
+/// 这里只做响应头的名字替换，不改值/路径/属性；同时把上游可能残留的规范名
+/// `Set-Cookie` 一并改写，避免同一响应出现两种名字。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_cookie_name_rewrite(
+    axum::Extension(scope): axum::Extension<Arc<ScopedDevScope>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::header;
+    let canonical = super::gate::device_cookie_name();
+    let dedicated = scope.device_cookie_name;
+    let mut response = next.run(req).await;
+    if canonical == dedicated {
+        return response;
+    }
+    let prefix = format!("{canonical}=");
+    let replacement = format!("{dedicated}=");
+    let values: Vec<axum::http::HeaderValue> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(|value| {
+            let rewritten = value
+                .strip_prefix(prefix.as_str())
+                .map(|rest| format!("{replacement}{rest}"))
+                .unwrap_or_else(|| value.to_string());
+            axum::http::HeaderValue::from_str(&rewritten)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default();
+    if !values.is_empty() {
+        response.headers_mut().remove(header::SET_COOKIE);
+        for value in values {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+/// 专用形态的**作用域上下文**（命名空间、库、批准与 A 源全部**经参数**传入）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub(crate) struct ScopedDevScope {
+    /// 专用设备 Cookie 名。
+    pub device_cookie_name: &'static str,
+    /// 本机批准设备。
+    pub approved_device: Option<String>,
+    /// 批准 A。
+    pub approved_thread_id: String,
+    /// 专用 scope 标识（票据/代际绑定用）。
+    #[allow(dead_code)]
+    pub scope_id: String,
+}
+
+/// 专用形态的**结构性关闭** fallback。
+///
+/// 命中它的请求一律 403（**不**回落普通 router，**不**返回静态内容）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_closed() -> Response {
+    axum::http::StatusCode::FORBIDDEN.into_response()
+}
+
+/// 专用形态的**顶层 fallback**：只放行 `/m` 入口与白名单静态资源，其余结构性关闭。
+///
+/// 与普通 `static_fallback` 的差别：普通形态会把 `/m/<未知路径>` 回落成入口 HTML
+/// （SPA 壳），专用形态**不做**该回落（未知路径一律关闭），且 API 裸前缀与未知
+/// 版本一律 403。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+async fn scoped_dev_static_fallback(uri: axum::http::Uri) -> Response {
+    use crate::remote::windows_codex_dev_runtime as dev;
+    let path = uri.path();
+    match dev::dev_top_route_verdict(path) {
+        dev::DevTopRouteVerdict::Entry => mobile_index().await,
+        dev::DevTopRouteVerdict::StaticAsset => match path.strip_prefix("/m/") {
+            Some(rest) => serve_asset(rest).await,
+            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+        },
+        dev::DevTopRouteVerdict::StructurallyClosed => {
+            // API 裸前缀与未知版本在此收口（绝不落到静态面）。
+            if path == "/m/api" || path.starts_with("/m/api/") {
+                return axum::http::StatusCode::FORBIDDEN.into_response();
+            }
+            axum::http::StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+impl ScopedDevServices {
+    /// 组装专用 router：最小 `/m` 面 + 结构性关闭。
+    fn build_router(&self) -> Result<Router, String> {
+        use crate::remote::windows_codex_dev_runtime as dev;
+        let scope = Arc::new(ScopedDevScope {
+            device_cookie_name: self.device_cookie_name,
+            approved_device: self.approved_device.clone(),
+            approved_thread_id: self.approved_thread_id.clone(),
+            scope_id: self.scope_id.clone(),
+        });
+        // 专用 API 子路由：只挂**允许表**内的端点。
+        // 未挂的文件/附件、问答/审批、终端、控制台、后台 worker 路由**结构性缺席**。
+        let api = Router::new()
+            .route("/pair/pin", axum::routing::post(api::pair_pin))
+            // 专用 `/pair/status`：批准判定只来自专用 scope（不回看普通配对库）。
+            .route("/pair/status", axum::routing::get(scoped_dev_pair_status))
+            .route("/host", axum::routing::get(api::host))
+            .route("/channel", axum::routing::get(api::channel_info))
+            .route("/ui-config", axum::routing::get(api::ui_config))
+            .route("/sessions", axum::routing::get(api::sessions))
+            // 专用消息路由：**只走 reader-only `message_source`**（`ReadMessagesA`）。
+            // 共享 `api::session_messages` 对 App 形态会经 `candidate_read_scope` /
+            // `home_source` 打开隔离运行根下的历史——专用实例不设全局
+            // `candidate_enabled()`，那条路径既找不到库、也绕过隔离读者。
+            .route(
+                "/session-messages",
+                axum::routing::get(scoped_dev_session_messages),
+            )
+            .route(
+                "/session-send-info",
+                axum::routing::get(api::session_send_info),
+            )
+            .route("/session-send", axum::routing::post(api::session_send))
+            .route(
+                "/codex/thread",
+                axum::routing::get(super::codex_ipc::thread_state),
+            )
+            .route(
+                "/codex/thread/events",
+                axum::routing::get(super::codex_ipc::thread_events),
+            )
+            .route(
+                "/codex/action",
+                axum::routing::get(super::codex_ipc::action_status),
+            )
+            // 内层 fallback：未知 API 路径结构性关闭（**不**裸奔 200）。
+            .fallback(scoped_dev_closed)
+            .layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                scoped_dev_gate,
+            ))
+            .layer(axum::middleware::from_fn(scoped_dev_cookie_name_rewrite))
+            .layer(axum::Extension(scope))
+            .with_state(self.state.clone());
+        let _ = dev::DEV_ALLOWED_API_ROUTES;
+        Ok(Router::new()
+            .nest("/m/api/v1", api)
+            // API 裸前缀（含尾斜杠）显式收口。
+            .route("/m/api/v1/", axum::routing::any(scoped_dev_closed))
+            .route("/m", axum::routing::get(mobile_index))
+            .fallback(scoped_dev_static_fallback)
+            .with_state(self.state.clone()))
+    }
+
+    /// **启动恢复**：用**专用 Store** 同步完成持久动作恢复（原 `server.rs` 的
+    /// `recover_native_queue_actions` 语义）。
+    ///
+    /// **失败即关闭预留 listener、拒发布 ready、不接受任何业务请求**（缺口 4）：
+    /// * 恢复失败时把已预约的监听句柄**取走并 drop**（释放保留句柄），使已绑定
+    ///   socket 不会有任何待连接请求被处理；
+    /// * 同时清空实际监听状态槽，`windows_codex_native_dev_listening_port()` 保持
+    ///   `None`——启动链的 ready 断言随后必然失败并终止进程。
+    fn recover_pending_actions(&self) -> Result<(), String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        match self.store.with(|conn| {
+            crate::remote::codex_native_queue_delivery::recover_native_queue_actions(conn, now)
+        }) {
+            Ok(0) => Ok(()),
+            Ok(converged) => {
+                log::warn!("CODEX_NATIVE_DEV_RECOVERED_INTERRUPTED:{converged}");
+                Ok(())
+            }
+            Err(error) => {
+                log::error!("CODEX_NATIVE_DEV_RECOVERY_FAILED:{error}");
+                // 恢复失败：**释放保留句柄**（不发布 ready、不接受任何业务请求）。
+                let mut slot = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(listener) = slot.take() {
+                    drop(listener);
+                }
+                drop(slot);
+                // ready 状态：恢复尚未通过之前绝不允许出现 Some（显式清空 + 记录
+                // 未就绪代际，双重保证 `windows_codex_native_dev_listening_port()`
+                // 不会返回端口）。
+                *WINDOWS_CODEX_NATIVE_DEV_LISTENER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                Err(format!("CODEX_NATIVE_DEV_RECOVERY_FAILED:{error}"))
+            }
+        }
+    }
+
+    /// 用已保有的监听句柄 serve（**最后一步**）。
+    fn serve_listener(&self) -> Result<(), String> {
+        let listener = {
+            let mut slot = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        }
+        .ok_or_else(|| "CODEX_NATIVE_DEV_LISTEN_ALREADY_STARTED".to_string())?;
+        // 缺口 1 的最后一道：实际 socket 端口必须仍是 19431。
+        let bound = listener
+            .local_addr()
+            .map_err(|error| format!("CODEX_NATIVE_DEV_LISTEN_ADDR_UNVERIFIED:{error}"))?;
+        if bound.port() != self.port || bound.port() != dev_port_check() {
+            return Err("CODEX_NATIVE_DEV_LISTEN_ADDR_MISMATCH".to_string());
+        }
+        let app = self.build_router()?;
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            {
+                log::error!("CODEX_NATIVE_DEV_SERVE_FAIL:{error}");
+            }
+        });
+        // ready 只在**监听任务已 spawn** 之后发布（恢复失败不可能走到这里）。
+        *WINDOWS_CODEX_NATIVE_DEV_LISTENER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((bound, task));
+        // 同时登记本次专用启动的**批准事实**，供路由编排层对位。
+        //
+        // 为什么需要：编排层的 `detect_runtime` 原先只能从 `session.id` 推
+        // `approved_thread`，再拿它与 `session.id` 比较——同义反复、永远相等，
+        // 等于没有校验「请求的线程就是本机批准的那个 A」。这里把 permit 链
+        // 认可的 `approved_thread_id` / `scope_id` 暴露为只读登记，让编排层能
+        // 用真实批准 A 对位（`ScopedDevServices` 的字段本就来自 `ScopedDevPolicy`，
+        // 而 policy 的 `approved_thread_id` 由 `ScopedDevStartupPermit` 复核过）。
+        *WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((self.approved_thread_id.clone(), self.scope_id.clone()));
+        log::info!("CODEX_NATIVE_DEV_LISTENING:{bound}");
+        Ok(())
+    }
+}
+
+/// 本次专用启动的批准事实：`(approved_thread_id, scope_id)`。
+///
+/// 由 `ScopedDevServices::serve_listener` 在监听就绪时写入；进程退出即消失。
+/// 只读消费方是路由编排层（`codex_app_text_orchestrator::detect_runtime`），
+/// 用来把「请求的线程」对位到「本机批准的原线程 A」。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+static WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT: Mutex<Option<(String, String)>> =
+    Mutex::new(None);
+
+/// 读取本次专用启动的批准事实（批准 A + scope id）。未就绪 = `None`。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub fn windows_codex_native_dev_approved_account() -> Option<(String, String)> {
+    WINDOWS_CODEX_NATIVE_DEV_APPROVED_ACCOUNT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 固定端口（与 `windows_codex_dev_runtime::FIXED_LISTEN_PORT` 同值；此处只用于
+/// 兜底断言，不改端口选择逻辑）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+fn dev_port_check() -> u16 {
+    crate::remote::windows_codex_dev_runtime::FIXED_LISTEN_PORT
+}
+
+/// 专用 listener 的实际监听状态（**已绑定地址** + serve 任务）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+static WINDOWS_CODEX_NATIVE_DEV_LISTENER: Mutex<
+    Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>,
+> = Mutex::new(None);
+
+/// 专用形态实际监听完成的端口（**不能用配置的端口冒充已启动**）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub fn windows_codex_native_dev_listening_port() -> Option<u16> {
+    windows_codex_native_dev_listening_addr().map(|addr| addr.port())
+}
+
+/// 专用形态实际监听完成的**绑定地址**（ready 断言的权威源）。
+///
+/// serve 任务已退出 ⇒ 立即清空并返回 `None`；恢复失败路径也会显式清空。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub fn windows_codex_native_dev_listening_addr() -> Option<std::net::SocketAddr> {
+    let mut slot = WINDOWS_CODEX_NATIVE_DEV_LISTENER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|(_, task)| task.is_finished()) {
+        *slot = None;
+    }
+    slot.as_ref().map(|(addr, _)| *addr)
+}
+
+/// **专用形态的服务束实现**（`ScopedDevRuntimeServices`）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+impl super::windows_codex_dev_runtime::ScopedDevRuntimeServices for ScopedDevServices {
+    fn build_router(
+        self: std::sync::Arc<Self>,
+    ) -> Result<axum::Router, super::windows_codex_dev_runtime::DevRuntimeError> {
+        // 必须显式走 inherent 方法：`self.build_router()` 会优先命中这里同名的
+        // trait 方法（receiver 就是 Arc<Self>），造成自递归直到栈溢出。
+        ScopedDevServices::build_router(self.as_ref())
+            .map_err(|_| super::windows_codex_dev_runtime::DevRuntimeError::ListenFailed)
+    }
+
+    fn recover_pending_actions(
+        &self,
+    ) -> Result<(), super::windows_codex_dev_runtime::DevRuntimeError> {
+        ScopedDevServices::recover_pending_actions(self)
+            .map_err(|_| super::windows_codex_dev_runtime::DevRuntimeError::RecoveryFailed)
+    }
+
+    fn serve_listener(
+        self: std::sync::Arc<Self>,
+    ) -> Result<(), super::windows_codex_dev_runtime::DevRuntimeError> {
+        // 同上：显式指向 inherent 方法，避免 trait 转发自递归。
+        ScopedDevServices::serve_listener(self.as_ref())
+            .map_err(|_| super::windows_codex_dev_runtime::DevRuntimeError::ListenFailed)
+    }
+}
+
+/// **专用 dev 的生产装配**：构造专用独立 Store、A 专用源与专用服务束。
+///
+/// **不借全局 DB**：专用 Store 落在 `<runtime>/.tuvis/tuvis.db`。
+/// **不 `STATE.clone()`**：专用 `RemoteState` 是独立构造的。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        test
+    )
+))]
+pub(crate) fn assemble_scoped_dev_services(
+    policy: &super::windows_codex_dev_runtime::ScopedDevPolicy,
+    a_locator: Arc<crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator>,
+    listener: std::net::TcpListener,
+) -> Result<std::sync::Arc<dyn super::windows_codex_dev_runtime::ScopedDevRuntimeServices>, String>
+{
+    // 统一使用**规范根**：`conn_store_bound_to_root` 的生产分支要求 `PRAGMA
+    // database_list` 的 main 库规范化后逐字等于 `<root>\.tuvis\tuvis.db`，
+    // 未规范化的守卫文本会因 `\\?\` 前缀差异误拒。
+    let canonical_root = std::fs::canonicalize(policy.runtime_root())
+        .map_err(|error| format!("codex_native_dev_store_root_canonicalize_failed:{error}"))?;
+    let store =
+        open_scoped_dev_store(policy.db_path(), &canonical_root, policy.db_file_identity())?;
+    // 专用形态**不借** M1 的 `approved_device_for_store`（它读 M1 批准文件且受
+    // `candidate_enabled()` 门控）：批准设备来自**守卫 permit 的绑定事实**，并在
+    // 装配阶段用实际打开的专用库再核一次「设备行有效 + 库绑定本根」。两者任一
+    // 不成立 ⇒ `None`（router 对所有非 pair/status 请求一律 403）。
+    let now = chrono::Utc::now().timestamp_millis();
+    let approved_device = store
+        .with(|conn| {
+            crate::remote::codex_native_queue::conn_store_bound_to_root(conn, &canonical_root)
+                && super::pairing::device_valid(conn, policy.approved_device_id(), now)
+                && policy.approved_device_file().is_file()
+        })
+        .then(|| policy.approved_device_id().to_owned());
+    let approved_thread_id = policy.approved_thread_id().to_owned();
+    let scope_id = format!("codex-native-dev:{}", policy.approved_thread_id());
+    let state = scoped_dev_remote_state(
+        store.clone(),
+        a_locator,
+        approved_thread_id.clone(),
+        policy.runtime_root().to_path_buf(),
+    );
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("CODEX_NATIVE_DEV_LISTEN_NONBLOCK_FAILED:{error}"))?;
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .map_err(|error| format!("CODEX_NATIVE_DEV_LISTEN_CONVERT_FAILED:{error}"))?;
+    Ok(std::sync::Arc::new(ScopedDevServices {
+        store,
+        state,
+        device_cookie_name: policy.device_cookie_name(),
+        approved_device,
+        approved_thread_id,
+        scope_id,
+        listener: Mutex::new(Some(listener)),
+        port: policy.listen_addr().port(),
+    }))
 }
 
 /// 远控监听启动后装配原生 outbox；隔离 Router 夹具复用同一入口。
@@ -2498,7 +4253,70 @@ impl Drop for BindReceiptGuard {
     }
 }
 
+/// 普通 Windows dev 的就绪前保守恢复门（`serve` 与 `mod.rs` 生产启动共用）。
+pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))]
+    {
+        if super::ordinary_dev_native_send::assembled() {
+            super::ordinary_dev_native_send::mark_recovering();
+            let recovered = state.store.with(|conn| {
+                super::codex_native_queue_delivery::recover_native_queue_actions(
+                    conn,
+                    (state.now_source)(),
+                )
+            });
+            match recovered {
+                Ok(_) => super::ordinary_dev_native_send::mark_recovered_ready(),
+                Err(_) => {
+                    log::error!("普通 dev 原生队列恢复失败：保持未就绪，不发布原生资格");
+                    super::ordinary_dev_native_send::mark_recovery_failed();
+                }
+            }
+        }
+    }
+    #[cfg(not(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    )))]
+    let _ = state;
+}
+
 pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(), String> {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    if std::env::var(super::codex_native_queue::ENV_SEND).as_deref() == Ok("1")
+        || super::codex_native_queue_identity::established().is_some()
+    {
+        return Err("NQ_CANDIDATE_REQUIRES_DEDICATED_LISTENER".into());
+    }
+    // ---- P0-5：普通 Windows dev 的**就绪前保守恢复** ----
+    run_ordinary_dev_recovery(&state);
     // `serve` 是直接起监听的老入口（不经 start_server_core），它自己预先取令牌，
     // 语义仍是「预留早于 bind」。
     #[cfg(windows)]
@@ -2632,7 +4450,7 @@ pub(crate) fn test_remote_state_with_native_hub(
         pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
         global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
         pin_source: Box::new(|| Some("1234".to_string())),
-        now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+        now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),
@@ -2657,7 +4475,7 @@ fn fixture_snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use http_body_util::BodyExt;
@@ -2685,7 +4503,11 @@ mod tests {
     #[path = "ui_config_s5_provenance_tests.rs"]
     mod ui_config_s5_provenance_tests;
 
-    fn test_state() -> Arc<RemoteState> {
+    /// 测试装配用的完整 RemoteState（内存设备库，零接触真实 ~/.tuvis）。
+    ///
+    /// `pub(crate)`：配对状态路由的候选/普通回归（`remote::api` 内嵌测试）复用同一
+    /// 装配，避免第二份字段漂移。仅测试构建可见。
+    pub(crate) fn test_state() -> Arc<RemoteState> {
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
@@ -2751,7 +4573,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -4001,7 +5823,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -4834,7 +6656,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -5314,6 +7136,8 @@ mod tests {
                         truncated: false,
                         cwd: None,
                         older_before: None,
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 } else {
@@ -5337,7 +7161,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -5522,6 +7346,8 @@ mod tests {
                         truncated: false,
                         cwd: None,
                         older_before: None,
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 } else {
@@ -5540,7 +7366,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -5664,7 +7490,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -5954,7 +7780,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -6310,7 +8136,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             // 探针 + 注入 tmpdir home（零接触真实主目录）
@@ -6592,7 +8418,9 @@ mod tests {
                     crate::remote::pin::PinRateLimiter::global(),
                 ),
                 pin_source: Box::new(move || pin_owned.clone()),
-                now_source: Box::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
+                now_source: std::sync::Arc::new(move || {
+                    now.load(std::sync::atomic::Ordering::SeqCst)
+                }),
                 via_hosts_source: via_source,
                 rate_bucket_channels_source: rate_channels,
                 home_source: Box::new(|| None),
@@ -7845,7 +9673,9 @@ mod tests {
                         crate::remote::pin::PinRateLimiter::global(),
                     ),
                     pin_source: Box::new(move || slot.lock().unwrap().clone()),
-                    now_source: Box::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
+                    now_source: std::sync::Arc::new(move || {
+                        now.load(std::sync::atomic::Ordering::SeqCst)
+                    }),
                     via_hosts_source: Box::new(|| None),
                     rate_bucket_channels_source: Box::new(Vec::new),
                     home_source: Box::new(|| None),
@@ -8234,6 +10064,8 @@ mod tests {
                 Ok(crate::remote::content::MessagesPage {
                     older_before: None,
                     dsh_model_summary: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     messages,
                     truncated: false,
                     cwd: None,
@@ -8723,7 +10555,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -9033,6 +10865,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 None => Err("测试桩：未注入内容源".to_string()),
@@ -9049,7 +10883,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -14411,6 +16245,8 @@ mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -14528,6 +16364,8 @@ mod tests {
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -14566,6 +16404,8 @@ mod tests {
                 dsh_model_summary: None,
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let response = router(state)
@@ -14614,6 +16454,8 @@ mod tests {
                 messages,
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let response = router(state)
@@ -15112,6 +16954,8 @@ mod tests {
                 messages: vec![plan_file_msg(1, &old_plan), user_msg(2)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -15216,6 +17060,8 @@ mod tests {
                 messages: vec![plan_file_msg(1, &plan)],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let changed = Arc::new(AtomicBool::new(false));
@@ -15342,6 +17188,8 @@ mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -16556,6 +18404,8 @@ mod tests {
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         persist_named_device(&state, "mm", "测试设备");
@@ -16612,6 +18462,8 @@ mod tests {
                 messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
                 truncated: false,
                 cwd: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
             })
         });
         let probe_fake = fake.clone();
@@ -17524,7 +19376,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -19549,6 +21401,8 @@ mod tests {
                 Ok(crate::remote::content::MessagesPage {
                     older_before: None,
                     dsh_model_summary: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     messages: vec![crate::remote::content::SessionMessage {
                         media: Vec::new(),
                         blocks: Vec::new(),
@@ -19636,6 +21490,8 @@ mod tests {
                     Ok(crate::remote::content::MessagesPage {
                         older_before: None,
                         dsh_model_summary: None,
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         messages: vec![crate::remote::content::SessionMessage {
                             media: Vec::new(),
                             blocks: Vec::new(),
@@ -20571,6 +22427,8 @@ mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -21105,7 +22963,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -21720,6 +23578,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 // kimi：同形（本机 wire 的 3 问题实录缩录为 2 题）
@@ -21728,6 +23588,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -22932,6 +24794,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
@@ -23011,6 +24875,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
@@ -23087,6 +24953,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let mut state = question_state_with_msgs(
@@ -23143,6 +25011,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         // 2026-10-03：select 走焦点守卫编排 → 需要屏读缝（焦点在选项行 → 守卫不触发）
@@ -23209,6 +25079,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         let state = question_state_with_msgs(
@@ -23301,6 +25173,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -23312,6 +25186,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -23341,6 +25217,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         }
     }
@@ -23446,6 +25324,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 "sess_av" => Ok(plan_then_tool_event_page()),
@@ -23553,6 +25433,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -23766,6 +25648,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 _ => Err("无消息".to_string()),
@@ -24003,6 +25887,8 @@ mod tests {
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 }),
                 // 审批已关：计划之后有工具事件（ExitPlanMode 回执）→ 预期态清除
@@ -24619,7 +26505,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             // T3：home_source 消费注入值（信任归一用例 = tempdir home；None = 跳过）
@@ -25256,7 +27142,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -26959,7 +28845,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -29191,7 +31077,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -29786,7 +31672,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -29880,7 +31766,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -30003,7 +31889,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -33374,7 +35260,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             // 配对限速通道来源缝（#119 取代 tunnel_hosts_source；空表 = fail-closed）
             rate_bucket_channels_source: Box::new(Vec::new),
             via_hosts_source: Box::new(|| None),
@@ -38674,7 +40560,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -38860,7 +40746,7 @@ mod tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),
@@ -38908,6 +40794,8 @@ mod tests {
                         truncated: false,
                         cwd: None,
                         older_before: None,
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -39033,6 +40921,8 @@ mod tests {
                         } else {
                             None
                         },
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -39062,6 +40952,8 @@ mod tests {
                         truncated: true,
                         cwd: None,
                         older_before: None,
+                        codex_saved_source: None,
+                        pending_cards: Vec::new(),
                         dsh_model_summary: None,
                     })
                 },
@@ -40305,6 +42197,8 @@ mod tests {
             Ok(crate::remote::content::MessagesPage {
                 older_before: None,
                 dsh_model_summary: None,
+                codex_saved_source: None,
+                pending_cards: Vec::new(),
                 messages: vec![crate::remote::content::SessionMessage {
                     media: Vec::new(),
                     blocks: Vec::new(),
@@ -41609,3 +43503,453 @@ mod tests {
         );
     }
 }
+
+// ==== Task 1：普通监听拒绝 NQ 的现有防护不得回退 ====
+#[cfg(all(windows, test))]
+mod nq_task1_listener_tests {
+    use super::*;
+
+    const THREAD_A: &str = "01a17628-1111-7def-8123-000000000001";
+
+    #[test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    fn nq_task1_child_plain_listener_still_rejects_established_nq_runtime() {
+        let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().expect("隔离根");
+
+        crate::remote::codex_native_queue_admission_tests::install_test_runtime(
+            root.path().to_path_buf(),
+            root.path(),
+            THREAD_A,
+        );
+        let result = futures::executor::block_on(serve(
+            "127.0.0.1",
+            0,
+            crate::remote::server::tests::test_state(),
+        ));
+        assert_eq!(
+            result,
+            Err("NQ_CANDIDATE_REQUIRES_DEDICATED_LISTENER".to_string()),
+            "普通监听仍必须在绑定端口前拒绝 NQ"
+        );
+        super::super::codex_native_queue_identity::install_test_native_queue_runtime(None);
+    }
+
+    /// 源码级锁：NQ 专用 listener 不启动通用 SessionWatcher；普通/UIA 路径不变。
+    #[test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    fn nq_task1_child_nq_candidate_listener_skips_generic_session_watcher() {
+        let src = include_str!("server.rs");
+        let nq_listener = src
+            .find("fn serve_windows_native_queue_candidate_listener(")
+            .expect("NQ 专用监听装配必须存在");
+        let section = &src[nq_listener..nq_listener + 1_200];
+        assert!(
+            section.contains("codex_native_queue_identity::established().is_none()"),
+            "NQ 监听必须先完成 A 源分流再决定是否启动 watcher"
+        );
+        assert!(
+            section.contains("SessionWatcher::start()"),
+            "普通路径的 watcher 装配必须保留"
+        );
+        assert!(
+            src.contains("NQ_CANDIDATE_REQUIRES_DEDICATED_LISTENER"),
+            "普通监听拒绝 NQ 的防护不得回退"
+        );
+    }
+
+    // =====================================================================
+    // M2 Task 5 · 专用 dev 缺口回归（缺口 2/3/4/5）
+    // =====================================================================
+
+    /// 缺口 2：专用 message_source **只走读者端口**。
+    ///
+    /// 端口缺席 ⇒ `Err`；且**不得**回落到父端 `read_formal_messages`（那会打开
+    /// history 库）。这里用 `OPENED_FILES`/`CONTENT_QUERIED_FILES` 账本证明
+    /// 「零库打开、零正文查询」。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    #[test]
+    fn scoped_dev_message_source_requires_reader_port_and_never_opens_history() {
+        use crate::remote::codex_native_queue_identity as identity;
+        use crate::remote::codex_native_queue_reader::reader_client::install_test_reader_client;
+
+        let thread = "3f1c2a9b-8d4e-4c5f-9a6b-1e2d3c4b5a60";
+        let root = std::env::temp_dir().join(format!("tuvis-dev-msg-{}", std::process::id()));
+        let codex_home = root.join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let history = codex_home.join("thread_history_1.sqlite");
+        std::fs::write(&history, b"").unwrap();
+        let locator = crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator {
+            data_root: root.clone(),
+            codex_home: codex_home.clone(),
+            thread_id: thread.to_string(),
+            state_db: codex_home.join("state_5.sqlite"),
+            history_db: history.clone(),
+            rollout: None,
+            state_id: (1, 1),
+            history_id: None,
+            rollout_id: None,
+            source: String::new(),
+            originator: None,
+            session_meta_id: String::new(),
+            session_meta_source: None,
+        };
+        // 本线程不注入读者端口 ⇒ `capture_reader_port()` 返回 None。
+        install_test_reader_client(None);
+        identity::reset_opened_files();
+        identity::reset_content_queried_files();
+
+        let state = scoped_dev_remote_state(
+            crate::remote::pairing::DeviceStore::memory(),
+            std::sync::Arc::new(locator),
+            thread.to_string(),
+            root.clone(),
+        );
+        // 错 A：直接拒绝，且零库打开。
+        let wrong_thread = (state.message_source)("codex", "not-approved", 10);
+        assert!(wrong_thread.is_err(), "非批准 A 必须拒绝");
+        // 正确 A 但端口缺席：必须 Err，绝不回落到父端开库。
+        let missing_port = (state.message_source)("codex", thread, 10);
+        assert_eq!(
+            missing_port.err().as_deref(),
+            Some("codex_native_dev_reader_port_unavailable"),
+            "端口缺席必须 Err 且明确拒绝（不回落父端读法）"
+        );
+        assert!(
+            identity::opened_files().is_empty(),
+            "端口缺席时不得打开任何资料文件：{:?}",
+            identity::opened_files()
+        );
+        assert!(
+            identity::content_queried_files().is_empty(),
+            "端口缺席时不得做任何正文/SQLite 查询：{:?}",
+            identity::content_queried_files()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 缺口 3：专用 gate 的 Cookie 身份**只认专用批准设备 + 专用库**。
+    ///
+    /// * 专用 Cookie 名 + 未批准设备 ⇒ 403 `codex_native_dev_device_pending_approval`；
+    /// * 普通 `mam_device` Cookie（就算设备行有效）⇒ 403（不认领）；
+    /// * 批准设备 ⇒ 通过。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    #[tokio::test]
+    async fn scoped_dev_gate_only_accepts_dedicated_approved_device() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        for (id, ip) in [("approved-1", "10.0.0.1"), ("other-1", "10.0.0.2")] {
+            store.with(|conn| {
+                let device = crate::remote::pairing::NewDevice {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    ua: format!("ua-{id}"),
+                    origin_ip: ip.to_string(),
+                    via: "lan".to_string(),
+                    paired_at: now,
+                };
+                crate::remote::pairing::persist_device(conn, &device).unwrap();
+            });
+        }
+        // 专用 state：独立 Store + A 专用源（本用例只走 /ping，不触发读源）。
+        let root = std::env::temp_dir().join(format!("tuvis-dev-gate-{}", std::process::id()));
+        let codex_home = root.join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let locator = crate::remote::codex_native_queue_identity::NativeQueueAppThreadLocator {
+            data_root: root.clone(),
+            codex_home: codex_home.clone(),
+            thread_id: "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
+            state_db: codex_home.join("state_5.sqlite"),
+            history_db: codex_home.join("thread_history_1.sqlite"),
+            rollout: None,
+            state_id: (1, 1),
+            history_id: None,
+            rollout_id: None,
+            source: String::new(),
+            originator: None,
+            session_meta_id: String::new(),
+            session_meta_source: None,
+        };
+        let state = scoped_dev_remote_state(
+            store,
+            std::sync::Arc::new(locator),
+            "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
+            root.clone(),
+        );
+        let scope = Arc::new(ScopedDevScope {
+            device_cookie_name: "mam_nq_dev_device",
+            approved_device: Some("approved-1".to_string()),
+            approved_thread_id: "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
+            scope_id: "scope".to_string(),
+        });
+        let router = Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .fallback(scoped_dev_closed)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                scoped_dev_gate,
+            ))
+            .layer(axum::Extension(scope))
+            .with_state(state.clone());
+
+        // ① 普通 Cookie（设备行有效）⇒ 不认领 ⇒ 403。
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header("cookie", "mam_device=approved-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "普通 Cookie 不得认领"
+        );
+
+        // ② 专用 Cookie + 未批准设备 ⇒ 403 待批准。
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header("cookie", "mam_nq_dev_device=other-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("codex_native_dev_device_pending_approval"),
+            "未批准设备必须得到结构化待批准拒绝"
+        );
+
+        // ③ 专用 Cookie + 批准设备 + 走私普通 Cookie ⇒ 通过（走私身份被丢弃）。
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header("cookie", "mam_nq_dev_device=approved-1; mam_device=other-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 缺口 3（规范名映射）：专用 gate 通过后，下游 `device_identity` 只看到
+    /// 批准设备；走私的普通 Cookie 不生效。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    #[test]
+    fn scoped_dev_canonicalize_identity_drops_smuggled_cookie() {
+        let mut req = axum::extract::Request::builder()
+            .uri("/ping")
+            .header("cookie", "mam_nq_dev_device=approved-1; mam_device=other-1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        scoped_dev_canonicalize_identity(&mut req, "approved-1").unwrap();
+        let cookies: Vec<&str> = req
+            .headers()
+            .get_all(axum::http::header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(cookies, vec!["mam_device=approved-1"], "只保留一个规范凭据");
+        let headers = req.headers().clone();
+        assert_eq!(
+            crate::remote::gate::extract_device(&headers).as_deref(),
+            Some("approved-1")
+        );
+    }
+
+    /// 缺口 4：恢复失败必须**不发布 ready**（listening_addr 保持 None），
+    /// 且预留 listener 被释放。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    #[tokio::test]
+    async fn scoped_dev_recovery_failure_blocks_ready_and_releases_listener() {
+        // 专用 Store 的库缺 codex 表 ⇒ recover 必然失败。
+        let root = std::env::temp_dir().join(format!("tuvis-dev-recover-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".tuvis")).unwrap();
+        let db = root.join(".tuvis").join("tuvis.db");
+        drop(rusqlite::Connection::open(&db).unwrap()); // 空库：无 codex_native_queue_actions 表
+        let store = crate::remote::pairing::DeviceStore::Owned(Arc::new(Mutex::new(
+            rusqlite::Connection::open(&db).unwrap(),
+        )));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let services = ScopedDevServices {
+            store,
+            state: tests::test_state(),
+            device_cookie_name: crate::remote::windows_codex_dev_runtime::DEVICE_COOKIE_NAME,
+            approved_device: None,
+            approved_thread_id: "3f1c2a9b-8d4e-4c5e-9a6b-1e2d3c4b5a60".to_string(),
+            scope_id: "scope".to_string(),
+            listener: Mutex::new(Some(listener)),
+            port: 19431,
+        };
+        *WINDOWS_CODEX_NATIVE_DEV_LISTENER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let recovered = services.recover_pending_actions();
+        assert!(recovered.is_err(), "缺表的专用库必须恢复失败");
+        assert!(
+            services
+                .listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "恢复失败必须释放预留 listener"
+        );
+        assert_eq!(
+            windows_codex_native_dev_listening_addr(),
+            None,
+            "恢复失败不得发布 ready（listening_addr 必须为 None）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 缺口 5：Store 预检**先于任何建表/迁移**。
+    ///
+    /// * DB 文件不存在 ⇒ 拒绝且**不创建**文件（旧实现会 create_dir_all + open 建库）；
+    /// * 文件身份与 permit 不符 ⇒ 拒绝，且库 schema 保持原样（无 settings 表）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            test
+        )
+    ))]
+    #[test]
+    fn scoped_dev_store_preflight_precedes_schema_creation() {
+        let root = std::env::temp_dir().join(format!("tuvis-dev-store-{}", std::process::id()));
+        let state_dir = root.join(".tuvis");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let db = state_dir.join("tuvis.db");
+        // ① 文件不存在 ⇒ 拒绝，且不创建文件。
+        let missing = open_scoped_dev_store(&db, &root, Some((1, 1)));
+        assert_eq!(
+            missing.err().as_deref(),
+            Some("codex_native_dev_store_missing")
+        );
+        assert!(!db.exists(), "预检失败不得凭空创建库文件");
+
+        // ② 建立一个**空库**（无任何业务表），用错误身份调用 ⇒ 拒绝，且库不被建表。
+        drop(rusqlite::Connection::open(&db).unwrap());
+        let err = open_scoped_dev_store(&db, &root, Some((999, 999))).err();
+        assert_eq!(
+            err.as_deref(),
+            Some("codex_native_dev_store_identity_mismatch")
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let has_settings: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settings'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap();
+        assert!(!has_settings, "身份不符的失败路径不得留下已迁移的库");
+
+        // ③ 身份正确但库在**另一个根**下（未绑定专用根）⇒ 拒绝，且不建表。
+        let other_root =
+            std::env::temp_dir().join(format!("tuvis-dev-store-other-{}", std::process::id()));
+        std::fs::create_dir_all(other_root.join(".tuvis")).unwrap();
+        let foreign_db = other_root.join(".tuvis").join("tuvis.db");
+        drop(rusqlite::Connection::open(&foreign_db).unwrap());
+        let foreign_identity = scoped_dev_file_identity(&foreign_db).expect("磁盘库必须有身份");
+        let err = open_scoped_dev_store(&foreign_db, &root, Some(foreign_identity)).err();
+        assert_eq!(err.as_deref(), Some("codex_native_dev_store_root_mismatch"));
+        let foreign_conn = rusqlite::Connection::open(&foreign_db).unwrap();
+        let foreign_has_settings: bool = foreign_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settings'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap();
+        assert!(!foreign_has_settings, "根不符的失败路径不得留下已迁移的库");
+        drop(conn);
+        drop(foreign_conn);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other_root);
+    }
+}
+
+/// 计划 `docs/engineering/plans/2026-12-10-codex-ordinary-dev-native-send.md`
+/// Task 2 RED 起；模块内容自身再带 `windows/debug_assertions` 门。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_tests.rs"]
+mod ordinary_dev_native_send_tests;
+
+/// 普通形态证据装载与契约形状（2026-12-13 审查缺陷红灯组；独立模块，不触旧夹具文件）。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_evidence_tests.rs"]
+mod ordinary_dev_native_send_evidence_tests;
+
+/// 普通形态对账与过期票审查缺陷红灯组（2026-12-13 任务三；独立模块，不触旧夹具文件）。
+#[cfg(all(test, windows, debug_assertions))]
+#[path = "server/ordinary_dev_native_send_reconcile_tests.rs"]
+mod ordinary_dev_native_send_reconcile_tests;

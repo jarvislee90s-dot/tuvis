@@ -469,9 +469,52 @@ describe("codexIpcApi：动作查询 / 队列查看与撤回", () => {
 
   it("fetch_codex_queue：GET ?session_id=；retract 200 → CodexActionView", async () => {
     installFetch();
-    routes.queue = { actions: [], blockedReasonCode: "compat_outstanding" };
+    const nqAction: CodexActionView = {
+      actionId: "a-nq",
+      state: "queued",
+      position: 1,
+      receipt: null,
+      route: "desktop_native_queue",
+    };
+    const axAction: CodexActionView = {
+      actionId: "a-ax",
+      state: "accepted",
+      position: null,
+      receipt: {
+        actionId: "a-ax",
+        delivery: "accepted",
+        route: "desktop_ax",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+      route: "desktop_ax",
+    };
+    const uiaAction: CodexActionView = {
+      actionId: "a-uia",
+      state: "unknown",
+      position: null,
+      receipt: {
+        actionId: "a-uia",
+        delivery: "unknown_delivery",
+        route: "desktop_uia",
+        turnId: null,
+        envelopeId: null,
+        reasonCode: null,
+      },
+      route: "desktop_uia",
+    };
+    routes.queue = {
+      actions: [nqAction, axAction, uiaAction],
+      blockedReasonCode: "compat_outstanding",
+    };
     const q = await fetchCodexQueue("s1");
     expect(q).toEqual(routes.queue);
+    expect(q.actions.map((a) => a.route)).toEqual([
+      "desktop_native_queue",
+      "desktop_ax",
+      "desktop_uia",
+    ]);
     routes.retract = { actionId: "a1", state: "cancelled", position: null, receipt: null };
     const v = await retractCodexAction("a1");
     expect(v.state).toBe("cancelled");

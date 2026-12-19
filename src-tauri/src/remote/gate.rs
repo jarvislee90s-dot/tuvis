@@ -222,9 +222,35 @@ pub fn display_origin(
 /// 设备 cookie 名（唯一来源：此处解析与 api::pair_pin 下发都引用它，避免两处字面量漂移）
 pub const COOKIE_NAME: &str = "mam_device";
 
+/// Cookie 的作用域不包含端口。候选与日用实例禁止读写对方的凭据名。
+#[allow(dead_code)]
+const WINDOWS_UIA_COOKIE_NAME: &str = "mam_uia_candidate_device";
+
+pub(crate) fn device_cookie_name() -> &'static str {
+    // Windows 原生队列候选优先：它与 UIA 候选禁止混开（T4 启动守卫强制），
+    // 万一双开也以原生队列的独立凭据名收口，绝不读写 UIA/日用凭据。
+    //
+    // 普通构建里 NQ 家族不编入（`ProvenAbsent` 要求这是编译事实），故该分支
+    // 只在与家族同一谓词下存在；未编入时按 UIA / 日用凭据逐级回落。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if super::codex_native_queue::candidate_enabled() {
+        return super::codex_native_queue::DEVICE_COOKIE_NAME;
+    }
+    COOKIE_NAME
+}
+
 /// 从 Cookie 头解析设备 id；无 / 空值 → None
 pub fn extract_device(headers: &axum::http::HeaderMap) -> Option<String> {
-    let prefix = format!("{COOKIE_NAME}=");
+    let prefix = format!("{}=", device_cookie_name());
     let raw = headers
         .get_all(header::COOKIE)
         .iter()
@@ -234,6 +260,110 @@ pub fn extract_device(headers: &axum::http::HeaderMap) -> Option<String> {
         .find_map(|s| s.strip_prefix(prefix.as_str()))?;
     let v = raw.trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// 一次 gate 存储检查的结论（复审 P0「入口绑库」）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum GateStoreOutcome {
+    Ok,
+    /// 设备行不存在 / 已吊销 / 超过 TTL。
+    Invalid,
+}
+
+/// NQ 候选下实际打开的 `main` SQLite 与 `TUVIS_HOME` 不一致：服务端误配。
+///
+/// 统一 `503`（早于 `/pair/pin` 写入、鉴权续期与业务分流，整库零写）；
+/// `injectable:false` 让只读看板消费方把它当作「当前不可注入」而非可用空态。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+))]
+fn wrong_store_response() -> Response {
+    super::api::json_no_store(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({
+            "error": crate::remote::codex_native_queue::NQ_DATA_ROOT_NOT_ISOLATED,
+            "reasonCode": crate::remote::codex_native_queue::NQ_DATA_ROOT_NOT_ISOLATED,
+            "injectable": false,
+        }),
+    )
+}
+
+/// NQ 候选的最前置门：双开冲突 → 隔离根 → 实际打开 `main` 库绑定。
+///
+/// 由 nest 内 [`gate`] 与 nest 外裸前缀 `/m/api/v1/` 入口共用（第五轮复审 P0：
+/// 裸前缀不能停在固定 403，否则错根/错库在唯一入口上失去
+/// `503 nq_data_root_not_isolated` 语义）。三条检查全部早于 `/pair/pin` 放行、
+/// 路由白名单、Cookie 解析、查询参数与 `device_valid`/`touch_device`：拒绝时
+/// 整库零读零写（含 `remote_devices.last_seen_at`）。非 NQ 候选（普通模式 /
+/// UIA 候选单独开启）恒 `None`，不改变既有行为。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+))]
+pub(crate) fn native_queue_preflight(state: &Arc<RemoteState>) -> Option<Response> {
+    use crate::remote::codex_native_queue as nq;
+    if !nq::candidate_enabled() {
+        return None;
+    }
+    // T1c-1（复审 P0-2）：NQ + UIA 双开是服务端误配故障，最前置统一 503，
+    // 整库零写、零 CLI，绝不退回单候选或普通模式。
+    if nq::dual_candidate_conflict() {
+        return Some(super::api::json_no_store(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": nq::NQ_CANDIDATE_CONFLICT,
+                "reasonCode": nq::NQ_CANDIDATE_CONFLICT,
+            }),
+        ));
+    }
+    // T1d-1（复审 R3-P0）：根隔离失败（缺失 TUVIS_HOME / 日用根 / 重解析点 /
+    // UIA 标记或批准文件）必须 fail-closed 为 503，不得压成「候选不适用」。
+    let root = match nq::candidate_data_root_isolated() {
+        Ok(root) => root,
+        Err(_) => return Some(wrong_store_response()),
+    };
+    // T1 第四轮复审 P0：根合法但**实际打开的 `main` 库**未绑定该根同样是服务端
+    // 误配，统一 503（只做一次短 `with` 取只读绑库结论）。
+    if !state
+        .store
+        .with(|conn| nq::conn_store_bound_to_root(conn, &root))
+    {
+        return Some(wrong_store_response());
+    }
+    None
+}
+
+/// 家族未编入时的同签名桩（编译期形态，不是运行态判断）。
+///
+/// 普通 Windows debug/release、非 Windows 里原生队列家族整体不存在，因此
+/// **不存在**「候选开启」这回事——恒 `None` 就是精确语义，而不是兜底。
+#[cfg(not(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+)))]
+#[allow(dead_code)]
+pub(crate) fn native_queue_preflight(_state: &Arc<RemoteState>) -> Option<Response> {
+    None
 }
 
 /// 门禁：`/pair/pin` 放行（PIN 即凭据）+ 其余请求必须带有效设备凭据，否则 403。
@@ -251,7 +381,48 @@ pub fn extract_device(headers: &axum::http::HeaderMap) -> Option<String> {
 /// `/pair/pin`、`/sessions`、`/nope`，而**不是** `/m/api/v1/pair/pin`。放行名单必须用
 /// 相对路径，写成绝对路径会导致 pair 被 403。
 pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Next) -> Response {
-    if req.uri().path() == "/pair/pin" {
+    // 两条 Windows 候选互斥（T4 启动守卫会拒绝双开）。这里若同时开启，原生队列
+    // 优先接管候选围栏；旧 UIA 围栏保持原代码路径，只在它单独开启时生效。
+    //
+    // `native_queue_candidate` 在**编译期**决定是否存在：普通构建里原生队列家族
+    // 整体未编入，此时恒 `false`（这是可证明的编译事实，不是运行态探测）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    let native_queue_candidate = crate::remote::codex_native_queue::candidate_enabled();
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    )))]
+    #[allow(unused_variables)]
+    let native_queue_candidate = false;
+    // T1c-1（复审 P0-2）/ T1d-1（复审 R3-P0）/ 第五轮复审 P0：NQ 候选的最前置门
+    // （双开 → 隔离根 → 实际打开库绑定）与 nest 外的裸前缀 `/m/api/v1/` 入口
+    // 共用同一实现；拒绝统一 503、整库零写、零 CLI。
+    #[cfg(windows)]
+    if let Some(response) = native_queue_preflight(&state) {
+        return response;
+    }
+    // 最小配对状态查询：只读、允许**未批准**的已配对设备通过；设备失效/无凭据
+    // 时给结构化 `pairing_invalid`（仍 403），手机可把它与「旧后端无此端点」的
+    // 空体 403 区分——普通配对在版本错位时不得因此被误判成吊销。
+    // 该路由是新增面，普通模式也使用同一结构化失效体（不改变任何既有路由）。
+    let pair_status_route =
+        req.method() == axum::http::Method::GET && req.uri().path() == "/pair/status";
+    if req.uri().path() == "/pair/pin" && req.method() == axum::http::Method::POST {
         return next.run(req).await; // PIN 即凭据的换 cookie 入口放行
     }
     let path = req.uri().path().to_owned();
@@ -263,19 +434,99 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     let read_only_create_request_status =
         req.method() == axum::http::Method::GET && path == "/session-create/request-status";
     let read_only_status = read_only_restore_status || read_only_create_request_status;
+    #[cfg(windows)]
+    if native_queue_candidate && !windows_native_queue_route_allowed(req.method(), &path) {
+        return unauthorized_for(&path);
+    }
     let Some(device) = extract_device(req.headers()) else {
+        if pair_status_route {
+            return pairing_invalid_for(&path);
+        }
         return unauthorized_for(&path);
     };
+    #[cfg(windows)]
+    if native_queue_candidate {
+        // 只读投影路由（GET /codex/thread*）只放行批准线程 A；agent 也必须是
+        // codex（`candidate_scope_allows_session` 已按 NQ 作用域判定）。
+        if windows_native_queue_thread_route(req.uri().path())
+            && !windows_native_queue_thread_query_allowed(req.uri())
+        {
+            return unauthorized_for(req.uri().path());
+        }
+        // adapt-status 的查询参数是 camelCase `sessionId`。
+        if req.uri().path() == "/codex/adapt-status" {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ApprovedAdaptQuery {
+                session_id: String,
+            }
+            let allowed = axum::extract::Query::<ApprovedAdaptQuery>::try_from_uri(req.uri())
+                .ok()
+                .is_some_and(|axum::extract::Query(query)| {
+                    super::api::candidate_scope_allows_session("codex", &query.session_id)
+                });
+            if !allowed {
+                return unauthorized_for(req.uri().path());
+            }
+        }
+    }
     let now = chrono::Utc::now().timestamp_millis();
+    // 候选「已配对、待本机批准」与「设备失效」必须可区分（T1 1.1/T2 2.1）：
+    // 先验设备行是否存在且有效，再判本机批准身份。设备失效仍是原空体 403
+    // （状态查询路由给结构化 `pairing_invalid`）；有效但未批准的业务路由返回
+    // 结构化 403（`nq_device_pending_approval`），
+    // 唯一例外是 GET /pair/status——它只读该设备自身的等待状态，不取业务数据。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    let approved = if native_queue_candidate {
+        pair_status_route
+            || crate::remote::codex_native_queue::approved_device().as_deref()
+                == Some(device.as_str())
+    } else {
+        true
+    };
+    #[cfg(all(
+        windows,
+        not(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope"
+            )
+        ))
+    ))]
+    let approved = true;
+    #[cfg(not(windows))]
+    let approved = true;
+    // 有效判定与滑动续期合并进**同一个** with 闭包（`with` 持锁不可重入，且两段之间
+    // 存在 revoke 插入的 TOCTOU 窗口）。待批准的设备不因业务路由尝试而续期；
+    // /pair/status 是合法在线信号，照常续期。
+    //
+    // NQ 候选的「实际打开的 main 库绑定隔离根」已在最前置分支经**一次**短 `with`
+    // 判定并提前 503（库不匹配时连 `last_seen_at` 都不会续期）。
+    #[cfg(windows)]
+    let defer_touch =
+        native_queue_candidate && matches!(path.as_str(), "/session-send" | "/codex/action");
+    #[cfg(not(windows))]
+    let defer_touch = false;
     // 三态判定（503 统一）：Ok(true)=有效且续期、Ok(false)=确定撤权/无行 → 403、
     // Err(_)=SQLite 锁忙/查询失败 → 503 OC_READ_BUSY，**绝不折成 403**。
-    // 有效判定与滑动续期合并进**同一个** with 闭包（`with` 持锁不可重入，且两段之间
-    // 存在 revoke 插入的 TOCTOU 窗口）；错误原样带出闭包，供下方单独分诊。
     let checked =
         state.store.with(
             |c| match crate::remote::pairing::device_valid_checked(c, &device, now) {
                 Ok(true) => {
-                    if !read_only_status {
+                    if approved && !defer_touch && !read_only_status {
                         crate::remote::pairing::touch_device(c, &device, now);
                     }
                     Ok(true)
@@ -286,11 +537,10 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
         );
     match checked {
         Ok(true) => {
-            // 远控在线心跳（Task 4 评审修订）：**只记已认证请求**——本层原先挂在
-            // `api_router` 最外层（gate 之前），端口扫描 / 未知路径等未认证命中也会把
-            // 节奏升到 Idle 10s 档并持续 60s。移到过闸成功之后：鉴权判定与既有行为
-            // 完全不变，只是心跳不再采信未认证流量（/pair/pin 放行分支同样不记——
-            // 换 cookie 不算「有人在看」，与线上口径一致）
+            #[cfg(windows)]
+            if !approved {
+                return pending_approval_for(&path, native_queue_candidate);
+            }
             if !read_only_status {
                 crate::remote::note_api_request();
             }
@@ -304,12 +554,148 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             }
             response
         }
-        Ok(false) => unauthorized_for(&path),
+        Ok(false) => {
+            if pair_status_route {
+                return pairing_invalid_for(&path);
+            }
+            unauthorized_for(&path)
+        }
         Err(_) => super::api::json_no_store(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({"error":"OC_READ_BUSY"}),
         ),
     }
+}
+
+/// Windows 原生队列候选模式放行的 GET/POST 路由（相对 nest 前缀的路径）。
+///
+/// 与契约 §3.1 精确一致：只允许只读看板/配对状态/原 A 卡投影与 `POST /session-send`
+/// （`POST /pair/pin` 在更早的换 cookie 分支已放行）。其余写端点一律 403。
+/// `/codex/thread*` 与 `/codex/adapt-status` 的线程参数由调用方收窄到批准线程 A。
+#[cfg(windows)]
+fn windows_native_queue_route_allowed(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    match *method {
+        Method::GET => matches!(
+            path,
+            "/sessions"
+                | "/host"
+                | "/ui-config"
+                | "/channel"
+                | "/events"
+                | "/session-messages"
+                | "/session-send-info"
+                | "/pair/status"
+                | "/codex/action"
+                | "/codex/adapt-status"
+                | "/codex/thread"
+                | "/codex/thread/messages"
+                | "/codex/thread/events"
+        ),
+        Method::POST => path == "/session-send",
+        _ => false,
+    }
+}
+
+/// 是否需要把请求里的 `session_id` 收窄到候选批准的原线程。
+#[cfg(windows)]
+fn windows_native_queue_thread_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/codex/thread" | "/codex/thread/messages" | "/codex/thread/events"
+    )
+}
+
+/// thread 族的查询参数是 snake_case `session_id`（历史分页还带 history_token /
+/// before_id / limit——这里只取 session_id，其余字段忽略）。
+#[cfg(windows)]
+fn windows_native_queue_thread_query_allowed(uri: &axum::http::Uri) -> bool {
+    #[derive(serde::Deserialize)]
+    struct ThreadSessionQuery {
+        session_id: Option<String>,
+    }
+    let session_id = axum::extract::Query::<ThreadSessionQuery>::try_from_uri(uri)
+        .ok()
+        .and_then(|axum::extract::Query(query)| query.session_id)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    session_id
+        .is_some_and(|session_id| super::api::candidate_scope_allows_session("codex", &session_id))
+}
+
+/// 候选「已配对待本机批准」的结构化拒绝：只暴露该设备自身的等待状态与宿主标识，
+/// 不含 A/B、会话数据或票据。普通未授权仍走 [`unauthorized`] 的空体 403。
+#[cfg(windows)]
+fn pending_approval_for(path: &str, native_queue_candidate: bool) -> Response {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    let (error, host_id) = if native_queue_candidate {
+        (
+            crate::remote::codex_native_queue::NQ_DEVICE_PENDING_APPROVAL,
+            crate::remote::codex_native_queue::HOST_ID,
+        )
+    } else {
+        (
+            "nq_device_pending_approval",
+            "windows-native-queue-candidate",
+        )
+    };
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    )))]
+    let (error, host_id) = {
+        let _ = native_queue_candidate;
+        (
+            "nq_device_pending_approval",
+            "windows-native-queue-candidate",
+        )
+    };
+    let mut response = super::api::json_no_store(
+        axum::http::StatusCode::FORBIDDEN,
+        serde_json::json!({
+            "error": error,
+            "hostId": host_id,
+        }),
+    );
+    if path.starts_with("/dsh/action/") {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
+/// 状态查询路由的设备失效拒绝：403 + 通用 `pairing_invalid`（不区分未配对/
+/// 未知/已吊销，不泄露设备是否存在）。与业务面 gate 的空体 403 分开——手机只有
+/// 收到本响应才清除配对状态；旧后端对未知路径的空体 403 会被判为「不支持」。
+fn pairing_invalid_for(path: &str) -> Response {
+    let mut response = super::api::json_no_store(
+        axum::http::StatusCode::FORBIDDEN,
+        serde_json::json!({ "error": "pairing_invalid" }),
+    );
+    if path.starts_with("/dsh/action/") {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 fn unauthorized_for(path: &str) -> Response {

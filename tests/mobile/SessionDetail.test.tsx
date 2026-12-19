@@ -457,7 +457,13 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
     try {
       render(<SessionDetail session={makeSession()} onBack={() => {}} />);
       const firstCopy = await screen.findByTestId("assistant-message-copy-1");
+      expect(firstCopy.className).toContain("justify-start");
+      expect(within(firstCopy).getByTestId("copy-button").className).not.toContain("ui-button");
       const secondCopy = await screen.findByTestId("assistant-message-copy-2");
+      const userCopy = await screen.findByTestId("user-message-copy-0");
+      expect(userCopy.className).toContain("justify-end");
+      expect(userCopy.closest('[class*="--user-bubble-bg"]')).toBeNull();
+      expect(within(userCopy).getByTestId("copy-button").className).not.toContain("ui-button");
       expect(screen.getAllByTestId(/assistant-message-copy-/)).toHaveLength(2);
       expect(within(firstCopy).getAllByTestId("copy-button")).toHaveLength(1);
       expect(within(secondCopy).getAllByTestId("copy-button")).toHaveLength(1);
@@ -2384,6 +2390,9 @@ describe("SessionDetail：活状态流（T1）", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url === "/m/api/v1/pair/status") {
+          return Response.json({ paired: true, approved: true, hostId: "local" });
+        }
         if (url.includes("/session-messages")) {
           messagesCalls += 1;
           return new Response(

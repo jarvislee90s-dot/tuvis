@@ -40,6 +40,113 @@ type SseResponse = Sse<sse::KeepAliveStream<SseStream>>;
 /// 不再跟踪管理，恢复只有历史页「移回看板」一条路。counts 按过滤后重算。
 /// GET /sessions 与 SSE snapshot 帧共用本函数——两个入口口径一致，隐藏卡片
 /// 不会经另一通道重复派发。
+/// 候选读取范围收紧（Task 4A）：`Active` → 只保留批准会话；`Invalid` → 清空；
+/// 非候选（`Absent`）原样返回。所有**会话快照类**读面（看板/SSE/文件面板）
+/// 共用本函数，避免只收口主快照而漏掉旁路。
+pub(crate) fn apply_candidate_scope_to_sessions(
+    mut resp: crate::session::SessionsResponse,
+) -> crate::session::SessionsResponse {
+    use crate::remote::candidate_read_scope::{policy, CandidatePolicy};
+    let orig_len = resp.sessions.len();
+    let mut filtered = match policy() {
+        CandidatePolicy::Absent => resp,
+        CandidatePolicy::Active(scope) => {
+            resp.sessions
+                .retain(|s| scope.allows(s.agent_type.tool_id(), &s.id));
+            resp
+        }
+        CandidatePolicy::Invalid(_) => {
+            return crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            }
+        }
+    };
+
+    // Windows 原生队列候选：会话列表/SSE 快照同样只列批准原线程 A（只对 codex）。
+    // 作用域非法 → 清空（fail-closed），绝不把「配置坏了」当成「不限制」。
+    // 双开冲突 → 同样清空（纵深防御；`gate` 已最前置 503）。
+    //
+    // 编译谓词 P：原生队列**整族**只在 Windows debug 且显式 feature（或 lib 单测）
+    // 下编入，见 `remote/mod.rs` 顶部「整族唯一编译谓词」注释。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        if crate::remote::codex_native_queue::dual_candidate_conflict() {
+            filtered.sessions.clear();
+        } else {
+            match crate::remote::codex_native_queue::candidate_scope() {
+                Ok(scope) => filtered
+                    .sessions
+                    .retain(|s| codex_app_form(s) && scope.allows(&s.id)),
+                Err(_) => filtered.sessions.clear(),
+            }
+        }
+    }
+    if filtered.sessions.len() != orig_len {
+        filtered.total_count = filtered.sessions.len();
+        filtered.waiting_count = filtered
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.status, crate::session::SessionStatus::Waiting))
+            .count();
+    }
+    filtered
+}
+
+/// 单个会话在此进程是否允许被读取/扫描（候选范围内只允许批准会话）。
+///
+/// 两个**互相独立**的候选围栏，任一拒绝即拒：
+///
+/// * `candidate_read_scope`：macOS 候选启动脚本的会话白名单（`Absent` = 日用
+///   build，不加限制）；
+/// * `codex_uia_scope`：Windows UIA 候选的两条批准原线程（`Absent` = 候选未开，
+///   同样不加限制——否则会改变普通 Windows 构建的行为）。
+///
+/// Windows 侧存在的意义（复审 Critical-2）：候选设备不能只被限制"往哪写"，
+/// 还必须不能在服务端读取其它真实会话。只靠前端隐藏不构成隔离。
+pub(crate) fn candidate_scope_allows_session(agent: &str, sid: &str) -> bool {
+    use crate::remote::candidate_read_scope::{policy, CandidatePolicy};
+    match policy() {
+        CandidatePolicy::Absent => {}
+        CandidatePolicy::Active(scope) if scope.allows(agent, sid) => {}
+        CandidatePolicy::Active(_) | CandidatePolicy::Invalid(_) => return false,
+    }
+    // Windows 原生队列候选开启时：只放行它批准的那一条原线程 A（且只对 codex）。
+    // 这是独立作用域，不复用 UIA 的 A/B 名单；作用域非法一律拒绝（fail-closed）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        return crate::remote::codex_native_queue::candidate_scope()
+            .map(|scope| agent == "codex" && scope.allows(sid))
+            .unwrap_or(false);
+    }
+    true
+}
+
 fn apply_board_hidden(
     st: &Arc<RemoteState>,
     mut resp: crate::session::SessionsResponse,
@@ -48,6 +155,7 @@ fn apply_board_hidden(
     // 经核验且实际合成的逐窗卡身份，与最终 DTO 打标使用同一集合。
     #[cfg(windows)] window_keys: &WindowsWindowKeys,
 ) -> crate::session::SessionsResponse {
+    resp = apply_candidate_scope_to_sessions(resp);
     let hidden: std::collections::HashSet<String> = (st.board_hidden_ids)().into_iter().collect();
     #[cfg(windows)]
     let protected_windows: std::collections::HashSet<(String, u32, u64)> = if hidden.is_empty() {
@@ -555,6 +663,23 @@ fn dsh_error_response(
 }
 
 pub async fn sessions(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
+    // 双开误配纵深：扫描之前统一 503（gate 已最前置拦截）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(response) = nq_candidate_conflict_response() {
+        return response;
+    }
     // 闭包捕获 state 的 Arc（Send + Sync + 'static）：在阻塞线程池内读取快照或
     // 调用注入源，避免同步扫描与身份采集进入 async worker。
     let st = st.clone();
@@ -732,6 +857,21 @@ fn tag_pairing_ambiguous(
         }
     }
     v
+}
+
+/// SSE 首帧/补刷快照单点（Task 1）：NQ 生产候选直接取 A 专用源，绝不调用
+/// `scan_bus::ensure_fresh`（那会触发通用历史扫描并打开 B / 另一工具正文）。
+/// 普通实例逐字沿用既有 `ensure_fresh` 路径与 version 口径。
+#[allow(dead_code)]
+fn sse_snapshot_and_version(_st: &Arc<RemoteState>) -> (crate::session::SessionsResponse, u64) {
+    if let Some(resp) = super::nq_a_session_source() {
+        return (resp, 1);
+    }
+    let snap = crate::adapter::scan_bus::ensure_fresh(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(3),
+    );
+    (snap.data.clone(), snap.version)
 }
 
 #[cfg(windows)]
@@ -1145,19 +1285,25 @@ pub async fn events_with_owner(
     // 不再有「吊销要等补扫上限（≤3s）结束才生效」的窗口
     let (snapshot_json, handshake_closed) = tokio::select! {
         res = tokio::task::spawn_blocking(move || {
-            let snapshot = (st_snap.board_snapshot_source.as_ref()?)();
+            let (snap_data, snap_version, snap_window_creations) =
+                if let Some(resp) = super::nq_a_session_source() {
+                    (resp, 1u64, std::collections::HashMap::new())
+                } else {
+                    let snapshot = (st_snap.board_snapshot_source.as_ref()?)();
+                    (snapshot.data, snapshot.version, snapshot.window_creations)
+                };
             #[cfg(windows)]
             let (value, window_keys, row_creations, synthesized) = {
-                let filtered = apply_board_hidden(&st_snap, snapshot.data, &snapshot.window_creations, &HashMap::new());
-                windows_mobile_snapshot(&st_snap, filtered, &snapshot.window_creations)
+                let filtered = apply_board_hidden(&st_snap, snap_data, &snap_window_creations, &HashMap::new());
+                windows_mobile_snapshot(&st_snap, filtered, &snap_window_creations)
             };
             #[cfg(not(windows))]
-            let (value, _window_creations) = (snapshot.data, snapshot.window_creations);
+            let (value, _window_creations) = (snap_data, snap_window_creations);
             #[cfg(not(windows))]
             let value = apply_board_hidden(&st_snap, value);
 
             let host_id=host_id_from_payload(&(st_snap.host_source)());
-            let mut frame=snapshot_frame_for_test(value,snapshot.version,host_id.as_str());
+            let mut frame=snapshot_frame_for_test(value,snap_version,host_id.as_str());
             frame["bootId"] = serde_json::json!(super::boot_id());
             #[cfg(windows)]
             let frame = {
@@ -1228,6 +1374,11 @@ pub async fn events_with_owner(
             // Lagged（消费者落后超通道容量）与 Closed 均非致命：broadcast 丢最旧事件是
             // 通道语义（宁可缺边沿也不阻塞 watcher 生产端）；重连时的全量快照负责校正。
             let e = msg.ok()?;
+            // Task 4A：候选范围内只转发批准会话的跃迁（快照已同源过滤）
+            // 旧跃迁帧不携带 CLI/App 形态，同 ID CLI 帧不能出现在仅批准 App 的候选。
+            if !candidate_scope_allows_session(&e.agent_type, &e.session_id) {
+                return None;
+            }
             if e.snapshot_version
                 .zip(snapshot_version)
                 .is_some_and(|(event, baseline)| event <= baseline)
@@ -1325,6 +1476,84 @@ fn via_from_host(st: &RemoteState, host: &str) -> &'static str {
     }
 }
 
+/// GET /m/api/v1/pair/status：已配对设备自身的最小配对状态（T1 1.1 / T2 2.1）。
+///
+/// 契约（camelCase）：
+/// - 200 `{"paired":true,"approved":bool,"hostId":"local"}`：cookie 指向的设备行有效；
+///   候选模式下 `approved` 只认现有 `.tuvis/codex-uia-approved-device` 身份——
+///   PIN 成功本身不会把设备自动批准，也不复制任何已有身份；
+/// - 403：无 cookie / 未知设备 / 已吊销 / 过期（gate 统一拒绝，不泄露区别）。
+///
+/// 只读、零业务数据：不返回 A/B 线程、会话、票据或设备名。手机用它区分
+/// 「已配对、待本机批准」与「设备失效」，因此该路由是候选里唯一允许**未批准**
+/// 设备通过 gate 的路径（见 `gate::gate`）；普通（非候选）配对恒 `approved:true`。
+pub async fn pair_status(headers: axum::http::HeaderMap) -> Response {
+    let Some(device) = super::gate::extract_device(&headers) else {
+        return json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "forbidden" }),
+        );
+    };
+    #[allow(unused_mut)]
+    let mut body = serde_json::json!({
+        "paired": true,
+        "approved": pair_device_approved(&device),
+        "hostId": "local",
+    });
+    // 原生队列候选的待批准态需要显式模式标识（契约 §3.1）；普通/UIA 模式不加字段，
+    // 旧客户端响应逐字不变。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        body["candidateMode"] = serde_json::json!(crate::remote::codex_native_queue::ROUTE);
+    }
+    json_no_store(StatusCode::OK, body)
+}
+
+/// 设备是否已获本机批准（纯状态读取，不写身份、不因 PIN 成功推导）。
+///
+/// 只有候选模式才有「本机批准」概念：普通配对恒 true（普通流程不得回归）。
+fn pair_device_approved(device: &str) -> bool {
+    #[cfg(windows)]
+    {
+        // 两条候选各有独立批准文件；原生队列候选优先（禁止混开，T4 守卫强制）。
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        ))]
+        if crate::remote::codex_native_queue::candidate_enabled() {
+            return crate::remote::codex_native_queue::approved_device().as_deref() == Some(device);
+        }
+        let _ = device;
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        true
+    }
+}
+
 /// POST /m/api/v1/pair/pin（M5 A3）：访问密码换设备 cookie——密码制唯一配对入口。
 /// 处理序（计划 §3.1）：① 限速 check（锁内查改）→ ② PIN 源读取 → ③ 校验 →
 /// ④ record_success + 设备上限门（PIN 正确**之后**判定——先验 PIN 再谈名额，不向前者
@@ -1336,6 +1565,8 @@ fn via_from_host(st: &RemoteState, host: &str) -> &'static str {
 /// - PIN 错 / 格式非法 → 记失败 + 401 `{"error":"invalid_pin","remaining": n}`
 ///   （n = 5 - 已错次数；移动端展示「还可尝试 N 次」是计划内预言机披露）；
 /// - 正确 → 200 `{"ok":true}` + Set-Cookie（upsert 生效 id，属性同既有 cookie 契约）。
+///   Windows UIA 候选分支额外带 `paired:true / approved / hostId`（PIN 成功不等于
+///   本机批准；手机据此进入等待态，见 [`pair_status`]）。
 ///
 /// `ConnectInfo` 的来源地址与请求头只用于**限速分桶键**与**落库来源**（§G5），
 /// **不参与任何放行判定**——鉴权只认设备凭据（不变量 G1：来源地址/请求头/进程归属
@@ -1518,6 +1749,100 @@ fn persist_and_cookie(
         via: via.to_string(),
         paired_at: now,
     };
+    // NQ 家族只在 Windows debug + 显式 feature（或 lib 单测）下编入；未编入时
+    // 编译期恒 false，不引入任何悬空引用（见 `remote/mod.rs` 整族谓词注释）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let native_queue_candidate = super::codex_native_queue::candidate_enabled();
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    )))]
+    let native_queue_candidate = false;
+    if native_queue_candidate {
+        // 候选只接受桌面另行批准的新身份，PIN 成功不复制已有身份。
+        let max = (st.max_devices_source)();
+        return match st
+            .store
+            .with(|c| crate::remote::pairing::insert_candidate_device(c, &dev, max))
+        {
+            Ok(true) => {
+                // 候选模式：PIN 成功只证明可配对，不证明本机已批准。响应显式带上
+                // 该设备自身的等待状态（approved:false + hostId），手机据此进入
+                // 「待本机批准」等待态；批准后由 GET /pair/status 翻为 true。
+                // 批准判据复用单点 [`pair_device_approved`]（NQ 家族未编入时它逐字
+                // 回落 UIA/普通语义，见该函数内的编译谓词 P）。
+                let approved = pair_device_approved(device_id.as_str());
+                let host_id = "local";
+                #[allow(unused_mut)]
+                let mut body = serde_json::json!({
+                    "ok": true,
+                    "paired": true,
+                    "approved": approved,
+                    "hostId": host_id,
+                });
+                // 原生队列候选显式带模式标识（与 GET /pair/status 同形）；UIA 模式
+                // 响应逐字不变。
+                #[cfg(all(
+                    windows,
+                    debug_assertions,
+                    any(
+                        feature = "native-queue-phase1-candidate",
+                        feature = "native-queue-reader-tests",
+                        feature = "native-queue-e2e",
+                        feature = "windows-codex-dev-scope",
+                        feature = "windows-codex-native-core",
+                        feature = "windows-codex-ordinary-native-dev",
+                        test
+                    )
+                ))]
+                if native_queue_candidate {
+                    body["candidateMode"] =
+                        serde_json::json!(crate::remote::codex_native_queue::ROUTE);
+                }
+                (
+                    StatusCode::OK,
+                    [(
+                        axum::http::header::SET_COOKIE,
+                        crate::remote::pairing::device_cookie_with_name(
+                            super::gate::device_cookie_name(),
+                            &device_id,
+                        ),
+                    )],
+                    Json(body),
+                )
+                    .into_response()
+            }
+            Ok(false) => json_no_store(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error":"cap_full"}),
+            ),
+            Err(_) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error":"pairing_storage_unavailable"}),
+            ),
+        };
+    }
     // Source/live（B2/F6.26 + M4 审查修复·round3）：正常分支严格「先票后读」——
     // ① 用与 persist 完全相同的已计算指纹（`fingerprint_for(ua, origin_fingerprint)`，
     //    **不是**原始 IP）在存储临界区内探测实际目标；② 对目标取票（失效先行）；
@@ -1641,6 +1966,23 @@ pub async fn host(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
+    // 双开误配纵深：页头数据聚合之前统一 503（gate 已最前置拦截）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(response) = nq_candidate_conflict_response() {
+        return response;
+    }
     let mut payload = (st.host_source)();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert(
@@ -1918,6 +2260,10 @@ pub async fn session_files(
     else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    // Task 4A：候选范围内只允许批准会话（越界一律 403，不回退通用读源）
+    if !candidate_scope_allows_session(&agent, &sid) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // 追溯档位（M3+ 用户裁决 3）：缺省 200，与详情页默认 limit 同标尺
     let limit = params
         .get("limit")
@@ -2092,6 +2438,10 @@ pub async fn session_subagents(
     else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    // Task 4A：候选范围内只允许批准会话的子 Agent 读面
+    if !candidate_scope_allows_session(&agent, &sid) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // 可选实例身份：旧客户端/非 DSH 工具省略；DSH 生产源自行拒绝缺省。
     let instance = params
         .get("instanceId")
@@ -2201,6 +2551,8 @@ pub async fn session_subagent_messages(
                     truncated: false,
                     cwd: None,
                     older_before: None,
+                    codex_saved_source: None,
+                    pending_cards: Vec::new(),
                     dsh_model_summary: None,
                 },
                 false,
@@ -2243,7 +2595,7 @@ pub async fn session_subagent_messages(
 /// - Rejected：敏感目录 / 不存在 / 过大 / 目录 / 读取失败 → 一律 403，**响应体
 ///   带结构化原因**（M5 P2-a 用户裁决：原因写在报错处便于排障。原「空体防探测」
 ///   随边界全盘放开退役——原因仅暴露给已过闸设备，PIN + cookie 已是门槛）。
-enum FileReadOutcome {
+pub(super) enum FileReadOutcome {
     Found(Vec<u8>, String),
     NoSession,
     Rejected(crate::remote::files::FileRejectReason),
@@ -2270,6 +2622,8 @@ enum FileReadOutcome {
 pub async fn read_file(
     State(st): State<Arc<RemoteState>>,
     axum::Extension(roots): axum::Extension<crate::remote::files::ProtectedFileRoots>,
+    axum::Extension(policy_source): axum::Extension<super::server::CandidatePolicySource>,
+    axum::Extension(raw_sessions_source): axum::Extension<super::server::RawFileSessionSource>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
@@ -2352,50 +2706,82 @@ pub async fn read_file(
         .filter(|s| !s.is_empty());
     let st = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        // 数据同源铁律 3：cwd 直调注入的会话源（生产 = scan_bus::current_or_scan，
-        // 与看板同一份快照），不另立查找函数
-        let resp = (st.session_source)();
-        // DSH 会话：按 (dsh, instance, sid) 三元组精确定位——缺 instanceId 且
-        // 快照唯一 → 兼容放行；多义 → 拒绝（不取首卡）。
-        // R05 复审残留：**非 DSH 工具忽略实例参数**——其他工具无实例语义，
-        // 跨工具同 ID 时不得因携带实例参数而错误命中非 DSH 卡。
-        let matches = |s: &crate::session::Session| {
-            if s.agent_type.tool_id() != agent_type {
-                return false;
+        // 先判候选策略：Invalid 必须在调用任何会话源前短路，避免触发冷启动扫描。
+        let candidate_policy = policy_source();
+        match &candidate_policy {
+            crate::remote::candidate_read_scope::CandidatePolicy::Invalid(_) => {
+                FileReadOutcome::Rejected(crate::remote::files::FileRejectReason::PermissionDenied)
             }
-            if s.agent_type.tool_id() != "dsh" {
-                return instance.is_none() && s.id == sid;
+            crate::remote::candidate_read_scope::CandidatePolicy::Active(scope) => {
+                // 候选模式使用保留跨工具/同工具/CLI-Desktop 冲突证据的原始会话源，在过滤前拒绝歧义。
+                let sessions = match raw_sessions_source() {
+                    Some(raw) => {
+                        if raw.suppressed_conflict_ids.contains(&sid) {
+                            return FileReadOutcome::NoSession;
+                        }
+                        raw.sessions
+                    }
+                    None => (st.session_source)().sessions,
+                };
+                let Ok(Some(session)) = unique_file_session(sessions, &sid, instance.as_deref())
+                else {
+                    return FileReadOutcome::NoSession;
+                };
+                let agent = session.agent_type.tool_id();
+                if !scope.allows(agent, &sid) {
+                    return FileReadOutcome::NoSession;
+                }
+                let home = (st.home_source)();
+                let roots = match roots() {
+                    Ok(roots) => roots,
+                    Err(_) => {
+                        return FileReadOutcome::Rejected(
+                            crate::remote::files::FileRejectReason::Sensitive,
+                        )
+                    }
+                };
+                match crate::remote::files::read_file_safe_candidate(
+                    &session.project_path,
+                    &path,
+                    home.as_deref(),
+                    &roots,
+                    scope,
+                    &sid,
+                ) {
+                    Ok((bytes, mime)) => FileReadOutcome::Found(bytes, mime),
+                    Err(e) => FileReadOutcome::Rejected(e),
+                }
             }
-            match (&instance, &s.dsh_instance_id) {
-                (Some(i), Some(si)) => i == si && s.id == sid,
-                (Some(_), None) => false,
-                (None, _) => s.id == sid,
+            crate::remote::candidate_read_scope::CandidatePolicy::Absent => {
+                // 数据同源铁律 3：cwd 直调注入的会话源（生产 = scan_bus::current_or_scan，
+                // 与看板同一份快照），不另立查找函数
+                let resp = (st.session_source)();
+                let Ok(Some(session)) =
+                    unique_file_session(resp.sessions, &sid, instance.as_deref())
+                else {
+                    return FileReadOutcome::NoSession;
+                };
+                // 敏感黑名单基准：经注入缝取真实 home（M5 P2-a 追记——直接传 None 曾使
+                // 主目录内黑名单整段失效，见 read_file_safe 文档）
+                let home = (st.home_source)();
+                let roots = match roots() {
+                    Ok(roots) => roots,
+                    Err(_) => {
+                        return FileReadOutcome::Rejected(
+                            crate::remote::files::FileRejectReason::Sensitive,
+                        )
+                    }
+                };
+                match crate::remote::files::read_file_safe_with_roots(
+                    &session.project_path,
+                    &path,
+                    home.as_deref(),
+                    &roots,
+                ) {
+                    Ok((bytes, mime)) => FileReadOutcome::Found(bytes, mime),
+                    Err(e) => FileReadOutcome::Rejected(e),
+                }
             }
-        };
-        let mut hits: Vec<_> = resp.sessions.iter().filter(|s| matches(s)).collect();
-        let session = match hits.len() {
-            0 => return FileReadOutcome::NoSession,
-            1 => hits.pop().unwrap().clone(),
-            _ => return FileReadOutcome::NoSession, // 多义 = 归属不明，拒绝
-        };
-        // home / 受保护根经注入缝取并原样透传（提取器签名不变）；D22 起
-        // `read_file_safe_with_roots` 不再用它们做目录级/敏感黑名单准入，仅受保护
-        // 根来源失败时保持 fail-closed（Rejected::Sensitive）。
-        let home = (st.home_source)();
-        let roots = match roots() {
-            Ok(roots) => roots,
-            Err(_) => {
-                return FileReadOutcome::Rejected(crate::remote::files::FileRejectReason::Sensitive)
-            }
-        };
-        match crate::remote::files::read_file_safe_with_roots(
-            &session.project_path,
-            &path,
-            home.as_deref(),
-            &roots,
-        ) {
-            Ok((bytes, mime)) => FileReadOutcome::Found(bytes, mime),
-            Err(e) => FileReadOutcome::Rejected(e),
         }
     })
     .await
@@ -2475,7 +2861,7 @@ async fn windows_read_scoped_file(
     file_read_response(outcome)
 }
 
-fn file_read_response(outcome: FileReadOutcome) -> Result<Response, StatusCode> {
+pub(super) fn file_read_response(outcome: FileReadOutcome) -> Result<Response, StatusCode> {
     match outcome {
         FileReadOutcome::Found(bytes, mime) if mime.starts_with("image/") => Ok((
             // 门禁下的私有文件内容，禁止中间层缓存（sessions 同规）
@@ -2539,6 +2925,10 @@ pub async fn dsh_media(
             serde_json::json!({"error":"forbidden"}),
         )
     };
+    // Task 4A：候选授权范围只含 Codex 原线程——其它工具读面（含 DSH 媒体）全拒。
+    if crate::remote::candidate_read_scope::enforced() {
+        return forbidden();
+    }
     let Some(device) = super::gate::extract_device(&headers) else {
         return forbidden();
     };
@@ -2701,6 +3091,62 @@ pub(crate) fn read_session_messages_core(
     (st.message_source)(agent, sid, limit)
 }
 
+/// 与 [`read_session_messages_core`] 同源，但显式声明是否为 Codex App 形态：
+/// App 走 P1 新增的投影选择，CLI 保持基线 rollout 选择（Task 4B）。
+/// 形态无法唯一确定时按 CLI 处理（保守回到既有成功路径）。
+pub(crate) fn read_session_messages_core_for_form(
+    st: &RemoteState,
+    agent: &str,
+    sid: &str,
+    limit: usize,
+    app_form: bool,
+) -> Result<crate::remote::content::MessagesPage, String> {
+    if agent != "codex" || !app_form {
+        return read_session_messages_core(st, agent, sid, limit);
+    }
+    // 候选读取范围：scope 生效时只读批准根 + 批准会话（越界拒绝，不回退）。
+    if let Some(error) = crate::remote::candidate_read_scope::scope_config_error() {
+        return Err(error);
+    }
+    if let Some(scope) = crate::remote::candidate_read_scope::active_scope() {
+        if !scope.allows(agent, sid) {
+            return Err(format!(
+                "CANDIDATE_READ_SCOPE_DENIED: 会话不在候选批准范围内: {agent}/{sid}"
+            ));
+        }
+        return crate::remote::content::read_session_messages_with_form(
+            &scope.root,
+            agent,
+            sid,
+            limit,
+            true,
+        );
+    }
+    let Some(home) = (st.home_source)() else {
+        return read_session_messages_core(st, agent, sid, limit);
+    };
+    crate::remote::content::read_session_messages_with_form(
+        std::path::Path::new(&home),
+        agent,
+        sid,
+        limit,
+        true,
+    )
+}
+
+/// 会话是否为 Codex Desktop App 形态（从同一已授权快照解析；缺失/歧义 → None）。
+fn codex_app_form_for(st: &RemoteState, sid: &str) -> Option<bool> {
+    let sessions = (st.session_source)().sessions;
+    let mut matches = sessions
+        .iter()
+        .filter(|s| s.id == sid && s.agent_type == crate::session::AgentType::Codex);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(codex_app_form(first))
+}
+
 /// GET /m/api/v1/session-messages?agent_type=&session_id=&limit=（M3 Task 7，C2 后端）
 /// 八工具统一内容出口（P9）：`{messages: [{seq, role, content, kind, ts, toolName?,
 /// toolArgs?, collapsed}]}`（SessionMessage camelCase 序列化）。
@@ -2736,6 +3182,23 @@ pub async fn session_messages(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
+    // 双开误配纵深：任何读源/扫描之前统一 503（gate 已最前置拦截）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(response) = nq_candidate_conflict_response() {
+        return Ok(response);
+    }
     let Some(agent) = params
         .get("agent_type")
         .map(|s| s.trim().to_string())
@@ -2768,6 +3231,10 @@ pub async fn session_messages(
         .get("before")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    // Task 4A：候选授权范围在**进入任何读源之前**生效（默认读源与显式 SQLite 一致）
+    if !candidate_scope_allows_session(&agent, &sid) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // message_source 不可 clone（Box<dyn Fn>）：整体 move 进阻塞线程池调用（与
     // sessions handler 捕获 session_source 的写法一致）；agent/sid 移动副本进闭包，
     // 原值保留给失败分支的日志
@@ -2775,7 +3242,325 @@ pub async fn session_messages(
     let agent_ref = agent.clone();
     let instance_id = params.get("instanceId").cloned();
     let history = params.get("history").is_some_and(|flag| flag == "1");
+    let sqlite_history = params
+        .get("codex_saved_source")
+        .is_some_and(|source| source == "thread_history");
+    // 阻塞池外取一次候选开关：闭包内分流与池外脱敏日志（JoinError / 最终失败）
+    // 共用同一结论（纯环境读，无副作用）。
+    //
+    // 编译谓词 P：NQ 家族未编入时（普通 Windows/非 Windows）恒 false——「本构建
+    // 没有原生发送器」是编译事实，不是运行态探测结果。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let nq_candidate = super::codex_native_queue::candidate_enabled();
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    )))]
+    let nq_candidate = false;
+    // Task 1：读者端口在**进入 blocking 之前**捕获（`cfg(test)` 的注入缝是线程
+    // 局部的，worker 线程上看不到）。`None` = 未装配端口 → 正式历史不可读。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let nq_reader_port = crate::remote::codex_native_queue_identity::capture_reader_port();
     let result = tokio::task::spawn_blocking(move || {
+        let native_queue_candidate = nq_candidate;
+        if native_queue_candidate {
+            if instance_id.is_some() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            // 原生队列候选（复审 P1-4）：只允许绑定批准线程 A 的 **App 正式源**
+            // （正式索引 + 正式记录）。同 ID CLI/rollout、形态未知/歧义、来源无法
+            // 证明 → 403/404；绝不进入共享 rollout 选择器、绝不回落 CLI 正文。
+            //
+            // 编译谓词 P：本块引用的 reader/identity 类型只在 NQ 家族编入时存在。
+            // 未编入时整块不存在（`nq_candidate` 恒 false 亦不会命中），普通构建
+            // 走下方既有通用读源分支，行为逐字不变。
+            #[cfg(all(
+                windows,
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    feature = "windows-codex-native-core",
+                    feature = "windows-codex-ordinary-native-dev",
+                    test
+                )
+            ))]
+            if native_queue_candidate {
+                if sqlite_history {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if agent_ref != "codex" {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                let Some(rt) = crate::remote::codex_native_queue_identity::established() else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                if rt.locator.thread_id != sid {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                // Task 1：正式历史读取改走**隔离读者**（`ReadMessagesA`）。
+                //
+                // 父端**不再**自己开 history 库、不再实现 SQL、不再持有连接：
+                // 正文由读者子进程在本次绑定内读取并显式关闭；父端只把读者
+                // 产出的页恢复成既有 `MessagesPage` 形状（`ThreadHistory` 来源
+                // 标识保留，响应形状逐字不变）。
+                //
+                // 本闭包已在 `spawn_blocking` 内（受控阻塞边界）：读者调用是
+                // 同步阻塞的子进程调用（预算 2500 ms），且**不跨 `.await` 携带
+                // `rusqlite::Connection`/事务/文件句柄**。
+                //
+                // 读者端口在**进入 blocking 之前**捕获（`cfg(test)` 的注入缝是
+                // 线程局部的，worker 线程上看不到）——见 `nq_reader_port`。
+                //
+                // 读者路径**已建立**时（生产候选恒成立）：正文由读者子进程读取。
+                //
+                // 「读者路径已建立」读的是**全局 `Expected` 槽**（生产启动必经
+                // `resolve_via_reader` → 登记）；**Task 2 删除父侧内核时一并复核**
+                // ——见 `identity::reader_path_established` 的依赖关系说明。
+                if rt.locator.reader_path_established() {
+                    let Some(client) = nq_reader_port else {
+                        return Err(StatusCode::FORBIDDEN);
+                    };
+                    return rt
+                        .locator
+                        .read_messages_via_reader_with(&client, limit)
+                        .map_err(|error| {
+                            // 类型化错误：来源无法证明（同 ID CLI/exec/subagent/archived/
+                            // 非法 originator/字段类型非法）→ 403；索引/记录缺失或损坏 →
+                            // 404。日志只记脱敏 reason code，绝不记录 session_id/source。
+                            let formal = error.into_formal_read_error();
+                            let reason = formal.reason_code();
+                            if formal
+                                == crate::remote::content::CodexAppFormalReadError::SourceUnproven
+                            {
+                                log::warn!(
+                                    "NQ 候选正式历史读取被拒（App 来源未证）: reason={reason}"
+                                );
+                                StatusCode::FORBIDDEN
+                            } else {
+                                log::warn!("NQ 候选正式历史读取失败: reason={reason}");
+                                StatusCode::NOT_FOUND
+                            }
+                        });
+                }
+                // ---- 以下只在测试 / 回环构建存在（生产候选二进制里没有这段）----
+                //
+                // 读者路径**未建立**：定位器由**父端** `resolve_with_roots` 建立
+                // （既有夹具形态），沿用既有父端读法。
+                //
+                // **交接**：Task 2 删除旧父侧内核（`read_formal_messages` /
+                // `read_codex_thread_rows_bound`）时，**必须同步改造
+                // `codex_native_queue_admission_tests.rs` 的夹具**（注入脚本读者 +
+                // `install_test_reader_expected`），否则本分支与被删的父侧内核一起消失。
+                #[cfg(any(test, feature = "native-queue-e2e"))]
+                {
+                    return rt.locator.read_formal_messages(limit).map_err(|error| {
+                        // 类型化错误：来源无法证明（同 ID CLI/exec/subagent/archived/
+                        // 非法 originator/字段类型非法）→ 403；索引/记录缺失或损坏 →
+                        // 404。日志只记脱敏 reason code，绝不记录 session_id/source。
+                        let reason = error.reason_code();
+                        if error
+                            == crate::remote::content::CodexAppFormalReadError::SourceUnproven
+                        {
+                            log::warn!("NQ 候选正式历史读取被拒（App 来源未证）: reason={reason}");
+                            StatusCode::FORBIDDEN
+                        } else {
+                            log::warn!("NQ 候选正式历史读取失败: reason={reason}");
+                            StatusCode::NOT_FOUND
+                        }
+                    });
+                }
+                // 生产构建：读者路径未建立 = **无可信来源** → 403（绝不回落父端开库）。
+                #[cfg(not(any(test, feature = "native-queue-e2e")))]
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
+            // A/B 原线程是本机批准的历史身份，即使已下板也可从正式记录读回；
+            // 从不取同 ID CLI 卡或旧 IPC 正文来拼接。
+            return read_session_messages_core_for_form(&st, &agent_ref, &sid, limit, true)
+                .map_err(|_| StatusCode::NOT_FOUND);
+        }
+        // ---- P0-6：普通 Windows dev 的 Codex App 正文必须走 `ReadMessagesA` ----
+        //
+        // 位置：`sqlite_history` 分流**之前**——普通实例不建立 M1 单例，若落到下方
+        // 共享分支就会走通用 App 读源（父端开库），绕过隔离读者。这里：
+        // * 显式 `codex_saved_source=thread_history` 一律 403（父端 SQLite 绕道）；
+        // * 其余请求由**按动作绑定**的隔离读者 `ReadMessagesA` 产出正文；
+        // * 失败零回退（不落 rollout、不落父端 SQLite、不改用其它通道）。
+        //
+        // P1-2 收窄（2026-12-12）：**先依服务端快照判形**再选读源。只有 `App`
+        // 形态的 Codex 会话才进普通 reader；同 ID 的 CLI 会话、形态歧义（0 条或
+        // 多条同 ID codex 会话）一律**不接管**，原样落到下方既有读源
+        // （`read_session_messages_core_for_form`）。判形只看已认证的服务端快照，
+        // **不**由 `agent`、`history=1` 或来源参数单独定性。
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "windows-codex-ordinary-native-dev",
+                feature = "windows-codex-native-core",
+                test
+            )
+        ))]
+        // 普通形态**一次快照定论**（审查 B1-1）：判形在此处求值一次，三个分支
+        // （AppReader / LegacyUntouched / Refuse）都直接 return，因此本请求内
+        // **不存在**第二次判形；落到下方通用读源时只可能是非普通实例。
+        if crate::remote::ordinary_dev_native_send::assembled() && agent_ref == "codex" {
+            let decision =
+                crate::remote::ordinary_dev_native_send::ordinary_read_source_for_snapshot(
+                    &(st.session_source)().sessions,
+                    &sid,
+                );
+            match decision {
+                crate::remote::ordinary_dev_native_send::OrdinaryReadSourceDecision::AppReader => {
+                    // 显式父端 SQLite 绕道：拒绝（这条路径不经过隔离读者）。
+                    if sqlite_history {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    let Some(client) = nq_reader_port else {
+                        return Err(StatusCode::FORBIDDEN);
+                    };
+                    return crate::remote::ordinary_dev_native_send::read_messages_ordinary(
+                        &st,
+                        &sid,
+                        limit,
+                        client,
+                    )
+                    .map_err(|error| match error {
+                        crate::remote::ordinary_dev_native_send::OrdinaryReadError::SourceUnproven => {
+                            log::warn!("普通 dev 正式历史读取被拒（来源未证）");
+                            StatusCode::FORBIDDEN
+                        }
+                        crate::remote::ordinary_dev_native_send::OrdinaryReadError::ThreadMissing => {
+                            StatusCode::NOT_FOUND
+                        }
+                        crate::remote::ordinary_dev_native_send::OrdinaryReadError::NotProven => {
+                            StatusCode::FORBIDDEN
+                        }
+                    });
+                }
+                crate::remote::ordinary_dev_native_send::OrdinaryReadSourceDecision::LegacyUntouched => {
+                    // 唯一 CLI：**固定**按 CLI 基线读（`app_form=false`），不再取快照。
+                    // 显式 `thread_history` 在 CLI 形态下保持既有语义（无 App 身份 ⇒ 404），
+                    // 绝不能因二次快照变化而借道父端开库。
+                    if sqlite_history {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                    return read_session_messages_core_for_form(
+                        &st,
+                        &agent_ref,
+                        &sid,
+                        limit,
+                        false,
+                    )
+                    .map_err(|_| StatusCode::NOT_FOUND);
+                }
+                crate::remote::ordinary_dev_native_send::OrdinaryReadSourceDecision::Refuse => {
+                    return Err(StatusCode::CONFLICT);
+                }
+            }
+        }
+        if sqlite_history {
+            if agent_ref != "codex" {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let session = unique_file_session((st.session_source)().sessions, &sid, None)
+                .ok()
+                .flatten()
+                .filter(codex_app_form)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            // **专用 dev 作用域：显式 SQLite 读在父端开库是禁止的。**
+            //
+            // 专用实例不设全局 `candidate_enabled()`（设计明确要求），所以上面
+            // 的 NQ 候选分支对本实例不成立；若就此落到 `read_codex_thread_with`，
+            // 父端会直接打开 history 库——那会绕过隔离读者，与「专用实例只经
+            // 读者读正文」的边界冲突（Task 5 / R6 纪律）。
+            //
+            // 这里显式拒绝：专用形态下正文只有 `message_source`（已在
+            // `scoped_dev_remote_state` 内改成 reader-only）一条出口。
+            //
+            // 门必须与 `windows_codex_native_dev_listening_port()` 的定义逐字一致：
+            // 该函数只在专用门（含 `windows-codex-dev-scope`、**不含**普通 dev 的
+            // `windows-codex-ordinary-native-dev`）内存在。普通 dev 编入本块会悬空
+            // 引用（2026-12-10 实测），且普通 dev 本就走自己的 Store/许可，不需要
+            // 这条专用拒绝。
+            #[cfg(all(
+                windows,
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            ))]
+            if crate::remote::server::windows_codex_native_dev_listening_port().is_some() {
+                log::warn!(
+                    "专用 dev 实例拒绝显式 SQLite 正文读取（只允许 reader-only 读源）"
+                );
+                return Err(StatusCode::FORBIDDEN);
+            }
+            // 候选读取范围：显式 SQLite 与默认读源共用同一批准根/会话范围
+            //（越界直接拒绝，不回退通用读源）。日用构建 scope 恒不生效。
+            if let Some(error) = crate::remote::candidate_read_scope::scope_config_error() {
+                log::warn!("候选显式 SQLite 读取被拒（范围配置非法）: {error}");
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if let Some(scope) = crate::remote::candidate_read_scope::active_scope() {
+                if !scope.allows(session.agent_type.tool_id(), &session.id) {
+                    log::warn!(
+                        "候选显式 SQLite 读取被拒（会话不在批准范围）: {}/{}",
+                        session.agent_type.tool_id(),
+                        session.id
+                    );
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
+            let home = (st.home_source)().ok_or(StatusCode::NOT_FOUND)?;
+            return crate::remote::content::read_codex_thread_with(
+                std::path::Path::new(&home),
+                &session.id,
+                limit.clamp(1, 1000),
+            )
+            .map_err(|_| StatusCode::NOT_FOUND);
+        }
         if agent_ref == "dsh" {
             // 归档已记录实例时，离线读不能绕过该记录改读同名会话。
             let (mut archived, mut another_instance) = (false, false);
@@ -2819,13 +3604,32 @@ pub async fn session_messages(
             )
             .map_err(|_| StatusCode::NOT_FOUND)
         } else {
-            read_session_messages_core(&st, agent_ref.as_str(), sid.as_str(), limit)
-                .map_err(|_| StatusCode::NOT_FOUND)
+            // Task 4B：Codex 的 App 形态才使用 P1 新增投影选择；CLI 保持基线
+            // rollout 选择。形态歧义/未知按 CLI 处理（回到既有成功路径）。
+            let app_form = if agent_ref == "codex" {
+                codex_app_form_for(&st, &sid).unwrap_or(false)
+            } else {
+                false
+            };
+            read_session_messages_core_for_form(
+                &st,
+                agent_ref.as_str(),
+                sid.as_str(),
+                limit,
+                app_form,
+            )
+            .map_err(|_| StatusCode::NOT_FOUND)
         }
     })
     .await
     .map_err(|e| {
-        log::error!("会话内容读取任务异常: {e}");
+        if nq_candidate {
+            // NQ 候选：只记固定 reason code，不记录完整 `JoinError`（可能携带
+            // panic 载荷）与会话/来源标识（第五轮复审 P1）。
+            log::error!("会话内容读取任务异常: reason=codex_app_read_task_failed");
+        } else {
+            log::error!("会话内容读取任务异常: {e}");
+        }
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     match result {
@@ -2841,6 +3645,9 @@ pub async fn session_messages(
                 "messages": pg.messages,
                 "truncated": pg.truncated,
             });
+            if let Some(source) = pg.codex_saved_source {
+                payload["codexSavedSource"] = serde_json::json!(source);
+            }
             if let Some(cursor) = pg.older_before {
                 payload["olderBefore"] = serde_json::json!(cursor);
             }
@@ -2851,7 +3658,13 @@ pub async fn session_messages(
                 .into_response())
         }
         Err(status) => {
-            log::warn!("session-messages 读取失败（agent={agent}）: {status}");
+            if nq_candidate {
+                // NQ 候选：只记固定 reason code，不记录 agent / HTTP 状态 /
+                // session_id / source（第五轮复审 P1）；HTTP 映射保持不变。
+                log::warn!("session-messages 读取失败: reason=codex_app_read_rejected");
+            } else {
+                log::warn!("session-messages 读取失败（agent={agent}）: {status}");
+            }
             Err(status)
         }
     }
@@ -2872,6 +3685,59 @@ pub async fn session_messages(
 
 /// 单条发送正文上限（chars 计）：移动端输入框软上限的服务端兜底
 pub const MAX_SEND_CHARS: usize = 10_000;
+
+/// T6 P1-1：`w4Purpose` 字段的**三态**（字段缺席 / 显式 null / 已给出）。
+///
+/// 为什么不用 `Option<serde_json::Value>`：serde 对 `Option<T>` 的缺省与显式
+/// `null` 都给 `None`，于是 `{"w4Purpose": null, "text": "..."}` 会被当成普通
+/// 发送照常派发——正是「用途分支显式互斥」要堵的洞。这里用未标记枚举让两者
+/// 落到不同变体；未知形态（`null` / 非对象字符串 / 数组等）全部保留为
+/// [`Absent`] 之外的变体，由 handler 拒绝而不是猜测。
+#[derive(Debug, Default, PartialEq)]
+pub enum W4PurposeField {
+    /// 字段**缺席**：唯一的普通发送形态。
+    #[default]
+    Absent,
+    /// 显式 `null`：拒绝（不是普通发送）。
+    ExplicitNull,
+    /// 已给出任意 JSON 值（对象/数组/字符串/数字/布尔）；形状校验在
+    /// `codex_uia_send::w4::parse_w4_purpose` 做（错类型同样 400）。
+    Given(serde_json::Value),
+}
+
+impl<'de> serde::Deserialize<'de> for W4PurposeField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 用 `Option<Value>` 只能区分「有键」与「无键」；null 与缺席同形。
+        // 先取一个必定出现的哨兵包装：`Option<Value>` 后由自定义 visitor 判断
+        // 键是否存在——serde 对缺失字段根本不会调用本函数（除非 `default`）。
+        // 故这里用 `Value` 反序列化 null 也得到 `Value::Null`，可与 `Absent`
+        // 区分开（`default` 提供的是 `Absent`）。
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(if value.is_null() {
+            W4PurposeField::ExplicitNull
+        } else {
+            W4PurposeField::Given(value)
+        })
+    }
+}
+
+impl W4PurposeField {
+    /// 是否字段缺席（唯一允许走普通发送的形态）。
+    pub fn is_absent(&self) -> bool {
+        matches!(self, W4PurposeField::Absent)
+    }
+
+    /// 用途分支的元数据值（`ExplicitNull` / `Absent` → `None`，由调用方拒绝）。
+    pub fn given(&self) -> Option<&serde_json::Value> {
+        match self {
+            W4PurposeField::Given(value) => Some(value),
+            _ => None,
+        }
+    }
+}
 
 /// 终端控制请求与原生面板分开解码。旧包缺身份字段时由守卫给出可识别的错误。
 #[derive(Deserialize)]
@@ -2975,6 +3841,22 @@ pub struct SessionSendReq {
     /// 重发同 ID 由服务端账本去重（不代造——代造 = 双投风险面）。
     #[serde(default)]
     pub action_id: Option<String>,
+    /// 手机看到的 Codex 发送通道。资格变化时拒绝本次请求，不替用户换路。
+    #[serde(default)]
+    pub codex_route: Option<String>,
+    /// UIA 发送预检签发的单次动作票据。
+    #[serde(default)]
+    pub action_ticket: Option<String>,
+    /// T6 P1-1：`/session-send` 的 **W4 用途分支**元数据（显式互斥于普通发送）。
+    /// 只在 `codexRoute=desktop_uia` 且无明文正文时使用；服务端按 `op` 早分流
+    /// （`bind` 只登记元数据 / `verify_refusal` 只验拒），绝不进入通用入队/派发。
+    ///
+    /// **三态必须区分**：字段缺席 = 普通发送（唯一可落入通用路由的形态）；
+    /// 显式 `null` / 错类型 = 拒绝（绝不按普通发送解析——那会让 `w4Purpose:null`
+    /// 把受保护的原稿当新动作派发）。`Option<Value>` 会把显式 null 与缺席合并成
+    /// `None`，故用 [`W4PurposeField`] 显式表达三态。
+    #[serde(default)]
+    pub w4_purpose: W4PurposeField,
     /// **S2 一次性越队**：用户显式选择「保留旧队列暂停，本条先发送」（打断后队列
     /// 暂停时的二选一之一；另一选择 = 先调 `/codex/queue/resume` 恢复队列再发送）。
     /// 服务端据此为**本 action** 建绑定授权（持久、消费即失效）；不是全局开关，
@@ -3027,6 +3909,16 @@ pub(crate) fn bad_request() -> Response {
     )
 }
 
+/// `w4Purpose` 字段存在但形态不可用（显式 `null`）——独立的 400 码，便于
+/// 手机端与链测试区分「普通发送缺参」与「用途分支形态坏了」。
+#[allow(dead_code)]
+pub(crate) fn w4_purpose_field_error() -> Response {
+    json_no_store(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({ "error": "w4_purpose_invalid", "reasonCode": "w4_purpose_invalid" }),
+    )
+}
+
 /// 403 防御（gate 已拦设备，理论不可达——handler 直取 cookie 失败时兜底）。
 /// `pub(crate)`：opencode_native 路由层共用。
 pub(crate) fn forbidden_defense() -> Response {
@@ -3034,6 +3926,520 @@ pub(crate) fn forbidden_defense() -> Response {
         StatusCode::FORBIDDEN,
         serde_json::json!({ "error": "forbidden" }),
     )
+}
+
+/// NQ + UIA 双开冲突的 handler 纵深出口（复审 P0-2 / P1-5）。
+///
+/// `gate` 已最前置统一 503；这里给会话列表/正文/预检/动作查询等业务 handler
+/// 再放一道「扫描或业务分流之前」的同形拒绝，防止任何绕过 gate 的挂载路径把
+/// 双开误配当成正常模式。
+///
+/// 编译谓词 P（整族同门）：家族未编入时本函数不存在，调用点的 cfg 与之一致。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+pub(crate) fn nq_candidate_conflict_response() -> Option<Response> {
+    if crate::remote::codex_native_queue::candidate_enabled()
+        && crate::remote::codex_native_queue::dual_candidate_conflict()
+    {
+        Some(json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": crate::remote::codex_native_queue::NQ_CANDIDATE_CONFLICT,
+                "reasonCode": crate::remote::codex_native_queue::NQ_CANDIDATE_CONFLICT,
+            }),
+        ))
+    } else {
+        None
+    }
+}
+
+/// `POST /session-send` 的显式原生队列路由（`codexRoute=desktop_native_queue`）
+/// 在本进程没有原生发送能力时的判据与 D24 正向未装配豁免门。
+///
+/// 依据：`docs/MASTER-PLAN.md` D24（2026-12-09 用户裁决）。D23 的「结果未知不
+/// 跨通道重发」保持不变，只有**可正向证明本构建未装配原生发送能力**这一种情形
+/// 才允许同一纯文本新动作在首次派发前按已验证通道（当前 = `desktop_ipc`）派发。
+///
+/// **「未装配」必须是编译事实或显式配置关闭**：`NativeReaderError`、超时、协议
+/// 中断、线程未证、宿主漂移、忙/未决、正式记录不可证、账本失败、CLI 探测失败
+/// 等任何运行态未知/故障理由都只落到 [`NativeSenderAssembly::Unavailable`]，
+/// 绝不生成 [`NativeSenderAssembly::ProvenAbsent`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeSenderAssembly {
+    /// 本进程已建立原生队列运行态（候选开启）：由既有 NQ 分支处理，不回落。
+    Available,
+    /// 正向证明本构建没有原生发送器（未编入整族，或显式 scoped-without-native
+    /// 构建）：只有这种状态才有资格进入 D24 豁免判定。
+    ProvenAbsent,
+    /// 无法证明「未装配」：候选未建立、运行态未知或其它不可证状态。按 D23 拒绝。
+    #[allow(dead_code)]
+    Unavailable,
+}
+
+/// 本进程原生发送器装配状态（单点判据；只读编译事实与候选运行态）。
+///
+/// * `not(P)`（普通 Windows / 非 Windows / release）：整族未编入 = 编译期缺席；
+/// * `P` 且候选运行态已建立：可用（交给既有 NQ 分支）；
+/// * `P` 且 `windows-codex-dev-scope` 真而 `windows-codex-native-dev` 假：
+///   显式声明的「无原生发送器」专用形态 = 正向未装配；
+/// * 其余（如测试特性构建里候选未建立）：`Unavailable`——绝不冒充缺席。
+pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    {
+        if let Some(overridden) = test_native_sender_assembly() {
+            return overridden;
+        }
+        if crate::remote::codex_native_queue::candidate_enabled() {
+            return NativeSenderAssembly::Available;
+        }
+        // **正向未装配**必须同时满足两个事实，缺一即 `Unavailable`：
+        // 1. 编译期：编入了 dev scope 但**没有**编入原生发送执行器；
+        // 2. 运行期：本进程确实是**已通过的专用 dev 启动**——专用 listener 已在
+        //    服务（守卫 + 正式 reader/A 建立的必然结果）。
+        //
+        // 只凭 (1) 不够：同一个二进制也可能以普通 identifier 启动（未过专用守卫、
+        // 无正式 reader/A），那种情况下「本进程没有原生发送能力」只是**未建立
+        // 运行态**，属未知，按 D23 不得回落。
+        //
+        // 2026-12-10 追加（计划 Task 3）：编入共用内核的构建（`windows-codex-native-core`
+        // 或 `windows-codex-ordinary-native-dev`）**不得**判正向未装配——「内核在」
+        // 只是能力边界事实，不是「本构建没有原生发送器」的证明。该条件是纯追加：
+        // 未编入 core 的既有形态（scope 真 + native-dev 假）判据逐字不变。
+        //
+        // 必须用真正 `#[cfg]` 分支而不是 `cfg!(...)`：后者两个分支都要通过类型检查，
+        // 而 `windows_codex_native_dev_listening_port()` 只在专用门内存在，普通
+        // core 构建引用它就会悬空（2026-12-10 实测）。
+        #[cfg(any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        ))]
+        {
+            NativeSenderAssembly::Unavailable
+        }
+        #[cfg(not(any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev"
+        )))]
+        {
+            if cfg!(feature = "windows-codex-dev-scope")
+                && !cfg!(feature = "windows-codex-native-dev")
+                && crate::remote::server::windows_codex_native_dev_listening_port().is_some()
+            {
+                NativeSenderAssembly::ProvenAbsent
+            } else {
+                NativeSenderAssembly::Unavailable
+            }
+        }
+    }
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    )))]
+    {
+        // 整族未编入：正向编译事实（不是运行态探测结果）。
+        NativeSenderAssembly::ProvenAbsent
+    }
+}
+
+// 测试缝：覆盖装配判据（仅 Windows debug 的 lib 单测与 reader-tests 集成测试）。
+//
+// **不进入任何产品构建**（`native-queue-reader-tests` 只在 Windows debug 允许），
+// 且只影响本进程内 `ctx` 判据，不改变任何资格/批准/投递逻辑。
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
+thread_local! {
+    static TEST_NATIVE_SENDER_ASSEMBLY: std::cell::RefCell<Option<NativeSenderAssembly>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
+#[allow(dead_code)]
+fn test_native_sender_assembly() -> Option<NativeSenderAssembly> {
+    TEST_NATIVE_SENDER_ASSEMBLY.with(|slot| *slot.borrow())
+}
+
+/// 安装/清除测试装配判据（`None` = 恢复真实判据）。
+#[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
+pub fn install_test_native_sender_assembly(value: Option<bool>) {
+    TEST_NATIVE_SENDER_ASSEMBLY.with(|slot| {
+        *slot.borrow_mut() = value.map(|proven_absent| {
+            if proven_absent {
+                NativeSenderAssembly::ProvenAbsent
+            } else {
+                NativeSenderAssembly::Unavailable
+            }
+        })
+    });
+}
+
+#[cfg(not(all(windows, any(test, feature = "native-queue-reader-tests"))))]
+#[allow(dead_code)]
+fn test_native_sender_assembly() -> Option<NativeSenderAssembly> {
+    None
+}
+
+/// 显式原生队列路由在本进程不可用时的统一拒绝体（D23/D24 共用形状）。
+pub(crate) fn native_queue_route_unavailable_response() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "codex_send_route_changed",
+            "reasonCode": "codex_send_route_changed",
+            "route": "desktop_native_queue",
+            "draftMayBeKept": true,
+        }),
+    )
+}
+
+/// D24(b)：该动作是否已有任何持久动作事实（含同线程未决屏障）。
+///
+/// 任一成立即视为「可能已提交/未决」——只读核对、拒绝换路：
+/// `codex_actions` / 原生队列票据与动作 / UIA 票据与 W4 用途 / 越队授权 /
+/// 写撤销标记 / DSH 动作，以及线程级未决屏障与兼容 fence。
+/// 查询失败同样按「无法证明未登记」拒绝（fail-closed）。
+fn action_has_persistent_facts(st: &RemoteState, thread_id: &str, action_id: &str) -> bool {
+    if action_id.is_empty() {
+        return true;
+    }
+    if st
+        .codex_control
+        .router
+        .store()
+        .armed_barriers_for_thread(thread_id)
+        .map(|barriers| !barriers.is_empty())
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    if st
+        .codex_control
+        .router
+        .store()
+        .has_compat_fence(&crate::services::codex_desktop_ipc::types::ThreadKey {
+            host_id: "local".into(),
+            thread_id: thread_id.into(),
+        })
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    st.store
+        .with(|conn| -> rusqlite::Result<bool> {
+            for (table, column) in [
+                ("codex_actions", "action_id"),
+                ("codex_native_queue_ticket", "action_id"),
+                ("codex_bypass_grant", "action_id"),
+                ("codex_write_revoke", "action_id"),
+                ("dsh_actions", "action_id"),
+            ] {
+                let exists: bool = conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)"),
+                    [action_id],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    return Ok(true);
+                }
+            }
+            crate::database::dao::codex_actions::native_queue_thread_barrier_conn(conn, thread_id)
+        })
+        .unwrap_or(true)
+}
+
+/// D24 豁免判定（只在首次派发之前调用一次）。
+///
+/// 返回 `true` = 唯一豁免成立，调用方把本请求按 `desktop_ipc` 交既有 hub 派发；
+/// `false` = 必须 409 拒绝（未登记/资格不可证/形态不符，任何一条缺一即按 D23 拒绝）。
+fn d24_native_absent_fallback_allowed(
+    st: &RemoteState,
+    session: &crate::session::Session,
+    req: &SessionSendReq,
+) -> bool {
+    // **兼容偏好必须显式开启**：计划 §2 把「IPC 兼容显式开启」列为选 `desktop_ipc`
+    // 的必要条件之一，不是可选装饰。缺省 `false` 与「显式关闭」都不成立；设置读取
+    // 不可证同样不成立（fail-closed，不能把读失败当成用户同意）。
+    let compat_explicitly_on = st
+        .store
+        .with(crate::remote::read_windows_codex_text_settings_conn)
+        .map(|prefs| prefs.ipc_text_compat.explicit == Some(true))
+        .unwrap_or(false);
+    if !compat_explicitly_on {
+        return false;
+    }
+    // (d) 目标通道自身合格：只允许 desktop_ipc（不外推到 AX/UIA/其它工具）。
+    if !codex_app_form(session) || req.instance_id.is_some() {
+        return false;
+    }
+    // 原生队列只承载纯文本单次新动作；附件/队列标志在 NM 原路本就会被拒，
+    // 不借豁免把另一类请求改投 IPC。
+    if req.queue_only == Some(true)
+        || req.bypass_paused_queue == Some(true)
+        || req.text.contains("<image path=\"")
+        || req.text.contains("<file path=\"")
+    {
+        return false;
+    }
+    // (b) 动作尚未登记：携带票据本身即「存在别处票据」的线索，不允许换路。
+    if req.action_ticket.is_some() {
+        return false;
+    }
+    let action_id = req.action_id.as_deref().map(str::trim).unwrap_or("");
+    if action_has_persistent_facts(st, &session.id, action_id) {
+        return false;
+    }
+    // (d) 同一官方实例、同一原线程、IPC 发送能力**已证**、共享写门通过。
+    //
+    // **不能用 `send_gate_static()` 充当「已证」**：它在 `EvidenceLevel::Unverified`
+    // 且自动适配开启时返回 `Ok(())`——那是「允许对未知 build 做兼容**尝试**」，
+    // 恰恰是 D24(d) 禁止的情形（D24 只放开通道选择，不放开逐操作发送能力证据）。
+    // 这里要求的是**已取证档位**下 `capabilities.send == true`：Shipped 且 send
+    // 为真，否则一律不成立。
+    let Some(key) = super::codex_ipc::resolve_session_thread(st, session) else {
+        return false;
+    };
+    if key.thread_id != session.id || key.host_id != "local" {
+        return false;
+    }
+    if !st.codex_control.send_capability_proven() {
+        return false;
+    }
+    if st.codex_control.send_gate_static().is_err() {
+        return false;
+    }
+
+    true
+}
+
+/// **GET `/session-send-info` 侧的 D24 同口径判定**（与 [`d24_native_absent_fallback_allowed`]
+/// 共用同一套 (a)(d)(e) 判据，只是请求形态换成 GET 的只读查询）。
+///
+/// 与 POST 的唯一差异是 (b)：GET 没有 `actionId` 可登记，因此 (b) 表现为
+/// 「本次探测不是已登记动作的只读核对」——显式携带 `actionId`/`actionTicket`
+/// 的 GET 一律视为核对既有动作，不申报兼容路由（那会与 D24(b)「已登记只读核对」
+/// 混同，等于给对方一个可继续提交的替代路线）。
+///
+/// 返回 `true` = 拒绝（上层统一 `codex_send_route_changed`，与 POST 的单码回执
+/// [`native_queue_route_unavailable_response`] 逐字一致；不细分运行态原因，避免把
+/// 故障理由做成可重试/可绕过的分类）；`false` = 豁免成立。
+///
+/// **只读**：不签票、不写账本、不探测 CLI、不操作桌面。
+#[cfg(windows)]
+fn d24_send_info_refusal(
+    st: &RemoteState,
+    session: &crate::session::Session,
+    explicit_action_id: Option<&str>,
+    explicit_action_ticket: Option<&str>,
+) -> bool {
+    // (d) 目标通道自身合格：只允许 desktop_ipc；不外推到 AX/UIA/其它工具。
+    if !codex_app_form(session) {
+        return true;
+    }
+    // (b) GET 形态：显式携带既有动作凭据 = 只读核对，不得换路申报。
+    if explicit_action_ticket.is_some_and(|t| !t.trim().is_empty()) {
+        return true;
+    }
+    if explicit_action_id.is_some_and(|id| !id.trim().is_empty()) {
+        // GET 的 actionId 只可能来自客户端对既有动作的核对（新动作的 ID 由本
+        // 端点签发）。核对形态绝不申报可继续提交的替代路线。
+        return true;
+    }
+    // (b)+(e) 线程级未决屏障 / 兼容 fence：GET 申报新资格也不得越过。
+    // 判据与 POST 的 `action_has_persistent_facts` 逐字同源（同一个 DAO
+    // `native_queue_thread_barrier_conn` + 同一个 `has_compat_fence`）。
+    if st
+        .store
+        .with(|conn| {
+            crate::database::dao::codex_actions::native_queue_thread_barrier_conn(conn, &session.id)
+        })
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    if st
+        .codex_control
+        .router
+        .store()
+        .has_compat_fence(&crate::services::codex_desktop_ipc::types::ThreadKey {
+            host_id: "local".into(),
+            thread_id: session.id.clone(),
+        })
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    // (d) 同一官方实例、同一原线程、IPC 发送能力**已证**、共享写门通过。
+    // 判据与 POST 侧逐字同源（同一个 `resolve_session_thread` + 同一对
+    // `send_capability_proven` / `send_gate_static`）；不得用 `send_gate_static`
+    // 单独充当「已证」（它在 Unverified + 自动适配开启时返回 Ok）。
+    let Some(key) = super::codex_ipc::resolve_session_thread(st, session) else {
+        return true;
+    };
+    if key.thread_id != session.id || key.host_id != "local" {
+        return true;
+    }
+    if !st.codex_control.send_capability_proven() {
+        return true;
+    }
+    if st.codex_control.send_gate_static().is_err() {
+        return true;
+    }
+
+    false
+}
+
+/// GET 侧显式原生队列请求的**唯一申报体**（D24 同口径）。
+///
+/// 返回 `None` = 本请求不是「显式请求原生队列」，或本进程原生发送器 `Available`
+/// （候选开启，交下方既有 NQ 分支，本函数不介入）。
+///
+/// 返回 `Some(view)`：
+/// * `ProvenAbsent` 且目标通道合格 → `injectable:true` + `route/channels =
+///   desktop_ipc` + `textOnly` + 服务端 `actionId` +
+///   `codexWindowsText.presentation = "ipc_compat"`。
+///   **不签发 `actionTicket`**：Legacy IPC 在设计上「不新增票」（设计 §3.3），
+///   且任何写进持久票据表的 offer 都会构成 D24(b) 的「已登记动作事实」，
+///   反而使 POST 侧豁免失效。`actionId` 由服务端签出，保证 POST 幂等键不是
+///   客户端自造。
+/// * 其余（`Unavailable`，或 `ProvenAbsent` 但通道自身不合格）→
+///   `injectable:false` + `reasonCode = codex_send_route_changed` +
+///   `presentation = "thread_ineligible"`，**绝不**给 `ipc_compat`
+///   （那等于伪造 D24 豁免）。
+#[cfg(windows)]
+fn d24_send_info_route_view(
+    st: &RemoteState,
+    session: &crate::session::Session,
+    params: &HashMap<String, String>,
+) -> Option<serde_json::Value> {
+    // 只处理**显式请求原生队列**的 GET（与 POST `codexRoute` 同名同值）。
+    if params.get("codexRoute").map(String::as_str) != Some("desktop_native_queue") {
+        return None;
+    }
+    let assembly = native_sender_assembly();
+    if assembly == NativeSenderAssembly::Available {
+        // 候选开启：既有 NQ 分支负责申报（不在此抢占）。
+        return None;
+    }
+    let action_id = params
+        .get("action_id")
+        .or_else(|| params.get("actionId"))
+        .map(String::as_str);
+    let action_ticket = params
+        .get("action_ticket")
+        .or_else(|| params.get("actionTicket"))
+        .map(String::as_str);
+    // (a) 只有正向未装配才有资格进入豁免判定；`Unavailable` 直接按 D23 拒绝。
+    let proven_absent = assembly == NativeSenderAssembly::ProvenAbsent;
+    // **同一次快照**既用于资格判定、也用于 UI 投影。
+    //
+    // 分两次读会有一个真实问题：两次 `with` 之间设置可能被用户改动，导致
+    // 「按开判资格、按关投影」这类自相矛盾的响应。这里一次取回，判据与投影
+    // 必然同源。
+    //
+    // 兼容偏好必须**显式开启**：这是计划 §2 的必要条件（「原生明确关闭，或可信
+    // 上下文中已正向确认本构建未装配原生发送能力；**IPC 兼容显式开启**」三条
+    // 同时成立才可选 `desktop_ipc`）。缺省或显式关闭都不成立；读取不可证
+    // （SQL 失败）同样不成立——fail-closed，不能把读失败当成用户同意。
+    let settings_snapshot = st
+        .store
+        .with(crate::remote::read_windows_codex_text_settings_conn)
+        .ok();
+    let compat_explicitly_on = settings_snapshot
+        .as_ref()
+        .map(|prefs| prefs.ipc_text_compat.explicit == Some(true))
+        .unwrap_or(false);
+    let refused = !proven_absent
+        || !compat_explicitly_on
+        || d24_send_info_refusal(st, session, action_id, action_ticket);
+    // 两个偏好是**信息性投影**（供 UI 呈现）；偏好读取不可证时只给
+    // settingsUnavailable，不伪造缺省。用**同一份** `settings_snapshot`，
+    // 保证判据与投影不会因两次读之间设置变化而自相矛盾。
+    let mut text = serde_json::json!({});
+    match settings_snapshot {
+        Some(prefs) => {
+            text["preferences"] = serde_json::json!({
+                "nativeThread": {
+                    "effective": prefs.native_thread.effective,
+                    "explicit": prefs.native_thread.explicit,
+                },
+                "ipcTextCompat": {
+                    "effective": prefs.ipc_text_compat.effective,
+                    "explicit": prefs.ipc_text_compat.explicit,
+                },
+            });
+        }
+        None => text["settingsUnavailable"] = serde_json::json!(true),
+    }
+    // 环境只描述运行装配（编译事实 + 单点装配判据），不描述本次资格。
+    // `ProvenAbsent` 只有在「专用 scope 编入、native-dev 未编入」的核准
+    // scoped-without-native 形态才成立，因此该形态优先报 `scoped_without_native`；
+    // 其余按编译事实：scope 编入 = `scoped_native`，未编入 = `inactive`。
+    if proven_absent {
+        text["environment"] = serde_json::json!("scoped_without_native");
+    } else if crate::remote::WINDOWS_CODEX_DEV_SCOPE_COMPILED {
+        text["environment"] = serde_json::json!("scoped_native");
+    } else {
+        text["environment"] = serde_json::json!("inactive");
+    }
+    if refused {
+        text["presentation"] = serde_json::json!("thread_ineligible");
+        text["reasonCode"] = serde_json::json!("codex_send_route_changed");
+        return Some(serde_json::json!({
+            "injectable": false,
+            "route": "desktop_native_queue",
+            "reasonCode": "codex_send_route_changed",
+            "textOnly": true,
+            "codexWindowsText": text,
+        }));
+    }
+    text["presentation"] = serde_json::json!("ipc_compat");
+    text["reasonCode"] = serde_json::Value::Null;
+    Some(serde_json::json!({
+        "injectable": true,
+        "route": "desktop_ipc",
+        "channels": ["desktop_ipc"],
+        "visibility": "realtime",
+        "textOnly": true,
+        "actionId": crate::services::codex_desktop_ipc::types::new_uuid(),
+        // **不是授权凭据**：Legacy IPC 没有票据账本（设计 §3.3「Legacy IPC 不新增票」），
+        // POST 的 IPC 路也不校验本字段。这里下发的是与既有票据同形的一次性不透明串，
+        // 只为满足客户端「actionId+actionTicket 成对透传」的既有契约（`nativeActionTicket`
+        // 要求两者齐全），让 POST 原样带回、不本地造票。绝不写入任何票据表——
+        // 一旦落库就会构成 D24(b) 的「已登记动作事实」，反而使豁免失效。
+        "actionTicket": format!("{}{}", super::random_hex_16(), super::random_hex_16()),
+        "ticketExpiresInMs": crate::remote::NATIVE_QUEUE_TICKET_TTL_MS,
+        "codexWindowsText": text,
+    }))
 }
 
 /// 设备侧公共前置：cookie 提取（防御 403 的判定源）+ 花名查询（查无回落 unknown）。
@@ -3105,6 +4511,30 @@ pub(crate) fn find_session_sync(
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)
+}
+
+// 文件预览与暂存都不从同 ID 的多个候选中选首卡。
+pub(super) fn unique_file_session(
+    sessions: impl IntoIterator<Item = crate::session::Session>,
+    session_id: &str,
+    instance: Option<&str>,
+) -> Result<Option<crate::session::Session>, ()> {
+    let mut matches = sessions.into_iter().filter(|session| {
+        session.id == session_id
+            && match instance {
+                None => true,
+                Some(id) => {
+                    session.agent_type == crate::session::AgentType::Dsh
+                        && session.dsh_instance_id.as_deref() == Some(id)
+                }
+            }
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        Err(())
+    } else {
+        Ok(first)
+    }
 }
 
 #[cfg(windows)]
@@ -3497,6 +4927,171 @@ fn headless_blocked(
 /// 同一判据；将来翻转协议臂时改本函数（或其调用点）即全端点同步。
 /// **GET 类端点不受门**（`session_mode` / `session_mode_menu_read` /
 /// `session_question` 读侧照常）；**CLI 形态零变化**。
+/// 该会话是否应走 AX 直写通道。
+///
+/// # 判据刻意保守
+///
+/// 静态候选条件，不采样 AX，不替代发送时对进程和线程的现场核证。
+#[cfg(target_os = "macos")]
+fn codex_ax_candidate(session: &crate::session::Session) -> bool {
+    std::env::var("TUVIS_CODEX_AX_SEND").as_deref() == Ok("1")
+        && codex_app_form(session)
+        && !session.id.trim().is_empty()
+        && session.pid != 0
+}
+
+/// 新动作选择 AX 的唯一入口。已知 IPC 门拒绝不能转化成 AX 写入资格。
+#[cfg(target_os = "macos")]
+async fn codex_ax_for_new_send(st: &RemoteState, session: &crate::session::Session) -> bool {
+    use crate::services::codex_desktop_ipc::capability::{CodexOperation, EvidenceSource};
+
+    if !codex_ax_candidate(session) {
+        return false;
+    }
+    let Some(key) = super::codex_ipc::resolve_session_thread(st, session) else {
+        return false;
+    };
+    let store = st.codex_control.router.store();
+    let Ok(queue_pause) = store.queue_pause(&key) else {
+        return false;
+    };
+    if queue_pause.is_some() && store.has_queued_for_thread(&key).unwrap_or(true) {
+        return false;
+    }
+
+    let ipc = st
+        .codex_control
+        .adapter
+        .projection_for_admission(&key)
+        .await;
+    if !ipc.pending.is_empty() || ipc.runtime_status == "active" {
+        return false;
+    }
+    if ipc.stale {
+        return true; // 当前没有活 IPC 投影；AX 仍须现场核证。
+    }
+    if ipc.runtime_status != "idle" {
+        return false;
+    }
+    let verified_ipc_send = ipc
+        .effective_operations
+        .operations
+        .get(&CodexOperation::Send)
+        .is_some_and(|status| status.allowed && status.evidence != EvidenceSource::None);
+    !verified_ipc_send
+}
+
+/// macOS Codex App 新动作的三优先级选路结论（与 Windows 既有顺序独立）。
+///
+/// 1. `DesktopIpc`：活连接且 `effective_operations.send` 已证（静态门通过 + `!stale`）；
+/// 2. `DesktopNativeQueue`（主路径）：`ordinary_dev_native_send::assembled()` 为真时，
+///    即使评估拒绝/缺证据也**零自动退回 `desktop_ax`**；
+/// 3. `DesktopAx`（应急后备，默认关闭）：仅在 `TUVIS_CODEX_AX_SEND=1` 且
+///    `(!ordinary_assembled || codexRoute == "desktop_ax")` 时允许，与原生队列严格互斥。
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosCodexNewRoute {
+    DesktopIpc,
+    DesktopNativeQueue,
+    DesktopAx,
+    LegacyIpcFallback,
+}
+
+#[cfg(target_os = "macos")]
+fn choose_macos_codex_new_route(
+    ipc_verified_ready: bool,
+    ordinary_assembled: bool,
+    ax_candidate_enabled: bool,
+    explicit_route: Option<&str>,
+) -> MacosCodexNewRoute {
+    // 显式请求 `desktop_native_queue`：始终走原生队列（零自动退回 `desktop_ax`）。
+    if explicit_route == Some("desktop_native_queue") {
+        return MacosCodexNewRoute::DesktopNativeQueue;
+    }
+    // 优先级 1：已证活连接的 `desktop_ipc` 始终优先（与 `codex_ax_for_new_send` 同口径）。
+    if ipc_verified_ready {
+        return MacosCodexNewRoute::DesktopIpc;
+    }
+    // 显式请求 `desktop_ax`：只有在 IPC 未证可用且应急开关打开时允许（与原生队列严格互斥）。
+    if explicit_route == Some("desktop_ax") {
+        if ax_candidate_enabled {
+            return MacosCodexNewRoute::DesktopAx;
+        }
+        return if ordinary_assembled {
+            MacosCodexNewRoute::DesktopNativeQueue
+        } else {
+            MacosCodexNewRoute::LegacyIpcFallback
+        };
+    }
+    // 显式请求 `desktop_ipc` 时不暗中改道到原生队列或 AX。
+    if explicit_route == Some("desktop_ipc") {
+        return MacosCodexNewRoute::LegacyIpcFallback;
+    }
+    // 优先级 2（主路径）：已装配普通 dev 原生队列时直接走原生队列（拒绝也不退 AX）。
+    if ordinary_assembled {
+        return MacosCodexNewRoute::DesktopNativeQueue;
+    }
+    // 优先级 3（应急后备，默认关闭）：仅在 `TUVIS_CODEX_AX_SEND=1` 且未装配原生队列时启用。
+    if ax_candidate_enabled {
+        return MacosCodexNewRoute::DesktopAx;
+    }
+    MacosCodexNewRoute::LegacyIpcFallback
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_ipc_verified_ready(st: &RemoteState, session: &crate::session::Session) -> bool {
+    use crate::services::codex_desktop_ipc::capability::{CodexOperation, EvidenceSource};
+    if !codex_app_form(session) {
+        return false;
+    }
+    if st.codex_control.send_gate_static().is_err() {
+        return false;
+    }
+    let Some(key) = super::codex_ipc::resolve_session_thread(st, session) else {
+        return false;
+    };
+    let ipc = st
+        .codex_control
+        .adapter
+        .projection_for_admission(&key)
+        .await;
+    if ipc.stale {
+        return false;
+    }
+    ipc.effective_operations
+        .operations
+        .get(&CodexOperation::Send)
+        .is_some_and(|status| status.allowed && status.evidence != EvidenceSource::None)
+}
+
+#[cfg(all(
+    target_os = "macos",
+    debug_assertions,
+    any(
+        feature = "codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        test
+    )
+))]
+fn macos_ordinary_assembled() -> bool {
+    super::ordinary_dev_native_send::assembled()
+}
+
+#[cfg(all(
+    target_os = "macos",
+    not(all(
+        debug_assertions,
+        any(
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))
+))]
+fn macos_ordinary_assembled() -> bool {
+    false
+}
+
 fn codex_app_form(session: &crate::session::Session) -> bool {
     session.agent_type.tool_id() == "codex"
         && matches!(session.form, crate::session::ProcessForm::App)
@@ -3524,6 +5119,7 @@ fn app_form_pending_response() -> Response {
         StatusCode::CONFLICT,
         serde_json::json!({
             "error": APP_FORM_PENDING_CODE,
+            "reasonCode": APP_FORM_PENDING_CODE,
             "reason": APP_FORM_PENDING_REASON,
         }),
     )
@@ -3776,6 +5372,7 @@ async fn replay_dsh_send_at_entry(
     }
 }
 
+///
 /// `session-send` 直发阻塞任务的结束形态（Task 7a 评审 I-B；复审 Major 4 修订）。
 ///
 /// [`crate::inject::queue::FlushReport`] 只表达「投递内核给出的结论」；
@@ -3826,8 +5423,36 @@ pub async fn session_send(
     let dispatch_generation = super::server::listener_owner_of(listener_owner);
     // 正文原样保留。动作 ID 与实例 ID 在首次查账前规范化，后续复核沿用同一值。
     let sid = req.session_id.trim().to_owned();
+    // Task 1：NQ 生产候选的错线程早拒，早于任何会话读取/补扫；普通实例零影响。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(rt) = super::codex_native_queue_identity::established() {
+        if rt.locator.thread_id != sid {
+            return forbidden_defense();
+        }
+    }
     req.action_id = req.action_id.map(|id| id.trim().to_owned());
     req.instance_id = req.instance_id.map(|id| id.trim().to_owned());
+    // T6 P1-1：`w4Purpose` 是**显式互斥的用途分支**——必须在空 text 校验与任何
+    // 通用入队/派发之前分流。分流权威是 body 的 `w4Purpose.op`（URL query 只是
+    // 手机侧标记，不参与授权）；未知子操作/错类型/附件/越队/非 UIA/非批准目标
+    // 一律拒绝，绝不按普通发送解析。
+    //
+    // 三态（见 `W4PurposeField`）：**只有字段缺席**才允许落普通发送；显式
+    // `null` 是明确的「想走用途分支但形态坏了」——400 拒绝，绝不静默当普通消息
+    // （否则受保护的原稿会以新动作被派发）。
+
     if sid.is_empty()
         || req.text.trim().is_empty()
         || req.text.chars().count() > MAX_SEND_CHARS
@@ -3849,6 +5474,156 @@ pub async fn session_send(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        // 原生队列候选入口围栏（契约 §3.3；本步只分流，零写、零 CLI）。
+        // 双开冲突 → 503（纵深防御；`gate` 已最前置拦截）。
+        if crate::remote::codex_native_queue::dual_candidate_conflict() {
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "error": crate::remote::codex_native_queue::NQ_CANDIDATE_CONFLICT,
+                    "reasonCode": crate::remote::codex_native_queue::NQ_CANDIDATE_CONFLICT,
+                }),
+            );
+        }
+        // 非批准线程 / 带 instanceId → 403；显式路由之外 → 409。
+        if !candidate_scope_allows_session("codex", &sid) || req.instance_id.is_some() {
+            return forbidden_defense();
+        }
+        // 契约 §3.3：候选下 codexRoute 只允许原生队列或既有 IPC；不放 desktop_uia。
+        if !matches!(
+            req.codex_route.as_deref(),
+            Some("desktop_native_queue" | "desktop_ipc")
+        ) {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                "error":"codex_send_route_changed", "reasonCode":"codex_send_route_changed"}),
+            );
+        }
+        // 无论 NQ 还是 IPC：附件/队列标志一律拒绝（纯文本单次直发）。
+        if req.queue_only == Some(true)
+            || req.bypass_paused_queue == Some(true)
+            || req.text.contains("<image path=\"")
+            || req.text.contains("<file path=\"")
+        {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                "error":"codex_send_route_changed", "reasonCode":"codex_send_route_changed"}),
+            );
+        }
+        // NQ 票不得借 desktop_ipc 路由重放。
+        if req.codex_route.as_deref() == Some("desktop_ipc") {
+            let nq_ticket_exists = req.action_id.as_deref().is_some_and(|id| {
+                st.store.with(|c| {
+                    c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_native_queue_ticket WHERE action_id=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(true)
+                })
+            });
+            if req.action_ticket.is_some() || nq_ticket_exists {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                    "error":"codex_send_route_changed", "reasonCode":"codex_send_route_changed"}),
+                );
+            }
+        }
+    }
+    // T2-3（契约 §3.3 步骤 [2]）：同一 `actionId` 的既有原生队列动作在**会话扫描/
+    // 票据检查/写锁之前**做只读重放（0 CLI、0 新动作）——覆盖断流重试、重启后或
+    // 撤权后对已冻结原动作的核对；历史核对只按持久水位推进阶段。没有既有动作才
+    // 进入正常发送链（正常链在写前冻结时会再次按 actionId 幂等复查）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled()
+        && req.codex_route.as_deref() == Some("desktop_native_queue")
+    {
+        if let Some(action_id) = req.action_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(outcome) =
+                crate::remote::codex_native_queue_delivery::replay_existing_native_queue_action(
+                    &st,
+                    &device_id,
+                    &sid,
+                    action_id,
+                    req.action_ticket.as_deref(),
+                    &req.text,
+                    (st.now_source)(),
+                )
+                .await
+            {
+                return crate::remote::codex_native_queue::native_queue_delivery_response(outcome);
+            }
+        }
+        let identity = req
+            .action_id
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .zip(req.action_ticket.as_deref().filter(|v| !v.is_empty()));
+        let valid = if let Some((action_id, token)) = identity {
+            let digest = crate::remote::codex_native_queue::ticket_digest(token);
+            st.store.with(|conn| {
+                crate::database::dao::codex_actions::read_native_queue_ticket_conn(
+                    conn,
+                    &crate::database::dao::codex_actions::NativeQueueTicketIdentity {
+                        action_id,
+                        digest: &digest,
+                        device_id: &device_id,
+                        thread_id: &sid,
+                        host_id: crate::remote::codex_native_queue::HOST_ID,
+                    },
+                )
+            })
+        } else {
+            Ok(None)
+        };
+        match valid {
+            Ok(Some(ticket)) if ticket.disposition.as_deref() != Some("registered") => {},
+            Ok(Some(_)) => {
+                if let Some((action_id, token)) = identity {
+                    if let Some(outcome) = crate::remote::codex_native_queue_delivery::replay_existing_native_queue_action(
+                        &st, &device_id, &sid, action_id, Some(token), &req.text, (st.now_source)(),
+                    ).await {
+                        return crate::remote::codex_native_queue::native_queue_delivery_response(outcome);
+                    }
+                }
+                return crate::remote::codex_native_queue::native_queue_delivery_response(
+                    crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome::TicketInvalid);
+            }
+            Ok(_) => return crate::remote::codex_native_queue::native_queue_delivery_response(
+                crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome::TicketInvalid),
+            Err(_) => return crate::remote::codex_native_queue::native_queue_delivery_response(
+                crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome::StoreUnavailable),
+        }
+    }
     // 这个值不是认证凭据：它只能把客户端预检绑定到本次已认证设备。
     if let Some(scope) = headers.get("x-tuvis-dsh-retry-scope") {
         if scope.as_bytes() != dsh_retry_device_scope(&device_id).as_bytes() {
@@ -3866,6 +5641,7 @@ pub async fn session_send(
     {
         return response;
     }
+
     // ③ 会话查找（spawn_blocking：扫描是重活）+ 路由判定
     let probe_st = st.clone();
     let probe_sid = sid.clone();
@@ -3903,6 +5679,35 @@ pub async fn session_send(
         Ok(Some(session)) => session,
         Err(SessionSendLookupError::ToolMismatch) => return tool_mismatch_response(),
         missing => {
+            #[cfg(all(
+                windows,
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    feature = "windows-codex-native-core",
+                    feature = "windows-codex-ordinary-native-dev",
+                    test
+                )
+            ))]
+            if matches!(missing, Ok(None))
+                && crate::remote::codex_native_queue::candidate_enabled()
+                && req.codex_route.as_deref() == Some("desktop_native_queue")
+            {
+                if let Some(action_id) = req.action_id.as_deref().filter(|id| !id.is_empty()) {
+                    if let Some(outcome) = crate::remote::codex_native_queue_delivery::replay_existing_native_queue_action(
+                        &st, &device_id, &sid, action_id, req.action_ticket.as_deref(),
+                        &req.text, (st.now_source)(),
+                    ).await {
+                        return crate::remote::codex_native_queue::native_queue_delivery_response(outcome);
+                    }
+                }
+                return crate::remote::codex_native_queue::native_queue_delivery_response(
+                    crate::remote::codex_native_queue_delivery::NativeQueueDeliveryOutcome::TicketInvalid,
+                );
+            }
             if let Some(response) =
                 replay_dsh_send_at_entry(&st, &req, &sid, &device_id, &device_name, true).await
             {
@@ -3930,6 +5735,262 @@ pub async fn session_send(
             };
         }
     };
+    // =========================================================================
+    // 普通 Windows dev · 原生文本同票 POST（计划 Task 4 Step 3）
+    // =========================================================================
+    // 位置：D24 门与既有 NQ/IPC/UIA/无头分支**之前**——普通策略一旦装配就是
+    // 该实例的显式通道，不能先被 D24 的 `Unavailable` 判成 409 再补认票。
+    //
+    // 纪律：
+    // * 先认**已登记**的原动作（只读重放，不重派）；未登记才消费内存 offer；
+    // * 同票内核：设备/目标/摘要/启动代际/设置 epoch/到期/纯文本逐项核对，
+    //   失败零派发；
+    // * 不进旧 IPC/无头/UIA 路径，不放行旧包装的 `candidate_enabled()`。
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))]
+    if crate::remote::ordinary_dev_native_send::assembled() {
+        // 显式原生路由：走普通同票内核（唯一合法通道，评估拒绝直接返回，零退回 AX）。
+        if req.codex_route.as_deref() == Some(crate::remote::codex_native_queue::ROUTE) {
+            return super::ordinary_dev_native_send::session_send_ordinary(
+                &st, &device_id, &session, &req,
+            )
+            .await;
+        }
+        // macOS 三优先级选路（与 Windows 既有顺序独立）：
+        // 1. 已证活连接 `desktop_ipc` 优先；
+        // 2. 否则已装配 `desktop_native_queue` 为主路径（拒绝也不自动退回 `desktop_ax`）；
+        // 3. `desktop_ax` 仅在显式 `codexRoute=desktop_ax` 且 `TUVIS_CODEX_AX_SEND=1` 时放行。
+        #[cfg(target_os = "macos")]
+        if codex_app_form(&session)
+            && req.codex_route.is_none()
+            && !macos_ipc_verified_ready(&st, &session).await
+        {
+            use crate::services::codex_desktop_ipc::types::ControlRoute;
+            let recorded_route = match req.action_id.as_deref() {
+                Some(action_id) => match st
+                    .store
+                    .with(|conn| crate::database::dao::codex_actions::get_row(conn, action_id))
+                {
+                    Ok(row) => row.map(|row| row.route),
+                    Err(_) => {
+                        return json_no_store(
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "error": "codex_send_route_changed",
+                                "reasonCode": "codex_send_route_changed",
+                                "draftMayBeKept": true,
+                            }),
+                        );
+                    }
+                },
+                None => None,
+            };
+            // 已登记动作严格留在原路由；新动作或原路由为 NativeQueue 的动作走普通原生队列。
+            if matches!(
+                recorded_route,
+                None | Some(ControlRoute::DesktopNativeQueue)
+            ) {
+                return super::ordinary_dev_native_send::session_send_ordinary(
+                    &st, &device_id, &session, &req,
+                )
+                .await;
+            }
+        }
+        // ---- P0-4：普通实例的原票**不得**换路进旧通道 ----
+        //
+        // 普通 dev 下 `candidate_enabled()` 恒 false，上方 M1 的「NQ 票不得借
+        // desktop_ipc 重放」围栏整段不执行。因此这里补一道**独立围栏**：
+        // * 缺路由（None）但带了 NQ `actionId` / `actionTicket`；
+        // * 路由是旧通道（desktop_ipc / desktop_uia / desktop_ax 等）但带了 NQ 票；
+        // * 该 `actionId` 在**本实例账本**里有原生队列持久事实（含已登记动作）。
+        // 三种都必须在任何旧路由产生副作用之前拒绝。拒绝体与「查不到」同形，
+        // **不泄露**他人动作是否存在。
+        let has_nq_ticket = req.action_ticket.is_some();
+        let route_is_old = req
+            .codex_route
+            .as_deref()
+            .is_some_and(|route| route != crate::remote::codex_native_queue::ROUTE);
+        let has_nq_action_row = req.action_id.as_deref().is_some_and(|action_id| {
+            st.store.with(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_native_queue_ticket WHERE action_id=?1)                      OR EXISTS(SELECT 1 FROM codex_actions WHERE action_id=?1                                AND route='desktop_native_queue')",
+                    [action_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                // 查询失败保守拒绝（不因故障放行到旧通道）。
+                .unwrap_or(true)
+            })
+        });
+        #[cfg(windows)]
+        let block_old_route =
+            has_nq_ticket || has_nq_action_row || (route_is_old && req.action_id.is_some());
+        #[cfg(target_os = "macos")]
+        let block_old_route = {
+            let _ = route_is_old;
+            has_nq_ticket || has_nq_action_row
+        };
+        if block_old_route {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "codex_send_route_changed",
+                    "reasonCode": "codex_send_route_changed",
+                    "draftMayBeKept": true,
+                }),
+            );
+        }
+    }
+    // M2 · 编排层主路径（Task 4）：显式请求原生队列时，先由**统一的策略编排**
+    // 判定。已登记动作走 `VerifyOriginalRoute`（只核原路，绝不重新选路）；
+    // 未登记走 `Offer`（按两个偏好与全部共享门选路）。
+    //
+    // 位置：任何派发/账本写入/CLI 之前，只判一次。
+    // 编排层返回 `None`（不适用：非 Codex App / Legacy 作用域）时落回下方 D24 门。
+    #[cfg(windows)]
+    if req.codex_route.as_deref() == Some("desktop_native_queue") {
+        let action_id = req.action_id.as_deref().map(str::trim).unwrap_or("");
+        let already_registered =
+            !action_id.is_empty() && action_has_persistent_facts(&st, &session.id, action_id);
+        let intent = if already_registered {
+            crate::remote::codex_app_text_route::DispatchIntent::VerifyOriginalRoute(
+                crate::remote::codex_app_text_route::OriginalOffer {
+                    route: crate::remote::codex_app_text_route::TextRoute::NativeQueue,
+                    scope_id: "",
+                    settings_epoch: 0,
+                    host_generation: "",
+                    connection_generation: None,
+                    ipc_thread_key: None,
+                    native_pin: None,
+                },
+            )
+        } else {
+            crate::remote::codex_app_text_route::DispatchIntent::Offer
+        };
+        if let Some(response) =
+            super::codex_app_text_orchestrator::session_send_gate(&st, &device_id, &session, intent)
+        {
+            return response;
+        }
+    }
+    // D24（2026-12-09 用户裁决）· 显式原生队列路由在本进程不可用时的唯一豁免门。
+    //
+    // 位置：任何 IPC/UIA/queue/dsh 派发之前、任何账本写入与 CLI 之前，只判定一次。
+    // * `Available`（候选开启）：交下方既有 NQ 分支，本门不介入；
+    // * `ProvenAbsent`（编译期缺席 / 显式 scoped-without-native 构建）+ 动作未登记
+    //   + `desktop_ipc` 自身合格 → 允许按既有 `desktop_ipc` 派发（D24 唯一豁免）；
+    // * `Unavailable`（候选未建立/运行态未知/故障）或任一条件不满足 → 409
+    //   `codex_send_route_changed` + `draftMayBeKept:true`，绝不换路。
+    if req.codex_route.as_deref() == Some("desktop_native_queue")
+        && native_sender_assembly() != NativeSenderAssembly::Available
+    {
+        let proven_absent = native_sender_assembly() == NativeSenderAssembly::ProvenAbsent;
+        if !proven_absent || !d24_native_absent_fallback_allowed(&st, &session, &req) {
+            return native_queue_route_unavailable_response();
+        }
+        // 豁免成立：把显式原生队列请求按既有已验证 IPC 通道派发（只放开通道选择
+        // 一项；设备/批准/内容/草稿/审计等隔离门全部沿用既有路径）。
+        req.codex_route = Some("desktop_ipc".to_string());
+    }
+    // NQ 家族整族编译谓词 P：未编入时以下两分支不存在于任何 Windows 构建，
+    // `session_send_via_hub` 照旧收到 `None`（普通 dev 的既有行为逐字不变）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled()
+        && req.codex_route.as_deref() == Some("desktop_native_queue")
+    {
+        // T1：入口复核 + 票据/代际/屏障校验；合法票据固定 503 占位。
+        // 零 SQLite 动作写、零 CLI；真实投递（写前冻结 / 单次 CLI / 只读核对）
+        // 在 T2 接通。资格与 GET 共用同一 async 判定。
+        return crate::remote::codex_native_queue::session_send_native_queue(
+            &st,
+            &device_id,
+            &session,
+            &req.text,
+            req.action_id.as_deref(),
+            req.action_ticket.as_deref(),
+            (st.now_source)(),
+        )
+        .await;
+    }
+    // P0-1：NQ 候选下 `desktop_ipc` 必须经候选专用同实例键校验与真实 IPC
+    // 投影准入；只有核准后把 `Some(key)` 传给 hub，绝不让 hub 重新解析成别的线程。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let approved_ipc_key = if crate::remote::codex_native_queue::candidate_enabled()
+        && req.codex_route.as_deref() == Some("desktop_ipc")
+    {
+        let key = match super::codex_ipc::resolve_native_queue_ipc_key(&st, &session) {
+            Ok(key) => key,
+            Err(code) => {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error":code,"reasonCode":code,"route":"desktop_ipc",
+                    }),
+                )
+            }
+        };
+        if !crate::remote::codex_native_queue::nq_ipc_send_admission(&st, &key)
+            .await
+            .verified
+        {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error":"codex_send_route_changed","reasonCode":"codex_send_route_changed",
+                }),
+            );
+        }
+        Some(key)
+    } else {
+        None
+    };
+    // 配套兜底：NQ 家族未编入（含非 Windows）时没有候选专用键，恒 None。
+    #[cfg(not(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    )))]
+    let approved_ipc_key = None;
     // Tool/配对提示先于在线写策略计算：历史 actionId 回放也要能带同一回执形态。
     let tool = session.agent_type.tool_id().to_string();
     let pairing_hint = pairing_ambiguous.contains(&pairing_key(&tool, &session.project_name));
@@ -3966,10 +6027,6 @@ pub async fn session_send(
             serde_json::json!({ "error": ZCODE_OFFICIAL_CONTROL_REQUIRED }),
         );
     }
-    // ④ Codex APP → Desktop IPC control hub：**必须在 H3 门之前交给 hub**——只有
-    //    兼容分支受 H3（A 可用时 H3 关闭不挡 IPC）。判据：codex APP 形态 ∧ thread 可
-    //    解析。hub 分支内自管 actionId 契约 / desktop_ipc/codex_queued 回执 / 兜底交接
-    //    （兜底分支内部再受 H3）。
     // ③.5 任务 8 旧路径防双投屏障：取同会话旧写 read permit（与原生
     //   `select_native_route` 的 write permit 互斥），**持有到本次写入与结果记录
     //   （入队/直发/审计）全部结束**——在飞旧写期间切换路由必须等待，杜绝
@@ -3988,6 +6045,111 @@ pub async fn session_send(
     //    **所有 Codex APP 普通消息一律进统一 router**（spec F7/S5）：未知 build/未跟随/
     //    桌面不可达也先经登记→守卫→派发或排队（离线冻结留队等恢复），不得绕过持久
     //    去重；headless 只服务 headless 归属会话（H3 门见 ④b）。
+    // 通道只在首派前选择。旧动作的账本归属优先于当前连接和开关。
+    #[cfg(target_os = "macos")]
+    let use_ax = if codex_app_form(&session) {
+        use crate::services::codex_desktop_ipc::types::ControlRoute;
+
+        let recorded = req.action_id.as_deref().map(|id| {
+            st.store.with(|conn| {
+                crate::database::dao::codex_actions::get_row(conn, id)
+                    .map(|row| row.map(|row| row.route))
+            })
+        });
+        match recorded.transpose() {
+            Ok(Some(Some(ControlRoute::DesktopAx))) if codex_ax_candidate(&session) => true,
+            Ok(Some(Some(ControlRoute::DesktopAx))) | Err(_) => {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error": "codex_send_route_changed", "reasonCode": "codex_send_route_changed"}),
+                );
+            }
+            Ok(Some(Some(_))) => false,
+            Ok(_) => {
+                let ipc_ready = macos_ipc_verified_ready(&st, &session).await;
+                let decision = choose_macos_codex_new_route(
+                    ipc_ready,
+                    macos_ordinary_assembled(),
+                    codex_ax_candidate(&session),
+                    req.codex_route.as_deref(),
+                );
+                decision == MacosCodexNewRoute::DesktopAx
+                    && codex_ax_for_new_send(&st, &session).await
+            }
+        }
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let use_ax = false;
+
+    let selected_route = if use_ax { "desktop_ax" } else { "desktop_ipc" };
+    if req
+        .codex_route
+        .as_deref()
+        .is_some_and(|shown| !codex_app_form(&session) || shown != selected_route)
+    {
+        let mut body = serde_json::json!({"error":"codex_send_route_changed","reasonCode":"codex_send_route_changed"});
+        if let Some(id) = req.action_id.as_deref() {
+            if let Ok(Some(row)) = st
+                .store
+                .with(|conn| crate::database::dao::codex_actions::get_row(conn, id))
+            {
+                if row.device_id == device_id && row.thread_id == session.id {
+                    body["actionRoute"] = serde_json::json!(
+                        crate::database::dao::codex_actions::route_to_str(row.route)
+                    );
+                }
+            }
+        }
+        return json_no_store(StatusCode::CONFLICT, body);
+    }
+
+    #[cfg(target_os = "macos")]
+    if use_ax {
+        // **`queueOnly` 在 AX 路由下必须拒绝**（复审 Important-6）。
+        //
+        // `queueOnly: true` 的语义是"只入队、不要立即写桌面"。AX 通道没有队列，
+        // 直接填字并按发送键就违背了用户意图。如实拒绝并保留草稿。
+        if req.queue_only == Some(true) || req.bypass_paused_queue == Some(true) {
+            return json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "desktop_ax_not_touched",
+                    "error": "desktop_ax_refused",
+                    "reasonCode": "ax_queue_only_unsupported",
+                    "route": "desktop_ax",
+                    "actionId": req.action_id.as_deref().unwrap_or(""),
+                    "draftMayBeKept": true,
+                }),
+            );
+        }
+        let action_id = req
+            .action_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if action_id.is_empty() {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "bad_request",
+                    "reasonCode": "action_id_required",
+                }),
+            );
+        }
+        return super::codex_ax_send::session_send_via_ax(
+            &st,
+            &session,
+            &device_id,
+            &device_name,
+            &req.text,
+            &action_id,
+        )
+        .await;
+    }
+
     let hub_route = codex_app_form(&session);
     if hub_route {
         let action_id = req
@@ -4009,6 +6171,7 @@ pub async fn session_send(
         return super::codex_ipc::session_send_via_hub(
             &st,
             &session,
+            approved_ipc_key,
             &device_id,
             &device_name,
             &req.text,
@@ -4062,6 +6225,7 @@ pub async fn session_send(
             StatusCode::FORBIDDEN,
             serde_json::json!({
                 "error": "headless_disabled",
+                "reasonCode": "headless_disabled",
                 "reason": crate::remote::HEADLESS_DISABLED_REASON,
             }),
         );
@@ -5186,6 +7350,38 @@ fn visibility_wire(v: &crate::inject::routing::Visibility) -> &'static str {
     }
 }
 
+/// 测试构建的最小能力投影缝（T1d-1，复审 R3-P1-4）：NQ 已证 IPC 交接在测试
+/// `disabled` hub 下以注入的 `install_test_ipc_admission(verified=true)` 代替
+/// hub 静态能力门，仅用于让下游消费核准键的 `queue_pause` / `has_queued_for_thread`
+/// / gate 状态（暂停仍从真实 router store 读取，不伪造 `queuePaused`）。
+///
+/// **生产构建恒 `false`**：真实 `send_gate_static` 照常执行，不绕过任何生产逻辑。
+///
+/// 编译谓词 P：本体引用的 `test_ipc_admission` 缝只在 NQ 家族编入时存在。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        test
+    )
+))]
+fn nq_test_ipc_verified() -> bool {
+    #[cfg(test)]
+    {
+        crate::remote::codex_native_queue::test_ipc_admission().is_some_and(|facts| facts.verified)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Codex APP 会话的 send-info 主体（Desktop IPC 通道；channels/visibility 由路由表
 /// 原样透出，与 session-send 实发口径同源——S2 起 APP 会话唯一的发送通道）。
 fn hub_send_info_body(session: &crate::session::Session) -> serde_json::Value {
@@ -5222,6 +7418,13 @@ fn hub_send_info_body(session: &crate::session::Session) -> serde_json::Value {
 pub(crate) const NATIVE_PENDING_REASON_ZH: &str =
     "桌面有待处理的审批或提问，请先在桌面处理，或打断当前回合后再发送";
 
+const CODEX_DESKTOP_STAGING: &str = "codex_desktop_staging";
+
+fn codex_staging_directory(project_path: &str) -> bool {
+    let path = std::path::Path::new(project_path);
+    path.is_absolute() && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 /// GET /m/api/v1/session-send-info?session_id=（W4 输入区可用性矩阵）：
 /// 会话不在快照 → 404 no_session；路由判定 → 200 {injectable, channels, visibility}
 /// 或 {injectable:false, reasonCode, reason}。快照是同步阻塞扫描，spawn_blocking 包裹。
@@ -5230,6 +7433,45 @@ pub async fn session_send_info(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    /// 普通 Windows dev 接管入口是否编入本构建。
+    #[allow(dead_code)]
+    const ORDINARY_ENTRY_COMPILED: bool = cfg!(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            test
+        )
+    ));
+    // 快照内 `session_id` 是否恰好对应一条 Codex **App** 会话（同 ID 多条 /
+    // App+CLI 混排 / 仅 CLI ⇒ 不是）。
+    let unique_codex_app_in = |sessions: &[crate::session::Session], wanted: &str| {
+        let mut matches = sessions.iter().filter(|candidate| {
+            candidate.id == wanted && candidate.agent_type.tool_id() == "codex"
+        });
+        match (matches.next(), matches.next()) {
+            (Some(first), None) => first.form == crate::session::ProcessForm::App,
+            _ => false,
+        }
+    };
+    // 双开误配纵深：会话扫描之前统一 503（gate 已最前置拦截）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(response) = nq_candidate_conflict_response() {
+        return response;
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -5237,6 +7479,32 @@ pub async fn session_send_info(
     else {
         return bad_request();
     };
+    // Task 1：NQ 生产候选的错线程在**任何读取/补扫之前**直接拒绝（403），
+    // 绝不先跑通用扫描再把结果过滤成 A（那样 B 正文已经被打开）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if let Some(rt) = super::codex_native_queue_identity::established() {
+        if rt.locator.thread_id != sid {
+            return json_no_store(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": crate::remote::codex_native_queue::NQ_THREAD_NOT_APPROVED,
+                    "reasonCode": crate::remote::codex_native_queue::NQ_THREAD_NOT_APPROVED,
+                }),
+            );
+        }
+    }
     // R05（复审 P2）：send-info 按实例限定定位（缺 instanceId 且快照唯一 → 兼容；
     // 多义 → 归属不明拒绝）。
     let instance = params
@@ -5323,17 +7591,48 @@ pub async fn session_send_info(
     };
     let probe_st = st.clone();
     let probe_agent_type = agent_type.clone();
-    let session = match tokio::task::spawn_blocking(move || {
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))]
+    let ordinary_qualify = super::ordinary_dev_native_send::assembled();
+    #[cfg(not(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    )))]
+    let ordinary_qualify = false;
+    let qualify_sid = sid.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let sessions = (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached)
+            .data
+            .sessions;
+        let unique_codex_app = ordinary_qualify && unique_codex_app_in(&sessions, &qualify_sid);
         find_request_session_for_send(
             &probe_st,
             &probe_sid,
             instance.as_deref(),
             probe_agent_type.as_deref(),
         )
+        .map(|found| (found, unique_codex_app))
     })
-    .await
-    {
-        Ok(Ok(v)) => v,
+    .await;
+    #[allow(unused_variables)]
+    let (session, unique_codex_app) = match resolved {
+        Ok(Ok((found, unique))) => (found, unique),
         Ok(Err(SessionSendLookupError::ToolMismatch)) => return tool_mismatch_response(),
         Ok(Err(SessionSendLookupError::Ambiguous | SessionSendLookupError::Failed)) => {
             return json_no_store(
@@ -5358,6 +7657,304 @@ pub async fn session_send_info(
             json_no_store(StatusCode::NOT_FOUND, view)
         };
     };
+    // =========================================================================
+    // macOS 三优先级选路（GET /session-send-info，与 Windows 既有顺序独立）
+    // 1. 已证活连接 `desktop_ipc` 优先；
+    // 2. `desktop_native_queue` 主路径：评估失败/缺证据直接诚实拒绝，零自动退回 `desktop_ax`；
+    // 3. `desktop_ax` 应急后备（默认关闭）：仅 `TUVIS_CODEX_AX_SEND=1` 且
+    //    `(!ordinary_assembled || codexRoute == "desktop_ax")` 时允许。
+    // =========================================================================
+    #[cfg(all(
+        target_os = "macos",
+        debug_assertions,
+        any(
+            feature = "codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            test
+        )
+    ))]
+    if codex_app_form(&session) {
+        let explicit_route = params.get("codexRoute").map(String::as_str);
+        let ordinary_assembled = super::ordinary_dev_native_send::assembled();
+        if ordinary_assembled && explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
+            let Some(device) = super::gate::extract_device(&headers) else {
+                return json_no_store(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({
+                        "error": "unauthorized",
+                        "reasonCode": "unauthorized",
+                    }),
+                );
+            };
+            if !unique_codex_app || params.contains_key("instanceId") {
+                return with_scope(
+                    StatusCode::OK,
+                    super::ordinary_dev_native_send::refused_with(
+                        &device,
+                        "codex_send_route_changed",
+                        st.store
+                            .with(super::read_windows_codex_text_settings_conn)
+                            .ok()
+                            .as_ref(),
+                        None,
+                    ),
+                );
+            }
+            return match super::ordinary_dev_native_send::send_info_ordinary(&st, &device, &session)
+                .await
+            {
+                Some((status, view)) => with_scope(status, view),
+                None => json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "codex_windows_native_not_assembled",
+                        "reasonCode": "codex_windows_native_not_assembled",
+                    }),
+                ),
+            };
+        }
+        if explicit_route.is_none() && ordinary_assembled {
+            let ipc_ready = macos_ipc_verified_ready(&st, &session).await;
+            let decision =
+                choose_macos_codex_new_route(ipc_ready, true, codex_ax_candidate(&session), None);
+            if decision == MacosCodexNewRoute::DesktopNativeQueue {
+                if let Some(device) = super::gate::extract_device(&headers) {
+                    if unique_codex_app && !params.contains_key("instanceId") {
+                        return match super::ordinary_dev_native_send::send_info_ordinary(
+                            &st, &device, &session,
+                        )
+                        .await
+                        {
+                            Some((status, view)) => with_scope(status, view),
+                            None => json_no_store(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                serde_json::json!({
+                                    "error": "codex_windows_native_not_assembled",
+                                    "reasonCode": "codex_windows_native_not_assembled",
+                                }),
+                            ),
+                        };
+                    }
+                    return with_scope(
+                        StatusCode::OK,
+                        super::ordinary_dev_native_send::refused_with(
+                            &device,
+                            "codex_send_route_changed",
+                            st.store
+                                .with(super::read_windows_codex_text_settings_conn)
+                                .ok()
+                                .as_ref(),
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    // M2 · 编排层主路径（Task 4）：显式请求原生队列时，先由**统一的策略编排**
+    // 判定（消费 `remote.codex_windows_native_thread` 与
+    // `remote.codex_windows_ipc_text_compat` 两个偏好 + 全部共享门），再把结论
+    // 投影成既有响应形状。编排层未覆盖的窄路径才落回下方旧 D24 申报体。
+    //
+    // 位置纪律：会话解析之后、NQ 分支与任何签票/派发之前；只读、零写、零 CLI。
+    //
+    // 2026-12-10（计划 Task 4）：普通 Windows dev 的资格**不要求客户端预选路由**
+    // （手机默认只传 session_id）。因此在显式 `codexRoute` 分支之前插入普通策略
+    // 分支：只在该实例已装配普通运行许可时生效，且只有真票与 offer 都建立才
+    // 报告 `native_ready`（不先亮灯再补认票）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "windows-codex-native-core",
+            test
+        )
+    ))]
+    if !params.contains_key("codexRoute") {
+        if let Some(device) = super::gate::extract_device(&headers) {
+            // P1-1（Task 4 Step 4）：**无路由资格只在普通运行态且服务端唯一
+            // Codex App 上执行**。非目标（其它工具 / CLI / 形态歧义）**原样
+            // 通过原策略**，绝不因普通运行态已装配而改变它们的业务响应。
+            //
+            // 判据用**同一快照**先识别冲突再取卡：同 ID 出现多条 Codex 会话
+            // （双 App / App+CLI 混排）⇒ 归属不明，本入口不接管。
+            // `unique_codex_app` 由会话解析的同一阻塞闭包、同一快照给出（见上）。
+            // 同一快照内确认冲突时，通用 `request_session_candidates` 可能已
+            // 取到「第一项」；这里以 `unique_codex_app` 为唯一接管判据。
+            // 普通 App 任何 `instanceId`（含空串与纯空白）均不获票（Task 4 Step 4）。
+            // 判据是**参数是否存在**，与 POST 的 `is_some()` 拒绝规则一致；
+            // 非空判定会让 `?instanceId=` 仍拿到票，与计划要求冲突。
+            let instance_rejected = params.contains_key("instanceId");
+            // 只在普通运行态已装配时到达（会话解析前已判定；未装配原样走既有策略）。
+            // 入口不做任何同步探测：宿主代际由其内部单趟采集在阻塞池给出。
+            if unique_codex_app && !instance_rejected {
+                if let Some((status, view)) =
+                    super::ordinary_dev_native_send::send_info_ordinary(&st, &device, &session)
+                        .await
+                {
+                    return with_scope(status, view);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if params.get("codexRoute").map(String::as_str) == Some("desktop_native_queue") {
+        // 普通 Windows dev：显式路由请求同样只经普通入口（独立绑定核验 + 真票 +
+        // 内存 offer）。**不得**落入专用编排投影——那会让 `session.id` 自比授权，
+        // 开出第二套票。
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "windows-codex-ordinary-native-dev",
+                feature = "windows-codex-native-core",
+                test
+            )
+        ))]
+        if super::ordinary_dev_native_send::assembled() {
+            let Some(device) = super::gate::extract_device(&headers) else {
+                return json_no_store(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({
+                        "error": "unauthorized",
+                        "reasonCode": "unauthorized",
+                    }),
+                );
+            };
+            // 与无路由入口同一套接管资格：任何 `instanceId`（含空串）与非唯一
+            // App 一律不接管。普通运行态已装配时，显式路由请求**不得**落入专用
+            // 编排投影（那会让 `session.id` 自比授权，开出第二套票）。
+            if !unique_codex_app || params.contains_key("instanceId") {
+                return with_scope(
+                    StatusCode::OK,
+                    // 读一次设置用于投影：设置可读时必须下发 `preferences`
+                    //（读不到才省略），否则前端会误报「无法读取发送设置」。
+                    super::ordinary_dev_native_send::refused_with(
+                        &device,
+                        "codex_send_route_changed",
+                        st.store
+                            .with(super::read_windows_codex_text_settings_conn)
+                            .ok()
+                            .as_ref(),
+                        None,
+                    ),
+                );
+            }
+            return match super::ordinary_dev_native_send::send_info_ordinary(&st, &device, &session)
+                .await
+            {
+                Some((status, view)) => with_scope(status, view),
+                None => json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "codex_windows_native_not_assembled",
+                        "reasonCode": "codex_windows_native_not_assembled",
+                    }),
+                ),
+            };
+        }
+        if let Some(device) = super::gate::extract_device(&headers) {
+            if let Some(view) = super::codex_app_text_orchestrator::send_info_projection(
+                &st, &device, &session, "codex",
+            ) {
+                return with_scope(StatusCode::OK, view);
+            }
+        }
+    }
+    // D24（2026-12-09 用户裁决）· GET 侧的**同口径**申报（编排层未覆盖时的兜底）。
+    //
+    // 显式请求 `codexRoute=desktop_native_queue` 但本进程原生发送器不是
+    // `Available` 时：只有 `ProvenAbsent` + 目标通道自身合格才申报可走
+    // `desktop_ipc`（`presentation="ipc_compat"`）；`Unavailable`（reader 失败/
+    // 超时/线程未证/宿主漂移/忙/未决/正式记录不可证/账本失败/CLI 探测失败等）
+    // 与任何未知理由一律 `injectable:false` + `codex_send_route_changed`，绝不给
+    // `ipc_compat`（D24(a) 明确排除）。位置：会话解析之后、NQ 分支与任何签票/
+    // 派发之前，只读、零写、零 CLI。
+    #[cfg(windows)]
+    if let Some(view) = d24_send_info_route_view(&st, &session, &params) {
+        return with_scope(StatusCode::OK, view);
+    }
+    // Windows 原生队列候选：发送资格只由 NQ 分支申报（不签票、不写库、零 CLI）。
+    // 候选关闭 → None，旧路径逐字不变；测试缝已证 IPC 可用 → 交旧路径处理，
+    // 但必须携带 NQ 已核准的同实例键（复审 P1-3：旧分支不得重新解析出别的键）。
+    //
+    // 编译谓词 P：NQ 家族未编入时下游恒不消费交接（普通 Windows/非 Windows 的
+    // send-info 既有行为逐字不变）。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let mut nq_approved_ipc_key = None;
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    let mut nq_ipc_handoff = false;
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope",
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            test
+        )
+    ))]
+    if crate::remote::codex_native_queue::candidate_enabled() {
+        if let Some(device) = super::gate::extract_device(&headers) {
+            match crate::remote::codex_native_queue::send_info_native_queue(
+                &st,
+                &device,
+                &session,
+                (st.now_source)(),
+            )
+            .await
+            {
+                Some(crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::Respond(
+                    status,
+                    view,
+                )) => return with_scope(status, view),
+                Some(
+                    crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::IpcVerified(
+                        Some(key),
+                    ),
+                ) => {
+                    // T1d-1（复审 R3-P1-4）：只有携带已核准键的交接才锁定下游键来源，
+                    // 让 `queue_pause` / `has_queued_for_thread` / 实时 gate 只消费它。
+                    nq_ipc_handoff = true;
+                    nq_approved_ipc_key = Some(key);
+                }
+                Some(
+                    crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::IpcVerified(
+                        None,
+                    ),
+                )
+                | None => {}
+            }
+        }
+    }
     // DSH 会话（T10/P1-1c）：输入区可用性由 dsh_control 装配与写门决定——终端
     // 路由矩阵不适用（DSH 会话今天在终端矩阵里恒 blackbox「写通道另评」）。
     // **能力门申报（复审 M7）**：本分支未消费 capability::evaluate / 契约证据，
@@ -5561,31 +8158,153 @@ pub async fn session_send_info(
     // 「兼容发送开关放行」例外已随旧键退出所有门而移除（S1 拆线遗留的旧键读取点
     // 在此一并修正）。
     if codex_app_form(&session) {
-        if let Err(code) = st.codex_control.send_gate_static() {
-            let (_, reason) = super::codex_ipc::static_gate_refusal(code);
-            return json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "injectable": false,
-                    "reasonCode": code,
-                    "reason": reason,
-                }),
-            );
+        let send_unavailable = |code: &str, reason: &str| {
+            let mut body = serde_json::json!({
+                "injectable": false,
+                "reasonCode": code,
+                "reason": reason,
+                "route": "desktop_ipc",
+            });
+            // 只是已有上传端点的入口提示，不放行任何 Codex 写操作。
+            if cfg!(target_os = "macos")
+                && super::gate::extract_device(&headers).is_some()
+                && codex_staging_directory(&session.project_path)
+            {
+                body["attachmentUploadOnly"] = serde_json::json!(true);
+            }
+            with_scope(StatusCode::OK, body)
+        };
+        // 只读诊断常量：整个响应只读一次编译常量，后续 UIA 能力对象共用。
+        #[cfg(windows)]
+        // 资格与 POST 共用选路；只申报可尝试，不在轮询时采样 AX 或操作桌面。
+        #[cfg(target_os = "macos")]
+        if super::gate::extract_device(&headers).is_some()
+            && choose_macos_codex_new_route(
+                macos_ipc_verified_ready(&st, &session).await,
+                macos_ordinary_assembled(),
+                codex_ax_candidate(&session),
+                params.get("codexRoute").map(String::as_str),
+            ) == MacosCodexNewRoute::DesktopAx
+            && codex_ax_for_new_send(&st, &session).await
+        {
+            // 与 POST 共用尚未解除的跨通道屏障；不误拦已收敛的历史记录。
+            if super::codex_ax_send::ax_send_blocked_by_barrier(
+                st.codex_control.router.store(),
+                &session.id,
+            ) {
+                return with_scope(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "injectable": false,
+                        "reasonCode": "ax_action_unresolved",
+                        "reason": "该会话有未确认的发送动作，请先到 Mac 上核对",
+                        "route": "desktop_ax",
+                    }),
+                );
+            }
+            let mut body = serde_json::json!({
+                "injectable": true,
+                "channels": ["desktop_ax"],
+                "visibility": "after_refresh",
+                // 手机端据此刻意区分通道；未知字段对旧客户端无影响。
+                "route": "desktop_ax",
+            });
+            if cfg!(target_os = "macos")
+                && super::gate::extract_device(&headers).is_some()
+                && codex_staging_directory(&session.project_path)
+            {
+                body["attachmentUploadOnly"] = serde_json::json!(true);
+            }
+            return with_scope(StatusCode::OK, body);
+        }
+
+        // T1d-1（复审 R3-P1-4）：NQ 已核准 IPC 单据的下游消费。
+        //
+        // 生产路径：NQ 交接意味着 `candidate_ipc_send_admission_read_only` 已从
+        // 真实 adapter 投影证明 Send 可用；hub 静态能力门仍是同一事实的兜底，
+        // 照常执行。测试构建：`CodexControlHub::disabled_with_store` 没有生产
+        // 能力证据，这里以注入的 `install_test_ipc_admission(verified=true)` 作为
+        // 最小能力投影缝（**仅测试**），让下游真正消费核准键的暂停/排队/gate
+        // 状态；不伪造任何 `queuePaused`（仍从 router store 现读）。
+        //
+        // 编译谓词 P：NQ 家族未编入时恒 false（无交接消费，静态门照常执行）。
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        ))]
+        let nq_handoff_gate_ok = nq_ipc_handoff && nq_test_ipc_verified();
+        #[cfg(not(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        )))]
+        let nq_handoff_gate_ok = false;
+        if !nq_handoff_gate_ok {
+            if let Err(code) = st.codex_control.send_gate_static() {
+                let (_, reason) = super::codex_ipc::static_gate_refusal(code);
+                return send_unavailable(code, reason);
+            }
         }
         // S2 实时守卫的**展示面**：未处理原生请求在场 → 发送会被入队门拒绝（保留
         // 草稿）——输入区如实置灰并引导「先处理审批，或打断后发送」。状态不可确认
         // （离线/无镜像）不置灰（可排队，写出前门会冻结——与入队门同源）。
-        if let Some(key) = super::codex_ipc::resolve_session_thread(&st, &session) {
+        // GET 只用已核准的相同本机 IPC 键（NQ 已证分支显式透传的键优先，
+        // 复审 P1-3 / T1d-1：该分支**只用**核准键，绝不回退重新解析）。
+        //
+        // 编译谓词 P：NQ 家族未编入时不存在交接，恒走旧键解析（与既有逐字一致）。
+        #[cfg(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        ))]
+        let gate_ipc_key = if nq_ipc_handoff {
+            nq_approved_ipc_key
+        } else {
+            super::codex_ipc::resolve_session_thread(&st, &session)
+        };
+        #[cfg(not(all(
+            windows,
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                feature = "windows-codex-native-core",
+                feature = "windows-codex-ordinary-native-dev",
+                test
+            )
+        )))]
+        let gate_ipc_key = super::codex_ipc::resolve_session_thread(&st, &session);
+        if let Some(key) = gate_ipc_key {
             let (determinable, _busy, pending) = st.codex_control.adapter.send_gate_snapshot(&key);
             if determinable && pending {
-                return json_no_store(
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "injectable": false,
-                        "reasonCode": NATIVE_PENDING_REASON,
-                        "reason": NATIVE_PENDING_REASON_ZH,
-                    }),
-                );
+                return send_unavailable(NATIVE_PENDING_REASON, NATIVE_PENDING_REASON_ZH);
             }
             // C02：不在读取路径删除持久暂停（并发新 token/在途 owner 无法由
             // 时间证明已结束）。这里只做**显示口径**：线程无旧队列可保护时，
@@ -5610,7 +8329,8 @@ pub async fn session_send_info(
             if queue_paused && has_older_queue {
                 let mut body = hub_send_info_body(&session);
                 body["queuePaused"] = serde_json::json!(true);
-                return json_no_store(StatusCode::OK, body);
+                body["route"] = serde_json::json!("desktop_ipc");
+                return with_scope(StatusCode::OK, body);
             }
         }
     }
@@ -5680,6 +8400,28 @@ pub async fn session_send_info(
             }
         }
     };
+    if hub_route {
+        body["route"] = serde_json::json!("desktop_ipc");
+    }
+    if codex_app_form(&session) {
+        let target_busy_or_pending = matches!(
+            session.status,
+            crate::session::SessionStatus::Processing
+                | crate::session::SessionStatus::Thinking
+                | crate::session::SessionStatus::Compacting
+                | crate::session::SessionStatus::Waiting
+        );
+        let stop_escape = if hub_route {
+            crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+        } else {
+            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+                session.pid as i32,
+                session.title.as_deref(),
+                target_busy_or_pending,
+            )
+        };
+        body["stopEscape"] = serde_json::json!(stop_escape);
+    }
     // 任务 8 / 评审 Blocker 1：路由提示有两种形态，前端据此决定「是否先挂原生面板」——
     //
     // * **已归原生**（`interactionRoute=opencode_native` + `interactionRouteReason`）：
@@ -5739,12 +8481,21 @@ pub async fn session_send_info(
             }
         }
     }
-    json_no_store(StatusCode::OK, body)
+    with_scope(StatusCode::OK, body)
 }
 
 /// GET /m/api/v1/session-queue?session_id=（W4 排队视图）：该会话全部待发消息
 /// FIFO（position = 1 起的队位；content 已是入队时 compose 完成的最终注入文本）。
 /// 轻量 SQLite 查询（pending_for_session），无需 spawn_blocking（host handler 同口径）。
+fn is_ambiguous_tool_session(sessions: &[crate::session::Session], sid: &str, agent: &str) -> bool {
+    sessions
+        .iter()
+        .filter(|s| s.id == sid && s.agent_type.tool_id() == agent)
+        .take(2)
+        .count()
+        > 1
+}
+
 ///
 /// **行状态四态（`state` 字段）**：
 /// - `pending`：可自动派发；
@@ -5827,6 +8578,7 @@ pub async fn session_queue(
             serde_json::json!({"items":[],"hostId":host_id_from_payload(&(st.host_source)())}),
         );
     }
+    let ambiguous = is_ambiguous_tool_session(&(st.session_source)().sessions, &sid, &tool);
     let items = st.store.with(|c| {
         crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
     });
@@ -5874,6 +8626,8 @@ pub async fn session_queue(
                 "content": it.content,
                 "enqueuedAt": it.enqueued_at,
                 "position": i + 1,
+                "agentType": it.agent_type,
+                "editable": !ambiguous,
                 "state": state,
             });
             if let Some(reason) = reason {
@@ -6238,6 +8992,12 @@ pub async fn session_queue_retract(
     let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
         return failed_body("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
     };
+    if is_ambiguous_tool_session(&(st.session_source)().sessions, &sid, &tool) {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "ambiguous_session" }),
+        );
+    }
     // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验。
     // **C04 / C-6**：归属按 (session_id, agent_type, item_id) 复合键——行属于别的
     // 工具时与「不存在」同口径（404），绝不删别人的队列项。
@@ -6440,6 +9200,7 @@ pub async fn session_attachment(
     {
         return tool_mismatch_response();
     }
+    #[allow(unused_variables)]
     let binding = headers
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
@@ -6457,18 +9218,47 @@ pub async fn session_attachment(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+
     use crate::services::dsh_control::production::UploadAdmission;
     let admission = UploadAdmission::capture(params.get("instanceId").map(String::as_str));
-    // ② 容量上限（H07 D1 收口）：限长读取——超过上限的请求体在**读取过程**中
-    // 即被拒绝（内存占用有界），响应契约 JSON 错误体；恰好等于上限的边界
-    // （to_bytes 允许 ≤limit）与超限（>limit 才 Err）同旧 `body.len() > MAX`
-    // 口径逐字节一致。逐窗对象签发是**单文件**语义（20 MiB/消息、10 文件由发送端
-    // 校验），上限必须收窄到 5 MiB；旧路径维持 20 MiB 通用上限。参数校验（①）仍先行。
+    // ② 路由与平台边界**先于任何请求体缓冲**（Task 5）：非 macOS 的暂存路由、
+    // 非法路由、绑定头错配在读取前即拒绝，不消耗缓冲、不触暂存文件。
+    let requested_route = params
+        .get("interaction_route")
+        .map(String::as_str)
+        .unwrap_or("legacy");
+    #[allow(unused_variables)]
+    let binding = headers
+        .get("x-opencode-expected-binding")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+    let codex_staging = requested_route == CODEX_DESKTOP_STAGING;
+    if !matches!(
+        requested_route,
+        "legacy" | "opencode_native" | CODEX_DESKTOP_STAGING
+    ) || (codex_staging && (!cfg!(target_os = "macos") || params.contains_key("instanceId")))
+        || (requested_route != "opencode_native" && binding.is_some())
+        || (requested_route == "opencode_native"
+            && (binding.is_none() || params.contains_key("instanceId")))
+    {
+        return bad_request();
+    }
+    // ③ 容量上限（H07 D1 收口）：限长读取——超过上限的请求体在**读取过程**中即
+    // 被拒绝（内存占用有界）。
     let native_window_identity = if requested_route == "opencode_native" {
         window_identity.clone()
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let body_limit = if codex_staging {
+        crate::remote::attachments::CODEX_STAGING_MAX_IMAGE_BYTES as usize
+    } else if native_window_identity.is_some() {
+        NATIVE_WINDOW_ATTACHMENT_MAX_BYTES
+    } else {
+        crate::remote::attachments::MAX_ATTACHMENT_BYTES
+    };
+    #[cfg(not(target_os = "macos"))]
     let body_limit = if native_window_identity.is_some() {
         NATIVE_WINDOW_ATTACHMENT_MAX_BYTES
     } else {
@@ -6483,22 +9273,6 @@ pub async fn session_attachment(
             );
         }
     };
-    // 原生路径先恢复已选目标，不能因看板下卡或同 ID 新卡改变目录。
-    if !matches!(requested_route, "legacy" | "opencode_native")
-        || (requested_route == "legacy" && binding.is_some())
-        || (requested_route == "opencode_native"
-            && (binding.is_none() || params.contains_key("instanceId")))
-    {
-        return bad_request();
-    }
-    // 逐窗对象签发**不以旧 SID 路由为前置**：Windows 逐窗路由建立后旧 SID 表可能
-    // 仍无 active 行，`restore_active_target` 会把它误报成归属未证；裸 SID 的普通
-    // 扫描也会漏掉只被逐窗观察看见的 B1 / 新窗会话。会话解析因此与 `/view`
-    // （`resolve_windows_read_context` 逐窗分支）**同源**：按
-    // `(session_id, window_identity)` 从逐窗观察 + 已发布窗口绑定取会话卡，不让
-    // 裸 SID 扫描结果决定 404。窗口/服务代际/路由/绑定仍全部由
-    // `windows_upload_queue_identity` 按已发布逐窗绑定完整核验，失败按原码拒绝，
-    // 绝不降级为 legacy 上传。
     if let Some(window_identity) = native_window_identity {
         let session = match native_window_upload_session(&st, &sid, &window_identity).await {
             Ok(session) => session,
@@ -6555,12 +9329,23 @@ pub async fn session_attachment(
         let probe_sid = sid.clone();
         let probe_instance = params.get("instanceId").cloned();
         let session = match tokio::task::spawn_blocking(move || {
-            find_request_session_for_send(
-                &probe_st,
-                &probe_sid,
-                probe_instance.as_deref(),
-                Some(&expected_tool),
-            )
+            if codex_staging {
+                unique_file_session(
+                    (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached)
+                        .data
+                        .sessions,
+                    &probe_sid,
+                    None,
+                )
+                .map_err(|_| SessionSendLookupError::Ambiguous)
+            } else {
+                find_request_session_for_send(
+                    &probe_st,
+                    &probe_sid,
+                    probe_instance.as_deref(),
+                    Some(&expected_tool),
+                )
+            }
         })
         .await
         {
@@ -6570,6 +9355,14 @@ pub async fn session_attachment(
                 return json_no_store(
                     StatusCode::NOT_FOUND,
                     serde_json::json!({ "error": "no_session" }),
+                );
+            }
+            Ok(Err(SessionSendLookupError::Ambiguous | SessionSendLookupError::Failed))
+                if codex_staging =>
+            {
+                return json_no_store(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": "ambiguous_session" }),
                 );
             }
             Ok(_) => {
@@ -6588,6 +9381,24 @@ pub async fn session_attachment(
         };
         (session, None)
     };
+    #[cfg(target_os = "macos")]
+    if !codex_staging && codex_app_form(&session) && !macos_ordinary_assembled() {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "codex_staging_required" }),
+        );
+    }
+    if codex_staging {
+        if !codex_app_form(&session) {
+            return forbidden_defense();
+        }
+        if !codex_staging_directory(&session.project_path) {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_cwd" }),
+            );
+        }
+    }
     if session.agent_type == crate::session::AgentType::Dsh {
         if sid.contains('/')
             || sid.contains('\\')
@@ -6675,10 +9486,14 @@ pub async fn session_attachment(
         }
     }
     // 原生附件必须写入已核验的精确路径，路径结尾的空格是目录名的一部分。
-    let cwd = fixed_target.as_ref().map_or_else(
-        || session.project_path.trim().to_owned(),
-        |target| target.directory.to_string_lossy().into_owned(),
-    );
+    let cwd = if codex_staging {
+        session.project_path.clone()
+    } else {
+        fixed_target.as_ref().map_or_else(
+            || session.project_path.trim().to_owned(),
+            |target| target.directory.to_string_lossy().into_owned(),
+        )
+    };
     if cwd.is_empty() {
         // 与 resume 的 no_cwd 同源口径（该会话没有项目目录信息）
         return json_no_store(
@@ -6694,6 +9509,25 @@ pub async fn session_attachment(
     }
     let tool = session.agent_type.tool_id().to_string();
     // ⑤ 写盘（spawn_blocking：同步 IO）+ 审计
+    #[cfg(target_os = "macos")]
+    if codex_staging {
+        if body.len() as u64 > super::attachments::CODEX_STAGING_MAX_IMAGE_BYTES {
+            return json_no_store(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "too_large" }),
+            );
+        }
+        let candidate = body.clone();
+        if !tokio::task::spawn_blocking(move || super::attachments::valid_staged_png(&candidate))
+            .await
+            .unwrap_or(false)
+        {
+            return json_no_store(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({ "error": "invalid_png" }),
+            );
+        }
+    }
     let write_cwd = std::path::PathBuf::from(&cwd);
     let write_sid = sid.clone();
     let write_name = raw_name.clone();
@@ -6701,7 +9535,7 @@ pub async fn session_attachment(
     let size = write_body.len();
     let write_state = Arc::clone(&st);
     let written = tokio::task::spawn_blocking(
-        move || -> std::io::Result<Option<(std::path::PathBuf, Option<String>)>> {
+        move || -> std::io::Result<Option<StagedOrProjectAttachment>> {
             let _policy_permit = policy_permit;
             let _route_permit = route_permit;
             #[cfg(test)]
@@ -6715,6 +9549,49 @@ pub async fn session_attachment(
             });
             if !valid {
                 return Ok(None);
+            }
+            #[cfg(target_os = "macos")]
+            if codex_staging {
+                let Some(home) = (write_state.home_source)() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "staging home unavailable",
+                    ));
+                };
+                let meta = match crate::remote::attachments::write_tuvis_staged_attachment(
+                    std::path::Path::new(&home),
+                    &device_id,
+                    &write_sid,
+                    &write_name,
+                    &write_body,
+                    (write_state.now_source)(),
+                ) {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        endpoint_audit(
+                            &write_state,
+                            &device_id,
+                            &device_name,
+                            &tool,
+                            &write_sid,
+                            &write_name,
+                            "attachment",
+                            "failed",
+                        );
+                        return Err(std::io::Error::other(error));
+                    }
+                };
+                endpoint_audit(
+                    &write_state,
+                    &device_id,
+                    &device_name,
+                    &tool,
+                    &write_sid,
+                    &write_name,
+                    "attachment",
+                    "ok",
+                );
+                return Ok(Some(StagedOrProjectAttachment::TuvisStaged(meta)));
             }
             let (path, exclude_warning) =
                 match crate::remote::attachments::write_attachment_with_exclude_warning(
@@ -6748,11 +9625,14 @@ pub async fn session_attachment(
                 &path,
                 size,
             );
-            Ok(Some((path, exclude_warning)))
+            Ok(Some(StagedOrProjectAttachment::ProjectFile(
+                path,
+                exclude_warning,
+            )))
         },
     )
     .await;
-    let (path, exclude_warning) = match written {
+    let outcome = match written {
         Ok(Ok(Some(result))) => result,
         Ok(Ok(None)) => return forbidden_defense(),
         Ok(Err(e)) => {
@@ -6770,7 +9650,155 @@ pub async fn session_attachment(
             );
         }
     };
-    attachment_response(&path, size, exclude_warning)
+    match outcome {
+        #[cfg(target_os = "macos")]
+        StagedOrProjectAttachment::TuvisStaged(meta) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "attachmentId": meta.attachment_id,
+                "fileName": meta.file_name,
+                "size": size,
+            }),
+        ),
+        StagedOrProjectAttachment::ProjectFile(path, exclude_warning) => {
+            attachment_response(&path, size, exclude_warning)
+        }
+    }
+}
+
+enum StagedOrProjectAttachment {
+    #[cfg(target_os = "macos")]
+    TuvisStaged(crate::remote::attachments::StagedAttachmentMeta),
+    ProjectFile(std::path::PathBuf, Option<String>),
+}
+
+/// GET /m/api/v1/session-attachment/preview?session_id=&attachment_id=
+/// P1-UPLOAD：按 `(device_id, session_id, attachment_id)` 核权读取 Tuvis 自管暂存附件，
+/// 不放宽通用 `/file` 端点，也不向手机暴露任何本机路径。
+#[cfg(target_os = "macos")]
+pub async fn session_attachment_preview(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(sid) = params
+        .get("session_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "missing_session_id" }),
+        );
+    };
+    let Some(attachment_id) = params
+        .get("attachment_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "missing_attachment_id" }),
+        );
+    };
+    if !crate::remote::attachments::is_valid_staged_id(&attachment_id) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid_attachment_id" }),
+        );
+    }
+    let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
+        return forbidden_defense();
+    };
+    let read_state = st.clone();
+    let read_sid = sid.clone();
+    let read_id = attachment_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let valid = read_state.store.with(|conn| {
+            crate::remote::pairing::device_valid(
+                conn,
+                &device_id,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        });
+        if !valid {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let session = match unique_file_session(
+            read_state.fresh_session_source().sessions,
+            &read_sid,
+            None,
+        ) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Err(StatusCode::NOT_FOUND),
+            Err(()) => return Err(StatusCode::CONFLICT),
+        };
+        if !codex_app_form(&session) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let Some(home) = (read_state.home_source)() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        match crate::remote::attachments::read_tuvis_staged_attachment(
+            std::path::Path::new(&home),
+            &device_id,
+            &read_sid,
+            &read_id,
+        ) {
+            Ok((bytes, mime, _file_name)) => {
+                let still_valid = read_state.store.with(|conn| {
+                    crate::remote::pairing::device_valid(
+                        conn,
+                        &device_id,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                });
+                if !still_valid {
+                    Err(StatusCode::FORBIDDEN)
+                } else {
+                    Ok(FileReadOutcome::Found(bytes, mime))
+                }
+            }
+            Err(crate::remote::attachments::StagedPreviewError::InvalidId) => {
+                Err(StatusCode::BAD_REQUEST)
+            }
+            Err(crate::remote::attachments::StagedPreviewError::NotFound) => {
+                Err(StatusCode::NOT_FOUND)
+            }
+            Err(crate::remote::attachments::StagedPreviewError::Forbidden) => {
+                Err(StatusCode::FORBIDDEN)
+            }
+            Err(crate::remote::attachments::StagedPreviewError::TooLarge) => Ok(
+                FileReadOutcome::Rejected(crate::remote::files::FileRejectReason::TooLarge),
+            ),
+            Err(crate::remote::attachments::StagedPreviewError::Io) => {
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(file_outcome)) => {
+            file_read_response(file_outcome).unwrap_or_else(|code| code.into_response())
+        }
+        Ok(Err(StatusCode::BAD_REQUEST)) => json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid_attachment_id" }),
+        ),
+        Ok(Err(StatusCode::NOT_FOUND)) => json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not_found" }),
+        ),
+        Ok(Err(StatusCode::CONFLICT)) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "ambiguous_session" }),
+        ),
+        Ok(Err(StatusCode::FORBIDDEN)) => forbidden_defense(),
+        Ok(Err(_)) | Err(_) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "internal" }),
+        ),
+    }
 }
 
 /// 原生逐窗上传的会话解析（与 Windows `/view` 的
@@ -25130,6 +28158,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn file_read_rejects_unknown_session_candidate_does_not_require_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let session = crate::session::Session {
+            id: "s-approved".into(),
+            agent_type: crate::session::AgentType::Codex,
+            project_name: "approved".into(),
+            project_path: root.join("project").to_string_lossy().into_owned(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: crate::session::SessionStatus::Idle,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: "2026-11-26T00:00:00Z".into(),
+            pid: 1,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: crate::session::ProcessForm::App,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+            turn_termination: crate::session::TurnTermination::Unknown,
+        };
+        let sessions = vec![session];
+        assert!(matches!(
+            unique_file_session(sessions.clone(), "s-unknown", None),
+            Ok(None)
+        ));
+        assert!(matches!(
+            unique_file_session(sessions.clone(), "s-approved", Some("wrong-instance")),
+            Ok(None)
+        ));
+        let mut duplicate = sessions.clone();
+        duplicate.push(duplicate[0].clone());
+        assert!(matches!(
+            unique_file_session(duplicate, "s-approved", None),
+            Err(())
+        ));
+    }
+
     /// 三轮 C：一致性闸只对已绑定会话生效；未绑定（无 hub / 桥不知会话）直接放行。
     #[test]
     fn workspace_gate_passes_when_session_unbound() {
@@ -27609,6 +30683,254 @@ fn forbidden_console_redeem() -> Response {
     )
 }
 
+#[cfg(all(test, windows))]
+mod nq_task1_a_only_endpoint_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const THREAD_A: &str = "01a17628-1111-7def-8123-000000000001";
+    const THREAD_B: &str = "01a17628-1111-7def-8123-000000000002";
+    const B_BODY: &str = "NQ-TASK1-B-BODY-SENTINEL";
+    const OTHER_BODY: &str = "NQ-TASK1-OTHER-HISTORY-SENTINEL";
+
+    struct Env {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        root: tempfile::TempDir,
+        old: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("隔离根");
+            std::fs::create_dir(root.path().join(".tuvis")).expect(".tuvis");
+            let keys = [
+                "TUVIS_HOME",
+                crate::remote::codex_native_queue::ENV_SEND,
+                crate::remote::codex_native_queue::ENV_THREAD,
+                "CODEX_HOME",
+            ];
+            let old = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            std::env::set_var("TUVIS_HOME", root.path());
+            std::env::set_var(crate::remote::codex_native_queue::ENV_SEND, "1");
+            std::env::set_var(crate::remote::codex_native_queue::ENV_THREAD, THREAD_A);
+            std::env::remove_var("CODEX_HOME");
+            crate::remote::codex_native_queue_admission_tests::install_test_runtime(
+                root.path().to_path_buf(),
+                root.path(),
+                THREAD_A,
+            );
+            Self {
+                _lock: lock,
+                root,
+                old,
+            }
+        }
+
+        /// 测试态 RemoteState：会话源缝接**生产 NQ 分流 helper**（不是恒 A 替身），
+        /// 并加计数探针证明确实没有在错线程请求里触发读取。
+        fn state(&self, reads: Arc<AtomicUsize>) -> Arc<RemoteState> {
+            let mut st = crate::remote::server::tests::test_state();
+            let state = std::sync::Arc::get_mut(&mut st).expect("测试态独占");
+            let r = reads.clone();
+            state.fresh_session_snapshot = Box::new(move |_| {
+                r.fetch_add(1, Ordering::SeqCst);
+                crate::remote::nq_a_session_source()
+                    .unwrap_or_else(|| crate::session::SessionsResponse {
+                        sessions: Vec::new(),
+                        total_count: 0,
+                        waiting_count: 0,
+                    })
+                    .into()
+            });
+            let r = reads.clone();
+            state.session_source = Box::new(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                crate::remote::nq_a_session_source().unwrap_or_else(|| {
+                    crate::session::SessionsResponse {
+                        sessions: Vec::new(),
+                        total_count: 0,
+                        waiting_count: 0,
+                    }
+                })
+            });
+            st
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            crate::remote::codex_native_queue_identity::install_test_native_queue_runtime(None);
+            for (key, value) in &self.old {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = &self.root;
+        }
+    }
+
+    fn generic_snapshot() -> crate::session::SessionsResponse {
+        crate::session::SessionsResponse {
+            sessions: [
+                (THREAD_B, crate::session::AgentType::Codex),
+                ("other-tool-history", crate::session::AgentType::Claude),
+            ]
+            .into_iter()
+            .map(|(id, agent_type)| crate::session::Session {
+                id: id.to_string(),
+                agent_type,
+                project_name: String::new(),
+                project_path: String::new(),
+                title: None,
+                git_branch: None,
+                github_url: None,
+                status: crate::session::SessionStatus::Idle,
+                last_message: Some(format!("{B_BODY}/{OTHER_BODY}")),
+                last_message_role: None,
+                last_message_subagent_report: false,
+                flap_from_subagent_activity: false,
+                last_activity_at: String::new(),
+                pid: 0,
+                cpu_usage: 0.0,
+                active_subagent_count: 0,
+                form: crate::session::ProcessForm::App,
+                jump_supported: false,
+                unread: false,
+                unread_turned_green_at_ms: None,
+                dsh_instance_id: None,
+                dsh_subagent: None,
+                turn_termination: crate::session::TurnTermination::Unknown,
+            })
+            .collect(),
+            total_count: 2,
+            waiting_count: 0,
+        }
+    }
+
+    fn headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("cookie", "mam_device=nq-task1".parse().unwrap());
+        h
+    }
+
+    #[tokio::test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
+    async fn nq_task1_child_sessions_handler_lists_only_a_and_never_triggers_generic_scan() {
+        let env = Env::new();
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::reset_for_test();
+        crate::adapter::scan_bus::publish_for_test(generic_snapshot);
+        let st = env.state(Arc::new(AtomicUsize::new(0)));
+        let r = sessions(axum::extract::State(st)).await.into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = String::from_utf8(body.to_vec()).unwrap();
+        assert!(json.contains(THREAD_A), "列表必须出现批准线程 A: {json}");
+        assert!(!json.contains(THREAD_B), "B 不得出现在 NQ 列表: {json}");
+        assert!(!json.contains(B_BODY), "B 正文不得被打开: {json}");
+        assert!(!json.contains(OTHER_BODY), "另一工具历史不得被打开: {json}");
+        assert_eq!(crate::adapter::scan_bus::scan_total(), 0);
+        let _ = env;
+    }
+
+    #[tokio::test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
+    async fn nq_task1_child_sse_initial_snapshot_is_a_only_without_generic_scan() {
+        let env = Env::new();
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::reset_for_test();
+        crate::adapter::scan_bus::publish_for_test(generic_snapshot);
+        let st = env.state(Arc::new(AtomicUsize::new(0)));
+        let response = events(axum::extract::State(st), headers())
+            .await
+            .into_response();
+        let mut body = response.into_body();
+        let frame = http_body_util::BodyExt::frame(&mut body)
+            .await
+            .expect("首帧")
+            .expect("帧体");
+        let data = String::from_utf8(frame.into_data().expect("SSE 必须产生数据帧").to_vec())
+            .expect("帧文本");
+        assert!(data.contains(THREAD_A), "SSE 首帧必须含批准线程 A: {data}");
+        assert!(!data.contains(THREAD_B), "SSE 首帧不得含 B: {data}");
+        assert!(!data.contains(B_BODY), "SSE 首帧不得含 B 正文: {data}");
+        assert!(
+            !data.contains(OTHER_BODY),
+            "SSE 首帧不得含另一工具历史: {data}"
+        );
+        assert_eq!(crate::adapter::scan_bus::scan_total(), 0);
+        let _ = env;
+    }
+
+    #[tokio::test]
+    #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
+    async fn nq_task1_child_wrong_thread_is_rejected_before_any_source_read() {
+        let env = Env::new();
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::reset_for_test();
+        crate::adapter::scan_bus::publish_for_test(generic_snapshot);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let st = env.state(reads.clone());
+
+        let params = axum::extract::Query(std::collections::HashMap::from([(
+            "session_id".to_string(),
+            THREAD_B.to_string(),
+        )]));
+        let bad = session_send_info(axum::extract::State(st.clone()), headers(), params)
+            .await
+            .into_response();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "错线程必须在触发读取/补扫之前就被拒绝"
+        );
+
+        let good_params = axum::extract::Query(std::collections::HashMap::from([(
+            "session_id".to_string(),
+            THREAD_A.to_string(),
+        )]));
+        let _ = session_send_info(axum::extract::State(st.clone()), headers(), good_params)
+            .await
+            .into_response();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 1,
+            "批准线程 A 仍须走既有定位链"
+        );
+
+        let req = SessionSendReq {
+            session_id: THREAD_B.to_string(),
+            instance_id: None,
+            text: "x".to_string(),
+            queue_only: None,
+            action_id: None,
+            codex_route: None,
+            action_ticket: None,
+            w4_purpose: W4PurposeField::Absent,
+            bypass_paused_queue: None,
+            agent_type: None,
+            expected_host_id: String::new(),
+        };
+        let bad_send = session_send(axum::extract::State(st), headers(), None, axum::Json(req))
+            .await
+            .into_response();
+        assert_eq!(bad_send.status(), StatusCode::FORBIDDEN);
+        assert_eq!(crate::adapter::scan_bus::scan_total(), 0);
+        let _ = env;
+    }
+}
+
 /// Task 7：Windows 看板快照不得把既有 B2 终端入口一起过滤。
 #[cfg(all(test, windows))]
 mod windows_board_tests {
@@ -27806,7 +31128,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -28265,7 +31587,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -28484,7 +31806,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -29199,7 +32521,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -29343,7 +32665,7 @@ mod windows_board_tests {
             pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::new()),
             global_pin_limiter: std::sync::Mutex::new(crate::remote::pin::PinRateLimiter::global()),
             pin_source: Box::new(|| Some("1234".into())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -29456,5 +32778,93 @@ mod windows_board_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_codex_route_truth_table_tests {
+    use super::{choose_macos_codex_new_route, MacosCodexNewRoute};
+
+    #[test]
+    fn priority_1_ipc_verified_wins_over_native_queue_and_ax() {
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, false, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, false, true, None),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::DesktopIpc
+        );
+    }
+
+    #[test]
+    fn priority_2_native_queue_never_auto_falls_back_to_ax() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, None),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, false, None),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_native_queue")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_native_queue")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+    }
+
+    #[test]
+    fn priority_3_ax_only_when_opt_in_and_un_assembled_or_explicit() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, true, None),
+            MacosCodexNewRoute::DesktopAx
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, false, None),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+        // 显式选择 desktop_ax 且 IPC 未证可用、开关打开：与 desktop_native_queue 严格互斥
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopAx
+        );
+        // IPC 已证可用时，优先级 1 仍胜出（与 codex_ax_for_new_send 同口径）
+        assert_eq!(
+            choose_macos_codex_new_route(true, true, true, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopIpc
+        );
+        // 显式选择 desktop_ax 但开关关闭：不得误入 desktop_ax
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, false, Some("desktop_ax")),
+            MacosCodexNewRoute::DesktopNativeQueue
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, false, Some("desktop_ax")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+    }
+
+    #[test]
+    fn explicit_desktop_ipc_when_unverified_does_not_divert() {
+        assert_eq!(
+            choose_macos_codex_new_route(false, true, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
+        assert_eq!(
+            choose_macos_codex_new_route(false, false, true, Some("desktop_ipc")),
+            MacosCodexNewRoute::LegacyIpcFallback
+        );
     }
 }

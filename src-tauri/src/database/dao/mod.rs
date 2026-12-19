@@ -6,6 +6,25 @@ pub mod board_hidden;
 pub mod codex_actions;
 pub mod codex_interactions;
 pub mod codex_ipc_probe;
+// Windows 官方 Codex App 原生队列的持久事实 DAO：与 `remote::codex_native_queue*`
+// **整族同门控**。该文件引用 `codex_native_queue_delivery` 的阶段枚举与事实结构，
+// 家族未编入时必须一起消失，否则普通 Windows debug/release 会悬空。
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope",
+        feature = "windows-codex-native-core",
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-native-queue-core",
+        feature = "codex-ordinary-native-dev",
+        test
+    )
+))]
+pub mod codex_native_queue;
 pub(crate) mod codex_question_display;
 pub mod extension;
 pub mod heartbeat_seen;

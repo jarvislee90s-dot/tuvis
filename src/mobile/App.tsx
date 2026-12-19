@@ -43,7 +43,7 @@ import {
 } from "./remote-preferences";
 import { applyRemoteTheme } from "./theme";
 import { advancePairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
-import { rememberConfirmedHostId } from "./api";
+import { fetchPairStatus, rememberConfirmedHostId } from "./api";
 import {
   DEFAULT_LAYOUT_THRESHOLDS,
   boardPaneWidthRange,
@@ -191,6 +191,10 @@ function initialTier(): WidthTier {
 //         重新配对成功 → true → Board 重新挂载恢复轮询
 export default function App() {
   const [paired, setPaired] = useState<boolean | null>(null);
+  const [pendingApproval, setPendingApproval] = useState(false);
+  const [boardProbeEnabled, setBoardProbeEnabled] = useState(false);
+  const [probeNetworkError, setProbeNetworkError] = useState(false);
+  const pairStatusSeqRef = useRef(0);
   /** F05：已核实的主机身份（Board 从 /host 载荷上报的 `name|platform`）。
    *  null = 本次配对尚未确认主机 —— 工作区/偏好只允许落在中性的 unconfirmed/pending
    *  scope，绝不恢复本 origin 下任何旧主机的状态。配对失效时清空。 */
@@ -201,9 +205,49 @@ export default function App() {
   const pairedRef = useRef<boolean | null>(null);
   const workspaceOrigin = typeof window === "undefined" ? "server" : window.location.origin;
   // 当前查看的会话（工作区的唯一选中状态）：null = 看板首页（甲）。
+  useEffect(() => {
+    if (paired !== null) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (!alive) return;
+      timer = setTimeout(() => void probe(), 2500);
+    };
+    const probe = async () => {
+      timer = null;
+      try {
+        const status = await fetchPairStatus();
+        if (!alive) return;
+        setProbeNetworkError(false);
+        if (status.state === "paired") {
+          setPendingApproval(!status.approved);
+          pairedRef.current = status.approved;
+          setPaired(status.approved);
+        } else if (status.state === "unpaired") {
+          setPendingApproval(false);
+          pairedRef.current = false;
+          setPaired(false);
+        } else if (status.state === "unsupported") {
+          setBoardProbeEnabled(true);
+        } else {
+          setProbeNetworkError(true);
+          schedule();
+        }
+      } catch {
+        if (!alive) return;
+        setProbeNetworkError(true);
+        schedule();
+      }
+    };
+    void probe();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [paired]);
   // T1 活状态流：进入详情时定格的快照经 handleSessionsChanged 按 (agentType,id)
   // 对齐到 Board 既有轮询数据（SSE 跃迁/快照 + 降级 3s 轮询）——停留详情期间
-  // status 自动更新（红卡/总结横幅自动切换），无需重进页面
+  // status 自动更新（红卡/总结横幅自动切换），无需重进详情
   const [selected, setSelected] = useState<Session | null>(null);
   // B1（重开 TUI 窗口的只读恢复态）：已绑定 windowIdentity 的 opencode 会话在
   // sessions 里找不到活匹配（原窗关闭）时，不再退出详情，而是保留旧 session 对象
@@ -736,33 +780,74 @@ export default function App() {
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => {
+    pairStatusSeqRef.current += 1;
     // F05 修复轮 3：只有从「非配对 / 新配对」进入才开新代际；同一配对内的重复
     // onPaired（Board 重渲染/幂等回调）不得打断在途归档/SSE 收尾。
     if (pairedRef.current !== true) advancePairingEpoch();
     pairedRef.current = true;
     setPaired(true);
   }, []);
-  /** 配对失效（403）：除了回配对页，还必须立即失效旧主机的全部操作上下文。
-   *  远程偏好切到中性 pending scope（不读 origin/A 槽位），并应用该 scope 的主题；
-   *  主机身份清空 → 重新配对后即使 /host 迟来也不会恢复 A 的选中或草稿。
-   *  `epoch`：调用方发起 403 判定时捕获的配对代际；迟到回调（B 已配对）直接忽略。
-   *  **必须显式传入**——App 绝不在回调内现取当前 epoch（那会让旧 403 冒充新配对）。 */
+  const revokePairing = useCallback(() => {
+    pairStatusSeqRef.current += 1;
+    focusPairAfterUnpairRef.current =
+      workspaceShellRef.current?.contains(document.activeElement) === true;
+    advancePairingEpoch();
+    rememberConfirmedHostId(null);
+    pairedRef.current = false;
+    setBoardProbeEnabled(false);
+    setPendingApproval(false);
+    setPaired(false);
+    resetWorkspaceForNewHost();
+    hostIdentityRef.current = null;
+    setHostIdentity(null);
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    applyRemoteTheme();
+  }, [resetWorkspaceForNewHost]);
+  const enterPendingApproval = useCallback(() => {
+    setSelected(null);
+    setHistoryOpen(false);
+    setPendingApproval(true);
+    pairedRef.current = false;
+    setPaired(false);
+  }, []);
+  /** 配对失效（403）：除了回配对页，还必须先用最小 /pair/status 区分
+   *  「待本机批准（保 Cookie 与草稿）」与「真吊销（清空上下文回 PIN）」。
+   *  `epoch`：调用方发起 403 判定时捕获的配对代际；迟到回调（B 已配对）直接忽略。 */
   const handleUnpaired = useCallback(
     (epoch: number) => {
       if (!isPairingEpochCurrent(epoch)) return;
-      focusPairAfterUnpairRef.current =
-        workspaceShellRef.current?.contains(document.activeElement) === true;
-      advancePairingEpoch();
-      rememberConfirmedHostId(null);
-      pairedRef.current = false;
-      setPaired(false);
-      resetWorkspaceForNewHost();
-      hostIdentityRef.current = null;
-      setHostIdentity(null);
-      setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
-      applyRemoteTheme();
+      const seq = ++pairStatusSeqRef.current;
+      void (async () => {
+        try {
+          const status = await Promise.race([
+            fetchPairStatus(),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("pair_status_timeout")), 5000)
+            ),
+          ]);
+          if (!isPairingEpochCurrent(epoch) || pairStatusSeqRef.current !== seq) return;
+          if (status.state === "paired" && !status.approved) {
+            enterPendingApproval();
+            return;
+          }
+          if (status.state === "paired" && status.approved) {
+            setPendingApproval(false);
+            pairedRef.current = true;
+            setPaired(true);
+            return;
+          }
+          if (status.state === "unpaired" || status.state === "unsupported") {
+            revokePairing();
+            return;
+          }
+          enterPendingApproval();
+        } catch {
+          if (!isPairingEpochCurrent(epoch) || pairStatusSeqRef.current !== seq) return;
+          enterPendingApproval();
+        }
+      })();
     },
-    [resetWorkspaceForNewHost]
+    [enterPendingApproval, revokePairing]
   );
   /** Board 的 /host 载荷到达（或身份变化）：切换到「origin + 指纹」的隔离 scope。
    *  null→首个指纹是正常配对确认，不打断正在进行的归档/SSE 收尾；
@@ -1006,8 +1091,8 @@ export default function App() {
     <>
       {/* 工作区外壳（T06）：顶栏 + 六栏网格。Board 与 SessionDetail 都常驻挂载，
           布局切换只改 hidden/宽度——T05 的草稿、滚动锚点与预览目标不随栏位切换销毁。
-          未配对（paired=false）时不渲染；探测中（null）仍隐藏挂载 Board 完成首拍探测。 */}
-      {paired !== false && (
+          未配对（paired=false）时不渲染；探测中（null）在旧后端 unsupported 时才挂载 Board 完成首拍探测。 */}
+      {(paired === true || (paired === null && boardProbeEnabled)) && (
         <div
           ref={workspaceShellRef}
           data-testid="workspace-shell"
@@ -1396,9 +1481,27 @@ export default function App() {
         />
       )}
       {/* M5 P3-b：null（探测中）与 false（未配对）分診——探测期渲染连接指示器，
-          不再出现密码表单（实测走隧道探测有一二十秒延迟，密码页先出像「时滞掉线」） */}
+          不再出现密码表单（实测走隧道探测有一二十秒延迟，密码页先出像「时滞掉线」）。
+          T2 2.1：pendingApproval 时渲染等待页（唯一轮询 /pair/status），批准后
+          同一页面直接进看板；真吊销由 onPairingRevoked 清态回 PIN。 */}
       {paired !== true && (
-        <PairPage onPaired={onPaired} probing={paired === null} titleRef={pairTitleRef} />
+        <PairPage
+          onPaired={() => {
+            setPendingApproval(false);
+            onPaired();
+          }}
+          probing={paired === null}
+          pending={pendingApproval}
+          probeNetworkError={probeNetworkError}
+          onPairingRevoked={revokePairing}
+          onRestoredPaired={() => {
+            pairStatusSeqRef.current += 1;
+            setPendingApproval(false);
+            pairedRef.current = true;
+            setPaired(true);
+          }}
+          titleRef={pairTitleRef}
+        />
       )}
       {/* T3 未信任预检的 toast 承载面：移动端入口此前零 sonner 挂载（toast 会落进
           虚空，UsageExportActions 同款顾虑）——App 根常驻一枚，路由切换不丢 */}
