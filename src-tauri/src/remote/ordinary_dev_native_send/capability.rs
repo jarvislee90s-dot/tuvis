@@ -42,6 +42,23 @@ pub(crate) const OFFICIAL_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 pub(crate) const OFFICIAL_MACOS_BUNDLE_ID: &str = "com.openai.codex";
 pub(crate) const OFFICIAL_MACOS_TEAM_ID: &str = "2DC432GLL2";
 
+/// 当前平台的官方宿主稳定身份（Windows = 包族名；macOS = CFBundleIdentifier）。
+pub(crate) fn is_official_host_family(family: &str) -> bool {
+    #[cfg(windows)]
+    {
+        family == OFFICIAL_PACKAGE_FAMILY
+    }
+    #[cfg(target_os = "macos")]
+    {
+        family == OFFICIAL_MACOS_BUNDLE_ID
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = family;
+        false
+    }
+}
+
 /// 同包 CLI 对象的**文件身份戳**（卷序列号 + 文件索引 + 长度 + 最后写入时间）。
 ///
 /// 由已打开句柄的元数据取得（与 `GetFileInformationByHandle` 同源），只用于
@@ -624,9 +641,12 @@ pub(crate) fn evaluate_one(
                     "probe_unavailable",
                 );
             }
-            // 包族必须**逐字等于**官方身份（任意非空包族不放行）；包全名只需可读
+            // 包族/Bundle ID 必须**逐字等于**当前平台官方身份；包全名只需可读
             // （版本不作授权键），实际安装根与 CLI 归属由下一项判。
-            if host.package_family_name.as_deref() != Some(OFFICIAL_PACKAGE_FAMILY)
+            if !host
+                .package_family_name
+                .as_deref()
+                .is_some_and(is_official_host_family)
                 || host.package_full_name.is_none()
             {
                 return CapabilityConclusion::deny(

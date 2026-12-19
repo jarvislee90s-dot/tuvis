@@ -11,10 +11,12 @@
 //! 本模块只产出 [`ObservedFacts`]；判定一律走 `capability::evaluate_*`。
 
 use crate::remote::ordinary_dev_native_send::capability::{
-    ApprovedCli, ArgvContract, ArgvParam, CliObjectStamp, FormalContract, HostFacts, ObservedFacts,
-    RuntimeFacts, StorageColumn, StorageContract, StorageMigration, StorageTable,
-    CONTRACT_RULE_VERSION, OFFICIAL_PACKAGE_FAMILY,
+    is_official_host_family, ApprovedCli, ArgvContract, ArgvParam, CliObjectStamp, FormalContract,
+    HostFacts, ObservedFacts, RuntimeFacts, StorageColumn, StorageContract, StorageMigration,
+    StorageTable, CONTRACT_RULE_VERSION,
 };
+#[cfg(all(not(test), target_os = "macos"))]
+use crate::remote::ordinary_dev_native_send::capability::OFFICIAL_MACOS_BUNDLE_ID;
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -820,15 +822,18 @@ fn cheap_pass(primitives: &dyn OrdinaryHostPrimitives) -> Result<CheapHost, Chea
     let Some(install_root) = primitives.install_root(&probed.package_full_name) else {
         return Err(CheapRefusal::HostUnproven);
     };
-    // **官方身份先于任何 CLI 执行**：包族必须逐字等于官方包族。
-    if probed.package_family != OFFICIAL_PACKAGE_FAMILY {
+    // **官方身份先于任何 CLI 执行**：包族 / Bundle ID 必须逐字等于当前平台官方身份。
+    if !is_official_host_family(&probed.package_family) {
         return Err(CheapRefusal::FamilyMismatch);
     }
     // 宿主映像必须是包内那份（句柄身份，不是字符串比较）。
-    if !primitives.same_file_identity(
-        &probed.image,
-        &install_root.join("app").join("ChatGPT.exe"),
-    ) {
+    #[cfg(windows)]
+    let expected_exe = install_root.join("app").join("ChatGPT.exe");
+    #[cfg(target_os = "macos")]
+    let Some(expected_exe) = macos_bundle_executable(&install_root) else {
+        return Err(CheapRefusal::HostUnproven);
+    };
+    if !primitives.same_file_identity(&probed.image, &expected_exe) {
         return Err(CheapRefusal::HostUnproven);
     }
     let Some(opened) = primitives.open_cli(&install_root) else {
@@ -947,33 +952,258 @@ fn detached_reapers() -> u64 {
     }
 }
 
+/// 读取 `<bundle>/Contents/Info.plist` 中的 XML `<string>` 键值（禁符号链接）。
+#[cfg(target_os = "macos")]
+fn read_macos_info_plist_value(bundle: &Path, key: &str) -> Option<String> {
+    let contents_dir = bundle.join("Contents");
+    let contents_meta = std::fs::symlink_metadata(&contents_dir).ok()?;
+    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
+        return None;
+    }
+    let plist_path = contents_dir.join("Info.plist");
+    let plist_meta = std::fs::symlink_metadata(&plist_path).ok()?;
+    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&plist_path).ok()?;
+    crate::services::codex_desktop_ipc::transport::unix::plist_value(&text, key)
+}
+
+/// 解析官方 `.app` 包的主可执行文件路径（优先 `Info.plist` 的 `CFBundleExecutable`，
+/// 缺失时仅在 `Contents/MacOS/ChatGPT` 存在且为普通非符号链接文件时兜底；禁止硬编码 `Codex.app` / `ChatGPT.exe`）。
+#[cfg(target_os = "macos")]
+fn macos_bundle_executable(bundle: &Path) -> Option<PathBuf> {
+    let macos_dir = bundle.join("Contents").join("MacOS");
+    if let Some(exe_name) = read_macos_info_plist_value(bundle, "CFBundleExecutable") {
+        let trimmed = exe_name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return None;
+        }
+        return Some(macos_dir.join(trimmed));
+    }
+    let fallback = macos_dir.join("ChatGPT");
+    let meta = std::fs::symlink_metadata(&fallback).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(fallback)
+}
+
+/// 过滤 macOS 进程：仅接受 `<bundle>/Contents/MacOS/<executable>` 主进程，
+/// 拒绝 `/Helpers/`、`/Frameworks/` 以及带 `--type=...` 参数的渲染/辅助子进程。
+#[cfg(target_os = "macos")]
+fn macos_official_host_filter(exe: &Path, cmd_args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    let exe_str = exe.to_string_lossy();
+    if exe_str.contains("/Helpers/") || exe_str.contains("/Frameworks/") {
+        return None;
+    }
+    if cmd_args
+        .iter()
+        .any(|arg| arg.to_string_lossy().starts_with("--type="))
+    {
+        return None;
+    }
+    let bundle = crate::services::codex_desktop_ipc::transport::unix::app_bundle_prefix(&exe_str)?;
+    let expected_parent = bundle.join("Contents").join("MacOS");
+    if exe.parent() != Some(expected_parent.as_path()) {
+        return None;
+    }
+    Some(bundle)
+}
+
+/// POSIX 同文件身份判定：以 `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` 打开双方，
+/// 拒绝符号链接/目录，并比较 `(u64::from(st_dev as u32), st_ino)`。
+#[cfg(target_os = "macos")]
+fn same_file_identity_posix(image: &Path, expected: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let open_regular = |path: &Path| -> Option<(u64, u64)> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let ino = meta.ino();
+        if ino == 0 {
+            return None;
+        }
+        Some((u64::from(meta.dev() as u32), ino))
+    };
+    let Some(a) = open_regular(image) else {
+        return false;
+    };
+    let Some(b) = open_regular(expected) else {
+        return false;
+    };
+    a == b
+}
+
+/// 在官方 macOS `.app` 包内定位并受控打开原生 Mach-O CLI（拒绝 `bin/codex` shell 脚本）。
+#[cfg(target_os = "macos")]
+fn open_macos_cli_in_bundle(install_root: &Path) -> Option<OpenedCli> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path =
+        crate::remote::codex_native_queue_macos::macos_native_cli_in_bundle(install_root).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let stamp = stamp_of_handle(&file)?;
+    Some(OpenedCli {
+        reader: Box::new(file),
+        path,
+        stamp,
+    })
+}
+
+/// 持有已批准的 macOS 原生 CLI 句柄：重校验路径属于官方包内原生 CLI 且身份戳未漂移。
+#[cfg(all(not(test), target_os = "macos"))]
+fn hold_macos_cli(cli: &ApprovedCli) -> Option<HeldCli> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let exe_str = cli.path.to_string_lossy();
+    let bundle = crate::services::codex_desktop_ipc::transport::unix::app_bundle_prefix(&exe_str)?;
+    let resolved =
+        crate::remote::codex_native_queue_macos::macos_native_cli_in_bundle(&bundle).ok()?;
+    if resolved != cli.path {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&cli.path)
+        .ok()?;
+    let stamp = stamp_of_handle(&file)?;
+    if stamp != cli.stamp {
+        return None;
+    }
+    Some(HeldCli {
+        reader: Box::new(file),
+    })
+}
+
+/// 扫描运行中的 macOS 官方 Codex 主进程（`CFBundleIdentifier == "com.openai.codex"`
+/// 且 `TeamIdentifier == "2DC432GLL2"`，不硬编码 `ChatGPT.app` / `Codex.app`）。
+#[cfg(all(not(test), target_os = "macos"))]
+fn scan_macos_official_hosts() -> Vec<(ProbedHost, PathBuf)> {
+    use crate::remote::codex_native_queue_macos as macos_cli;
+    use crate::services::codex_desktop_ipc::transport::unix as ipc_unix;
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
+    );
+    let mut matches: Vec<(ProbedHost, PathBuf)> = Vec::new();
+    for (pid, process) in sys.processes() {
+        let Some(exe) = process.exe() else {
+            continue;
+        };
+        let Some(bundle) = macos_official_host_filter(exe, process.cmd()) else {
+            continue;
+        };
+        if !ipc_unix::is_official_codex_bundle(&bundle) {
+            continue;
+        }
+        if macos_cli::verify_official_bundle_signature(&bundle).is_err() {
+            continue;
+        }
+        let Some(expected_exe) = macos_bundle_executable(&bundle) else {
+            continue;
+        };
+        if !same_file_identity_posix(exe, &expected_exe) {
+            continue;
+        }
+        let version = read_macos_info_plist_value(&bundle, "CFBundleShortVersionString")
+            .or_else(|| read_macos_info_plist_value(&bundle, "CFBundleVersion"))
+            .unwrap_or_else(|| "unknown".to_string());
+        matches.push((
+            ProbedHost {
+                pid: pid.as_u32(),
+                image: exe.to_path_buf(),
+                package_family: OFFICIAL_MACOS_BUNDLE_ID.to_string(),
+                // 使用 `_` 分隔以兼容 `grant_from_collection` 的 `full.split('_').nth(1)` 版本提取。
+                package_full_name: format!("{OFFICIAL_MACOS_BUNDLE_ID}_{version}"),
+                created: process.start_time(),
+            },
+            bundle,
+        ));
+    }
+    matches
+}
+
 #[cfg(all(not(test), target_os = "macos"))]
 impl OrdinaryHostPrimitives for KernelPrimitives {
     fn observe_host(&self) -> HostObservation {
-        // macOS 宿主探针已独立落在 `codex_native_queue_macos.rs`；
-        // 本适配器暂保守返回 Missing，待实机联调时接入完整 macOS ProbedHost 投影。
-        HostObservation::Missing
+        let mut matches = scan_macos_official_hosts();
+        match matches.len() {
+            0 => HostObservation::Missing,
+            1 => HostObservation::Unique(matches.remove(0).0),
+            _ => HostObservation::Ambiguous,
+        }
     }
-    fn install_root(&self, _package_full_name: &str) -> Option<PathBuf> {
+
+    fn install_root(&self, package_full_name: &str) -> Option<PathBuf> {
+        let mut matches: Vec<PathBuf> = scan_macos_official_hosts()
+            .into_iter()
+            .filter(|(host, _)| host.package_full_name == package_full_name)
+            .map(|(_, bundle)| bundle)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches.remove(0));
+        }
         None
     }
-    fn same_file_identity(&self, _image: &Path, _expected: &Path) -> bool {
-        false
+
+    fn same_file_identity(&self, image: &Path, expected: &Path) -> bool {
+        same_file_identity_posix(image, expected)
     }
-    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
-        None
+
+    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+        open_macos_cli_in_bundle(install_root)
     }
+
     fn object_stamp_at(&self, path: &Path) -> Option<CliObjectStamp> {
         stamp_at_path(path)
     }
-    fn hold_cli(&self, _cli: &ApprovedCli) -> Option<HeldCli> {
-        None
+
+    fn hold_cli(&self, cli: &ApprovedCli) -> Option<HeldCli> {
+        hold_macos_cli(cli)
     }
-    fn run_cli(&self, _cli: &Path, _args: &[&str], _timeout_ms: u64) -> Option<CliRunOutput> {
-        None
+
+    fn run_cli(&self, cli: &Path, args: &[&str], timeout_ms: u64) -> Option<CliRunOutput> {
+        let output = crate::remote::codex_native_queue_macos::run_bounded_streams(
+            cli,
+            args,
+            Duration::from_millis(timeout_ms),
+            256 * 1024,
+        )
+        .ok()?;
+        if output.timed_out {
+            return None;
+        }
+        let exit_code = output.status_code?;
+        Some(CliRunOutput {
+            exit_code,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
-    fn read_storage_contract(&self, _codex_home: &Path) -> Option<StorageContract> {
-        None
+
+    fn read_storage_contract(&self, codex_home: &Path) -> Option<StorageContract> {
+        read_queue_storage_contract(codex_home)
     }
 }
 
@@ -996,7 +1226,7 @@ fn cold_probe(
             if host.pid == cheap.probed.pid
                 && host.created == cheap.probed.created
                 && host.package_full_name == cheap.probed.package_full_name
-                && host.package_family == OFFICIAL_PACKAGE_FAMILY => {}
+                && is_official_host_family(&host.package_family) => {}
         _ => return Err(ColdFailure::HostChanged),
     }
     let sha256 = sha256_of_reader(&mut *cheap.opened.reader).ok_or(ColdFailure::CliUnproven)?;
@@ -2414,4 +2644,209 @@ pub(crate) fn export_observed_contracts_json(facts: &ObservedFacts) -> Option<St
         ),
     });
     serde_json::to_string_pretty(&view).ok()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_probe_tests {
+    use super::*;
+    use crate::remote::ordinary_dev_native_send::capability::{
+        evaluate_one, OrdinaryCapability, OFFICIAL_MACOS_BUNDLE_ID,
+        OFFICIAL_PACKAGE_FAMILY, ORDINARY_WRITE_EVIDENCE_PENDING,
+    };
+    use std::ffi::OsString;
+    use std::os::unix::fs::symlink;
+
+    fn write_info_plist(bundle: &Path, bundle_id: &str, executable: &str, version: &str) {
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleExecutable</key><string>{executable}</string>
+<key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#
+        );
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+    }
+
+    fn write_macho_stub(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut bytes = vec![0_u8; 64];
+        bytes[..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_shell_stub(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"#!/bin/sh\necho wrapper\n").unwrap();
+    }
+
+    #[test]
+    fn macos_official_host_filter_accepts_main_and_rejects_helpers() {
+        let main_exe = Path::new("/Applications/CustomCodex.app/Contents/MacOS/ChatGPT");
+        assert_eq!(
+            macos_official_host_filter(main_exe, &[OsString::from(main_exe)]),
+            Some(PathBuf::from("/Applications/CustomCodex.app"))
+        );
+
+        let helper_exe = Path::new(
+            "/Applications/CustomCodex.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper",
+        );
+        assert_eq!(macos_official_host_filter(helper_exe, &[]), None);
+
+        let helpers_dir_exe =
+            Path::new("/Applications/CustomCodex.app/Contents/Helpers/Sub.app/Contents/MacOS/Sub");
+        assert_eq!(macos_official_host_filter(helpers_dir_exe, &[]), None);
+
+        assert_eq!(
+            macos_official_host_filter(
+                main_exe,
+                &[
+                    OsString::from(main_exe),
+                    OsString::from("--type=renderer"),
+                ],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn same_file_identity_posix_handles_same_different_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("a");
+        let file_b = dir.path().join("b");
+        let link_to_a = dir.path().join("link_a");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        symlink(&file_a, &link_to_a).unwrap();
+
+        assert!(same_file_identity_posix(&file_a, &file_a));
+        assert!(!same_file_identity_posix(&file_a, &file_b));
+        assert!(!same_file_identity_posix(&link_to_a, &file_a));
+        assert!(!same_file_identity_posix(&file_a, &link_to_a));
+    }
+
+    #[test]
+    fn open_macos_cli_rejects_shell_wrapper_and_accepts_macho() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("AnyName.app");
+        let trap = bundle.join("Contents/Resources/codex-cli/bin/codex");
+        write_shell_stub(&trap);
+        assert!(open_macos_cli_in_bundle(&bundle).is_none());
+
+        let real = bundle.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+        write_macho_stub(&real);
+        let opened = open_macos_cli_in_bundle(&bundle).expect("macho cli should open");
+        assert_eq!(opened.path, real);
+        assert_eq!(opened.reader.restamp(), Some(opened.stamp));
+    }
+
+    struct FakeMacosPrimitives {
+        bundle: PathBuf,
+        observed: ProbedHost,
+        image_override: Option<PathBuf>,
+    }
+
+    impl OrdinaryHostPrimitives for FakeMacosPrimitives {
+        fn observe_host(&self) -> HostObservation {
+            HostObservation::Unique(self.observed.clone())
+        }
+        fn install_root(&self, _package_full_name: &str) -> Option<PathBuf> {
+            Some(self.bundle.clone())
+        }
+        fn same_file_identity(&self, image: &Path, expected: &Path) -> bool {
+            let actual = self.image_override.as_deref().unwrap_or(image);
+            same_file_identity_posix(actual, expected)
+        }
+        fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+            open_macos_cli_in_bundle(install_root)
+        }
+        fn object_stamp_at(&self, path: &Path) -> Option<CliObjectStamp> {
+            stamp_at_path(path)
+        }
+        fn run_cli(&self, _cli: &Path, _args: &[&str], _timeout_ms: u64) -> Option<CliRunOutput> {
+            None
+        }
+        fn read_storage_contract(&self, _codex_home: &Path) -> Option<StorageContract> {
+            None
+        }
+    }
+
+    #[test]
+    fn cheap_pass_accepts_macos_bundle_id_and_rejects_wrong_family_or_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("RenamedDesktop.app");
+        write_info_plist(&bundle, OFFICIAL_MACOS_BUNDLE_ID, "ChatGPT", "26.1215.40051");
+        let exe = bundle.join("Contents/MacOS/ChatGPT");
+        let other_exe = bundle.join("Contents/MacOS/Other");
+        write_macho_stub(&exe);
+        write_macho_stub(&other_exe);
+        let cli = bundle.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+        write_macho_stub(&cli);
+
+        let ok = FakeMacosPrimitives {
+            bundle: bundle.clone(),
+            observed: ProbedHost {
+                pid: 4242,
+                image: exe.clone(),
+                package_family: OFFICIAL_MACOS_BUNDLE_ID.to_string(),
+                package_full_name: format!("{OFFICIAL_MACOS_BUNDLE_ID}_26.1215.40051"),
+                created: 100,
+            },
+            image_override: None,
+        };
+        assert!(cheap_pass(&ok).is_ok());
+
+        let wrong_family = FakeMacosPrimitives {
+            bundle: bundle.clone(),
+            observed: ProbedHost {
+                package_family: OFFICIAL_PACKAGE_FAMILY.to_string(),
+                ..ok.observed.clone()
+            },
+            image_override: None,
+        };
+        assert_eq!(cheap_pass(&wrong_family).err(), Some(CheapRefusal::FamilyMismatch));
+
+        let wrong_exe = FakeMacosPrimitives {
+            bundle,
+            observed: ok.observed.clone(),
+            image_override: Some(other_exe),
+        };
+        assert_eq!(cheap_pass(&wrong_exe).err(), Some(CheapRefusal::HostUnproven));
+    }
+
+    #[test]
+    fn missing_evidence_returns_native_refusal_not_capability_unverified() {
+        let facts = ObservedFacts {
+            host: HostFacts {
+                unique_host: true,
+                package_full_name: Some(format!("{OFFICIAL_MACOS_BUNDLE_ID}_26.1215.40051")),
+                package_family_name: Some(OFFICIAL_MACOS_BUNDLE_ID.to_string()),
+                cli_in_package: true,
+                cli_identity_proven: true,
+                host_alive_and_appx_verified: true,
+                cli_version: Some("0.177.1".to_string()),
+                cli_sha256: Some("abc".to_string()),
+            },
+            argv: Some(canonical_argv_contract()),
+            storage: Some(canonical_storage_contract()),
+            formal: Some(canonical_formal_contract()),
+            runtime: RuntimeFacts {
+                idle: true,
+                watermark_complete: true,
+            },
+        };
+        let conclusion = evaluate_one(OrdinaryCapability::EnqueueLoadedIdleText, &facts, None);
+        assert!(!conclusion.allowed);
+        assert_eq!(conclusion.reason_code, Some(ORDINARY_WRITE_EVIDENCE_PENDING));
+        assert_eq!(conclusion.diagnostic_code, Some("write_evidence_pending"));
+        assert_ne!(conclusion.reason_code, Some("capability_unverified"));
+        assert_ne!(conclusion.diagnostic_code, Some("capability_unverified"));
+    }
 }
