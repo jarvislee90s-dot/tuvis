@@ -407,10 +407,13 @@ pub(crate) fn conn_store_bound_to_root(conn: &rusqlite::Connection, root: &Path)
                 return false;
             }
             #[cfg(not(test))]
-            if db != root.join(".tuvis").join("tuvis.db") {
-                return false;
+            {
+                db == root.join(".tuvis").join("tuvis.db")
             }
-            true
+            #[cfg(test)]
+            {
+                true
+            }
         }
         None => cfg!(test),
     }
@@ -464,9 +467,7 @@ pub fn dual_candidate_conflict() -> bool {
     if !candidate_enabled() {
         return false;
     }
-    if std::env::var_os("TUVIS_CODEX_UIA_SEND")
-        .is_some_and(|value| value != std::ffi::OsString::from("0"))
-    {
+    if std::env::var_os("TUVIS_CODEX_UIA_SEND").is_some_and(|value| value != "0") {
         return true;
     }
     [
@@ -1539,11 +1540,11 @@ pub(crate) mod host_probe_kernel {
         {
             let bound =
                 crate::remote::codex_native_queue_identity::bound_verified_locator(thread_id)?;
-            return crate::services::codex_formal_history::latest_turn_running_on_conns(
+            crate::services::codex_formal_history::latest_turn_running_on_conns(
                 bound.state.conn(),
                 bound.history.as_ref().map(|history| history.conn()),
                 thread_id,
-            );
+            )
         }
         // 生产构建：读者路径未建立 = **不可证**（忙闲未知，绝不洗成空闲）。
         #[cfg(not(any(test, feature = "native-queue-e2e")))]
@@ -1620,12 +1621,12 @@ pub(crate) mod host_probe_kernel {
             };
             #[cfg(all(windows, test))]
             crate::remote::codex_native_queue_identity::note_content_queried_file(&rollout.path);
-            return crate::services::codex_formal_history::read_exact_formal_snapshot_from_file(
+            crate::services::codex_formal_history::read_exact_formal_snapshot_from_file(
                 &mut rollout.file,
                 rollout.file_id,
                 thread_id,
             )
-            .is_ok_and(|snapshot| snapshot.watermark.session_meta_id == thread_id);
+            .is_ok_and(|snapshot| snapshot.watermark.session_meta_id == thread_id)
         }
         // 生产构建：读者路径未建立 = **不完整**（不可证，绝不回落父端开库）。
         #[cfg(not(any(test, feature = "native-queue-e2e")))]
@@ -1837,14 +1838,12 @@ pub(crate) mod host_probe_kernel {
         // 线程/正式历史事实只在宿主链已齐备时读取；否则评估在更早步骤即拒绝，
         // 无需白读 `~/.codex`。忙态（Some(true)）与空闲未知（None）**短路跳过**
         // 完整 rollout 读取：评估层会先报 `nq_thread_busy` / `nq_thread_idle_unproven`。
-        if host_chain_ready(&facts) {
-            if probe_busy {
-                facts.thread_idle = locator_thread_idle(reader_client.as_ref(), thread_id);
-                if facts.thread_idle == Some(false) {
-                    note_formal_history_read();
-                    facts.formal_snapshot_complete =
-                        locator_formal_complete(reader_client.as_ref(), thread_id);
-                }
+        if host_chain_ready(&facts) && probe_busy {
+            facts.thread_idle = locator_thread_idle(reader_client.as_ref(), thread_id);
+            if facts.thread_idle == Some(false) {
+                note_formal_history_read();
+                facts.formal_snapshot_complete =
+                    locator_formal_complete(reader_client.as_ref(), thread_id);
             }
         }
         facts
@@ -1981,7 +1980,7 @@ pub(crate) mod host_probe_kernel {
 
     /// 两个路径在同一持有语义下是否同一实体：以 `FILE_FLAG_OPEN_REPARSE_POINT`
     /// + `FILE_SHARE_READ` 只读打开，要求均无重解析点、非目录，且
-    /// `(volume_serial, file_index)` 逐字相等。
+    ///   `(volume_serial, file_index)` 逐字相等。
     ///
     /// 放宽为 `pub(crate)`（同上，仅可见性，逻辑不变）：普通独立采集用它把宿主
     /// 映像与包内 `ChatGPT.exe` 按句柄身份对位。
@@ -3795,13 +3794,13 @@ pub(crate) async fn session_send_native_queue(
 // * `native-queue-e2e` 特性构建（非测试）：回环宿主是单用途进程、axum 多线程
 //   worker 共享事实，保持进程级全局槽。
 
-/// 线程本地宿主事实（`None` = 未注入；生产路径永不读取）。
+// 线程本地宿主事实（`None` = 未注入；生产路径永不读取）。
 #[cfg(all(test, windows))]
 thread_local! {
     static TEST_HOST_FACTS: std::cell::RefCell<Option<NativeQueueHostFacts>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
     static TEST_IPC_ADMISSION: std::cell::RefCell<Option<NativeQueueIpcAdmissionFacts>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 /// 跨线程共享的测试宿主事实（仅测试构建；供多线程用例显式安装，见模块注释）。

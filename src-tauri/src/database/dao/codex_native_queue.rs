@@ -162,6 +162,7 @@ pub(crate) struct NativeQueueFrozenAction {
 /// 除 [`Self::Frozen`] 外，所有分支都不留下任何写入（事务回滚）。
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum NativeQueueFreezeOutcome {
     /// 两行已同事务提交，线性化点已越过（此后只允许唯一一次 CLI 与结案）。
     Frozen(NativeQueueFrozenAction),

@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(any(test, feature = "native-queue-reader-tests")),
+    allow(unused_variables)
+)]
+
 //! Windows Codex App 纯文本路由的**唯一生产编排入口**（M2 dev 原生优先）。
 //!
 //! 设计依据：
@@ -42,8 +47,11 @@
 //!    已登记 IPC 动作的原路核对只能用**当前**代际回填（等价于不比较代际）。
 //!    原生队列原票的宿主/包/CLI 代际是真实持久化的，照常严格比较。
 
+#[cfg(any(test, feature = "native-queue-reader-tests"))]
 use std::sync::Mutex;
 
+#[cfg(any(test, feature = "native-queue-reader-tests"))]
+use crate::remote::codex_app_text_route::REASON_THREAD_BUSY;
 use crate::remote::codex_app_text_route::{
     assembly_from_absent_evidence, select_windows_codex_app_text_route, AbsentProofEvidence,
     AssemblyState, AssemblyUnavailable, BarrierClear, CodexAppSession, CommonFacts, DeviceApproval,
@@ -56,7 +64,7 @@ use crate::remote::codex_app_text_route::{
     REASON_CAPABILITY_UNAVAILABLE, REASON_CAPABILITY_UNVERIFIED, REASON_DATA_ROOT_NOT_ISOLATED,
     REASON_DEVICE_NOT_APPROVED, REASON_ENV_INACTIVE, REASON_FORMAL_HISTORY_UNAVAILABLE,
     REASON_NOT_APP_SESSION, REASON_OFFICIAL_HOST_MISSING, REASON_PACKAGE_CLI_UNVERIFIED,
-    REASON_QUEUE_PAUSED, REASON_ROUTE_CHANGED, REASON_SETTINGS_UNAVAILABLE, REASON_THREAD_BUSY,
+    REASON_QUEUE_PAUSED, REASON_ROUTE_CHANGED, REASON_SETTINGS_UNAVAILABLE,
     REASON_THREAD_IDLE_UNPROVEN, REASON_THREAD_NOT_APPROVED, REASON_TICKET_STORE_UNAVAILABLE,
     REASON_WRITE_GATED,
 };
@@ -113,6 +121,7 @@ pub(crate) fn route_wire(route: TextRoute) -> &'static str {
 /// M2 dev 交付范围是**路由策略接线**：原生投递执行链（冻结事务/restriction/CLI/
 /// 结案）仍由 M1 候选分支承载，专用 dev 监听未挂该分支。编排层因此不伪造
 /// 原生投递回执，POST 明确返回本码（零投递、零写）。
+#[allow(dead_code)]
 pub(crate) const NATIVE_DELIVERY_PENDING: &str = "nq_delivery_unavailable";
 
 // ============================================================
@@ -120,6 +129,7 @@ pub(crate) const NATIVE_DELIVERY_PENDING: &str = "nq_delivery_unavailable";
 // ============================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 enum OwnedRuntime {
     ScopedDev {
         scope_id: String,
@@ -213,6 +223,7 @@ fn detect_runtime(session: &Session) -> OwnedRuntime {
 }
 
 /// `send-info` 的环境投影（只描述运行装配，不描述本次资格）。
+#[allow(dead_code)]
 pub(crate) fn environment_projection(session: &Session) -> &'static str {
     match detect_runtime(session) {
         OwnedRuntime::ScopedDev { .. } => {
@@ -228,6 +239,7 @@ pub(crate) fn environment_projection(session: &Session) -> &'static str {
 }
 
 /// 专用 dev 作用域是否成立（供 POST 决定「已登记动作是否走原路核对」）。
+#[allow(dead_code)]
 pub(crate) fn windows_text_scope_active(session: &Session) -> bool {
     matches!(
         detect_runtime(session),
@@ -1404,6 +1416,7 @@ fn evaluate_core(
 ///
 /// 只核对 `route` 指定的那一条路；任何路由/宿主/代际/票据不符都返回
 /// `codex_send_route_changed`，**绝不**重新选路、绝不询问另一条通道找替代。
+#[allow(dead_code)]
 pub(crate) fn verify_windows_codex_text_original(
     st: &RemoteState,
     device: &str,
@@ -1417,6 +1430,7 @@ pub(crate) fn verify_windows_codex_text_original(
     evaluation
 }
 
+#[allow(dead_code)]
 fn verify_core(
     st: &RemoteState,
     device: &str,
@@ -1466,6 +1480,7 @@ fn verify_core(
 }
 
 /// 已登记动作的原路事实（owned；借用只在 `as_offer()` 期间）。
+#[allow(dead_code)]
 struct PersistedOriginal {
     scope_id: String,
     settings_epoch: u64,
@@ -1476,6 +1491,7 @@ struct PersistedOriginal {
     cli_version: String,
 }
 
+#[allow(dead_code)]
 impl PersistedOriginal {
     fn as_offer(&self, route: TextRoute) -> OriginalOffer<'_> {
         OriginalOffer {
@@ -1501,6 +1517,7 @@ impl PersistedOriginal {
 /// * 原生队列：`codex_native_queue_ticket` 持久化宿主/包/CLI 代际，严格比较；
 /// * Desktop IPC：`codex_actions` 行不持久化代际（见模块文档缺口 2），
 ///   只能用当前代际回填——路由/设备/线程与票据存在性仍是硬判据。
+#[allow(dead_code)]
 fn persisted_original(
     st: &RemoteState,
     session: &Session,
@@ -1831,6 +1848,7 @@ mod tests {
     /// 以证明拒绝来自后续条件，而不是「装配态不是 ProvenAbsent」这一条。
     #[test]
     fn fault_reasons_never_produce_desktop_ipc() {
+        #[allow(clippy::type_complexity)]
         let cases: Vec<(&str, fn(&mut WindowsTextTestFacts))> = vec![
             ("线程忙", |f: &mut WindowsTextTestFacts| {
                 f.thread_busy = Some(true)

@@ -1544,6 +1544,7 @@ fn pair_device_approved(device: &str) -> bool {
         if crate::remote::codex_native_queue::candidate_enabled() {
             return crate::remote::codex_native_queue::approved_device().as_deref() == Some(device);
         }
+        let _ = device;
         true
     }
     #[cfg(not(windows))]
@@ -4072,10 +4073,10 @@ pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
     }
 }
 
-/// 测试缝：覆盖装配判据（仅 Windows debug 的 lib 单测与 reader-tests 集成测试）。
-///
-/// **不进入任何产品构建**（`native-queue-reader-tests` 只在 Windows debug 允许），
-/// 且只影响本进程内 `ctx` 判据，不改变任何资格/批准/投递逻辑。
+// 测试缝：覆盖装配判据（仅 Windows debug 的 lib 单测与 reader-tests 集成测试）。
+//
+// **不进入任何产品构建**（`native-queue-reader-tests` 只在 Windows debug 允许），
+// 且只影响本进程内 `ctx` 判据，不改变任何资格/批准/投递逻辑。
 #[cfg(all(windows, any(test, feature = "native-queue-reader-tests")))]
 thread_local! {
     static TEST_NATIVE_SENDER_ASSEMBLY: std::cell::RefCell<Option<NativeSenderAssembly>> =
@@ -7770,7 +7771,7 @@ pub async fn session_send_info(
             test
         )
     ))]
-    if params.get("codexRoute").is_none() {
+    if !params.contains_key("codexRoute") {
         if let Some(device) = super::gate::extract_device(&headers) {
             // P1-1（Task 4 Step 4）：**无路由资格只在普通运行态且服务端唯一
             // Codex App 上执行**。非目标（其它工具 / CLI / 形态歧义）**原样
@@ -7936,16 +7937,21 @@ pub async fn session_send_info(
                     view,
                 )) => return with_scope(status, view),
                 Some(
-                    crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::IpcVerified(key),
+                    crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::IpcVerified(
+                        Some(key),
+                    ),
                 ) => {
                     // T1d-1（复审 R3-P1-4）：只有携带已核准键的交接才锁定下游键来源，
                     // 让 `queue_pause` / `has_queued_for_thread` / 实时 gate 只消费它。
-                    if let Some(key) = key {
-                        nq_ipc_handoff = true;
-                        nq_approved_ipc_key = Some(key);
-                    }
+                    nq_ipc_handoff = true;
+                    nq_approved_ipc_key = Some(key);
                 }
-                None => {}
+                Some(
+                    crate::remote::codex_native_queue::NativeQueueSendInfoOutcome::IpcVerified(
+                        None,
+                    ),
+                )
+                | None => {}
             }
         }
     }
@@ -30681,7 +30687,6 @@ fn forbidden_console_redeem() -> Response {
 mod nq_task1_a_only_endpoint_tests {
     use super::*;
     use axum::response::IntoResponse;
-    use futures::StreamExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -30816,6 +30821,7 @@ mod nq_task1_a_only_endpoint_tests {
 
     #[tokio::test]
     #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
     async fn nq_task1_child_sessions_handler_lists_only_a_and_never_triggers_generic_scan() {
         let env = Env::new();
         let _scan_guard = crate::adapter::scan_bus::test_guard();
@@ -30838,6 +30844,7 @@ mod nq_task1_a_only_endpoint_tests {
 
     #[tokio::test]
     #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
     async fn nq_task1_child_sse_initial_snapshot_is_a_only_without_generic_scan() {
         let env = Env::new();
         let _scan_guard = crate::adapter::scan_bus::test_guard();
@@ -30867,6 +30874,7 @@ mod nq_task1_a_only_endpoint_tests {
 
     #[tokio::test]
     #[ignore = "子进程隔离运行：全局 NQ 运行态不得污染并行用例"]
+    #[allow(clippy::await_holding_lock)]
     async fn nq_task1_child_wrong_thread_is_rejected_before_any_source_read() {
         let env = Env::new();
         let _scan_guard = crate::adapter::scan_bus::test_guard();

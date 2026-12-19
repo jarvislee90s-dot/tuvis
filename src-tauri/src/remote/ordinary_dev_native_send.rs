@@ -134,7 +134,9 @@ pub(crate) struct OrdinaryOffer {
     /// 宿主代际（票上冻结值）。
     pub host_generation: String,
     /// 包/CLI 版本（票上冻结值）。
+    #[allow(dead_code)]
     pub package_version: String,
+    #[allow(dead_code)]
     pub cli_version: String,
     /// 到期时间（毫秒，与既有 NQ 票同口径）。
     pub expires_at: i64,
@@ -522,7 +524,6 @@ impl PartialEq for StoreMainProof {
 /// `SQLITE_FCNTL_WIN32_GET_HANDLE` 取底 VFS 句柄。取不到即 `None`（不可证）。
 #[cfg(windows)]
 fn actual_main_handle_proof(conn: &rusqlite::Connection) -> Option<StoreMainProof> {
-    use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -640,7 +641,7 @@ fn prove_store_main_object(
     reader_root: &std::path::Path,
 ) -> Option<StoreMainProof> {
     // 语义词法：两种写法归一后必须同一路径文本（SQLite 会返回盘符规范写法）。
-    if normalize_root_text(main_path) != normalize_root_text(&raw_db_path.to_str()?) {
+    if normalize_root_text(main_path) != normalize_root_text(raw_db_path.to_str()?) {
         return None;
     }
     // ① 实际连接句柄（唯一能证明「就是 SQLite 打开的那个对象」）。
@@ -994,6 +995,7 @@ pub(crate) fn revoke_all_offers() -> usize {
 
 /// 按动作绑定失败类别（fail-closed；调用方据此给精确拒绝码，不猜）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum BindError {
     /// 未装配普通运行态。
     NotAssembled,
@@ -1011,6 +1013,7 @@ pub(crate) enum BindError {
     FormalHistoryUnavailable,
 }
 
+#[allow(dead_code)]
 impl BindError {
     pub(crate) fn reason_code(self) -> &'static str {
         match self {
@@ -2098,6 +2101,7 @@ pub(crate) enum EligibilityError {
     QueuePaused,
     WriteGated,
     /// 写能力待取证（计划 Task 3：无有效语义证据时只拒新写）。
+    #[allow(dead_code)]
     WriteEvidencePending,
     /// 能力门精确透传（保留 `(reason_code, diagnostic_code)`，避免被吞成默认错误）。
     CapabilityGate {
@@ -2188,8 +2192,6 @@ pub(crate) fn evaluate_eligibility(
     // 出参：本次**实际读到**的设置快照（成功与拒绝路径共用，杜绝二次读取）。
     preferences_probe: &mut PreferencesProbe,
 ) -> Result<OrdinaryEligibility, EligibilityError> {
-    use crate::remote::codex_native_queue as nq;
-
     let runtime = runtime().ok_or(EligibilityError::NotAssembled)?;
     // P0-5：恢复必须先于原生资格。未完成/失败 ⇒ 不评估、不签票。
     if !native_ready_allowed() {
@@ -2340,6 +2342,7 @@ pub(crate) fn evaluate_eligibility(
 /// 普通形态的对账忙闲（Task 4）：按动作只读绑定后取一次 typed `ReadBusyA`。
 ///
 /// 不可证（未装配 / 绑定失败 / 读失败）一律 `Err` —— 绝不洗成 Idle。
+#[allow(dead_code)]
 pub(crate) fn reconcile_busy_for_thread(
     thread_id: &str,
 ) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
@@ -2625,6 +2628,7 @@ pub(crate) fn read_messages_ordinary(
 /// * 不重派：本函数**只产定位器**，调用方（对账内核）只做只读核对。
 /// * 不用内存 offer：重启后 offer 簿已空，仍可据此恢复原路核对。
 /// * 缺证保持未知：任何一项读不到/不符都返回 `None`，调用方保留原阶段与屏障。
+///
 /// Task 4：返回**完整只读绑定**（locator + Expected + StartupScope），
 /// 使对账的 `ReadAppendEvidenceA` 也按本动作下传 scope，而不落回全局槽。
 pub(crate) fn recover_binding_from_persistent_action(
@@ -2825,6 +2829,7 @@ pub(crate) fn shared_write_gate_open() -> bool {
 
 static ORDINARY_FLUSH_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+#[allow(dead_code)]
 static ORDINARY_FLUSH_HANDLE: std::sync::OnceLock<
     std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 > = std::sync::OnceLock::new();
@@ -3066,6 +3071,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
     dispatched
 }
 
+#[allow(dead_code)]
 pub(crate) fn abort_ordinary_flush_loop() {
     if let Some(slot) = ORDINARY_FLUSH_HANDLE.get() {
         if let Ok(mut guard) = slot.lock() {
@@ -3076,6 +3082,7 @@ pub(crate) fn abort_ordinary_flush_loop() {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn spawn_ordinary_flush_loop(st: std::sync::Arc<crate::remote::server::RemoteState>) {
     if !assembled() || crate::remote::codex_native_queue::candidate_enabled() {
         return;

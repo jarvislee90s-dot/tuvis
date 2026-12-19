@@ -5004,7 +5004,7 @@ async fn native_queue_action_status(
             facts.as_ref(),
         );
         // 不把对账塞进本闭包：把「动作 id + 是否需要」带出去。
-        if needs_reconcile && !matches!(projected, Some(_)) {
+        if needs_reconcile && projected.is_none() {
             return Ok(Missing);
         }
         if !needs_reconcile {
@@ -7471,8 +7471,7 @@ async fn narrow_ui_stop_turn(
     let rollout_watermark_len = |tid: &str| -> Option<u64> {
         #[cfg(windows)]
         {
-            return crate::services::codex_formal_history::formal_watermark_stamp(tid)
-                .map(|wm| wm.file_len);
+            crate::services::codex_formal_history::formal_watermark_stamp(tid).map(|wm| wm.file_len)
         }
         #[cfg(not(windows))]
         {

@@ -2252,8 +2252,8 @@ fn codex_native_queue_admission_red_probe_child_helper() {
         return;
     };
     if mode == "ok" {
-        print!("probe stdout\n");
-        eprint!("probe stderr\n");
+        println!("probe stdout");
+        eprintln!("probe stderr");
         std::io::stdout().flush().unwrap();
         std::io::stderr().flush().unwrap();
         std::process::exit(0);
@@ -3709,6 +3709,7 @@ fn codex_native_queue_admission_red_r2_2_history_pinned_blocks_replace_and_reads
     let moved = case
         .history_db
         .with_file_name("thread_history_1.moved.sqlite");
+    #[allow(clippy::type_complexity)]
     let attempts: Arc<Mutex<Vec<(&'static str, Result<(), String>)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let hook_attempts = Arc::clone(&attempts);
@@ -3796,6 +3797,7 @@ fn codex_native_queue_admission_red_r2_4_rollout_verified_handle_blocks_replace(
     let moved = case
         .codex_home
         .join("sessions/2026/12/06/rollout-moved.jsonl");
+    #[allow(clippy::type_complexity)]
     let attempts: Arc<Mutex<Vec<(&'static str, Result<(), String>)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let hook_attempts = Arc::clone(&attempts);

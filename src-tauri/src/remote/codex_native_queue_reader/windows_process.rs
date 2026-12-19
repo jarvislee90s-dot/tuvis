@@ -630,7 +630,7 @@ impl HandleListAttributes {
         unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }
             .map_err(|_| SpawnFailure::AttributeList)?;
         let value = handles.as_ptr() as *const c_void;
-        let value_size = handles.len() * std::mem::size_of::<HANDLE>();
+        let value_size = std::mem::size_of_val(handles);
         unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -701,7 +701,7 @@ fn build_environment(
             ));
         }
     }
-    entries.sort_by(|left, right| left.0.to_uppercase().cmp(&right.0.to_uppercase()));
+    entries.sort_by_key(|entry| entry.0.to_uppercase());
     let mut block: Vec<u16> = Vec::new();
     for (key, value) in entries {
         block.extend(key.encode_utf16());

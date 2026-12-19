@@ -7,6 +7,7 @@
 //! 本测试只覆盖纯逻辑，不启动监听、不读写真实 `%LOCALAPPDATA%`、不建库、不发送。
 #![cfg(windows)]
 
+#[allow(dead_code)]
 #[path = "../src/remote/windows_codex_dev_runtime.rs"]
 mod dev_runtime;
 

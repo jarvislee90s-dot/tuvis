@@ -196,6 +196,7 @@ fn windows_codex_dev_build_assembly() -> remote::windows_codex_dev_runtime::Buil
 
 /// 运行根必须逐字等于 `%LOCALAPPDATA%\Tuvis\CodexNativeDev\runtime` 的规范化结果。
 #[cfg(all(windows, debug_assertions))]
+#[allow(dead_code)]
 fn windows_codex_dev_root_isolated(
     local_app_data: &std::path::Path,
     runtime_root: &std::path::Path,
@@ -491,10 +492,7 @@ fn run_windows_codex_native_dev(context: &tauri::Context<tauri::Wry>) -> bool {
             }
             // 就绪断言：实际监听地址必须逐字等于 profile.listenIp:19431。
             // 恢复失败时 serve_listener 不会执行（且状态槽被清空），这里必然不等。
-            let expected = {
-                let policy_addr = dev::listen_addr_for(listen_ip);
-                policy_addr
-            };
+            let expected = dev::listen_addr_for(listen_ip);
             if remote::server::windows_codex_native_dev_listening_addr() != Some(expected) {
                 candidate_guard::exit_as_candidate("codex_native_dev_listener_not_live");
             }
@@ -1487,22 +1485,21 @@ mod candidate_asset_protocol_tests {
     /// 类型化配置无法区分「显式写出」与「来自默认值」，所以这里直接查源码 JSON。
     #[test]
     fn candidate_overlays_declare_explicit_deny_all_asset_protocol() {
-        for (path, identifier) in [(
+        let (path, identifier) = (
             "../../scripts/tauri.windows-codex-native-dev.conf.json",
             "com.jarvis.tuvis.windows-codex-native-dev",
-        )] {
-            // 只为断言「显式声明」；文件内容由 cargo 的 include_str! 固定在编译期。
-            let raw = include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json");
-            let overlay: serde_json::Value = serde_json::from_str(raw).unwrap();
-            assert_eq!(
-                overlay["identifier"],
-                serde_json::json!(identifier),
-                "{path}"
-            );
-            let asset = overlay["app"]["security"]["assetProtocol"].clone();
-            assert_eq!(asset["enable"], serde_json::json!(true), "{path}");
-            assert_eq!(asset["scope"], serde_json::json!([]), "{path}");
-        }
+        );
+        // 只为断言「显式声明」；文件内容由 cargo 的 include_str! 固定在编译期。
+        let raw = include_str!("../../scripts/tauri.windows-codex-native-dev.conf.json");
+        let overlay: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            overlay["identifier"],
+            serde_json::json!(identifier),
+            "{path}"
+        );
+        let asset = overlay["app"]["security"]["assetProtocol"].clone();
+        assert_eq!(asset["enable"], serde_json::json!(true), "{path}");
+        assert_eq!(asset["scope"], serde_json::json!([]), "{path}");
     }
 
     /// 本构建的证明与运行时守卫必须一致：候选构建 → 证明匹配且守卫通过；

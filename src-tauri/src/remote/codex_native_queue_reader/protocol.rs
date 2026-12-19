@@ -266,17 +266,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Nullable<T> {
 /// - 本 kind 不使用的字段必须**缺席**（`Missing`）；显式 `null` 是另一回事，
 ///   也按形状错误拒绝，绝不与「未提供」混同；
 /// - 本 kind 必填但可空的字段允许 `Value` 或 `Null`，但**不允许缺席**。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WireField<T> {
+    #[default]
     Missing,
     Null,
     Value(T),
-}
-
-impl<T> Default for WireField<T> {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireField<T> {

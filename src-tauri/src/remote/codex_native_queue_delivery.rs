@@ -550,6 +550,7 @@ fn gate_total_budget(gate: WatermarkGate) -> Duration {
 /// `false`（不可证 ⇒ 拒绝），**绝不**当作通过、绝不进入 CLI。迟到的结果被
 /// 丢弃，其自身预算仍会收敛 reader 子进程。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn verify_watermark_bounded(
     locator: &NativeQueueAppThreadLocator,
     expected: Option<&crate::remote::codex_native_queue_reader::protocol::Expected>,
@@ -663,6 +664,7 @@ fn delivery_thread_lock(thread_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()
 /// → 唯一一次 CLI → 结案 CAS。由 `session_send_native_queue` 在入口/票据/资格
 /// 前置检查之后调用（T2-3）。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_native_queue(
     st: &crate::remote::server::RemoteState,
     device_id: &str,
@@ -752,6 +754,7 @@ where
 ///   不查候选 scope、不读隔离根批准文件，只保留设备吊销复核与共用写链。
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DeliveryEntry {
     Candidate,
     /// 普通 Windows dev：入口已按动作证明（真票 + offer + 认可根），并把该动作的
@@ -2054,6 +2057,7 @@ fn selected_cli_executor() -> Arc<dyn NativeQueueCliExecutor + Send + Sync> {
 /// `cfg(test)` 同线程直接跑本函数（脚本断言 panic 直达测试线程，不能被
 /// `JoinError` 吞成 unknown）；生产在 `spawn_blocking` 闭包内跑同一函数。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_queue_once_sync(
     executor: Arc<dyn NativeQueueCliExecutor + Send + Sync>,
     locator: &NativeQueueAppThreadLocator,
@@ -2097,6 +2101,7 @@ pub(crate) fn run_queue_once_sync(
 /// 不能被 `spawn_blocking` 的 `JoinError` 吞成 unknown。生产/e2e 回环宿主用
 /// 阻塞池隔离真实 10s 子进程。
 #[cfg(all(test, any(windows, target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
@@ -2279,7 +2284,7 @@ fn decode_hex32(value: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let text = std::str::from_utf8(pair).ok()?;
         out[index] = u8::from_str_radix(text, 16).ok()?;
     }
@@ -3203,6 +3208,7 @@ fn reconcile_events(
         return advance_to_unknown(conn, facts, REASON_TURN_RELATION_UNCLEAR, now);
     }
 
+    #[allow(clippy::unnecessary_unwrap)]
     if completed_end.is_some() && !replies.is_empty() {
         // 合法结案的全序白名单（上面的位置约束已保证所有回复严格落在
         // `(max(user_end, started_end), completed_end)` 内）：

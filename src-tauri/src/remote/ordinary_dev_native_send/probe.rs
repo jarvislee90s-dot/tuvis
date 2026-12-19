@@ -45,6 +45,7 @@ pub(crate) struct ProbeCacheKey {
 
 /// 一次观测的结果：事实 + 本次缓存键（键只用于下次重探判定）。
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) struct ProbeObservation {
     pub facts: ObservedFacts,
     pub cache_key: ProbeCacheKey,
@@ -136,11 +137,11 @@ pub(crate) fn observe_with_cli(
         let _ = (expected, startup, client);
         let mut facts = conservative_facts((false, false, false));
         facts.runtime = runtime;
-        return ObservedApproval {
+        ObservedApproval {
             facts,
             approved_cli: None,
             kernel: false,
-        };
+        }
     }
     #[cfg(not(test))]
     {
@@ -195,6 +196,7 @@ pub(crate) enum HostObservation {
     /// 快照内没有官方宿主进程。
     Missing,
     /// 多主进程 / 主进程身份不可证。
+    #[allow(dead_code)]
     Ambiguous,
     /// 唯一主宿主：映像 / 包族 / 包全名 / 创建时间 / 存活均已在同一句柄上核过。
     Unique(ProbedHost),
@@ -410,7 +412,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         )
     }
 
-    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
         let (file, path, stamp) =
             crate::remote::codex_native_queue::host_probe_kernel::open_cli_shared_read(
                 install_root,
@@ -516,6 +518,7 @@ fn sha256_of_reader(mut reader: impl std::io::Read) -> Option<String> {
     )
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for HostFacts {
     fn default() -> Self {
         Self {
@@ -568,6 +571,7 @@ impl GrantRefusal {
     }
 
     /// 探针暂时不可用的诊断细码（不是拒绝主码；调用方据此给出精确诊断）。
+    #[allow(dead_code)]
     pub(crate) fn diagnostic_code(self) -> Option<&'static str> {
         match self {
             Self::ProbeBusy(unavailable) => Some(unavailable.diagnostic_code()),
@@ -585,6 +589,7 @@ pub(crate) enum ProbeUnavailable {
     Backoff,
 }
 
+#[allow(dead_code)]
 impl ProbeUnavailable {
     pub(crate) fn diagnostic_code(self) -> &'static str {
         match self {
@@ -892,7 +897,7 @@ static CLI_PERMIT: Mutex<()> = Mutex::new(());
 fn with_cli_permit<T>(generation: u64, work: impl FnOnce() -> Option<T>) -> Option<T> {
     let deadline = Instant::now()
         + Duration::from_millis(crate::remote::codex_native_queue::NQ_CLI_PROBE_TIMEOUT_MS + 250);
-    let guard = loop {
+    let _guard = loop {
         match CLI_PERMIT.try_lock() {
             Ok(guard) => break guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
@@ -1222,7 +1227,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         same_file_identity_posix(image, expected)
     }
 
-    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
         open_macos_cli_in_bundle(install_root)
     }
 
@@ -1694,7 +1699,7 @@ impl OrdinaryHostPrimitives for NoPrimitives {
     fn same_file_identity(&self, _image: &Path, _expected: &Path) -> bool {
         false
     }
-    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
         None
     }
     fn object_stamp_at(&self, _path: &Path) -> Option<CliObjectStamp> {
@@ -1834,7 +1839,7 @@ pub(crate) fn current_grant(
             .as_ref()
             .and_then(|observation| observation.approved_cli.clone());
         let grant = grant_from_facts(&facts, injected)?;
-        return check_expected_generation(grant, expected_host_generation);
+        check_expected_generation(grant, expected_host_generation)
     }
     #[cfg(not(test))]
     {
@@ -1856,7 +1861,7 @@ pub(crate) fn recheck_approved_cli(cli: &ApprovedCli) -> bool {
             let _ = cli;
             return true;
         };
-        return primitives.object_stamp_at(&cli.path) == Some(cli.stamp);
+        primitives.object_stamp_at(&cli.path) == Some(cli.stamp)
     }
     #[cfg(not(test))]
     {
@@ -1998,7 +2003,7 @@ pub(crate) fn parse_queue_usage(stdout: &str) -> Option<ArgvContract> {
     let mut block = lines[start].trim_end().to_string();
     for line in lines.iter().skip(start + 1) {
         // 续行必须缩进且非空；空行或顶格行表示该块结束。
-        if line.trim().is_empty() || !line.starts_with(|ch: char| ch == ' ' || ch == '\t') {
+        if line.trim().is_empty() || !line.starts_with([' ', '\t']) {
             break;
         }
         // 顶格的下一段说明（如 `Options:`）不缩进，已在上面拦下。
@@ -2052,9 +2057,7 @@ pub(crate) fn parse_queue_usage(stdout: &str) -> Option<ArgvContract> {
             return None;
         }
         // 必须有紧邻的 `<VALUE>` 占位词；缺值或值是另一个 flag ⇒ 拒。
-        let Some(raw_value) = tokens.get(index + 1) else {
-            return None;
-        };
+        let raw_value = tokens.get(index + 1)?;
         if !raw_value.starts_with('<') || !raw_value.ends_with('>') {
             return None;
         }
@@ -2157,7 +2160,7 @@ fn help_declares_option(stdout: &str, flag: &str) -> bool {
         if remainder.is_empty() {
             if let Some(next_line) = lines.get(idx + 1) {
                 let next_trimmed = next_line.trim_start();
-                let is_indented = next_line.starts_with(|ch: char| ch == ' ' || ch == '\t');
+                let is_indented = next_line.starts_with([' ', '\t']);
                 return is_indented
                     && !next_trimmed.is_empty()
                     && !next_trimmed.starts_with('-')
@@ -2233,6 +2236,7 @@ fn strip_optional_segments(text: &str) -> (String, String) {
 }
 
 /// 只读列出表列名已移除；本文件的 SQLite 打开仅限 `queue_1.sqlite`（队列存储契约）。
+#[allow(dead_code)]
 fn usage_flags(usage: &str) -> Vec<String> {
     let chars: Vec<char> = usage.chars().collect();
     let mut flags: Vec<String> = Vec::new();
@@ -2286,6 +2290,7 @@ fn flag_is_optional(usage: &str, flag: &str) -> bool {
 /// 在帮助文本里找 `--flag <VALUE>` 形式的**值占位词**。
 ///
 /// 只接受尖括号包裹的占位词（`<THREAD>` / `<TEXT>`），且同一 flag 只允许出现一次。
+#[allow(dead_code)]
 fn required_value_name(stdout: &str, flag: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in stdout.lines() {
@@ -2444,9 +2449,7 @@ pub(crate) fn formal_contract_from_expected(
     // history 必须**已证存在**：reader 的 `read_messages` 在 `history` 缺席时直接
     // `not_found`（见 `bound.rs` 的 `read_messages`），正文根本读不出来。因此
     // 「已证缺席」不能当作正式记录契约已证——那会把不可读伪装成已证。
-    if expected.history.file_id.0.is_none() {
-        return None;
-    }
+    expected.history.file_id.0?;
     // history 路径必须存在（可以是「已证缺席」，但路径文本不能空）。
     if expected.history.path.trim().is_empty() {
         return None;
@@ -2801,7 +2804,7 @@ mod macos_probe_tests {
             let actual = self.image_override.as_deref().unwrap_or(image);
             same_file_identity_posix(actual, expected)
         }
-        fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
+        fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
             open_macos_cli_in_bundle(install_root)
         }
         fn object_stamp_at(&self, path: &Path) -> Option<CliObjectStamp> {

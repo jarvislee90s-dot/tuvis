@@ -482,8 +482,7 @@ fn ordinary_reader_process_canonical_parent_substitution_rejected_invalid_roots(
     let canonical_parent = std::fs::canonicalize(
         std::path::PathBuf::from(&data_root_raw)
             .parent()
-            .expect("夹具 data_root 必须有父目录")
-            .to_path_buf(),
+            .expect("夹具 data_root 必须有父目录"),
     )
     .expect("夹具 data_root 父目录必须可 canonicalize");
     let canonical_text = canonical_parent.to_string_lossy().into_owned();

@@ -17,6 +17,7 @@ use crate::remote::ordinary_dev_native_send::capability::{
 
 /// 证据文件相对平台应用数据根目录的固定位置（与登记脚本逐字一致）。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) const EVIDENCE_RELATIVE_PATH: &str = r"Tuvis\CodexOrdinaryNativeDev\evidence-v1.json";
 #[cfg(target_os = "macos")]
 pub(crate) const EVIDENCE_RELATIVE_PATH: &str =
@@ -64,7 +65,7 @@ impl EvidenceRecord {
     ///
     /// 只做结构校验；与本次契约的 F 比对由 `capability::evaluate_one` 完成。
     fn is_usable(&self) -> bool {
-        self.revoked == false
+        !self.revoked
             && self.rule_version == CONTRACT_RULE_VERSION
             && self.operation == "enqueue_loaded_idle_text"
             && self.verdict == "verified"
@@ -159,6 +160,7 @@ impl EvidenceLoad {
 /// 解析并校验证据文件内容（**纯函数**，不碰文件系统）。
 ///
 /// 兼容入口：无「当前 F」可用时只做结构校验（脚本 / 诊断），不参与授权。
+#[allow(dead_code)]
 pub(crate) fn parse_evidence(json: &str) -> EvidenceLoad {
     parse_evidence_for_optional(json, None)
 }
@@ -239,6 +241,8 @@ pub(crate) fn install_test_evidence(load: Option<EvidenceLoad>) {
 
 /// 装载当前运行态的证据（生产读固定路径；测试默认恒为空）。
 pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoad {
+    #[cfg(test)]
+    let _ = current_fingerprint;
     #[cfg(test)]
     {
         // 测试构建：优先注入；**绝不**读真实 `%LOCALAPPDATA%`。
@@ -592,6 +596,7 @@ fn open_readonly_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::F
 }
 
 /// 证据文件大小上限（256 KiB）：正常文件只有数条记录，超限一律按损坏拒绝。
+#[allow(dead_code)]
 pub(crate) const EVIDENCE_MAX_BYTES: u64 = 256 * 1024;
 
 /// 路径自身及全部父链**无重解析点**（逐段 `symlink_metadata`）。
@@ -634,6 +639,7 @@ fn metadata_is_reparse(metadata: &std::fs::Metadata) -> bool {
 ///
 /// 用 `take` 而不是整文件 `read`：即使元数据被并发改写，读取也不会超过上限。
 /// 传**已打开的句柄**（而非路径）：元数据校验与内容读取必须是同一对象。
+#[allow(dead_code)]
 fn read_file_bounded(file: &std::fs::File, expected_len: u64) -> Result<String, ()> {
     use std::io::Read;
     let mut bytes = Vec::new();

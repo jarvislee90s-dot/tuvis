@@ -621,7 +621,7 @@ pub fn read_file_safe_candidate(
     #[cfg(not(unix))]
     {
         let _ = (session_cwd, path, home);
-        return Err(FileRejectReason::PermissionDenied);
+        Err(FileRejectReason::PermissionDenied)
     }
     #[cfg(unix)]
     read_file_at(session_cwd, path, false, home, Some((scope, session_id)))

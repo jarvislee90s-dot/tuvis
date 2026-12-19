@@ -12,6 +12,7 @@
 
 #![cfg(all(windows, debug_assertions))]
 
+#[allow(unused_imports)]
 use super::*;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -789,7 +790,7 @@ impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for B
                     limit: *limit,
                 })
             }
-            ReaderOperation::ReadBusyA(expected) => {
+            ReaderOperation::ReadBusyA(_expected) => {
                 ORDINARY_READ_BUSY_CALLS.fetch_add(1, Ordering::SeqCst);
                 // P0-3：忙闲由夹具显式设定（默认 Idle），用于逐项资格取证。
                 return Ok(ReaderOutcome {
@@ -2895,10 +2896,10 @@ mod capability_policy {
         }
     }
 
-    fn conclusion<'a>(
-        report: &'a CapabilityReport,
+    fn conclusion(
+        report: &CapabilityReport,
         capability: OrdinaryCapability,
-    ) -> &'a CapabilityConclusion {
+    ) -> &CapabilityConclusion {
         report.get(capability).expect("报告必须覆盖全部六项能力")
     }
 

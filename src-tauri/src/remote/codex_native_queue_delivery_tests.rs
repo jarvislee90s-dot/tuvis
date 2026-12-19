@@ -209,6 +209,7 @@ struct Fixture {
     clock: Arc<AtomicI64>,
     calls: Arc<AtomicUsize>,
     rollout: PathBuf,
+    #[allow(dead_code)]
     snapshot: std::cell::RefCell<Vec<Vec<Vec<rusqlite::types::Value>>>>,
 }
 impl Fixture {
@@ -253,6 +254,7 @@ impl Fixture {
             snapshot: std::cell::RefCell::new(Vec::new()),
         }
     }
+    #[allow(dead_code)]
     fn counts(&self) -> (i64, i64) {
         let c = Connection::open(&self.path).unwrap();
         *self.snapshot.borrow_mut() = self.business_snapshot();
@@ -287,6 +289,7 @@ impl Fixture {
         })
         .collect()
     }
+    #[allow(dead_code)]
     fn unchanged(&self, n: (i64, i64)) {
         let before = self.snapshot.borrow().clone();
         assert_eq!(self.business_snapshot(), before, "业务表内容发生变化");
@@ -2382,8 +2385,10 @@ pub(super) enum ReaderFault {
     /// 定点拒绝 `VerifyWatermarkA{FreezeGate1}`（门 1）。
     RejectGate1,
     /// 定点拒绝 `VerifyWatermarkA{CliGate2}`（门 2）。
+    #[allow(dead_code)]
     RejectGate2,
     /// 全部 op 超时（传输不可证）。
+    #[allow(dead_code)]
     Timeout,
 }
 
@@ -2447,12 +2452,12 @@ impl ScriptReader {
         gate: super::codex_native_queue_reader::reader_client::WatermarkGate,
     ) -> bool {
         use super::codex_native_queue_reader::reader_client::WatermarkGate;
-        let rejected = match (self.fault, gate) {
-            (ReaderFault::Timeout, _) => true,
-            (ReaderFault::RejectGate1, WatermarkGate::FreezeGate1) => true,
-            (ReaderFault::RejectGate2, WatermarkGate::CliGate2) => true,
-            _ => false,
-        };
+        let rejected = matches!(
+            (self.fault, gate),
+            (ReaderFault::Timeout, _)
+                | (ReaderFault::RejectGate1, WatermarkGate::FreezeGate1)
+                | (ReaderFault::RejectGate2, WatermarkGate::CliGate2)
+        );
         if rejected {
             return false;
         }
@@ -2683,7 +2688,9 @@ fn protocol_to_formal(watermark: &Watermark) -> Option<FormalWatermark> {
     for (index, pair) in watermark
         .prefix_sha256
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .enumerate()
     {
         let text = std::str::from_utf8(pair).ok()?;
@@ -3216,7 +3223,7 @@ fn codex_native_queue_t2_cancel_during_gate2_wait_discards_success_and_skips_cli
         }
     }
 
-    let f = Fixture::new(crate::session::ProcessForm::App);
+    let _f = Fixture::new(crate::session::ProcessForm::App);
     let _reset = R6ReaderReset;
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     // `Fixture::new` 已装好脚本读者的 `Expected`；这里只把**端口**换成慢读者，

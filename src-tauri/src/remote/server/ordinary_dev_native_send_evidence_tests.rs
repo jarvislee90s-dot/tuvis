@@ -260,7 +260,7 @@ fn ordinary_dev_native_send_evidence_parse_queue_usage_sorts_required_params_by_
 
     let first = probe::parse_queue_usage(thread_first).expect("--thread 在前的帮助必须能解析");
     let second = probe::parse_queue_usage(message_first).expect("--message 在前的帮助必须能解析");
-    fn names<'a>(contract: &'a cap::ArgvContract) -> Vec<&'a str> {
+    fn names(contract: &cap::ArgvContract) -> Vec<&str> {
         contract
             .required_params
             .iter()

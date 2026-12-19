@@ -623,7 +623,7 @@ impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for B
                     limit: *limit,
                 })
             }
-            ReaderOperation::ReadBusyA(expected) => {
+            ReaderOperation::ReadBusyA(_expected) => {
                 ORDINARY_READ_BUSY_CALLS.fetch_add(1, Ordering::SeqCst);
                 // P0-3：忙闲由夹具显式设定（默认 Idle），用于逐项资格取证。
                 return Ok(ReaderOutcome {
@@ -938,6 +938,7 @@ struct SlowAppendEvidenceReader {
     ///
     /// 用来证明「两次读取复用同一次绑定」：不仅是次数各 1，携带的
     /// `expected` 与 `startup` 也必须**逐字一致**。
+    #[allow(clippy::type_complexity)]
     binding_log: Arc<Mutex<Vec<(String, String, String, String)>>>,
 }
 
@@ -1266,6 +1267,7 @@ async fn ordinary_dev_native_send_reconcile_uses_single_binding_off_db_lock() {
 
     // 装慢/计数读者：只统计 ReadAppendEvidenceA 调次，验证证据读取不复用错。
     let append_calls = Arc::new(AtomicUsize::new(0));
+    #[allow(clippy::type_complexity)]
     let binding_log: Arc<Mutex<Vec<(String, String, String, String)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let proxy: Arc<dyn crate::remote::codex_native_queue_reader::reader_client::ReaderClient> =

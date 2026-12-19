@@ -2757,6 +2757,7 @@ pub fn windows_native_queue_candidate_listening_port() -> Option<u16> {
         test
     )
 ))]
+#[allow(dead_code)]
 pub(crate) struct WindowsNativeQueueCandidateListener {
     listener: Option<tokio::net::TcpListener>,
     port: u16,
@@ -2773,6 +2774,7 @@ pub(crate) struct WindowsNativeQueueCandidateListener {
         test
     )
 ))]
+#[allow(dead_code)]
 pub(crate) async fn bind_windows_native_queue_candidate_listener(
 ) -> Result<WindowsNativeQueueCandidateListener, String> {
     let port = crate::candidate_guard::windows_native_queue_candidate_port()
@@ -2801,6 +2803,7 @@ pub(crate) async fn bind_windows_native_queue_candidate_listener(
         test
     )
 ))]
+#[allow(dead_code)]
 fn recover_native_queue_on_startup(state: &RemoteState) -> Result<(), String> {
     if crate::remote::codex_native_queue::candidate_enabled() {
         let now = (state.now_source)();
@@ -2826,6 +2829,7 @@ fn recover_native_queue_on_startup(state: &RemoteState) -> Result<(), String> {
         test
     )
 ))]
+#[allow(dead_code)]
 pub(crate) fn serve_windows_native_queue_candidate_listener(
     mut reserved: WindowsNativeQueueCandidateListener,
 ) -> Result<(), String> {
@@ -3089,7 +3093,7 @@ fn scoped_dev_remote_state(
             relay_observations: Vec::new(),
         }),
         confirm_source: Box::new(|_, _, _| Err("codex_native_dev_confirm_source_disabled".into())),
-        pairing_counter: Box::new(|| Vec::new()),
+        pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),
         board_hidden_unhide: Arc::new(|_| 0),
@@ -3184,6 +3188,7 @@ fn scoped_dev_remote_state(
         test
     )
 ))]
+#[allow(clippy::result_large_err)]
 fn scoped_dev_canonicalize_identity(
     req: &mut axum::extract::Request,
     device: &str,
@@ -3593,6 +3598,7 @@ pub(crate) struct ScopedDevScope {
     /// 批准 A。
     pub approved_thread_id: String,
     /// 专用 scope 标识（票据/代际绑定用）。
+    #[allow(dead_code)]
     pub scope_id: String,
 }
 

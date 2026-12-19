@@ -122,6 +122,7 @@ pub(crate) use posix_sqlite::open_readonly_guarded_existing;
         feature = "codex-ordinary-native-dev"
     )
 ))]
+#[allow(unused_imports)]
 pub(super) use bound::{
     execute_reader_operation as execute_reader_operation_raw, ReaderClosePhase, ReaderDiagnostics,
     ReaderObserver, ReaderPoint, ReaderScope,
@@ -334,6 +335,7 @@ impl NqReaderError {
     }
 
     /// 正式历史读取的对外类型化错误（403 来源未证 / 404 记录缺失）。
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn into_formal_read_error(&self) -> CodexAppFormalReadError {
         match self.locator_error() {
             NqLocatorError::ThreadInvalid => CodexAppFormalReadError::SessionIdInvalid,
@@ -392,6 +394,7 @@ pub(crate) struct NativeQueueAppThreadLocator {
 #[derive(Debug, Clone)]
 pub(crate) struct NativeQueueRuntime {
     pub locator: NativeQueueAppThreadLocator,
+    #[allow(dead_code)]
     pub test_only: bool,
 }
 
@@ -964,6 +967,7 @@ pub(crate) fn reader_expected_slot_is_empty_for_test() -> bool {
 
 /// 一次性建立原生队列运行态；普通 debug / 错 identifier / 无守卫许可一律拒绝。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn establish(
     _permit: NativeQueueStartupPermit,
     runtime: NativeQueueRuntime,
@@ -1243,6 +1247,7 @@ static BOUND_VERIFIED_LOCATOR_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(test, windows))]
+#[allow(dead_code)]
 pub(crate) fn reset_parent_locator_call_counters() {
     use std::sync::atomic::Ordering;
     VERIFY_UNCHANGED_CALLS.store(0, Ordering::SeqCst);
@@ -1250,6 +1255,7 @@ pub(crate) fn reset_parent_locator_call_counters() {
 }
 
 #[cfg(all(test, windows))]
+#[allow(dead_code)]
 pub(crate) fn parent_locator_call_counts() -> (usize, usize) {
     use std::sync::atomic::Ordering;
     (
@@ -1393,6 +1399,7 @@ fn path_is_reparse_point(path: &Path) -> bool {
 #[cfg(any(windows, target_os = "macos"))]
 impl NativeQueueAppThreadLocator {
     /// 解析并证明批准线程 A 的完整身份（资料根 + `.codex` 根 + 索引 + rollout 首行 + 句柄身份）。
+    #[allow(dead_code)]
     pub(crate) fn resolve(thread_id: &str) -> Result<Self, NqLocatorError> {
         let data_root = super::codex_native_queue::candidate_data_root_isolated()
             .map_err(|_| NqLocatorError::DataRootNotIsolated)?;
@@ -1794,6 +1801,7 @@ fn run_reader_typed_with_scope(
 /// 读者调用移入 `spawn_blocking`，必须改用
 /// [`run_reader_typed_with`] 并**先捕获**端口 `Arc`（注入缝是线程局部的）。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 fn run_reader_typed(
     thread_id: &str,
     operation: crate::remote::codex_native_queue_reader::reader_client::ReaderOperation,
@@ -2090,6 +2098,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// 绑定复核（`VerifyBoundA`）——**当前线程**的端口版本。
+    #[allow(dead_code)]
     pub(crate) fn verify_via_reader(&self) -> Result<(), NqReaderError> {
         use crate::remote::codex_native_queue_reader::reader_client::capture_reader_client;
         let client = capture_reader_client()
@@ -2102,6 +2111,7 @@ impl NativeQueueAppThreadLocator {
     /// 普通 Windows dev 的按动作绑定专用：`Expected` 由同一动作的
     /// `resolve_via_reader_unregistered` 产出并按 offer 持有，绝不在两张卡之间
     /// 通过全局槽相互覆盖（设计 §3.6 / Task 3 Step 3）。
+    #[allow(dead_code)]
     pub(crate) fn verify_bound_with_expected(
         &self,
         expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
@@ -2199,6 +2209,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// 正式历史读取（`ReadMessagesA`）——**当前线程**的端口版本。
+    #[allow(dead_code)]
     pub(crate) fn read_messages_via_reader(
         &self,
         limit: usize,
@@ -2340,8 +2351,6 @@ impl NativeQueueAppThreadLocator {
         watermark: &crate::remote::codex_native_queue_reader::protocol::Watermark,
         gate: crate::remote::codex_native_queue_reader::reader_client::WatermarkGate,
     ) -> Result<(), NqReaderError> {
-        use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
-        use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         let expected = self.reader_expected()?;
         self.verify_watermark_with_expected(&expected, watermark, gate)
     }
@@ -2416,8 +2425,6 @@ impl NativeQueueAppThreadLocator {
         stored_user_end: Option<u64>,
     ) -> Result<crate::remote::codex_native_queue_reader::protocol::AppendEvidence, NqReaderError>
     {
-        use crate::remote::codex_native_queue_reader::protocol::ReaderSuccess;
-        use crate::remote::codex_native_queue_reader::reader_client::ReaderOperation;
         let expected = self.reader_expected()?;
         self.read_append_evidence_with_expected(&expected, watermark, stored_user_end)
     }

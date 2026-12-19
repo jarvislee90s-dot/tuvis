@@ -626,6 +626,7 @@ mod multiwindow_binding_tests {
     use super::*;
 
     const WS: &str = "aaaa00001111";
+    #[allow(dead_code)]
     const ID_A: &str = "01234567-89ab-7def-8123-000000000001";
     const ID_B: &str = "01234567-89ab-7def-8123-000000000002";
     const H_A: &str = "8f434346648f";
@@ -1401,7 +1402,7 @@ COUNTS nodes=249 calls=1356 rows=1 unknown=0 brake=0 failed=0 titleStable=1
 ";
         assert!(evaluate_multiwindow_frame_text(&format!(
             "{}{}",
-            frame(&[block.clone()], 1),
+            frame(std::slice::from_ref(&block), 1),
             legacy
         ))
         .is_err());
@@ -1485,6 +1486,7 @@ WINDOW_COUNT=0
         // WINDOW_TITLE_HASH → DIAG NODES → CURRENT_ROWS → DIAG CURRENT* →
         // DIAG TITLE_HASH_COUNT → DIAG STRUCTURAL_UNKNOWN → ROWSET_COMPLETENESS →
         // DIAG TITLE_EQ_CURRENT → ROWS → COUNTS → GROUPS → WINDOW_END。
+        #[allow(clippy::too_many_arguments)]
         fn block(
             identity: &str,
             index: usize,
@@ -1930,6 +1932,7 @@ mod binding_tests {
     /// 判定要求每行 `workspace_key` 与它相等 —— AX 证归属，索引证身份。
     const WS: &str = "aaaa00001111";
     const OTHER_WS: &str = "ws-other";
+    #[allow(dead_code)]
     const ID_A: &str = "01234567-89ab-7def-8123-000000000001";
     const ID_B: &str = "01234567-89ab-7def-8123-000000000002";
     const H_A: &str = "8f434346648f";
@@ -2916,7 +2919,7 @@ COUNTS nodes=1 calls=1 rows=0 unknown=0 brake=0 failed=1 titleStable=1
 
     #[test]
     fn frame_parse_error_messages_never_echo_content() {
-        let leaky = format!("WINDOW_TITLE_HASH=secret-project-path-xyz\n");
+        let leaky = "WINDOW_TITLE_HASH=secret-project-path-xyz\n".to_string();
         let err = evaluate_frame_text(&leaky, 7).unwrap_err();
         assert!(!err.contains("secret"), "错误信息不得回显原始内容: {err}");
         assert!(err.starts_with("AX_BINDING_FRAME_"), "{err}");
@@ -4197,6 +4200,7 @@ mod navigation_tests {
     use super::*;
 
     const WS: &str = "aaaa00001111";
+    #[allow(dead_code)]
     const ID_A: &str = "01234567-89ab-7def-8123-000000000001";
     const ID_B: &str = "01234567-89ab-7def-8123-000000000002";
     const H_A: &str = "8f434346648f";
@@ -4496,14 +4500,13 @@ mod navigation_tests {
         for row_id in ["row-current", "row-other"] {
             for report_hash in [H_A, H_B] {
                 let r = report_for_resolver(report_hash);
-                let base =
-                    resolve_current_target(&r, &approved_for_resolver(), |h| resolver_idx(h));
+                let base = resolve_current_target(&r, &approved_for_resolver(), resolver_idx);
                 let with_row = resolve_current_target_for_row(
                     &r,
                     &approved_for_resolver(),
                     row_id,
                     "g1",
-                    |h| resolver_idx(h),
+                    resolver_idx,
                 );
                 match base {
                     TargetBinding::Matched => {

@@ -326,6 +326,7 @@ impl FakePrimitives {
         self.lock().open_calls
     }
 
+    #[allow(dead_code)]
     fn install_root_calls(&self) -> usize {
         self.lock().install_root_calls
     }
@@ -334,6 +335,7 @@ impl FakePrimitives {
         self.lock().storage_reads
     }
 
+    #[allow(dead_code)]
     fn stamp_at_log(&self) -> Vec<PathBuf> {
         self.lock().stamp_at_log.clone()
     }

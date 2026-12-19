@@ -5620,6 +5620,7 @@ mod nq_desktop_snapshot_dispatch_tests {
     /// 2) 通用扫描调用计数为 0；
     /// 3) B 线程与其它工具历史文件的打开次数为 0。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn nq_candidate_desktop_snapshot_read_serves_a_without_generic_scan() {
         let fixture = Fixture::new();
         assert!(

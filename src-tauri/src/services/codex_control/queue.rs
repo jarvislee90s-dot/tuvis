@@ -185,6 +185,7 @@ pub struct ActionSnapshot {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) enum UiaPhaseAdvance {
     Advanced,
     Stale,
@@ -701,6 +702,7 @@ impl ActionStore {
 
     /// 仅仍持有屏障的 UIA 动作可以持久推进写入阶段。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn advance_uia_phase(
         &self,
         action_id: &str,
@@ -712,6 +714,7 @@ impl ActionStore {
 
     /// 提交前持久冻结原动作的正式历史水位、代际和精确载荷摘要。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn advance_uia_submit_with_evidence(
         &self,
         action_id: &str,
@@ -807,6 +810,7 @@ impl ActionStore {
     /// 可以继续调用置前。已存在记录、资格失效或落库失败都返回 false，调用方
     /// 必须零置前退出。`attempted_at` 只是事实时间，不表示置前成功。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn record_uia_foreground_attempt(
         &self,
         action_id: &str,
@@ -850,6 +854,7 @@ impl ActionStore {
     /// 与 `register_reserved` 的拒绝条件同源，用于区分“线程被 IPC 占用”
     /// 与“账本存储错误”，避免把前者折叠成普通重复动作。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn uia_thread_occupied(&self, thread_id: &str) -> Result<bool, StoreError> {
         self.with(|c| {
             c.query_row(
@@ -868,6 +873,7 @@ impl ActionStore {
     /// 重放/重复登记必须按**阶段表**回答，不能只看 `state='reserved'` 就猜
     /// “可能已提交”。读失败按 `Err` 传播，调用方保持未知。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn uia_phase(&self, action_id: &str) -> Result<Option<String>, StoreError> {
         self.with(|c| {
             c.query_row(
@@ -886,6 +892,7 @@ impl ActionStore {
     /// `Err(code)` 时调用方必须让对应底层调用为零；许可可能被 Invoke 前一刻的
     /// 吊销/暂停改变，因此只在最终边界调用，不用早期查询代替。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn uia_final_write_permit(
         &self,
         action_id: &str,
@@ -907,6 +914,7 @@ impl ActionStore {
 
     /// 与 NotSent 回执原子添加「已证未改稿」的事实，不回退曾到达的尝试边界。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn finish_uia_pre_side_effect(
         &self,
         receipt: &ActionReceipt,

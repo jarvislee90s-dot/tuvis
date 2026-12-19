@@ -811,6 +811,7 @@ impl ScopedDevStartupPermit {
     /// **测试专用**完整绑定构造（集成测试以 `#[path]` 挂载本文件时 `cfg(test)`
     /// 为假，因此不加 `cfg(test)`；命名带 `test_` 前缀，生产代码不使用）。
     /// 字段与生产构造同形，便于断言「不一致即拒绝」。
+    #[allow(clippy::too_many_arguments)]
     pub fn from_test_binding(
         assembly: BuildAssembly,
         runtime_root: PathBuf,

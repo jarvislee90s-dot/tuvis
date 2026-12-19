@@ -5159,6 +5159,7 @@ where
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 const CANDIDATE_TOGGLE_DISABLED: &str =
     "CANDIDATE_TOGGLE_DISABLED: The Windows candidate listener is managed by the candidate process. Exit the candidate to stop it.";
 
@@ -5383,6 +5384,7 @@ fn status_enabled(db_enabled: bool, handle_alive: bool) -> bool {
 
 /// Windows 候选只发布自己的 LAN 监听和配对信息，不读常规通道配置或隧道快照。
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn windows_uia_candidate_status_payload(
     listening_port: Option<u16>,
     lan_ips: impl FnOnce() -> Vec<String>,
@@ -11198,6 +11200,7 @@ mod ordinary_dev_production_startup_tests {
     };
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn ordinary_dev_native_send_production_startup_recovers_before_serve_on() {
         let _lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
             .lock()

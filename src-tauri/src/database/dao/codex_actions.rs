@@ -1623,6 +1623,7 @@ fn read_uia_ticket_conn(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn uia_registered_ticket_matches_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -2329,6 +2330,7 @@ pub(crate) fn native_queue_thread_barrier_conn(
 
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum UiaTicketRegistration {
     Reserved,
     NotSent,
@@ -2344,6 +2346,7 @@ pub(crate) enum UiaTicketRegistration {
 /// 发送（含零写拒绝）一律传 `false`。用途判定与动作登记在同一 IMMEDIATE
 /// 事务内完成，避免「查时无用途 → 写时用途已冻结」的竞态。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn register_ticketed_uia_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -2491,6 +2494,7 @@ fn read_uia_w4_purpose_conn(
 
 /// 只读查询用途行（POST 入口先查它决定是否允许普通发送链；不写任何东西）。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn uia_w4_purpose_conn(
     conn: &Connection,
     action_id: &str,
@@ -2501,6 +2505,7 @@ pub(crate) fn uia_w4_purpose_conn(
 /// T6 P1-1：手机 `bind` 的用途行 CAS 插入结果。
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum UiaW4BindOutcome {
     /// 首次登记成功；携带服务端用途修订（首次恒为 1）。
     Bound(i64),
@@ -2525,7 +2530,7 @@ pub(crate) enum UiaW4BindOutcome {
 ///
 /// 调用方必须只把 `Bound`/`Idempotent` 当作可继续；其余分支零写。
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn bind_uia_w4_purpose_conn(
     conn: &Connection,
     action_id: &str,
@@ -2828,7 +2833,7 @@ pub(crate) fn resolve_uia_w4_terminal_conn(
 /// 时写 NotSent 墓碑。调用方必须已在本轮**精确临时稿在场**时取得持久拒绝理由。
 /// 旧行（新列 NULL）→ `Invalid`（零写，不升级）。
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn settle_uia_w4_purpose_refusal_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -2887,6 +2892,7 @@ pub(crate) fn settle_uia_w4_not_sent_conn(
 /// 同一事务内核对用途行、冻结原票摘要、原票行与动作行身份/正文；任一项不符
 /// 零写返回 false，绝不借用途行收束无关动作。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn settle_stale_uia_w4_reserved_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -2934,6 +2940,7 @@ pub(crate) fn settle_stale_uia_w4_reserved_conn(
 /// GET 用的统一判定结果。
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum UiaExpiredResolution {
     /// 无用途行，且已按既有规则封印（原票匹配、过期、事务内无行）。
     NeverRegistered,
@@ -2954,6 +2961,7 @@ pub(crate) enum UiaExpiredResolution {
 /// * 有用途行：按 [`resolve_uia_w4_terminal_in_tx`] 同一判定返回
 ///   `W4Settled`/`W4Active`/`Invalid`，绝不先写“从未登记”，也不得封印原票。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn resolve_expired_uia_action_conn(
     conn: &Connection,
     ticket: &UiaTicketIdentity<'_>,
@@ -3002,6 +3010,7 @@ pub(crate) fn resolve_expired_uia_action_conn(
 
 /// 当前原票（无论 registered/开放）的截止时间；`expired` 封印或行缺失 → None。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn current_uia_ticket_expires_conn(
     conn: &Connection,
     action_id: &str,
@@ -3046,6 +3055,7 @@ pub(crate) fn uia_foreground_attempted_conn(
 ///
 /// 返回 `Err(code)` 时调用方必须让对应底层调用为零，并按实际阶段落账。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn uia_final_write_permit_conn(
     conn: &Connection,
     action_id: &str,

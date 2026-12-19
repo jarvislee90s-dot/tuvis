@@ -1750,6 +1750,7 @@ impl AxProvider for FakeAxProvider {
 mod tests {
     use super::*;
 
+    #[allow(dead_code)]
     fn host() -> HostIdentity {
         HostIdentity {
             pid: 2075,
@@ -1956,6 +1957,7 @@ mod sequence_tests {
     const ID_A: &str = "01234567-89ab-7def-8123-000000000001";
     const ID_B: &str = "01234567-89ab-7def-8123-000000000002";
 
+    #[allow(dead_code)]
     fn host() -> HostIdentity {
         HostIdentity {
             pid: 2075,
@@ -3424,7 +3426,8 @@ mod sequence_tests {
     /// 没有 `resolve_current_target_for_row` 时，这条会通过：
     /// * 四态判定看"current 行标题 + 项目 + 索引"→ 指向 A，`Matched`；
     /// * `prefill_refusal` 只看"观测自报的行身份 == 键里的行身份"→ B == B，通过；
-    /// 两边各自成立，而 `set_text` 以 B 寻址 —— 消息进了另一条会话。
+    ///
+    ///   两边各自成立，而 `set_text` 以 B 寻址 —— 消息进了另一条会话。
     #[test]
     fn frame_proving_a_cannot_authorize_a_write_addressed_to_b() {
         let provider = FakeAxProvider::new()

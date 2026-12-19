@@ -306,17 +306,19 @@ fn f0_probe_only_suppresses_windows_devtools() {
 }
 
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub(crate) use windows_candidate_common::ensure_isolated_e2e_root;
 
 /// 原生队列守卫阶段预留的监听句柄，由 NQ server 取走。
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub(crate) use windows_native_queue::take_reserved_listener as take_windows_native_queue_candidate_listener;
 /// 原生队列候选启动守卫（T4 GREEN 在监听前调用）。
 #[cfg(windows)]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use windows_native_queue::verify_windows_native_queue_startup;
 #[cfg(all(windows, test, debug_assertions))]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use windows_native_queue::verify_windows_native_queue_startup_with_args;
 /// 原生队列测试宿主（`native_queue_candidate_e2e`）的隔离根入口。
 ///
@@ -740,10 +742,7 @@ mod windows_native_queue {
                             meta.is_dir()
                         } else {
                             meta.is_file()
-                        }) =>
-                {
-                    ()
-                }
+                        }) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 _ => return Err(UNSAFE_DATA),
             }
@@ -799,6 +798,7 @@ mod windows_native_queue {
             .is_some()
     }
 
+    #[allow(dead_code)]
     pub(crate) struct WindowsNativeQueueStartup {
         pub root: PathBuf,
         _lease: WindowsUiaLease,
@@ -851,10 +851,9 @@ mod windows_native_queue {
         // 监听句柄先于日志/建库/扫描副作用：端口被占即在此失败，不先落 DB。
         reserve_listener(port)?;
         std::env::set_var("TUVIS_HOME", &root);
-        scope_preflight().map_err(|error| {
+        scope_preflight().inspect_err(|_| {
             // 预约失败时释放句柄，避免卡死后续启动尝试。
             let _ = take_reserved_listener();
-            error
         })?;
         PORT.set(port)
             .map_err(|_| "windows_native_queue_candidate_already_initialized")?;
@@ -992,7 +991,6 @@ mod windows_native_queue {
                 WINDOWS_NATIVE_QUEUE_IDENTIFIER,
                 "com.jarvis.tuvis.windows-native-queue-candidate"
             );
-            assert!(!"com.jarvis.tuvis.windows-uia-candidate".is_empty());
             assert_ne!(
                 WINDOWS_NATIVE_QUEUE_IDENTIFIER,
                 "com.jarvis.tuvis.windows-uia-candidate"
@@ -1350,6 +1348,7 @@ mod windows_codex_native_dev {
     /// 专用形态的专用目录名（`%LOCALAPPDATA%\Tuvis\CodexNativeDev`）。
     pub(super) const DEV_DIR_NAME: &str = "CodexNativeDev";
     /// `%LOCALAPPDATA%` 下的父目录名。
+    #[allow(dead_code)]
     const DEV_PARENT_NAME: &str = "Tuvis";
 
     /// 专用形态启动守卫的产物：持有**独占 lease** 与**预留 listener**。
@@ -1357,6 +1356,7 @@ mod windows_codex_native_dev {
     /// **不写 M1 的全局 port/locator**：M1 的 `PORT` OnceLock 与
     /// `codex_native_queue_identity::establish` 全局单例都不碰——专用形态的
     /// 监听句柄只经本类型传到专用 listener。
+    #[allow(dead_code)]
     pub(crate) struct WindowsCodexNativeDevStartup {
         /// 专用运行根（canonical 化后）。
         pub root: PathBuf,
@@ -1370,6 +1370,7 @@ mod windows_codex_native_dev {
         _lease: WindowsUiaLease,
     }
 
+    #[allow(dead_code)]
     impl WindowsCodexNativeDevStartup {
         /// 取走已预留的监听句柄（供专用 listener 转成 tokio listener）。
         pub(crate) fn take_listener(&mut self) -> Option<std::net::TcpListener> {
@@ -1733,10 +1734,9 @@ mod windows_codex_native_dev {
         // 监听句柄先于日志/建库/扫描副作用：**绑定 profile 指定的 listenIp**（缺口 1），
         // 端口固定；实际地址断言不通过即在此失败。
         let listen_addr = reserve_listener(listen_ip)?;
-        let facts = scope_preflight().map_err(|error| {
+        let facts = scope_preflight().inspect_err(|_| {
             // 前置检查失败时释放句柄，避免卡死后续启动尝试。
             let _ = take_reserved_listener();
-            error
         })?;
         // ---- 绑定事实复核（守卫侧第一道；策略侧 ScopedDevPolicy::new 再核一次）----
         if !binding_facts_ok(&facts) {

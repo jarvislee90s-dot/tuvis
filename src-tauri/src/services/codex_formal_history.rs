@@ -1708,7 +1708,6 @@ fn classify_formal_turn_event(
 }
 
 #[cfg(windows)]
-
 /// 目标线程是否有**运行中**的回合（窗口之外的"忙闲"证据）。
 ///
 /// # 返回值语义
