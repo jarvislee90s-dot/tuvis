@@ -84,11 +84,16 @@ export default function CodexOperationToolbar({
     const hideDisallowed = stale === true && !reconnecting;
     return {
       // T03：正常连接或同身份重连窗内按支持态保持芯片稳定；
-      // P1-DIAG：过期镜像（非重连沿用）或未过审能力门（capability_unverified）
+      // P1-DIAG：过期镜像（非重连沿用）、未过审能力门（capability_unverified）或
+      // 非重连态下无实证且当前不可用（!allowed && evidence === "none"）
       // 均不是当前可执行，不与适配详情「不可用」自相矛盾。
       supported: entries.filter(([, status]) => {
         if (supportOf(status) !== "supported") return false;
-        if (hideDisallowed || (!status.allowed && status.reasonCode === "capability_unverified")) {
+        if (
+          hideDisallowed ||
+          (!status.allowed && status.reasonCode === "capability_unverified") ||
+          (!reconnecting && !status.allowed && status.evidence === "none")
+        ) {
           return false;
         }
         return true;
