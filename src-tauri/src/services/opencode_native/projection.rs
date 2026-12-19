@@ -2317,7 +2317,7 @@ impl NativeHub {
                 .sessions
                 .get(&view.session_id)
                 .and_then(|entry| entry.snapshot.as_ref())
-                .and_then(|snap| snap.native_project_id.clone())
+                .map(|snap| snap.target.directory.to_string_lossy().into_owned())
                 .unwrap_or_default();
             (state.source_revision, started, explicit, version, project_id)
         };

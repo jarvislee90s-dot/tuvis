@@ -1330,7 +1330,7 @@ mod tests {
             VALUES ('a','d','s','svc',1,1,'/a','send','hash-a','queued',0,0),
                    ('b','d','s','svc',1,1,'/b','send','hash-b','queued',0,0),
                    ('c','d','s','svc',1,1,'/a','send','hash-c','queued',0,0);
-            INSERT INTO opencode_outbox VALUES
+            INSERT INTO opencode_outbox (seq, action_id, session_id, command_json, text_summary, attachment_count) VALUES
                 (1,'a','s','payload-a','first',0), (2,'b','s','payload-b','second',1),
                 (3,'c','s','payload-c','third',0), (4,'orphan','s','orphan','unknown',0);
         "#,
