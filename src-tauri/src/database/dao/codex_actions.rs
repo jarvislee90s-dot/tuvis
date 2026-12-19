@@ -2083,6 +2083,45 @@ pub(crate) fn native_queue_local_enqueue_blocked_conn(
     )
 }
 
+/// 仅释放因 `nq_turn_aborted`（明确已送达后被用户/宿主中止）遗留的原生队列硬屏障。
+/// 绝不触碰 `nq_rollout_malformed`、`nq_host_generation_changed`、`nq_ambiguous_user_messages`
+/// 等真正未知异常的屏障。
+pub(crate) fn release_aborted_nq_barriers_conn(
+    conn: &Connection,
+    thread_id: &str,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE codex_actions
+         SET compat_outstanding = 0,
+             barrier_force_released_at = ?2,
+             updated_at = ?2
+         WHERE thread_id = ?1
+           AND route = 'desktop_native_queue'
+           AND state = 'unknown'
+           AND compat_outstanding = 1
+           AND barrier_force_released_at IS NULL
+           AND EXISTS (
+               SELECT 1 FROM codex_native_queue_actions q
+               WHERE q.action_id = codex_actions.action_id
+                 AND q.reason_code = 'nq_turn_aborted'
+           )",
+        params![thread_id, now],
+    )
+}
+
+/// 仅清除因打断流程写入的 `interrupt_pending` 自动临时暂停行，绝不清除用户手动暂停。
+pub(crate) fn clear_interrupt_pending_pause_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM codex_queue_pause
+         WHERE thread_id = ?1 AND pause_reason = 'interrupt_pending'",
+        [thread_id],
+    )
+}
+
 pub(crate) enum LocalQueueEnqueueOutcome {
     Enqueued { row: ActionRow, position: usize },
     BarrierPresent,
@@ -9119,5 +9158,64 @@ mod tests {
             .unwrap(),
             UiaW4BindOutcome::Conflict
         );
+    }
+
+    #[test]
+    fn release_aborted_nq_barriers_only_clears_turn_aborted_and_preserves_unknowns() {
+        let c = mem();
+        let device = "dev-aborted-test";
+        let now = 1_700_000_000_000i64;
+        for (aid, reason) in [
+            ("nq-aborted-1", "nq_turn_aborted"),
+            ("nq-malformed-1", "nq_rollout_malformed"),
+            ("nq-gen-1", "nq_host_generation_changed"),
+        ] {
+            c.execute(
+                "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, payload_hash, client_message_id, state, route, compat_outstanding, created_at, updated_at)
+                 VALUES (?1, ?2, 'dev', ?3, 'send', 'h', ?1, 'unknown', 'desktop_native_queue', 1, ?4, ?4)",
+                params![aid, device, THREAD, now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO codex_native_queue_actions (action_id, ticket_digest, host_generation, package_version, cli_version, cli_path_digest, rollout_path_digest, watermark_json, phase, might_have_submitted, reason_code, created_at, updated_at)
+                 VALUES (?1, 'td', 'hg', 'pv', 'cv', 'cpd', 'rpd', '{}', 'unknown', 1, ?2, ?3, ?3)",
+                params![aid, reason, now],
+            )
+            .unwrap();
+        }
+
+        let released = release_aborted_nq_barriers_conn(&c, THREAD, now + 1000).unwrap();
+        assert_eq!(released, 1);
+
+        let outstanding = |aid: &str| -> i64 {
+            c.query_row(
+                "SELECT compat_outstanding FROM codex_actions WHERE action_id = ?1",
+                [aid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(outstanding("nq-aborted-1"), 0);
+        assert_eq!(outstanding("nq-malformed-1"), 1);
+        assert_eq!(outstanding("nq-gen-1"), 1);
+
+        // 验证 clear_interrupt_pending_pause_conn 只清 interrupt_pending、保留 user_pause
+        c.execute(
+            "INSERT INTO codex_queue_pause (thread_id, paused_at, pause_reason, pause_token)
+             VALUES (?1, ?2, 'interrupt_pending', 'tok-auto')",
+            params![THREAD, now],
+        )
+        .unwrap();
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 1);
+        assert!(queue_pause_conn(&c, THREAD).unwrap().is_none());
+
+        c.execute(
+            "INSERT INTO codex_queue_pause (thread_id, paused_at, pause_reason, pause_token)
+             VALUES (?1, ?2, 'user_pause', 'tok-user')",
+            params![THREAD, now],
+        )
+        .unwrap();
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 0);
+        assert!(queue_pause_conn(&c, THREAD).unwrap().is_some());
     }
 }

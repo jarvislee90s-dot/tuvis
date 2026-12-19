@@ -26,7 +26,25 @@ pub enum StopEscapeChannel {
     None,
 }
 
-/// 下发给 `GET /session-send-info` 与 `GET /codex/thread` 的只读逃生能力字段。
+/// `stopEscape.continueChannel` 枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueEscapeChannel {
+    NarrowUiContinue,
+    None,
+}
+
+/// `stopEscape.composerState` 枚举：远程主按钮三态 + 窗口失配显式态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposerControlState {
+    Normal,
+    RunningStop,
+    PausedContinue,
+    WindowMismatch,
+}
+
+/// 下发给 `GET /session-send-info`、`GET /codex/thread` 与 `GET /codex/stop-escape` 的只读逃生能力字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopEscapeInfo {
@@ -35,6 +53,14 @@ pub struct StopEscapeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     pub requires_ax_permission: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub continue_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub continue_channel: Option<ContinueEscapeChannel>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub continue_reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub composer_state: Option<ComposerControlState>,
 }
 
 impl StopEscapeInfo {
@@ -44,6 +70,10 @@ impl StopEscapeInfo {
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
             requires_ax_permission: false,
+            continue_available: false,
+            continue_channel: None,
+            continue_reason_code: None,
+            composer_state: Some(ComposerControlState::RunningStop),
         }
     }
 
@@ -53,16 +83,149 @@ impl StopEscapeInfo {
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
             requires_ax_permission: false,
+            continue_available: false,
+            continue_channel: None,
+            continue_reason_code: None,
+            composer_state: Some(ComposerControlState::RunningStop),
         }
     }
 
     pub fn unavailable(reason_code: impl Into<String>, requires_ax_permission: bool) -> Self {
+        let code = reason_code.into();
+        let composer_state = if code == "stop_window_mismatch" {
+            Some(ComposerControlState::WindowMismatch)
+        } else {
+            Some(ComposerControlState::Normal)
+        };
         Self {
             available: false,
             channel: StopEscapeChannel::None,
-            reason_code: Some(reason_code.into()),
+            reason_code: Some(code),
             requires_ax_permission,
+            continue_available: false,
+            continue_channel: None,
+            continue_reason_code: None,
+            composer_state,
         }
+    }
+
+    /// 附加 Continue 按钮探测结果（仅当 Stop 不可用时用于暂停态恢复）。
+    pub fn with_continue_probe(mut self, status: StopLocateStatus) -> Self {
+        match status {
+            StopLocateStatus::Ready => {
+                self.continue_available = true;
+                self.continue_channel = Some(ContinueEscapeChannel::NarrowUiContinue);
+                self.continue_reason_code = None;
+                self.composer_state = Some(ComposerControlState::PausedContinue);
+            }
+            StopLocateStatus::WindowMismatch => {
+                self.continue_available = false;
+                self.continue_channel = Some(ContinueEscapeChannel::None);
+                self.continue_reason_code = Some("continue_window_mismatch".to_string());
+                self.composer_state = Some(ComposerControlState::WindowMismatch);
+            }
+            StopLocateStatus::AxPermissionRequired => {
+                self.continue_available = false;
+                self.continue_channel = Some(ContinueEscapeChannel::None);
+                self.continue_reason_code = Some("ax_permission_required".to_string());
+                self.requires_ax_permission = true;
+            }
+            other => {
+                self.continue_available = false;
+                self.continue_channel = Some(ContinueEscapeChannel::None);
+                self.continue_reason_code =
+                    other.reason_code().map(|code| code.replace("stop_", "continue_"));
+            }
+        }
+        self
+    }
+}
+
+/// Continue 按钮单次触发 + 短窗只读核验结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NarrowContinueOutcome {
+    Continued,
+    NoPausedQueue { reason_code: String },
+    Refused {
+        reason_code: String,
+        requires_ax_permission: bool,
+    },
+    Uncertain { reason_code: String },
+}
+
+/// 可测试的 Continue 执行核：单次触发（零自动重试），随后在短窗内轮询
+/// 确认 Continue 按钮消失或 Stop 按钮重新出现（即队列已恢复消费）。
+pub fn execute_narrow_continue<FPress, FPollContinue, FPollStop>(
+    mut press_once: FPress,
+    mut poll_continue: FPollContinue,
+    mut poll_stop: FPollStop,
+    max_polls: usize,
+) -> NarrowContinueOutcome
+where
+    FPress: FnMut() -> StopPressOutcome,
+    FPollContinue: FnMut() -> StopLocateStatus,
+    FPollStop: FnMut() -> StopLocateStatus,
+{
+    match press_once() {
+        StopPressOutcome::NotFound => {
+            return NarrowContinueOutcome::NoPausedQueue {
+                reason_code: "continue_button_not_found".to_string(),
+            };
+        }
+        StopPressOutcome::Ambiguous => {
+            return NarrowContinueOutcome::Refused {
+                reason_code: "continue_button_ambiguous".to_string(),
+                requires_ax_permission: false,
+            };
+        }
+        StopPressOutcome::AmbiguousWindow => {
+            return NarrowContinueOutcome::Refused {
+                reason_code: "ambiguous_window".to_string(),
+                requires_ax_permission: false,
+            };
+        }
+        StopPressOutcome::WindowMismatch => {
+            return NarrowContinueOutcome::Refused {
+                reason_code: "continue_window_mismatch".to_string(),
+                requires_ax_permission: false,
+            };
+        }
+        StopPressOutcome::AxPermissionRequired => {
+            return NarrowContinueOutcome::Refused {
+                reason_code: "ax_permission_required".to_string(),
+                requires_ax_permission: true,
+            };
+        }
+        StopPressOutcome::Unavailable => {
+            return NarrowContinueOutcome::Refused {
+                reason_code: "continue_ui_unavailable".to_string(),
+                requires_ax_permission: false,
+            };
+        }
+        StopPressOutcome::PressFailed => {
+            for _ in 0..max_polls {
+                if poll_continue() == StopLocateStatus::NotFound
+                    || poll_stop() == StopLocateStatus::Ready
+                {
+                    return NarrowContinueOutcome::Continued;
+                }
+            }
+            return NarrowContinueOutcome::Uncertain {
+                reason_code: "continue_press_failed_uncertain".to_string(),
+            };
+        }
+        StopPressOutcome::Pressed => {}
+    }
+
+    for _ in 0..max_polls {
+        if poll_continue() == StopLocateStatus::NotFound
+            || poll_stop() == StopLocateStatus::Ready
+        {
+            return NarrowContinueOutcome::Continued;
+        }
+    }
+    NarrowContinueOutcome::Uncertain {
+        reason_code: "continue_unverified".to_string(),
     }
 }
 
@@ -98,6 +261,70 @@ pub fn should_route_narrow_ui_stop(is_codex_app: bool, ipc_interrupt_capable: bo
     is_codex_app && !ipc_interrupt_capable
 }
 
+/// 统一只读三态探测（`running_stop` / `paused_continue` / `normal` / `window_mismatch`）。
+///
+/// 内置 1200ms 短缓存（防 `GET /codex/stop-escape` 与紧随的 `GET /session-send-info`
+/// 重复遍历同一 AX 树）；写操作（Stop / Continue）前后应调用 [`invalidate_escape_probe_cache`]。
+const ESCAPE_PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1200);
+
+#[derive(Clone)]
+struct CachedEscapeProbe {
+    key: (i32, Option<String>, bool),
+    info: StopEscapeInfo,
+    at: std::time::Instant,
+}
+
+fn escape_probe_cache() -> &'static std::sync::Mutex<Option<CachedEscapeProbe>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedEscapeProbe>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 写操作（Stop / Continue）前后立即失效三态探测短缓存。
+pub fn invalidate_escape_probe_cache() {
+    if let Ok(mut guard) = escape_probe_cache().lock() {
+        *guard = None;
+    }
+}
+
+pub fn probe_narrow_ui_escape(
+    pid: i32,
+    title_hint: Option<&str>,
+    target_busy_or_pending: bool,
+) -> StopEscapeInfo {
+    if pid <= 0 {
+        return resolve_stop_escape(false, true, target_busy_or_pending, None);
+    }
+    let key = (pid, title_hint.map(str::to_string), target_busy_or_pending);
+    if let Ok(guard) = escape_probe_cache().lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.key == key && entry.at.elapsed() < ESCAPE_PROBE_CACHE_TTL {
+                return entry.info.clone();
+            }
+        }
+    }
+    let (stop_status, cont_status) =
+        crate::services::codex_desktop_stop::probe_stop_and_continue_buttons(pid, title_hint);
+    let info = match stop_status {
+        StopLocateStatus::Ready => StopEscapeInfo::narrow_ui_ready(),
+        StopLocateStatus::WindowMismatch => StopEscapeInfo::unavailable("stop_window_mismatch", false)
+            .with_continue_probe(StopLocateStatus::WindowMismatch),
+        StopLocateStatus::AxPermissionRequired => {
+            StopEscapeInfo::unavailable("ax_permission_required", true)
+        }
+        other => resolve_stop_escape(false, true, target_busy_or_pending, Some(other))
+            .with_continue_probe(cont_status),
+    };
+    if let Ok(mut guard) = escape_probe_cache().lock() {
+        *guard = Some(CachedEscapeProbe {
+            key,
+            info: info.clone(),
+            at: std::time::Instant::now(),
+        });
+    }
+    info
+}
+
 /// 点击前采集的基线（用于阻止把「历史已中止回合」误判为本次 Stop 生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrePressBaseline {
@@ -114,27 +341,36 @@ pub struct DiskStopSnapshot {
     pub has_unpaired_user_input: bool,
     pub last_activity_at: Option<String>,
     pub watermark_len: Option<u64>,
+    #[cfg_attr(test, allow(dead_code))]
+    pub stop_button_gone: bool,
 }
 
 impl DiskStopSnapshot {
     pub fn confirms_interrupted(&self, baseline: &PrePressBaseline) -> bool {
-        if !(self.saw_aborted_marker && self.is_idle && !self.has_unpaired_user_input) {
+        if !self.is_idle || self.has_unpaired_user_input {
             return false;
         }
-        // 若点击前已是 Aborted，必须观察到新的落盘推进（watermark 增长或 last_activity_at 变化）。
-        if baseline.saw_aborted_marker {
-            let wm_advanced = matches!(
-                (self.watermark_len, baseline.watermark_len),
-                (Some(now), Some(prev)) if now > prev
-            );
-            let activity_advanced = match (&self.last_activity_at, &baseline.last_activity_at) {
-                (Some(now), Some(prev)) => !now.is_empty() && now != prev,
-                (Some(now), None) => !now.is_empty(),
-                _ => false,
+        let wm_advanced = matches!(
+            (self.watermark_len, baseline.watermark_len),
+            (Some(now), Some(prev)) if now > prev
+        );
+        let activity_advanced = match (&self.last_activity_at, &baseline.last_activity_at) {
+            (Some(now), Some(prev)) => !now.is_empty() && now != prev,
+            (Some(now), None) => !now.is_empty(),
+            _ => false,
+        };
+        let advanced = wm_advanced || activity_advanced;
+
+        // 分支 A（既有）：观测到明确的中止标记（若点击前已是 Aborted，必须有新的推进）。
+        if self.saw_aborted_marker {
+            return if baseline.saw_aborted_marker {
+                advanced
+            } else {
+                true
             };
-            return wm_advanced || activity_advanced;
         }
-        true
+        // 分支 B（新增）：覆盖 Codex 打断后补写「等待已中断。」+ task_complete 把尾部覆盖为 Completed 的场景。
+        self.stop_button_gone && advanced
     }
 }
 
@@ -203,6 +439,13 @@ where
             retract_pause();
             return NarrowStopOutcome::Refused {
                 reason_code: "ambiguous_window".to_string(),
+                requires_ax_permission: false,
+            };
+        }
+        StopPressOutcome::WindowMismatch => {
+            retract_pause();
+            return NarrowStopOutcome::Refused {
+                reason_code: "stop_window_mismatch".to_string(),
                 requires_ax_permission: false,
             };
         }
@@ -307,6 +550,7 @@ mod tests {
                 has_unpaired_user_input: false,
                 last_activity_at: None,
                 watermark_len: None,
+                stop_button_gone: false,
             },
             3,
         );
@@ -342,6 +586,7 @@ mod tests {
                     has_unpaired_user_input: false,
                     last_activity_at: None,
                     watermark_len: None,
+                    stop_button_gone: false,
                 }
             },
             3,
@@ -376,6 +621,7 @@ mod tests {
                     has_unpaired_user_input: false,
                     last_activity_at: Some("2026-12-19T00:00:02Z".into()),
                     watermark_len: None,
+                    stop_button_gone: false,
                 }
             },
             4,
@@ -395,6 +641,7 @@ mod tests {
                 has_unpaired_user_input: false,
                 last_activity_at: None,
                 watermark_len: None,
+                stop_button_gone: false,
             },
             2,
         );
@@ -418,6 +665,7 @@ mod tests {
                 has_unpaired_user_input: true,
                 last_activity_at: None,
                 watermark_len: None,
+                stop_button_gone: false,
             },
             2,
         );
@@ -448,6 +696,7 @@ mod tests {
                 has_unpaired_user_input: false,
                 last_activity_at: Some("2026-12-19T00:00:01Z".into()),
                 watermark_len: Some(1024),
+                stop_button_gone: false,
             },
             2,
         );
@@ -470,6 +719,7 @@ mod tests {
                 has_unpaired_user_input: false,
                 last_activity_at: Some("2026-12-19T00:00:05Z".into()),
                 watermark_len: Some(1280),
+                stop_button_gone: false,
             },
             2,
         );
@@ -479,5 +729,43 @@ mod tests {
                 queue_pause_kept: true,
             }
         );
+    }
+
+    #[test]
+    fn invalidate_escape_probe_cache_clears_cached_entry() {
+        {
+            let mut guard = escape_probe_cache().lock().unwrap();
+            *guard = Some(CachedEscapeProbe {
+                key: (123, Some("hi".to_string()), false),
+                info: StopEscapeInfo::narrow_ui_ready(),
+                at: std::time::Instant::now(),
+            });
+        }
+        invalidate_escape_probe_cache();
+        assert!(escape_probe_cache().lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn confirms_interrupted_when_stop_button_gone_and_codex_appends_closing_reply() {
+        let baseline = PrePressBaseline {
+            saw_aborted_marker: false,
+            last_activity_at: Some("2026-12-19T09:20:00Z".into()),
+            watermark_len: Some(2000),
+        };
+        let closing_reply_with_gone_stop = DiskStopSnapshot {
+            saw_aborted_marker: false,
+            is_idle: true,
+            has_unpaired_user_input: false,
+            last_activity_at: Some("2026-12-19T09:20:05Z".into()),
+            watermark_len: Some(2150),
+            stop_button_gone: true,
+        };
+        assert!(closing_reply_with_gone_stop.confirms_interrupted(&baseline));
+
+        let still_showing_stop = DiskStopSnapshot {
+            stop_button_gone: false,
+            ..closing_reply_with_gone_stop
+        };
+        assert!(!still_showing_stop.confirms_interrupted(&baseline));
     }
 }

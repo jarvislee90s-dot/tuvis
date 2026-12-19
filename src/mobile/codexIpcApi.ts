@@ -565,12 +565,24 @@ export interface ThreadProjection {
   stopEscape?: StopEscapeInfo;
 }
 
-/** 任务 11-C：`GET /session-send-info` 与 `GET /codex/thread` 下发的只读 Stop 逃生状态。 */
+/** 任务 11-C：`GET /session-send-info` 与 `GET /codex/thread` 下发的只读 Stop/Continue 逃生状态。 */
 export interface StopEscapeInfo {
   available: boolean;
   channel: "desktop_ipc" | "narrow_ui_stop" | "none";
   reasonCode?: string;
   requiresAxPermission: boolean;
+  continueAvailable?: boolean;
+  continueChannel?: "narrow_ui_continue" | "none";
+  continueReasonCode?: string | null;
+  composerState?: "normal" | "running_stop" | "paused_continue" | "window_mismatch";
+}
+
+export interface ContinueTurnResult {
+  ok: boolean;
+  continued: boolean;
+  uncertain: boolean;
+  channel?: "narrow_ui_continue";
+  reasonCode: string | null;
 }
 
 /** 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。 */
@@ -626,6 +638,7 @@ export const CODEX_QUEUE_FORCE_CONTINUE_PATH = "/m/api/v1/codex/queue/force-cont
 /** T06：已入队消息的显式优先处理（越队派发既有 queued 行；不接受正文副本）。 */
 export const CODEX_QUEUE_PRIORITIZE_PATH = "/m/api/v1/codex/queue/prioritize";
 export const CODEX_TURN_INTERRUPT_PATH = "/m/api/v1/codex/turn/interrupt";
+export const CODEX_TURN_CONTINUE_PATH = "/m/api/v1/codex/turn/continue";
 /** F03：异步题正式答题（独立动作；不进普通消息 FIFO）。 */
 export const CODEX_ASYNC_ANSWER_PATH = "/m/api/v1/codex/async-answer";
 /** F08：适配详情（只读）与开关（与桌面设置同源）。 */
@@ -1404,6 +1417,68 @@ export async function interruptCodexTurn(
     ...(raw.channel ? { channel: raw.channel } : {}),
     ...(raw.interrupted !== undefined ? { interrupted: raw.interrupted === true } : {}),
     ...(raw.queuePaused !== undefined ? { queuePaused: raw.queuePaused === true } : {}),
+  };
+}
+
+const CODEX_STOP_ESCAPE_PATH = "/m/api/v1/codex/stop-escape";
+
+export interface CodexStopEscapeSnapshot {
+  stopEscape: StopEscapeInfo;
+  barrierBlocked?: boolean;
+  queuePaused?: boolean;
+  localQueuedCount?: number;
+}
+
+/** 零副作用只读三态探测：查询当前 Codex App 会话的 Stop / Continue / 窗口对位与队列摘要。 */
+export async function fetchCodexStopEscape(
+  sessionId: string
+): Promise<CodexStopEscapeSnapshot | null> {
+  try {
+    const r = await fetch(
+      `${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: "GET" }
+    );
+    if (!r.ok) return null;
+    const raw = (await r.json()) as {
+      stopEscape?: StopEscapeInfo;
+      barrierBlocked?: boolean;
+      queuePaused?: boolean;
+      localQueuedCount?: number;
+    };
+    if (!raw.stopEscape) return null;
+    return {
+      stopEscape: raw.stopEscape,
+      ...(typeof raw.barrierBlocked === "boolean" ? { barrierBlocked: raw.barrierBlocked } : {}),
+      ...(typeof raw.queuePaused === "boolean" ? { queuePaused: raw.queuePaused } : {}),
+      ...(typeof raw.localQueuedCount === "number"
+        ? { localQueuedCount: raw.localQueuedCount }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 极窄 Continue：单次触发 Codex Desktop 暂停态下的唯一 `▶ 继续` 按钮，恢复内部队列消费。 */
+export async function continueCodexTurn(sessionId: string): Promise<ContinueTurnResult> {
+  let r: Response;
+  try {
+    r = await fetch(CODEX_TURN_CONTINUE_PATH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+  } catch (e) {
+    throw networkFail("codex/turn/continue", e);
+  }
+  if (!r.ok) throw await toApiError("codex/turn/continue", r);
+  const raw = (await r.json()) as Partial<ContinueTurnResult>;
+  return {
+    ok: raw.ok === true,
+    continued: raw.continued === true,
+    uncertain: raw.uncertain === true,
+    ...(raw.channel ? { channel: raw.channel } : {}),
+    reasonCode: raw.reasonCode ?? null,
   };
 }
 

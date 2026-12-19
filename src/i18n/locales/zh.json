@@ -3527,6 +3527,10 @@
         "reasonNativePending": "桌面端有未处理的请求——请先在上方卡片处理，或打断当前回合后再试。",
         "reasonCapabilityUnverified": "该版本暂不能远程发送（能力未确认且自动适配已关闭）——可在电脑端开启自动适配后重试。",
         "reasonCapabilityUnavailable": "桌面版本连接中断——恢复连接后可重试。",
+        "continue": "继续",
+        "continuing": "继续中…",
+        "continueDone": "已恢复队列执行",
+        "continueUncertain": "已触发继续，请刷新确认队列是否恢复",
         "recoveryTitle": "发送结果待确认",
         "recoveryBody": "消息可能已发出，但还没有足够证据确认结果。可以先只读核对（不会重发）。",
         "recoveryDeadline": "已等待 30 秒，已自动停止等待；消息与动作都已保留。",
@@ -3594,7 +3598,8 @@
         "desktopNativeQueue_reason_cliObjectChanged": "无法确认已批准的 CLI 文件，本次未执行。",
         "desktopNativeQueue_reason_freezeTaskFailed": "写前冻结任务异常，结果未知。",
         "enqueueLocalQueue": "加入待发队列",
-        "busyLocalQueueNote": "当前线程正在运行，新消息将加入 Tuvis 待发队列"
+        "busyLocalQueueNote": "当前线程正在运行，新消息将加入 Tuvis 待发队列",
+        "pausedContinueNote": "Codex 桌面已中断并暂停，点击「继续」恢复消费"
       },
       "async": {
         "bypassPaused": "仅本题先发（保持旧队列暂停）",
@@ -3799,6 +3804,7 @@
         "offerChanged": "原发送资格已失效，请刷新后手动发送。",
         "scopeUnverified": "无法确认设备或线程属于当前获准范围。",
         "threadBusy": "原线程正在运行。",
+        "desktopPaused": "Codex 桌面已中断并暂停，请先点击「继续」恢复。",
         "idleUnproven": "无法确认原线程空闲。",
         "formalHistoryUnavailable": "无法验证原线程的正式记录。",
         "hostUnverified": "无法验证当前官方 Codex App 或其发送组件。",

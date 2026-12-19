@@ -1198,6 +1198,26 @@ pub(crate) fn latest_outstanding_native_queue_conn(
     .optional()
 }
 
+/// 按线程查询最新在途 `queued_waiting` / `observed_in_thread` 原生队列动作（不限设备）。
+/// 供后台 `flush_ordinary_local_queue_once` 在遇到未决屏障时触发只读对账，
+/// 避免手机端切离/未轮询 GET 时第一条动作永远卡在 `queued_waiting` 阻塞后续本地排队消息。
+pub(crate) fn latest_outstanding_native_queue_for_thread_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT a.action_id FROM codex_actions a \
+         JOIN codex_native_queue_actions n ON n.action_id = a.action_id \
+         WHERE a.route='desktop_native_queue' AND a.thread_id=?1 \
+         AND a.compat_outstanding=1 AND a.barrier_force_released_at IS NULL \
+         AND n.phase IN ('queued_waiting', 'observed_in_thread') \
+         ORDER BY a.seq DESC LIMIT 1",
+        params![thread_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+}
+
 // ============================================================
 // 启动恢复（契约 §5.3）
 // ============================================================

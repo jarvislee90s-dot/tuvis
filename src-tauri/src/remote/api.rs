@@ -5021,7 +5021,7 @@ fn choose_macos_codex_new_route(
     explicit_route: Option<&str>,
 ) -> MacosCodexNewRoute {
     // 显式请求 `desktop_native_queue`：始终走原生队列（零自动退回 `desktop_ax`）。
-    if explicit_route == Some(crate::remote::codex_native_queue::ROUTE) {
+    if explicit_route == Some("desktop_native_queue") {
         return MacosCodexNewRoute::DesktopNativeQueue;
     }
     // 优先级 1：已证活连接的 `desktop_ipc` 始终优先（与 `codex_ax_for_new_send` 同口径）。
@@ -8436,20 +8436,15 @@ pub async fn session_send_info(
                 | crate::session::SessionStatus::Compacting
                 | crate::session::SessionStatus::Waiting
         );
-        let locate_status = if !hub_route && target_busy_or_pending && session.pid > 0 {
-            Some(crate::services::codex_desktop_stop::probe_stop_button(
+        let stop_escape = if hub_route {
+            crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+        } else {
+            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
                 session.pid as i32,
                 session.title.as_deref(),
-            ))
-        } else {
-            None
+                target_busy_or_pending,
+            )
         };
-        let stop_escape = crate::remote::codex_stop_escape::resolve_stop_escape(
-            hub_route,
-            !hub_route,
-            target_busy_or_pending,
-            locate_status,
-        );
         body["stopEscape"] = serde_json::json!(stop_escape);
     }
     // 任务 8 / 评审 Blocker 1：路由提示有两种形态，前端据此决定「是否先挂原生面板」——
@@ -9409,7 +9404,8 @@ pub async fn session_attachment(
         };
         (session, None)
     };
-    if cfg!(target_os = "macos") && !codex_staging && codex_app_form(&session) {
+    #[cfg(target_os = "macos")]
+    if !codex_staging && codex_app_form(&session) && !macos_ordinary_assembled() {
         return json_no_store(
             StatusCode::CONFLICT,
             serde_json::json!({ "error": "codex_staging_required" }),

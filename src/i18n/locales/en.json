@@ -3527,6 +3527,10 @@
         "reasonNativePending": "The desktop has unprocessed requests — handle the card above or interrupt the current turn first.",
         "reasonCapabilityUnverified": "This build cannot be sent to remotely yet (capability unconfirmed and auto-adapt is off) — enable auto-adapt on the desktop and retry.",
         "reasonCapabilityUnavailable": "The desktop connection dropped — retry after it reconnects.",
+        "continue": "Continue",
+        "continuing": "Continuing…",
+        "continueDone": "Resumed queue execution",
+        "continueUncertain": "Continue triggered; refresh to verify queue resumed",
         "recoveryTitle": "Delivery result pending",
         "recoveryBody": "The message may have been sent, but there is not enough evidence to confirm the result yet. A read-only check is available (it never resends).",
         "recoveryDeadline": "Waited 30 seconds — the wait has stopped automatically; the message and its action are preserved.",
@@ -3594,7 +3598,8 @@
         "desktopNativeQueue_reason_cliObjectChanged": "Could not confirm the approved CLI file; nothing was executed.",
         "desktopNativeQueue_reason_freezeTaskFailed": "The pre-write freeze task failed; the result is unknown.",
         "enqueueLocalQueue": "Add to queue",
-        "busyLocalQueueNote": "The thread is currently running; new messages will be added to the Tuvis local queue"
+        "busyLocalQueueNote": "The thread is currently running; new messages will be added to the Tuvis local queue",
+        "pausedContinueNote": "Codex Desktop is paused after interrupt. Click Continue to resume."
       },
       "async": {
         "bypassPaused": "Answer this only (keep old queue paused)",
@@ -3799,6 +3804,7 @@
         "offerChanged": "The original send authorization is no longer valid. Refresh before sending again.",
         "scopeUnverified": "The device or thread could not be verified for the approved scope.",
         "threadBusy": "The original thread is busy.",
+        "desktopPaused": "Codex Desktop is paused after interrupt. Click Continue to resume.",
         "idleUnproven": "The original thread could not be confirmed idle.",
         "formalHistoryUnavailable": "The original thread's official history could not be verified.",
         "hostUnverified": "The current official Codex App or its sending component could not be verified.",

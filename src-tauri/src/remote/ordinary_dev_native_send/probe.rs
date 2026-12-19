@@ -1093,7 +1093,43 @@ fn hold_macos_cli(cli: &ApprovedCli) -> Option<HeldCli> {
 /// 扫描运行中的 macOS 官方 Codex 主进程（`CFBundleIdentifier == "com.openai.codex"`
 /// 且 `TeamIdentifier == "2DC432GLL2"`，不硬编码 `ChatGPT.app` / `Codex.app`）。
 #[cfg(all(not(test), target_os = "macos"))]
+const MACOS_HOST_SCAN_CACHE_TTL: Duration = Duration::from_millis(2000);
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn macos_host_scan_cache() -> &'static Mutex<Option<(Instant, Vec<(ProbedHost, PathBuf)>)>> {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<(ProbedHost, PathBuf)>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn macos_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
 fn scan_macos_official_hosts() -> Vec<(ProbedHost, PathBuf)> {
+    if let Ok(cache) = macos_host_scan_cache().lock() {
+        if let Some((at, entries)) = cache.as_ref() {
+            if at.elapsed() < MACOS_HOST_SCAN_CACHE_TTL
+                && entries.iter().all(|(host, _)| macos_pid_alive(host.pid))
+            {
+                return entries.clone();
+            }
+        }
+    }
+    let matches = scan_macos_official_hosts_uncached();
+    if let Ok(mut cache) = macos_host_scan_cache().lock() {
+        *cache = Some((Instant::now(), matches.clone()));
+    }
+    matches
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn scan_macos_official_hosts_uncached() -> Vec<(ProbedHost, PathBuf)> {
     use crate::remote::codex_native_queue_macos as macos_cli;
     use crate::services::codex_desktop_ipc::transport::unix as ipc_unix;
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -1142,6 +1178,19 @@ fn scan_macos_official_hosts() -> Vec<(ProbedHost, PathBuf)> {
         ));
     }
     matches
+}
+
+/// 对外暴露的 macOS 唯一官方宿主身份（供对账 `reconciliation_host_facts` 复用）。
+/// 仅当存活的官方 `com.openai.codex` + `TeamIdentifier == 2DC432GLL2` 主进程唯一时返回。
+#[cfg(all(not(test), target_os = "macos"))]
+pub(crate) fn probe_macos_unique_host_identity() -> Option<(u32, String, u64)> {
+    let mut matches = scan_macos_official_hosts();
+    if matches.len() == 1 {
+        let host = matches.remove(0).0;
+        Some((host.pid, host.package_full_name, host.created))
+    } else {
+        None
+    }
 }
 
 #[cfg(all(not(test), target_os = "macos"))]

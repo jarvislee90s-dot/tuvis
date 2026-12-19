@@ -2242,6 +2242,14 @@ fn api_router_with_events(
             "/codex/turn/interrupt",
             post(super::codex_ipc::interrupt_turn),
         )
+        .route(
+            "/codex/turn/continue",
+            post(super::codex_ipc::continue_turn),
+        )
+        .route(
+            "/codex/stop-escape",
+            get(super::codex_ipc::stop_escape_status),
+        )
         // M8 Task 11：审批端点（红卡一键批准/拒绝——选项可用性 + 按键应答；PIN 门禁
         // 内层 gate 结构性覆盖，新端点不需要各自鉴权代码）
         .route(

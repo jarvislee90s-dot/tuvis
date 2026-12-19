@@ -3188,4 +3188,157 @@ describe("T2 重配期间队列取稿", () => {
     await act(async () => {});
     expect(screen.queryByTestId("subagent-chips")).toBeNull();
   });
+
+  it("ordinary_native paused state surfaces Continue button and hides busy note", async () => {
+    installFetch();
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      textOnly: false,
+      attachmentUploadOnly: false,
+      attachmentReferenceMode: "local_path",
+      actionId: "act-paused-1",
+      actionTicket: "tok-paused-1",
+      ticketExpiresInMs: 60000,
+      pairingScope: "scope-1",
+      hostId: "host-a",
+      hostGenerationDigest: "digest-1",
+      queueLocalOnly: true,
+      reasonCode: "codex_desktop_paused",
+      codexWindowsText: {
+        presentation: "native_queue_busy_local",
+        reasonCode: "codex_desktop_paused",
+        environment: "ordinary_native",
+      },
+      stopEscape: {
+        available: false,
+        channel: "none",
+        requiresAxPermission: false,
+        continueAvailable: true,
+        continueChannel: "narrow_ui_continue",
+        composerState: "paused_continue",
+      },
+    };
+
+    render(<SessionDetail session={makeSession({ id: "sess-paused-1" })} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 2, runtimeStatus: "idle", stale: true }));
+
+    expect(await screen.findByTestId("composer-continue")).toBeTruthy();
+    expect(screen.getByTestId("composer-paused-continue-note")).toBeTruthy();
+    expect(screen.queryByTestId("composer-nq-busy-local-note")).toBeNull();
+
+    // 有草稿时紧凑位仍保留「继续」入口
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "后续消息" } });
+    expect(await screen.findByTestId("composer-continue-compact")).toBeTruthy();
+    expect(screen.queryByTestId("composer-continue")).toBeNull();
+  });
+
+  it("ordinary_native running state renders narrow_ui_stop button when empty", async () => {
+    installFetch();
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      textOnly: false,
+      attachmentUploadOnly: false,
+      attachmentReferenceMode: "local_path",
+      actionId: "act-run-1",
+      actionTicket: "tok-run-1",
+      ticketExpiresInMs: 60000,
+      pairingScope: "scope-1",
+      hostId: "host-a",
+      hostGenerationDigest: "digest-1",
+      queueLocalOnly: true,
+      reasonCode: "nq_thread_busy",
+      codexWindowsText: {
+        presentation: "native_queue_busy_local",
+        reasonCode: "nq_thread_busy",
+        environment: "ordinary_native",
+      },
+      stopEscape: {
+        available: true,
+        channel: "narrow_ui_stop",
+        requiresAxPermission: false,
+        composerState: "running_stop",
+      },
+    };
+
+    render(<SessionDetail session={makeSession({ id: "sess-run-1" })} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 2, runtimeStatus: "idle", stale: true }));
+
+    expect(await screen.findByTestId("composer-stop")).toBeTruthy();
+    expect(screen.queryByTestId("composer-continue")).toBeNull();
+  });
+
+  it("window_mismatch falls back to normal send without stop or continue", async () => {
+    installFetch();
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      textOnly: false,
+      attachmentUploadOnly: false,
+      attachmentReferenceMode: "local_path",
+      actionId: "act-mismatch-1",
+      actionTicket: "tok-mismatch-1",
+      ticketExpiresInMs: 60000,
+      pairingScope: "scope-1",
+      hostId: "host-a",
+      hostGenerationDigest: "digest-1",
+      codexWindowsText: {
+        presentation: "native_ready",
+        reasonCode: null,
+        environment: "ordinary_native",
+      },
+      stopEscape: {
+        available: false,
+        channel: "none",
+        reasonCode: "stop_window_mismatch",
+        requiresAxPermission: false,
+        composerState: "window_mismatch",
+      },
+    };
+
+    render(<SessionDetail session={makeSession({ id: "sess-mismatch-1" })} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 2, runtimeStatus: "idle", stale: true }));
+
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeTruthy());
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(screen.queryByTestId("composer-continue")).toBeNull();
+    expect(screen.queryByTestId("composer-paused-continue-note")).toBeNull();
+  });
+
+  it("ordinary_native nq_action_unresolved keeps attach-add enabled for local_path pre-upload", async () => {
+    installFetch();
+    sendInfoResponse = {
+      injectable: false,
+      route: "desktop_native_queue",
+      reasonCode: "nq_action_unresolved",
+      textOnly: false,
+      attachmentUploadOnly: false,
+      attachmentReferenceMode: "local_path",
+      pairingScope: "scope-1",
+      hostId: "host-a",
+      codexWindowsText: {
+        presentation: "thread_ineligible",
+        reasonCode: "nq_action_unresolved",
+        environment: "ordinary_native",
+      },
+    };
+
+    render(<SessionDetail session={makeSession({ id: "sess-unresolved-1" })} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 2, runtimeStatus: "idle", stale: true }));
+
+    const attachBtn = await screen.findByTestId("attach-add");
+    expect((attachBtn as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(true);
+  });
 });

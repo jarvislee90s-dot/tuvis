@@ -1317,20 +1317,26 @@ impl ReconciliationFacts {
 ///
 /// 不可证（未装配 / 绑定失败 / 读失败）一律 `Err` —— 绝不洗成 Idle。
 /// 未编入普通入口特性时该模块不存在，这里保守返回 `Err`。
-#[cfg(all(windows, debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
 fn ordinary_reconcile_busy(thread_id: &str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
-    #[cfg(feature = "windows-codex-ordinary-native-dev")]
+    #[cfg(any(
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-ordinary-native-dev"
+    ))]
     {
         return crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(thread_id);
     }
-    #[cfg(not(feature = "windows-codex-ordinary-native-dev"))]
+    #[cfg(not(any(
+        feature = "windows-codex-ordinary-native-dev",
+        feature = "codex-ordinary-native-dev"
+    )))]
     {
         let _ = thread_id;
         Err("nq_locator_not_established".to_string())
     }
 }
 
-#[cfg(not(all(windows, debug_assertions)))]
+#[cfg(not(all(any(windows, target_os = "macos"), debug_assertions)))]
 fn ordinary_reconcile_busy(_thread_id: &str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
     Err("nq_locator_not_established".to_string())
 }
@@ -1450,6 +1456,19 @@ pub(crate) mod host_probe_kernel {
     }
 
     pub(crate) fn collect_read_only_identity(_thread_id: &str) -> super::NativeQueueHostFacts {
+        #[cfg(not(test))]
+        {
+            if let Some((pid, package_full_name, created)) =
+                crate::remote::ordinary_dev_native_send::probe::probe_macos_unique_host_identity()
+            {
+                let mut facts = super::conservative_host_facts();
+                facts.host_unique = true;
+                facts.host_pid = Some(pid);
+                facts.package_full_name = Some(package_full_name);
+                facts.host_create_time = Some(created.to_string());
+                return facts;
+            }
+        }
         super::conservative_host_facts()
     }
 }

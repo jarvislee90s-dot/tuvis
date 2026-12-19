@@ -550,6 +550,43 @@ export default function CodexQueuePanel({
     }, delay);
   }, [refreshSignal, load]);
 
+  // 原生队列本地排队/暂停/屏障期间轻轮询同步：后台 `flush_ordinary_local_queue_once`
+  // 自动派发或屏障/暂停在后台解除时，无外部 SSE 推帧也须主动感知并同步 send-info。
+  const prevNativeQueueStateSigRef = useRef<string | null>(null);
+  const nativeQueuedCount =
+    nativeQueueMode && view !== null
+      ? view.actions.filter((action) => action.state === "queued").length
+      : null;
+  const nativeQueueStateSig =
+    nativeQueueMode && view !== null && nativeQueuedCount !== null
+      ? `${nativeQueuedCount}|${view.queuePaused === true}|${view.blockedReasonCode ?? ""}`
+      : null;
+  useEffect(() => {
+    prevNativeQueueStateSigRef.current = null;
+  }, [sessionId]);
+  useEffect(() => {
+    if (!nativeQueueMode || nativeQueueStateSig === null) return;
+    const prev = prevNativeQueueStateSigRef.current;
+    prevNativeQueueStateSigRef.current = nativeQueueStateSig;
+    if (prev !== null && prev !== nativeQueueStateSig) {
+      onQueueStateChanged?.();
+    }
+  }, [nativeQueueMode, nativeQueueStateSig, onQueueStateChanged]);
+
+  const hasActiveNativeLocalQueued =
+    nativeQueueMode &&
+    view !== null &&
+    (view.actions.some((action) => action.state === "queued") ||
+      view.queuePaused === true ||
+      Boolean(view.blockedReasonCode));
+  useEffect(() => {
+    if (!hasActiveNativeLocalQueued || inlineEditId !== null || operationBusy) return;
+    const interval = setInterval(() => {
+      void load();
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [hasActiveNativeLocalQueued, inlineEditId, operationBusy, load]);
+
   const edit = async (actionId: string) => {
     if (readOnly) return;
     const target = view?.actions.find((action) => action.actionId === actionId);

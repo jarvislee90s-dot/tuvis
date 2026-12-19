@@ -4336,20 +4336,15 @@ pub async fn thread_state(
                 | crate::session::SessionStatus::Compacting
                 | crate::session::SessionStatus::Waiting
         );
-        let locate_status = if !ipc_capable && target_busy_or_pending && session.pid > 0 {
-            Some(crate::services::codex_desktop_stop::probe_stop_button(
+        let stop_escape = if ipc_capable {
+            crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+        } else {
+            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
                 session.pid as i32,
                 session.title.as_deref(),
-            ))
-        } else {
-            None
+                target_busy_or_pending,
+            )
         };
-        let stop_escape = crate::remote::codex_stop_escape::resolve_stop_escape(
-            ipc_capable,
-            !ipc_capable,
-            target_busy_or_pending,
-            locate_status,
-        );
         if let Ok(val) = serde_json::to_value(stop_escape) {
             obj.insert("stopEscape".to_string(), val);
         }
@@ -6724,16 +6719,42 @@ pub async fn queue_resume(
     let Some(key) = resolve_session_thread(&st, &session) else {
         return not_found();
     };
-    if let Err(code) = st.codex_control.send_gate_static() {
-        let (status, reason) = static_gate_refusal(code);
-        return json_no_store(
-            status,
-            serde_json::json!({ "error": code, "reasonCode": code, "reason": reason }),
-        );
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
+        )
+    ))]
+    let is_ordinary_nq = session.agent_type.tool_id() == "codex"
+        && session.form == crate::session::ProcessForm::App
+        && crate::remote::ordinary_dev_native_send::assembled();
+    #[cfg(not(all(
+        any(windows, target_os = "macos"),
+        debug_assertions,
+        any(
+            feature = "windows-codex-native-core",
+            feature = "windows-codex-ordinary-native-dev",
+            feature = "codex-native-queue-core",
+            feature = "codex-ordinary-native-dev"
+        )
+    )))]
+    let is_ordinary_nq = false;
+    if !is_ordinary_nq {
+        if let Err(code) = st.codex_control.send_gate_static() {
+            let (status, reason) = static_gate_refusal(code);
+            return json_no_store(
+                status,
+                serde_json::json!({ "error": code, "reasonCode": code, "reason": reason }),
+            );
+        }
     }
     // Task2：受限目标（静态门关闭 / 候选授权范围内）在**任何持久变更前**拒绝；
     // 过期/无镜像投影不是放行证据。已获明确证据的旧原生通道不变。
-    if reject_restricted_target(&st, &key).await {
+    if !is_ordinary_nq && reject_restricted_target(&st, &key).await {
         return error_body(
             StatusCode::CONFLICT,
             "target_disconnected",
@@ -7479,10 +7500,20 @@ async fn narrow_ui_stop_turn(
                     let _ = store.clear_queue_pause_owned(&key_for_pause, &token_for_pause);
                 }
             },
-            || crate::services::codex_desktop_stop::press_stop_once(pid, title_hint.as_deref()),
+            || {
+                crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
+                let res =
+                    crate::services::codex_desktop_stop::press_stop_once(pid, title_hint.as_deref());
+                crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
+                res
+            },
             || {
                 std::thread::sleep(std::time::Duration::from_millis(VERIFY_POLL_INTERVAL_MS));
                 let watermark_len = rollout_watermark_len(&sid_poll);
+                let stop_button_gone = crate::services::codex_desktop_stop::probe_stop_button(
+                    pid,
+                    title_hint.as_deref(),
+                ) != crate::services::codex_desktop_stop::StopLocateStatus::Ready;
                 if let Some(s) = find_session_sync(&st_poll, &sid_poll) {
                     DiskStopSnapshot {
                         saw_aborted_marker: s.turn_termination
@@ -7500,6 +7531,7 @@ async fn narrow_ui_stop_turn(
                             Some(s.last_activity_at)
                         },
                         watermark_len,
+                        stop_button_gone,
                     }
                 } else {
                     DiskStopSnapshot {
@@ -7508,6 +7540,7 @@ async fn narrow_ui_stop_turn(
                         has_unpaired_user_input: false,
                         last_activity_at: None,
                         watermark_len,
+                        stop_button_gone,
                     }
                 }
             },
@@ -7525,7 +7558,16 @@ async fn narrow_ui_stop_turn(
     };
 
     match outcome {
-        Ok(NarrowStopOutcome::Interrupted { queue_pause_kept }) => {
+        Ok(NarrowStopOutcome::Interrupted { queue_pause_kept: _ }) => {
+            let now = (st.now_source)();
+            let _ = st.codex_control.router.store().clear_queue_pause_owned(&key, &pause_token);
+            let _ = st.store.with(|conn| {
+                crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
+                    conn,
+                    &session.id,
+                    now,
+                )
+            });
             codex_audit(
                 st.as_ref(),
                 &ctx,
@@ -7546,7 +7588,7 @@ async fn narrow_ui_stop_turn(
                     "uncertain": false,
                     "channel": "narrow_ui_stop",
                     "interrupted": true,
-                    "queuePaused": queue_pause_kept,
+                    "queuePaused": false,
                 }),
             )
         }
@@ -7620,6 +7662,273 @@ async fn narrow_ui_stop_turn(
         }
         Err(e) => {
             log::error!("narrow_ui_stop task join error: {e}");
+            json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            )
+        }
+    }
+}
+
+/// GET /codex/stop-escape?sessionId=<id> 查询参数。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopEscapeQuery {
+    pub session_id: String,
+}
+
+/// GET /codex/stop-escape：零写库、零签票的纯只读三态探测端点。
+pub async fn stop_escape_status(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Query(q): Query<StopEscapeQuery>,
+) -> Response {
+    let Some(_device_id) = super::gate::extract_device(&headers) else {
+        return error_body(StatusCode::UNAUTHORIZED, "unauthorized", None);
+    };
+    let session_id = q.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return bad_request();
+    }
+    let st_scan = st.clone();
+    let sid_scan = session_id;
+    let session = match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan))
+        .await
+    {
+        Ok(Some(s)) => s,
+        Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
+        Err(e) => {
+            log::error!("codex/stop-escape 会话扫描任务异常: {e}");
+            return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+        }
+    };
+    if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
+        return error_body(
+            StatusCode::CONFLICT,
+            "stop_escape_unsupported",
+            Some("当前会话不是 Codex 桌面 App 会话"),
+        );
+    }
+
+    let mut ipc_capable = false;
+    if let Some(key) = resolve_session_thread(&st, &session) {
+        let operations = st.codex_control.adapter.effective_operations(&key).await;
+        ipc_capable = operations
+            .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+            .is_some_and(|status| {
+                status.implemented
+                    && status.evidence
+                        != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
+            });
+    }
+
+    let target_busy_or_pending = matches!(
+        session.status,
+        crate::session::SessionStatus::Processing
+            | crate::session::SessionStatus::Thinking
+            | crate::session::SessionStatus::Compacting
+            | crate::session::SessionStatus::Waiting
+    );
+    let session_status = session.status.clone();
+    let stop_escape = if ipc_capable {
+        crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+    } else {
+        let pid = session.pid as i32;
+        let title_hint = session.title.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+                pid,
+                title_hint.as_deref(),
+                target_busy_or_pending,
+            )
+        })
+        .await
+        {
+            Ok(info) => info,
+            Err(e) => {
+                log::error!("codex/stop-escape 探测任务异常: {e}");
+                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+            }
+        }
+    };
+
+    let (barrier_blocked, queue_paused, local_queued_count) = st
+        .store
+        .with(|conn| {
+            let blocked =
+                crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
+                    conn,
+                    &session.id,
+                )
+                .unwrap_or(false);
+            let paused = crate::database::dao::codex_actions::queue_pause_conn(conn, &session.id)
+                .ok()
+                .flatten()
+                .is_some();
+            let queued_count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM codex_actions
+                     WHERE thread_id = ?1 AND state = 'queued' AND route = 'desktop_native_queue'",
+                    [&session.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            (blocked, paused, queued_count)
+        });
+
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "stopEscape": stop_escape,
+            "sessionStatus": session_status,
+            "barrierBlocked": barrier_blocked,
+            "queuePaused": queue_paused,
+            "localQueuedCount": local_queued_count,
+        }),
+    )
+}
+
+/// POST /codex/turn/continue 请求体（camelCase）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContinueTurnReq {
+    pub session_id: String,
+}
+
+/// POST /codex/turn/continue：单次触发 Codex Desktop 暂停态下的唯一 `Continue`（`▶`）按钮，
+/// 并在 3s 有界短窗内只读轮询确认按钮消失或 `Stop` 按钮重新出现（即队列恢复消费）。
+pub async fn continue_turn(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Json(req): Json<ContinueTurnReq>,
+) -> Response {
+    use crate::remote::codex_stop_escape::{
+        execute_narrow_continue, NarrowContinueOutcome, VERIFY_POLL_INTERVAL_MS,
+    };
+
+    let Some(device_id) = super::gate::extract_device(&headers) else {
+        return error_body(StatusCode::UNAUTHORIZED, "unauthorized", None);
+    };
+    let session_id = req.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return bad_request();
+    }
+    let st_scan = st.clone();
+    let sid_scan = session_id;
+    let session = match tokio::task::spawn_blocking(move || find_session_sync(&st_scan, &sid_scan))
+        .await
+    {
+        Ok(Some(s)) => s,
+        Ok(None) => return error_body(StatusCode::NOT_FOUND, "session_not_found", None),
+        Err(e) => {
+            log::error!("codex/turn/continue 会话扫描任务异常: {e}");
+            return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+        }
+    };
+    if session.agent_type.tool_id() != "codex" || session.form != crate::session::ProcessForm::App {
+        return error_body(
+            StatusCode::CONFLICT,
+            "continue_unsupported",
+            Some("当前会话不是 Codex 桌面 App 会话"),
+        );
+    }
+    if session.pid == 0 {
+        return error_body(
+            StatusCode::CONFLICT,
+            "continue_ui_unavailable",
+            Some("Codex 桌面宿主进程未就绪，无法定位继续按钮"),
+        );
+    }
+
+    let pid = session.pid as i32;
+    let title_hint = session.title.clone();
+    let max_polls: usize = 12; // 12 * 250ms = 3s 有界核验窗口
+    let outcome = tokio::task::spawn_blocking(move || {
+        execute_narrow_continue(
+            || {
+                crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
+                let res = crate::services::codex_desktop_stop::press_continue_once(
+                    pid,
+                    title_hint.as_deref(),
+                );
+                crate::remote::codex_stop_escape::invalidate_escape_probe_cache();
+                res
+            },
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(VERIFY_POLL_INTERVAL_MS));
+                crate::services::codex_desktop_stop::probe_continue_button(
+                    pid,
+                    title_hint.as_deref(),
+                )
+            },
+            || {
+                crate::services::codex_desktop_stop::probe_stop_button(pid, title_hint.as_deref())
+            },
+            max_polls,
+        )
+    })
+    .await;
+
+    let _ = device_id;
+    match outcome {
+        Ok(NarrowContinueOutcome::Continued) => {
+            let now = (st.now_source)();
+            let _ = st.store.with(|conn| {
+                let _ = crate::database::dao::codex_actions::clear_interrupt_pending_pause_conn(
+                    conn,
+                    &session.id,
+                );
+                crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
+                    conn,
+                    &session.id,
+                    now,
+                )
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "continued": true,
+                    "uncertain": false,
+                    "channel": "narrow_ui_continue",
+                }),
+            )
+        }
+        Ok(NarrowContinueOutcome::NoPausedQueue { reason_code }) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "continued": false,
+                "uncertain": false,
+                "channel": "narrow_ui_continue",
+                "reasonCode": reason_code,
+            }),
+        ),
+        Ok(NarrowContinueOutcome::Refused {
+            reason_code,
+            requires_ax_permission,
+        }) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": reason_code,
+                "channel": "narrow_ui_continue",
+                "requiresAxPermission": requires_ax_permission,
+            }),
+        ),
+        Ok(NarrowContinueOutcome::Uncertain { reason_code }) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "continued": false,
+                "uncertain": true,
+                "channel": "narrow_ui_continue",
+                "reasonCode": reason_code,
+            }),
+        ),
+        Err(e) => {
+            log::error!("narrow_ui_continue task join error: {e}");
             json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": "internal" }),

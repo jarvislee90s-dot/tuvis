@@ -1088,6 +1088,15 @@ export default function MessageComposer({
   }, [codexDisconnected, sendInfo]);
   const [infoReady, setInfoReady] = useState(false);
   const [localSendInfoTick, setLocalSendInfoTick] = useState(0);
+  const transitionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (transitionRefreshTimerRef.current !== null) {
+        clearTimeout(transitionRefreshTimerRef.current);
+        transitionRefreshTimerRef.current = null;
+      }
+    };
+  }, [session.id]);
   const sendInfoRequestRef = useRef(0);
   const seenSendInfoSignalsRef = useRef({
     external: refreshSendInfoSignal,
@@ -1718,6 +1727,8 @@ export default function MessageComposer({
           afterDeadline,
           hostGenerationDigest: frozenDigest,
         });
+        onQueueChanged?.();
+        setLocalSendInfoTick((t) => t + 1);
       })
       .catch(() => {
         /* 保持现状 */
@@ -1730,7 +1741,7 @@ export default function MessageComposer({
           setNqChecking(false);
         }
       });
-  }, [nativeQueueDeadlineExpired, trackNativeQueueGet]);
+  }, [nativeQueueDeadlineExpired, onQueueChanged, trackNativeQueueGet]);
 
   useEffect(
     () => () => {
@@ -4001,9 +4012,23 @@ export default function MessageComposer({
                 (reply.status === "desktop_native_queue_local_queued" ||
                   reply.phase === "local_queued")
               ) {
+                const ticketKey = JSON.stringify([nqKey, effectiveActionId]);
+                nqSettledRef.current.add(ticketKey);
+                nqTerminalRef.current.add(ticketKey);
+                setNqSettledKeys((prev) => {
+                  const next = new Set(prev);
+                  next.add(ticketKey);
+                  return next;
+                });
+                setNqTerminalKeys((prev) => {
+                  const next = new Set(prev);
+                  next.add(ticketKey);
+                  return next;
+                });
                 clearSubmittedDraftText(submittedDraftVersion);
                 clearSubmittedAttachments(submittedAttachmentIds);
                 onQueueChanged?.();
+                setLocalSendInfoTick((tick) => tick + 1);
               } else {
                 setReceipt({
                   kind: "blocked",
@@ -5417,7 +5442,12 @@ export default function MessageComposer({
     return i18n.t("errors.dshAttachmentMacosUnsafe");
   })();
   const uploadOnly = sendInfo?.attachmentUploadOnly === true;
-  const canUpload = (injectable || uploadOnly) && !noCwd && !attachmentUnavailable;
+  const canLocalPathPreUpload =
+    sendInfo?.codexWindowsText?.environment === "ordinary_native" &&
+    sendInfo?.attachmentReferenceMode === "local_path" &&
+    sendInfo?.reasonCode !== "nq_device_not_approved";
+  const canUpload =
+    (injectable || uploadOnly || canLocalPathPreUpload) && !noCwd && !attachmentUnavailable;
   const addFiles = useCallback(
     async (files: File[]) => {
       if (busy || attachmentsReadOnly) return;
@@ -5787,9 +5817,34 @@ export default function MessageComposer({
   /** 停止（用户点击才发起；控制器内部冻结点击时刻目标 + 多入口互斥）。
    *  普通函数而非 useCallback：组件在 send-info 就绪前有提前返回，此处理必须在
    *  返回之后（hook 数量恒定纪律）；它只读 prop，无需引用稳定。 */
+  const scheduleTransitionRefresh = () => {
+    if (transitionRefreshTimerRef.current !== null) {
+      clearTimeout(transitionRefreshTimerRef.current);
+    }
+    transitionRefreshTimerRef.current = setTimeout(() => {
+      transitionRefreshTimerRef.current = null;
+      onQueueChanged?.();
+      setLocalSendInfoTick((t) => t + 1);
+    }, 800);
+  };
   const handleStopTurn = () => {
-    if (turnControl) void turnControl.stop();
-    else void claudeStop.stop();
+    if (turnControl) {
+      void turnControl.stop().then(() => {
+        onQueueChanged?.();
+        setLocalSendInfoTick((t) => t + 1);
+        scheduleTransitionRefresh();
+      });
+    } else {
+      void claudeStop.stop();
+    }
+  };
+  const handleContinueTurn = () => {
+    if (!turnControl) return;
+    void turnControl.continueTurn().then(() => {
+      onQueueChanged?.();
+      setLocalSendInfoTick((t) => t + 1);
+      scheduleTransitionRefresh();
+    });
   };
   const fallbackNoticeText = fallenBack ? fallbackNotice(routeFallback) : null;
 
@@ -6571,15 +6626,25 @@ export default function MessageComposer({
           {attachmentUnavailableCopy}
         </p>
       )}
-      {(sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
-        sendInfo?.queueLocalOnly === true) && (
+      {turnControl?.canContinue === true ? (
         <p
-          data-testid="composer-nq-busy-local-note"
+          data-testid="composer-paused-continue-note"
           role="status"
-          className="text-xs text-[var(--mut)]"
+          className="text-xs text-amber-700 dark:text-amber-400"
         >
-          {i18n.t("mobile.codex.composer.busyLocalQueueNote")}
+          {i18n.t("mobile.codex.composer.pausedContinueNote")}
         </p>
+      ) : (
+        (sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
+          sendInfo?.queueLocalOnly === true) && (
+          <p
+            data-testid="composer-nq-busy-local-note"
+            role="status"
+            className="text-xs text-[var(--mut)]"
+          >
+            {i18n.t("mobile.codex.composer.busyLocalQueueNote")}
+          </p>
+        )
       )}
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**
           （CodexQueuePanel）——composer 不再常驻暂停说明/恢复/「本条先发送」；
@@ -7043,7 +7108,7 @@ export default function MessageComposer({
       >
         {/* 附件入口（C11）：开关默认开启；关闭或当前会话不支持（不可注入 / 无项目
             目录）时不渲染 +。原「?」知情披露已移到首页齿轮的远程设置常显。 */}
-        {attachmentsEnabled && (injectable || uploadOnly) && !noCwd && (
+        {attachmentsEnabled && (injectable || uploadOnly || canLocalPathPreUpload) && !noCwd && (
           <span className="flex shrink-0 items-center">
             <input
               ref={fileInputRef}
@@ -7086,37 +7151,67 @@ export default function MessageComposer({
             />
           ))}
         <span className="ml-auto flex shrink-0 items-center gap-2">
-          {/* T11：唯一主位（发送／终止共用）——图标、标签、可访问名称与回调由
+          {/* 统一极窄 Continue：暂停态存在唯一 Continue（▶）按钮时露出恢复入口（与停止共用互斥锁）。 */}
+          {!turnRunning && turnControl?.canContinue === true && hasDraft && (
+            <button
+              type="button"
+              data-testid="composer-continue-compact"
+              disabled={turnControl.continuing || turnControl.stopping}
+              onClick={handleContinueTurn}
+              className="ui-button rounded-full border border-[var(--bd)] px-2.5 py-1 text-xs"
+            >
+              {turnControl.continuing
+                ? i18n.t("mobile.codex.composer.continuing")
+                : i18n.t("mobile.codex.composer.continue")}
+            </button>
+          )}
+          {/* T11：唯一主位（发送／终止／继续共用）——图标、标签、可访问名称与回调由
               ComposerPrimaryAction 按 kind 同步；保留既有 testid 供既有自动化/
               回归用例定位。运行中且有稿时主位=发送（入队），不再另挂常驻停止钮
               （C11：不得另加常驻停止或插队按钮）。 */}
-          <ComposerPrimaryAction
-            action={dshRunning ? { kind: "stop", enabled: dshTurnControl.ready } : primaryAction}
-            onSend={() => void handleSend()}
-            onStop={dshRunning ? () => void dshTurnControl.stop() : handleStopTurn}
-            sendBusy={sending}
-            stopBusy={
-              dshRunning
-                ? dshTurnControl.phase === "stopping"
-                : turnControl?.stopping === true || claudeStop.phase === "stopping"
-            }
-            testId={
-              dshRunning
-                ? "dsh-composer-stop"
-                : primaryAction.kind === "stop"
-                  ? "composer-stop"
-                  : "composer-send"
-            }
-            sendLabel={
-              sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
-              sendInfo?.queueLocalOnly === true
-                ? i18n.t("mobile.codex.composer.enqueueLocalQueue")
-                : i18n.t("mobile.composer.send")
-            }
-            sendingLabel={i18n.t("mobile.composer.sending")}
-            stopLabel={i18n.t(dshRunning ? "mobile.dshQuestions.stopTurn" : "mobile.composer.stop")}
-            stoppingLabel={i18n.t("mobile.composer.stopStopping")}
-          />
+          {!turnRunning && turnControl?.canContinue === true && !hasDraft ? (
+            <button
+              type="button"
+              data-testid="composer-continue"
+              disabled={turnControl.continuing || turnControl.stopping}
+              onClick={handleContinueTurn}
+              className="ui-button rounded-full bg-[var(--ink)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] disabled:opacity-50"
+            >
+              {turnControl.continuing
+                ? i18n.t("mobile.codex.composer.continuing")
+                : i18n.t("mobile.codex.composer.continue")}
+            </button>
+          ) : (
+            <ComposerPrimaryAction
+              action={dshRunning ? { kind: "stop", enabled: dshTurnControl.ready } : primaryAction}
+              onSend={() => void handleSend()}
+              onStop={dshRunning ? () => void dshTurnControl.stop() : handleStopTurn}
+              sendBusy={sending}
+              stopBusy={
+                dshRunning
+                  ? dshTurnControl.phase === "stopping"
+                  : turnControl?.stopping === true || claudeStop.phase === "stopping"
+              }
+              testId={
+                dshRunning
+                  ? "dsh-composer-stop"
+                  : primaryAction.kind === "stop"
+                    ? "composer-stop"
+                    : "composer-send"
+              }
+              sendLabel={
+                sendInfo?.codexWindowsText?.presentation === "native_queue_busy_local" ||
+                sendInfo?.queueLocalOnly === true
+                  ? i18n.t("mobile.codex.composer.enqueueLocalQueue")
+                  : i18n.t("mobile.composer.send")
+              }
+              sendingLabel={i18n.t("mobile.composer.sending")}
+              stopLabel={i18n.t(
+                dshRunning ? "mobile.dshQuestions.stopTurn" : "mobile.composer.stop"
+              )}
+              stoppingLabel={i18n.t("mobile.composer.stopStopping")}
+            />
+          )}
         </span>
       </div>
       {/* 停止相关的就近短状态（不可停止/不确定/无回合/失败）由上方共享状态区统一

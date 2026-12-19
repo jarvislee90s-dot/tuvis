@@ -58,6 +58,7 @@ const REASON_KEY: Record<string, string> = {
   // 普通形态：未决屏障与数据根未隔离（与 M1 同一口径的精确原因）。
   nq_action_unresolved: "mobile.codex.windowsText.actionUnresolved",
   nq_data_root_not_isolated: "mobile.codex.windowsText.dataRootNotIsolated",
+  codex_desktop_paused: "mobile.codex.windowsText.desktopPaused",
   queue_paused: "mobile.codex.windowsText.paused",
 };
 

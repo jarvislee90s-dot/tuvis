@@ -83,9 +83,11 @@ import { codexAxStatusCopy } from "./codex-ax-status";
 import QuestionSkipControls from "./QuestionSkipControls";
 import {
   fetchCodexAdaptStatus,
+  fetchCodexStopEscape,
   updateCodexAdaptSettings,
   type CodexAsyncQuestionView,
   type ProjectedMessage,
+  type StopEscapeInfo,
   type ThreadProjection,
 } from "./codexIpcApi";
 import {
@@ -988,11 +990,19 @@ function SessionDetailContent({
   // 队列面板打断确认共用（stopping 互斥闸防多按钮各发一次破坏性打断；结果分诊、
   // 30 秒预算、Unknown 纪律都在 hook 内）。非 App 形态投影恒 null → 惰性控制器。
   const [currentCodexSendInfo, setCurrentCodexSendInfo] = useState<SendInfo | null>(null);
+  const [liveStopEscape, setLiveStopEscape] = useState<{
+    sessionId: string;
+    info: StopEscapeInfo;
+  } | null>(null);
+  const effectiveStopEscape =
+    (liveStopEscape?.sessionId === session.id ? liveStopEscape.info : undefined) ??
+    currentCodexSendInfo?.stopEscape ??
+    codexState?.stopEscape;
   const codexTurnControl = useCodexTurnControl(
     codexState,
     session.id,
     codex.refresh,
-    currentCodexSendInfo?.stopEscape ?? codexState?.stopEscape
+    effectiveStopEscape
   );
   /** 每条消息的附件上下文（同回合提示词 / 每回合 12 图预算）：以 canonical 合并顺序
    *  的 loadedMessages 为准，翻页合并后仍只按真实回合取提示词，不借上一回合。 */
@@ -1244,6 +1254,35 @@ function SessionDetailContent({
     },
     []
   );
+  // ordinary_native 无 IPC SSE 帧推送：以低开销 2.5s 只读轮询对齐桌面端三态变化
+  // （切前台窗口 / 桌面端手动停止 / 暂停恢复）；首帧不立即同步请求以免干扰单测。
+  const isOrdinaryNativeSession =
+    appForm && currentCodexSendInfo?.codexWindowsText?.environment === "ordinary_native";
+  const lastStopEscapeSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    lastStopEscapeSigRef.current = null;
+  }, [session.id]);
+  useEffect(() => {
+    if (!isOrdinaryNativeSession) return;
+    let alive = true;
+    const sid = session.id;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void fetchCodexStopEscape(sid).then((snap) => {
+        if (!alive || snap === null) return;
+        const info = snap.stopEscape;
+        const sig = `${info.available}|${info.channel}|${info.continueAvailable === true}|${info.continueChannel ?? ""}|${info.reasonCode ?? ""}|${info.composerState ?? ""}|${snap.barrierBlocked ?? ""}|${snap.queuePaused ?? ""}|${snap.localQueuedCount ?? ""}`;
+        if (lastStopEscapeSigRef.current === sig) return;
+        lastStopEscapeSigRef.current = sig;
+        setLiveStopEscape({ sessionId: sid, info });
+        bumpQueue();
+      });
+    }, 2500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [isOrdinaryNativeSession, session.id, bumpQueue]);
   // R16：**稳定来源路由**——Codex App 会话只走投影+新控件，断链也不回旧 TUI 卡；
   // CLI 会话保持旧的终端卡路径。
   useEffect(() => {
@@ -3811,7 +3850,7 @@ function SessionDetailContent({
           ) && (
             <CodexReadonlyPendingCard
               cards={codexPendingCards}
-              stopEscape={currentCodexSendInfo?.stopEscape ?? codexState?.stopEscape}
+              stopEscape={effectiveStopEscape}
               stopping={codexTurnControl.stopping}
               onStopEscape={() => {
                 void codexTurnControl.stop();
@@ -4144,26 +4183,33 @@ function SessionDetailContent({
             )}
             {(!nqHistoryActive ||
               nqSendInfo?.codexWindowsText?.environment === "ordinary_native" ||
-              nqSendInfo?.queueLocalOnly === true) && (
-              <CodexQueuePanel
-                key={`codex-queue-${session.id}`}
-                sessionId={session.id}
-                refreshSignal={queueTick}
-                onQueueStateChanged={bumpSendInfo}
-                onEditDraft={enqueueEditDraft}
-                draftRevision={effectiveDraftVersion}
-                hasDraft={composerHasDraft}
-                keepEditDraftOnUnmount
-                disconnected={codexState.stale || codexState.availability === "unavailable"}
-                readOnly={attachmentsReadOnly}
-                nativeQueueMode={
+              nqSendInfo?.queueLocalOnly === true) &&
+              (() => {
+                const queueNativeMode =
                   nqSendInfo?.codexWindowsText?.environment === "ordinary_native" ||
                   nqSendInfo?.queueLocalOnly === true ||
-                  nqSendInfo?.route === "desktop_native_queue"
-                }
-                turnControl={appForm ? codexTurnControl : undefined}
-              />
-            )}
+                  nqSendInfo?.route === "desktop_native_queue";
+                return (
+                  <CodexQueuePanel
+                    key={`codex-queue-${session.id}`}
+                    sessionId={session.id}
+                    refreshSignal={queueTick}
+                    onQueueStateChanged={bumpSendInfo}
+                    onEditDraft={enqueueEditDraft}
+                    draftRevision={effectiveDraftVersion}
+                    hasDraft={composerHasDraft}
+                    keepEditDraftOnUnmount
+                    disconnected={
+                      queueNativeMode
+                        ? false
+                        : codexState.stale || codexState.availability === "unavailable"
+                    }
+                    readOnly={attachmentsReadOnly}
+                    nativeQueueMode={queueNativeMode}
+                    turnControl={appForm ? codexTurnControl : undefined}
+                  />
+                );
+              })()}
             {!codexProjectionActive && !isSummary && !appForm && (
               <QuestionCard
                 expectedHostId={expectedHostId}
@@ -4325,7 +4371,8 @@ function SessionDetailContent({
         turnControl={
           appForm &&
           (nqSendInfo === null ||
-            currentCodexSendInfo?.stopEscape?.channel === "narrow_ui_stop")
+            effectiveStopEscape?.channel === "narrow_ui_stop" ||
+            effectiveStopEscape?.continueChannel === "narrow_ui_continue")
             ? codexTurnControl
             : undefined
         }

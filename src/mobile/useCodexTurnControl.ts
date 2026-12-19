@@ -30,7 +30,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
+  continueCodexTurn,
   interruptCodexTurn,
+  type ContinueTurnResult,
   type InterruptTurnResult,
   type StopEscapeInfo,
   type ThreadProjection,
@@ -69,6 +71,12 @@ export interface CodexTurnControl {
    *  拦下面：stopping 在飞 → null（no-op）；资格门不过（目标为空/资格缺失）→
    *  refused 结果（零请求）。 */
   stop: () => Promise<CodexTurnStopResult | null>;
+  /** 极窄 Continue：暂停态下存在唯一 Continue（▶）按钮时为 true。 */
+  canContinue: boolean;
+  /** Continue 请求在飞。 */
+  continuing: boolean;
+  /** 发起单次 Continue（与 stopping 共享互斥锁）。 */
+  continueTurn: () => Promise<ContinueTurnResult | null>;
   /** 清除结果状态（下一轮呈现从此开始；不自动调用——Unknown 不因界面收纳而消失） */
   clearResult: () => void;
 }
@@ -129,6 +137,7 @@ export function useCodexTurnControl(
   stopEscapeOverride?: StopEscapeInfo
 ): CodexTurnControl {
   const [stopping, setStopping] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const [result, setResult] = useState<CodexTurnStopResult | null>(null);
   const [resolvedTarget, setResolvedTarget] = useState<{
     sessionId: string;
@@ -164,17 +173,26 @@ export function useCodexTurnControl(
   const targetResolved =
     resolvedTarget?.sessionId === sessionId && resolvedTarget.turnId === projectedTurnId;
   const targetMissing = targetResolved && !resolvedTarget.awaitingProjection;
-  const turnRunning = projection?.runtimeStatus === "active" && !targetMissing;
-  const activeTurnId =
-    fresh && !targetMissing && typeof projectedTurnId === "string" && projectedTurnId.length > 0
-      ? projectedTurnId
-      : null;
   const effectiveStopEscape = stopEscapeOverride ?? projection?.stopEscape;
   const narrowUiStopReady =
     effectiveStopEscape?.available === true &&
     effectiveStopEscape?.channel === "narrow_ui_stop";
+  const narrowUiContinueReady =
+    !narrowUiStopReady &&
+    effectiveStopEscape?.continueAvailable === true &&
+    effectiveStopEscape?.continueChannel === "narrow_ui_continue";
+  const ipcActive = fresh && !targetMissing && projection?.runtimeStatus === "active";
+  const turnRunning =
+    narrowUiContinueReady && !ipcActive
+      ? false
+      : (projection?.runtimeStatus === "active" && !targetMissing) || narrowUiStopReady;
+  const activeTurnId =
+    fresh && !targetMissing && typeof projectedTurnId === "string" && projectedTurnId.length > 0
+      ? projectedTurnId
+      : null;
   const ipcCanStop = !targetResolved && turnRunning && interruptAllowed && activeTurnId !== null;
   const canStop = ipcCanStop || narrowUiStopReady;
+  const canContinue = !turnRunning && narrowUiContinueReady;
 
   useEffect(() => {
     if (!resolvedTarget?.awaitingProjection) return;
@@ -289,5 +307,41 @@ export function useCodexTurnControl(
     []
   );
 
-  return { canStop, turnRunning, stopping, activeTurnId, result, stop, clearResult };
+  const continueTurn = useCallback(async (): Promise<ContinueTurnResult | null> => {
+    if (stoppingRef.current || !canContinue) return null;
+    const sid = sessionId;
+    const myEpoch = ++epochRef.current;
+    stoppingRef.current = true;
+    setContinuing(true);
+    try {
+      const res = await continueCodexTurn(sid);
+      if (epochRef.current !== myEpoch || sessionRef.current !== sid) return null;
+      if (res.continued) {
+        setResult(null);
+      }
+      void refreshProjection?.().catch(() => undefined);
+      return res;
+    } catch {
+      if (epochRef.current !== myEpoch || sessionRef.current !== sid) return null;
+      return { ok: false, continued: false, uncertain: true, reasonCode: "continue_failed" };
+    } finally {
+      if (epochRef.current === myEpoch && sessionRef.current === sid) {
+        stoppingRef.current = false;
+        setContinuing(false);
+      }
+    }
+  }, [canContinue, refreshProjection, sessionId]);
+
+  return {
+    canStop,
+    turnRunning,
+    stopping,
+    activeTurnId,
+    result,
+    stop,
+    canContinue,
+    continuing,
+    continueTurn,
+    clearResult,
+  };
 }

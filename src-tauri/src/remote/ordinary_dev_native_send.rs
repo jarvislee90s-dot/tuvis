@@ -381,22 +381,22 @@ pub(crate) fn install_runtime_from_sources(
     sources: StartupSources<'_>,
 ) -> Option<Arc<OrdinaryDevRuntime>> {
     use crate::remote::codex_native_queue_reader::protocol::{
-        validate_windows_directory_path, validate_windows_file_path,
+        validate_platform_directory_path, validate_platform_file_path,
     };
 
-    // ---- 1. 原始开库路径词法（无损 UTF-8 + 盘符绝对 + 无上跳）----
+    // ---- 1. 原始开库路径词法（无损 UTF-8 + 平台绝对路径 + 无上跳）----
     let raw_db_text = sources.raw_db_path.to_str()?;
-    if !validate_windows_file_path(raw_db_text) {
+    if !validate_platform_file_path(raw_db_text) {
         return None;
     }
     let reader_root = sources.raw_db_path.parent()?;
     let reader_root_text = reader_root.to_str()?;
-    if !validate_windows_directory_path(reader_root_text) {
+    if !validate_platform_directory_path(reader_root_text) {
         return None;
     }
     let codex_home_text = sources.codex_home.to_str()?;
-    // codex_home 与 DB 根执行**同等**词法校验（绝对盘符、无上跳、无控制字符）。
-    if !validate_windows_directory_path(codex_home_text) {
+    // codex_home 与 DB 根执行**同等**词法校验（平台绝对路径、无上跳、无控制字符）。
+    if !validate_platform_directory_path(codex_home_text) {
         return None;
     }
 
@@ -1313,6 +1313,35 @@ pub(crate) async fn send_info_ordinary(
     use axum::http::StatusCode;
 
     let runtime = runtime()?;
+    let eval_now = (st.now_source)();
+    // 普通形态：在评估资格之前自动释放仅因 `nq_turn_aborted`（明确已送达后被中止）
+    // 遗留的硬屏障（绝不触碰损坏/换代/歧义等真正未知动作）。
+    #[cfg(not(test))]
+    let _ = st.store.with(|conn| {
+        crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
+            conn,
+            &session.id,
+            eval_now,
+        )
+    });
+    // 若桌面端已确认不在运行也不在暂停态（normal 空闲），清除遗留的 interrupt_pending 自动暂停。
+    #[cfg(not(test))]
+    let pre_escape = probe_ordinary_stop_escape(session, false).await;
+    #[cfg(not(test))]
+    if matches!(
+        session.status,
+        crate::session::SessionStatus::Idle | crate::session::SessionStatus::Finished
+    ) && pre_escape
+        .as_ref()
+        .is_some_and(|e| !e.available && !e.continue_available)
+    {
+        let _ = st.store.with(|conn| {
+            crate::database::dao::codex_actions::clear_interrupt_pending_pause_conn(
+                conn,
+                &session.id,
+            )
+        });
+    }
     // P0-3：**评估与签票分开**。这里只做真实资格评估（不签票、不写账本、
     // 不调用执行器）；任一项未证即返回对应拒绝，绝不先签一张不合格的票。
     //
@@ -1321,7 +1350,6 @@ pub(crate) async fn send_info_ordinary(
     let eval_store = st.store.clone();
     let eval_session = session.clone();
     let eval_device = device_id.to_string();
-    let eval_now = (st.now_source)();
     // **评估之前**固定 epoch：评估可能耗时数秒，期间若真实设置变化，
     // 这张按旧设置算出的 offer 不得贴上新 epoch 生效。
     let eligibility_epoch = runtime.settings_epoch();
@@ -1342,15 +1370,20 @@ pub(crate) async fn send_info_ordinary(
             } else {
                 StatusCode::OK
             };
-            return Some((
-                status,
-                refused_with(
-                    device_id,
-                    error.reason_code(),
-                    probe.for_projection(),
-                    Some(diagnostic_code_for(error)),
-                ),
-            ));
+            #[cfg_attr(test, allow(unused_mut))]
+            let mut view = refused_with(
+                device_id,
+                error.reason_code(),
+                probe.for_projection(),
+                Some(diagnostic_code_for(error)),
+            );
+            #[cfg(not(test))]
+            if error != EligibilityError::DeviceNotApproved {
+                if let Some(escape) = probe_ordinary_stop_escape(session, false).await {
+                    view["stopEscape"] = serde_json::json!(escape);
+                }
+            }
+            return Some((status, view));
         }
         Err(_) => {
             // 阻塞任务异常：连设置都没读到，投影不得声称设置可读。
@@ -1365,15 +1398,34 @@ pub(crate) async fn send_info_ordinary(
             ))
         }
     };
-    let OrdinaryEligibility {
+    let (
         host_generation,
         package_version,
         cli_version,
         startup,
         expected,
         capability,
-        busy_local_only,
-    } = eligibility;
+        mut busy_local_only,
+    ) = (
+        eligibility.host_generation,
+        eligibility.package_version,
+        eligibility.cli_version,
+        eligibility.startup,
+        eligibility.expected,
+        eligibility.capability,
+        eligibility.busy_local_only,
+    );
+    #[cfg(not(test))]
+    let probed_stop_escape = probe_ordinary_stop_escape(session, busy_local_only).await;
+    #[cfg(not(test))]
+    let desktop_paused = probed_stop_escape
+        .as_ref()
+        .is_some_and(|escape| escape.continue_available);
+    #[cfg(test)]
+    let desktop_paused = false;
+    if desktop_paused {
+        busy_local_only = true;
+    }
     // 发布前再用**评估前固定的**同一个 epoch 比一次（见下方 `settings_epoch()` 复核）。
     // 签真票：复用现有 DAO 与原票字段（action_id / digest / 设备 / 目标 / 路由 /
     // 宿主代际 / 包 / CLI / 到期）。簿满或账本失败**不发布**可发投影。
@@ -1485,7 +1537,9 @@ pub(crate) async fn send_info_ordinary(
     } else {
         "native_ready"
     };
-    let reason_code = if busy_local_only {
+    let reason_code = if desktop_paused {
+        serde_json::json!("codex_desktop_paused")
+    } else if busy_local_only {
         serde_json::json!(crate::remote::codex_native_queue::NQ_THREAD_BUSY)
     } else {
         serde_json::Value::Null
@@ -1514,14 +1568,45 @@ pub(crate) async fn send_info_ordinary(
         view["queueLocalOnly"] = serde_json::json!(true);
         view["reasonCode"] = reason_code;
     }
-    let view = {
+    #[cfg_attr(test, allow(unused_mut))]
+    let mut view = {
         // 设置快照（复用 `evaluate_eligibility` 已读到的同一份快照；读失败就省略，不冒充缺省值）。
         if let Some(prefs) = preferences_probe.for_projection() {
             view["codexWindowsText"]["preferences"] = preferences_json(prefs);
         }
         view
     };
+    #[cfg(not(test))]
+    if let Some(escape) = probed_stop_escape {
+        view["stopEscape"] = serde_json::json!(escape);
+    }
     Some((StatusCode::OK, view))
+}
+
+#[cfg(not(test))]
+async fn probe_ordinary_stop_escape(
+    session: &crate::session::Session,
+    busy_local_only: bool,
+) -> Option<crate::remote::codex_stop_escape::StopEscapeInfo> {
+    let target_busy_or_pending = busy_local_only
+        || matches!(
+            session.status,
+            crate::session::SessionStatus::Processing
+                | crate::session::SessionStatus::Thinking
+                | crate::session::SessionStatus::Compacting
+                | crate::session::SessionStatus::Waiting
+        );
+    let pid = session.pid as i32;
+    let title_hint = session.title.clone();
+    ordinary_blocking(move || {
+        crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+            pid,
+            title_hint.as_deref(),
+            target_busy_or_pending,
+        )
+    })
+    .await
+    .ok()
 }
 
 /// 普通拒绝体（`injectable:false` + 精确 reason，无票、无可用通道）。
@@ -2773,6 +2858,121 @@ pub(crate) async fn flush_ordinary_local_queue_once(
     let mut dispatched = false;
     for thread_id in threads {
         let now = (st.now_source)();
+        // 自动释放仅因 `nq_turn_aborted`（明确已送达后被打断）遗留的屏障；
+        // 绝不触碰损坏/换代/歧义等真正未知动作。
+        #[cfg(not(test))]
+        let _ = st.store.with(|conn| {
+            crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
+                conn,
+                &thread_id,
+                now,
+            )
+        });
+        let barrier_active = st
+            .store
+            .with(|conn| {
+                crate::database::dao::codex_actions::native_queue_dispatch_barrier_conn(
+                    conn, &thread_id,
+                )
+            })
+            .unwrap_or(true);
+        if barrier_active {
+            // 遇到在途原生队列屏障时，锁外执行一次同源三段式只读对账，
+            // 避免前端未轮询 GET 导致首条已完成的动作永久阻塞本地排队消息。
+            let inflight_id = st
+                .store
+                .with(|conn| {
+                    crate::database::dao::codex_native_queue::latest_outstanding_native_queue_for_thread_conn(
+                        conn, &thread_id,
+                    )
+                })
+                .ok()
+                .flatten();
+            if let Some(action_id) = inflight_id {
+                let tid_for_host = thread_id.clone();
+                if let Ok(host) = ordinary_blocking(move || {
+                    crate::remote::codex_native_queue::reconciliation_host_facts(&tid_for_host)
+                })
+                .await
+                {
+                    let prepared = st
+                        .store
+                        .with(|conn| {
+                            crate::remote::codex_native_queue_delivery::prepare_reconcile_reader(
+                                conn,
+                                &action_id,
+                                host.host_generation.as_deref(),
+                                crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
+                            )
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(inputs) = prepared {
+                        if let Ok(append) = ordinary_blocking(move || inputs.read_append()).await {
+                            let reconcile_now = (st.now_source)();
+                            let _ = st.store.with(|conn| {
+                                crate::remote::codex_native_queue_delivery::reconcile_native_queue_history_prepared(
+                                    conn,
+                                    &action_id,
+                                    host.host_generation.as_deref(),
+                                    crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
+                                    reconcile_now,
+                                    Some(append),
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(test))]
+        let _ = st.store.with(|conn| {
+            crate::database::dao::codex_actions::release_aborted_nq_barriers_conn(
+                conn,
+                &thread_id,
+                now,
+            )
+        });
+        let st_for_session = st.clone();
+        let tid_for_session = thread_id.clone();
+        let session = ordinary_blocking(move || {
+            crate::remote::api::find_session_sync(&st_for_session, &tid_for_session)
+        })
+        .await
+        .ok()
+        .flatten();
+        let session = match session {
+            Some(s) => s,
+            None => continue,
+        };
+        if session.agent_type.tool_id() != "codex"
+            || session.form != crate::session::ProcessForm::App
+        {
+            continue;
+        }
+        // 三态对齐：
+        // - State 3 (paused_continue) 或 State 2 (running_stop)：暂缓向 Codex 派发，安全留在 Tuvis 本地队；
+        // - State 1 (normal 且回合已空闲)：仅自动解除 interrupt_pending 临时暂停（绝不碰用户手动暂停）。
+        #[cfg(not(test))]
+        {
+            let escape = probe_ordinary_stop_escape(&session, false).await;
+            if let Some(info) = escape.as_ref() {
+                if info.continue_available || info.available {
+                    continue;
+                }
+            }
+            if matches!(
+                session.status,
+                crate::session::SessionStatus::Idle | crate::session::SessionStatus::Finished
+            ) {
+                let _ = st.store.with(|conn| {
+                    crate::database::dao::codex_actions::clear_interrupt_pending_pause_conn(
+                        conn,
+                        &thread_id,
+                    )
+                });
+            }
+        }
         let eligible_head = st.store.with(|conn| {
             if crate::database::dao::codex_actions::queue_pause_conn(conn, &thread_id)?.is_some() {
                 return Ok(None);
@@ -2793,23 +2993,6 @@ pub(crate) async fn flush_ordinary_local_queue_once(
         let Some(raw_text) = head.queued_text.clone() else {
             continue;
         };
-        let st_for_session = st.clone();
-        let tid_for_session = thread_id.clone();
-        let session = ordinary_blocking(move || {
-            crate::remote::api::find_session_sync(&st_for_session, &tid_for_session)
-        })
-        .await
-        .ok()
-        .flatten();
-        let session = match session {
-            Some(s) => s,
-            None => continue,
-        };
-        if session.agent_type.tool_id() != "codex"
-            || session.form != crate::session::ProcessForm::App
-        {
-            continue;
-        }
         if !validate_path_reference_attachments(&session.project_path, &thread_id, &raw_text) {
             let _ = st.store.with(|conn| {
                 conn.execute(
@@ -2908,8 +3091,64 @@ pub(crate) fn spawn_ordinary_flush_loop(st: std::sync::Arc<crate::remote::server
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             let did_work = flush_ordinary_local_queue_once(&st).await;
-            backoff_ms = if did_work { 1000 } else { 3000 };
+            let has_pending_work = st
+                .store
+                .with(|conn| {
+                    crate::database::dao::codex_actions::threads_with_native_queue_local_work_conn(
+                        conn,
+                    )
+                })
+                .map(|threads| !threads.is_empty())
+                .unwrap_or(false);
+            backoff_ms = if did_work || has_pending_work {
+                1000
+            } else {
+                3000
+            };
         }
     });
     *guard = Some(handle);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_startup_tests {
+    use super::*;
+
+    #[test]
+    fn macos_install_runtime_from_sources_accepts_posix_store_and_codex_home() {
+        reset_runtime();
+        let base_raw = std::env::temp_dir().join(format!(
+            "tuvis-macos-ordinary-startup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_raw);
+        std::fs::create_dir_all(&base_raw).expect("create temp base");
+        let base = std::fs::canonicalize(&base_raw).expect("canonicalize temp base");
+
+        let store_dir = base.join("store");
+        let codex_home = base.join("codex-home");
+        std::fs::create_dir_all(&store_dir).expect("create store dir");
+        std::fs::create_dir_all(&codex_home).expect("create codex home");
+        let db_path = store_dir.join("tuvis.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open temp sqlite");
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .expect("init schema");
+
+        let installed = install_runtime_from_sources(StartupSources {
+            conn: &conn,
+            raw_db_path: &db_path,
+            codex_home: &codex_home,
+        });
+        let is_assembled = assembled();
+
+        reset_runtime();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&base_raw);
+
+        assert!(
+            installed.is_some(),
+            "macOS POSIX store and codex_home must assemble runtime"
+        );
+        assert!(is_assembled);
+    }
 }

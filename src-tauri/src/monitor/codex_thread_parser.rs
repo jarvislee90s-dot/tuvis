@@ -392,6 +392,11 @@ fn build_one(
     if latest_turn.as_deref() == Some("failed") {
         status = SessionStatus::Finished;
     }
+    // 被用户/宿主主动打断的回合不再是运行中/思考中（与 codex_parser TurnAborted -> Idle 同义），
+    // 否则尾部遗留的 userMessage 会让侧边栏永久卡在「思考中」。
+    if latest_turn.as_deref() == Some("interrupted") {
+        status = SessionStatus::Idle;
+    }
     // R03-2：回合结束证据来自 `thread_turns.status`（宿主写下的生命周期事实）：
     // `completed → Completed`、`failed → Failed`、`interrupted → Aborted`；
     // `inProgress` 与「无 turns 投影」（时间兜底 Idle）→ `Unknown`——时间猜的
@@ -1107,5 +1112,35 @@ mod tests {
             TurnTermination::Unknown,
             "无 turns 投影（时间兜底 Idle）不得冒充 Completed"
         );
+    }
+
+    #[test]
+    fn interrupted_turn_overrides_trailing_user_message_to_idle() {
+        use crate::session::TurnTermination;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = fixture_roots(tmp.path());
+        let state = build_state_db(&roots.state_db);
+        insert_thread(
+            &state,
+            UUID_A,
+            "/tmp/proj",
+            "hi",
+            NOW - 5,
+            false,
+            "vscode",
+            "",
+            "",
+        );
+        drop(state);
+        let history = build_history_db(&roots.history_db);
+        insert_turn(&history, UUID_A, 1, "interrupted");
+        insert_item(&history, UUID_A, 2, "userMessage", r#"{"text":"Sleep 60 秒。"}"#);
+        drop(history);
+
+        let out = build_sessions(&roots, &fake_host(), NOW, &HashSet::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, SessionStatus::Idle);
+        assert_eq!(out[0].turn_termination, TurnTermination::Aborted);
     }
 }
