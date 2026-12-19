@@ -10173,3 +10173,381 @@ async fn legacy_outbox_reports_storage_read_failure_instead_of_empty_success() {
         "存储读失败必须显式报错：{status} {body}"
     );
 }
+
+// ============================================================
+// Task T2M (A15): macOS 逐操作契约 — 只读资格与实时写门回声分离
+// ============================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_read_never_starts_echo() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    let probes = f.peer.probe_writes();
+    let writes = f.peer.prompt_writes();
+    for _ in 0..2 {
+        let (status, view) = f.view("ses-1").await;
+        assert_eq!(status, 200);
+        assert_eq!(view["route"], "opencode_native");
+        assert_eq!(f.peer.probe_writes(), probes);
+        assert_eq!(f.peer.prompt_writes(), writes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_unregistered_tui_sha_only_allows_read_rejects_write_before_probe() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    f.set_gate_binary_sha(GATE_LOCKED_PID, GATE_UNREGISTERED_SHA);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "只换 TUI SHA 时只读仍应成功：{view}");
+    assert_eq!(f.peer.probe_writes(), 0, "只读不得发起探针");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_tui_sha", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "只换 TUI SHA 写入必须在探针前拒绝：{reply}");
+    let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
+    assert_eq!(f.peer.probe_writes(), 0, "零探针写");
+    assert_eq!(f.action_rows("act_per_op_mac_tui_sha"), 0, "零动作行");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_unregistered_service_sha_only_allows_read_rejects_write_before_probe() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    f.set_gate_service_sha(PEER_PID, GATE_UNREGISTERED_SHA);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "只换服务 SHA 时只读仍应成功：{view}");
+    assert_eq!(f.peer.probe_writes(), 0, "只读不得发起探针");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_svc_sha", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "只换服务 SHA 写入必须在探针前拒绝：{reply}");
+    let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
+    assert_eq!(f.peer.probe_writes(), 0, "零探针写");
+    assert_eq!(f.action_rows("act_per_op_mac_svc_sha"), 0, "零动作行");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_unregistered_both_shas_allows_read_rejects_write_before_probe() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    f.set_gate_binary_sha(GATE_LOCKED_PID, GATE_UNREGISTERED_SHA);
+    f.set_gate_service_sha(PEER_PID, GATE_UNREGISTERED_SHA);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "双换 SHA 时只读仍应成功：{view}");
+    assert_eq!(f.peer.probe_writes(), 0, "只读不得发起探针");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_both_sha", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "双换 SHA 写入必须在探针前拒绝：{reply}");
+    let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
+    assert_eq!(f.peer.probe_writes(), 0, "零探针写");
+    assert_eq!(f.action_rows("act_per_op_mac_both_sha"), 0, "零动作行");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_pinned_window_exit_vs_viewing_other_session() {
+    let f = Fixture::new_with_gate_sessions(Switch::On, gate_arm(), |dir| {
+        vec![
+            opencode_session("ses-1", dir),
+            opencode_session("ses-2", dir),
+        ]
+    })
+    .await;
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+    assert_eq!(f.peer.probe_writes(), 0, "只读认领零探针");
+
+    // 区分 1：同一已绑定窗口浏览其他会话（ses-2），不等于绑定窗口退出。
+    f.set_gate_opened("ses-2");
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_view_other", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "已绑定窗口浏览其他会话仍应可写原绑定：{reply}");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+    assert_eq!(f.peer.session_prompt_writes("ses-2"), 0);
+
+    // 区分 2：已绑定窗口退出后，即使另一扇窗口正在打开 ses-1，也绝不自动换窗。
+    f.set_gate_tui_alive(false);
+    f.set_gate_opened_window("ses-1", GATE_ALT_PID, GATE_ALT_STARTED_AT_MS);
+    f.peer.arm_gate_ack(GATE_ALT_PID, None);
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_exit_no_switch", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "绑定窗口退出后不得自动切窗：{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["reasonCode"],
+        "OC_GATE_PID_UNVERIFIED"
+    );
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1, "零新用户写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_same_pid_boot_replacement_rejects_new_write() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    // 同 PID 换启动代际（模拟进程重启复用 PID）。
+    f.replace_gate_window_generation(GATE_STARTED_AT_MS + 99_000);
+    let probes_before = f.peer.probe_writes();
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_boot_replace", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "同 PID 换代后新写必须拒绝：{reply}");
+    assert_eq!(f.peer.probe_writes(), probes_before, "零新探针写");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_duplicate_windows_on_same_sid_stay_on_selected_window() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    // 另一扇窗口同时打开同一 SID；写入仍只认选择时绑定的窗口。
+    f.set_gate_opened_window("ses-1", GATE_ALT_PID, GATE_ALT_STARTED_AT_MS);
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_dup_win", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "重复窗口存在时仍停留在已选窗口：{reply}");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+
+    // 若只有另一扇窗口响应 ack（模拟选定窗口不再连接），必须拒绝而非借用他窗。
+    f.peer.arm_gate_ack(GATE_ALT_PID, None);
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_dup_win_wrong_ack", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "非选定窗口的 ack 必须拒绝：{reply}");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1, "零新用户写");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_service_generation_change_and_explicit_reselection() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    // 服务代际变更（同端口旧服务换代/重启）→ 旧绑定写入拒绝。
+    f.set_service_generation(PEER_STARTED_AT_MS + 60_000);
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_old_svc", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 409, "服务换代后旧绑定写入必须拒绝：{reply}");
+    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+
+    // 显式重选恢复（允许首次 installed_ok 守卫保守 OC_BINDING_STALE，第二次自愈）。
+    let (mut status, mut text) = post(
+        &f.app,
+        "/m/api/v1/opencode/route/native",
+        COOKIE,
+        f.native_route_request("ses-1", &token, false).await,
+    )
+    .await;
+    if status == 409 {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["reasonCode"],
+            "OC_BINDING_STALE"
+        );
+        let (retry_status, retry_text) = post(
+            &f.app,
+            "/m/api/v1/opencode/route/native",
+            COOKIE,
+            f.native_route_request("ses-1", &token, false).await,
+        )
+        .await;
+        status = retry_status;
+        text = retry_text;
+    }
+    assert_eq!(status, 200, "显式重选应恢复绑定：{text}");
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let new_token = view["bindingToken"].as_str().expect("新绑定令牌").to_string();
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_after_reselect", &new_token, &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "重选后新写应通过：{reply}");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_queue_cold_recovery_after_window_loss() {
+    let f = Fixture::new_with_gate_sessions(Switch::On, gate_arm(), |dir| {
+        vec![
+            opencode_session("ses-1", dir),
+            opencode_session("ses-2", dir),
+        ]
+    })
+    .await;
+    let directory = f.dir.canonicalize().unwrap().to_string_lossy().into_owned();
+    let pause = |f: &Fixture, action: &str, token: &str| {
+        let revision: i64 = f.state.store.with(|c| {
+            c.query_row(
+                "SELECT revision FROM opencode_outbox_targets WHERE session_id='ses-1' AND directory=?1",
+                [&directory],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        });
+        serde_json::json!({
+            "actionId": format!("{action}_pause"),
+            "sessionId": "ses-1",
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": revision}
+        })
+        .to_string()
+    };
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
+
+    // 正例：暂停 → 入队 → 浏览其他会话 → 解暂停 → flush 仍按原绑定窗口派发到 ses-1。
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        pause(&f, "act_per_op_mac_q_ok", &token),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_q_ok", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    f.set_gate_opened("ses-2");
+    f.state.store.with(|c| {
+        assert_eq!(
+            c.execute(
+                "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='ses-1' AND directory=?1",
+                [&directory],
+            )
+            .unwrap(),
+            1
+        )
+    });
+    f.state
+        .opencode_native
+        .flush_outbox(&opencode_session("ses-1", &f.dir))
+        .await
+        .expect("绑定窗口存活时 flush 应派发到 ses-1");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+    assert_eq!(f.peer.session_prompt_writes("ses-2"), 0);
+
+    // 反例：再暂停 → 入队 → 绑定窗口退出 → 解暂停 → flush 拒绝，项留在 queued。
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        pause(&f, "act_per_op_mac_q_dead", &token),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = post(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_per_op_mac_q_dead", &token, &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    f.state.store.with(|c| {
+        assert_eq!(
+            c.execute(
+                "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='ses-1' AND directory=?1",
+                [&directory],
+            )
+            .unwrap(),
+            1
+        )
+    });
+    f.set_gate_tui_alive(false);
+    let err = f
+        .state
+        .opencode_native
+        .flush_outbox(&opencode_session("ses-1", &f.dir))
+        .await;
+    assert!(err.is_err(), "绑定窗口退出后 flush 必须拒绝");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1, "零新用户写");
+    let (state, reason, _dir) = f.action_row("act_per_op_mac_q_dead");
+    assert_eq!(state, "queued", "待发项留在原目标");
+    assert!(reason.is_some(), "拒绝原因落账");
+}

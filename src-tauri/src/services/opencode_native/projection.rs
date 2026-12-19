@@ -4863,8 +4863,9 @@ impl NativeHub {
             .await?;
         // F12 项 1：认领走写权链时捕获回声验证通过的窗口身份（门装配的生产路径此值
         // 为 None——view 认领零远端写；测试逃逸形态有 echo 时优先用它提交绑定）。
+        // 结构性护栏：只要装配了 binding_gate，GET/view/claim 路径绝不发起 echo 挑战或建探针。
         let mut verified_window = None;
-        if claim && verified {
+        if claim && verified && self.inner.binding_gate.is_none() {
             verified_window = self
                 .verify_target_identity_capturing(&snapshot.target)
                 .await?;
