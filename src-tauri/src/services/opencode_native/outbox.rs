@@ -298,6 +298,9 @@ pub struct OutboxView {
     pub text: Option<String>,
     pub attachment_count: u64,
     pub reason_code: Option<String>,
+    /// 本地 outbox 行的不透明修订号（绑定属主、作用域、动作 ID、目标路由、行状态与冻结载荷摘要）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_revision: Option<String>,
 }
 
 /// 从冻结的 `command_json` 取回完整正文（仅 Send 形态；其它操作/坏 JSON 为 None）。
@@ -349,7 +352,16 @@ impl NativeHub {
                 let (action_id,text_summary,attachment_count,command_json)=row?;
                 if let Some(action)=crate::database::dao::opencode_actions::get_action_conn(conn,&action_id)? {
                     let local=matches!(action.state,super::types::ActionState::Queued|super::types::ActionState::NotSent);
-                    items.push(OutboxView {action_id,owner:if local {"tuvis"} else {"native"},state:action.state,text_summary,text:outbox_command_text(command_json.as_deref()),attachment_count:attachment_count as u64,reason_code:action.reason_code});
+                    let owner=if local {"tuvis"} else {"native"};
+                    let row_revision=Some(super::types::compute_outbox_row_revision(
+                        owner,
+                        &format!("{session_id}:{directory}"),
+                        &action_id,
+                        &format!("{}:{}:{}:{}", action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory),
+                        &format!("{:?}", action.state),
+                        command_json.as_deref().unwrap_or(&action.payload_sha256),
+                    ));
+                    items.push(OutboxView {action_id,owner,state:action.state,text_summary,text:outbox_command_text(command_json.as_deref()),attachment_count:attachment_count as u64,reason_code:action.reason_code,row_revision});
                 }
             }
             // D-N5-2（孤儿待发项）：客户端在门轮被中止（10s 超时/页面离场）会在账本留下
@@ -363,7 +375,15 @@ impl NativeHub {
             for row in orphan_rows {
                 let action_id=row?;
                 if let Some(action)=crate::database::dao::opencode_actions::get_action_conn(conn,&action_id)? {
-                    items.push(OutboxView {action_id,owner:"tuvis",state:action.state,text_summary:String::new(),text:None,attachment_count:0,reason_code:action.reason_code});
+                    let row_revision=Some(super::types::compute_outbox_row_revision(
+                        "tuvis",
+                        &format!("{session_id}:{directory}"),
+                        &action_id,
+                        &format!("{}:{}:{}:{}", action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory),
+                        &format!("{:?}", action.state),
+                        &action.payload_sha256,
+                    ));
+                    items.push(OutboxView {action_id,owner:"tuvis",state:action.state,text_summary:String::new(),text:None,attachment_count:0,reason_code:action.reason_code,row_revision});
                 }
             }
             Ok::<_,rusqlite::Error>(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items})
@@ -421,8 +441,25 @@ impl NativeHub {
                 let attachment_count = u64::try_from(attachment_count)
                     .map_err(|_| failed(rusqlite::Error::IntegralValueOutOfRange(2, attachment_count)))?;
                 if let Some(action) = actions::get_action_conn(conn, &action_id).map_err(failed)? {
-                    items.push(OutboxView { action_id, owner: if matches!(action.state, ActionState::Queued | ActionState::NotSent) { "tuvis" } else { "native" },
-                        state: action.state, text_summary, text: outbox_command_text(command_json.as_deref()), attachment_count, reason_code: action.reason_code });
+                    let owner = if matches!(action.state, ActionState::Queued | ActionState::NotSent) { "tuvis" } else { "native" };
+                    let target_route = format!(
+                        "{}:{}:{}:{}:{}",
+                        action.service_id,
+                        action.runtime_pid,
+                        action.runtime_started_at_ms,
+                        action.directory,
+                        credential.route_version.map(|v| v.to_string()).unwrap_or_default()
+                    );
+                    let row_revision = Some(super::types::compute_outbox_row_revision(
+                        owner,
+                        &credential.scope,
+                        &action_id,
+                        &target_route,
+                        &format!("{:?}", action.state),
+                        command_json.as_deref().unwrap_or(&action.payload_sha256),
+                    ));
+                    items.push(OutboxView { action_id, owner,
+                        state: action.state, text_summary, text: outbox_command_text(command_json.as_deref()), attachment_count, reason_code: action.reason_code, row_revision });
                 }
             }
             Ok(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items})

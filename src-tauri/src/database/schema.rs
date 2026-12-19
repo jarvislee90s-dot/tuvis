@@ -1355,7 +1355,13 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             session_id TEXT NOT NULL,
             command_json TEXT,
             text_summary TEXT NOT NULL,
-            attachment_count INTEGER NOT NULL
+            attachment_count INTEGER NOT NULL,
+            frozen_target_json TEXT,
+            frozen_scope TEXT,
+            frozen_route_version INTEGER,
+            frozen_contract_sha256 TEXT,
+            frozen_object_revision TEXT,
+            frozen_capability_revision TEXT
         );
         -- OpenCode 专属索引不在这里建：既有表形状未验证前不做 DDL；由 migrate
         -- 的 OpenCode 专属故障域校验后创建。
@@ -1448,6 +1454,9 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- 回读 /api/permission/saved，命中同 action+resource 才可 settled。
             -- 非 always 动作与升级前旧行一律 NULL，不推断、不回填。
             permission_rule_json  TEXT,
+            -- T4（A04）逐操作修订号证据（可空；旧行不回填、不重放）。
+            capability_revision   TEXT,
+            object_revision       TEXT,
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );

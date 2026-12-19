@@ -1264,6 +1264,8 @@ fn projected_first_message_fixture(sid: &str, text: &str) -> PublicNativeView {
         permission_rules_known: true,
         files: Default::default(),
         tool_call_ids: Default::default(),
+        capability_revision: None,
+        object_revision: None,
         question_answers: Default::default(),
     }
 }

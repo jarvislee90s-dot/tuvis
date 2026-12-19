@@ -13156,3 +13156,362 @@ async fn winclose_task_7a_no_id_settle_failure_reopen_never_resends() {
 async fn winclose_task_7a_claude_settle_failure_reopen_never_resends() {
     task_7a_settle_failure_reopen_does_not_resend(AgentType::Claude).await;
 }
+
+// =========================================================================
+// T4（A04）逐操作修订号锁（capabilityRevision / objectRevision / rowRevision）
+// =========================================================================
+
+async fn fetch_view_json(app: &Router, cookie: &str, session_id: &str) -> (StatusCode, Value) {
+    let uri = format!("/m/api/v1/opencode/view?session_id={session_id}");
+    let (status, text) = call(app, opencode_http::req("GET", &uri, Some(cookie), None)).await;
+    let body = if text.is_empty() {
+        Value::Null
+    } else {
+        json(&text)
+    };
+    (status, body)
+}
+
+fn req_with_revisions(
+    cookie: &str,
+    body: String,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+    row_revision: Option<&str>,
+) -> Request<Body> {
+    let mut request = opencode_http::req(
+        "POST",
+        "/m/api/v1/opencode/actions",
+        Some(cookie),
+        Some(body),
+    );
+    let headers = request.headers_mut();
+    if let Some(cap) = capability_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-capability-revision"),
+            axum::http::HeaderValue::from_str(cap).expect("capability header"),
+        );
+    }
+    if let Some(obj) = object_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-object-revision"),
+            axum::http::HeaderValue::from_str(obj).expect("object header"),
+        );
+    }
+    if let Some(row) = row_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-outbox-row-revision"),
+            axum::http::HeaderValue::from_str(row).expect("row header"),
+        );
+    }
+    request
+}
+
+async fn post_at_view(f: &FirstSendFixture, view: &Value, body: String) -> (StatusCode, String) {
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("view must emit capabilityRevision");
+    call(
+        &f.app,
+        req_with_revisions(COOKIE, body, Some(cap), None, None),
+    )
+    .await
+}
+
+fn stop_body(session_id: &str, binding: &str, action_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "stop_session" }
+    })
+    .to_string()
+}
+
+fn retract_inbox_body(session_id: &str, binding: &str, action_id: &str, item_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "retract", "itemId": item_id }
+    })
+    .to_string()
+}
+
+fn promote_inbox_body(session_id: &str, binding: &str, action_id: &str, item_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "promote_inbox", "itemId": item_id }
+    })
+    .to_string()
+}
+
+fn prioritize_outbox_body(
+    session_id: &str,
+    binding: &str,
+    action_id: &str,
+    target_action_id: &str,
+) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "prioritize_outbox", "targetActionId": target_action_id }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn per_op_object_revision_plain_text_send_with_observed_view_succeeds() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v1_status, view1) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v1_status, StatusCode::OK, "{view1}");
+    let cap1 = view1["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision must be emitted")
+        .to_owned();
+    assert!(!cap1.is_empty());
+
+    // 同一事实重复读取必须得到完全一致的 capabilityRevision。
+    let (v2_status, view2) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v2_status, StatusCode::OK, "{view2}");
+    assert_eq!(view2["capabilityRevision"].as_str(), Some(cap1.as_str()));
+
+    let action_id = "act_per_op_rev_ok";
+    let (status, text) = post_at_view(
+        &f,
+        &view1,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello rev"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_missing_duplicate_stale_wrong_device_and_cross_window() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+
+    // 1) 缺失头
+    let (s_missing, t_missing) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, &f.binding_token, "act_rev_missing", "m"),
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_missing, StatusCode::CONFLICT, "{t_missing}");
+
+    // 2) 重复头（multi-header）
+    let mut dup_req = req_with_revisions(
+        COOKIE,
+        send_body(&f.session_id, &f.binding_token, "act_rev_dup", "d"),
+        Some(&cap),
+        None,
+        None,
+    );
+    dup_req.headers_mut().append(
+        axum::http::header::HeaderName::from_static("x-opencode-capability-revision"),
+        axum::http::HeaderValue::from_str(&cap).unwrap(),
+    );
+    let (s_dup, t_dup) = call(&f.app, dup_req).await;
+    assert_eq!(s_dup, StatusCode::BAD_REQUEST, "{t_dup}");
+
+    // 3) 陈旧头
+    let (s_stale, t_stale) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, &f.binding_token, "act_rev_stale", "s"),
+            Some("cap-v1-stale"),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_stale, StatusCode::CONFLICT, "{t_stale}");
+
+    // 4) 错设备
+    let other_device = "dev-per-op-other";
+    f.store
+        .with(|conn| {
+            persist_device(
+                conn,
+                &NewDevice {
+                    id: other_device.to_owned(),
+                    name: "other".to_owned(),
+                    ua: "ua-per-op-other".to_owned(),
+                    origin_ip: "127.0.0.1#per-op-other".to_owned(),
+                    via: "lan".to_owned(),
+                    paired_at: chrono::Utc::now().timestamp_millis(),
+                },
+            )
+        })
+        .unwrap();
+    let other_cookie = format!("mam_device={other_device}");
+    let (s_dev, t_dev) = call(
+        &f.app,
+        req_with_revisions(
+            &other_cookie,
+            send_body(&f.session_id, &f.binding_token, "act_rev_wrong_dev", "w"),
+            Some(&cap),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(s_dev, StatusCode::CONFLICT | StatusCode::FORBIDDEN),
+        "wrong device must fail: {s_dev} {t_dev}"
+    );
+
+    // 5) 跨窗口 token
+    let (s_win, t_win) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, "tok_other_window", "act_rev_cross_win", "x"),
+            Some(&cap),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_win, StatusCode::CONFLICT, "{t_win}");
+
+    assert_eq!(f.service.prompt_posts(), 0, "所有拒绝均不得写出上游");
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_stop_retract_promote_when_object_revision_stale() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+
+    // Stop with stale turn revision -> 409, zero upstream writes
+    let (s_stop, t_stop) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            stop_body(&f.session_id, &f.binding_token, "act_rev_stop_stale"),
+            Some(&cap),
+            Some("turn-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_stop, StatusCode::CONFLICT, "{t_stop}");
+
+    // Native retract with stale inbox revision -> 409
+    let (s_retract, t_retract) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            retract_inbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_retract_stale",
+                "inb_1",
+            ),
+            Some(&cap),
+            Some("inbox-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_retract, StatusCode::CONFLICT, "{t_retract}");
+
+    // Native promote with stale inbox revision -> 409
+    let (s_promote, t_promote) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            promote_inbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_promote_stale",
+                "inb_1",
+            ),
+            Some(&cap),
+            Some("inbox-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_promote, StatusCode::CONFLICT, "{t_promote}");
+
+    assert_eq!(f.service.prompt_posts(), 0);
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_changes() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+
+    // (a) changed row revision
+    let (s_row, t_row) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            prioritize_outbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_prio_row_stale",
+                "act_missing_row",
+            ),
+            Some(&cap),
+            view["objectRevision"].as_str(),
+            Some("row-v1-stale"),
+        ),
+    )
+    .await;
+    assert_eq!(s_row, StatusCode::CONFLICT, "{t_row}");
+
+    // (b) changed turn revision (same row header, wrong turn header)
+    let (s_turn, t_turn) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            prioritize_outbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_prio_turn_stale",
+                "act_missing_row",
+            ),
+            Some(&cap),
+            Some("turn-v1-changed"),
+            Some("row-v1-stale"),
+        ),
+    )
+    .await;
+    assert_eq!(s_turn, StatusCode::CONFLICT, "{t_turn}");
+
+    assert_eq!(f.service.prompt_posts(), 0);
+}

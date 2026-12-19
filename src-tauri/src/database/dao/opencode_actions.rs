@@ -1199,6 +1199,37 @@ fn transition_allowed(
     }
 }
 
+/// T4（A04）：写入动作行观测到的修订号（仅填空或同值写入，绝不改写状态/占用）。
+#[allow(dead_code)]
+pub(crate) fn record_revisions_conn(
+    conn: &Connection,
+    action_id: &str,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_native_actions \
+         SET capability_revision = COALESCE(capability_revision, ?2), \
+             object_revision = COALESCE(object_revision, ?3) \
+         WHERE action_id = ?1",
+        params![action_id, capability_revision, object_revision],
+    )
+}
+
+/// T4（A04）：读取动作行记录的修订号证据。
+#[allow(dead_code)]
+pub(crate) fn get_revisions_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
+    conn.query_row(
+        "SELECT capability_revision, object_revision FROM opencode_native_actions WHERE action_id = ?1",
+        params![action_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
 /// 落账结论 + 同事务结算占用。
 ///
 /// `(Unconfirmed, Unconfirmed)` 同态刷新保留占用；原因与有效原生 ID 均未变时，

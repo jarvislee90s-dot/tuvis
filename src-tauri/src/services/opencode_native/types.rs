@@ -425,6 +425,12 @@ pub struct PublicNativeView {
     /// 来源是消息记录里 `state.metadata.answers` + `state.input.questions` 与选项 label：
     /// 表单被作答后上游会删除该表单（`/form/{id}` 从此 404），所以「历史里仍能看到答案」
     /// 只能靠这份随回合落盘的正式记录（实机复验发现）。缺席 = 未答/不可读。
+    /// 动作账本与视图修订号（T4 A04）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_revision: Option<String>,
+    /// 当前运行回合（busy turn）的不透明对象修订号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_revision: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub question_answers: BTreeMap<i64, Vec<NativeFormAnswerView>>,
 }
@@ -516,6 +522,9 @@ pub struct InboxView {
     ///
     /// 这个词只描述「本端能证明的事实」，不代表回合结果（回合结果看正式记录）。
     pub state: String,
+    /// 原生 inbox 项的不透明对象修订号（绑定条目 ID、原文、投递态与当前观察回合）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_revision: Option<String>,
 }
 
 /// 已解析的原生表单。`content_hash` 是身份锚：内容变化即换 token。
@@ -863,4 +872,170 @@ pub struct OpenCodeActionListEntry {
     pub native_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_dead: Option<bool>,
+}
+
+/// T4（A04）逐操作修订号请求头。
+pub(crate) const HEADER_CAPABILITY_REVISION: &str = "x-opencode-capability-revision";
+pub(crate) const HEADER_OBJECT_REVISION: &str = "x-opencode-object-revision";
+pub(crate) const HEADER_OUTBOX_ROW_REVISION: &str = "x-opencode-outbox-row-revision";
+/// 逐操作准入规则版本（参与 `capabilityRevision` 摘要）。
+pub(crate) const ADMISSION_RULE_REVISION: &str = "opencode-per-op-admission-v1";
+
+/// 修订号比对：双方都必须是非空字符串且逐字相等。
+pub(crate) fn same_revision(expected: Option<&str>, current: Option<&str>) -> bool {
+    matches!((expected, current), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+/// 入口处一次性解析的客户端观测修订号。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ObservedRevisions {
+    pub capability_revision: Option<String>,
+    pub object_revision: Option<String>,
+    pub outbox_row_revision: Option<String>,
+}
+
+/// 长度前缀规范化摘要（SHA-256 hex），避免分隔符歧义。
+pub(crate) fn revision_digest(namespace: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update([0u8]);
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 计算不透明的 `capabilityRevision`（确定性哈希，不含时间戳/轮询计数/消息正文/凭据）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapabilityRevisionInput<'a> {
+    pub platform: &'a str,
+    pub window_binding: &'a str,
+    pub device_id: &'a str,
+    pub listener_generation: u64,
+    pub service_id: &'a str,
+    pub service_pid: u32,
+    pub service_started_at_ms: i64,
+    pub service_creation: u64,
+    pub project_id: &'a str,
+    pub directory: &'a str,
+    pub route_version: Option<i64>,
+    pub tui_sha256: &'a str,
+    pub service_sha256: &'a str,
+    pub contract_sha256: &'a str,
+    pub rule_revision: &'a str,
+}
+
+pub(crate) fn compute_capability_revision(input: &CapabilityRevisionInput<'_>) -> String {
+    let listener = input.listener_generation.to_string();
+    let pid = input.service_pid.to_string();
+    let started = input.service_started_at_ms.to_string();
+    let creation = input.service_creation.to_string();
+    let route_rev = input
+        .route_version
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let digest = revision_digest(
+        "oc-cap-v1",
+        &[
+            input.platform,
+            input.window_binding,
+            input.device_id,
+            &listener,
+            input.service_id,
+            &pid,
+            &started,
+            &creation,
+            input.project_id,
+            input.directory,
+            &route_rev,
+            input.tui_sha256,
+            input.service_sha256,
+            input.contract_sha256,
+            input.rule_revision,
+        ],
+    );
+    format!("cap-v1-{digest}")
+}
+
+/// 计算当前 busy turn 的 `objectRevision`。非运行态且无 turn ID 时返回 `None`。
+pub(crate) fn compute_busy_turn_object_revision(
+    session_id: &str,
+    runtime_state: &str,
+    turn_id: Option<&str>,
+) -> Option<String> {
+    let turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+    if runtime_state != "running" && turn.is_none() {
+        return None;
+    }
+    let digest = revision_digest(
+        "oc-turn-v1",
+        &[session_id, runtime_state, turn.unwrap_or_default()],
+    );
+    Some(format!("turn-v1-{digest}"))
+}
+
+/// 计算原生 inbox 条目的 `objectRevision`（绑定条目 ID、原文、投递态与观察回合）。
+pub(crate) fn compute_inbox_object_revision(
+    session_id: &str,
+    item_id: &str,
+    text: &str,
+    delivery: DeliveryKind,
+    state: &str,
+    observed_turn_id: Option<&str>,
+) -> String {
+    let delivery_word = match delivery {
+        DeliveryKind::Queue => "queue",
+        DeliveryKind::Steer => "steer",
+    };
+    let digest = revision_digest(
+        "oc-inbox-v1",
+        &[
+            session_id,
+            item_id,
+            text,
+            delivery_word,
+            state,
+            observed_turn_id.unwrap_or_default(),
+        ],
+    );
+    format!("inbox-v1-{digest}")
+}
+
+/// 计算本地 outbox 行的 `rowRevision`（绑定属主、作用域、动作 ID、目标路由、状态与冻结载荷摘要）。
+pub(crate) fn compute_outbox_row_revision(
+    owner: &str,
+    scope: &str,
+    action_id: &str,
+    target_route: &str,
+    row_status: &str,
+    payload_digest: &str,
+) -> String {
+    let digest = revision_digest(
+        "oc-outbox-row-v1",
+        &[owner, scope, action_id, target_route, row_status, payload_digest],
+    );
+    format!("row-v1-{digest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_op_revision_requires_two_matching_values() {
+        assert!(same_revision(Some("r1"), Some("r1")));
+        assert!(!same_revision(Some("r1"), Some("r2")));
+        assert!(!same_revision(Some("r1"), None));
+        assert!(!same_revision(None, Some("r1")));
+        assert!(!same_revision(None, None));
+        assert!(!same_revision(Some(""), Some("")));
+        assert!(!same_revision(Some(""), Some("r1")));
+        assert!(!same_revision(Some("r1"), Some("")));
+    }
 }

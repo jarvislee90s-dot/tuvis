@@ -194,6 +194,168 @@ fn expected_binding_header(headers: &HeaderMap) -> Result<Option<&str>, Response
         .transpose()
 }
 
+/// T4（A04）：从请求头一次性解析单个可选修订号。
+/// 重复出现（multi-header）、非 UTF-8 或空串一律 400 拒绝。
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_single_revision_header(
+    headers: &HeaderMap,
+    name: &'static str,
+) -> Result<Option<String>, Response> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(bad_request());
+    }
+    let raw = first.to_str().map_err(|_| bad_request())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(bad_request());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// T4（A04）：入口处一次性解析全部逐操作修订号请求头。
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_observed_revisions(
+    headers: &HeaderMap,
+) -> Result<crate::services::opencode_native::types::ObservedRevisions, Response> {
+    use crate::services::opencode_native::types::{
+        ObservedRevisions, HEADER_CAPABILITY_REVISION, HEADER_OBJECT_REVISION,
+        HEADER_OUTBOX_ROW_REVISION,
+    };
+    Ok(ObservedRevisions {
+        capability_revision: parse_single_revision_header(headers, HEADER_CAPABILITY_REVISION)?,
+        object_revision: parse_single_revision_header(headers, HEADER_OBJECT_REVISION)?,
+        outbox_row_revision: parse_single_revision_header(headers, HEADER_OUTBOX_ROW_REVISION)?,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn lookup_outbox_row_revision(
+    st: &RemoteState,
+    device_id: &str,
+    command: &NativeCommand,
+    target_action_id: &str,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let snapshot = st
+            .opencode_native
+            .windows_outbox_view(device_id, &command.session_id, &command.binding_token)
+            .ok()?;
+        snapshot
+            .items
+            .into_iter()
+            .find(|item| item.action_id == target_action_id)
+            .and_then(|item| item.row_revision)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_id;
+        let target = st
+            .opencode_native
+            .cached_target_for_binding(&command.session_id, &command.binding_token)?;
+        let snapshot = st
+            .opencode_native
+            .outbox_view_for_target(&command.session_id, &target.directory.to_string_lossy())
+            .ok()?;
+        snapshot
+            .items
+            .into_iter()
+            .find(|item| item.action_id == target_action_id)
+            .and_then(|item| item.row_revision)
+    }
+}
+
+/// T4（A04）：在动作入口核对观测修订号（缺失或失配一律 fail-closed，绝不静默补齐）。
+#[allow(clippy::result_large_err)]
+fn enforce_action_revisions(
+    st: &RemoteState,
+    device_id: &str,
+    command: &NativeCommand,
+    observed: &crate::services::opencode_native::types::ObservedRevisions,
+) -> Result<(), Response> {
+    use crate::services::opencode_native::types::{same_revision, NativeOperation as Op};
+    let stale = |msg: &str| {
+        Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            msg,
+        )))
+    };
+    match &command.operation {
+        // 纯本地暂停：依赖属主 + 作用域 + payload.expected_revision（离线可用）。
+        Op::SetOutboxPaused(payload) if payload.paused => return Ok(()),
+        // 纯本地撤回：依赖属主 + 作用域 + outbox rowRevision（离线可用，不触网/不跑 H02）。
+        Op::RetractOutbox(payload) => {
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(snapshot) = st.opencode_native.observed_revisions_for(
+        device_id,
+        &command.session_id,
+        &command.binding_token,
+    ) else {
+        return stale("the observed capability revision is missing or stale");
+    };
+    if !same_revision(
+        observed.capability_revision.as_deref(),
+        Some(snapshot.capability_revision.as_str()),
+    ) {
+        return stale("the capability revision changed");
+    }
+    match &command.operation {
+        Op::StopSession(_) => {
+            if !same_revision(
+                observed.object_revision.as_deref(),
+                snapshot.turn_object_revision.as_deref(),
+            ) {
+                return stale("the busy turn revision changed");
+            }
+        }
+        Op::Retract(payload) | Op::PromoteInbox(payload) => {
+            let current = snapshot
+                .inbox_revisions
+                .get(&payload.item_id)
+                .map(String::as_str);
+            if !same_revision(observed.object_revision.as_deref(), current) {
+                return stale("the native inbox item revision changed");
+            }
+        }
+        Op::RebindOutbox(payload) => {
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+        }
+        Op::PrioritizeOutbox(payload) => {
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+            if snapshot.turn_object_revision.is_some() || observed.object_revision.is_some() {
+                if !same_revision(
+                    observed.object_revision.as_deref(),
+                    snapshot.turn_object_revision.as_deref(),
+                ) {
+                    return stale("the busy turn revision changed");
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "HTTP 拒绝直接返回既有状态、响应头和 JSON 响应体"
@@ -3654,6 +3816,40 @@ pub async fn native_view_with(
         .await
     {
         Ok((view, claim)) => {
+            #[cfg(not(windows))]
+            let mut view = view;
+            #[cfg(not(windows))]
+            {
+                let cap_input = crate::services::opencode_native::types::CapabilityRevisionInput {
+                    platform: "macos",
+                    window_binding: if view.desktop_bound {
+                        "desktop_bound"
+                    } else {
+                        "desktop_unbound"
+                    },
+                    device_id: &ctx.device_id,
+                    listener_generation: 0,
+                    service_id: view.service_id.as_deref().unwrap_or_default(),
+                    service_pid: view.service_pid.unwrap_or_default(),
+                    service_started_at_ms: 0,
+                    service_creation: 0,
+                    project_id: "",
+                    directory: view.directory.as_deref().unwrap_or_default(),
+                    route_version: claim.route_version,
+                    tui_sha256: "",
+                    service_sha256: "",
+                    contract_sha256: "",
+                    rule_revision:
+                        crate::services::opencode_native::types::ADMISSION_RULE_REVISION,
+                };
+                view.capability_revision = Some(
+                    crate::services::opencode_native::types::compute_capability_revision(
+                        &cap_input,
+                    ),
+                );
+                st.opencode_native
+                    .record_observed_revisions(&ctx.device_id, &view);
+            }
             let body = NativeRouteView {
                 view,
                 route: if claim.owned {
@@ -4110,6 +4306,10 @@ pub async fn native_action_execute(
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
+    let observed_revisions = match parse_observed_revisions(&headers) {
+        Ok(rev) => rev,
+        Err(resp) => return resp,
+    };
     let remote_enabled = crate::services::opencode_native::policy::remote_enabled(&st.store);
     // 两个平台关闭后都保留原属主动作回读；不把已有动作误报为未发送。
     if cfg!(windows) || !remote_enabled {
@@ -4139,6 +4339,11 @@ pub async fn native_action_execute(
     };
     if !remote_enabled && !local_only {
         return native_error_response(&crate::services::opencode_native::policy::remote_disabled());
+    }
+    // T4（A04）：在任何路由/动作/队列持久变化或上游探针前核对观测修订号。
+    if let Err(response) = enforce_action_revisions(&st, &device_id, &command, &observed_revisions)
+    {
+        return response;
     }
     // 非属主重交：与「无法认领的 ID」返回同一受控 400，不提供存在性预言机。
     #[cfg(windows)]
@@ -4229,10 +4434,20 @@ pub async fn native_action_execute(
             .execute_windows_native_action(&actor, command)
             .await
         {
-            Ok(view) => json_no_store(
-                StatusCode::OK,
-                serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
-            ),
+            Ok(view) => {
+                let _ = st.store.with(|conn| {
+                    crate::database::dao::opencode_actions::record_revisions_conn(
+                        conn,
+                        &action_id,
+                        observed_revisions.capability_revision.as_deref(),
+                        observed_revisions.object_revision.as_deref(),
+                    )
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
             Err(error) => {
                 attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &error)
                     .unwrap_or_else(|| native_error_response(&error))

@@ -1707,6 +1707,7 @@ struct HubInner {
     prioritize_pairs: Mutex<HashMap<String, String>>,
     /// 已发布桥的所属代际。桥只发布到创建它的生命周期代际，读取/停机均先核对此值。
     ownership: std::sync::Mutex<OwnershipState>,
+    observed_revisions: Mutex<HashMap<(String, String, String), CachedRevisionSnapshot>>,
     /// 每个 hub 的同代启动闸：BridgeRuntime::start 在闸内串行，后到者复用已发布 runtime。
     bridge_start: tokio::sync::Mutex<()>,
     /// Windows 的真实 HTTP 已绑定代际（0 = 未绑定）。它挂在 hub 上，避免另建全局真相。
@@ -1824,6 +1825,14 @@ struct OwnedBridge {
     /// 桥发布时的启停代际；仅用于拒绝被更旧的启动顶替。
     epoch: u64,
     runtime: Arc<BridgeRuntime>,
+}
+
+/// T4（A04）：按 `(device_id, session_id, binding_token)` 缓存的最近一次已发布修订快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CachedRevisionSnapshot {
+    pub capability_revision: String,
+    pub turn_object_revision: Option<String>,
+    pub inbox_revisions: BTreeMap<String, String>,
 }
 
 /// 原生只读投影中枢。
@@ -2218,6 +2227,58 @@ impl ClaimPostCommitHold {
 }
 
 impl NativeHub {
+    /// T4（A04）：记录某设备在某会话/绑定令牌上最近一次已发布的修订快照。
+    pub(crate) fn record_observed_revisions(&self, device_id: &str, view: &PublicNativeView) {
+        let Some(capability_revision) = view.capability_revision.clone() else {
+            return;
+        };
+        let inbox_revisions = view
+            .inbox
+            .iter()
+            .filter_map(|item| {
+                item.object_revision
+                    .as_ref()
+                    .map(|rev| (item.id.clone(), rev.clone()))
+            })
+            .collect();
+        let snapshot = CachedRevisionSnapshot {
+            capability_revision,
+            turn_object_revision: view.object_revision.clone(),
+            inbox_revisions,
+        };
+        self.inner
+            .observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (
+                    device_id.to_owned(),
+                    view.session_id.clone(),
+                    view.binding_token.clone(),
+                ),
+                snapshot,
+            );
+    }
+
+    /// T4（A04）：读取某设备/会话/绑定令牌最近一次已发布的修订快照。
+    pub(crate) fn observed_revisions_for(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        binding_token: &str,
+    ) -> Option<CachedRevisionSnapshot> {
+        self.inner
+            .observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(
+                device_id.to_owned(),
+                session_id.to_owned(),
+                binding_token.to_owned(),
+            ))
+            .cloned()
+    }
+
     /// 新会话尚无 TUI 关联证据，只能使用唯一且已登记的后台服务。
     pub(crate) fn discover_create_service(
         &self,
@@ -3888,6 +3949,7 @@ impl NativeHub {
                     #[cfg(windows)]
                     receipts: HashMap::new(),
                 }),
+                observed_revisions: Mutex::new(HashMap::new()),
                 bridge_start: tokio::sync::Mutex::new(()),
                 #[cfg(windows)]
                 bridge_listener: std::sync::atomic::AtomicU64::new(0),
@@ -7613,6 +7675,28 @@ impl HubInner {
         // `once/reject/always` 与能力表同窗、同代，服务级 `Source` 契约缓存不能
         // 单独决定某一扇窗广告哪些决定词。
         let pending = pending_with_effective_decisions(&snapshot.pending, &effective_capabilities);
+        let turn_id = busy_turn_id(snapshot.as_ref());
+        let object_revision = super::types::compute_busy_turn_object_revision(
+            &snapshot.target.session_id,
+            &snapshot.runtime_state,
+            turn_id,
+        );
+        let inbox = snapshot
+            .inbox
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                item.object_revision = Some(super::types::compute_inbox_object_revision(
+                    &snapshot.target.session_id,
+                    &item.id,
+                    &item.text,
+                    item.delivery,
+                    &item.state,
+                    turn_id,
+                ));
+                item
+            })
+            .collect();
         PublicNativeView {
             message_ids: snapshot.message_ids.clone(),
             session_id: snapshot.target.session_id.clone(),
@@ -7666,13 +7750,15 @@ impl HubInner {
             inbox_unavailable: snapshot.inbox_unavailable.clone(),
             agents_unavailable: snapshot.agents_unavailable.clone(),
             operation_decisions,
-            inbox: snapshot.inbox.clone(),
+            inbox,
             runtime_state: snapshot.runtime_state.clone(),
             model: snapshot.model.clone(),
             permission_rules: snapshot.permission_rules.clone(),
             permission_rules_known: snapshot.permission_rules_known,
             files: snapshot.files.clone(),
             tool_call_ids: snapshot.tool_call_ids.clone(),
+            capability_revision: None,
+            object_revision,
             question_answers: snapshot.question_answers.clone(),
         }
     }
@@ -9036,6 +9122,15 @@ async fn scoped_read(
     Ok(value)
 }
 
+/// 当前运行回合（busy turn）的标识：仅在 `running` 态取最后一条消息 ID。
+/// 不含时间戳/轮询计数，确保同一回合重复读得到完全一致的 `objectRevision`。
+fn busy_turn_id(snapshot: &Snapshot) -> Option<&str> {
+    if snapshot.runtime_state != "running" {
+        return None;
+    }
+    snapshot.message_ids.values().next_back().map(String::as_str)
+}
+
 /// inbox：`payload.text`（原生形态）与顶层 `text` 都接受；未知 delivery 词不猜。
 ///
 /// 派发路径经投影间接消费本函数的结果（`DispatchSnapshot::inbox`）：撤回的 204 不是
@@ -9081,13 +9176,23 @@ async fn read_inbox(
             text: text.to_string(),
             delivery,
             state: String::new(),
+            object_revision: None,
         })
         .to_string();
+        let object_revision = Some(super::types::compute_inbox_object_revision(
+            &target.session_id,
+            id,
+            text,
+            delivery,
+            &state,
+            None,
+        ));
         inbox.push(InboxView {
             id: id.to_string(),
             text: text.to_string(),
             delivery,
             state,
+            object_revision,
         });
     }
     Ok(inbox)

@@ -6447,6 +6447,15 @@ pub async fn session_attachment(
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty());
+    // T4（A04）：OpenCode 原生附件签发/预检入口一次性解析修订号请求头。
+    let observed_revisions = if requested_route == "opencode_native" {
+        match crate::remote::opencode_native::parse_observed_revisions(&headers) {
+            Ok(rev) => Some(rev),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     // 一旦声明逐窗身份（windowIdentity），就不能降级为旧路径授权：只有
     // `interaction_route=opencode_native` 的逐窗请求走对象签发；legacy（含非法
     // 路由）带 windowIdentity 一律按「窗口归属未证」受控拒绝，不落旧上传。
@@ -6460,6 +6469,20 @@ pub async fn session_attachment(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if let Some(observed) = observed_revisions.as_ref() {
+        let current = binding
+            .and_then(|token| st.opencode_native.observed_revisions_for(&device_id, &sid, token))
+            .map(|snapshot| snapshot.capability_revision);
+        if !crate::services::opencode_native::types::same_revision(
+            observed.capability_revision.as_deref(),
+            current.as_deref(),
+        ) {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "OC_BINDING_STALE" }),
+            );
+        }
+    }
     use crate::services::dsh_control::production::UploadAdmission;
     let admission = UploadAdmission::capture(params.get("instanceId").map(String::as_str));
     // ② 容量上限（H07 D1 收口）：限长读取——超过上限的请求体在**读取过程**中

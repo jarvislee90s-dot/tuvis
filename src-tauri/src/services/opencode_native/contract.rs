@@ -3025,12 +3025,15 @@ mod tests {
                 text: "FIXTURE-QUEUED-ITEM".into(),
                 delivery: DeliveryKind::Queue,
                 state: "waiting".into(),
+                object_revision: None,
             }],
             runtime_state: "ready".into(),
             permission_rules: Vec::new(),
             permission_rules_known: true,
             files: BTreeMap::new(),
             tool_call_ids: BTreeMap::new(),
+            capability_revision: None,
+            object_revision: None,
             question_answers: BTreeMap::new(),
         }
     }

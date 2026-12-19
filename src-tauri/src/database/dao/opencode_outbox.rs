@@ -587,6 +587,71 @@ pub(crate) fn windows_post_write_anchors_current(
     Ok(!pending)
 }
 
+/// T4（A04）：队列行冻结的目标/作用域/路由版本/契约摘要/修订号证据。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct OutboxFrozenEvidence {
+    pub target_json: Option<String>,
+    pub scope: Option<String>,
+    pub route_version: Option<i64>,
+    pub contract_sha256: Option<String>,
+    pub object_revision: Option<String>,
+    pub capability_revision: Option<String>,
+}
+
+/// T4（A04）：写入队列行的冻结证据（仅填空，不覆盖已有冻结记录）。
+#[allow(dead_code)]
+pub(crate) fn set_frozen_evidence_conn(
+    conn: &Connection,
+    action_id: &str,
+    evidence: &OutboxFrozenEvidence,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_outbox SET \
+            frozen_target_json = COALESCE(frozen_target_json, ?2), \
+            frozen_scope = COALESCE(frozen_scope, ?3), \
+            frozen_route_version = COALESCE(frozen_route_version, ?4), \
+            frozen_contract_sha256 = COALESCE(frozen_contract_sha256, ?5), \
+            frozen_object_revision = COALESCE(frozen_object_revision, ?6), \
+            frozen_capability_revision = COALESCE(frozen_capability_revision, ?7) \
+         WHERE action_id = ?1",
+        params![
+            action_id,
+            evidence.target_json,
+            evidence.scope,
+            evidence.route_version,
+            evidence.contract_sha256,
+            evidence.object_revision,
+            evidence.capability_revision,
+        ],
+    )
+}
+
+/// T4（A04）：读取队列行的冻结证据。旧行全为 `None`，仍可查看/本地放弃，绝不自动重放。
+#[allow(dead_code)]
+pub(crate) fn get_frozen_evidence_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<OutboxFrozenEvidence>> {
+    conn.query_row(
+        "SELECT frozen_target_json, frozen_scope, frozen_route_version, \
+                frozen_contract_sha256, frozen_object_revision, frozen_capability_revision \
+         FROM opencode_outbox WHERE action_id = ?1",
+        params![action_id],
+        |row| {
+            Ok(OutboxFrozenEvidence {
+                target_json: row.get(0)?,
+                scope: row.get(1)?,
+                route_version: row.get(2)?,
+                contract_sha256: row.get(3)?,
+                object_revision: row.get(4)?,
+                capability_revision: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
 /// 只读；没有会话状态行时默认允许派发，不为 GET 创建修订。仅测试消费；
 /// 生产读取走 [`target_state_conn`]（目标级状态）。
 #[cfg(test)]

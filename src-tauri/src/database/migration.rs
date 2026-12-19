@@ -1849,6 +1849,24 @@ fn ensure_opencode_native_objects_in_tx(tx: &Connection) -> rusqlite::Result<()>
             }
         }
     }
+    // T4（A04）增量列迁移：仅对 OpenCode 专属表追加可空列，幂等、不重置暂停态/修订号/占用。
+    let additive_columns: [(&str, &str, &str); 8] = [
+        ("opencode_outbox", "frozen_target_json", "TEXT"),
+        ("opencode_outbox", "frozen_scope", "TEXT"),
+        ("opencode_outbox", "frozen_route_version", "INTEGER"),
+        ("opencode_outbox", "frozen_contract_sha256", "TEXT"),
+        ("opencode_outbox", "frozen_object_revision", "TEXT"),
+        ("opencode_outbox", "frozen_capability_revision", "TEXT"),
+        ("opencode_native_actions", "capability_revision", "TEXT"),
+        ("opencode_native_actions", "object_revision", "TEXT"),
+    ];
+    for (table, column, sql_type) in additive_columns {
+        if !column_status(tx, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE main.{table} ADD COLUMN {column} {sql_type}"
+            ))?;
+        }
+    }
     // 图2 单次状态伴表：复合主键必须恰为 (device_id, request_id) 且两列 NOT NULL。
     // 同名对象不是普通表（表检查已挡 view/virtual）或键序不符 → OpenCode Shape，
     // 该域局部禁用；读口只能得到 unknown，绝不据此给重发许可。

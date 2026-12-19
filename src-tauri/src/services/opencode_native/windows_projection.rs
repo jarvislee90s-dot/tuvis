@@ -5659,7 +5659,7 @@ impl NativeHub {
         // `windows_window_capabilities` 按各自登记独立放行/关闭；只有公共归属
         // 未证（或逐窗路由不符）才要求绑定。
         let binding_required = route_status.binding_required;
-        let view = inner.commit_windows_for_device(
+        let mut view = inner.commit_windows_for_device(
             &runtime,
             &key,
             revision,
@@ -5669,16 +5669,54 @@ impl NativeHub {
             binding_required,
             device,
             Some(ReadEvidence {
-                window,
+                window: window.clone(),
                 creation: tui_creation,
                 peer,
                 scope,
-                location: scoped.project_path,
-                project_id,
-                window_identity,
+                location: scoped.project_path.clone(),
+                project_id: project_id.clone(),
+                window_identity: window_identity.clone(),
                 published_at: std::time::Instant::now(),
             }),
         )?;
+        let cap_input = super::super::types::CapabilityRevisionInput {
+            platform: super::super::windows_admission::platform_word(),
+            window_binding: &format!(
+                "{}:{}:{}:{}",
+                window_identity.as_deref().unwrap_or_default(),
+                window.pid,
+                tui_creation,
+                window.boot.as_deref().unwrap_or_default()
+            ),
+            device_id: device.unwrap_or_default(),
+            listener_generation: self.http_bound_token(),
+            service_id: &target.runtime.service_id,
+            service_pid: target.runtime.pid,
+            service_started_at_ms: target.runtime.started_at_ms,
+            service_creation: peer.creation,
+            project_id: project_id.as_deref().unwrap_or_default(),
+            directory: &scoped.project_path,
+            route_version: route_status.version,
+            tui_sha256: admission_evidence
+                .as_ref()
+                .and_then(|e| e.tui_sha256.as_deref())
+                .unwrap_or_default(),
+            service_sha256: admission_evidence
+                .as_ref()
+                .and_then(|e| e.service_sha256.as_deref())
+                .unwrap_or_default(),
+            contract_sha256: admission_evidence
+                .as_ref()
+                .map(|e| e.contract_sha256.as_str())
+                .unwrap_or_default(),
+            rule_revision: super::super::types::ADMISSION_RULE_REVISION,
+        };
+        view.capability_revision = Some(super::super::types::compute_capability_revision(
+            &cap_input,
+        ));
+        if let Some(device_id) = device {
+            self.record_observed_revisions(device_id, &view);
+        }
         // 发布成功才登记「同身份已验证裁决」；commit 失败/Busy 不登记。
         if route_current {
             if let Some(identity) = route_identity.as_ref() {
