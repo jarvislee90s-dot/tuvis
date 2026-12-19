@@ -92,7 +92,7 @@ Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), sh
 | Status hooks | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Mobile · message viewing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · file preview | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / APP Desktop IPC | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
+| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / App Desktop IPC · native queue | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
 | Mobile · session creation | 🧪 experimental | 🧪 experimental | ✅ native on macOS / managed launch on Windows | 🧪 experimental | ❌ | ❌ | ❌ | ❌ |
 | Token usage collection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · sub-agent observatory | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
@@ -101,7 +101,7 @@ Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), sh
 
 The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only.
 
-Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App uses desktop IPC for command, file and permission approvals, asynchronous questions and queued messages where supported by the session.
+Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App prefers desktop IPC and falls back to the official native `codex queue` channel (plain text, workspace path attachments, and busy local queue auto-handoff, enabled in dev mode under evidence gates). macOS also provides title-verified narrow AX stop/continue and three-state auto-resume; Windows removes UIA stop/continue and stays zero-UIA.
 
 OpenCode supports native queuing, stopping, questions and approvals. The model is read-only. On Windows, individual writes require a registered v2.4.3 managed service launched with plain `opencode`. Explicit `--server` sessions are read-only. Windows history restore and some actions await on-device verification.
 
