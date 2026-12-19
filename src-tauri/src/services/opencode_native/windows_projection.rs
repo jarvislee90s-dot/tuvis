@@ -3064,13 +3064,10 @@ impl NativeHub {
         {
             return true;
         }
-        // 生产：只有「当前构建组合已登记产品级归属证据」才允许启动 outbox worker。
-        // 登记表为空时恒 false——这是 fail-closed，不是平台门。
-        //
-        // 本判据只回答「该构建组合的写机制是否可能可用」，**不是**某个窗口/某次
-        // 操作的准入结论，也不得单独冒充 injectable：逐操作事实由统一 Hub 判定
-        // (`windows_hub_decision`) 按明确窗、已证服务、实际操作与本代 ready 计算。
-        !crate::services::opencode_native::windows_admission::registry().is_empty()
+        // 生产：outbox worker 与 listener 启动不再受历史构建证据表非空门控。
+        // 启动成功本身**不授予**任何业务写权限：实际逐操作准入仍由统一 Hub 判定
+        // (`windows_hub_decision`) 结合实时归属、桥确认、契约与同连接终验计算。
+        true
     }
 
     /// 既有动作行缺 Windows 冻结依据；**新动作**（行不存在）不算缺失，首次派发时
@@ -3272,17 +3269,22 @@ impl NativeHub {
             return true;
         }
         // 逐操作判定与只读取证共用同一事实构造；ready 只作为消费者状态带入结论。
-        self.windows_hub_decision(
-            &binding.key.session_id,
-            &binding.evidence.window,
-            binding.evidence.creation,
-            &binding.source.descriptor,
-            binding.evidence.peer,
-            openapi,
-            operation,
-            self.windows_bound_ready().is_some(),
-        )
-        .admitted
+        crate::services::opencode_native::contract::operation::evaluate_operation_contract(openapi)
+            .operations
+            .get(&operation)
+            .is_some_and(|capability| capability.allowed)
+            && self
+                .windows_hub_decision(
+                    &binding.key.session_id,
+                    &binding.evidence.window,
+                    binding.evidence.creation,
+                    &binding.source.descriptor,
+                    binding.evidence.peer,
+                    openapi,
+                    operation,
+                    self.windows_bound_ready().is_some(),
+                )
+                .admitted
     }
 
     /// 本地队列形态（Steer / PrioritizeOutbox / RebindOutbox）的写准入薄包装。
@@ -3333,17 +3335,36 @@ impl NativeHub {
         {
             return true;
         }
-        self.windows_hub_decision_local(
-            &binding.key.session_id,
-            &binding.evidence.window,
-            binding.evidence.creation,
-            &binding.source.descriptor,
-            binding.evidence.peer,
-            openapi,
-            form,
-            self.windows_bound_ready().is_some(),
-        )
-        .admitted
+        let contract =
+            crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                openapi,
+            );
+        let contract_ok = match form {
+            WindowsLocalQueueForm::Steer => {
+                contract
+                    .operations
+                    .get(&NativeOperationId::Send)
+                    .is_some_and(|capability| capability.allowed)
+                    && contract.steer
+            }
+            WindowsLocalQueueForm::Prioritize | WindowsLocalQueueForm::Rebind => contract
+                .operations
+                .get(&NativeOperationId::Send)
+                .is_some_and(|capability| capability.allowed),
+        };
+        contract_ok
+            && self
+                .windows_hub_decision_local(
+                    &binding.key.session_id,
+                    &binding.evidence.window,
+                    binding.evidence.creation,
+                    &binding.source.descriptor,
+                    binding.evidence.peer,
+                    openapi,
+                    form,
+                    self.windows_bound_ready().is_some(),
+                )
+                .admitted
     }
 
     /// 一次已证目标上的 Windows Hub 事实快照。构造期完成进程创建代际、argv 形态、
@@ -3425,9 +3446,12 @@ impl NativeHub {
             .ok_or_else(source_changed)?;
         let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
         if !self.windows_dispatch_unique(&binding)
-            || !evaluate_contract(&openapi)
-                .get(&operation)
-                .is_some_and(|capability| capability.allowed)
+            || !crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                &openapi,
+            )
+            .operations
+            .get(&operation)
+            .is_some_and(|capability| capability.allowed)
             || !self.windows_write_admitted(&binding, &openapi, operation)
         {
             return Err(super::super::attribution_evidence::unproven_error());
@@ -3626,7 +3650,11 @@ impl NativeHub {
             return Err(source_changed());
         }
         let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
-        let capabilities = evaluate_contract(&openapi);
+        let capabilities =
+            crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                &openapi,
+            )
+            .operations;
         if !capabilities
             .get(&operation)
             .is_some_and(|capability| capability.allowed)
@@ -3847,7 +3875,11 @@ impl NativeHub {
         let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
         // 与 `/view` 同一纪律：共享来源只缓存**与窗口无关的契约事实**，写能力由
         // 本窗证据在每次展示/执行时即时叠加，不把本窗 Hub 结论写回服务级来源。
-        let capabilities = evaluate_contract(&openapi);
+        let capabilities =
+            crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                &openapi,
+            )
+            .operations;
         if !capabilities.contains_key(&NativeOperationId::Send) {
             // 该路径后续只负责读回已冻结的 Send 目标；契约不声明该操作即无证据。
             return Err(super::super::attribution_evidence::unproven_error());
@@ -4067,7 +4099,11 @@ impl NativeHub {
         let (descriptor, peer) = (verified.descriptor, verified.peer);
         let client = Arc::new(NativeClient::new_windows_at(descriptor.clone(), peer)?);
         let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
-        let capabilities = evaluate_contract(&openapi);
+        let capabilities =
+            crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                &openapi,
+            )
+            .operations;
         let source = Arc::new(Source {
             descriptor,
             client,
@@ -4266,7 +4302,11 @@ impl NativeHub {
                 // OpenAPI GET 同样受检（发包前检查由 read_json_checked 承担）。
                 let client = Arc::new(NativeClient::new_windows_at(descriptor.clone(), peer)?);
                 let openapi = read_json_readback(&client, OPENAPI_PATH, check).await?;
-                let capabilities = evaluate_contract(&openapi);
+                let capabilities =
+                    crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                        &openapi,
+                    )
+                    .operations;
                 (
                     Arc::new(Source {
                         descriptor,
@@ -4472,9 +4512,12 @@ impl NativeHub {
                 "the native contract changed before dispatch",
             ));
         }
-        if !evaluate_contract(&openapi)
-            .get(&intent.operation)
-            .is_some_and(|capability| capability.allowed)
+        if !crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+            &openapi,
+        )
+        .operations
+        .get(&intent.operation)
+        .is_some_and(|capability| capability.allowed)
             || !self.windows_write_admitted(&binding, &openapi, intent.operation)
         {
             return Err(super::super::attribution_evidence::unproven_error());
@@ -5019,9 +5062,12 @@ impl NativeHub {
             .client
             .read_json_checked(OPENAPI_PATH, &[], &check)
             .await?;
-        if !evaluate_contract(&openapi)
-            .get(&NativeOperationId::ReadAgents)
-            .is_some_and(|capability| capability.allowed)
+        if !crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+            &openapi,
+        )
+        .operations
+        .get(&NativeOperationId::ReadAgents)
+        .is_some_and(|capability| capability.allowed)
         {
             return Err(NativeError::new(
                 codes::OC_CONTRACT_MISSING,
@@ -5440,7 +5486,11 @@ impl NativeHub {
                 // 选中窗口 + 本次即时证据计算（`windows_window_capabilities`）；
                 // 把某扇窗的 Hub 结论写回共享来源，会让同服务后处理的窗口继承前
                 // 一窗口的展示/执行能力（同服务多窗顺序依赖）。
-                let capabilities = evaluate_contract(&openapi);
+                let capabilities =
+                    crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                        &openapi,
+                    )
+                    .operations;
                 if !inner.windows_window_observed(&session.id, &window, tui_creation, peer)
                     || !inner.windows_descriptor_current(&descriptor, window.pid, Some(peer))
                 {
@@ -5836,7 +5886,11 @@ impl NativeHub {
         }
         // 复用实际接收连接的只读预检读取规范化 OpenAPI；读不到契约即不出摘要。
         let openapi = source.client.read_json(OPENAPI_PATH, &[]).await.ok()?;
-        let capabilities = evaluate_contract(&openapi);
+        let capabilities =
+            crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+                &openapi,
+            )
+            .operations;
         let hub = self.windows_hub_scope(
             &session.id,
             window,
@@ -5905,11 +5959,15 @@ impl NativeHub {
                         | NativeOperationId::ReadPending
                 );
                 let decision = hub.decision(operation);
+                let ownership_verified =
+                    decision.selected_window_unique && decision.service_creation_matches;
                 WindowsAdmissionOperation {
                     operation: operation.as_str().to_owned(),
                     contract_supported,
-                    admission_recorded: !read_only && decision.admitted,
-                    allowed: contract_supported && (read_only || decision.admitted),
+                    admission_recorded: !read_only && decision.admission_recorded,
+                    allowed: contract_supported
+                        && (read_only
+                            || (bridge == "confirmed" && ownership_verified && decision.admitted)),
                 }
             })
             .collect();

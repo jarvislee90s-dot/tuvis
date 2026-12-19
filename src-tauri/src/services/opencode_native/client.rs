@@ -849,7 +849,8 @@ impl NativeClient {
             ));
         }
         if !Self::contract_declares(contract, intent.method.as_str(), &intent.path)
-            || !super::contract::evaluate_contract(contract)
+            || !super::contract::operation::evaluate_operation_contract(contract)
+                .operations
                 .get(&intent.operation)
                 .is_some_and(|capability| capability.allowed)
         {

@@ -2343,6 +2343,83 @@ async fn per_op_view_is_read_only() {
     assert_eq!(f.service.prompt_posts(), 0);
 }
 
+#[tokio::test]
+async fn per_op_unregistered_managed_view_allows_queue() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let evidence = &view["windowsAdmissionEvidence"];
+    assert_eq!(evidence["bridge"], "confirmed");
+    assert_eq!(evidence["ownership"], "verified");
+    let send = evidence["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .unwrap();
+    assert_eq!(send["admissionRecorded"], false);
+    assert_eq!(send["allowed"], true);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn per_op_explicit_topologies_stay_read_only() {
+    let _serial = fixture_serial_guard().await;
+    for case in [Case::ExplicitB1, Case::ExplicitRegisteredB1] {
+        let f = production_case(case).await;
+        let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        let evidence = &view["windowsAdmissionEvidence"];
+        let ops = evidence["operations"].as_array().unwrap();
+        for op in ops {
+            let name = op["operation"].as_str().unwrap();
+            let read_only = matches!(
+                name,
+                "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+            );
+            if !read_only {
+                assert_eq!(op["allowed"], false, "{case:?} {name}");
+                assert_eq!(op["admissionRecorded"], false, "{case:?} {name}");
+            }
+        }
+        assert_eq!(f.service.writes(), 0, "{case:?}");
+    }
+}
+
+#[tokio::test]
+async fn per_op_absent_bridge_keeps_every_remote_write_false() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let FirstSendFixture {
+        plugin,
+        app,
+        home,
+        sources,
+        session_id,
+        service,
+        ..
+    } = f;
+    drop(plugin);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let view = wait_view(&app, &home, &sources, &session_id).await;
+    let evidence = &view["windowsAdmissionEvidence"];
+    assert_ne!(evidence["bridge"], "confirmed");
+    for op in evidence["operations"].as_array().unwrap() {
+        let name = op["operation"].as_str().unwrap();
+        let read_only = matches!(
+            name,
+            "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+        );
+        if !read_only {
+            assert_eq!(
+                op["allowed"], false,
+                "{name} when bridge={}",
+                evidence["bridge"]
+            );
+        }
+    }
+    assert_eq!(service.writes(), 0);
+}
+
 async fn start_case_inner(
     case: Case,
     reconnect: bool,

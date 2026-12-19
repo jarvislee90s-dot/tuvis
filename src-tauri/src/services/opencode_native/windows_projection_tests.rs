@@ -854,17 +854,15 @@ async fn paused_rest_result_cannot_publish_after_same_target_descriptor_change_w
     paused_rest_result_after_optional_registration_rotation(Some((PASSWORD, "2.0.23"))).await;
 }
 
-/// 生产写准入（非测试 feature）必须**双闸**：
-/// 1. `windows_native_entry_available` = 机制是否可能可用（登记表非空）；
-/// 2. `windows_text_send_admitted` = 本次绑定是否逐项登记（平台/形态/双构建 SHA）。
-///
-/// 登记表已有条目时入口可用，但入口可用不等于任意逐窗绑定已准入。
+/// 生产写入口不以历史构建证据表非空为前提；但入口可用本身**不授予**
+/// 任意逐窗绑定写权（仍须实时归属、桥确认、契约与同连接终验）。
 #[cfg(not(feature = "opencode-coordinator-tests"))]
 #[test]
 fn windows_send_entry_is_available_when_admission_registry_is_nonempty() {
     let hub = isolated_hub();
     assert!(!crate::services::opencode_native::windows_admission::registry().is_empty());
     assert!(hub.windows_native_entry_available());
+    assert!(hub.windows_text_send_supported());
 }
 
 /// `admitted()` 对未登记组合必须为假——包括空 SHA、格式合法但未登记
