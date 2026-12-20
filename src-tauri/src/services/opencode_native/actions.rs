@@ -3393,7 +3393,7 @@ impl NativeHub {
         let directory = directory.to_string_lossy().into_owned();
         for _ in 0..8 {
             let pending = self.store().with(|conn| {
-                use rusqlite::OptionalExtension;
+        use rusqlite::OptionalExtension;
                 // I1（统一队首规则 = 统一等待）：选取与最终派发共用同一队首定义——
                 // (session,directory) 内 `state IN ('queued','dispatching')` 的最早
                 // outbox 行，与 claim 的 FIFO 前序谓词同源（不再单设「跳过被拦队首」
@@ -3457,8 +3457,9 @@ impl NativeHub {
             if permanently_blocked_queued_reason(head_reason.as_deref()) {
                 return Ok(());
             }
-            // T6（A09）：逐回合自动派发判定——缺历史证据 / 中断 / 前序已受理但无起跑关联一律不自动派发。
-            if !super::outbox::auto_dispatchable(previous_turn, true, true, false, true) {
+            // T6/F5（A09）：被明确中断的队首永久停止，不再访问网络；其余状态仍先做只读观察，
+            // 再以核实的实时状态调用 auto_dispatchable。
+            if previous_turn == super::outbox::PreviousTurn::Interrupted {
                 return Ok(());
             }
             let row = self
@@ -3599,6 +3600,57 @@ impl NativeHub {
             }
             // token 含进程随机锚。仅在账本中的同实例/同目录已核对后刷新内存副本，绝不换代重绑。
             command.binding_token = snapshot.binding_token.clone();
+            // F5（A09）：只读观察当前会话回合与前序记录，持久化已核实的起跑关联/终态证据。
+            // `confirmed` 只证明消息送达，绝不直接推导 `natural_end`。
+            let session_turn = observe_live_turn(&snapshot).await;
+            self.record_outbox_turn_evidence(&action_id, &row, &snapshot, scope, &session_turn)?;
+            let (previous_turn, paused_now) = self.store().with(|conn| {
+                let previous_turn =
+                    crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                        conn,
+                        &session.id,
+                        &directory,
+                        &action_id,
+                        scope,
+                    )
+                    .map_err(store_error)?;
+                let paused_now: bool = if let Some(scope) = scope {
+                    conn.query_row(
+                        "SELECT paused FROM opencode_windows_queue_scopes WHERE scope=?1",
+                        [scope],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?
+                } else {
+                    conn.query_row(
+                        "SELECT paused FROM opencode_outbox_targets WHERE session_id=?1 AND directory=?2",
+                        rusqlite::params![session.id, directory],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?
+                };
+                Ok((previous_turn, paused_now))
+            })?;
+            let live_idle = matches!(session_turn, SessionTurnObservation::Idle { .. });
+            let live_pending_clear = snapshot_pending_clear(&snapshot);
+            let claim_open = self
+                .outbox_runtime()
+                .enabled
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .outbox_runtime()
+                    .epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == delivery_epoch;
+            if !super::outbox::auto_dispatchable(
+                previous_turn,
+                live_idle,
+                live_pending_clear,
+                paused_now,
+                claim_open,
+            ) {
+                return Ok(());
+            }
             let intent = intent_of(&command)?;
             // H5：后台 flush 的派发同样带五段计时与统一预算（claim 闸共用）。
             let mut timing = super::budget::ActionTiming::start(
@@ -3962,7 +4014,7 @@ impl NativeHub {
             return keep();
         }
         let identity_json = match self.store().with(|conn| {
-            use rusqlite::OptionalExtension;
+        use rusqlite::OptionalExtension;
             conn.query_row(
                 "SELECT s.identity_json FROM opencode_windows_queue_actions x \
                  JOIN opencode_windows_queue_scopes s ON s.scope=x.scope WHERE x.action_id=?1",
@@ -4936,6 +4988,7 @@ impl NativeHub {
         delivery_epoch: u64,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
+        use crate::database::dao::opencode_outbox as queue;
         use std::sync::atomic::Ordering;
         let _serial = if matches!(
             command.operation,
@@ -4969,7 +5022,6 @@ impl NativeHub {
         {
             return Ok(current);
         }
-        use crate::database::dao::opencode_outbox as queue;
         #[cfg(windows)]
         let windows_anchor = if snapshot.source_client.verified_peer().is_some() {
             let load = || {
@@ -5737,6 +5789,13 @@ impl NativeHub {
                             );
                         }
                     }
+                    // F5（A09）：入队前只读观察当前真实会话回合（忙/空闲/未知），
+                    // 绝不再仅凭「无历史队列行」假定 `no_previous_proven`。
+                    let enqueue_turn = if current.state == ActionState::NotSent {
+                        observe_live_turn(snapshot).await
+                    } else {
+                        SessionTurnObservation::Unknown
+                    };
                     let enqueued = match self.store().with(|conn| {
                         if timing.exceeded(self) {
                             timing.mark_budget_refused();
@@ -5800,6 +5859,47 @@ impl NativeHub {
                         // 有窗口 CAS 时精确版本与 pin 三元组全等；重绑的源行确已
                         // 变成带碑文的墓碑且载荷已清。任一不符 → Err 整体回滚。
                         if enqueued {
+                            // F5（A09）：入队事务内持久化真实前序回合证据。
+                            // 若已有更早的非撤回队列行，保持 turn_terminal_evidence=NULL 等前序行终态；
+                            // 若无更早队列行，按真实观察记录 active / no_previous_proven / None(Unknown)。
+                            let has_prior_row: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_prev
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_native_actions a_cur ON a_cur.action_id = ?1
+                                        WHERE o_prev.action_id <> ?1
+                                          AND o_prev.session_id = a_cur.session_id
+                                          AND a_prev.directory = a_cur.directory
+                                          AND a_prev.state <> 'not_sent'
+                                          AND a_prev.reason_code IS NOT ?2
+                                    )",
+                                    rusqlite::params![command.action_id, queue::OUTBOX_RETRACTED],
+                                    |r| r.get(0),
+                                )
+                                .map_err(store_error)?;
+                            let (previous_turn_id, turn_terminal_evidence) = match &enqueue_turn {
+                                SessionTurnObservation::Busy { turn_id, .. } => (
+                                    Some(turn_id.clone()),
+                                    (!has_prior_row).then(|| "active".to_owned()),
+                                ),
+                                SessionTurnObservation::Idle { .. } => (
+                                    None,
+                                    (!has_prior_row).then(|| "no_previous_proven".to_owned()),
+                                ),
+                                SessionTurnObservation::Unknown => (None, None),
+                            };
+                            queue::set_turn_evidence_conn(
+                                &tx,
+                                &command.action_id,
+                                &queue::OutboxTurnEvidence {
+                                    previous_turn_id,
+                                    started_turn_id: None,
+                                    turn_terminal_evidence,
+                                },
+                            )
+                            .map_err(store_error)?;
                             // 出站运行时也必须仍是本次捕获的代次（等待期间 stop/重建
                             // 会让 epoch 前进）；否则提交前整体回滚。
                             if !self.outbox_runtime().enabled.load(Ordering::SeqCst)
@@ -6341,6 +6441,16 @@ impl NativeHub {
                 );
             }
         }
+        // F5（A09）：在进入 claim 数据库事务之前，异步只读核实待发队列行所需的当前会话回合与 pending 事实。
+        let live_outbox_turn = if matches!(
+            command.operation,
+            NativeOperation::Send(_) | NativeOperation::RebindOutbox(_)
+        ) {
+            Some(observe_live_turn(snapshot).await)
+        } else {
+            None
+        };
+        let live_pending_clear = snapshot_pending_clear(snapshot);
         // 最终 claim 前再核一次持久反例撤销表（覆盖后台 flush/出队与预留后撤销）；
         // 命中撤销或读库失败一律 fail-closed 拒绝，零写出。
         #[cfg(windows)]
@@ -6913,7 +7023,73 @@ impl NativeHub {
                             outbox_scope.as_deref(),
                         )
                         .map_err(claim_store_error)?;
-                        if !super::outbox::auto_dispatchable(previous_turn, true, true, false, true) {
+                        let paused_now: bool = if let Some(scope) = outbox_scope.as_deref() {
+                            tx.query_row(
+                                "SELECT paused FROM opencode_windows_queue_scopes WHERE scope=?1",
+                                [scope],
+                                |r| r.get(0),
+                            )
+                            .map_err(claim_store_error)?
+                        } else {
+                            tx.query_row(
+                                "SELECT paused FROM opencode_outbox_targets WHERE session_id=?1 AND directory=?2",
+                                rusqlite::params![
+                                    command.session_id,
+                                    snapshot.target.directory.to_string_lossy(),
+                                ],
+                                |r| r.get(0),
+                            )
+                            .map_err(claim_store_error)?
+                        };
+                        let live_idle = matches!(
+                            live_outbox_turn,
+                            Some(SessionTurnObservation::Idle { .. })
+                        );
+                        let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst)
+                            && self.outbox_runtime().epoch.load(Ordering::SeqCst) == delivery_epoch;
+                        // F5（A09 / D24）：本地队列接力项（后台 worker 派发 / 已有前序行）必须严格通过
+                        // `auto_dispatchable`；未暂停的新直接 `Send(Queue)` 且无前序本地队列行时，
+                        // 按 D24 交原生队列受理 1 次（仍受 paused/claim_open/pending_clear 约束）。
+                        let direct_native_queue = current.state == ActionState::NotSent
+                            && matches!(command.operation, NativeOperation::Send(_))
+                            && !paused_now
+                            && claim_open
+                            && live_pending_clear;
+                        let has_prior_row: bool = if direct_native_queue {
+                            tx.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM opencode_outbox o_cur
+                                    JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
+                                    JOIN opencode_native_actions a_prev
+                                      ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                    WHERE o_cur.action_id = ?1
+                                      AND o_cur.session_id = ?2
+                                      AND o_prev.session_id = ?2
+                                      AND a_prev.directory = ?3
+                                      AND a_prev.state <> 'not_sent'
+                                      AND a_prev.reason_code IS NOT ?4
+                                )",
+                                rusqlite::params![
+                                    command.action_id,
+                                    command.session_id,
+                                    snapshot.target.directory.to_string_lossy(),
+                                    queue::OUTBOX_RETRACTED,
+                                ],
+                                |r| r.get(0),
+                            )
+                            .map_err(claim_store_error)?
+                        } else {
+                            true
+                        };
+                        if !(direct_native_queue && !has_prior_row)
+                            && !super::outbox::auto_dispatchable(
+                                previous_turn,
+                                live_idle,
+                                live_pending_clear,
+                                paused_now,
+                                claim_open,
+                            )
+                        {
                             return Err(NativeError::new(
                                 action_codes::CONFLICT,
                                 "previous turn terminal evidence missing or interrupted",
@@ -8148,7 +8324,7 @@ impl NativeHub {
             // 一次决定只在已认领的同一连接上提交一次；丢回执后只读核对原请求，不重写。
             return ready
                 .send(self, || {
-                    use std::sync::atomic::Ordering;
+        use std::sync::atomic::Ordering;
                     if !self.outbox_runtime().enabled.load(Ordering::SeqCst)
                         || self.outbox_runtime().epoch.load(Ordering::SeqCst) != delivery_epoch
                     {
@@ -8316,11 +8492,25 @@ impl NativeHub {
                             // 才落 settled；新回合戳（含已结束的新回合）归因不成立；
                             // 仍忙/读不到都维持受控未知。
                             Some(true) => match round_end {
-                                StopRoundEnd::Ended => Outcome::terminal(
-                                    ActionState::Settled,
-                                    None,
-                                    Some("interrupted"),
-                                ),
+                                StopRoundEnd::Ended => {
+                                    // F5（A09）：手动中断已确认终止原回合，按原目标+原代次记录 interrupted，
+                                    // 阻断后继本地队列行自动续派。
+                                    let _ = self.store().with(|conn| {
+                                        crate::database::dao::opencode_outbox::record_active_turn_interrupted_for_target_conn(
+                                            conn,
+                                            &snapshot.target.session_id,
+                                            &snapshot.target.directory.to_string_lossy(),
+                                            &snapshot.target.runtime.service_id,
+                                            i64::from(snapshot.target.runtime.pid),
+                                            snapshot.target.runtime.started_at_ms,
+                                        )
+                                    });
+                                    Outcome::terminal(
+                                        ActionState::Settled,
+                                        None,
+                                        Some("interrupted"),
+                                    )
+                                }
                                 StopRoundEnd::Replaced => Outcome::unconfirmed(Some(
                                     reason_words::ROUND_CHANGED.to_string(),
                                 )),
@@ -10737,6 +10927,313 @@ fn session_activity_for_write(value: &Value, session_id: &str) -> Result<bool, N
 /// 的 idle = 正在执行。`busy`/`idle` 是毫秒时间戳。
 fn session_busy_from_times(busy: Option<i64>, idle: Option<i64>) -> bool {
     busy.is_some() && idle.is_none_or(|idle| busy.is_some_and(|busy| busy > idle))
+}
+
+/// F5（A09）：实时读取的会话回合状态。缺失或畸形一律归入 `Unknown`，绝不当作空闲。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionTurnObservation {
+    Idle { busy: Option<i64>, idle: Option<i64> },
+    Busy { turn_id: String, busy: i64 },
+    Unknown,
+}
+
+fn observe_session_turn(value: &Value, session_id: &str) -> SessionTurnObservation {
+    let root = value.get("data").unwrap_or(value);
+    if root.get("id").and_then(Value::as_str) != Some(session_id) {
+        return SessionTurnObservation::Unknown;
+    }
+    let Some(time) = root.get("time").and_then(Value::as_object) else {
+        return SessionTurnObservation::Unknown;
+    };
+    let read_time = |key: &str| -> Result<Option<i64>, ()> {
+        match time.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_i64().map(Some).ok_or(()),
+        }
+    };
+    let (Ok(busy), Ok(idle)) = (read_time("busy"), read_time("idle")) else {
+        return SessionTurnObservation::Unknown;
+    };
+    if busy.is_none() && idle.is_none() {
+        return SessionTurnObservation::Unknown;
+    }
+    if session_busy_from_times(busy, idle) {
+        if let Some(busy_ts) = busy {
+            return SessionTurnObservation::Busy {
+                turn_id: format!("busy:{busy_ts}"),
+                busy: busy_ts,
+            };
+        }
+        return SessionTurnObservation::Unknown;
+    }
+    SessionTurnObservation::Idle { busy, idle }
+}
+
+async fn observe_live_turn(snapshot: &DispatchSnapshot) -> SessionTurnObservation {
+    let Ok(session_seg) = segment(&snapshot.target.session_id) else {
+        return SessionTurnObservation::Unknown;
+    };
+    let path = format!("/api/session/{session_seg}");
+    match snapshot.source_client.read_json(&path, &[]).await {
+        Ok(value) => observe_session_turn(&value, &snapshot.target.session_id),
+        Err(_) => SessionTurnObservation::Unknown,
+    }
+}
+
+fn snapshot_pending_clear(snapshot: &DispatchSnapshot) -> bool {
+    snapshot.pending.is_empty()
+        && snapshot.forms_unavailable.is_none()
+        && snapshot.permissions_unavailable.is_none()
+        && snapshot.permissions_trusted
+}
+
+/// F5（A09）：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
+/// 仅看到用户消息记录（等价于 `confirmed`）绝不推导 `natural_end`。
+fn turn_evidence_for_record(
+    records: &[Value],
+    native_id: &str,
+    session_turn: &SessionTurnObservation,
+) -> Option<(String, Option<&'static str>)> {
+    let user_record = records.iter().find(|item| {
+        item.get("id").and_then(Value::as_str) == Some(native_id)
+            || item.pointer("/info/id").and_then(Value::as_str) == Some(native_id)
+    })?;
+    let started_turn_id = user_record
+        .get("turn_id")
+        .or_else(|| user_record.get("turnId"))
+        .or_else(|| user_record.pointer("/info/turnID"))
+        .or_else(|| user_record.pointer("/info/turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(native_id)
+        .to_owned();
+    let linked_reply = records.iter().find(|item| {
+        let role = item
+            .get("type")
+            .or_else(|| item.get("role"))
+            .or_else(|| item.pointer("/info/role"))
+            .and_then(Value::as_str);
+        if role != Some("assistant") {
+            return false;
+        }
+        let parent = item
+            .get("parentID")
+            .or_else(|| item.get("parent_id"))
+            .or_else(|| item.get("replyTo"))
+            .or_else(|| item.pointer("/info/parentID"))
+            .and_then(Value::as_str);
+        let turn = item
+            .get("turnID")
+            .or_else(|| item.get("turn_id"))
+            .or_else(|| item.pointer("/info/turnID"))
+            .and_then(Value::as_str);
+        parent == Some(native_id) || turn == Some(started_turn_id.as_str())
+    });
+    let terminal = if let Some(reply) = linked_reply {
+        let interrupted = reply.get("interrupted").and_then(Value::as_bool) == Some(true)
+            || reply
+                .pointer("/info/interrupted")
+                .and_then(Value::as_bool)
+                == Some(true)
+            || matches!(
+                reply
+                    .get("finish")
+                    .or_else(|| reply.pointer("/info/finish"))
+                    .and_then(Value::as_str),
+                Some("abort" | "aborted" | "interrupted")
+            )
+            || reply
+                .pointer("/error/name")
+                .or_else(|| reply.pointer("/info/error/name"))
+                .and_then(Value::as_str)
+                == Some("MessageAbortedError");
+        if interrupted {
+            Some("interrupted")
+        } else {
+            let completed = reply
+                .pointer("/time/completed")
+                .or_else(|| reply.pointer("/info/time/completed"))
+                .and_then(Value::as_i64)
+                .is_some()
+                || matches!(
+                    reply
+                        .get("finish")
+                        .or_else(|| reply.pointer("/info/finish"))
+                        .and_then(Value::as_str),
+                    Some("stop" | "end_turn")
+                );
+            if completed && matches!(session_turn, SessionTurnObservation::Idle { .. }) {
+                Some("natural_end")
+            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+                Some("active")
+            } else {
+                None
+            }
+        }
+    } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+        Some("active")
+    } else {
+        None
+    };
+    Some((started_turn_id, terminal))
+}
+
+impl NativeHub {
+    /// F5（A09）：基于已核实的同目标会话快照，将观察到的起跑回合关联与终态证据持久化。
+    fn record_outbox_turn_evidence(
+        &self,
+        head_action_id: &str,
+        head_row: &dao::ActionRow,
+        snapshot: &DispatchSnapshot,
+        scope: Option<&str>,
+        session_turn: &SessionTurnObservation,
+    ) -> Result<(), NativeError> {
+        use crate::database::dao::opencode_outbox as queue;
+        use rusqlite::OptionalExtension;
+        self.store().with(|conn| {
+            let current_seq: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",
+                    rusqlite::params![head_action_id, head_row.session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_error)?;
+            let Some(current_seq) = current_seq else {
+                return Ok(());
+            };
+            let prev: Option<(String, String, String, String, i64, i64)> = if let Some(scope) = scope {
+                conn.query_row(
+                    "SELECT o.action_id, o.session_id, a.directory, a.service_id, a.runtime_pid, a.runtime_started_at_ms \
+                     FROM opencode_outbox o \
+                     JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id \
+                     JOIN opencode_windows_queue_actions x ON x.action_id = o.action_id \
+                     WHERE o.session_id = ?1 AND a.directory = ?2 AND x.scope = ?3 \
+                       AND o.seq < ?4 \
+                       AND a.state <> 'not_sent' \
+                       AND a.reason_code IS NOT ?5 \
+                     ORDER BY o.seq DESC LIMIT 1",
+                    rusqlite::params![
+                        head_row.session_id,
+                        head_row.directory,
+                        scope,
+                        current_seq,
+                        queue::OUTBOX_RETRACTED,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_error)?
+            } else {
+                conn.query_row(
+                    "SELECT o.action_id, o.session_id, a.directory, a.service_id, a.runtime_pid, a.runtime_started_at_ms \
+                     FROM opencode_outbox o \
+                     JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id \
+                     WHERE o.session_id = ?1 AND a.directory = ?2 \
+                       AND o.seq < ?3 \
+                       AND a.state <> 'not_sent' \
+                       AND a.reason_code IS NOT ?4 \
+                       AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o.action_id) \
+                     ORDER BY o.seq DESC LIMIT 1",
+                    rusqlite::params![
+                        head_row.session_id,
+                        head_row.directory,
+                        current_seq,
+                        queue::OUTBOX_RETRACTED,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_error)?
+            };
+            if let Some((prev_id, prev_sid, prev_dir, prev_svc, prev_pid, prev_started)) = prev {
+                let native_id = client_message_id_of(&prev_id);
+                if let Some((started_turn_id, terminal)) =
+                    turn_evidence_for_record(&snapshot.records, &native_id, session_turn)
+                {
+                    queue::bind_started_turn_for_row_conn(
+                        conn,
+                        &prev_id,
+                        &prev_sid,
+                        &prev_dir,
+                        &prev_svc,
+                        prev_pid,
+                        prev_started,
+                        &started_turn_id,
+                        terminal,
+                    )
+                    .map_err(store_error)?;
+                    if let Some(term @ ("natural_end" | "interrupted")) = terminal {
+                        queue::record_turn_terminal_for_row_conn(
+                            conn,
+                            &prev_id,
+                            &prev_sid,
+                            &prev_dir,
+                            &prev_svc,
+                            prev_pid,
+                            prev_started,
+                            &started_turn_id,
+                            term,
+                        )
+                        .map_err(store_error)?;
+                    }
+                }
+            } else if let Some(evidence) =
+                queue::get_turn_evidence_conn(conn, head_action_id).map_err(store_error)?
+            {
+                if evidence.started_turn_id.is_none() {
+                    if let Some(prev_turn_id) = evidence.previous_turn_id.as_deref() {
+                        if let (
+                            Some(expected_busy),
+                            SessionTurnObservation::Idle {
+                                busy: Some(observed_busy),
+                                idle: Some(observed_idle),
+                            },
+                        ) = (
+                            prev_turn_id
+                                .strip_prefix("busy:")
+                                .and_then(|s| s.parse::<i64>().ok()),
+                            session_turn,
+                        ) {
+                            if *observed_busy == expected_busy && *observed_idle >= *observed_busy {
+                                queue::record_previous_turn_terminal_for_queued_row_conn(
+                                    conn,
+                                    head_action_id,
+                                    &head_row.session_id,
+                                    &head_row.directory,
+                                    &head_row.service_id,
+                                    head_row.runtime_pid,
+                                    head_row.runtime_started_at_ms,
+                                    prev_turn_id,
+                                    "natural_end",
+                                )
+                                .map_err(store_error)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 fn session_busy() -> NativeError {

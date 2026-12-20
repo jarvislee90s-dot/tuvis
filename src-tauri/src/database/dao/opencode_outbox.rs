@@ -635,7 +635,6 @@ pub(crate) struct OutboxTurnEvidence {
 
 /// T6（A09）：写入队列行的回合证据。`previous_turn_id` / `started_turn_id` 仅填空不覆盖；
 /// `turn_terminal_evidence` 在传入 `Some` 时更新（例如 `natural_end` / `interrupted`）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_turn_evidence_conn(
     conn: &Connection,
     action_id: &str,
@@ -656,8 +655,178 @@ pub(crate) fn set_turn_evidence_conn(
     )
 }
 
+/// F5（A09）：按原目标、原代次、原行绑定实际起跑回合标识（仅填空不覆盖）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_started_turn_for_row_conn(
+    conn: &Connection,
+    action_id: &str,
+    session_id: &str,
+    directory: &str,
+    service_id: &str,
+    runtime_pid: i64,
+    runtime_started_at_ms: i64,
+    started_turn_id: &str,
+    initial_terminal: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_outbox SET \
+            turn_terminal_evidence = CASE \
+                WHEN started_turn_id IS NULL THEN ?8 \
+                ELSE COALESCE(turn_terminal_evidence, ?8) \
+            END, \
+            started_turn_id = COALESCE(started_turn_id, ?7) \
+         WHERE action_id = ?1 \
+           AND session_id = ?2 \
+           AND EXISTS ( \
+               SELECT 1 FROM opencode_native_actions a \
+               WHERE a.action_id = opencode_outbox.action_id \
+                 AND a.session_id = opencode_outbox.session_id \
+                 AND a.directory = ?3 \
+                 AND a.service_id = ?4 \
+                 AND a.runtime_pid = ?5 \
+                 AND a.runtime_started_at_ms = ?6 \
+           )",
+        params![
+            action_id,
+            session_id,
+            directory,
+            service_id,
+            runtime_pid,
+            runtime_started_at_ms,
+            started_turn_id,
+            initial_terminal,
+        ],
+    )
+}
+
+/// F5（A09）：按原目标、原代次、原行与已绑定的起跑回合号写入终态证据；
+/// 禁止把后续回合或其它代次的事件归属到上一行，也禁止覆盖已定终态。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_turn_terminal_for_row_conn(
+    conn: &Connection,
+    action_id: &str,
+    session_id: &str,
+    directory: &str,
+    service_id: &str,
+    runtime_pid: i64,
+    runtime_started_at_ms: i64,
+    expected_turn_id: &str,
+    terminal: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_outbox SET \
+            turn_terminal_evidence = ?8 \
+         WHERE action_id = ?1 \
+           AND session_id = ?2 \
+           AND started_turn_id = ?7 \
+           AND (turn_terminal_evidence IS NULL OR turn_terminal_evidence = 'active') \
+           AND EXISTS ( \
+               SELECT 1 FROM opencode_native_actions a \
+               WHERE a.action_id = opencode_outbox.action_id \
+                 AND a.session_id = opencode_outbox.session_id \
+                 AND a.directory = ?3 \
+                 AND a.service_id = ?4 \
+                 AND a.runtime_pid = ?5 \
+                 AND a.runtime_started_at_ms = ?6 \
+           )",
+        params![
+            action_id,
+            session_id,
+            directory,
+            service_id,
+            runtime_pid,
+            runtime_started_at_ms,
+            expected_turn_id,
+            terminal,
+        ],
+    )
+}
+
+/// F5（A09）：队列首行在入队时观察到原回合正在执行（previous_turn_id 已记录，
+/// started_turn_id 为空），当观察到该原回合自然结束或中断时，更新本行的
+/// turn_terminal_evidence；绝不把不同回合号的事件归给它。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_previous_turn_terminal_for_queued_row_conn(
+    conn: &Connection,
+    action_id: &str,
+    session_id: &str,
+    directory: &str,
+    service_id: &str,
+    runtime_pid: i64,
+    runtime_started_at_ms: i64,
+    expected_previous_turn_id: &str,
+    terminal: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_outbox SET \
+            turn_terminal_evidence = ?8 \
+         WHERE action_id = ?1 \
+           AND session_id = ?2 \
+           AND previous_turn_id = ?7 \
+           AND started_turn_id IS NULL \
+           AND (turn_terminal_evidence IS NULL OR turn_terminal_evidence = 'active') \
+           AND EXISTS ( \
+               SELECT 1 FROM opencode_native_actions a \
+               WHERE a.action_id = opencode_outbox.action_id \
+                 AND a.session_id = opencode_outbox.session_id \
+                 AND a.directory = ?3 \
+                 AND a.service_id = ?4 \
+                 AND a.runtime_pid = ?5 \
+                 AND a.runtime_started_at_ms = ?6 \
+                 AND a.state = 'queued' \
+           )",
+        params![
+            action_id,
+            session_id,
+            directory,
+            service_id,
+            runtime_pid,
+            runtime_started_at_ms,
+            expected_previous_turn_id,
+            terminal,
+        ],
+    )
+}
+
+/// F5（A09）：手动中断目标会话当前回合时，按原目标与原代次将最近的在途队列行
+/// 标记为 `interrupted`（已定终态不覆盖），防止后继队列行被自动续派。
+pub(crate) fn record_active_turn_interrupted_for_target_conn(
+    conn: &Connection,
+    session_id: &str,
+    directory: &str,
+    service_id: &str,
+    runtime_pid: i64,
+    runtime_started_at_ms: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_outbox SET turn_terminal_evidence = 'interrupted' \
+         WHERE action_id = ( \
+             SELECT o.action_id FROM opencode_outbox o \
+             JOIN opencode_native_actions a \
+               ON a.action_id = o.action_id AND a.session_id = o.session_id \
+             WHERE o.session_id = ?1 \
+               AND a.directory = ?2 \
+               AND a.service_id = ?3 \
+               AND a.runtime_pid = ?4 \
+               AND a.runtime_started_at_ms = ?5 \
+               AND ( \
+                   (a.state IN ('acknowledged','confirmed','unconfirmed','settled') \
+                       AND (o.turn_terminal_evidence IS NULL OR o.turn_terminal_evidence = 'active')) \
+                   OR (a.state = 'queued' AND o.turn_terminal_evidence = 'active') \
+               ) \
+             ORDER BY o.seq DESC LIMIT 1 \
+         )",
+        params![
+            session_id,
+            directory,
+            service_id,
+            runtime_pid,
+            runtime_started_at_ms,
+        ],
+    )
+}
+
 /// T6（A09）：读取队列行的回合证据。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn get_turn_evidence_conn(
     conn: &Connection,
     action_id: &str,
@@ -739,7 +908,7 @@ pub(crate) fn previous_turn_state_in_transaction(
     if let Some((prev_state, prev_started_turn_id, prev_terminal)) = prev {
         return Ok(match prev_state.as_str() {
             "queued" | "dispatching" => PreviousTurn::Active,
-            "acknowledged" | "unconfirmed" | "settled" => {
+            "acknowledged" | "unconfirmed" | "settled" | "confirmed" => {
                 if prev_started_turn_id.is_none() {
                     PreviousTurn::Unknown
                 } else {
@@ -1233,34 +1402,8 @@ fn enqueue_with_window_guards(
         capability_revision,
     };
     set_frozen_evidence_conn(tx, &command.action_id, &frozen_evidence)?;
-    // T6（A09）：新入队首行若确定无前序非撤回行，显式记录 `no_previous_proven`；
-    // 存在前序行时保持 NULL，必须等前序行记录 `started_turn_id` + `natural_end` 才自动续派。
-    let has_prior_row: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM opencode_outbox o_prev
-            JOIN opencode_native_actions a_prev
-              ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
-            JOIN opencode_native_actions a_cur ON a_cur.action_id = ?1
-            WHERE o_prev.action_id <> ?1
-              AND o_prev.session_id = a_cur.session_id
-              AND a_prev.directory = a_cur.directory
-              AND a_prev.state <> 'not_sent'
-              AND a_prev.reason_code IS NOT ?2
-        )",
-        params![command.action_id, OUTBOX_RETRACTED],
-        |row| row.get(0),
-    )?;
-    if !has_prior_row {
-        set_turn_evidence_conn(
-            tx,
-            &command.action_id,
-            &OutboxTurnEvidence {
-                previous_turn_id: None,
-                started_turn_id: None,
-                turn_terminal_evidence: Some("no_previous_proven".to_owned()),
-            },
-        )?;
-    }
+    // F5（A09）：不再仅凭「无历史队列行」假定 `no_previous_proven`；
+    // 回合前序证据必须由调用方在入队事务内依据真实会话观察写入。
     if !scoped {
         tx.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_native_actions a WHERE a.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [&command.action_id])?;
     }
@@ -2520,5 +2663,131 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "queued");
+    }
+
+    #[test]
+    fn rework_enqueue_first_row_does_not_assume_no_previous_proven() {
+        use crate::services::opencode_native::outbox::PreviousTurn;
+        use crate::services::opencode_native::types::{
+            DeliveryKind, NativeCommand, NativeOperation, SendPayload,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES ('opencode.outbox_target_schema_version','1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             VALUES (?1,'d','s','svc',1,1,'/project','send',?2,'not_sent',NULL,0,0)",
+            rusqlite::params!["a", crate::services::opencode_native::actions::payload_sha256(&NativeCommand {
+                action_id: "a".into(),
+                session_id: "s".into(),
+                binding_token: "b".into(),
+                operation: NativeOperation::Send(SendPayload {
+                    text: "hello".into(),
+                    client_message_id: "msg_a".into(),
+                    attachment_paths: vec![],
+                    delivery: DeliveryKind::Queue,
+                }),
+            })],
+        )
+        .unwrap();
+        let command = NativeCommand {
+            action_id: "a".into(),
+            session_id: "s".into(),
+            binding_token: "b".into(),
+            operation: NativeOperation::Send(SendPayload {
+                text: "hello".into(),
+                client_message_id: "msg_a".into(),
+                attachment_paths: vec![],
+                delivery: DeliveryKind::Queue,
+            }),
+        };
+        let send = SendPayload {
+            text: "hello".into(),
+            client_message_id: "msg_a".into(),
+            attachment_paths: vec![],
+            delivery: DeliveryKind::Queue,
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        let enqueued =
+            super::enqueue_scoped_frozen_in_transaction(&tx, &command, &[], &send, None, None, false)
+                .unwrap();
+        assert!(enqueued);
+        tx.commit().unwrap();
+        let evidence = super::get_turn_evidence_conn(&conn, "a").unwrap().unwrap();
+        assert_eq!(
+            evidence.turn_terminal_evidence, None,
+            "无历史队列行本身不能证明会话无在途原回合"
+        );
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "a", None).unwrap(),
+            PreviousTurn::Unknown
+        );
+    }
+
+    #[test]
+    fn rework_confirmed_without_natural_end_blocks_successor_and_releases_only_after_natural_end() {
+        use crate::services::opencode_native::outbox::PreviousTurn;
+        let conn = queued_fixture();
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='s' AND directory='/project'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='confirmed' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'b',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,'queued',NULL,1,1 FROM opencode_native_actions WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('b','s','payload-b','summary',0)",
+            [],
+        )
+        .unwrap();
+        // confirmed 只证明消息送达，未关联 started_turn_id 时绝不放行 b。
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", None).unwrap(),
+            PreviousTurn::Unknown
+        );
+        // 关联 started_turn_id 但尚无终态：仍阻断 b。
+        super::set_turn_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: None,
+                started_turn_id: Some("msg_a".into()),
+                turn_terminal_evidence: Some("active".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", None).unwrap(),
+            PreviousTurn::Active
+        );
+        // 只有明确 natural_end 才允许释放 b。
+        super::set_turn_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: None,
+                started_turn_id: None,
+                turn_terminal_evidence: Some("natural_end".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", None).unwrap(),
+            PreviousTurn::NaturalEnd
+        );
     }
 }

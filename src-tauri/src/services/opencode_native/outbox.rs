@@ -502,9 +502,13 @@ impl NativeHub {
                     ))
                 },
             )?;
+            let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst);
             let mut out = Vec::new();
             for row in rows {
                 let (scope, session_id, directory, head_action_id) = row?;
+                if !claim_open {
+                    continue;
+                }
                 let previous = crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
                     conn,
                     &session_id,
@@ -512,7 +516,9 @@ impl NativeHub {
                     &head_action_id,
                     Some(&scope),
                 )?;
-                if auto_dispatchable(previous, true, true, false, true) {
+                // 仅被明确中断的队首停止轮询；Active/Unknown 仍唤醒以便 flush 执行
+                // 只读观察并持久化自然结束/中断证据，实际派发仍由 flush 与 claim 双重校验。
+                if previous != PreviousTurn::Interrupted {
                     out.push((scope, session_id, directory));
                 }
             }
