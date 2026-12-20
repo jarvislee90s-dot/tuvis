@@ -125,6 +125,9 @@ export default function CodexAdaptSheet({
   // M2 投影：显式传入优先；否则从本组件已收到的 send-info 快照取（同一份服务端
   // 投影，不另发请求）。三者皆无 = 该构建无此能力（如实不渲染）。
   const windowsTextProjection = windowsText ?? axSendInfo?.codexWindowsText;
+  const diagnosticTitleKey = details?.systemVersion?.trim().toLowerCase().startsWith("macos")
+    ? "mobile.codex.windowsText.diagnosticTitleMacos"
+    : "mobile.codex.windowsText.diagnosticTitle";
 
   return (
     <div
@@ -199,10 +202,10 @@ export default function CodexAdaptSheet({
       {windowsTextProjection && (
         <section
           data-testid="codex-windows-text-readonly"
-          aria-label={i18n.t("mobile.codex.windowsText.diagnosticTitle")}
+          aria-label={i18n.t(diagnosticTitleKey)}
           className="mt-2 text-xs"
         >
-          <h3 className="font-medium">{i18n.t("mobile.codex.windowsText.diagnosticTitle")}</h3>
+          <h3 className="font-medium">{i18n.t(diagnosticTitleKey)}</h3>
           {windowsTextProjection.preferences ? (
             <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
               <dt className="text-[var(--mut)]">

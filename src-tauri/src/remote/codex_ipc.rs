@@ -6364,6 +6364,102 @@ pub async fn queue_edit(
     }
 }
 
+/// 普通原生队列 `accepted && bound_turn_id.is_none()` 的人工 `force-continue` 闸门：
+/// 仅在只读核对明确返回 `NqBusy::Idle` 时放行；其余（`Busy`、`NoEvidence`、读失败、
+/// 任务异常）一律保守返回 409 `target_not_inputtable`，保留屏障。
+#[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+fn ordinary_nq_force_continue_gate(
+    busy_check: Result<
+        Result<crate::remote::codex_native_queue_identity::NqBusy, String>,
+        tokio::task::JoinError,
+    >,
+    action_id: &str,
+) -> Result<(), Response> {
+    use crate::remote::codex_native_queue_identity::NqBusy;
+    match busy_check {
+        Ok(Ok(NqBusy::Idle)) => Ok(()),
+        Ok(Ok(NqBusy::Busy)) => Err(error_body(
+            StatusCode::CONFLICT,
+            "target_not_inputtable",
+            Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙），请先等待完成或停止后再解除"),
+        )),
+        Ok(Ok(NqBusy::NoEvidence)) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 无证据（NoEvidence），拒绝解除 action={action_id}"
+            );
+            Err(error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+            ))
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 核对失败，拒绝解除 action={action_id} err={err}"
+            );
+            Err(error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+            ))
+        }
+        Err(join_err) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 核对任务失败 action={action_id} err={join_err}"
+            );
+            Err(error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+            ))
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+mod ordinary_nq_force_continue_tests {
+    use super::ordinary_nq_force_continue_gate;
+    use crate::remote::codex_native_queue_identity::NqBusy;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn allows_only_idle() {
+        assert!(ordinary_nq_force_continue_gate(Ok(Ok(NqBusy::Idle)), "act-1").is_ok());
+    }
+
+    #[test]
+    fn rejects_busy_with_conflict() {
+        let resp = ordinary_nq_force_continue_gate(Ok(Ok(NqBusy::Busy)), "act-1").unwrap_err();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn rejects_no_evidence_with_conflict() {
+        let resp =
+            ordinary_nq_force_continue_gate(Ok(Ok(NqBusy::NoEvidence)), "act-1").unwrap_err();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn rejects_reader_err_with_conflict() {
+        let resp =
+            ordinary_nq_force_continue_gate(Ok(Err("nq_locator_not_established".into())), "act-1")
+                .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn rejects_join_err_with_conflict() {
+        let join_err = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+        let resp = ordinary_nq_force_continue_gate(Err(join_err), "act-1").unwrap_err();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+}
+
 // ============================================================
 // 端点：POST /codex/queue/force-continue（2026-10-19 无出口屏障修复）
 // ============================================================
@@ -6458,15 +6554,29 @@ pub async fn queue_force_continue(
     // 与 accepted-with-turn 行不在此列（2026-10-19 契约与自动路径语义不变）。
     if let Ok(Some(view)) = store.get_for_device(&action_id, &device_id) {
         if view.state == ActionState::Accepted && store.bound_turn_id(&action_id).is_none() {
-            let hub = &st.codex_control;
-            let key = local_key(&action_thread_id(store, &action_id));
-            let gate = fresh_send_gate(hub, &key).await;
-            if gate != SendGate::Clear {
-                return error_body(
-                    StatusCode::CONFLICT,
-                    "target_not_inputtable",
-                    Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
-                );
+            if is_ordinary_nq {
+                #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+                {
+                    let tid = action_thread_id(store, &action_id);
+                    let busy_check = tokio::task::spawn_blocking(move || {
+                        crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(&tid)
+                    })
+                    .await;
+                    if let Err(resp) = ordinary_nq_force_continue_gate(busy_check, &action_id) {
+                        return resp;
+                    }
+                }
+            } else {
+                let hub = &st.codex_control;
+                let key = local_key(&action_thread_id(store, &action_id));
+                let gate = fresh_send_gate(hub, &key).await;
+                if gate != SendGate::Clear {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
+                    );
+                }
             }
         }
     }

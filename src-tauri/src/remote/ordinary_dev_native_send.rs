@@ -2835,6 +2835,56 @@ static ORDINARY_FLUSH_HANDLE: std::sync::OnceLock<
     std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(not(test))]
+fn log_ordinary_reconcile_issue(stage: &str, thread_id: &str, action_id: &str, detail: &str) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST_LOG: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(30);
+
+    let key = format!("{stage}:{action_id}");
+    let now = Instant::now();
+    let should_log = {
+        let map = LAST_LOG.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, ts| now.duration_since(*ts) < INTERVAL);
+        }
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        match guard.get(&key) {
+            Some(prev) if now.duration_since(*prev) < INTERVAL => false,
+            _ => {
+                guard.insert(key, now);
+                true
+            }
+        }
+    };
+    if should_log {
+        log::warn!(
+            "ordinary_nq reconcile issue stage={stage} thread_id={thread_id} action_id={action_id} detail={detail}"
+        );
+    }
+}
+
+#[cfg(not(test))]
+fn format_nq_reader_err(err: &crate::remote::codex_native_queue_identity::NqReaderError) -> String {
+    match err {
+        crate::remote::codex_native_queue_identity::NqReaderError::Rejected(r) => {
+            format!("rejected:{:?}:{:?}", r.code, r.stage)
+        }
+        crate::remote::codex_native_queue_identity::NqReaderError::Transport(msg) => {
+            format!("transport:{msg}")
+        }
+        crate::remote::codex_native_queue_identity::NqReaderError::NotEstablished => {
+            "not_established".to_string()
+        }
+    }
+}
+
 pub(crate) async fn flush_ordinary_local_queue_once(
     st: &std::sync::Arc<crate::remote::server::RemoteState>,
 ) -> bool {
@@ -2901,37 +2951,118 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                 .flatten();
             if let Some(action_id) = inflight_id {
                 let tid_for_host = thread_id.clone();
-                if let Ok(host) = ordinary_blocking(move || {
+                match ordinary_blocking(move || {
                     crate::remote::codex_native_queue::reconciliation_host_facts(&tid_for_host)
                 })
                 .await
                 {
-                    let prepared = st
-                        .store
-                        .with(|conn| {
+                    Ok(host) => {
+                        #[cfg(not(test))]
+                        if host.host_generation.is_none() || host.busy.is_err() {
+                            log_ordinary_reconcile_issue(
+                                "host_facts",
+                                &thread_id,
+                                &action_id,
+                                &format!(
+                                    "host_generation_present={} busy_err={}",
+                                    host.host_generation.is_some(),
+                                    host.busy
+                                        .as_ref()
+                                        .err()
+                                        .map(String::as_str)
+                                        .unwrap_or("none")
+                                ),
+                            );
+                        }
+                        let prepared = match st.store.with(|conn| {
                             crate::remote::codex_native_queue_delivery::prepare_reconcile_reader(
                                 conn,
                                 &action_id,
                                 host.host_generation.as_deref(),
                                 crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
                             )
-                        })
-                        .ok()
-                        .flatten();
-                    if let Some(inputs) = prepared {
-                        if let Ok(append) = ordinary_blocking(move || inputs.read_append()).await {
-                            let reconcile_now = (st.now_source)();
-                            let _ = st.store.with(|conn| {
-                                crate::remote::codex_native_queue_delivery::reconcile_native_queue_history_prepared(
-                                    conn,
+                        }) {
+                            Ok(Some(inputs)) => Some(inputs),
+                            Ok(None) => {
+                                #[cfg(not(test))]
+                                log_ordinary_reconcile_issue(
+                                    "prepare_reader_none",
+                                    &thread_id,
                                     &action_id,
-                                    host.host_generation.as_deref(),
-                                    crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
-                                    reconcile_now,
-                                    Some(append),
-                                )
-                            });
+                                    "prepare_reconcile_reader returned Ok(None)",
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                #[cfg(not(test))]
+                                log_ordinary_reconcile_issue(
+                                    "prepare_reader_err",
+                                    &thread_id,
+                                    &action_id,
+                                    &format!("{err}"),
+                                );
+                                #[cfg(test)]
+                                let _ = err;
+                                None
+                            }
+                        };
+                        if let Some(inputs) = prepared {
+                            match ordinary_blocking(move || inputs.read_append()).await {
+                                Ok(append) => {
+                                    #[cfg(not(test))]
+                                    if let Err(ref reader_err) = append {
+                                        log_ordinary_reconcile_issue(
+                                            "read_append_err",
+                                            &thread_id,
+                                            &action_id,
+                                            &format_nq_reader_err(reader_err),
+                                        );
+                                    }
+                                    let reconcile_now = (st.now_source)();
+                                    let res = st.store.with(|conn| {
+                                        crate::remote::codex_native_queue_delivery::reconcile_native_queue_history_prepared(
+                                            conn,
+                                            &action_id,
+                                            host.host_generation.as_deref(),
+                                            crate::remote::codex_native_queue_delivery::reconcile_busy_from_host(&host),
+                                            reconcile_now,
+                                            Some(append),
+                                        )
+                                    });
+                                    #[cfg(not(test))]
+                                    if let Err(db_err) = res {
+                                        log_ordinary_reconcile_issue(
+                                            "reconcile_db_err",
+                                            &thread_id,
+                                            &action_id,
+                                            &format!("{db_err}"),
+                                        );
+                                    }
+                                    #[cfg(test)]
+                                    let _ = res;
+                                }
+                                Err(join_err) => {
+                                    #[cfg(not(test))]
+                                    log_ordinary_reconcile_issue(
+                                        "read_append_join_err",
+                                        &thread_id,
+                                        &action_id,
+                                        "ordinary_blocking returned Err",
+                                    );
+                                    let _ = join_err;
+                                }
+                            }
                         }
+                    }
+                    Err(join_err) => {
+                        #[cfg(not(test))]
+                        log_ordinary_reconcile_issue(
+                            "host_facts_join_err",
+                            &thread_id,
+                            &action_id,
+                            "ordinary_blocking returned Err",
+                        );
+                        let _ = join_err;
                     }
                 }
             }

@@ -105,10 +105,9 @@ async fn build_details(
         .unwrap_or((true, false));
     let status = adapter.adapt_status_cached(None).await;
     let result_unknown = key.zip(device_id).and_then(|(key, device_id)| {
-        st.store.with(|conn| conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 AND device_id = ?2 AND state = 'unknown')",
-            rusqlite::params![key.thread_id, device_id], |row| row.get(0),
-        )).ok()
+        st.store
+            .with(|conn| has_active_unknown_action_conn(conn, &key.thread_id, device_id))
+            .ok()
     });
     CodexAdaptDetails {
         session_id: session.id.clone(),
@@ -159,6 +158,72 @@ pub async fn codex_adapt_status(
         StatusCode::OK,
         serde_json::to_value(&details).unwrap_or_else(|_| serde_json::json!({})),
     )
+}
+
+/// 仅统计仍处于未解除屏障状态的 `unknown` 动作，避免历史已释放记录误报。
+fn has_active_unknown_action_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    device_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 AND device_id = ?2 AND state = 'unknown' AND compat_outstanding = 1 AND barrier_force_released_at IS NULL)",
+        rusqlite::params![thread_id, device_id],
+        |row| row.get(0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_active_unknown_action_conn;
+
+    fn test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE codex_actions (
+                action_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                compat_outstanding INTEGER NOT NULL DEFAULT 0,
+                barrier_force_released_at INTEGER
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn result_unknown_true_only_for_unreleased_outstanding_unknown() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a1', 't1', 'd1', 'unknown', 1, NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
+    }
+
+    #[test]
+    fn result_unknown_false_when_barrier_force_released_or_not_outstanding() {
+        let conn = test_conn();
+        // 已人工解除屏障
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a1', 't1', 'd1', 'unknown', 1, 1700000000000)",
+            [],
+        )
+        .unwrap();
+        // compat_outstanding = 0
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a2', 't1', 'd1', 'unknown', 0, NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(!has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
+    }
 }
 
 /// `POST /m/api/v1/codex/adapt-settings`

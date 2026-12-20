@@ -3802,6 +3802,7 @@
       },
       "windowsText": {
         "diagnosticTitle": "Windows Codex text sending",
+        "diagnosticTitleMacos": "macOS Codex text sending",
         "nativePreference": "Original-thread sending preference",
         "ipcPreference": "Desktop IPC text compatibility",
         "enabled": "On",

@@ -2301,13 +2301,191 @@ fn read_append_for(
     let protocol_watermark =
         protocol_watermark_from_formal(watermark).ok_or(NqReaderError::NotEstablished)?;
     match expected {
-        Some(expected) => locator.read_append_evidence_with_expected_and_scope(
-            &expected,
-            &protocol_watermark,
-            stored_user_end,
-            startup,
-        ),
+        Some(expected) => {
+            if expected.session_meta.id == thread_id
+                && protocol_watermark.session_meta_id == thread_id
+                && protocol_watermark.file_id != expected.rollout.file_id
+            {
+                return Err(NqReaderError::Rejected(
+                    crate::remote::codex_native_queue_reader::protocol::ReaderError::new(
+                        crate::remote::codex_native_queue_reader::protocol::ReaderErrorCode::WatermarkGenerationChanged,
+                        crate::remote::codex_native_queue_reader::protocol::ReaderStage::Rollout,
+                    ),
+                ));
+            }
+            locator.read_append_evidence_with_expected_and_scope(
+                &expected,
+                &protocol_watermark,
+                stored_user_end,
+                startup,
+            )
+        }
         None => locator.read_append_evidence_via_reader(&protocol_watermark, stored_user_end),
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod read_append_generation_tests {
+    use super::{read_append_for, reader_append_reason, REASON_ROLLOUT_GENERATION_CHANGED};
+    use crate::remote::codex_native_queue_identity::{NativeQueueAppThreadLocator, NqReaderError};
+    use crate::remote::codex_native_queue_reader::protocol::{
+        Expected, FileId, LocatedObject, MaybeAbsentObject, Nullable, ReaderError, ReaderErrorCode,
+        ReaderStage, Roots, SessionMetaExpectation, ORIGINATOR_CODEX_DESKTOP,
+    };
+    use crate::services::codex_formal_history::FormalWatermark;
+    use std::path::PathBuf;
+
+    #[test]
+    fn read_append_for_rejects_mismatched_file_id_as_watermark_generation_changed() {
+        let thread_id = "01a176ea-0000-0000-0000-000000000001";
+        let old_file_id = FileId {
+            volume: 16_777_242,
+            index: 1_002_726_592,
+        };
+        let new_file_id = FileId {
+            volume: 16_777_241,
+            index: 1_002_726_592,
+        };
+        let locator = NativeQueueAppThreadLocator {
+            data_root: PathBuf::from("/tmp/data"),
+            codex_home: PathBuf::from("/tmp/codex"),
+            thread_id: thread_id.to_string(),
+            state_db: PathBuf::from("/tmp/codex/state.sqlite"),
+            history_db: PathBuf::from("/tmp/codex/history.sqlite"),
+            rollout: Some(PathBuf::from("/tmp/codex/rollout.jsonl")),
+            state_id: (new_file_id.volume as u64, 1),
+            history_id: None,
+            rollout_id: Some((new_file_id.volume as u64, new_file_id.index)),
+            source: "vscode".to_string(),
+            originator: Some(ORIGINATOR_CODEX_DESKTOP.to_string()),
+            session_meta_id: thread_id.to_string(),
+            session_meta_source: Some("vscode".to_string()),
+        };
+        let expected = Expected {
+            roots: Roots {
+                data_root: "/tmp/data".to_string(),
+                codex_home: "/tmp/codex".to_string(),
+            },
+            root_id: FileId {
+                volume: new_file_id.volume,
+                index: 2,
+            },
+            state: LocatedObject {
+                path: "/tmp/codex/state.sqlite".to_string(),
+                file_id: FileId {
+                    volume: new_file_id.volume,
+                    index: 1,
+                },
+            },
+            history: MaybeAbsentObject {
+                path: "/tmp/codex/history.sqlite".to_string(),
+                file_id: Nullable(None),
+            },
+            rollout: LocatedObject {
+                path: "/tmp/codex/rollout.jsonl".to_string(),
+                file_id: new_file_id,
+            },
+            source: "vscode".to_string(),
+            originator: ORIGINATOR_CODEX_DESKTOP.to_string(),
+            session_meta: SessionMetaExpectation {
+                id: thread_id.to_string(),
+                source: Nullable(Some("vscode".to_string())),
+            },
+        };
+        let watermark = FormalWatermark {
+            file_identity: (old_file_id.volume, old_file_id.index),
+            file_created: 1_700_000_000,
+            session_meta_id: thread_id.to_string(),
+            file_len: 128,
+            record_count: 3,
+            prefix_sha256: [0xAB; 32],
+        };
+
+        let err = read_append_for(&locator, Some(&expected), None, thread_id, &watermark, None)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            NqReaderError::Rejected(ReaderError::new(
+                ReaderErrorCode::WatermarkGenerationChanged,
+                ReaderStage::Rollout,
+            ))
+        );
+        assert_eq!(
+            reader_append_reason(&err),
+            Some(REASON_ROLLOUT_GENERATION_CHANGED)
+        );
+    }
+
+    #[test]
+    fn read_append_for_does_not_misclassify_other_thread_expected_as_generation_changed() {
+        let thread_id = "01a176ea-0000-0000-0000-000000000001";
+        let other_thread_id = "01a176ea-0000-0000-0000-000000000002";
+        let old_file_id = FileId {
+            volume: 16_777_242,
+            index: 1_002_726_592,
+        };
+        let new_file_id = FileId {
+            volume: 16_777_241,
+            index: 1_002_726_592,
+        };
+        let locator = NativeQueueAppThreadLocator {
+            data_root: PathBuf::from("/tmp/data"),
+            codex_home: PathBuf::from("/tmp/codex"),
+            thread_id: thread_id.to_string(),
+            state_db: PathBuf::from("/tmp/codex/state.sqlite"),
+            history_db: PathBuf::from("/tmp/codex/history.sqlite"),
+            rollout: Some(PathBuf::from("/tmp/codex/rollout.jsonl")),
+            state_id: (new_file_id.volume as u64, 1),
+            history_id: None,
+            rollout_id: Some((new_file_id.volume as u64, new_file_id.index)),
+            source: "vscode".to_string(),
+            originator: Some(ORIGINATOR_CODEX_DESKTOP.to_string()),
+            session_meta_id: thread_id.to_string(),
+            session_meta_source: Some("vscode".to_string()),
+        };
+        let expected = Expected {
+            roots: Roots {
+                data_root: "/tmp/data".to_string(),
+                codex_home: "/tmp/codex".to_string(),
+            },
+            root_id: FileId {
+                volume: new_file_id.volume,
+                index: 2,
+            },
+            state: LocatedObject {
+                path: "/tmp/codex/state.sqlite".to_string(),
+                file_id: FileId {
+                    volume: new_file_id.volume,
+                    index: 1,
+                },
+            },
+            history: MaybeAbsentObject {
+                path: "/tmp/codex/history.sqlite".to_string(),
+                file_id: Nullable(None),
+            },
+            rollout: LocatedObject {
+                path: "/tmp/codex/rollout.jsonl".to_string(),
+                file_id: new_file_id,
+            },
+            source: "vscode".to_string(),
+            originator: ORIGINATOR_CODEX_DESKTOP.to_string(),
+            session_meta: SessionMetaExpectation {
+                id: other_thread_id.to_string(),
+                source: Nullable(Some("vscode".to_string())),
+            },
+        };
+        let watermark = FormalWatermark {
+            file_identity: (old_file_id.volume, old_file_id.index),
+            file_created: 1_700_000_000,
+            session_meta_id: thread_id.to_string(),
+            file_len: 128,
+            record_count: 3,
+            prefix_sha256: [0xAB; 32],
+        };
+
+        let err = read_append_for(&locator, Some(&expected), None, thread_id, &watermark, None)
+            .unwrap_err();
+        assert_eq!(err, NqReaderError::NotEstablished);
     }
 }
 
