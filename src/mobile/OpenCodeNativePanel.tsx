@@ -1572,8 +1572,8 @@ export default function OpenCodeNativePanel({
   const attachmentsDecision = view?.operationDecisions?.attachments;
   const attachmentsState = operationState(
     attachmentsDecision,
-    owned && view !== null && attachmentsEnabled,
-    writeGateOpen && sendState !== "hidden"
+    owned && view !== null && attachmentsEnabled && sendState !== "hidden",
+    writeGateOpen
   );
   const attachmentsAllowed = attachmentsState === "enabled";
   const attachmentEntryAllowed = attachmentsAllowed;
@@ -3190,7 +3190,14 @@ export default function OpenCodeNativePanel({
           });
       }
     },
-    [sessionId, attachmentEntryAllowed, readBinding, windowIdentity, frozenHostId]
+    [
+      sessionId,
+      attachmentEntryAllowed,
+      readBinding,
+      windowIdentity,
+      frozenHostId,
+      view?.capabilityRevision,
+    ]
   );
 
   const { renderBody } = useMessageRenderers({

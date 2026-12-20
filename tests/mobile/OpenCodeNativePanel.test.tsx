@@ -9242,8 +9242,9 @@ describe("F2 三态统一渲染与子能力独立性", () => {
           id: "perm-f2",
           title: "Run command",
           decisions: ["once", "reject"],
-          contextToken: "ctx-f2",
+          context_token: "ctx-f2",
         },
+        nativeForm({ id: "frm-f2", context_token: "ctx-frm-f2" }),
       ],
     });
     render(<OpenCodeNativePanel sessionId="sess-1" />);
@@ -9253,6 +9254,10 @@ describe("F2 三态统一渲染与子能力独立性", () => {
       "once",
       "reject",
     ]);
+    const option = optionButton("q0", "q0-red");
+    expect(option).toBeEnabled();
+    fireEvent.click(option);
+    expect(screen.getByTestId("opencode-q-submit")).toBeEnabled();
   });
 
   it("(e) 缺持久规则回读仅隐藏永久允许；临时受阻恢复后重算按钮且不自动重发", async () => {
@@ -9278,7 +9283,7 @@ describe("F2 三态统一渲染与子能力独立性", () => {
           id: "perm-no-rules",
           title: "Approve tool",
           decisions: ["once", "always", "reject"],
-          contextToken: "ctx-nr",
+          context_token: "ctx-nr",
         },
       ],
     });
@@ -9312,7 +9317,7 @@ describe("F2 三态统一渲染与子能力独立性", () => {
           id: "perm-no-rules",
           title: "Approve tool",
           decisions: ["once", "always", "reject"],
-          contextToken: "ctx-nr",
+          context_token: "ctx-nr",
         },
       ],
     });

@@ -4504,7 +4504,7 @@
           "notReady": "not ready",
           "sha": "TUI {{tui}} · service {{service}} · contract {{contract}}",
           "operations": "Per-operation contract and admission:",
-          "operationRow": "{{operation}} · contract {{contract}} · Historical registration {{admission}} · allowed {{allowed}}",
+          "operationRow": "{{operation}} · contract {{contract}} · historical registration {{admission}} · allowed {{allowed}}",
           "unknown": "unknown",
           "yes": "yes",
           "no": "no"

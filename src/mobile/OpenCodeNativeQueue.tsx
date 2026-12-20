@@ -410,6 +410,19 @@ export default function OpenCodeNativeQueue({
       // I2：读取失败期间绑定令牌只是旧快照的附属——新派发类操作（rebind_outbox）
       // 双重禁止（另一道是按钮 disabled）；本地暂停/撤回与只读核对不受影响。
       if ((readFailed || loadError) && !localOnly) return false;
+      // 纵深防御：提交前重验操作能力与目标项状态，防止异步/确认期间能力退化后仍写出。
+      if (operation.kind === "prioritize_outbox" || operation.kind === "rebind_outbox") {
+        const target = latestContextRef.current.items.find(
+          (entry) => entry.actionId === operation.targetActionId
+        );
+        const applicable = target?.state === "queued";
+        const ready = operation.kind === "prioritize_outbox" ? snapshot?.paused !== true : true;
+        if (
+          operationState(operationDecisions?.[operation.kind], applicable, ready) !== "enabled"
+        ) {
+          return false;
+        }
+      }
       busyRef.current = true;
       setBusy(true);
       setError(false);
@@ -483,10 +496,12 @@ export default function OpenCodeNativeQueue({
       load,
       loadError,
       onBindingRefusal,
+      operationDecisions,
       readBindingToken,
       readFailed,
       sessionId,
       settle,
+      snapshot?.paused,
       syncControlAnchors,
       windowIdentity,
       writeBlockedCode,
