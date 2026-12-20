@@ -173,59 +173,6 @@ fn has_active_unknown_action_conn(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::has_active_unknown_action_conn;
-
-    fn test_conn() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE codex_actions (
-                action_id TEXT PRIMARY KEY,
-                thread_id TEXT NOT NULL,
-                device_id TEXT NOT NULL,
-                state TEXT NOT NULL,
-                compat_outstanding INTEGER NOT NULL DEFAULT 0,
-                barrier_force_released_at INTEGER
-            );",
-        )
-        .unwrap();
-        conn
-    }
-
-    #[test]
-    fn result_unknown_true_only_for_unreleased_outstanding_unknown() {
-        let conn = test_conn();
-        conn.execute(
-            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
-             VALUES ('a1', 't1', 'd1', 'unknown', 1, NULL)",
-            [],
-        )
-        .unwrap();
-        assert!(has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
-    }
-
-    #[test]
-    fn result_unknown_false_when_barrier_force_released_or_not_outstanding() {
-        let conn = test_conn();
-        // 已人工解除屏障
-        conn.execute(
-            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
-             VALUES ('a1', 't1', 'd1', 'unknown', 1, 1700000000000)",
-            [],
-        )
-        .unwrap();
-        // compat_outstanding = 0
-        conn.execute(
-            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
-             VALUES ('a2', 't1', 'd1', 'unknown', 0, NULL)",
-            [],
-        )
-        .unwrap();
-        assert!(!has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
-    }
-}
-
 /// `POST /m/api/v1/codex/adapt-settings`
 pub async fn codex_adapt_settings(
     State(st): State<Arc<RemoteState>>,
@@ -282,4 +229,57 @@ pub async fn codex_adapt_settings(
         StatusCode::OK,
         serde_json::to_value(&details).unwrap_or_else(|_| serde_json::json!({})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_active_unknown_action_conn;
+
+    fn test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE codex_actions (
+                action_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                compat_outstanding INTEGER NOT NULL DEFAULT 0,
+                barrier_force_released_at INTEGER
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn result_unknown_true_only_for_unreleased_outstanding_unknown() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a1', 't1', 'd1', 'unknown', 1, NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
+    }
+
+    #[test]
+    fn result_unknown_false_when_barrier_force_released_or_not_outstanding() {
+        let conn = test_conn();
+        // 已人工解除屏障
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a1', 't1', 'd1', 'unknown', 1, 1700000000000)",
+            [],
+        )
+        .unwrap();
+        // compat_outstanding = 0
+        conn.execute(
+            "INSERT INTO codex_actions (action_id, thread_id, device_id, state, compat_outstanding, barrier_force_released_at)
+             VALUES ('a2', 't1', 'd1', 'unknown', 0, NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(!has_active_unknown_action_conn(&conn, "t1", "d1").unwrap());
+    }
 }

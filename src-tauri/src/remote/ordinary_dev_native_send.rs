@@ -2951,6 +2951,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                 .flatten();
             if let Some(action_id) = inflight_id {
                 let tid_for_host = thread_id.clone();
+                #[cfg_attr(test, allow(clippy::single_match))]
                 match ordinary_blocking(move || {
                     crate::remote::codex_native_queue::reconciliation_host_facts(&tid_for_host)
                 })
@@ -3007,6 +3008,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                             }
                         };
                         if let Some(inputs) = prepared {
+                            #[cfg_attr(test, allow(clippy::single_match))]
                             match ordinary_blocking(move || inputs.read_append()).await {
                                 Ok(append) => {
                                     #[cfg(not(test))]
@@ -3041,7 +3043,7 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                                     #[cfg(test)]
                                     let _ = res;
                                 }
-                                Err(join_err) => {
+                                Err(()) => {
                                     #[cfg(not(test))]
                                     log_ordinary_reconcile_issue(
                                         "read_append_join_err",
@@ -3049,12 +3051,11 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                                         &action_id,
                                         "ordinary_blocking returned Err",
                                     );
-                                    let _ = join_err;
                                 }
                             }
                         }
                     }
-                    Err(join_err) => {
+                    Err(()) => {
                         #[cfg(not(test))]
                         log_ordinary_reconcile_issue(
                             "host_facts_join_err",
@@ -3062,7 +3063,6 @@ pub(crate) async fn flush_ordinary_local_queue_once(
                             &action_id,
                             "ordinary_blocking returned Err",
                         );
-                        let _ = join_err;
                     }
                 }
             }
