@@ -8,11 +8,14 @@ use super::super::types::{codes, Capabilities, NativeOperationId, OperationAvail
 use super::{
     correlation_id_gaps, decision_words, delivery_words, form_detail_known, has_success_response,
     has_word, list_readable, only_delivery_words, operation, permission_request_known,
-    read_agents_allowed, request_schema, resolve, saved_permissions_readable, schema_property,
-    success_json_schema, verdict, AGENT_PATH, FORM_LIST_PATH, FORM_REPLY_PATH, INBOX_ITEM_PATH,
-    INBOX_PATH, INTERRUPT_PATH, MESSAGE_PATH, PERMISSION_LIST_PATH, PERMISSION_REPLY_PATH,
-    PERMISSION_SAVED_PATH, PROMPT_PATH,
+    read_agents_allowed, request_schema, resolve, saved_permissions_readable,
+    schema_ref_has_constraints, schema_property, success_json_schema, verdict, AGENT_PATH,
+    FORM_LIST_PATH, FORM_REPLY_PATH, INBOX_ITEM_PATH, INBOX_PATH, INTERRUPT_PATH, MESSAGE_PATH,
+    PERMISSION_LIST_PATH, PERMISSION_REPLY_PATH, PERMISSION_SAVED_PATH, PROMPT_PATH,
 };
+
+const MAX_SCHEMA_DEPTH: usize = 16;
+const MAX_SCHEMA_NODES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OperationContract {
@@ -23,12 +26,182 @@ pub(crate) struct OperationContract {
     pub permissions_readable: bool,
 }
 
-fn supports_delivery(schema: &Value, word: &str) -> bool {
-    schema.get("type").and_then(|v| v.as_str()) == Some("string")
-        && schema
+/// 解析本地 `#/...` `$ref`，带深度上限、节点预算、循环检测与 `$ref` 同级约束拒绝。
+fn resolve_bounded<'a>(
+    doc: &'a Value,
+    mut schema: &'a Value,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> Option<&'a Value> {
+    let mut cur_depth = depth;
+    loop {
+        if cur_depth >= MAX_SCHEMA_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if schema.get("$ref").is_none() {
+            return Some(schema);
+        }
+        if schema_ref_has_constraints(schema) {
+            return None;
+        }
+        let reference = schema.get("$ref")?.as_str()?;
+        let pointer = reference.strip_prefix('#').filter(|p| p.starts_with('/'))?;
+        if visited.contains(&reference) {
+            return None;
+        }
+        visited.push(reference);
+        schema = doc.pointer(pointer)?;
+        cur_depth += 1;
+    }
+}
+
+pub(super) fn resolve_schema<'a>(doc: &'a Value, schema: &'a Value) -> Option<&'a Value> {
+    let mut budget = MAX_SCHEMA_NODES;
+    let mut visited = Vec::new();
+    resolve_bounded(doc, schema, 0, &mut budget, &mut visited)
+}
+
+pub(super) fn raw_schema_property<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    name: &str,
+) -> Option<&'a Value> {
+    resolve_schema(doc, schema)?.get("properties")?.get(name)
+}
+
+fn is_combinator_free_annotation(schema: &Value, allowed_key: &str) -> bool {
+    schema.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| {
+            key == allowed_key
+                || matches!(
+                    key.as_str(),
+                    "description" | "title" | "default" | "examples"
+                )
+        })
+    })
+}
+
+fn is_null_schema<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> bool {
+    let saved = visited.len();
+    let Some(resolved) = resolve_bounded(doc, schema, depth, budget, visited) else {
+        visited.truncate(saved);
+        return false;
+    };
+    let ok = resolved.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type" | "enum" | "const" | "description" | "title" | "default" | "examples"
+            )
+        })
+    }) && (resolved.get("type").and_then(Value::as_str) == Some("null")
+        || resolved.get("const") == Some(&Value::Null)
+        || resolved
             .get("enum")
-            .and_then(|v| v.as_array())
-            .is_some_and(|words| words.iter().any(|v| v.as_str() == Some(word)))
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.len() == 1 && values[0].is_null()));
+    visited.truncate(saved);
+    ok
+}
+
+fn supports_delivery_bounded<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    word: &str,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> Option<bool> {
+    if depth >= MAX_SCHEMA_DEPTH || *budget == 0 {
+        return None;
+    }
+    let saved = visited.len();
+    let resolved = resolve_bounded(doc, schema, depth, budget, visited)?;
+    let result = supports_delivery_resolved(doc, resolved, word, depth + 1, budget, visited);
+    visited.truncate(saved);
+    result
+}
+
+fn supports_delivery_resolved<'a>(
+    doc: &'a Value,
+    resolved: &'a Value,
+    word: &str,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> Option<bool> {
+    // 未证实组合子/否定约束一律 fail-closed。
+    if ["allOf", "not", "if", "then", "else"]
+        .iter()
+        .any(|key| resolved.get(*key).is_some())
+    {
+        return None;
+    }
+    if let Some(any_of) = resolved.get("anyOf") {
+        if !is_combinator_free_annotation(resolved, "anyOf") {
+            return None;
+        }
+        let variants = any_of.as_array()?;
+        if variants.is_empty() {
+            return None;
+        }
+        let mut matched = false;
+        for variant in variants {
+            if is_null_schema(doc, variant, depth, budget, visited) {
+                continue;
+            }
+            let branch = supports_delivery_bounded(doc, variant, word, depth, budget, visited)?;
+            if branch {
+                matched = true;
+            }
+        }
+        return Some(matched);
+    }
+    if let Some(one_of) = resolved.get("oneOf") {
+        if !is_combinator_free_annotation(resolved, "oneOf") {
+            return None;
+        }
+        let variants = one_of.as_array()?;
+        if variants.is_empty() {
+            return None;
+        }
+        let mut match_count = 0usize;
+        for variant in variants {
+            if is_null_schema(doc, variant, depth, budget, visited) {
+                continue;
+            }
+            if supports_delivery_bounded(doc, variant, word, depth, budget, visited)? {
+                match_count += 1;
+            }
+        }
+        // oneOf 必须唯一匹配：0 或 >=2（歧义）都拒。
+        return Some(match_count == 1);
+    }
+    // 叶子节点：必须是接受 string 的 schema（含 `type: ["string", "null"]`）。
+    if !accepts_type(resolved, "string") {
+        return Some(false);
+    }
+    if let Some(constant) = resolved.get("const") {
+        return Some(constant.as_str() == Some(word));
+    }
+    let Some(words) = resolved.get("enum").and_then(Value::as_array) else {
+        return Some(false);
+    };
+    Some(has_word(words, word))
+}
+
+pub(super) fn supports_delivery(doc: &Value, schema: &Value, word: &str) -> bool {
+    let mut budget = MAX_SCHEMA_NODES;
+    let mut visited = Vec::new();
+    supports_delivery_bounded(doc, schema, word, 0, &mut budget, &mut visited) == Some(true)
 }
 
 fn accepts_type(schema: &Value, expected: &str) -> bool {
@@ -112,20 +285,88 @@ fn required_fields_supported(schema: &Value, allowed: &[&str]) -> bool {
     }
 }
 
-/// 检查 2xx 响应体中 `delivery` 字段（顶层或 `data` 信封内）的枚举是否只含 `DeliveryKind` 已知词。
-fn response_delivery_safe(doc: &Value, op: &Value) -> bool {
-    let Some(schema) = success_json_schema(op).and_then(|s| resolve(doc, s)) else {
+/// 递归检查响应体 `delivery` 字段的所有非 null 分支是否只含 `DeliveryKind` 已知词。
+fn response_delivery_words_safe<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH || *budget == 0 {
+        return false;
+    }
+    let saved = visited.len();
+    let Some(resolved) = resolve_bounded(doc, schema, depth, budget, visited) else {
+        visited.truncate(saved);
         return false;
     };
-    let delivery = schema_property(doc, schema, "delivery").or_else(|| {
-        schema_property(doc, schema, "data").and_then(|data| schema_property(doc, data, "delivery"))
-    });
-    match delivery
-        .and_then(|d| d.get("enum"))
-        .and_then(Value::as_array)
+    let ok = response_delivery_words_safe_resolved(doc, resolved, depth + 1, budget, visited);
+    visited.truncate(saved);
+    ok
+}
+
+fn response_delivery_words_safe_resolved<'a>(
+    doc: &'a Value,
+    resolved: &'a Value,
+    depth: usize,
+    budget: &mut usize,
+    visited: &mut Vec<&'a str>,
+) -> bool {
+    if ["allOf", "not", "if", "then", "else"]
+        .iter()
+        .any(|key| resolved.get(*key).is_some())
     {
+        return false;
+    }
+    if is_null_schema(doc, resolved, depth, budget, visited) {
+        return true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(union) = resolved.get(key) {
+            if !is_combinator_free_annotation(resolved, key) {
+                return false;
+            }
+            let Some(variants) = union.as_array() else {
+                return false;
+            };
+            if variants.is_empty() {
+                return false;
+            }
+            return variants.iter().all(|variant| {
+                is_null_schema(doc, variant, depth, budget, visited)
+                    || response_delivery_words_safe(doc, variant, depth, budget, visited)
+            });
+        }
+    }
+    if let Some(constant) = resolved.get("const") {
+        return constant.is_null() || matches!(constant.as_str(), Some("queue") | Some("steer"));
+    }
+    match resolved.get("enum") {
         None => true,
-        Some(words) => only_delivery_words(words),
+        Some(Value::Array(words)) => words
+            .iter()
+            .all(|word| word.is_null() || matches!(word.as_str(), Some("queue") | Some("steer"))),
+        Some(_) => false,
+    }
+}
+
+/// 检查 2xx 响应体中 `delivery` 字段（顶层或 `data` 信封内）的枚举是否只含 `DeliveryKind` 已知词。
+pub(super) fn response_delivery_safe(doc: &Value, op: &Value) -> bool {
+    let Some(schema) = success_json_schema(op).and_then(|s| resolve_schema(doc, s)) else {
+        return false;
+    };
+    let delivery = raw_schema_property(doc, schema, "delivery").or_else(|| {
+        raw_schema_property(doc, schema, "data")
+            .and_then(|data| raw_schema_property(doc, data, "delivery"))
+    });
+    match delivery {
+        None => true,
+        Some(field) => {
+            let mut budget = MAX_SCHEMA_NODES;
+            let mut visited = Vec::new();
+            response_delivery_words_safe(doc, field, 0, &mut budget, &mut visited)
+        }
     }
 }
 
@@ -137,20 +378,20 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
     let prompt_op = operation(doc, PROMPT_PATH, "post");
     let prompt_req = prompt_op
         .and_then(request_schema)
-        .and_then(|schema| resolve(doc, schema));
+        .and_then(|schema| resolve_schema(doc, schema));
     let prompt_params_ok = params_compatible(doc, PROMPT_PATH, "post", &[("sessionID", "path")]);
     let prompt_response_ok = prompt_op.is_some_and(|op| {
         success_json_schema(op)
-            .and_then(|schema| resolve(doc, schema))
+            .and_then(|schema| resolve_schema(doc, schema))
             .is_some()
             && response_delivery_safe(doc, op)
     });
 
-    let prompt_delivery = prompt_req.and_then(|schema| schema_property(doc, schema, "delivery"));
+    let prompt_delivery = prompt_req.and_then(|schema| raw_schema_property(doc, schema, "delivery"));
     let prompt_supports_queue =
-        prompt_delivery.is_some_and(|schema| supports_delivery(schema, "queue"));
+        prompt_delivery.is_some_and(|schema| supports_delivery(doc, schema, "queue"));
     let prompt_supports_steer =
-        prompt_delivery.is_some_and(|schema| supports_delivery(schema, "steer"));
+        prompt_delivery.is_some_and(|schema| supports_delivery(doc, schema, "steer"));
     let attachments = prompt_req.is_some_and(|schema| supports_attachments(doc, schema));
 
     let prompt_body_ok = prompt_req.is_some_and(|schema| {
@@ -203,8 +444,8 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
                             .get("type")
                             .is_none_or(|_| accepts_type(schema, "object"))
                             && required_fields_supported(schema, &["delivery"])
-                            && schema_property(doc, schema, "delivery")
-                                .is_some_and(|delivery| supports_delivery(delivery, "steer"))
+                            && raw_schema_property(doc, schema, "delivery")
+                                .is_some_and(|delivery| supports_delivery(doc, delivery, "steer"))
                     })
         });
 
@@ -328,11 +569,33 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
                 reason_code: Some(codes::OC_CONTRACT_ID_UNSUPPORTED.to_string()),
             }
         } else {
-            verdict(
-                false,
-                "",
-                "missing POST /api/session/{sessionID}/prompt (queue) or its message readback",
-            )
+            let mut reasons = Vec::new();
+            if !prompt_params_ok {
+                reasons.push("params".to_string());
+            }
+            if !prompt_body_ok {
+                reasons.push("body".to_string());
+            }
+            if !prompt_supports_queue {
+                reasons.push("delivery".to_string());
+            }
+            if !prompt_response_ok {
+                reasons.push("response".to_string());
+            }
+            if !id_gaps.is_empty() {
+                reasons.push(format!("id_echo({})", id_gaps.join(", ")));
+            }
+            if !messages_ok {
+                reasons.push("message_readback".to_string());
+            }
+            OperationAvailability {
+                allowed: false,
+                evidence: format!(
+                    "missing POST /api/session/{{sessionID}}/prompt (queue) or its message readback: {}",
+                    reasons.join(", ")
+                ),
+                reason_code: Some(codes::OC_CONTRACT_MISSING.to_string()),
+            }
         },
     );
     caps.insert(

@@ -36,8 +36,15 @@ pub(super) const AGENT_LIST_PATH: &str = "/api/agent";
 pub fn evaluate_contract(openapi: &Value) -> Capabilities {
     let messages_ok = list_readable(openapi, MESSAGE_PATH);
 
-    let prompt_shape_ok = operation(openapi, PROMPT_PATH, "post")
+    let prompt_op = operation(openapi, PROMPT_PATH, "post");
+    let prompt_shape_ok = prompt_op
         .is_some_and(|op| request_schema(op).is_some() && success_json_schema(op).is_some());
+    let prompt_delivery_queue = prompt_op
+        .and_then(request_schema)
+        .and_then(|schema| operation::raw_schema_property(openapi, schema, "delivery"))
+        .is_some_and(|schema| operation::supports_delivery(openapi, schema, "queue"));
+    let prompt_response_delivery_ok =
+        prompt_op.is_some_and(|op| operation::response_delivery_safe(openapi, op));
     // `client_message_id` 是 Confirmed 的唯一确定性依据：请求体必须接受 id、2xx 必须回显 id。
     let id_gaps = correlation_id_gaps(openapi);
     // delivery 词集合出现 {queue,steer} 之外的词 ⇒ 运行期 DeliveryKind 反序列化会失败。
@@ -47,6 +54,8 @@ pub fn evaluate_contract(openapi: &Value) -> Capabilities {
         has_word(words, "queue") && has_word(words, "steer") && only_delivery_words(words)
     });
     let send_ok = prompt_shape_ok
+        && prompt_delivery_queue
+        && prompt_response_delivery_ok
         && id_gaps.is_empty()
         && messages_ok
         && delivery_known
@@ -2952,6 +2961,240 @@ mod tests {
             ),
             "缺 #/ 前缀的引用不得按尾段猜名字"
         );
+    }
+
+    #[test]
+    fn rework_real_prompt_accepts_nullable_delivery() {
+        for file in ["windows-openapi-2.2.2.json", "product-openapi-2.2.5.json"] {
+            let doc = fixture(file);
+            let facts = super::operation::evaluate_operation_contract(&doc);
+            assert!(
+                allowed(&facts.operations, NativeOperationId::ReadMessages),
+                "{file}"
+            );
+            assert!(
+                allowed(&facts.operations, NativeOperationId::Send),
+                "{file}: {:?}",
+                facts.operations[&NativeOperationId::Send]
+            );
+        }
+    }
+
+    #[test]
+    fn rework_queue_only_allows_send_and_disables_steer_promote() {
+        let mut doc = fixture("per-op-full.json");
+        doc["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["queue"]);
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [
+                { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+                { "type": "null" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(allowed(&facts.operations, NativeOperationId::Send));
+        assert!(!facts.steer);
+        assert!(!allowed(&facts.operations, NativeOperationId::PromoteInbox));
+    }
+
+    #[test]
+    fn rework_steer_only_disallows_send() {
+        let mut doc = fixture("per-op-full.json");
+        doc["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["steer"]);
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [
+                { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+                { "type": "null" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+        assert!(!allowed(&evaluate_contract(&doc), NativeOperationId::Send));
+    }
+
+    #[test]
+    fn rework_missing_queue_and_null_only_disallow_send() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [{ "type": "null" }]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery");
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+    }
+
+    #[test]
+    fn rework_missing_correlation_id_reports_id_unsupported() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [
+                { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+                { "type": "null" }
+            ]
+        });
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["responses"]["200"]["content"]
+            ["application/json"]["schema"] = json!({
+            "type": "object",
+            "properties": { "sessionID": { "type": "string" } }
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert_eq!(
+            facts.operations[&NativeOperationId::Send]
+                .reason_code
+                .as_deref(),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn rework_unknown_response_delivery_word_disallows_send() {
+        let mut doc = fixture("per-op-full.json");
+        doc["components"]["schemas"]["ResponseDelivery"] = json!({
+            "anyOf": [
+                { "type": "string", "enum": ["queue", "steer"] },
+                { "type": "string", "enum": ["broadcast"] },
+                { "type": "null" }
+            ]
+        });
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "$ref": "#/components/schemas/ResponseDelivery"
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("response"));
+        assert!(!allowed(&evaluate_contract(&doc), NativeOperationId::Send));
+    }
+
+    #[test]
+    fn rework_recursive_ref_cycle_fails_closed() {
+        let mut doc = fixture("per-op-full.json");
+        doc["components"]["schemas"]["DeliveryCycleA"] = json!({
+            "anyOf": [
+                { "$ref": "#/components/schemas/DeliveryCycleB" },
+                { "type": "null" }
+            ]
+        });
+        doc["components"]["schemas"]["DeliveryCycleB"] = json!({
+            "$ref": "#/components/schemas/DeliveryCycleA"
+        });
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "$ref": "#/components/schemas/DeliveryCycleA"
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+        assert!(!allowed(&evaluate_contract(&doc), NativeOperationId::Send));
+    }
+
+    #[test]
+    fn rework_dangling_ref_fails_closed() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [
+                { "$ref": "#/components/schemas/MissingDelivery" },
+                { "type": "null" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+    }
+
+    #[test]
+    fn rework_ref_sibling_constraint_fails_closed() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "anyOf": [
+                {
+                    "$ref": "#/components/schemas/Session.Inbox.Delivery",
+                    "not": { "const": "queue" }
+                },
+                { "type": "null" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+    }
+
+    #[test]
+    fn rework_ambiguous_one_of_fails_closed() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "oneOf": [
+                { "type": "string", "enum": ["queue", "steer"] },
+                { "type": "string", "enum": ["queue"] },
+                { "type": "null" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(!allowed(&facts.operations, NativeOperationId::Send));
+        assert!(facts.operations[&NativeOperationId::Send]
+            .evidence
+            .contains("delivery"));
+    }
+
+    #[test]
+    fn rework_additive_optional_description_still_passes() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "description": "optional delivery mode",
+            "anyOf": [
+                {
+                    "$ref": "#/components/schemas/Session.Inbox.Delivery",
+                    "description": "known delivery enum"
+                },
+                { "type": "null", "title": "default queue" }
+            ]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(allowed(&facts.operations, NativeOperationId::Send));
+    }
+
+    #[test]
+    fn rework_type_array_string_null_delivery_supported() {
+        let mut doc = fixture("per-op-full.json");
+        doc["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["delivery"] = json!({
+            "type": ["string", "null"],
+            "enum": ["queue", "steer", null]
+        });
+        let facts = super::operation::evaluate_operation_contract(&doc);
+        assert!(allowed(&facts.operations, NativeOperationId::Send));
     }
 
     fn sample_view() -> PublicNativeView {

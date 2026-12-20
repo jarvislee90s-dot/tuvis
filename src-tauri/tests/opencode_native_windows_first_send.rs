@@ -14042,3 +14042,189 @@ async fn per_op_queue_direct_steer_without_outbox_row_is_rejected() {
         "must produce zero upstream writes"
     );
 }
+
+#[tokio::test]
+async fn rework_nullable_delivery_registered_a_sends_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    // 用真实的 nullable `$ref` union 替换 prompt.delivery（其它字段沿用合成服务当前契约）。
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["admissionRecorded"], false, "{send}");
+    assert_eq!(send["contractSupported"], true, "{send}");
+    assert_eq!(send["allowed"], true, "{send}");
+    assert_eq!(view["operationDecisions"]["send"]["allowed"], true, "{view}");
+
+    let before_messages = f.service.state.messages.lock().unwrap().len();
+    let action_id = "act_rework_nullable_delivery_ok";
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello nullable"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+    let after_messages = f.service.state.messages.lock().unwrap();
+    assert_eq!(after_messages.len(), before_messages + 1);
+    assert!(
+        after_messages
+            .iter()
+            .any(|msg| msg["id"].as_str() == Some("msg_act_rework_nullable_delivery_ok")),
+        "formal message page must contain msg_<actionId>: {:?}",
+        *after_messages
+    );
+}
+
+#[tokio::test]
+async fn rework_steer_only_nullable_delivery_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["steer"]);
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_steer_only",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn rework_missing_correlation_id_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["responses"]["200"]["content"]
+        ["application/json"]["schema"] = json!({
+        "type": "object",
+        "properties": { "sessionID": { "type": "string" } }
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_missing_id",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn rework_recursive_ref_delivery_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["components"]["schemas"]["DeliveryCycleA"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/DeliveryCycleB" },
+            { "type": "null" }
+        ]
+    });
+    contract["components"]["schemas"]["DeliveryCycleB"] = json!({
+        "$ref": "#/components/schemas/DeliveryCycleA"
+    });
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "$ref": "#/components/schemas/DeliveryCycleA"
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_cycle_ref",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
