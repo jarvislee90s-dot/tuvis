@@ -118,6 +118,14 @@ pub enum WindowsSubscriptionState {
     Busy,
 }
 
+/// 同批持久撤销查询的四态结果（Busy / MissingDigest / Error 一律不得当作未撤销）。
+enum RevocationBatchState {
+    Loaded(crate::database::dao::opencode_actions::RevocationSnapshot),
+    MissingDigest,
+    Busy,
+    Error,
+}
+
 /// 统一 Windows Hub 判定所需的事实快照（由 `NativeHub::windows_hub_scope` 构造）。
 ///
 /// 它只在内存中保存**已证事实与摘要**（含内部 pid/创建代际，供逐操作与本地队列
@@ -3432,19 +3440,22 @@ impl NativeHub {
     /// 准入与桥会话确认，并从同一份证据构造完整逐窗路由键。**零 DB 写**；产出的
     /// seed 只能经本模块的 `verify/claim_or_verify` 落成写权。
     /// 查询持久反例撤销表（先查身份级高优先级，再查操作级）。
-    /// 数据库读失败一律 fail-closed 返回 `Err`，调用方不得放行写操作或广告 `allowed=true`。
+    /// 缺少必要摘要或数据库读失败一律 fail-closed 返回 `Err`，调用方不得放行写操作或广告 `allowed=true`。
     pub(in crate::services::opencode_native) fn check_windows_revocation(
         &self,
         scope: &WindowsHubScope,
         operation: NativeOperationId,
     ) -> Result<Option<crate::database::dao::opencode_actions::RevocationHit>, NativeError> {
         let (Some(launch_form), Some(tui_sha), Some(service_sha), Some(contract_sha)) = (
-            scope.launch_form,
-            scope.tui_sha256.as_deref(),
-            scope.service_sha256.as_deref(),
-            scope.contract_sha256.as_deref(),
+            scope.launch_form.filter(|s| !s.is_empty()),
+            scope.tui_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.service_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.contract_sha256.as_deref().filter(|s| !s.is_empty()),
         ) else {
-            return Ok(None);
+            return Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "missing identity or contract digest for revocation check",
+            ));
         };
         self.action_store().lookup_revocation(
             super::super::windows_admission::platform_word(),
@@ -3453,6 +3464,71 @@ impl NativeHub {
             service_sha,
             contract_sha,
             operation.as_str(),
+        )
+    }
+
+    /// 非阻塞、同批一致地查询持久反例撤销表。
+    /// * `Busy`：设备库锁忙（**不是未撤销**）；
+    /// * `MissingDigest` / `Error`：缺必要摘要或读库错误（fail-closed，拒绝新写）。
+    fn try_check_windows_revocations_batch(&self, scope: &WindowsHubScope) -> RevocationBatchState {
+        let (Some(launch_form), Some(tui_sha), Some(service_sha), Some(contract_sha)) = (
+            scope.launch_form.filter(|s| !s.is_empty()),
+            scope.tui_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.service_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.contract_sha256.as_deref().filter(|s| !s.is_empty()),
+        ) else {
+            return RevocationBatchState::MissingDigest;
+        };
+        match self.action_store().try_lookup_revocations_batch(
+            super::super::windows_admission::platform_word(),
+            launch_form,
+            tui_sha,
+            service_sha,
+            contract_sha,
+        ) {
+            Ok(Some(snapshot)) => RevocationBatchState::Loaded(snapshot),
+            Ok(None) => RevocationBatchState::Busy,
+            Err(_) => RevocationBatchState::Error,
+        }
+    }
+
+    /// 从服务端已核实的绑定、契约与构建摘要写入一条持久撤销记录。
+    pub(in crate::services::opencode_native) async fn record_verified_windows_revocation(
+        &self,
+        source: &Source,
+        snapshot: &DispatchSnapshot,
+        revocation_scope: crate::database::dao::opencode_actions::RevocationScope,
+        operation: &str,
+        reason_code: &str,
+    ) -> Result<bool, NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let openapi = source.client.read_json(OPENAPI_PATH, &[]).await?;
+        let scope = self.windows_hub_scope(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            &binding.source.descriptor,
+            binding.evidence.peer,
+            &openapi,
+            self.windows_bound_ready().is_some(),
+        );
+        let (Some(launch_form), Some(tui_sha), Some(service_sha), Some(contract_sha)) = (
+            scope.launch_form.filter(|s| !s.is_empty()),
+            scope.tui_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.service_sha256.as_deref().filter(|s| !s.is_empty()),
+            scope.contract_sha256.as_deref().filter(|s| !s.is_empty()),
+        ) else {
+            return Ok(false);
+        };
+        self.action_store().record_revocation(
+            revocation_scope,
+            super::super::windows_admission::platform_word(),
+            launch_form,
+            tui_sha,
+            service_sha,
+            contract_sha,
+            operation,
+            reason_code,
         )
     }
 
@@ -5663,15 +5739,16 @@ impl NativeHub {
         // 为前提。任何互证事实在读取期间变化都返回 None（不返回“已证”）。
         let target = raw.target.clone();
         let (admission_evidence, fresh_contract, local_queue_admission) = self
-            .windows_admission_evidence_with_capabilities(
+            .windows_admission_evidence_with_capabilities_checked(
                 &scoped,
                 &window,
                 tui_creation,
                 &source,
                 peer,
                 &target,
+                device.is_some(),
             )
-            .await
+            .await?
             .map(|(evidence, contract, local)| (Some(evidence), Some(contract), Some(local)))
             .unwrap_or((None, None, None));
         // 只读路由裁决（Current/Invalid/Busy）：可写 = 摘要在场且本代 ready、
@@ -6028,20 +6105,23 @@ impl NativeHub {
         peer: VerifiedPeer,
         target: &NativeTarget,
     ) -> Option<WindowsAdmissionEvidence> {
-        self.windows_admission_evidence_with_capabilities(
+        self.windows_admission_evidence_with_capabilities_checked(
             session,
             window,
             tui_creation,
             source,
             peer,
             target,
+            false,
         )
         .await
+        .ok()
+        .flatten()
         .map(|(evidence, _, _)| evidence)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn windows_admission_evidence_with_capabilities(
+    async fn windows_admission_evidence_with_capabilities_checked(
         &self,
         session: &Session,
         window: &super::super::binding_gate::LockedWindow,
@@ -6049,29 +6129,35 @@ impl NativeHub {
         source: &Arc<Source>,
         peer: VerifiedPeer,
         target: &NativeTarget,
-    ) -> Option<(
-        WindowsAdmissionEvidence,
-        crate::services::opencode_native::contract::operation::OperationContract,
-        super::LocalQueueAdmission,
-    )> {
+        reject_busy: bool,
+    ) -> Result<
+        Option<(
+            WindowsAdmissionEvidence,
+            crate::services::opencode_native::contract::operation::OperationContract,
+            super::LocalQueueAdmission,
+        )>,
+        NativeError,
+    > {
         // 只对明确选中且身份唯一的原窗出摘要，同 SID 其它窗不能代签。
         let opened = self.windows_opened_sessions(Some(&session.id));
         if selected_window_identity(&opened, Some((window, tui_creation))).is_err() {
-            return None;
+            return Ok(None);
         }
         // TUI 活连接必须仍指向同一个实际接收方（内核 TCP 反向元组）。
         if super::super::windows_target::established_service_peer(window.pid)
             != Some((peer.address, peer.pid))
         {
-            return None;
+            return Ok(None);
         }
         // 原生范围已由调用方同一次投影的 binding_scope 核对（会话 ID + 归一目录）；
         // 这里只再确认返回的目标仍是本次会话，避免把别的会话事实写进摘要。
         if target.session_id != session.id {
-            return None;
+            return Ok(None);
         }
         // 复用实际接收连接的只读预检读取规范化 OpenAPI；读不到契约即不出摘要。
-        let openapi = source.client.read_json(OPENAPI_PATH, &[]).await.ok()?;
+        let Ok(openapi) = source.client.read_json(OPENAPI_PATH, &[]).await else {
+            return Ok(None);
+        };
         let op_contract =
             crate::services::opencode_native::contract::operation::evaluate_operation_contract(
                 &openapi,
@@ -6129,8 +6215,22 @@ impl NativeHub {
                 .inner
                 .windows_descriptor_current(&source.descriptor, window.pid, Some(peer))
         {
-            return None;
+            return Ok(None);
         }
+        // 非阻塞、同批一致地查询持久撤销表（单次 try_lock，绝不在 GET/SSE 中阻塞等待 DeviceStore）。
+        let revocation_batch = self.try_check_windows_revocations_batch(&hub);
+        if reject_busy && matches!(revocation_batch, RevocationBatchState::Busy) {
+            return Err(NativeError::new(
+                codes::OC_READ_BUSY,
+                "native read publication is busy",
+            ));
+        }
+        let is_not_revoked = |operation: NativeOperationId| -> bool {
+            matches!(
+                &revocation_batch,
+                RevocationBatchState::Loaded(snapshot) if snapshot.hit_for(operation.as_str()).is_none()
+            )
+        };
         let operations: Vec<WindowsAdmissionOperation> = NativeOperationId::ALL
             .iter()
             .map(|&operation| {
@@ -6147,9 +6247,8 @@ impl NativeHub {
                 let decision = hub.decision(operation);
                 let ownership_verified =
                     decision.selected_window_unique && decision.service_creation_matches;
-                // 持久撤销注册表（identity 高于 operation）；读库异常按 fail-closed 禁用。
-                let not_revoked =
-                    read_only || matches!(self.check_windows_revocation(&hub, operation), Ok(None));
+                // 持久撤销注册表（identity 高于 operation）；忙/缺摘要/读库异常一律 fail-closed 禁用。
+                let not_revoked = read_only || is_not_revoked(operation);
                 WindowsAdmissionOperation {
                     operation: operation.as_str().to_owned(),
                     contract_supported,
@@ -6167,8 +6266,7 @@ impl NativeHub {
             .get(&NativeOperationId::Send)
             .is_some_and(|capability| capability.allowed);
         let ready_now = self.windows_bound_ready().is_some();
-        let not_revoked_send =
-            matches!(self.check_windows_revocation(&hub, NativeOperationId::Send), Ok(None));
+        let not_revoked_send = is_not_revoked(NativeOperationId::Send);
         let local_decision = |form: WindowsLocalQueueForm| -> bool {
             let decision = self.windows_hub_decision_local(
                 &session.id,
@@ -6200,7 +6298,7 @@ impl NativeHub {
             .contract_sha256
             .clone()
             .unwrap_or_else(|| super::super::client::contract_sha256(&openapi));
-        Some((
+        Ok(Some((
             WindowsAdmissionEvidence {
                 version: 1,
                 launch_form: base.launch_form,
@@ -6220,7 +6318,7 @@ impl NativeHub {
             },
             op_contract,
             local_queue_admission,
-        ))
+        )))
     }
 }
 

@@ -586,7 +586,6 @@ impl NativeActionStore {
 
     /// 持久化一条已确认的反例撤销记录（语义反例 `Operation` 或高优先级身份反例 `Identity`）。
     /// 瞬态错误（超时/锁忙/传输失败）与缺必填键守卫由 `dao::record_revocation_conn` 统一执行。
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_revocation(
         &self,
@@ -654,6 +653,34 @@ impl NativeActionStore {
             )
             .map_err(store_error)
         })
+    }
+
+    /// 非阻塞、同批一致地读取匹配的身份级与操作级持久撤销快照。
+    /// 返回 `Ok(None)` 表示设备库连接锁当前繁忙（**不是未撤销**）；调用方必须按
+    /// `OC_READ_BUSY` 或 fail-closed 处理，不得把锁忙当作写授权。
+    pub(crate) fn try_lookup_revocations_batch(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+    ) -> Result<Option<dao::RevocationSnapshot>, NativeError> {
+        match self.store.try_with(|conn| {
+            dao::lookup_revocations_batch_conn(
+                conn,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+            )
+            .map_err(store_error)
+        }) {
+            None => Ok(None),
+            Some(Ok(snapshot)) => Ok(Some(snapshot)),
+            Some(Err(err)) => Err(err),
+        }
     }
 
     /// 该会话中「代际已不可核对」的动作条数（强制交回的预读；零副作用）。
@@ -8435,6 +8462,46 @@ impl NativeHub {
     /// 逐项相同：换代际后旧绑定失效，新代际的空 pending / 空 inbox / 空消息列表不能
     /// 证明旧写入的结果（计划审查重点 #2）——那种回读一律按失败处理，只记 `Unconfirmed`。
     /// 表单的权威状态仍走 detail 端点（列表不携带 `state.status`）。
+    /// 按服务端已核实的身份与契约摘要写入持久撤销。
+    /// * 缺任一必填摘要或读取契约失败时放弃写入（绝不写空键或凭猜测撤销）；
+    /// * 瞬态错误由 `dao::record_revocation_conn` 再次兜底拒绝。
+    async fn record_verified_revocation(
+        &self,
+        source: &Source,
+        snapshot: &DispatchSnapshot,
+        scope: dao::RevocationScope,
+        operation: &str,
+        reason_code: &str,
+    ) {
+        #[cfg(windows)]
+        {
+            if source.client.verified_peer().is_some() {
+                if let Err(err) = self
+                    .record_verified_windows_revocation(
+                        source,
+                        snapshot,
+                        scope,
+                        operation,
+                        reason_code,
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "opencode native revocation write skipped: scope={} op={} reason={} err={}",
+                        scope.as_str(),
+                        operation,
+                        reason_code,
+                        err.code
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (source, snapshot, scope, operation, reason_code);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
@@ -8588,9 +8655,17 @@ impl NativeHub {
                 .await;
         }
         let outcome = match reply {
-            // 写调用本身失败：服务端是否收到不可知 —— 只记未知，绝不重试。
+            // 写调用本身失败：服务端是否收到不可知 —— 只记未知，绝不重试，绝不写永久撤销。
             Err(err) => Outcome::unconfirmed(Some(err.code)),
             Ok(reply) => {
+                // 正式应答反例检查：仅在 2xx 显式回显矛盾 ID 或错认 sessionID 时，
+                // 按服务端已核实身份/契约摘要写入持久撤销。瞬态超时/空列表/无 ACK/非 2xx 预期拒绝绝不撤销。
+                if let Some((scope, op, reason_code)) =
+                    proven_reply_counterexample(plan, &snapshot.target.session_id, &reply)
+                {
+                    self.record_verified_revocation(source, snapshot, scope, op, reason_code)
+                        .await;
+                }
                 let directory = snapshot.target.directory.to_string_lossy().into_owned();
                 let card = session_card(&snapshot.target.session_id, &directory);
                 let Ok(fresh) = self.dispatch_readback(snapshot, &card).await else {
@@ -9719,6 +9794,86 @@ pub(super) fn session_card(session_id: &str, directory: &str) -> Session {
         unread: false,
         unread_turned_green_at_ms: None,
     }
+}
+
+/// 从已核实的服务端正式应答中识别**可确定的行为矛盾/身份错认**反例。
+///
+/// 严格边界：
+/// * 仅在 `2xx` 应答显式回显了矛盾的非空 ID 或错认的非空 `sessionID` 时触发；
+/// * 超时、网络错误、设备库忙、空列表、缺少 ACK、非 2xx 预期拒绝一律返回 `None`，
+///   绝不制造永久撤销。
+fn proven_reply_counterexample(
+    plan: &Plan,
+    expected_session_id: &str,
+    reply: &NativeWriteReply,
+) -> Option<(dao::RevocationScope, &'static str, &'static str)> {
+    if !(200..300).contains(&reply.status) {
+        return None;
+    }
+    let body = reply.body.as_ref()?;
+    let root = body
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(body);
+
+    // 身份反例（最高优先级）：2xx 正式应答显式声明了不同的非空 sessionID。
+    if let Some(actual_session_id) = root
+        .get("sessionID")
+        .or_else(|| root.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if actual_session_id != expected_session_id {
+            return Some((
+                dao::RevocationScope::Identity,
+                "",
+                codes::OC_SESSION_MISMATCH,
+            ));
+        }
+    }
+
+    // 操作反例：2xx 正式应答显式回显了与请求不同的非空标识。
+    match plan {
+        Plan::Send {
+            client_message_id, ..
+        } => {
+            let echoed = root
+                .get("id")
+                .or_else(|| root.get("messageID"))
+                .or_else(|| root.get("messageId"))
+                .or_else(|| root.pointer("/info/id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(echoed_id) = echoed {
+                if echoed_id != client_message_id {
+                    return Some((
+                        dao::RevocationScope::Operation,
+                        super::types::NativeOperationId::Send.as_str(),
+                        codes::OC_CONTRACT_ID_UNSUPPORTED,
+                    ));
+                }
+            }
+        }
+        Plan::Promote { item_id } => {
+            let echoed = root
+                .get("id")
+                .or_else(|| root.get("messageID"))
+                .or_else(|| root.get("messageId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(echoed_id) = echoed {
+                if echoed_id != item_id {
+                    return Some((
+                        dao::RevocationScope::Operation,
+                        super::types::NativeOperationId::PromoteInbox.as_str(),
+                        codes::OC_CONTRACT_ID_UNSUPPORTED,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 /// send 的回读定性（读自写之后的新鲜投影）：只有精确原生 message id 出现在消息列表
@@ -27118,5 +27273,169 @@ mod tests {
             .lookup_revocation("windows", "managed", "tui-t", "svc-t", "contract-1", "send")
             .expect("lookup")
             .is_none());
+    }
+
+    #[test]
+    fn rework_proven_reply_counterexample_classifies_only_explicit_contradictions() {
+        let send_plan = Plan::Send {
+            text: "hello".to_string(),
+            files: Vec::new(),
+            delivery: DeliveryKind::Queue,
+            client_message_id: "msg_expected_1".to_string(),
+            prioritize_target: None,
+        };
+        let promote_plan = Plan::Promote {
+            item_id: "item_expected_1".to_string(),
+        };
+
+        // 正例：2xx send 显式回显了不同的 id -> 操作级反例撤销。
+        let mismatch_send = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({ "id": "msg_other_9" })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &mismatch_send),
+            Some((
+                dao::RevocationScope::Operation,
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            ))
+        );
+
+        // 正例：2xx data.sessionID 错认（优先级高于操作级 id 不符）-> 身份级反例撤销。
+        let wrong_session = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({
+                "data": { "sessionID": "ses-other", "id": "msg_other_9" }
+            })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &wrong_session),
+            Some((
+                dao::RevocationScope::Identity,
+                "",
+                codes::OC_SESSION_MISMATCH,
+            ))
+        );
+
+        // 正例：2xx promote 显式回显了不同的 id -> 操作级反例撤销。
+        let mismatch_promote = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({ "messageID": "item_other_2" })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&promote_plan, "ses-1", &mismatch_promote),
+            Some((
+                dao::RevocationScope::Operation,
+                "promote_inbox",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            ))
+        );
+
+        // 反例：匹配回显、缺失 ACK（无 body / 空字段）、预期拒绝（400/403/409/500/503）绝不撤销。
+        for non_revoking in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "sessionID": "ses-1", "id": "msg_expected_1" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: None,
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({})),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "sessionID": "", "id": "" })),
+            },
+            NativeWriteReply {
+                status: 400,
+                body: Some(serde_json::json!({ "id": "msg_other_9" })),
+            },
+            NativeWriteReply {
+                status: 403,
+                body: Some(serde_json::json!({ "sessionID": "ses-other" })),
+            },
+            NativeWriteReply {
+                status: 409,
+                body: Some(serde_json::json!({ "id": "msg_other_9" })),
+            },
+            NativeWriteReply {
+                status: 503,
+                body: Some(serde_json::json!({ "sessionID": "ses-other" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&send_plan, "ses-1", &non_revoking),
+                None,
+                "must not revoke for {non_revoking:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rework_try_lookup_revocations_batch_respects_busy_and_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-batch.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+        assert!(store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-b1",
+                "svc-b1",
+                "contract-b1",
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            )
+            .expect("record op revocation"));
+
+        let snap = store1
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("batch lookup ok")
+            .expect("batch lookup must succeed when unlocked");
+        assert_eq!(
+            snap.hit_for("send").map(|h| h.reason_code.as_str()),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+        assert!(snap.hit_for("stop_session").is_none());
+
+        // 真实占住设备库锁：try_lookup_revocations_batch 必须立即返回 Ok(None)（Busy，不是未撤销）。
+        let shared = store1.store.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            shared.with(|_| {
+                locked_tx.send(()).expect("signal locked");
+                release_rx.recv().expect("wait release");
+            });
+        });
+        locked_rx.recv().expect("wait locked");
+        let busy = store1
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("busy must not be sqlite error");
+        assert!(busy.is_none(), "locked store must return Ok(None) (Busy)");
+        release_tx.send(()).expect("release lock");
+        holder.join().expect("holder thread join");
+
+        // 重启后同组合仍被撤销，其它组合不受影响。
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+        let after_restart = store2
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("after restart lookup")
+            .expect("after restart unlocked");
+        assert_eq!(
+            after_restart.hit_for("send").map(|h| h.reason_code.as_str()),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+        let other = store2
+            .try_lookup_revocations_batch("windows", "managed", "tui-b2", "svc-b2", "contract-b1")
+            .expect("other combo lookup")
+            .expect("other combo unlocked");
+        assert!(other.hit_for("send").is_none());
     }
 }

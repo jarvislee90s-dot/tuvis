@@ -1382,7 +1382,6 @@ pub(crate) enum RevocationScope {
 }
 
 impl RevocationScope {
-    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Operation => "operation",
@@ -1403,7 +1402,6 @@ pub(crate) struct RevocationHit {
 /// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
 /// * 内置瞬态错误守卫与必填字段校验：拒绝空 `reason_code`、`OC_TRANSPORT_TIMEOUT`、
 ///   `OC_READ_BUSY`、`OC_TRANSPORT_FAILED` 及缺必填键（返回 `Ok(false)`、零写入）。
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation_conn(
     conn: &Connection,
@@ -1487,6 +1485,70 @@ pub(crate) fn identity_revoked_conn(
         },
     )
     .optional()
+}
+
+/// 同批一致的持久撤销快照：单次锁内同时读取身份级（更高优先级）与该契约下的所有操作级记录，
+/// 避免逐操作重复加锁或同批视图出现前后不一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RevocationSnapshot {
+    pub identity: Option<RevocationHit>,
+    pub operations: std::collections::BTreeMap<String, RevocationHit>,
+}
+
+impl RevocationSnapshot {
+    pub(crate) fn hit_for(&self, operation: &str) -> Option<&RevocationHit> {
+        self.identity
+            .as_ref()
+            .or_else(|| self.operations.get(operation))
+    }
+}
+
+/// 在已持有的数据库连接上一次性读取匹配的身份级与操作级持久撤销。
+pub(crate) fn lookup_revocations_batch_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+) -> rusqlite::Result<RevocationSnapshot> {
+    let identity =
+        identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?;
+    let mut operations = std::collections::BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT operation, reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                RevocationHit {
+                    scope: RevocationScope::Operation,
+                    reason_code: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                },
+            ))
+        },
+    )?;
+    for row in rows {
+        let (op, hit) = row?;
+        operations.insert(op, hit);
+    }
+    Ok(RevocationSnapshot {
+        identity,
+        operations,
+    })
 }
 
 /// 查询指定操作的持久撤销：先查身份级（更高优先级），再查操作级。
