@@ -22,16 +22,22 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 type Routes = {
   inbox?: InboxView[];
   retract?: ActionView;
+  retractStatus?: number;
   retractHang?: boolean;
   /** GET /opencode/actions/{id}（有界核对） */
   actionRead?: ActionView;
   afterRetractInbox?: InboxView[];
   viewRevision?: number;
+  capabilityRevision?: string;
+  bindingToken?: string;
 };
 
 let routes: Routes;
 let posts: string[];
 let postBodies: Array<Record<string, unknown>>;
+let postHeaders: Headers[];
+let retractStarted: (() => void) | null;
+let releaseRetract: ((response: Response) => void) | null;
 
 function installServer() {
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
@@ -41,9 +47,18 @@ function installServer() {
       const url = String(input);
       if (init?.method === "POST" && url.endsWith("/opencode/actions")) {
         posts.push(url);
+        postHeaders.push(new Headers(init.headers));
         const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
         postBodies.push(body);
-        if (routes.retractHang) return new Promise<Response>(() => {});
+        if (routes.retractHang) {
+          retractStarted?.();
+          return new Promise<Response>((resolve) => {
+            releaseRetract = resolve;
+          });
+        }
+        if (routes.retractStatus === 204) {
+          return new Response(null, { status: 204 });
+        }
         return json(
           routes.retract ?? {
             actionId: String(body.actionId),
@@ -56,13 +71,19 @@ function installServer() {
       if (url.includes("/opencode/view"))
         return json({
           sessionId: session,
-          bindingToken: binding,
+          bindingToken: routes.bindingToken ?? binding,
           revision: routes.viewRevision ?? 1,
           complete: true,
+          capabilityRevision: routes.capabilityRevision ?? "cap-rev-1",
           capabilities: {
             send: { allowed: true, evidence: "prompt", reasonCode: null },
             retract: { allowed: true, evidence: "delete", reasonCode: null },
             promote_inbox: { allowed: true, evidence: "patch", reasonCode: null },
+          },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+            retract: { compatibility: "supported", allowed: true, reasonCode: null },
+            promote_inbox: { compatibility: "hidden", allowed: false, reasonCode: null },
           },
           readCapabilities: { readActionList: true },
           messages: [],
@@ -88,6 +109,9 @@ beforeEach(() => {
   routes = {};
   posts = [];
   postBodies = [];
+  postHeaders = [];
+  retractStarted = null;
+  releaseRetract = null;
   sessionStorage.clear();
   resetActionAnchorMemoryForTests();
   MockEventSource.reset();
@@ -140,14 +164,93 @@ describe("inbox 行紧凑布局", () => {
 });
 
 describe("inbox 重新编辑", () => {
-  it("撤回确定为 settled+inbox_cancelled：回填原正文到输入框", async () => {
-    await renderInbox({ id: "msg_edit", text: "要改的原正文", delivery: "queue" });
+  it("撤回确定为 settled+inbox_cancelled：透传对象修订并回填原正文到输入框", async () => {
+    await renderInbox({
+      id: "msg_edit",
+      text: "要改的原正文",
+      delivery: "queue",
+      objectRevision: "obj-rev-inbox-1",
+    });
     routes.retract = { actionId: "act", state: "settled", reasonCode: "inbox_cancelled" };
     routes.inbox = []; // 读回：条目已消失
     fireEvent.click(screen.getByTestId("inbox-reedit-msg_edit"));
     await waitFor(() => expect(screen.getByTestId("native-input")).toHaveValue("要改的原正文"));
     expect(posts).toHaveLength(1);
     expect(postBodies[0].operation).toEqual({ kind: "retract", itemId: "msg_edit" });
+    expect(postHeaders[0].get("x-opencode-capability-revision")).toBe("cap-rev-1");
+    expect(postHeaders[0].get("x-opencode-object-revision")).toBe("obj-rev-inbox-1");
+  });
+
+  it("撤回返回 204 空响应：不回填草稿且不重发", async () => {
+    await renderInbox({
+      id: "msg_204",
+      text: "不能回填的正文",
+      delivery: "queue",
+      objectRevision: "obj-rev-204",
+    });
+    routes.retractStatus = 204;
+    routes.actionRead = { actionId: "act", state: "unconfirmed" };
+    routes.inbox = []; // 即使条目从视图消失也不能回填
+    fireEvent.click(screen.getByTestId("inbox-reedit-msg_204"));
+    const notice = await screen.findByTestId("native-reedit-notice", {}, { timeout: 8000 });
+    expect(notice.textContent).toContain(
+      i18n.t("mobile.openCodeNative.outbox.reEditRetractFailed")
+    );
+    expect(screen.getByTestId("native-input")).toHaveValue("");
+    expect(posts).toHaveLength(1);
+    expect(postHeaders[0].get("x-opencode-object-revision")).toBe("obj-rev-204");
+  });
+
+  it("仅条目消失且回执不是 settled+inbox_cancelled（如 confirmed）：不回填草稿", async () => {
+    await renderInbox({
+      id: "msg_vanish",
+      text: "仅消失的正文",
+      delivery: "queue",
+      objectRevision: "obj-rev-vanish",
+    });
+    routes.retract = { actionId: "act", state: "confirmed" };
+    routes.inbox = []; // 读回：条目已消失，但回执非 inbox_cancelled
+    fireEvent.click(screen.getByTestId("inbox-reedit-msg_vanish"));
+    const notice = await screen.findByTestId("native-reedit-notice");
+    expect(notice.textContent).toContain(
+      i18n.t("mobile.openCodeNative.outbox.reEditRetractFailed")
+    );
+    expect(screen.getByTestId("native-input")).toHaveValue("");
+    expect(posts).toHaveLength(1);
+    expect(postHeaders[0].get("x-opencode-object-revision")).toBe("obj-rev-vanish");
+  });
+
+  it("等待撤回期间用户输入新草稿：不覆盖并发新输入并提示草稿冲突", async () => {
+    await renderInbox({
+      id: "msg_race",
+      text: "原队列正文",
+      delivery: "queue",
+      objectRevision: "obj-rev-race",
+    });
+    routes.retractHang = true;
+    const started = new Promise<void>((resolve) => {
+      retractStarted = resolve;
+    });
+    fireEvent.click(screen.getByTestId("inbox-reedit-msg_race"));
+    await started;
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "新输入的草稿" } });
+    routes.inbox = [];
+    await act(async () => {
+      releaseRetract?.(
+        json({
+          actionId: String(postBodies[0].actionId),
+          state: "settled",
+          reasonCode: "inbox_cancelled",
+        })
+      );
+    });
+    const notice = await screen.findByTestId("native-reedit-notice");
+    expect(notice.textContent).toContain(
+      i18n.t("mobile.openCodeNative.outbox.reEditDraftConflict")
+    );
+    expect(screen.getByTestId("native-input")).toHaveValue("新输入的草稿");
+    expect(posts).toHaveLength(1);
+    expect(postHeaders[0].get("x-opencode-object-revision")).toBe("obj-rev-race");
   });
 
   it("输入框已有草稿且用户取消确认：零撤回、草稿不变", async () => {

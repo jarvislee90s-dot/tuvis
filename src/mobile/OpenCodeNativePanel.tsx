@@ -2193,31 +2193,61 @@ export default function OpenCodeNativePanel({
     | { kind: "storageUnavailable" }
     | { kind: "skipped" };
 
+  type FrozenInboxTarget = {
+    bindingToken: string;
+    capabilityRevision?: string;
+    objectRevision?: string;
+    windowIdentity?: string;
+    epoch: number;
+  };
+
   const performInboxRetract = useCallback(
-    async (itemId: string, objectRevision?: string | null): Promise<InboxRetractOutcome> => {
-      if (retractingRef.current || view === null || !retractAllowed || !writeGateOpen)
+    async (
+      itemId: string,
+      objectRevision?: string | null,
+      frozenTarget?: FrozenInboxTarget
+    ): Promise<InboxRetractOutcome> => {
+      if (retractingRef.current || !retractAllowed || !writeGateOpen) return { kind: "skipped" };
+      if (!frozenTarget && view === null) return { kind: "skipped" };
+      const actionBinding = frozenTarget ? frozenTarget.bindingToken : view!.bindingToken;
+      const actionWindowIdentity = frozenTarget ? frozenTarget.windowIdentity : windowIdentity;
+      const actionEpoch = frozenTarget ? frozenTarget.epoch : retractEpochRef.current;
+      if (
+        frozenTarget &&
+        (retractEpochRef.current !== actionEpoch ||
+          readBindingRef.current !== actionBinding ||
+          windowIdentity !== actionWindowIdentity)
+      ) {
         return { kind: "skipped" };
+      }
       if (
         readActionAnchors(sessionId).some(
           (anchor) =>
             anchor.kind === "retract" &&
             anchor.targetId === itemId &&
-            (retractAnchorBindingsRef.current.get(anchor.actionId) ?? view.bindingToken) ===
-              view.bindingToken
+            (retractAnchorBindingsRef.current.get(anchor.actionId) ?? actionBinding) ===
+              actionBinding
         )
       )
         return { kind: "skipped" };
       retractingRef.current = true;
       setRetractingId(itemId);
-      const actionBinding = view.bindingToken;
-      const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
-      const frozenObjectRevision = objectRevision ?? undefined;
-      const actionEpoch = retractEpochRef.current;
+      const frozenCapabilityRevision = frozenTarget
+        ? frozenTarget.capabilityRevision
+        : (view!.capabilityRevision ?? undefined);
+      const frozenObjectRevision = frozenTarget
+        ? frozenTarget.objectRevision
+        : (objectRevision ?? undefined);
       const actionId = newNativeActionId();
       retractAnchorBindingsRef.current.set(actionId, actionBinding);
       setRetractAnchorBindingsView(new Map(retractAnchorBindingsRef.current));
       if (
-        !addActionAnchor(sessionId, { actionId, kind: "retract", targetId: itemId, windowIdentity })
+        !addActionAnchor(sessionId, {
+          actionId,
+          kind: "retract",
+          targetId: itemId,
+          windowIdentity: actionWindowIdentity,
+        })
       ) {
         retractAnchorBindingsRef.current.delete(actionId);
         setRetractAnchorBindingsView(new Map(retractAnchorBindingsRef.current));
@@ -2238,7 +2268,7 @@ export default function OpenCodeNativePanel({
           },
           undefined,
           undefined,
-          windowIdentity,
+          actionWindowIdentity,
           frozenCapabilityRevision,
           frozenObjectRevision
         );
@@ -2259,7 +2289,7 @@ export default function OpenCodeNativePanel({
             sessionId,
             undefined,
             actionBinding,
-            windowIdentity
+            actionWindowIdentity
           );
           if (retractEpochRef.current === actionEpoch && readBindingRef.current === actionBinding) {
             const stillThere = fresh.inbox.some((item) => item.id === itemId);
@@ -2337,6 +2367,19 @@ export default function OpenCodeNativePanel({
    *  任何失败/未知/已被消费都**不覆盖草稿**、**不自动重发**。 */
   const handleInboxReEdit = useCallback(
     async (item: InboxView) => {
+      if (view === null || !retractAllowed || !writeGateOpen) return;
+      // 确认弹窗出现前冻结原项 ID、目标、正文、对象修订与草稿版本，禁止从刷新后的行补齐。
+      const frozenItemId = item.id;
+      const frozenText = item.text;
+      const frozenObjectRevision = item.objectRevision ?? null;
+      const frozenTarget: FrozenInboxTarget = {
+        bindingToken: view.bindingToken,
+        capabilityRevision: view.capabilityRevision ?? undefined,
+        objectRevision: frozenObjectRevision ?? undefined,
+        windowIdentity,
+        epoch: retractEpochRef.current,
+      };
+      const draftRevisionAtRequest = draftRevision.current;
       if (draft.trim() !== "") {
         const proceed = window.confirm(
           `${i18n.t("mobile.openCodeNative.outbox.reEditConfirmTitle")}\n${i18n.t(
@@ -2345,11 +2388,23 @@ export default function OpenCodeNativePanel({
         );
         if (!proceed) return;
       }
+      if (
+        retractEpochRef.current !== frozenTarget.epoch ||
+        readBindingRef.current !== frozenTarget.bindingToken ||
+        windowIdentity !== frozenTarget.windowIdentity
+      ) {
+        return;
+      }
       setReEditNotice(null);
-      const draftRevisionAtRequest = draftRevision.current;
-      const outcome = await performInboxRetract(item.id);
+      const outcome = await performInboxRetract(frozenItemId, frozenObjectRevision, frozenTarget);
       const finalOutcome =
         outcome.kind === "unconfirmed" ? await awaitRetractOutcome(outcome.actionId) : outcome;
+      if (
+        retractEpochRef.current !== frozenTarget.epoch ||
+        readBindingRef.current !== frozenTarget.bindingToken
+      ) {
+        return;
+      }
       switch (finalOutcome.kind) {
         case "cancelled":
           // 等待期间用户又改了输入框：绝不覆盖新输入（提示草稿冲突）。
@@ -2358,7 +2413,7 @@ export default function OpenCodeNativePanel({
             return;
           }
           draftRevision.current += 1;
-          setDraft(item.text);
+          setDraft(frozenText);
           nativeInputRef.current?.focus();
           return;
         case "delivered":
@@ -2373,7 +2428,7 @@ export default function OpenCodeNativePanel({
           setReEditNotice(i18n.t("mobile.openCodeNative.outbox.reEditRetractFailed"));
       }
     },
-    [awaitRetractOutcome, draft, performInboxRetract]
+    [awaitRetractOutcome, draft, performInboxRetract, retractAllowed, view, windowIdentity, writeGateOpen]
   );
 
   /** 本地待发项的「重新编辑」：面板做防覆盖确认并提出回填函数（子组件不直接改父状态）。
@@ -4418,6 +4473,7 @@ export default function OpenCodeNativePanel({
           sessionId={sessionId}
           windowIdentity={windowIdentity}
           capabilityRevision={view.capabilityRevision ?? undefined}
+          objectRevision={view.objectRevision ?? undefined}
           operationDecisions={view.operationDecisions}
           readBindingToken={readBinding}
           confirmUnknownAllowed={confirmUnknownAllowed}

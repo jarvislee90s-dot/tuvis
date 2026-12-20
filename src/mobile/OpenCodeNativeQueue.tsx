@@ -39,6 +39,8 @@ interface Props {
    *  两窗各有自己的待发队列与控制锚，切窗绝不串读/串控。缺省 = 旧单槽形态。 */
   windowIdentity?: string;
   capabilityRevision?: string;
+  /** 当前运行回合（busy turn）的对象修订号，用于中断类插队冻结校验。 */
+  objectRevision?: string;
   operationDecisions?: Record<string, OperationDecision>;
   onOutboxControlChange?: (ctrl: OutboxPauseControl | null) => void;
   /** 已由权威视图确认的写阻断码：B1 同实例归属门 + 归属未证呈现族（H05 起传导
@@ -249,6 +251,7 @@ export default function OpenCodeNativeQueue({
   refreshKey,
   windowIdentity,
   capabilityRevision,
+  objectRevision,
   operationDecisions,
   onOutboxControlChange,
   writeBlockedCode,
@@ -275,6 +278,15 @@ export default function OpenCodeNativeQueue({
   const [noticeKey, setNoticeKey] = useState<string | null>(null);
   const busyRef = useRef(false);
   const loadEpoch = useRef(0);
+  const latestContextRef = useRef({
+    sessionId,
+    windowIdentity,
+    bindingToken,
+    readBindingToken,
+    capabilityRevision,
+    objectRevision,
+    items: snapshot?.items ?? [],
+  });
   useLayoutEffect(() => {
     loadEpoch.current += 1;
     setSnapshot(null);
@@ -288,6 +300,17 @@ export default function OpenCodeNativeQueue({
       loadEpoch.current += 1;
     };
   }, [sessionId, readBindingToken, windowIdentity, syncControlAnchors]);
+  useLayoutEffect(() => {
+    latestContextRef.current = {
+      sessionId,
+      windowIdentity,
+      bindingToken,
+      readBindingToken,
+      capabilityRevision,
+      objectRevision,
+      items: snapshot?.items ?? [],
+    };
+  });
   const load = useCallback(
     async (signal?: AbortSignal) => {
       if (!readBindingToken) return;
@@ -365,6 +388,7 @@ export default function OpenCodeNativeQueue({
       operation: NativeOperation,
       onAccepted?: (action: ActionView) => void,
       frozenCapabilityRevision?: string,
+      frozenObjectRevision?: string,
       frozenRowRevision?: string
     ): Promise<boolean> => {
       // 暂停/撤回只操作兔维斯尚未派发的本地项，不需要服务归属；重绑/恢复派发仍受门。
@@ -415,7 +439,7 @@ export default function OpenCodeNativeQueue({
           undefined,
           windowIdentity,
           frozenCapabilityRevision,
-          undefined,
+          frozenObjectRevision,
           frozenRowRevision
         );
         settle(action, actionId, epoch);
@@ -728,24 +752,57 @@ export default function OpenCodeNativeQueue({
                         disabled={prioritizeState !== "enabled"}
                         onClick={() => {
                           if (prioritizeState !== "enabled") return;
+                          const frozenEpoch = loadEpoch.current;
+                          const frozenSessionId = sessionId;
+                          const frozenWindowIdentity = windowIdentity;
+                          const frozenBindingToken = bindingToken;
                           const frozenCapRev = capabilityRevision;
+                          const frozenObjRev = objectRevision;
                           const frozenRowRev = item.rowRevision ?? undefined;
+                          const frozenActionId = item.actionId;
+                          // 缺必要依据不能发请求（后端仍独立拒绝）。
+                          if (!frozenCapRev || !frozenObjRev || !frozenRowRev) return;
                           if (
-                            window.confirm(
+                            !window.confirm(
                               i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
                                 summary: item.textSummary,
                               })
                             )
-                          )
-                            void execute(
-                              {
-                                kind: "prioritize_outbox",
-                                targetActionId: item.actionId,
-                              },
-                              undefined,
-                              frozenCapRev,
-                              frozenRowRev
-                            );
+                          ) {
+                            return;
+                          }
+                          // 确认弹窗期间若切窗、切绑定、原行更新或切回合：取消操作，不改投新对象。
+                          const latest = latestContextRef.current;
+                          if (
+                            loadEpoch.current !== frozenEpoch ||
+                            latest.sessionId !== frozenSessionId ||
+                            latest.windowIdentity !== frozenWindowIdentity ||
+                            latest.bindingToken !== frozenBindingToken ||
+                            latest.capabilityRevision !== frozenCapRev ||
+                            latest.objectRevision !== frozenObjRev
+                          ) {
+                            return;
+                          }
+                          const latestItem = latest.items.find(
+                            (entry) => entry.actionId === frozenActionId
+                          );
+                          if (
+                            !latestItem ||
+                            latestItem.state !== "queued" ||
+                            (latestItem.rowRevision ?? undefined) !== frozenRowRev
+                          ) {
+                            return;
+                          }
+                          void execute(
+                            {
+                              kind: "prioritize_outbox",
+                              targetActionId: frozenActionId,
+                            },
+                            undefined,
+                            frozenCapRev,
+                            frozenObjRev,
+                            frozenRowRev
+                          );
                         }}
                         className="shrink-0 underline disabled:opacity-50"
                       >
@@ -764,16 +821,22 @@ export default function OpenCodeNativeQueue({
                         data-testid={`outbox-reedit-${item.actionId}`}
                         disabled={disabledLocal}
                         onClick={() => {
+                          const frozenEpoch = loadEpoch.current;
+                          const frozenActionId = item.actionId;
+                          const frozenCapRev = capabilityRevision;
+                          const frozenRowRev = item.rowRevision ?? undefined;
                           const commit = onEditDraft(reEditText);
                           if (commit === null) return;
+                          if (loadEpoch.current !== frozenEpoch) return;
                           void execute(
                             {
                               kind: "retract_outbox",
-                              targetActionId: item.actionId,
+                              targetActionId: frozenActionId,
                             },
                             undefined,
-                            capabilityRevision,
-                            item.rowRevision ?? undefined
+                            frozenCapRev,
+                            undefined,
+                            frozenRowRev
                           ).then((accepted) => {
                             // 撤回确定已受理才回填；未确认/被拒不回填（原项保留）。
                             if (accepted) commit();
@@ -793,6 +856,7 @@ export default function OpenCodeNativeQueue({
                         { kind: "retract_outbox", targetActionId: item.actionId },
                         undefined,
                         capabilityRevision,
+                        undefined,
                         item.rowRevision ?? undefined
                       )
                     }
@@ -814,21 +878,39 @@ export default function OpenCodeNativeQueue({
                         disabled={rebindState !== "enabled"}
                         onClick={() => {
                           if (rebindState !== "enabled") return;
+                          const frozenEpoch = loadEpoch.current;
+                          const frozenSessionId = sessionId;
+                          const frozenWindowIdentity = windowIdentity;
+                          const frozenBindingToken = bindingToken;
                           const frozenCapRev = capabilityRevision;
                           const frozenRowRev = item.rowRevision ?? undefined;
+                          const frozenActionId = item.actionId;
                           if (
-                            window.confirm(
+                            !window.confirm(
                               i18n.t("mobile.openCodeNative.outbox.confirmRebind", {
                                 summary: item.textSummary,
                               })
                             )
-                          )
-                            void execute(
-                              { kind: "rebind_outbox", targetActionId: item.actionId },
-                              undefined,
-                              frozenCapRev,
-                              frozenRowRev
-                            );
+                          ) {
+                            return;
+                          }
+                          const latest = latestContextRef.current;
+                          if (
+                            loadEpoch.current !== frozenEpoch ||
+                            latest.sessionId !== frozenSessionId ||
+                            latest.windowIdentity !== frozenWindowIdentity ||
+                            latest.bindingToken !== frozenBindingToken ||
+                            latest.capabilityRevision !== frozenCapRev
+                          ) {
+                            return;
+                          }
+                          void execute(
+                            { kind: "rebind_outbox", targetActionId: frozenActionId },
+                            undefined,
+                            frozenCapRev,
+                            undefined,
+                            frozenRowRev
+                          );
                         }}
                         className="shrink-0 underline disabled:opacity-50"
                       >
