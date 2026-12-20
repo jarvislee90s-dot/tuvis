@@ -837,12 +837,34 @@ export default function OpenCodeNativeQueue({
                         disabled={disabledLocal}
                         onClick={() => {
                           const frozenEpoch = loadEpoch.current;
+                          const frozenSessionId = sessionId;
+                          const frozenWindowIdentity = windowIdentity;
+                          const frozenBindingToken = bindingToken;
                           const frozenActionId = item.actionId;
                           const frozenCapRev = capabilityRevision;
                           const frozenRowRev = item.rowRevision ?? undefined;
                           const commit = onEditDraft(reEditText);
                           if (commit === null) return;
-                          if (loadEpoch.current !== frozenEpoch) return;
+                          const latest = latestContextRef.current;
+                          if (
+                            loadEpoch.current !== frozenEpoch ||
+                            latest.sessionId !== frozenSessionId ||
+                            latest.windowIdentity !== frozenWindowIdentity ||
+                            latest.bindingToken !== frozenBindingToken ||
+                            latest.capabilityRevision !== frozenCapRev
+                          ) {
+                            return;
+                          }
+                          const latestItem = latest.items.find(
+                            (entry) => entry.actionId === frozenActionId
+                          );
+                          if (
+                            !latestItem ||
+                            latestItem.state !== "queued" ||
+                            (latestItem.rowRevision ?? undefined) !== frozenRowRev
+                          ) {
+                            return;
+                          }
                           void execute(
                             {
                               kind: "retract_outbox",
@@ -916,6 +938,16 @@ export default function OpenCodeNativeQueue({
                             latest.windowIdentity !== frozenWindowIdentity ||
                             latest.bindingToken !== frozenBindingToken ||
                             latest.capabilityRevision !== frozenCapRev
+                          ) {
+                            return;
+                          }
+                          const latestItem = latest.items.find(
+                            (entry) => entry.actionId === frozenActionId
+                          );
+                          if (
+                            !latestItem ||
+                            latestItem.state !== "queued" ||
+                            (latestItem.rowRevision ?? undefined) !== frozenRowRev
                           ) {
                             return;
                           }

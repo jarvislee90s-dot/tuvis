@@ -686,11 +686,13 @@ export default function OpenCodeNativePanel({
   const readBindingRef = useRef(readBinding);
   const readRouteVersion = view?.sessionId === sessionId ? view.routeVersion : undefined;
   const sessionIdRef = useRef(sessionId);
+  const windowIdentityRef = useRef(windowIdentity);
   // 影子 ref 一律在提交后同步（react-hooks/refs：渲染期禁写 ref）；消费方全部位于
   // effect / 事件回调（提交后时点），同步时点后移不改变其读取语义。
   useEffect(() => {
     readBindingRef.current = readBinding;
     sessionIdRef.current = sessionId;
+    windowIdentityRef.current = windowIdentity;
   });
   /** 退回旧输入区只报一次：认领被拒（`route:"legacy"`）或不可恢复错误。 */
   const declinedRef = useRef(false);
@@ -931,6 +933,7 @@ export default function OpenCodeNativePanel({
     sessionId,
     binding: null as string | null,
     version: readRouteVersion,
+    windowIdentity,
   });
   /** 同一会话挂载后的**首次** null→已归属绑定的采纳（最多一次）。绑定落地前已
    *  发起的只读核对允许跨这唯一一次代际变化落地；真实换绑（A→B、A→B→A——即使
@@ -952,6 +955,10 @@ export default function OpenCodeNativePanel({
   useLayoutEffect(() => {
     const previous = resultBindingRef.current;
     const bindingChanged = previous.sessionId !== sessionId || previous.binding !== readBinding;
+    const windowChanged = previous.windowIdentity !== windowIdentity;
+    if (windowChanged && !bindingChanged && previous.version === readRouteVersion) {
+      retractEpochRef.current += 1;
+    }
     if (bindingChanged || previous.version !== readRouteVersion) {
       sendBindingEpochRef.current += 1;
       stopActionEpochRef.current += 1;
@@ -1051,8 +1058,13 @@ export default function OpenCodeNativePanel({
       setDeciding({});
       setDecisionVerifying(null);
     }
-    resultBindingRef.current = { sessionId, binding: readBinding, version: readRouteVersion };
-  }, [sessionId, readBinding, readRouteVersion]);
+    resultBindingRef.current = {
+      sessionId,
+      binding: readBinding,
+      version: readRouteVersion,
+      windowIdentity,
+    };
+  }, [sessionId, readBinding, readRouteVersion, windowIdentity]);
 
   useEffect(
     () => () => {
@@ -1088,6 +1100,7 @@ export default function OpenCodeNativePanel({
     retractAnchorBindingsRef.current.clear();
     setRetractAnchorBindingsView(new Map());
     sendEpochRef.current += 1; // 旧会话的在途回执作废
+    retractEpochRef.current += 1;
     // m-1：三个在途闸与对应展示态一起复位（只复位 sending 会在换会话后把
     // 「核对中…/撤回中…」永久挂在界面上，并且 ref 仍为 true 会挡住新会话的核对）
     sendingRef.current = false;
@@ -2216,7 +2229,7 @@ export default function OpenCodeNativePanel({
         frozenTarget &&
         (retractEpochRef.current !== actionEpoch ||
           readBindingRef.current !== actionBinding ||
-          windowIdentity !== actionWindowIdentity)
+          windowIdentityRef.current !== actionWindowIdentity)
       ) {
         return { kind: "skipped" };
       }
@@ -2284,14 +2297,22 @@ export default function OpenCodeNativePanel({
         }
       }
       try {
-        if (retractEpochRef.current === actionEpoch && readBindingRef.current === actionBinding) {
+        if (
+          retractEpochRef.current === actionEpoch &&
+          readBindingRef.current === actionBinding &&
+          windowIdentityRef.current === actionWindowIdentity
+        ) {
           const fresh = await fetchOpenCodeView(
             sessionId,
             undefined,
             actionBinding,
             actionWindowIdentity
           );
-          if (retractEpochRef.current === actionEpoch && readBindingRef.current === actionBinding) {
+          if (
+            retractEpochRef.current === actionEpoch &&
+            readBindingRef.current === actionBinding &&
+            windowIdentityRef.current === actionWindowIdentity
+          ) {
             const stillThere = fresh.inbox.some((item) => item.id === itemId);
             if (stillThere) {
               setRetractNotes((prev) => ({ ...prev, [itemId]: "stillThere" }));
@@ -2341,14 +2362,17 @@ export default function OpenCodeNativePanel({
 
   /** 有界核对：撤回回执未知时最多再读 3 次（每次间隔 400ms），只读，不重发。 */
   const awaitRetractOutcome = useCallback(
-    async (actionId: string | null): Promise<InboxRetractOutcome> => {
+    async (actionId: string | null, isStale?: () => boolean): Promise<InboxRetractOutcome> => {
       if (actionId === null) return { kind: "unconfirmed", actionId: null };
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (isStale?.()) return { kind: "skipped" };
         await new Promise((resolve) => setTimeout(resolve, 400));
+        if (isStale?.()) return { kind: "skipped" };
         try {
           // 只读 verify（幂等）：撤回事件是异步到达的，普通 GET 不会触发后端
           // 证据收敛；这里必须走核对端点才能把迟到的 inbox_cancelled 收敛为 settled。
           const action = await verifyOpenCodeActionWithTimeout(actionId);
+          if (isStale?.()) return { kind: "skipped" };
           if (action.state === "settled" && action.reasonCode === "inbox_cancelled")
             return { kind: "cancelled" };
           if (action.state === "settled" && action.reasonCode === "delivered_before_retract")
@@ -2358,7 +2382,7 @@ export default function OpenCodeNativePanel({
           // 单次读失败不构成结论：继续有界重试，耗尽后如实按未确认处理。
         }
       }
-      return { kind: "unconfirmed", actionId };
+      return isStale?.() ? { kind: "skipped" } : { kind: "unconfirmed", actionId };
     },
     []
   );
@@ -2388,21 +2412,20 @@ export default function OpenCodeNativePanel({
         );
         if (!proceed) return;
       }
-      if (
+      const isStale = () =>
         retractEpochRef.current !== frozenTarget.epoch ||
         readBindingRef.current !== frozenTarget.bindingToken ||
-        windowIdentity !== frozenTarget.windowIdentity
-      ) {
+        windowIdentityRef.current !== frozenTarget.windowIdentity;
+      if (isStale()) {
         return;
       }
       setReEditNotice(null);
       const outcome = await performInboxRetract(frozenItemId, frozenObjectRevision, frozenTarget);
       const finalOutcome =
-        outcome.kind === "unconfirmed" ? await awaitRetractOutcome(outcome.actionId) : outcome;
-      if (
-        retractEpochRef.current !== frozenTarget.epoch ||
-        readBindingRef.current !== frozenTarget.bindingToken
-      ) {
+        outcome.kind === "unconfirmed"
+          ? await awaitRetractOutcome(outcome.actionId, isStale)
+          : outcome;
+      if (isStale()) {
         return;
       }
       switch (finalOutcome.kind) {

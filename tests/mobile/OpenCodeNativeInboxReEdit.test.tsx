@@ -265,6 +265,29 @@ describe("inbox 重新编辑", () => {
     expect(screen.getByTestId("native-input")).toHaveValue("已有草稿");
   });
 
+  it("确认弹窗期间 windowIdentity 变化：中止撤回、零请求且不回填草稿", async () => {
+    routes.inbox = [{ id: "msg_win_switch", text: "窗口A的正文", delivery: "queue" }];
+    installServer();
+    const { rerender } = render(
+      <OpenCodeNativePanel sessionId={session} windowIdentity="win-a" />
+    );
+    const toggle = await screen.findByTestId("native-inbox-toggle");
+    if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+    await screen.findAllByTestId("native-inbox-item");
+
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "窗口A草稿" } });
+    vi.mocked(window.confirm).mockImplementation(() => {
+      rerender(<OpenCodeNativePanel sessionId={session} windowIdentity="win-b" />);
+      return true;
+    });
+    fireEvent.click(screen.getByTestId("inbox-reedit-msg_win_switch"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(posts).toHaveLength(0);
+    expect(screen.getByTestId("native-input")).toHaveValue("");
+  });
+
   it("撤回后读回 delivered_before_retract：不回填，如实提示已被消费", async () => {
     await renderInbox({ id: "msg_gone", text: "已被投递的正文", delivery: "queue" });
     routes.retract = {
