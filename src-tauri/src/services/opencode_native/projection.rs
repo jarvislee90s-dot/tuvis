@@ -7767,6 +7767,7 @@ impl HubInner {
             for operation in [
                 NativeOperationId::Send,
                 NativeOperationId::Retract,
+                NativeOperationId::PromoteInbox,
                 NativeOperationId::PermissionOnce,
                 NativeOperationId::PermissionReject,
                 NativeOperationId::PermissionAlways,
@@ -8980,10 +8981,12 @@ fn build_operation_decisions(
                     match cap.reason_code.as_deref() {
                         Some(
                             codes::OC_CONTRACT_MISSING
+                            | codes::OC_CONTRACT_ID_UNSUPPORTED
                             | codes::OC_COMMAND_UNSUPPORTED
                             | codes::OC_FORM_UNSUPPORTED
                             | codes::OC_ANSWER_UNSUPPORTED,
                         ) => Compatibility::Unsupported,
+                        None => Compatibility::Unknown,
                         _ => Compatibility::Supported,
                     }
                 };
@@ -9000,6 +9003,17 @@ fn build_operation_decisions(
             },
         };
         decisions.insert(id.as_str().to_owned(), decision);
+    }
+
+    // 纵深防御：授权规则回读未知时，不放行 permission_always。
+    if !snapshot.permission_rules_known {
+        if let Some(decision) = decisions.get_mut(NativeOperationId::PermissionAlways.as_str()) {
+            if decision.allowed {
+                decision.allowed = false;
+                decision.compatibility = Compatibility::Unknown;
+                decision.reason_code = Some(codes::OC_CONTRACT_MISSING.to_owned());
+            }
+        }
     }
 
     let send_decision = decisions.get(NativeOperationId::Send.as_str()).cloned();
@@ -9056,17 +9070,28 @@ fn build_operation_decisions(
     } else {
         #[cfg(windows)]
         {
-            if snapshot
-                .local_queue_admission
-                .is_some_and(|local| local.steer_admitted)
-            {
-                (true, None, Compatibility::Supported)
-            } else {
-                (
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.steer_admitted => {
+                        (true, None, Compatibility::Supported)
+                    }
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
                     false,
-                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                    Compatibility::Supported,
-                )
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
             }
         }
         #[cfg(not(windows))]
@@ -9111,17 +9136,28 @@ fn build_operation_decisions(
     } else {
         #[cfg(windows)]
         {
-            if snapshot
-                .local_queue_admission
-                .is_some_and(|local| local.prioritize_admitted)
-            {
-                (true, None, Compatibility::Supported)
-            } else {
-                (
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.prioritize_admitted => {
+                        (true, None, Compatibility::Supported)
+                    }
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
                     false,
-                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                    Compatibility::Supported,
-                )
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
             }
         }
         #[cfg(not(windows))]
@@ -9166,17 +9202,28 @@ fn build_operation_decisions(
     } else {
         #[cfg(windows)]
         {
-            if snapshot
-                .local_queue_admission
-                .is_some_and(|local| local.rebind_admitted)
-            {
-                (true, None, Compatibility::Supported)
-            } else {
-                (
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.rebind_admitted => {
+                        (true, None, Compatibility::Supported)
+                    }
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
                     false,
-                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                    Compatibility::Supported,
-                )
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
             }
         }
         #[cfg(not(windows))]
@@ -17001,5 +17048,211 @@ mod tests {
             assert!(decisions["prioritize_outbox"].allowed);
             assert!(decisions["rebind_outbox"].allowed);
         }
+    }
+
+    #[test]
+    fn rework_operation_decisions_fail_closed_gating() {
+        use super::super::types::{Compatibility, OperationAvailability};
+        let make_snapshot = |capabilities: Capabilities,
+                             permission_rules_known: bool,
+                             local_queue: Option<(bool, bool, bool)>| {
+            let target = NativeTarget {
+                runtime: RuntimeKey {
+                    service_id: "svc-rework-fc".to_owned(),
+                    pid: 43,
+                    started_at_ms: 1001,
+                },
+                session_id: "ses-rework-fc".to_owned(),
+                directory: std::path::PathBuf::from("/tmp/rework-fc"),
+            };
+            let descriptor = ServiceDescriptor {
+                runtime: target.runtime.clone(),
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4097").unwrap(),
+                password: "pw".to_owned(),
+                version: "2.6.4".to_owned(),
+                explicit: false,
+            };
+            let client = Arc::new(NativeClient::new(descriptor).unwrap());
+            let mut session = super::super::actions::session_card("ses-rework-fc", "/tmp/rework-fc");
+            session.status = crate::session::SessionStatus::Idle;
+            Snapshot {
+                source_client: client,
+                #[cfg(windows)]
+                native_title: None,
+                #[cfg(windows)]
+                native_updated_at_ms: None,
+                message_ids: BTreeMap::new(),
+                tool_call_ids: BTreeMap::new(),
+                question_answers: BTreeMap::new(),
+                session,
+                target,
+                capabilities,
+                contract_attachments: true,
+                contract_steer: true,
+                #[cfg(windows)]
+                local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
+                    steer_admitted: s,
+                    prioritize_admitted: p,
+                    rebind_admitted: r,
+                }),
+                messages: Vec::new(),
+                files: BTreeMap::new(),
+                complete: true,
+                partial_reason: None,
+                pending: Vec::new(),
+                pending_unavailable: None,
+                forms_unavailable: None,
+                permissions_unavailable: None,
+                messages_unavailable: None,
+                inbox_unavailable: None,
+                agents_unavailable: None,
+                inbox: Vec::new(),
+                runtime_state: "idle".to_owned(),
+                service_url: "http://127.0.0.1:4097".to_owned(),
+                permission_rules: Vec::new(),
+                permission_rules_known,
+                model: None,
+                binding_token: "tok-fc".to_owned(),
+            }
+        };
+
+        // 1. OC_CONTRACT_ID_UNSUPPORTED -> Compatibility::Unsupported
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: false,
+                evidence: "contract".to_owned(),
+                reason_code: Some(codes::OC_CONTRACT_ID_UNSUPPORTED.to_owned()),
+            },
+        );
+        let snap = make_snapshot(caps, true, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Unsupported);
+        assert!(!decisions["send"].allowed);
+        assert_eq!(
+            decisions["send"].reason_code.as_deref(),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+
+        // 2. allowed: false, reason_code: None -> Compatibility::Unknown
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: false,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = make_snapshot(caps, true, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Unknown);
+        assert!(!decisions["send"].allowed);
+        assert_eq!(decisions["send"].reason_code, None);
+
+        // 3. binding_required == true zeroes PromoteInbox
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        caps.insert(
+            NativeOperationId::PromoteInbox,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = Arc::new(make_snapshot(caps, true, Some((true, true, true))));
+        let mut entry = Entry::new();
+        let view = HubInner::publish_entry(&mut entry, snap, true, true, false);
+        assert!(!view.operation_decisions["promote_inbox"].allowed);
+        assert_eq!(
+            view.operation_decisions["promote_inbox"].reason_code.as_deref(),
+            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)
+        );
+
+        // 4. Windows steer / prioritize_outbox / rebind_outbox fail-closed checks
+        #[cfg(windows)]
+        {
+            // local_queue_admission == None -> Unknown + disallowed
+            let mut caps = Capabilities::new();
+            caps.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: true,
+                    evidence: "contract".to_owned(),
+                    reason_code: None,
+                },
+            );
+            let snap = make_snapshot(caps, true, None);
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert_eq!(
+                    decisions[key].compatibility,
+                    Compatibility::Unknown,
+                    "{key} 在 local_queue_admission 为 None 时应为 Unknown"
+                );
+                assert!(!decisions[key].allowed, "{key} 不得放行");
+            }
+
+            // send capability missing (treated as Unknown) -> Unknown + disallowed
+            let empty_caps = Capabilities::new();
+            let snap = make_snapshot(empty_caps, true, Some((true, true, true)));
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert_eq!(
+                    decisions[key].compatibility,
+                    Compatibility::Unknown,
+                    "{key} 在 send 缺失时应为 Unknown"
+                );
+                assert!(!decisions[key].allowed, "{key} 在 send 缺失时不得放行");
+            }
+
+            // send.allowed == false (ownership unverified) -> disallowed + propagates reason_code
+            let mut caps = Capabilities::new();
+            caps.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: false,
+                    evidence: "binding".to_owned(),
+                    reason_code: Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                },
+            );
+            let snap = make_snapshot(caps, true, Some((true, true, true)));
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert!(!decisions[key].allowed, "{key} 在 send 禁用时不得放行");
+                assert_eq!(
+                    decisions[key].reason_code.as_deref(),
+                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED),
+                    "{key} 应传播 send 的 reason_code"
+                );
+            }
+        }
+
+        // 5. permission_always disallowed when permission_rules_known == false
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::PermissionAlways,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = make_snapshot(caps, false, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert!(!decisions["permission_always"].allowed);
+        assert_eq!(
+            decisions["permission_always"].compatibility,
+            Compatibility::Unknown
+        );
     }
 }
