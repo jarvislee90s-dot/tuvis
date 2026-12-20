@@ -4504,6 +4504,23 @@
           "unknown": "未知",
           "yes": "是",
           "no": "否"
+        },
+        "macAdmissionEvidence": {
+          "title": "macOS 归属与桥证据（只读）",
+          "notAuthorization": "以下是只读取证摘要，不含凭据、私有地址或 PID；不是写授权。",
+          "observer": "观察器：{{state}}",
+          "h02Required": "需要 H02 原窗实时确认",
+          "h02NotApplicable": "不适用 H02 原窗确认",
+          "verification": "归属核验：{{state}}",
+          "buildUnverified": "此构建的窗口归属尚未验证（无需反复重绑；等待工程侧登记）",
+          "liveWindowFailed": "原窗实时确认失败",
+          "bridge": "Unix 服务桥：{{state}}",
+          "bridgeOnlyUnavailable": "仅服务桥不可用（其他前提健康时不整表锁写）",
+          "bridgeAvailable": "可用",
+          "bridgeUnavailable": "不可用",
+          "stateVerified": "已验证",
+          "statePending": "待确认",
+          "stateUnknown": "未知"
         }
       },
       "runtime": "原生运行状态：{{state}}",

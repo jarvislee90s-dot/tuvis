@@ -159,6 +159,7 @@ export default function useOpenCodeNative(
       fetchOpenCodeView(sid, ctrl.signal, bindingRef.current, windowRef.current)
         .then((next) => {
           if (generation !== generationRef.current || inflightRef.current !== ctrl) return; // 旧代际：不落地
+          if (next.sessionId !== sid) return; // 错会话响应：不落地
           // 已收到权威响应（含随后才发现的绑定/版本不符）：静默读忙重试到此为止。
           clearReadBusyRetry();
           if (
@@ -364,6 +365,7 @@ export default function useOpenCodeNative(
           windowRef.current
         );
         if (generation !== generationRef.current || inflightRef.current !== ctrl) return false;
+        if (next.sessionId !== sessionRef.current) return false;
         if (
           next.bindingToken !== bindingToken ||
           (routeVersion !== undefined && next.routeVersion !== routeVersion)

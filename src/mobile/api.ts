@@ -2,6 +2,7 @@
 import i18n from "@/i18n";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
 import { MAX_ATTACHMENT_BYTES } from "./attachments";
+import { revisionHeaders } from "./opencodeOperationState";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
 import type { ActionReceipt } from "./codexIpcApi";
 // A5：ZCode 官方远控链接的 wire DTO 与桌面端**同一个形状**（type-only import：
@@ -1769,7 +1770,12 @@ export async function uploadAttachment(
     onProgress?: (loaded: number, total: number) => void;
     identity: SessionTargetIdentity;
     context?:
-      | { route: "opencode_native"; bindingToken: string; windowIdentity?: string }
+      | {
+          route: "opencode_native";
+          bindingToken: string;
+          windowIdentity?: string;
+          capabilityRevision?: string;
+        }
       | { route: "legacy" }
       | { instanceId: string; route?: never };
   }
@@ -1801,8 +1807,12 @@ export async function uploadAttachment(
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/m/api/v1/session-attachment?${q}`);
     xhr.setRequestHeader("content-type", "application/octet-stream");
-    if (context?.route === "opencode_native")
+    if (context?.route === "opencode_native") {
       xhr.setRequestHeader("x-opencode-expected-binding", context.bindingToken);
+      for (const [key, value] of Object.entries(revisionHeaders(context.capabilityRevision))) {
+        xhr.setRequestHeader(key, value);
+      }
+    }
     const onAbort = () => xhr.abort(); // 既有取消语义：上传中移除 chip = 中断上传
     signal?.addEventListener("abort", onAbort, { once: true });
     // 只限制无进展时间，慢速上传可以持续续期。字节传完不代表电脑已落盘。

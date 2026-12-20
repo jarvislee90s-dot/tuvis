@@ -92,6 +92,27 @@ beforeEach(() => {
             permission_once: capability(!rejected),
             permission_reject: capability(!rejected),
           },
+          operationDecisions: {
+            send: {
+              compatibility: "supported",
+              allowed: !rejected && mode !== "send-not-admitted" && mode !== "send-no-evidence",
+              reasonCode:
+                rejected || mode === "send-not-admitted" || mode === "send-no-evidence"
+                  ? ownership
+                  : null,
+            },
+            answer_group: {
+              compatibility: "supported",
+              allowed: !rejected && mode !== "unsupported" && mode !== "legacy-partial",
+              reasonCode: rejected
+                ? ownership
+                : mode === "unsupported" || mode === "legacy-partial"
+                  ? "OC_CAPABILITY_MISSING"
+                  : null,
+            },
+            permission_once: { compatibility: "supported", allowed: !rejected, reasonCode: null },
+            permission_reject: { compatibility: "supported", allowed: !rejected, reasonCode: null },
+          },
           messages: [],
           inbox: [],
           runtimeState: "ready",

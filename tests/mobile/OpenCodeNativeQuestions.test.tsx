@@ -82,19 +82,40 @@ function formFixture(over: Partial<PendingForm> = {}): PendingForm {
   };
 }
 
+function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
+  return Object.fromEntries(
+    Object.entries(capabilities).flatMap(([key, value]) =>
+      value
+        ? [
+            [
+              key,
+              {
+                compatibility: "supported" as const,
+                allowed: value.allowed,
+                reasonCode: value.reasonCode ?? null,
+              },
+            ],
+          ]
+        : []
+    )
+  );
+}
+
 /** 权威视图夹具（与 Rust `PublicNativeView` 的 serde 形状对应）。 */
 function nativeView(over: Partial<PublicNativeView> = {}): PublicNativeView {
+  const capabilities = over.capabilities ?? {
+    answer_group: { allowed: true, evidence: "contract: form reply", reasonCode: null },
+    permission_once: { allowed: true, evidence: "contract: once", reasonCode: null },
+    permission_reject: { allowed: true, evidence: "contract: reject", reasonCode: null },
+  };
   return {
     sessionId: "sess-1",
     bindingToken: "bind_1",
     routeVersion: 1,
     revision: 1,
     complete: true,
-    capabilities: {
-      answer_group: { allowed: true, evidence: "contract: form reply", reasonCode: null },
-      permission_once: { allowed: true, evidence: "contract: once", reasonCode: null },
-      permission_reject: { allowed: true, evidence: "contract: reject", reasonCode: null },
-    },
+    capabilities,
+    operationDecisions: over.operationDecisions ?? decisionsFromCapabilities(capabilities),
     messages: [],
     pending: [],
     inbox: [],
@@ -264,7 +285,9 @@ async function finishAction(body: unknown) {
 }
 
 function actionPosts() {
-  return posts.filter((p) => p.url.endsWith("/opencode/actions"));
+  return posts.filter((p) =>
+    new URL(p.url, "http://localhost").pathname.endsWith("/opencode/actions")
+  );
 }
 
 /** 当前题目里某个选项按钮（按原生 value 定位，不按展示 label）。 */
@@ -1130,6 +1153,10 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
       allowed: true,
       evidence: "contract: always",
       reasonCode: null,
+    };
+    view.operationDecisions = {
+      ...view.operationDecisions,
+      permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
     };
     await renderPanel(view);
 

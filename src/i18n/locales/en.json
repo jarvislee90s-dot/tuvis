@@ -4504,6 +4504,23 @@
           "unknown": "unknown",
           "yes": "yes",
           "no": "no"
+        },
+        "macAdmissionEvidence": {
+          "title": "macOS attribution & bridge evidence (read-only)",
+          "notAuthorization": "Read-only evidence summary without credentials, private URLs, or PIDs. Not write authorization.",
+          "observer": "Observer: {{state}}",
+          "h02Required": "H02 live window confirmation required",
+          "h02NotApplicable": "H02 live window confirmation not applicable",
+          "verification": "Attribution check: {{state}}",
+          "buildUnverified": "Window attribution for this build is not yet verified (do not keep rebinding; awaiting engineering registration)",
+          "liveWindowFailed": "Live window confirmation failed",
+          "bridge": "Unix service bridge: {{state}}",
+          "bridgeOnlyUnavailable": "Only the service bridge is unavailable (does not block all writes when other preconditions are healthy)",
+          "bridgeAvailable": "available",
+          "bridgeUnavailable": "unavailable",
+          "stateVerified": "verified",
+          "statePending": "pending",
+          "stateUnknown": "unknown"
         }
       },
       "runtime": "Native runtime: {{state}}",

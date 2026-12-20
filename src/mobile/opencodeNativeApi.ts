@@ -18,6 +18,9 @@
 // `verifyOpenCodeAction` 是**只读核对**，本模块不提供任何「已发出但结果不明 ⇒ 重发」的入口。
 import { ApiError } from "./api";
 import type { SessionMessage } from "./api";
+import { revisionHeaders, type OperationDecision } from "./opencodeOperationState";
+
+export type { OperationDecision };
 
 /** 原生通道单文件预算（5 MiB）：与后端 `MAX_ATTACHMENT_FILE_BYTES` 同值。
  *  Mac OpenCode 2.0.22 接受 5 MiB，8–20 MiB 会被上游 `Prompt.Base64` 拒绝（500）；
@@ -108,6 +111,8 @@ export interface InboxView {
   /** 后端给出的可区分状态词：`waiting` = 等当前回合结束；`steering` = 正在打断并交付。
    *  两者都表示**已交给 OpenCode**，不是「还在本地待发」。 */
   state?: "waiting" | "steering";
+  /** 原生 inbox 项的不透明对象修订号（绑定条目 ID、原文、投递态与当前观察回合）。 */
+  objectRevision?: string | null;
 }
 
 /** 单条原生消息里的一个附件（R5c；与 Rust `NativeFileView` 逐字段镜像）。
@@ -158,6 +163,15 @@ export interface WindowsAdmissionEvidence {
   ownership?: string;
   /** 只是本代队列消费者状态，不能授权。 */
   generationReady?: boolean;
+}
+
+/** `/view` 的 macOS 归属取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。 */
+export interface MacosAdmissionEvidence {
+  observerState: string;
+  h02Applicable: boolean;
+  verificationState: string;
+  bridgeState: string;
+  reasonCode?: string | null;
 }
 
 /** `GET /opencode/view` 的权威只读投影（`NativeRouteView` = 本视图 flatten + 路由字段）。
@@ -214,6 +228,15 @@ export interface PublicNativeView {
   pendingUnavailable?: string | null;
   formsUnavailable?: string | null;
   permissionsUnavailable?: string | null;
+  messagesUnavailable?: string | null;
+  inboxUnavailable?: string | null;
+  agentsUnavailable?: string | null;
+  /** 逐操作统一视图决策（缺席 = 未确认/未知，不得从旧字段推断 supported）。 */
+  operationDecisions?: Record<string, OperationDecision>;
+  /** 动作账本与视图修订号（T4 A04）。 */
+  capabilityRevision?: string | null;
+  /** 当前运行回合（busy turn）的不透明对象修订号。 */
+  objectRevision?: string | null;
   inbox: InboxView[];
   runtimeState: string;
   /** Session.Info.permissions 原始规则；不是合并后的最终有效权限。 */
@@ -231,6 +254,8 @@ export interface PublicNativeView {
   /** Windows 只读取证摘要（脱敏；非 Windows 或取证失败时缺省）。
    *  只读展示，**不是**写授权；见 {@link WindowsAdmissionEvidence}。 */
   windowsAdmissionEvidence?: WindowsAdmissionEvidence | null;
+  /** macOS 只读取证摘要（脱敏；非 macOS 或取证失败时缺省）。 */
+  macosAdmissionEvidence?: MacosAdmissionEvidence | null;
 }
 
 /** 原生权限规则（只读展示；不推断继承/合并）。 */
@@ -555,7 +580,10 @@ export async function submitOpenCodeAction(
     ? OPENCODE_STOP_SERVER_BUDGET_MS + 5_000
     : OPENCODE_ACTION_POST_TIMEOUT_MS,
   signal?: AbortSignal,
-  windowIdentity?: string
+  windowIdentity?: string,
+  capabilityRevision?: string,
+  objectRevision?: string,
+  rowRevision?: string
 ): Promise<ActionView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const controller = new AbortController();
@@ -568,7 +596,10 @@ export async function submitOpenCodeAction(
   try {
     const r = await fetch(actionUrl, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...revisionHeaders(capabilityRevision, objectRevision, rowRevision),
+      },
       body: JSON.stringify(command),
       signal: controller.signal,
     });
@@ -1590,6 +1621,8 @@ export interface OutboxItem {
   text?: string;
   attachmentCount: number;
   reasonCode?: string | null;
+  /** 本地 outbox 行的不透明修订号（冻结用于行操作 CAS 校验）。 */
+  rowRevision?: string | null;
 }
 export interface OutboxSnapshot {
   sessionId: string;

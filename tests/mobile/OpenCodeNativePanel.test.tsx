@@ -71,8 +71,33 @@ function nativeSendInfo(over: Partial<SendInfo> = {}): SendInfo {
   };
 }
 
+function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
+  return Object.fromEntries(
+    Object.entries(capabilities).flatMap(([key, value]) =>
+      value
+        ? [
+            [
+              key,
+              {
+                compatibility: "supported" as const,
+                allowed: value.allowed,
+                reasonCode: value.reasonCode ?? null,
+              },
+            ],
+          ]
+        : []
+    )
+  );
+}
+
 /** 权威视图夹具（与 Rust `PublicNativeView` 的 serde 形状逐字段对应）。 */
 function nativeView(over: Partial<PublicNativeView> = {}): PublicNativeView {
+  const capabilities = over.capabilities ?? {
+    send: { allowed: true, evidence: "contract: prompt", reasonCode: null },
+    retract: { allowed: true, evidence: "contract: inbox delete", reasonCode: null },
+    stop_session: { allowed: true, evidence: "contract: interrupt", reasonCode: null },
+    set_agent: { allowed: true, evidence: "contract: agent", reasonCode: null },
+  };
   return {
     sessionId: "sess-1",
     bindingToken: "bind_1",
@@ -88,12 +113,8 @@ function nativeView(over: Partial<PublicNativeView> = {}): PublicNativeView {
       reconnectCommand: true,
       confirmUnknown: true,
     },
-    capabilities: {
-      send: { allowed: true, evidence: "contract: prompt", reasonCode: null },
-      retract: { allowed: true, evidence: "contract: inbox delete", reasonCode: null },
-      stop_session: { allowed: true, evidence: "contract: interrupt", reasonCode: null },
-      set_agent: { allowed: true, evidence: "contract: agent", reasonCode: null },
-    },
+    capabilities,
+    operationDecisions: over.operationDecisions ?? decisionsFromCapabilities(capabilities),
     messages: [],
     pending: [],
     inbox: [],
@@ -5833,6 +5854,9 @@ describe("T4 原生读取内容收敛", () => {
     routes.view = {
       ...contentView("只读能力已变化", 2),
       capabilities: { send: { allowed: false, evidence: null, reasonCode: "read_only" } },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: false, reasonCode: "read_only" },
+      },
     };
     act(() => MockEventSource.instances.forEach((e) => e.emit("revision", "2")));
     await waitFor(() => expect(screen.getAllByText("只读能力已变化")).toHaveLength(2));
@@ -7440,6 +7464,10 @@ describe("权限规则写入", () => {
       allowed: true,
       evidence: "contract: always",
       reasonCode: null,
+    };
+    view.operationDecisions = {
+      ...view.operationDecisions,
+      permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
     };
     routes.view = view;
     render(<OpenCodeNativePanel sessionId="sess-1" />);

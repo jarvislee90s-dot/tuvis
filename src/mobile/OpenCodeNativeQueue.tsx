@@ -17,6 +17,16 @@ import {
   type NativeOperation,
   type OutboxSnapshot,
 } from "./opencodeNativeApi";
+import { operationState, type OperationDecision } from "./opencodeOperationState";
+
+export interface OutboxPauseControl {
+  paused: boolean;
+  revision: number | null;
+  canPause: boolean;
+  canResume: boolean;
+  busy: boolean;
+  toggle: () => void;
+}
 
 interface Props {
   sessionId: string;
@@ -28,6 +38,9 @@ interface Props {
    *  控制锚（sessionStorage 键 + 进程内记忆 + 变更事件）也按窗口隔离——同 SID 的
    *  两窗各有自己的待发队列与控制锚，切窗绝不串读/串控。缺省 = 旧单槽形态。 */
   windowIdentity?: string;
+  capabilityRevision?: string;
+  operationDecisions?: Record<string, OperationDecision>;
+  onOutboxControlChange?: (ctrl: OutboxPauseControl | null) => void;
   /** 已由权威视图确认的写阻断码：B1 同实例归属门 + 归属未证呈现族（H05 起传导
    *  能力表归属/门族码——路由级码优先，能力表带 `OC_INSTANCE_*` / `OC_GATE_*` 时
    *  同样传入，见 OpenCodeNativePanel 的 viewWriteBlockedCode）。只用于呈现/禁用
@@ -235,6 +248,9 @@ export default function OpenCodeNativeQueue({
   confirmUnknownAllowed = false,
   refreshKey,
   windowIdentity,
+  capabilityRevision,
+  operationDecisions,
+  onOutboxControlChange,
   writeBlockedCode,
   readFailed = false,
   onBindingRefusal,
@@ -344,9 +360,11 @@ export default function OpenCodeNativeQueue({
   }, [anchor, sessionId, readBindingToken, settle]);
   /** `onAccepted`：仅在本次提交拿到**确定已受理/已定案**的回执时调用（本地撤回回填
    *  只走这条；未确认/被拒绝不回填，避免与仍在队列的原项重复）。 */
-  const execute = async (
+  const execute = useCallback(async (
     operation: NativeOperation,
-    onAccepted?: (action: ActionView) => void
+    onAccepted?: (action: ActionView) => void,
+    frozenCapabilityRevision?: string,
+    frozenRowRevision?: string
   ): Promise<boolean> => {
     // 暂停/撤回只操作兔维斯尚未派发的本地项，不需要服务归属；重绑/恢复派发仍受门。
     const localOnly =
@@ -394,7 +412,10 @@ export default function OpenCodeNativeQueue({
         },
         undefined,
         undefined,
-        windowIdentity
+        windowIdentity,
+        frozenCapabilityRevision ?? capabilityRevision,
+        undefined,
+        frozenRowRevision
       );
       settle(action, actionId, epoch);
       const accepted =
@@ -429,7 +450,67 @@ export default function OpenCodeNativeQueue({
         void load();
       }
     }
-  };
+  }, [
+    anchor,
+    bindingToken,
+    capabilityRevision,
+    historyIncomplete,
+    load,
+    loadError,
+    onBindingRefusal,
+    readBindingToken,
+    readFailed,
+    sessionId,
+    settle,
+    syncControlAnchors,
+    windowIdentity,
+    writeBlockedCode,
+  ]);
+  const disabledLocal = busy || anchor !== null || historyIncomplete;
+  const disabledNative =
+    disabledLocal || bindingToken === null || writeBlockedCode != null || readFailed || loadError;
+  const paused = snapshot?.paused === true;
+  const disabledPrioritize = disabledNative || paused;
+  useEffect(() => {
+    if (!onOutboxControlChange) return;
+    if (snapshot === null) {
+      onOutboxControlChange(null);
+      return;
+    }
+    const frozenRev = snapshot.revision;
+    const frozenCap = capabilityRevision;
+    onOutboxControlChange({
+      paused: snapshot.paused,
+      revision: frozenRev,
+      canPause: !snapshot.paused && !disabledLocal,
+      canResume: snapshot.paused && !disabledLocal && !disabledNative,
+      busy,
+      toggle: () => {
+        void execute(
+          {
+            kind: "set_outbox_paused",
+            paused: !snapshot.paused,
+            expectedRevision: frozenRev,
+          },
+          undefined,
+          frozenCap
+        );
+      },
+    });
+  }, [
+    busy,
+    capabilityRevision,
+    disabledLocal,
+    disabledNative,
+    execute,
+    onOutboxControlChange,
+    snapshot,
+  ]);
+  useEffect(() => {
+    return () => {
+      onOutboxControlChange?.(null);
+    };
+  }, [onOutboxControlChange]);
   const verify = async (actionId: string, controlsAnchor: boolean) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -504,14 +585,6 @@ export default function OpenCodeNativeQueue({
     (loadError && !readFailed);
   const showError = anchor === null && (error || (loadError && !readFailed));
   if (!needsAttention) return null;
-  const disabledLocal = busy || anchor !== null || historyIncomplete;
-  const disabledNative =
-    disabledLocal || bindingToken === null || writeBlockedCode != null || readFailed || loadError;
-  /** B3：暂停态下插队（steer）会被后端拒绝（worker 暂停，插队不会推进），
-   *  不出现「可点但必拒」的死按钮；重绑走 queue 投递、暂停时仍可入队，撤回是
-   *  local_only，暂停态仍可用。 */
-  const paused = snapshot?.paused === true;
-  const disabledPrioritize = disabledNative || paused;
   const t = (key: string, options?: Record<string, unknown>) =>
     i18n.t(`mobile.openCodeNative.outbox.${key}`, options);
   return (
@@ -635,29 +708,51 @@ export default function OpenCodeNativeQueue({
                       行内动作。它派发的就是本行（原 actionId / 原正文），依靠 OpenCode 原生
                       steer 自带打断当前回合，所以我们不先调 stop_session。
                       点击前明说会打断——用户必须知道这一步会中断正在跑的回合。 */}
-                  {SHOW_OPENCODE_STEER_CONTROLS && item.state === "queued" && (
-                    <button
-                      type="button"
-                      data-testid={`outbox-prioritize-${item.actionId}`}
-                      disabled={disabledPrioritize}
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
-                              summary: item.textSummary,
-                            })
-                          )
+                  {(() => {
+                    const prioritizeState = operationDecisions
+                      ? operationState(
+                          operationDecisions.prioritize_outbox,
+                          item.state === "queued",
+                          !disabledPrioritize
                         )
-                          void execute({
-                            kind: "prioritize_outbox",
-                            targetActionId: item.actionId,
-                          });
-                      }}
-                      className="shrink-0 underline disabled:opacity-50"
-                    >
-                      {t("prioritize")}
-                    </button>
-                  )}
+                      : SHOW_OPENCODE_STEER_CONTROLS && item.state === "queued"
+                        ? disabledPrioritize
+                          ? "disabled"
+                          : "enabled"
+                        : "hidden";
+                    if (prioritizeState === "hidden") return null;
+                    return (
+                      <button
+                        type="button"
+                        data-testid={`outbox-prioritize-${item.actionId}`}
+                        disabled={prioritizeState !== "enabled"}
+                        onClick={() => {
+                          if (prioritizeState !== "enabled") return;
+                          const frozenCapRev = capabilityRevision;
+                          const frozenRowRev = item.rowRevision ?? undefined;
+                          if (
+                            window.confirm(
+                              i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
+                                summary: item.textSummary,
+                              })
+                            )
+                          )
+                            void execute(
+                              {
+                                kind: "prioritize_outbox",
+                                targetActionId: item.actionId,
+                              },
+                              undefined,
+                              frozenCapRev,
+                              frozenRowRev
+                            );
+                        }}
+                        className="shrink-0 underline disabled:opacity-50"
+                      >
+                        {t("prioritize")}
+                      </button>
+                    );
+                  })()}
                   {/* 重新编辑：面板先做草稿防覆盖确认（返回 null = 用户取消，不撤回），
                       确认后撤回本条；只有撤回**确定已受理**才回填草稿并聚焦，
                       未确认/被拒 → 不回填，原项保留。 */}
@@ -701,6 +796,8 @@ export default function OpenCodeNativeQueue({
                       data-testid={`outbox-rebind-${item.actionId}`}
                       disabled={disabledNative}
                       onClick={() => {
+                        const frozenCapRev = capabilityRevision;
+                        const frozenRowRev = item.rowRevision ?? undefined;
                         if (
                           window.confirm(
                             i18n.t("mobile.openCodeNative.outbox.confirmRebind", {
@@ -708,7 +805,12 @@ export default function OpenCodeNativeQueue({
                             })
                           )
                         )
-                          void execute({ kind: "rebind_outbox", targetActionId: item.actionId });
+                          void execute(
+                            { kind: "rebind_outbox", targetActionId: item.actionId },
+                            undefined,
+                            frozenCapRev,
+                            frozenRowRev
+                          );
                       }}
                       className="shrink-0 underline disabled:opacity-50"
                     >

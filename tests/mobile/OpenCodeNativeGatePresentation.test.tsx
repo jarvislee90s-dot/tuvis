@@ -56,8 +56,33 @@ function capability(allowed: boolean, reasonCode: string | null = null) {
   return { allowed, evidence: "contract", reasonCode };
 }
 
+function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
+  return Object.fromEntries(
+    Object.entries(capabilities).flatMap(([key, value]) =>
+      value
+        ? [
+            [
+              key,
+              {
+                compatibility: "supported" as const,
+                allowed: value.allowed,
+                reasonCode: value.reasonCode ?? null,
+              },
+            ],
+          ]
+        : []
+    )
+  );
+}
+
 /** 权威视图夹具（与 OpenCodeNativePanel.test.tsx 的 nativeView 同形状）。 */
 function baseView(over: Partial<PublicNativeView> = {}): PublicNativeView {
+  const capabilities = over.capabilities ?? {
+    send: capability(true),
+    retract: capability(true),
+    stop_session: capability(true),
+    set_agent: capability(true),
+  };
   return {
     sessionId,
     bindingToken: "bind-1",
@@ -66,12 +91,8 @@ function baseView(over: Partial<PublicNativeView> = {}): PublicNativeView {
     complete: true,
     route: "opencode_native",
     routeReasonCode: null,
-    capabilities: {
-      send: capability(true),
-      retract: capability(true),
-      stop_session: capability(true),
-      set_agent: capability(true),
-    },
+    capabilities,
+    operationDecisions: over.operationDecisions ?? decisionsFromCapabilities(capabilities),
     messages: [],
     pending: [],
     inbox: [],

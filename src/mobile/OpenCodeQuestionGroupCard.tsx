@@ -77,6 +77,7 @@ export interface OpenCodeQuestionGroupCardProps {
   sessionId: string;
   bindingToken: string;
   windowIdentity?: string;
+  capabilityRevision?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
   onChanged: () => void;
@@ -126,6 +127,7 @@ export default function OpenCodeQuestionGroupCard({
   sessionId,
   bindingToken,
   windowIdentity,
+  capabilityRevision,
   form,
   onChanged,
   onFormSettled,
@@ -274,6 +276,7 @@ export default function OpenCodeQuestionGroupCard({
       return;
     submittingRef.current = true;
     const frozen = values; // 点击帧冻结：这份快照就是本次提交的全部内容
+    const frozenCapabilityRevision = capabilityRevision;
     const answers = check.answers;
     const actionId = newNativeActionId();
     // 恢复锚：**派发前**就落（只含 id），结果未知时刷新/卸载后仍有只读核对入口
@@ -292,17 +295,23 @@ export default function OpenCodeQuestionGroupCard({
     setSubmitting(true);
     setReceipt(null);
     try {
-      const action = await submitOpenCodeAction({
-        actionId,
-        sessionId,
-        bindingToken,
-        operation: {
-          kind: "answer",
-          formId: form.id,
-          contextToken: token,
-          answers,
+      const action = await submitOpenCodeAction(
+        {
+          actionId,
+          sessionId,
+          bindingToken,
+          operation: {
+            kind: "answer",
+            formId: form.id,
+            contextToken: token,
+            answers,
+          },
         },
-      });
+        undefined,
+        undefined,
+        windowIdentity,
+        frozenCapabilityRevision
+      );
       if (epochRef.current !== myEpoch) return; // 迟到回执：不落地
       settle(action, actionId, frozen);
     } catch (e) {
@@ -343,6 +352,7 @@ export default function OpenCodeQuestionGroupCard({
   }, [
     bindingToken,
     canSubmit,
+    capabilityRevision,
     check,
     form.id,
     onChanged,
