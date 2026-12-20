@@ -1362,7 +1362,10 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             frozen_route_version INTEGER,
             frozen_contract_sha256 TEXT,
             frozen_object_revision TEXT,
-            frozen_capability_revision TEXT
+            frozen_capability_revision TEXT,
+            previous_turn_id TEXT,
+            started_turn_id TEXT,
+            turn_terminal_evidence TEXT
         );
         -- OpenCode 专属索引不在这里建：既有表形状未验证前不做 DDL；由 migrate
         -- 的 OpenCode 专属故障域校验后创建。

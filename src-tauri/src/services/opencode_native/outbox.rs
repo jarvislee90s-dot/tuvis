@@ -480,7 +480,7 @@ impl NativeHub {
             // `flush_outbox_scoped` 的队首永久阻断臂同源，二者排除同一原因集合。
             // 若该行不是队首，scope 仍会经其它可派发行被枚举，flush 逐项查询照旧
             // 在队首处整队停止；若 scope 只剩阻断行，则不再每轮空转唤醒。
-            let mut stmt = conn.prepare("SELECT x.scope,a.session_id,a.directory
+            let mut stmt = conn.prepare("SELECT x.scope,a.session_id,a.directory,o.action_id
                 FROM opencode_windows_queue_actions x JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
                 JOIN opencode_outbox o ON o.action_id=x.action_id
                 JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
@@ -493,9 +493,23 @@ impl NativeHub {
                     super::types::codes::OC_ROUTE_WINDOW_MISMATCH,
                     super::types::codes::OC_ATTACHMENT_REFUSED,
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
             )?;
-            rows.collect::<Result<_,rusqlite::Error>>()
+            let mut out = Vec::new();
+            for row in rows {
+                let (scope, session_id, directory, head_action_id) = row?;
+                let previous = crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                    conn,
+                    &session_id,
+                    &directory,
+                    &head_action_id,
+                    Some(&scope),
+                )?;
+                if auto_dispatchable(previous, true, true, false, true) {
+                    out.push((scope, session_id, directory));
+                }
+            }
+            Ok::<_, rusqlite::Error>(out)
         }).map_err(|_| super::types::NativeError::new(super::actions::action_codes::STORE_FAILED, "outbox unavailable"))
     }
 
@@ -804,5 +818,85 @@ mod listener_gate_tests {
         })
         .await
         .expect("旧监听令牌对应的 outbox 任务应自行结束");
+    }
+}
+
+/// 上一回合终态证据（T6 / A09）：缺证据一律映射为 `Unknown`，绝不当成 `NoPreviousProven`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviousTurn {
+    NoPreviousProven,
+    NaturalEnd,
+    Active,
+    Interrupted,
+    Unknown,
+}
+
+impl PreviousTurn {
+    pub(crate) fn from_evidence(raw: Option<&str>) -> Self {
+        match raw {
+            Some("no_previous_proven") => Self::NoPreviousProven,
+            Some("natural_end") => Self::NaturalEnd,
+            Some("active") => Self::Active,
+            Some("interrupted") => Self::Interrupted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// 逐回合自动派发判定（T6 / A09）。
+pub(crate) fn auto_dispatchable(
+    previous: PreviousTurn,
+    idle: bool,
+    pending_clear: bool,
+    paused: bool,
+    claim_open: bool,
+) -> bool {
+    matches!(
+        previous,
+        PreviousTurn::NoPreviousProven | PreviousTurn::NaturalEnd
+    ) && idle
+        && pending_clear
+        && !paused
+        && claim_open
+}
+
+#[cfg(test)]
+mod turn_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn per_op_never_auto_dispatches_after_interruption() {
+        use PreviousTurn::*;
+        for prev in [Active, Interrupted, Unknown] {
+            assert!(!auto_dispatchable(prev, true, true, false, true));
+        }
+        for prev in [NoPreviousProven, NaturalEnd] {
+            assert!(auto_dispatchable(prev, true, true, false, true));
+            assert!(!auto_dispatchable(prev, true, false, false, true));
+            assert!(!auto_dispatchable(prev, true, true, true, true));
+            assert!(!auto_dispatchable(prev, true, true, false, false));
+        }
+    }
+
+    #[test]
+    fn per_op_missing_turn_evidence_maps_to_unknown() {
+        assert_eq!(PreviousTurn::from_evidence(None), PreviousTurn::Unknown);
+        assert_eq!(PreviousTurn::from_evidence(Some("")), PreviousTurn::Unknown);
+        assert_eq!(
+            PreviousTurn::from_evidence(Some("unexpected")),
+            PreviousTurn::Unknown
+        );
+        assert_eq!(
+            PreviousTurn::from_evidence(Some("natural_end")),
+            PreviousTurn::NaturalEnd
+        );
+        assert_eq!(
+            PreviousTurn::from_evidence(Some("interrupted")),
+            PreviousTurn::Interrupted
+        );
+        assert_eq!(
+            PreviousTurn::from_evidence(Some("no_previous_proven")),
+            PreviousTurn::NoPreviousProven
+        );
     }
 }

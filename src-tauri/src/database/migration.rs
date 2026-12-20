@@ -1849,14 +1849,17 @@ fn ensure_opencode_native_objects_in_tx(tx: &Connection) -> rusqlite::Result<()>
             }
         }
     }
-    // T4（A04）增量列迁移：仅对 OpenCode 专属表追加可空列，幂等、不重置暂停态/修订号/占用。
-    let additive_columns: [(&str, &str, &str); 8] = [
+    // T4（A04）与 T6（A09）增量列迁移：仅对 OpenCode 专属表追加可空列，幂等、不重置暂停态/修订号/占用。
+    let additive_columns: [(&str, &str, &str); 11] = [
         ("opencode_outbox", "frozen_target_json", "TEXT"),
         ("opencode_outbox", "frozen_scope", "TEXT"),
         ("opencode_outbox", "frozen_route_version", "INTEGER"),
         ("opencode_outbox", "frozen_contract_sha256", "TEXT"),
         ("opencode_outbox", "frozen_object_revision", "TEXT"),
         ("opencode_outbox", "frozen_capability_revision", "TEXT"),
+        ("opencode_outbox", "previous_turn_id", "TEXT"),
+        ("opencode_outbox", "started_turn_id", "TEXT"),
+        ("opencode_outbox", "turn_terminal_evidence", "TEXT"),
         ("opencode_native_actions", "capability_revision", "TEXT"),
         ("opencode_native_actions", "object_revision", "TEXT"),
     ];

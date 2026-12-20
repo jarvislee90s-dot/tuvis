@@ -13873,3 +13873,86 @@ async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
     assert_eq!(json(&t_ro)["state"], "confirmed");
     assert_eq!(f.service.prompt_posts(), 1);
 }
+
+#[tokio::test]
+async fn per_op_queue_legacy_missing_evidence_blocks_auto_dispatch() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    // 正常首条纯文本发送先确认成功，拿到已登记的本地队列作用域与动作账本形态。
+    let (s1, t1) = post_at_view(
+        &f,
+        &view,
+        send_body(&f.session_id, &f.binding_token, "act_q_legacy_seed", "seed"),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{t1}");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 模拟迁移前遗留的排队行：三列回合证据均为 NULL；worker 与 flush 都绝不自动派发。
+    f.store.with(|conn| {
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'act_q_legacy_null',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,'send','sha-legacy','queued',NULL,created_at+1,updated_at+1 \
+             FROM opencode_native_actions WHERE action_id='act_q_legacy_seed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,previous_turn_id,started_turn_id,turn_terminal_evidence) \
+             VALUES ('act_q_legacy_null',?1,'{}','legacy null evidence',0,NULL,NULL,NULL)",
+            [&f.session_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_actions(action_id,scope,route_version) \
+             SELECT 'act_q_legacy_null',scope,route_version FROM opencode_windows_queue_actions WHERE action_id='act_q_legacy_seed'",
+            [],
+        )
+        .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let state: String = f.store.with(|conn| {
+        conn.query_row(
+            "SELECT state FROM opencode_native_actions WHERE action_id='act_q_legacy_null'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(state, "queued", "legacy row missing turn evidence must stay queued");
+    assert_eq!(f.service.prompt_posts(), 1, "must not auto-dispatch legacy row");
+}
+
+#[tokio::test]
+async fn per_op_queue_direct_steer_without_outbox_row_is_rejected() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"].as_str().expect("capabilityRevision").to_owned();
+    let obj = view["objectRevision"].as_str().expect("objectRevision").to_owned();
+    let steer_body = serde_json::json!({
+        "actionId": "act_direct_steer_rejected",
+        "sessionId": f.session_id,
+        "bindingToken": f.binding_token,
+        "operation": {
+            "kind": "send",
+            "text": "direct steer without outbox row",
+            "clientMessageId": "msg_act_direct_steer_rejected",
+            "delivery": "steer",
+            "attachmentPaths": []
+        }
+    })
+    .to_string();
+    let (status, reply) = call(
+        &f.app,
+        req_with_revisions(COOKIE, steer_body, Some(&cap), Some(&obj), None),
+    )
+    .await;
+    assert!(
+        matches!(status, StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        "direct steer without outbox row must be rejected: {status} {reply}"
+    );
+    assert_eq!(f.service.prompt_posts(), 0, "must produce zero upstream writes");
+}

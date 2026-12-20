@@ -10785,3 +10785,68 @@ async fn per_op_mac_effect_send_delivered_once_and_replay_read_only() {
     assert_eq!(f.peer.probe_writes(), probes_after_first);
     assert_eq!(f.peer.prompt_writes(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_queue_legacy_missing_evidence_blocks_auto_dispatch() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    let directory = f.dir.canonicalize().unwrap().to_string_lossy().into_owned();
+    f.set_gate_opened("ses-1");
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_string();
+
+    // 先完成一次正常发送，再插入一条缺三列回合证据的遗留排队行。
+    let (s1, r1) = post_with_revision_headers(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        gate_send_body("act_mac_q_seed", &token, &[]),
+        &[&cap],
+    )
+    .await;
+    assert_eq!(s1, axum::http::StatusCode::OK, "{r1}");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+
+    f.state.store.with(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO opencode_outbox_targets(session_id,directory,revision,paused) VALUES ('ses-1',?1,0,0)",
+            [&directory],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'act_mac_q_legacy_null',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,'send','sha-mac-legacy','queued',NULL,created_at+1,updated_at+1 \
+             FROM opencode_native_actions WHERE action_id='act_mac_q_seed'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,previous_turn_id,started_turn_id,turn_terminal_evidence) \
+             VALUES ('act_mac_q_legacy_null','ses-1','{}','legacy null evidence',0,NULL,NULL,NULL)",
+            [],
+        )
+        .unwrap();
+    });
+
+    f.state
+        .opencode_native
+        .flush_outbox(&opencode_session("ses-1", &f.dir))
+        .await
+        .unwrap();
+    let state: String = f.state.store.with(|c| {
+        c.query_row(
+            "SELECT state FROM opencode_native_actions WHERE action_id='act_mac_q_legacy_null'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(state, "queued", "macOS legacy row missing turn evidence must stay queued");
+    assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
+}

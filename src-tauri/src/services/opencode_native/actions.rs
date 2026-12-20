@@ -2505,6 +2505,27 @@ impl NativeHub {
         // 放在 reserve 之前是「零写」的必要条件：一旦 reserve 落行，就再也说不出
         // 「这次请求什么都没留下」。
         self.precheck_prioritize(actor, session, &command)?;
+        // T6（A10）：禁止未关联原本地队列行的直接 Send(Steer) 绕过队首与修订核验。
+        // 唯一合法插队路径是携带原动作 ID 的 PrioritizeOutbox；无既有 outbox 关联行
+        // 在 reserve 之前即拒绝（零动作行、零上游写）。
+        if matches!(
+            &command.operation,
+            NativeOperation::Send(send) if send.delivery == DeliveryKind::Steer
+        ) {
+            let has_outbox_row = self
+                .store()
+                .with(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM opencode_outbox WHERE action_id=?1 AND session_id=?2)",
+                        rusqlite::params![command.action_id, command.session_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                })
+                .unwrap_or(false);
+            if !has_outbox_row {
+                return Err(command_unsupported());
+            }
+        }
         // 快照构建本身就是 R0 证据链的一次完整核验（登记 + 进程事实 + `/api/info`
         // pid/version/urls 交叉 + 会话 id/目录核对）；链不成立在此处失败，零动作行。
         let snapshot = {
@@ -3331,6 +3352,20 @@ impl NativeHub {
             //（重选/重新确认 rebind_outbox 替换）。后续项同样等待（保序）；其余原因
             //（瞬时读失败等）的队首保留既有重试语义。
             if permanently_blocked_queued_reason(head_reason.as_deref()) {
+                return Ok(());
+            }
+            // T6（A09）：逐回合自动派发判定——缺历史证据 / 中断 / 前序已受理但无起跑关联一律不自动派发。
+            let previous_turn = self.store().with(|conn| {
+                crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                    conn,
+                    &session.id,
+                    &directory,
+                    &action_id,
+                    scope,
+                )
+                .map_err(store_error)
+            })?;
+            if !super::outbox::auto_dispatchable(previous_turn, true, true, false, true) {
                 return Ok(());
             }
             let row = self
