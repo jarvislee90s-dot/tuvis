@@ -2512,16 +2512,35 @@ impl NativeHub {
             &command.operation,
             NativeOperation::Send(send) if send.delivery == DeliveryKind::Steer
         ) {
+            let directory = std::fs::canonicalize(&session.project_path)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&session.project_path))
+                .to_string_lossy()
+                .into_owned();
             let has_outbox_row = self
                 .store()
                 .with(|conn| {
                     conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM opencode_outbox WHERE action_id=?1 AND session_id=?2)",
-                        rusqlite::params![command.action_id, command.session_id],
+                        "SELECT EXISTS(
+                            SELECT 1 FROM opencode_outbox o
+                            JOIN opencode_native_actions a
+                              ON a.action_id = o.action_id AND a.session_id = o.session_id
+                            WHERE o.action_id = ?1
+                              AND o.session_id = ?2
+                              AND a.device_id = ?3
+                              AND a.directory = ?4
+                              AND a.state = 'queued'
+                              AND o.command_json IS NOT NULL
+                        )",
+                        rusqlite::params![
+                            command.action_id,
+                            command.session_id,
+                            actor.device_id,
+                            directory,
+                        ],
                         |r| r.get::<_, bool>(0),
                     )
                 })
-                .unwrap_or(false);
+                .map_err(store_error)?;
             if !has_outbox_row {
                 return Err(command_unsupported());
             }
@@ -3319,22 +3338,45 @@ impl NativeHub {
                 // outbox 行，与 claim 的 FIFO 前序谓词同源（不再单设「跳过被拦队首」
                 // 过滤器，消除「选取跳过/派发算前序」双规则缝）。队首带换窗拒绝原因
                 // ⇒ 整队停止（下方臂），不越队首先发。
-                if let Some(scope) = scope {
+                // T6（A09）：同一读事务内同时取回队首与上一回合终态证据，消除分事务 TOCTOU。
+                let head = if let Some(scope) = scope {
                     // Windows 逐窗路径不再 JOIN 旧 SID 路由表：队首只按 outbox/账本/
                     // 作用域选择；路由完整键、active 与版本由最终 claim 事务的逐窗
                     // CAS 权威判定（不匹配即拒绝并给队首记换窗原因）。
-                    return conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code
+                    conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code
                         FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
                         JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
                         JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
                         WHERE o.session_id=?1 AND a.directory=?2 AND t.scope=?3
                             AND a.state IN ('queued','dispatching') AND t.paused=0 ORDER BY o.seq LIMIT 1",
                         rusqlite::params![session.id,directory,scope], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))
-                        .optional().map_err(store_error);
+                        .optional().map_err(store_error)?
+                } else {
+                    conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE o.session_id=?1 AND a.directory=?2 AND a.state IN ('queued','dispatching') AND t.paused=0 AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq LIMIT 1", rusqlite::params![session.id,directory], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(store_error)?
+                };
+                match head {
+                    Some((action_id, json, head_state, head_reason)) => {
+                        let previous_turn = if head_state == "queued"
+                            && json.is_some()
+                            && !permanently_blocked_queued_reason(head_reason.as_deref())
+                        {
+                            crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                                conn,
+                                &session.id,
+                                &directory,
+                                &action_id,
+                                scope,
+                            )
+                            .map_err(store_error)?
+                        } else {
+                            super::outbox::PreviousTurn::Unknown
+                        };
+                        Ok(Some((action_id, json, head_state, head_reason, previous_turn)))
+                    }
+                    None => Ok(None),
                 }
-                conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE o.session_id=?1 AND a.directory=?2 AND a.state IN ('queued','dispatching') AND t.paused=0 AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq LIMIT 1", rusqlite::params![session.id,directory], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(store_error)
             })?;
-            let Some((action_id, json, head_state, head_reason)) = pending else {
+            let Some((action_id, json, head_state, head_reason, previous_turn)) = pending else {
                 return Ok(());
             };
             // I1 统一队首臂 ①：队首在飞（dispatching 是 claim 的前序谓词之一）——
@@ -3355,16 +3397,6 @@ impl NativeHub {
                 return Ok(());
             }
             // T6（A09）：逐回合自动派发判定——缺历史证据 / 中断 / 前序已受理但无起跑关联一律不自动派发。
-            let previous_turn = self.store().with(|conn| {
-                crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
-                    conn,
-                    &session.id,
-                    &directory,
-                    &action_id,
-                    scope,
-                )
-                .map_err(store_error)
-            })?;
             if !super::outbox::auto_dispatchable(previous_turn, true, true, false, true) {
                 return Ok(());
             }
@@ -6793,6 +6825,40 @@ impl NativeHub {
                 #[cfg(windows)]
                 if scoped {
                     check_scoped(&tx)?;
+                }
+                // T6（A09）：claim 事务内权威复核上一回合终态证据，杜绝 flush_outbox_scoped
+                // 预检与最终 claim 之间的 TOCTOU；缺证据/中断/未关联起跑一律回滚整个事务。
+                if prioritize_target_action_id(&command.operation).is_none() {
+                    let has_outbox_row: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM opencode_outbox WHERE action_id=?1 AND session_id=?2)",
+                            rusqlite::params![command.action_id, command.session_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(claim_store_error)?;
+                    if has_outbox_row {
+                        let outbox_scope: Option<String> = if scoped {
+                            queue::windows_action_scope(&tx, &command.action_id)
+                                .map_err(claim_store_error)?
+                                .map(|(scope, _)| scope)
+                        } else {
+                            None
+                        };
+                        let previous_turn = queue::previous_turn_state_in_transaction(
+                            &tx,
+                            &command.session_id,
+                            &snapshot.target.directory.to_string_lossy(),
+                            &command.action_id,
+                            outbox_scope.as_deref(),
+                        )
+                        .map_err(claim_store_error)?;
+                        if !super::outbox::auto_dispatchable(previous_turn, true, true, false, true) {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "previous turn terminal evidence missing or interrupted",
+                            ));
+                        }
+                    }
                 }
             }
             // **Task C（插队）· 同一事务内提升目标队列行**：本控制动作取得写权的同时，

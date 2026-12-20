@@ -480,7 +480,7 @@ impl NativeHub {
             // `flush_outbox_scoped` 的队首永久阻断臂同源，二者排除同一原因集合。
             // 若该行不是队首，scope 仍会经其它可派发行被枚举，flush 逐项查询照旧
             // 在队首处整队停止；若 scope 只剩阻断行，则不再每轮空转唤醒。
-            let mut stmt = conn.prepare("SELECT x.scope,a.session_id,a.directory,o.action_id
+            let mut stmt = conn.prepare("SELECT x.scope,a.session_id,a.directory,o.action_id,MIN(o.seq)
                 FROM opencode_windows_queue_actions x JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
                 JOIN opencode_outbox o ON o.action_id=x.action_id
                 JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
@@ -493,7 +493,14 @@ impl NativeHub {
                     super::types::codes::OC_ROUTE_WINDOW_MISMATCH,
                     super::types::codes::OC_ATTACHMENT_REFUSED,
                 ],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )?;
             let mut out = Vec::new();
             for row in rows {

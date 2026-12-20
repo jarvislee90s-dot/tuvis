@@ -743,7 +743,12 @@ pub(crate) fn previous_turn_state_in_transaction(
                 if prev_started_turn_id.is_none() {
                     PreviousTurn::Unknown
                 } else {
-                    PreviousTurn::from_evidence(prev_terminal.as_deref())
+                    match prev_terminal.as_deref() {
+                        Some("natural_end") => PreviousTurn::NaturalEnd,
+                        Some("active") => PreviousTurn::Active,
+                        Some("interrupted") => PreviousTurn::Interrupted,
+                        _ => PreviousTurn::Unknown,
+                    }
                 }
             }
             _ => PreviousTurn::Unknown,
@@ -1314,6 +1319,9 @@ pub(crate) fn claim_scoped_prioritized_in_transaction(
     };
     // 永久阻断原因（换窗 CAS 拒绝 / 附件内容证据拒绝）不得被插队越过：null-safe
     // `IS NOT` 逐码排除（`NOT IN` 遇 NULL 会判成 NULL，不能用于此处）。
+    // 用户显式 `PrioritizeOutbox` 会主动中断当前回合，且入口已由 `objectRevision`、
+    // `outbox_row_revision` 与 `pending_write_guard` 锁定，因此这里只拦截「前序行已受理
+    // 但尚无 `started_turn_id` 关联」的歧义窗口（以及活跃 claim 冲突）。
     let promoted = conn.execute(
         &format!("UPDATE opencode_native_actions SET state='dispatching', dispatch_epoch=?5, updated_at=?6, reason_code=NULL \
          WHERE action_id=?1 AND device_id=?2 AND session_id=?3 AND directory=?4 AND state='queued' \
@@ -2290,6 +2298,21 @@ mod tests {
             &conn, "d", "s", "/project", "b", "ep", 20, false
         )
         .unwrap());
+        // 前序行若滞留 `no_previous_proven`，不得被当作可续派终态，必须映射为 Unknown。
+        super::set_turn_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: None,
+                started_turn_id: Some("turn-a".into()),
+                turn_terminal_evidence: Some("no_previous_proven".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", None).unwrap(),
+            PreviousTurn::Unknown
+        );
         // 补上 started_turn_id 但中断：仍不可自动派发。
         super::set_turn_evidence_conn(
             &conn,
