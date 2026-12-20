@@ -1301,6 +1301,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         "opencode_native_actions",
         "opencode_native_claims",
         "opencode_native_routes",
+        "opencode_native_revocations",
         "opencode_rebind_evidence",
     ];
     let opencode_tables_bootstrap_safe = opencode_table_names.iter().all(|name| {
@@ -1502,6 +1503,21 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             queued_frozen_json    TEXT NOT NULL,
             queued_frozen_sha256  TEXT NOT NULL,
             created_at            INTEGER NOT NULL
+        );
+        -- T5（A05–A08）持久反例撤销注册表：仅记录已确认的语义反例（operation）与
+        -- 更高优先级的身份反例（identity）。跨刷新/重启生效；不存答案、令牌或凭据。
+        -- 单次超时不得写入本表。
+        CREATE TABLE IF NOT EXISTS opencode_native_revocations (
+            scope_kind      TEXT NOT NULL CHECK (scope_kind IN ('operation', 'identity')),
+            platform        TEXT NOT NULL,
+            launch_form     TEXT NOT NULL,
+            tui_sha256      TEXT NOT NULL,
+            service_sha256  TEXT NOT NULL,
+            contract_sha256 TEXT NOT NULL DEFAULT '',
+            operation       TEXT NOT NULL DEFAULT '',
+            reason_code     TEXT NOT NULL,
+            created_at_ms   INTEGER NOT NULL,
+            PRIMARY KEY (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation)
         );
 "#,
         )?;

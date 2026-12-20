@@ -555,6 +555,80 @@ impl NativeActionStore {
             .with(|conn| dao::route_state_conn(conn, session_id).map_err(store_error))
     }
 
+    /// 持久化一条已确认的反例撤销记录（语义反例 `Operation` 或高优先级身份反例 `Identity`）。
+    /// 硬纪律：单次超时（`OC_TRANSPORT_TIMEOUT`）绝不得写入撤销表。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_revocation(
+        &self,
+        scope: dao::RevocationScope,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+        operation: &str,
+        reason_code: &str,
+    ) -> Result<bool, NativeError> {
+        if reason_code == codes::OC_TRANSPORT_TIMEOUT {
+            return Ok(false);
+        }
+        let now = now_ms();
+        self.store.with(|conn| {
+            dao::record_revocation_conn(
+                conn,
+                scope,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+                operation,
+                reason_code,
+                now,
+            )
+            .map_err(store_error)?;
+            Ok(true)
+        })
+    }
+
+    /// 查询身份级反例撤销（高优先级；匹配 `(platform, launch_form, tui_sha256, service_sha256)`）。
+    pub(crate) fn identity_revoked(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+    ) -> Result<Option<dao::RevocationHit>, NativeError> {
+        self.store.with(|conn| {
+            dao::identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)
+                .map_err(store_error)
+        })
+    }
+
+    /// 查询指定操作是否命中持久撤销（先查身份级，再查操作级）。
+    pub(crate) fn lookup_revocation(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+        operation: &str,
+    ) -> Result<Option<dao::RevocationHit>, NativeError> {
+        self.store.with(|conn| {
+            dao::lookup_revocation_conn(
+                conn,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+                operation,
+            )
+            .map_err(store_error)
+        })
+    }
+
     /// 该会话中「代际已不可核对」的动作条数（强制交回的预读；零副作用）。
     ///
     /// 只读：不写账本、不改状态。用于拒绝回执里的 `unverifiableActions` 与前端二次确认
@@ -8595,11 +8669,12 @@ fn depends_on_pending(operation: &NativeOperation) -> bool {
         NativeOperation::Send(_)
             | NativeOperation::RebindOutbox(_)
             | NativeOperation::PrioritizeOutbox(_)
-    )
+    ) || matches!(operation, NativeOperation::SetOutboxPaused(p) if !p.paused)
 }
 
-/// 依赖 pending 的写操作（Send / 重绑 / 插队）不得把「列表读失败」当成空表。
-/// 预留前与最终派发前共用本守卫：任一列表不可用 ⇒ 用原受控码拒绝。
+/// 依赖 pending 的写操作（Send / 重绑 / 插队 / 恢复队列）不得把「列表读失败」当成空表，
+/// 也不得在存在可读的阻塞待答表单/待批权限时放行新派发。
+/// 预留前与最终派发前共用本守卫：任一列表不可用 ⇒ 用原受控码拒绝；存在阻塞 pending ⇒ 409 拒绝。
 fn pending_write_guard(
     snapshot: &DispatchSnapshot,
     operation: &NativeOperation,
@@ -8616,7 +8691,20 @@ fn pending_write_guard(
             code,
             "pending native state could not be read before dispatch",
         )),
-        None => Ok(()),
+        None => {
+            if snapshot.pending.iter().any(|item| {
+                matches!(
+                    item,
+                    PendingView::Form { .. } | PendingView::Permission { .. }
+                )
+            }) {
+                return Err(NativeError::new(
+                    action_codes::STATE,
+                    "pending native form or permission blocks this operation before dispatch",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -26105,5 +26193,185 @@ mod tests {
         );
         he_dump_timing(&rig, "act_he_m5", "m5_storm").await;
         assert_eq!(he_interrupt_posts(&rig), 1, "风暴中恰一次原生写");
+    }
+
+    fn open_revocation_store(db: &std::path::Path, epoch: &str) -> NativeActionStore {
+        let conn = crate::database::connection::open_and_init_once(
+            db,
+            true,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|e| format!("open_and_init_once failed: {e}"))
+        .expect("open_and_init_once");
+        NativeActionStore::open_without_recovery(
+            DeviceStore::Owned(Arc::new(std::sync::Mutex::new(conn))),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn revocation_per_op_disables_only_matching_operation_and_survives_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+
+        let recorded = store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-a",
+                "svc-a",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("record op revocation");
+        assert!(recorded);
+
+        // 重启：重新打开新连接 + 新 store，撤销必须仍生效。
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+        let hit = store2
+            .lookup_revocation("windows", "managed", "tui-a", "svc-a", "contract-1", "send")
+            .expect("lookup")
+            .expect("send must stay revoked after restart");
+        assert_eq!(hit.scope, dao::RevocationScope::Operation);
+        assert_eq!(hit.reason_code, "OC_CONTRACT_ID_UNSUPPORTED");
+
+        // 同构建组合下的其它操作与其它契约摘要不受影响。
+        assert!(store2
+            .lookup_revocation(
+                "windows",
+                "managed",
+                "tui-a",
+                "svc-a",
+                "contract-1",
+                "stop_session"
+            )
+            .expect("lookup other op")
+            .is_none());
+        assert!(store2
+            .lookup_revocation("windows", "managed", "tui-a", "svc-a", "contract-2", "send")
+            .expect("lookup other contract")
+            .is_none());
+        assert!(store2
+            .identity_revoked("windows", "managed", "tui-a", "svc-a")
+            .expect("identity lookup")
+            .is_none());
+    }
+
+    #[test]
+    fn revocation_identity_overrides_all_operations_and_preserves_other_combos_and_readback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-id.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+
+        // 预先写入一条既有动作记录，验证身份撤销后只读核对仍可读取。
+        let target = NativeTarget {
+            runtime: RuntimeKey {
+                service_id: "svc-id-1".to_string(),
+                pid: 4242,
+                started_at_ms: 1_000,
+            },
+            session_id: "ses-ro".to_string(),
+            directory: std::path::PathBuf::from("C:\\work"),
+        };
+        let cmd = NativeCommand {
+            action_id: "act_ro_existing".to_string(),
+            session_id: "ses-ro".to_string(),
+            binding_token: "bind".to_string(),
+            operation: NativeOperation::StopSession(StopSessionPayload {}),
+        };
+        assert!(matches!(
+            store1.reserve("dev-1", &target, &cmd).expect("reserve"),
+            ReserveOutcome::New
+        ));
+
+        // 先记操作级，再记更高优先级的身份级反例。
+        store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("record op");
+        store1
+            .record_revocation(
+                dao::RevocationScope::Identity,
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-ignored",
+                "send",
+                "OC_GATE_SEMANTICS_UNPROVEN",
+            )
+            .expect("record identity");
+
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+
+        // 身份撤销优先级高于操作级，且覆盖所有契约与所有操作。
+        let hit_send = store2
+            .lookup_revocation("windows", "managed", "tui-x", "svc-x", "contract-1", "send")
+            .expect("lookup send")
+            .expect("must hit identity revocation");
+        assert_eq!(hit_send.scope, dao::RevocationScope::Identity);
+        assert_eq!(hit_send.reason_code, "OC_GATE_SEMANTICS_UNPROVEN");
+
+        let hit_other = store2
+            .lookup_revocation(
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-99",
+                "answer_group",
+            )
+            .expect("lookup other")
+            .expect("must hit identity revocation for all ops/contracts");
+        assert_eq!(hit_other.scope, dao::RevocationScope::Identity);
+
+        // 独立构建组合不受影响。
+        assert!(store2
+            .lookup_revocation("windows", "managed", "tui-y", "svc-y", "contract-1", "send")
+            .expect("lookup independent combo")
+            .is_none());
+
+        // 既有动作仍可只读核对。
+        let existing = store2
+            .read("dev-1", "act_ro_existing")
+            .expect("read existing action after identity revocation");
+        assert_eq!(existing.action_id, "act_ro_existing");
+    }
+
+    #[test]
+    fn revocation_single_timeout_does_not_record_revocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-timeout.db");
+        let store = open_revocation_store(&db, "epoch-1");
+        let recorded = store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "contract-1",
+                "send",
+                codes::OC_TRANSPORT_TIMEOUT,
+            )
+            .expect("timeout must not error");
+        assert!(!recorded, "single timeout must never persist revocation");
+        assert!(store
+            .lookup_revocation("windows", "managed", "tui-t", "svc-t", "contract-1", "send")
+            .expect("lookup")
+            .is_none());
     }
 }

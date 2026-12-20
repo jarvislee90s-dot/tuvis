@@ -10741,3 +10741,47 @@ async fn per_op_mac_revision_existing_action_readback_survives_stale_header() {
     assert_eq!(f.peer.probe_writes(), probes_after_first);
     assert_eq!(f.peer.prompt_writes(), prompts_after_first);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_op_mac_effect_send_delivered_once_and_replay_read_only() {
+    let f = Fixture::new_with_gate(Switch::On, gate_arm()).await;
+    f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "{view}");
+    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_string();
+    let payload = gate_send_body("act_mac_effect_once", &token, &[]);
+
+    let (first_status, first_reply) = post_with_revision_headers(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        payload.clone(),
+        &[&cap],
+    )
+    .await;
+    assert_eq!(first_status, axum::http::StatusCode::OK, "{first_reply}");
+    let first_body: serde_json::Value = serde_json::from_str(&first_reply).unwrap();
+    assert_eq!(first_body["state"], "confirmed", "{first_body}");
+    assert_eq!(first_body["nativeId"], "msg_act_mac_effect_once", "{first_body}");
+    let probes_after_first = f.peer.probe_writes();
+    assert_eq!(f.peer.prompt_writes(), 1);
+
+    // 同 actionId 重放：只读返回既有确认，零第二次上游写。
+    let (replay_status, replay_reply) = post_with_revision_headers(
+        &f.app,
+        "/m/api/v1/opencode/actions",
+        COOKIE,
+        payload,
+        &[&cap],
+    )
+    .await;
+    assert_eq!(replay_status, axum::http::StatusCode::OK, "{replay_reply}");
+    let replay_body: serde_json::Value = serde_json::from_str(&replay_reply).unwrap();
+    assert_eq!(replay_body["state"], "confirmed", "{replay_body}");
+    assert_eq!(f.peer.probe_writes(), probes_after_first);
+    assert_eq!(f.peer.prompt_writes(), 1);
+}

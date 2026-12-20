@@ -13528,3 +13528,220 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
 
     assert_eq!(f.service.prompt_posts(), 0);
 }
+
+#[tokio::test]
+async fn per_op_managed_send_is_delivered_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let confirmations_before = f.plugin.confirmations();
+    let action_id = "act_per_op_send";
+    let body = send_body(&f.session_id, &f.binding_token, action_id, "hello per op");
+
+    let (s1, t1) = post_at_view(&f, &view, body.clone()).await;
+    assert_eq!(s1, StatusCode::OK, "first send failed: {t1}");
+    let j1 = json(&t1);
+    assert_eq!(j1["state"], "confirmed", "{j1}");
+    assert_eq!(j1["nativeId"], "msg_act_per_op_send", "{j1}");
+    assert!(
+        f.plugin.confirmations() > confirmations_before,
+        "plugin confirmations must increase"
+    );
+
+    // 同一 actionId 重放：只读返回既有确认，零第二次写出。
+    let (s2, t2) = post_at_view(&f, &view, body).await;
+    assert_eq!(s2, StatusCode::OK, "replay send failed: {t2}");
+    let j2 = json(&t2);
+    assert_eq!(j2["state"], "confirmed", "{j2}");
+    assert_eq!(j2["nativeId"], "msg_act_per_op_send", "{j2}");
+    assert_eq!(f.service.prompt_posts(), 1, "must post prompt exactly once");
+    assert_eq!(f.service.writes(), 1, "must perform exactly one upstream write");
+}
+
+#[tokio::test]
+async fn per_op_managed_without_steer_sends_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+
+    // 从锁定契约中移除 promote_inbox 与 steer 投递词，保留 queue。
+    let mut contract = f.service.contract();
+    if let Some(paths) = contract.get_mut("paths").and_then(Value::as_object_mut) {
+        if let Some(item) = paths.get_mut("/api/session/{sessionID}/inbox/{inboxID}") {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("patch");
+            }
+        }
+    }
+    if let Ok(raw) = serde_json::to_string(&contract) {
+        let stripped = raw.replace("\"steer\"", "\"queue\"");
+        if let Ok(parsed) = serde_json::from_str::<Value>(&stripped) {
+            contract = parsed;
+        }
+    }
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_per_op_no_steer",
+            "hello queue only",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "queue-only send must succeed: {text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+    assert!(
+        f.service
+            .paths()
+            .iter()
+            .all(|p| !p.starts_with("PATCH ") && !p.contains("/promote")),
+        "no promote/steer calls allowed: {:?}",
+        f.service.paths()
+    );
+
+    // 破坏 prompt 关联 ID 回显：必须零写出拒绝。
+    let mut broken = f.service.contract();
+    if let Some(prompt_op) = broken
+        .pointer_mut("/paths/~1api~1session~1{sessionID}~1prompt/post")
+        .and_then(Value::as_object_mut)
+    {
+        prompt_op.remove("responses");
+    }
+    f.service.set_contract(broken);
+    let broken_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let (s_broken, t_broken) = post_at_view(
+        &f,
+        &broken_view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_per_op_broken_id",
+            "must reject",
+        ),
+    )
+    .await;
+    assert_eq!(s_broken, StatusCode::CONFLICT, "{t_broken}");
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "broken correlation id echo must not issue prompt write"
+    );
+}
+
+#[tokio::test]
+async fn per_op_pending_write_guard_blocks_at_start_for_form_and_permission() {
+    let _serial = fixture_serial_guard().await;
+    for is_form in [true, false] {
+        let f = production_case(Case::RegisteredA).await;
+        f.service.seed_permission(&f.session_id);
+        if is_form {
+            f.service.state.form_mode.store(true, Ordering::SeqCst);
+            *f.service.state.form_status.lock().unwrap() = "pending".to_string();
+        }
+        let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        let writes_before = f.service.writes();
+
+        // 1. 普通发送必须被阻塞（零写出、零入队）
+        let (s_send, t_send) = post_at_view(
+            &f,
+            &view,
+            send_body(
+                &f.session_id,
+                &f.binding_token,
+                if is_form {
+                    "act_pwg_start_form_send"
+                } else {
+                    "act_pwg_start_perm_send"
+                },
+                "blocked while pending",
+            ),
+        )
+        .await;
+        assert_eq!(
+            s_send,
+            StatusCode::CONFLICT,
+            "send must be blocked when pending (is_form={is_form}): {t_send}"
+        );
+        assert_eq!(
+            f.service.writes(),
+            writes_before,
+            "blocked send must produce 0 upstream writes (is_form={is_form})"
+        );
+
+        // 2. 原待答表单或原审批仍可直接提交
+        let pending_item = view["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == if is_form { "form" } else { "permission" })
+            .expect("pending item must be visible");
+        let resolve_body = if is_form {
+            json!({
+                "actionId": "act_pwg_start_resolve_form",
+                "sessionId": f.session_id,
+                "bindingToken": f.binding_token,
+                "operation": {
+                    "kind": "answer",
+                    "formId": "frm-lane",
+                    "contextToken": pending_item["context_token"],
+                    "answers": { "q0": { "kind": "text", "value": "ok" } }
+                }
+            })
+        } else {
+            json!({
+                "actionId": "act_pwg_start_resolve_perm",
+                "sessionId": f.session_id,
+                "bindingToken": f.binding_token,
+                "operation": {
+                    "kind": "decide",
+                    "requestId": "permission-lane",
+                    "decision": "once",
+                    "contextToken": pending_item["context_token"]
+                }
+            })
+        };
+        let (s_res, t_res) = post_at_view(&f, &view, resolve_body.to_string()).await;
+        assert_eq!(
+            s_res,
+            StatusCode::OK,
+            "original pending item must remain submittable (is_form={is_form}): {t_res}"
+        );
+
+        // 3. 解除阻塞后不得自动重放被拒动作；显式新点击恰一次写出
+        let writes_after_resolve = f.service.writes();
+        let clear_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        assert_eq!(
+            f.service.writes(),
+            writes_after_resolve,
+            "clearing block must not replay rejected clicks (is_form={is_form})"
+        );
+        let (s_new, t_new) = post_at_view(
+            &f,
+            &clear_view,
+            send_body(
+                &f.session_id,
+                &f.binding_token,
+                if is_form {
+                    "act_pwg_after_form_send"
+                } else {
+                    "act_pwg_after_perm_send"
+                },
+                "explicit new click",
+            ),
+        )
+        .await;
+        assert_eq!(
+            s_new,
+            StatusCode::OK,
+            "new click after clearing block must succeed (is_form={is_form}): {t_new}"
+        );
+        assert_eq!(f.service.prompt_posts(), 1, "exactly one new prompt write");
+    }
+}

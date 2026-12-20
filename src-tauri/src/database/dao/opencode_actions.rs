@@ -1343,6 +1343,143 @@ pub(crate) fn apply_finish_conn(
 }
 
 // ============================================================
+// T5（A05–A08）持久反例撤销注册表（仅存受控词与构建摘要，不存答案/令牌/凭据）
+// ============================================================
+
+/// 撤销作用域：
+/// * `Operation`：逐操作语义反例（仅失效匹配的五元组 + 操作）；
+/// * `Identity`：更高优先级的身份反例（失效匹配的四元组下全部新远程写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevocationScope {
+    Operation,
+    Identity,
+}
+
+impl RevocationScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Operation => "operation",
+            Self::Identity => "identity",
+        }
+    }
+}
+
+/// 已命中的持久撤销记录（不含任何敏感载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevocationHit {
+    pub scope: RevocationScope,
+    pub reason_code: String,
+    pub created_at_ms: i64,
+}
+
+/// 写入（或幂等更新）一条已确认的反例撤销记录。
+/// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
+/// * 调用方不得在单次超时场景下调用本函数。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_revocation_conn(
+    conn: &Connection,
+    scope: RevocationScope,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let (contract, op) = match scope {
+        RevocationScope::Identity => ("", ""),
+        RevocationScope::Operation => (contract_sha256, operation),
+    };
+    conn.execute(
+        "INSERT INTO opencode_native_revocations \
+         (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation) \
+         DO UPDATE SET reason_code = excluded.reason_code",
+        params![
+            scope.as_str(),
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract,
+            op,
+            reason_code,
+            now_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 查询身份级反例撤销（高优先级）。
+pub(crate) fn identity_revoked_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'identity' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = '' AND operation = ''",
+        params![platform, launch_form, tui_sha256, service_sha256],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Identity,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 查询指定操作的持久撤销：先查身份级（更高优先级），再查操作级。
+pub(crate) fn lookup_revocation_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    if let Some(hit) =
+        identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?
+    {
+        return Ok(Some(hit));
+    }
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5 AND operation = ?6",
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256,
+            operation
+        ],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Operation,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+// ============================================================
 // 重启恢复：遗留 dispatching → unconfirmed，绝不回 not_sent
 // ============================================================
 
