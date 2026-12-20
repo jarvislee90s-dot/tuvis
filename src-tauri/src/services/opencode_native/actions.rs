@@ -557,6 +557,7 @@ impl NativeActionStore {
 
     /// 持久化一条已确认的反例撤销记录（语义反例 `Operation` 或高优先级身份反例 `Identity`）。
     /// 瞬态错误（超时/锁忙/传输失败）与缺必填键守卫由 `dao::record_revocation_conn` 统一执行。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_revocation(
         &self,
@@ -588,6 +589,7 @@ impl NativeActionStore {
     }
 
     /// 查询身份级反例撤销（高优先级；匹配 `(platform, launch_form, tui_sha256, service_sha256)`）。
+    #[cfg(test)]
     pub(crate) fn identity_revoked(
         &self,
         platform: &str,

@@ -702,7 +702,7 @@ pub(crate) fn previous_turn_state_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((current_seq, previous_turn_id, own_terminal)) = current else {
+    let Some((current_seq, _previous_turn_id, own_terminal)) = current else {
         return Ok(PreviousTurn::Unknown);
     };
     let prev: Option<(String, Option<String>, Option<String>)> = if let Some(scope) = scope {
@@ -756,8 +756,6 @@ pub(crate) fn previous_turn_state_in_transaction(
     }
     if own_terminal.is_some() {
         Ok(PreviousTurn::from_evidence(own_terminal.as_deref()))
-    } else if previous_turn_id.is_some() {
-        Ok(PreviousTurn::Unknown)
     } else {
         Ok(PreviousTurn::Unknown)
     }

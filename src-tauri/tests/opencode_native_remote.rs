@@ -10430,7 +10430,10 @@ async fn per_op_mac_service_generation_change_and_explicit_reselection() {
 
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let new_token = view["bindingToken"].as_str().expect("新绑定令牌").to_string();
+    let new_token = view["bindingToken"]
+        .as_str()
+        .expect("新绑定令牌")
+        .to_string();
     let (status, reply) = post(
         &f.app,
         "/m/api/v1/opencode/actions",
@@ -10569,7 +10572,10 @@ async fn per_op_mac_projection_registered_preflight_keeps_live_ack_unexecuted() 
         evidence["verificationState"], "unexecuted",
         "只读视图不得声称已执行实时 ACK 验证：{evidence}"
     );
-    assert!(evidence.get("pid").is_none(), "不得泄漏敏感 PID：{evidence}");
+    assert!(
+        evidence.get("pid").is_none(),
+        "不得泄漏敏感 PID：{evidence}"
+    );
     assert!(
         evidence.get("password").is_none() && evidence.get("token").is_none(),
         "不得泄漏凭据或可重放令牌：{evidence}"
@@ -10642,7 +10648,10 @@ async fn per_op_mac_revision_stale_capability_rejected_before_probe() {
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let token = view["bindingToken"]
+        .as_str()
+        .expect("bindingToken")
+        .to_string();
     assert!(view["capabilityRevision"]
         .as_str()
         .is_some_and(|s| !s.is_empty()));
@@ -10658,8 +10667,16 @@ async fn per_op_mac_revision_stale_capability_rejected_before_probe() {
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "{reply}");
     let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(body["reasonCode"], "OC_BINDING_STALE");
-    assert_eq!(f.peer.probe_writes(), 0, "stale revision must not run H02 probe");
-    assert_eq!(f.peer.prompt_writes(), 0, "stale revision must not write upstream");
+    assert_eq!(
+        f.peer.probe_writes(),
+        0,
+        "stale revision must not run H02 probe"
+    );
+    assert_eq!(
+        f.peer.prompt_writes(),
+        0,
+        "stale revision must not write upstream"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10668,7 +10685,10 @@ async fn per_op_mac_revision_missing_and_duplicate_headers_rejected_before_probe
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let token = view["bindingToken"]
+        .as_str()
+        .expect("bindingToken")
+        .to_string();
     let cap = view["capabilityRevision"]
         .as_str()
         .expect("capabilityRevision")
@@ -10706,7 +10726,10 @@ async fn per_op_mac_revision_existing_action_readback_survives_stale_header() {
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let token = view["bindingToken"]
+        .as_str()
+        .expect("bindingToken")
+        .to_string();
     let cap = view["capabilityRevision"]
         .as_str()
         .expect("capabilityRevision")
@@ -10748,7 +10771,10 @@ async fn per_op_mac_effect_send_delivered_once_and_replay_read_only() {
     f.peer.arm_gate_ack(GATE_LOCKED_PID, None);
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let token = view["bindingToken"]
+        .as_str()
+        .expect("bindingToken")
+        .to_string();
     let cap = view["capabilityRevision"]
         .as_str()
         .expect("capabilityRevision")
@@ -10766,7 +10792,10 @@ async fn per_op_mac_effect_send_delivered_once_and_replay_read_only() {
     assert_eq!(first_status, axum::http::StatusCode::OK, "{first_reply}");
     let first_body: serde_json::Value = serde_json::from_str(&first_reply).unwrap();
     assert_eq!(first_body["state"], "confirmed", "{first_body}");
-    assert_eq!(first_body["nativeId"], "msg_act_mac_effect_once", "{first_body}");
+    assert_eq!(
+        first_body["nativeId"], "msg_act_mac_effect_once",
+        "{first_body}"
+    );
     let probes_after_first = f.peer.probe_writes();
     assert_eq!(f.peer.prompt_writes(), 1);
 
@@ -10795,7 +10824,10 @@ async fn per_op_mac_queue_legacy_missing_evidence_blocks_auto_dispatch() {
 
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
-    let token = view["bindingToken"].as_str().expect("bindingToken").to_string();
+    let token = view["bindingToken"]
+        .as_str()
+        .expect("bindingToken")
+        .to_string();
     let cap = view["capabilityRevision"]
         .as_str()
         .expect("capabilityRevision")
@@ -10847,6 +10879,9 @@ async fn per_op_mac_queue_legacy_missing_evidence_blocks_auto_dispatch() {
         )
         .unwrap()
     });
-    assert_eq!(state, "queued", "macOS legacy row missing turn evidence must stay queued");
+    assert_eq!(
+        state, "queued",
+        "macOS legacy row missing turn evidence must stay queued"
+    );
     assert_eq!(f.peer.session_prompt_writes("ses-1"), 1);
 }

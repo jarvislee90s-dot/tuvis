@@ -2514,8 +2514,7 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
     let _serial = fixture_serial_guard().await;
     let f = production_case(Case::RegisteredA).await;
     let sid = f.session_id.clone();
-    f.service
-        .seed_assistant_message("msg-t3-ok", "正文仍可读");
+    f.service.seed_assistant_message("msg-t3-ok", "正文仍可读");
     *f.service.state.inbox.lock().unwrap() = vec![json!({
         "type": "user",
         "id": "inb-t3-1",
@@ -2527,7 +2526,10 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
     *f.service.state.messages_fault.lock().unwrap() = Some(ReadFault::Http500);
     let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
     assert_eq!(view["sessionId"].as_str(), Some(sid.as_str()));
-    assert_eq!(view["complete"], false, "messages 500 不得标记 complete=true: {view}");
+    assert_eq!(
+        view["complete"], false,
+        "messages 500 不得标记 complete=true: {view}"
+    );
     assert_ne!(
         view["runtimeState"].as_str(),
         Some("idle"),
@@ -2544,7 +2546,10 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
     *f.service.state.inbox_fault.lock().unwrap() = Some(ReadFault::Http500);
     let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
     let body = serde_json::to_string(&view).unwrap();
-    assert!(body.contains("正文仍可读"), "inbox 500 不得丢弃正文: {view}");
+    assert!(
+        body.contains("正文仍可读"),
+        "inbox 500 不得丢弃正文: {view}"
+    );
     assert!(
         view.get("inboxUnavailable")
             .and_then(Value::as_str)
@@ -2557,7 +2562,10 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
     *f.service.state.forms_http_fault.lock().unwrap() = Some(ReadFault::Http500);
     let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
     let body = serde_json::to_string(&view).unwrap();
-    assert!(body.contains("正文仍可读"), "forms 500 不得丢弃正文: {view}");
+    assert!(
+        body.contains("正文仍可读"),
+        "forms 500 不得丢弃正文: {view}"
+    );
     assert!(
         view.get("formsUnavailable")
             .and_then(Value::as_str)
@@ -2565,8 +2573,7 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
         "forms 500 必须标出 formsUnavailable: {view}"
     );
     assert!(
-        view.get("permissionsUnavailable").is_none()
-            || view["permissionsUnavailable"].is_null(),
+        view.get("permissionsUnavailable").is_none() || view["permissionsUnavailable"].is_null(),
         "forms 500 不得污染 permissionsUnavailable: {view}"
     );
     check_pending_projection(&view, false);
@@ -2596,7 +2603,10 @@ async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
     *f.service.state.agents_fault.lock().unwrap() = Some(ReadFault::Http500);
     let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
     let body = serde_json::to_string(&view).unwrap();
-    assert!(body.contains("正文仍可读"), "agents 500 不得丢弃正文: {view}");
+    assert!(
+        body.contains("正文仍可读"),
+        "agents 500 不得丢弃正文: {view}"
+    );
     assert_eq!(f.service.writes(), 0);
 }
 
@@ -2795,7 +2805,9 @@ async fn start_case_with_policy(
                 ],
             );
     } else {
-        state.opencode_native.clear_windows_test_evidence_for_tests();
+        state
+            .opencode_native
+            .clear_windows_test_evidence_for_tests();
     }
 
     // 先证明产品只读入口可用，再启动真实桥/插件；这样视图失败与桥失败可区分，
@@ -10704,13 +10716,19 @@ async fn p2_upload(
         .append_pair("interaction_route", "opencode_native")
         .append_pair("windowIdentity", window)
         .finish();
-    let request = Request::builder()
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    let cap = (v_status == StatusCode::OK)
+        .then(|| view["capabilityRevision"].as_str())
+        .flatten();
+    let mut builder = Request::builder()
         .method("POST")
         .uri(format!("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&{query}"))
         .header(header::COOKIE, COOKIE)
-        .header("x-opencode-expected-binding", &f.binding_token)
-        .body(Body::from(bytes))
-        .unwrap();
+        .header("x-opencode-expected-binding", &f.binding_token);
+    if let Some(cap) = cap {
+        builder = builder.header("x-opencode-capability-revision", cap);
+    }
+    let request = builder.body(Body::from(bytes)).unwrap();
     call(&f.app, request).await
 }
 
@@ -11775,8 +11793,24 @@ async fn p2_stop_new_turn_after_preflight_does_not_interrupt_it() {
     let body = json!({"actionId": "act_p2_stop_new_turn", "sessionId": f.session_id,
         "bindingToken": f.binding_token, "operation": {"kind": "stop_session"}})
     .to_string();
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+    let obj = view["objectRevision"]
+        .as_str()
+        .expect("objectRevision")
+        .to_owned();
     let app = f.app.clone();
-    let mut task = tokio::spawn(async move { post_action_app(&app, body).await });
+    let mut task = tokio::spawn(async move {
+        call(
+            &app,
+            req_with_revisions(COOKIE, body, Some(&cap), Some(&obj), None),
+        )
+        .await
+    });
     tokio::select! {
         _ = hold.started.notified() => {},
         result = &mut task => panic!("停止未到发包前同步点：{:?}", result),
@@ -13555,7 +13589,11 @@ async fn per_op_managed_send_is_delivered_once() {
     assert_eq!(j2["state"], "confirmed", "{j2}");
     assert_eq!(j2["nativeId"], "msg_act_per_op_send", "{j2}");
     assert_eq!(f.service.prompt_posts(), 1, "must post prompt exactly once");
-    assert_eq!(f.service.writes(), 1, "must perform exactly one upstream write");
+    assert_eq!(
+        f.service.writes(),
+        1,
+        "must perform exactly one upstream write"
+    );
 }
 
 #[tokio::test]
@@ -13592,7 +13630,11 @@ async fn per_op_managed_without_steer_sends_once() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "queue-only send must succeed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "queue-only send must succeed: {text}"
+    );
     let body = json(&text);
     assert_eq!(body["state"], "confirmed", "{body}");
     assert_eq!(f.service.prompt_posts(), 1);
@@ -13754,8 +13796,14 @@ async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
     let ev0 = &view0["windowsAdmissionEvidence"];
     let launch_form = ev0["launchForm"].as_str().expect("launchForm").to_owned();
     let tui_sha = ev0["tuiSha256"].as_str().expect("tuiSha256").to_owned();
-    let service_sha = ev0["serviceSha256"].as_str().expect("serviceSha256").to_owned();
-    let contract_sha = ev0["contractSha256"].as_str().expect("contractSha256").to_owned();
+    let service_sha = ev0["serviceSha256"]
+        .as_str()
+        .expect("serviceSha256")
+        .to_owned();
+    let contract_sha = ev0["contractSha256"]
+        .as_str()
+        .expect("contractSha256")
+        .to_owned();
 
     // 先完成一次正常发送，用于验证后续身份撤销下既有动作仍只读可读。
     let (s_ok, t_ok) = post_at_view(
@@ -13795,8 +13843,14 @@ async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
         .iter()
         .find(|o| o["operation"] == "stop_session")
         .unwrap();
-    assert_eq!(send_op["allowed"], false, "revoked send must be disallowed in view");
-    assert_eq!(stop_op["allowed"], true, "other operation must stay allowed");
+    assert_eq!(
+        send_op["allowed"], false,
+        "revoked send must be disallowed in view"
+    );
+    assert_eq!(
+        stop_op["allowed"], true,
+        "other operation must stay allowed"
+    );
 
     let (s_blk, t_blk) = post_at_view(
         &f,
@@ -13809,8 +13863,16 @@ async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
         ),
     )
     .await;
-    assert_eq!(s_blk, StatusCode::CONFLICT, "revoked send must fail closed: {t_blk}");
-    assert_eq!(f.service.prompt_posts(), 1, "revoked send must emit 0 new prompt writes");
+    assert_eq!(
+        s_blk,
+        StatusCode::CONFLICT,
+        "revoked send must fail closed: {t_blk}"
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "revoked send must emit 0 new prompt writes"
+    );
 
     // 2. 写入更高优先级的身份级反例撤销（覆盖所有操作）
     f.store
@@ -13869,7 +13931,11 @@ async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
         ),
     )
     .await;
-    assert_eq!(s_ro, StatusCode::OK, "existing action readback must remain intact: {t_ro}");
+    assert_eq!(
+        s_ro,
+        StatusCode::OK,
+        "existing action readback must remain intact: {t_ro}"
+    );
     assert_eq!(json(&t_ro)["state"], "confirmed");
     assert_eq!(f.service.prompt_posts(), 1);
 }
@@ -13920,8 +13986,15 @@ async fn per_op_queue_legacy_missing_evidence_blocks_auto_dispatch() {
         )
         .unwrap()
     });
-    assert_eq!(state, "queued", "legacy row missing turn evidence must stay queued");
-    assert_eq!(f.service.prompt_posts(), 1, "must not auto-dispatch legacy row");
+    assert_eq!(
+        state, "queued",
+        "legacy row missing turn evidence must stay queued"
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "must not auto-dispatch legacy row"
+    );
 }
 
 #[tokio::test]
@@ -13930,8 +14003,14 @@ async fn per_op_queue_direct_steer_without_outbox_row_is_rejected() {
     let f = start_case(Case::RegisteredA).await;
     let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
     assert_eq!(v_status, StatusCode::OK, "{view}");
-    let cap = view["capabilityRevision"].as_str().expect("capabilityRevision").to_owned();
-    let obj = view["objectRevision"].as_str().expect("objectRevision").to_owned();
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+    let obj = view["objectRevision"]
+        .as_str()
+        .expect("objectRevision")
+        .to_owned();
     let steer_body = serde_json::json!({
         "actionId": "act_direct_steer_rejected",
         "sessionId": f.session_id,
@@ -13951,8 +14030,15 @@ async fn per_op_queue_direct_steer_without_outbox_row_is_rejected() {
     )
     .await;
     assert!(
-        matches!(status, StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+        ),
         "direct steer without outbox row must be rejected: {status} {reply}"
     );
-    assert_eq!(f.service.prompt_posts(), 0, "must produce zero upstream writes");
+    assert_eq!(
+        f.service.prompt_posts(),
+        0,
+        "must produce zero upstream writes"
+    );
 }

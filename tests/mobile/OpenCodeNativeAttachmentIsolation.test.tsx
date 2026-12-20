@@ -15,6 +15,9 @@ vi.mock("@/mobile/useOpenCodeNative", () => ({
       revision: 1,
       complete: true,
       capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
       messages: [],
       pending: [],
       inbox: [],

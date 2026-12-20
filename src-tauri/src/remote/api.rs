@@ -6471,7 +6471,10 @@ pub async fn session_attachment(
     };
     if let Some(observed) = observed_revisions.as_ref() {
         let current = binding
-            .and_then(|token| st.opencode_native.observed_revisions_for(&device_id, &sid, token))
+            .and_then(|token| {
+                st.opencode_native
+                    .observed_revisions_for(&device_id, &sid, token)
+            })
             .map(|snapshot| snapshot.capability_revision);
         if !crate::services::opencode_native::types::same_revision(
             observed.capability_revision.as_deref(),

@@ -360,111 +360,114 @@ export default function OpenCodeNativeQueue({
   }, [anchor, sessionId, readBindingToken, settle]);
   /** `onAccepted`：仅在本次提交拿到**确定已受理/已定案**的回执时调用（本地撤回回填
    *  只走这条；未确认/被拒绝不回填，避免与仍在队列的原项重复）。 */
-  const execute = useCallback(async (
-    operation: NativeOperation,
-    onAccepted?: (action: ActionView) => void,
-    frozenCapabilityRevision?: string,
-    frozenRowRevision?: string
-  ): Promise<boolean> => {
-    // 暂停/撤回只操作兔维斯尚未派发的本地项，不需要服务归属；重绑/恢复派发仍受门。
-    const localOnly =
-      (operation.kind === "set_outbox_paused" && operation.paused) ||
-      operation.kind === "retract_outbox";
-    if ((!bindingToken && !localOnly) || busyRef.current || anchor || historyIncomplete)
-      return false;
-    if (readPersistedIds(sessionId, windowIdentity) === null) {
-      syncControlAnchors();
-      return false;
-    }
-    const currentAnchor = storedAnchor(sessionId, readBindingToken, windowIdentity);
-    if (currentAnchor !== null || readPersistedIds(sessionId, windowIdentity) === null) {
-      syncControlAnchors();
-      return false;
-    }
-    if (writeBlockedCode != null && !localOnly) return false;
-    // I2：读取失败期间绑定令牌只是旧快照的附属——新派发类操作（rebind_outbox）
-    // 双重禁止（另一道是按钮 disabled）；本地暂停/撤回与只读核对不受影响。
-    if ((readFailed || loadError) && !localOnly) return false;
-    busyRef.current = true;
-    setBusy(true);
-    setError(false);
-    setNoticeKey(null);
-    const actionId = newNativeActionId();
-    const epoch = loadEpoch.current;
-    postingControls.add(actionId);
-    if (!addControlAnchor(sessionId, actionId, readBindingToken, windowIdentity)) {
-      postingControls.delete(actionId);
-      busyRef.current = false;
-      setBusy(false);
-      setAnchor(storedAnchor(sessionId, readBindingToken, windowIdentity));
-      setNoticeKey("mobile.openCodeNative.receipt.actionStorageUnavailable");
-      setError(true);
-      return false;
-    }
-    setAnchor(actionId);
-    try {
-      const action = await submitOpenCodeAction(
-        {
-          actionId,
-          sessionId,
-          bindingToken: (localOnly ? readBindingToken : bindingToken) ?? "",
-          operation,
-        },
-        undefined,
-        undefined,
-        windowIdentity,
-        frozenCapabilityRevision,
-        undefined,
-        frozenRowRevision
-      );
-      settle(action, actionId, epoch);
-      const accepted =
-        action.actionId === actionId &&
-        isConclusiveAction(action) &&
-        action.state !== "not_sent" &&
-        action.state !== "not_accepted";
-      if (accepted) onAccepted?.(action);
-      return accepted;
-    } catch (error) {
-      const code = error instanceof ApiError ? nativeErrorCode(error) : null;
-      if (error instanceof ApiError && error.status !== null && isDefiniteRefusal(code)) {
-        // 派发前受控拒绝（含 B1 归属门）：后端在 reserve 之前就拒绝 ⇒ 确定没有写出，
-        // 本次锚没有可核对的动作，必须清掉，不能显示“结果未知”把控制锁死。
-        removeControlAnchor(sessionId, actionId, windowIdentity);
-        if (loadEpoch.current !== epoch) return false;
-        setAnchor(storedAnchor(sessionId, readBindingToken, windowIdentity));
-        setNoticeKey(nativeErrorKey(code) ?? "mobile.openCodeNative.outbox.readFailed");
-        if (!localOnly && code) onBindingRefusal?.(code);
-      } else {
-        if (loadEpoch.current !== epoch) return false;
-        // 网络异常/传输与响应类 409/未收录码：可能已写出，锚保留（只读核对）。
-        setNoticeKey("mobile.openCodeNative.outbox.readFailed");
+  const execute = useCallback(
+    async (
+      operation: NativeOperation,
+      onAccepted?: (action: ActionView) => void,
+      frozenCapabilityRevision?: string,
+      frozenRowRevision?: string
+    ): Promise<boolean> => {
+      // 暂停/撤回只操作兔维斯尚未派发的本地项，不需要服务归属；重绑/恢复派发仍受门。
+      const localOnly =
+        (operation.kind === "set_outbox_paused" && operation.paused) ||
+        operation.kind === "retract_outbox";
+      if ((!bindingToken && !localOnly) || busyRef.current || anchor || historyIncomplete)
+        return false;
+      if (readPersistedIds(sessionId, windowIdentity) === null) {
+        syncControlAnchors();
+        return false;
       }
-      setError(true);
-      return false;
-    } finally {
-      postingControls.delete(actionId);
-      if (loadEpoch.current === epoch) {
+      const currentAnchor = storedAnchor(sessionId, readBindingToken, windowIdentity);
+      if (currentAnchor !== null || readPersistedIds(sessionId, windowIdentity) === null) {
+        syncControlAnchors();
+        return false;
+      }
+      if (writeBlockedCode != null && !localOnly) return false;
+      // I2：读取失败期间绑定令牌只是旧快照的附属——新派发类操作（rebind_outbox）
+      // 双重禁止（另一道是按钮 disabled）；本地暂停/撤回与只读核对不受影响。
+      if ((readFailed || loadError) && !localOnly) return false;
+      busyRef.current = true;
+      setBusy(true);
+      setError(false);
+      setNoticeKey(null);
+      const actionId = newNativeActionId();
+      const epoch = loadEpoch.current;
+      postingControls.add(actionId);
+      if (!addControlAnchor(sessionId, actionId, readBindingToken, windowIdentity)) {
+        postingControls.delete(actionId);
         busyRef.current = false;
         setBusy(false);
-        void load();
+        setAnchor(storedAnchor(sessionId, readBindingToken, windowIdentity));
+        setNoticeKey("mobile.openCodeNative.receipt.actionStorageUnavailable");
+        setError(true);
+        return false;
       }
-    }
-  }, [
-    anchor,
-    bindingToken,
-    historyIncomplete,
-    load,
-    loadError,
-    onBindingRefusal,
-    readBindingToken,
-    readFailed,
-    sessionId,
-    settle,
-    syncControlAnchors,
-    windowIdentity,
-    writeBlockedCode,
-  ]);
+      setAnchor(actionId);
+      try {
+        const action = await submitOpenCodeAction(
+          {
+            actionId,
+            sessionId,
+            bindingToken: (localOnly ? readBindingToken : bindingToken) ?? "",
+            operation,
+          },
+          undefined,
+          undefined,
+          windowIdentity,
+          frozenCapabilityRevision,
+          undefined,
+          frozenRowRevision
+        );
+        settle(action, actionId, epoch);
+        const accepted =
+          action.actionId === actionId &&
+          isConclusiveAction(action) &&
+          action.state !== "not_sent" &&
+          action.state !== "not_accepted";
+        if (accepted) onAccepted?.(action);
+        return accepted;
+      } catch (error) {
+        const code = error instanceof ApiError ? nativeErrorCode(error) : null;
+        if (error instanceof ApiError && error.status !== null && isDefiniteRefusal(code)) {
+          // 派发前受控拒绝（含 B1 归属门）：后端在 reserve 之前就拒绝 ⇒ 确定没有写出，
+          // 本次锚没有可核对的动作，必须清掉，不能显示“结果未知”把控制锁死。
+          removeControlAnchor(sessionId, actionId, windowIdentity);
+          if (loadEpoch.current !== epoch) return false;
+          setAnchor(storedAnchor(sessionId, readBindingToken, windowIdentity));
+          setNoticeKey(nativeErrorKey(code) ?? "mobile.openCodeNative.outbox.readFailed");
+          if (!localOnly && code) onBindingRefusal?.(code);
+        } else {
+          if (loadEpoch.current !== epoch) return false;
+          // 网络异常/传输与响应类 409/未收录码：可能已写出，锚保留（只读核对）。
+          setNoticeKey("mobile.openCodeNative.outbox.readFailed");
+        }
+        setError(true);
+        return false;
+      } finally {
+        postingControls.delete(actionId);
+        if (loadEpoch.current === epoch) {
+          busyRef.current = false;
+          setBusy(false);
+          void load();
+        }
+      }
+    },
+    [
+      anchor,
+      bindingToken,
+      historyIncomplete,
+      load,
+      loadError,
+      onBindingRefusal,
+      readBindingToken,
+      readFailed,
+      sessionId,
+      settle,
+      syncControlAnchors,
+      windowIdentity,
+      writeBlockedCode,
+    ]
+  );
   const disabledLocal = busy || anchor !== null || historyIncomplete;
   const disabledNative =
     disabledLocal || bindingToken === null || writeBlockedCode != null || readFailed || loadError;

@@ -342,13 +342,13 @@ fn enforce_action_revisions(
             if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
                 return stale("the outbox row revision changed");
             }
-            if snapshot.turn_object_revision.is_some() || observed.object_revision.is_some() {
-                if !same_revision(
+            if (snapshot.turn_object_revision.is_some() || observed.object_revision.is_some())
+                && !same_revision(
                     observed.object_revision.as_deref(),
                     snapshot.turn_object_revision.as_deref(),
-                ) {
-                    return stale("the busy turn revision changed");
-                }
+                )
+            {
+                return stale("the busy turn revision changed");
             }
         }
         _ => {}
@@ -3820,11 +3820,12 @@ pub async fn native_view_with(
             let mut view = view;
             #[cfg(not(windows))]
             {
-                view.capability_revision = Some(st.opencode_native.compute_mac_capability_revision(
-                    &ctx.device_id,
-                    &view,
-                    claim.route_version,
-                ));
+                view.capability_revision =
+                    Some(st.opencode_native.compute_mac_capability_revision(
+                        &ctx.device_id,
+                        &view,
+                        claim.route_version,
+                    ));
                 st.opencode_native
                     .record_observed_revisions(&ctx.device_id, &view);
             }
@@ -4303,8 +4304,8 @@ pub async fn native_action_execute(
         }
         Ok(None) => {}
         Err(error)
-            if error.code
-                == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {}
+            if error.code == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {
+        }
         Err(error) => return native_error_response(&error),
     }
     use crate::services::opencode_native::types::NativeOperation;

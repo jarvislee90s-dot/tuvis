@@ -1356,6 +1356,7 @@ pub(crate) enum RevocationScope {
 }
 
 impl RevocationScope {
+    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Operation => "operation",
@@ -1376,6 +1377,7 @@ pub(crate) struct RevocationHit {
 /// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
 /// * 内置瞬态错误守卫与必填字段校验：拒绝空 `reason_code`、`OC_TRANSPORT_TIMEOUT`、
 ///   `OC_READ_BUSY`、`OC_TRANSPORT_FAILED` 及缺必填键（返回 `Ok(false)`、零写入）。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation_conn(
     conn: &Connection,

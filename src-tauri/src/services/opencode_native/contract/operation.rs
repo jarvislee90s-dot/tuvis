@@ -59,7 +59,12 @@ fn supports_attachments(doc: &Value, schema: &Value) -> bool {
 }
 
 /// 检查路径项与操作参数：不允许未知 `$ref`、重复 `(name, in)` 或客户端无法提供的必填参数。
-fn params_compatible(doc: &Value, path: &str, method: &str, allowed_required: &[(&str, &str)]) -> bool {
+fn params_compatible(
+    doc: &Value,
+    path: &str,
+    method: &str,
+    allowed_required: &[(&str, &str)],
+) -> bool {
     let Some(path_item) = doc.get("paths").and_then(|paths| paths.get(path)) else {
         return false;
     };
@@ -113,10 +118,12 @@ fn response_delivery_safe(doc: &Value, op: &Value) -> bool {
         return false;
     };
     let delivery = schema_property(doc, schema, "delivery").or_else(|| {
-        schema_property(doc, schema, "data")
-            .and_then(|data| schema_property(doc, data, "delivery"))
+        schema_property(doc, schema, "data").and_then(|data| schema_property(doc, data, "delivery"))
     });
-    match delivery.and_then(|d| d.get("enum")).and_then(Value::as_array) {
+    match delivery
+        .and_then(|d| d.get("enum"))
+        .and_then(Value::as_array)
+    {
         None => true,
         Some(words) => only_delivery_words(words),
     }
@@ -151,8 +158,7 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
             .get("type")
             .is_none_or(|_| accepts_type(schema, "object"))
             && required_fields_supported(schema, &["text", "id", "delivery"])
-            && schema_property(doc, schema, "text")
-                .is_some_and(|text| accepts_type(text, "string"))
+            && schema_property(doc, schema, "text").is_some_and(|text| accepts_type(text, "string"))
     });
     let prompt_shape_ok = prompt_params_ok && prompt_body_ok && prompt_response_ok;
     let id_gaps = correlation_id_gaps(doc);
@@ -270,7 +276,9 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
                 && success_json_schema(op)
                     .and_then(|schema| resolve(doc, schema))
                     .and_then(|schema| schema_property(doc, schema, "interrupted"))
-                    .is_some_and(|field| field.get("type").and_then(Value::as_str) == Some("boolean"))
+                    .is_some_and(|field| {
+                        field.get("type").and_then(Value::as_str) == Some("boolean")
+                    })
         });
 
     let set_agent_ok = params_compatible(doc, AGENT_PATH, "post", &[("sessionID", "path")])

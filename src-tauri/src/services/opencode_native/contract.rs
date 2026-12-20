@@ -25,7 +25,8 @@ pub(super) const INBOX_ITEM_PATH: &str = "/api/session/{sessionID}/inbox/{inboxI
 pub(super) const FORM_LIST_PATH: &str = "/api/session/{sessionID}/form";
 pub(super) const FORM_REPLY_PATH: &str = "/api/session/{sessionID}/form/{formID}/reply";
 pub(super) const PERMISSION_LIST_PATH: &str = "/api/session/{sessionID}/permission";
-pub(super) const PERMISSION_REPLY_PATH: &str = "/api/session/{sessionID}/permission/{requestID}/reply";
+pub(super) const PERMISSION_REPLY_PATH: &str =
+    "/api/session/{sessionID}/permission/{requestID}/reply";
 pub(super) const PERMISSION_SAVED_PATH: &str = "/api/permission/saved";
 pub(super) const INTERRUPT_PATH: &str = "/api/session/{sessionID}/interrupt";
 pub(super) const AGENT_PATH: &str = "/api/session/{sessionID}/agent";
@@ -829,7 +830,11 @@ fn string_query_schema_depth(doc: &Value, schema: &Value, depth: u8, budget: &mu
     }
 }
 
-pub(super) fn schema_property<'a>(doc: &'a Value, schema: &'a Value, name: &str) -> Option<&'a Value> {
+pub(super) fn schema_property<'a>(
+    doc: &'a Value,
+    schema: &'a Value,
+    name: &str,
+) -> Option<&'a Value> {
     let field = resolve(doc, schema)?.get("properties")?.get(name)?;
     resolve(doc, field)
 }
@@ -1129,12 +1134,14 @@ mod tests {
 
         // 2. 移除 files：仅 attachments fact 变 false，纯文本 Send 等操作集合零变化。
         let mut no_files = baseline.clone();
-        assert!(no_files["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]
-            ["content"]["application/json"]["schema"]["properties"]
-            .as_object_mut()
-            .unwrap()
-            .remove("files")
-            .is_some());
+        assert!(
+            no_files["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("files")
+                .is_some()
+        );
         let facts = super::operation::evaluate_operation_contract(&no_files);
         assert!(!facts.attachments);
         assert!(facts.steer);

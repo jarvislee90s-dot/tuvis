@@ -1575,7 +1575,9 @@ export default function OpenCodeNativePanel({
    *  也不再有暂停框）。会话级停止能力/写门/未决动作单飞闸统一由下方 `stopAvailable`
    *  判定——渲染与点击共用同一个判据，避免出现「可见但点不动」的停止键。 */
   const retractAllowed =
-    owned && view !== null && operationState(view.operationDecisions?.retract, true, true) === "enabled";
+    owned &&
+    view !== null &&
+    operationState(view.operationDecisions?.retract, true, true) === "enabled";
   /** 发送能力的受控原因词（H05：门码在此出现时必须走本地化文案，机器串不上屏）。 */
   const sendReasonCode = sendDecision?.reasonCode ?? view?.capabilities.send?.reasonCode ?? null;
   /** R3/H05 会话级绑定门的在场条件（原内联表达式提为单点）：门在场且原因是归属族时，
@@ -4794,8 +4796,11 @@ export default function OpenCodeNativePanel({
                     ? DECISION_WORDS.filter(
                         (word) =>
                           p.decisions.includes(word) &&
-                          operationState(view.operationDecisions?.[decisionCapability(word)], true, true) ===
-                            "enabled"
+                          operationState(
+                            view.operationDecisions?.[decisionCapability(word)],
+                            true,
+                            true
+                          ) === "enabled"
                       )
                     : []
                 }

@@ -5778,9 +5778,8 @@ impl NativeHub {
                 .unwrap_or_default(),
             rule_revision: super::super::types::ADMISSION_RULE_REVISION,
         };
-        view.capability_revision = Some(super::super::types::compute_capability_revision(
-            &cap_input,
-        ));
+        view.capability_revision =
+            Some(super::super::types::compute_capability_revision(&cap_input));
         if let Some(device_id) = device {
             self.record_observed_revisions(device_id, &view);
         }
@@ -6120,8 +6119,8 @@ impl NativeHub {
                 let ownership_verified =
                     decision.selected_window_unique && decision.service_creation_matches;
                 // 持久撤销注册表（identity 高于 operation）；读库异常按 fail-closed 禁用。
-                let not_revoked = read_only
-                    || matches!(self.check_windows_revocation(&hub, operation), Ok(None));
+                let not_revoked =
+                    read_only || matches!(self.check_windows_revocation(&hub, operation), Ok(None));
                 WindowsAdmissionOperation {
                     operation: operation.as_str().to_owned(),
                     contract_supported,

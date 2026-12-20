@@ -1447,8 +1447,11 @@ pub(crate) struct DispatchSnapshot {
     pub permissions_trusted: bool,
     pub forms_unavailable: Option<String>,
     pub permissions_unavailable: Option<String>,
+    #[allow(dead_code)]
     pub messages_unavailable: Option<String>,
+    #[allow(dead_code)]
     pub inbox_unavailable: Option<String>,
+    #[allow(dead_code)]
     pub agents_unavailable: Option<String>,
     /// 原生 inbox 项。
     pub inbox: Vec<InboxView>,
@@ -2319,7 +2322,13 @@ impl NativeHub {
                 .and_then(|entry| entry.snapshot.as_ref())
                 .map(|snap| snap.target.directory.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            (state.source_revision, started, explicit, version, project_id)
+            (
+                state.source_revision,
+                started,
+                explicit,
+                version,
+                project_id,
+            )
         };
         let window_binding = format!(
             "{}:{}",
@@ -7770,7 +7779,8 @@ impl HubInner {
                 }
             }
         }
-        let operation_decisions = build_operation_decisions(&effective_capabilities, snapshot.as_ref());
+        let operation_decisions =
+            build_operation_decisions(&effective_capabilities, snapshot.as_ref());
         // 审批决定词与本次发布的能力表同源：Windows 的 `effective_capabilities`
         // 已在 `/view` 发布前按**当前选中窗口**的即时准入证据逐操作叠加
         // （`windows_window_capabilities`），未绑定门控也在上面收紧；因此
@@ -9230,7 +9240,11 @@ fn busy_turn_id(snapshot: &Snapshot) -> Option<&str> {
     if snapshot.runtime_state != "running" {
         return None;
     }
-    snapshot.message_ids.values().next_back().map(String::as_str)
+    snapshot
+        .message_ids
+        .values()
+        .next_back()
+        .map(String::as_str)
 }
 
 /// inbox：`payload.text`（原生形态）与顶层 `text` 都接受；未知 delivery 词不猜。

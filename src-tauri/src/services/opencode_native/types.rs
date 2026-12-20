@@ -1018,7 +1018,14 @@ pub(crate) fn compute_outbox_row_revision(
 ) -> String {
     let digest = revision_digest(
         "oc-outbox-row-v1",
-        &[owner, scope, action_id, target_route, row_status, payload_digest],
+        &[
+            owner,
+            scope,
+            action_id,
+            target_route,
+            row_status,
+            payload_digest,
+        ],
     );
     format!("row-v1-{digest}")
 }
