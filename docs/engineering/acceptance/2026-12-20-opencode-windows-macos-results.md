@@ -2,6 +2,8 @@
 
 2026-12-20 · **可复审，部分待验证（Windows 本地候选已构建，macOS 未实机执行，部分旧测试待补）**
 
+> **[已撤回 / RETRACTED]** 本文第 5 节原提供的 Release 版 `$env:TUVIS_HOME` 隔离启动命令**已撤回**。经核对 `src-tauri/src/database/connection.rs`（第 7–47 行），`TUVIS_HOME` 仅在 `cfg!(debug_assertions)` 为真的 debug/test 构建中读取；Release 生产构建完全忽略 `TUVIS_HOME`，一律使用 `dirs::home_dir()` 真实用户目录。即使使用 debug/test 构建设置 `TUVIS_HOME`，也不能保证 OpenCode、插件、观察者与用量采集等外部状态完全隔离。如需隔离验证 Release 构建，必须使用独立测试系统账号、虚拟机或经核实的等价隔离环境，不得依赖 `TUVIS_HOME`。
+
 > 本文档按[实施计划](../plans/2026-12-20-opencode-windows-macos-per-op-admission.md)第 3 节要求编写。[用户手测清单](2026-12-20-opencode-windows-macos-manual.md)保持空白，待用户并行手工测试。本文未修改 `docs/MASTER-PLAN.md`，未登记 v2.5.1 arm64，未运行 `bridge_unix.rs::live_tests` 或全量 `--ignored`。
 
 ---
@@ -174,16 +176,14 @@ cargo test --locked --features opencode-coordinator-tests --test opencode_native
 | 生成时间 | `2026-12-20T12:17:43.6276488+08:00` |
 | SHA-256 | `F064D8E36CBAA004936CC72F18957383749795C51CC2DBA6FD469CB5F7F55D59` |
 
+> 注：以上为 `CANDIDATE = 1d30f3d9` 历史 Release 产物记录。返工开始时复核磁盘现状：`src-tauri/target/release/tuvis.exe` 已不存在；当前存在 `src-tauri/target/debug/tuvis.exe`（`99341824` 字节，`LastWriteTime` `2026/12/20 18:21:26`）。
+
 ### 隔离启动与回退方式
 
-- **不要**关闭你正在使用的日常 Tuvis 或切换真实 `~/.tuvis` 目录。建议在新的 PowerShell 窗口中将 `TUVIS_HOME` 指向临时空目录后启动候选程序，并使用单独的空白测试项目与测试会话：
-  ```powershell
-  $env:TUVIS_HOME = Join-Path $env:TEMP 'tuvis-opencode-manual-test'
-  New-Item -ItemType Directory -Force -Path $env:TUVIS_HOME | Out-Null
-  & 'E:\LLMproject\Github\tuvis-worktree2\src-tauri\target\release\tuvis.exe'
-  ```
-- 打开该实例配对的远程页面，对照[用户手测清单](2026-12-20-opencode-windows-macos-manual.md)逐项记录（Windows 普通托管预期 H01–H10 适用；手工 `--server` 预期仅可读不可写）。
-- **回到原有应用**：关闭该临时 `tuvis.exe` 窗口，重新打开你原本安装的 Tuvis 即可。
+- **重要更正（已撤回原命令）**：原此处提供的 Release 版 `$env:TUVIS_HOME` PowerShell 隔离启动命令已**完全撤回并移除**。`src-tauri/src/database/connection.rs`（第 7–47 行）明确规定 `TUVIS_HOME` 仅在 `cfg!(debug_assertions)` 为真的 debug/test 构建中生效；Release 生产构建会直接忽略 `TUVIS_HOME` 并使用 `dirs::home_dir()` 对应的真实用户目录，误按原命令启动会直接读写日常 `~/.tuvis` 数据。即使在 debug/test 构建中设置 `TUVIS_HOME`，OpenCode、插件、观察者及采集等状态也不保证完全隔离。
+- **正确隔离方式**：隔离验证 Release 构建必须使用**独立测试系统账号、虚拟机或经核实的等价隔离环境**（不要为测试修改生产数据目录策略）。
+- 打开该隔离实例配对的远程页面，对照[用户手测清单](2026-12-20-opencode-windows-macos-manual.md)逐项记录（Windows 普通托管预期 H01–H10 适用；手工 `--server` 预期仅可读不可写）。
+- **回到原有应用**：退出并结束隔离测试环境中的 `tuvis.exe` 进程，切回日常账号或重新打开原本安装的 Tuvis 即可。
 - **macOS 复测**：目前无可用 macOS 构建产物；待在 macOS 检出 `1d30f3d9` 并执行第 4 节 macOS 命令与 `pnpm tauri build --no-bundle` 后，再按 `shasum -a 256 src-tauri/target/release/tuvis` 对照手测。
 
 ### 建议原设计会话重点复审的 3 个位置
