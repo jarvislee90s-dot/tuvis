@@ -279,6 +279,7 @@ impl NqLocatorError {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_formal_read_error(self) -> CodexAppFormalReadError {
         match self {
             Self::ThreadInvalid => CodexAppFormalReadError::SessionIdInvalid,
@@ -383,6 +384,7 @@ impl NqBusy {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct NativeQueueAppThreadLocator {
     pub data_root: PathBuf,
@@ -665,6 +667,7 @@ static READER_EXPECTED: std::sync::OnceLock<
         )
     )
 ))]
+#[allow(dead_code)]
 static TEST_READER_EXPECTED: std::sync::Mutex<
     Option<crate::remote::codex_native_queue_reader::protocol::Expected>,
 > = std::sync::Mutex::new(None);
@@ -778,6 +781,7 @@ pub(crate) fn startup_scope_for_approved_paths(
         )
     )
 ))]
+#[allow(dead_code)]
 pub(crate) fn set_startup_scope(
     scope: crate::remote::codex_native_queue_reader::process::StartupScope,
 ) {
@@ -871,6 +875,7 @@ fn reader_expected_slot(
         )
     )
 ))]
+#[allow(dead_code)]
 pub(crate) fn set_reader_expected(
     expected: crate::remote::codex_native_queue_reader::protocol::Expected,
 ) {
@@ -976,6 +981,7 @@ pub(crate) fn m1_runtime_absent_for_test() -> bool {
     established().is_none()
 }
 
+#[allow(dead_code)]
 pub(crate) fn reader_expected_slot_is_empty_for_test() -> bool {
     TEST_READER_EXPECTED
         .lock()
@@ -1255,6 +1261,7 @@ impl BoundRolloutFile {
 /// 一次性验证并绑定全部消费对象：state/history 为「钉句柄 + 只读连接」，
 /// rollout 为已验句柄。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) struct VerifiedBoundLocator {
     pub(crate) state: BoundSqliteConn,
     pub(crate) history: Option<BoundSqliteConn>,
@@ -1288,6 +1295,7 @@ pub(crate) fn parent_locator_call_counts() -> (usize, usize) {
 
 /// 复用已建立的运行态定位器完成 `verify_and_bind`（线程不符/未绑定一律 `None`）。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn bound_verified_locator(thread_id: &str) -> Option<VerifiedBoundLocator> {
     #[cfg(all(test, windows))]
     BOUND_VERIFIED_LOCATOR_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1387,6 +1395,7 @@ fn path_is_reparse_point(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn path_present(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -1558,6 +1567,7 @@ impl NativeQueueAppThreadLocator {
     ///    未绑定则同路径出现任何对象即漂移（绝不补用、绝不传路径）；
     /// 3. 索引 `rollout_path` 先纯文本对位（不符绝不打开替代对象），再钉句柄，
     ///    首行从**同一句柄**读取并逐字段对位。
+    #[allow(dead_code)]
     pub(crate) fn verify_and_bind(&self) -> Result<VerifiedBoundLocator, NqLocatorError> {
         // 1. state：钉主库（无 FILE_SHARE_DELETE）+ 只读查询连接。
         let state = BoundSqliteConn::open(
@@ -1660,6 +1670,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// 打开正文或 POST 写前复核：只要求证明绑定仍成立（绑定对象随返回值析构）。
+    #[allow(dead_code)]
     pub(crate) fn verify_unchanged(&self) -> Result<(), NqLocatorError> {
         #[cfg(all(test, windows))]
         VERIFY_UNCHANGED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1667,6 +1678,7 @@ impl NativeQueueAppThreadLocator {
     }
 
     /// A 专用会话源：仅返回已批准的唯一 A，零通用历史扫描。
+    #[allow(dead_code)]
     pub(crate) fn a_session_source(&self) -> SessionsResponse {
         SessionsResponse {
             sessions: vec![Session {
@@ -1704,6 +1716,7 @@ impl NativeQueueAppThreadLocator {
     /// 正文查询直接复用 `verify_and_bind` 返回的 history 连接（钉句柄跨
     /// SQLite 打开与查询），绝不再按路径另开库；未绑定 history 返回
     /// `ThreadMissing`，绝不补用后来出现的库。
+    #[allow(dead_code)]
     pub(crate) fn read_formal_messages(
         &self,
         limit: usize,
@@ -1857,6 +1870,7 @@ impl NativeQueueAppThreadLocator {
     /// 父端不得从 HTTP / SQLite 记录 / argv 用户参数 / PATH 取得这两个值。
     ///
     /// 成功时**同时**登记读者 `Expected`（供后续六操作使用）。
+    #[allow(dead_code)]
     pub(crate) fn resolve_via_reader(
         data_root: &Path,
         codex_home: &Path,
@@ -1875,6 +1889,7 @@ impl NativeQueueAppThreadLocator {
     /// 绑定，若每次 Resolve 都覆盖全局槽，两张卡的 `Expected` 会相互覆盖（设计
     /// 「不允许全局 reader 槽在两张卡间相互覆盖」）。调用方拿到
     /// `(locator, expected)` 后按动作持有 `expected`，供该 offer 的后续操作使用。
+    #[allow(dead_code)]
     pub(crate) fn resolve_via_reader_unregistered(
         data_root: &Path,
         codex_home: &Path,
@@ -2080,6 +2095,7 @@ impl NativeQueueAppThreadLocator {
     /// 只给「按已证 A 定位描述寻址」的窄调用点用（IPC 候选支路）：它只需要
     /// `rollout.path` 这一条**已证**路径文本，不触发任何读者调用、不开任何库。
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(crate) fn reader_expected_for_ipc(
         &self,
     ) -> Option<crate::remote::codex_native_queue_reader::protocol::Expected> {

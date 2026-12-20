@@ -2046,6 +2046,7 @@ async fn run_queue_once(
 }
 
 #[cfg(all(any(windows, target_os = "macos"), not(test)))]
+#[allow(clippy::too_many_arguments)]
 async fn run_queue_once(
     locator: NativeQueueAppThreadLocator,
     expected: Option<crate::remote::codex_native_queue_reader::protocol::Expected>,

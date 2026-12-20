@@ -401,6 +401,7 @@ pub(crate) fn install_test_reader_client(client: Option<Arc<dyn ReaderClient>>) 
 /// - 生产构建：复用缓存的 `ProcessReaderClient::for_current_process()`（pin 一次）；
 /// - `cfg(test)`：只读当前线程注入的脚本客户端；未注入一律
 ///   `HostUnavailable(Executable)` 显式拒绝，**没有真实进程兜底**。
+#[allow(dead_code)]
 pub(crate) fn run_once(call: &ReaderCall) -> Result<ReaderOutcome, ReaderClientError> {
     #[cfg(test)]
     {
