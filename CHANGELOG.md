@@ -8,6 +8,21 @@
      存在；新增版本时两份文件同批更新（发版文档纪律见 docs/operations/RELEASE.md）。
      网站（tuvis-website）构建时按双源同步：本文件 → 中文站，CHANGELOG.en.md → 英文站。 -->
 
+## [0.7.2] - 2026-12-20
+
+### 修复
+
+- **正式版启用 Codex Desktop 原生队列发送（macOS & Windows）**。修复 v0.7.1 正式版（Release）未编入 `codex-ordinary-native` 与 `--tuvis-nq-reader-v1` 隔离读者、导致自动退回旧 Desktop IPC 并误报「当前 Codex 桌面版本未验证远程发送能力（`capability_unverified`）」的问题。新增可进入正式版的 `codex-ordinary-native` Cargo 特性（`codex-ordinary-native-dev` 保留为兼容别名），并在 `release.yml` 与 CI 中正式启用。
+- **内置已实机验证的契约指纹（方案 A）**。随正式版内置经实机验证的 `codex queue` 契约指纹 `60570621…`（不锁 Codex 版本号或二进制哈希），用户安装正式版即可开箱使用，无需手工运行离线登记脚本。运行期仍对官方签名宿主、包内 Mach-O/EXE、实时 `argv` / `queue_1.sqlite` schema / `formal` 契约执行完整只读核验；一旦上游契约变更仍自动 fail-closed 停发，且本机 `evidence-v1.json` 的撤销或损坏记录始终优先覆盖内置项。
+
+### 升级须知
+
+- **macOS 辅助功能重新授权**：正式版 `Tuvis.app` 使用独立签名，首次在正式版中使用极窄 AX 停止/继续控制时，请在「系统设置 → 隐私与安全性 → 辅助功能」中为正式版 `Tuvis.app` 开启授权。
+
+### 工程
+
+- `evidence.rs` 为 macOS 证据读取补充 `file.take(EVIDENCE_MAX_BYTES + 1)` 上限保护（防 TOCTOU 文件增长），并新增内置契约哈希一致性与优先级单测。
+
 ## [0.7.1] - 2026-12-19
 
 ### 新增

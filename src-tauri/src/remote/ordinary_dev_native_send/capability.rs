@@ -404,6 +404,7 @@ impl SemanticEvidence {
 /// 规范 JSON：键**字典序**、无多余空白、只允许整数/字符串/布尔/数组/对象。
 ///
 /// **拒绝**浮点、`null` 值与重复键（含任意嵌套层级）。
+#[allow(dead_code)]
 pub(crate) fn canonical_json(raw: &str) -> Result<String, CanonicalJsonError> {
     reject_duplicate_keys(raw)?;
     let value: serde_json::Value = serde_json::from_str(raw)
@@ -412,6 +413,7 @@ pub(crate) fn canonical_json(raw: &str) -> Result<String, CanonicalJsonError> {
 }
 
 /// 规范 JSON 的拒绝类别（`Display` 只给稳定短码，不回显输入）。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CanonicalJsonError {
     Invalid(String),
@@ -469,6 +471,7 @@ fn canonicalize_value(value: &serde_json::Value) -> Result<String, CanonicalJson
 }
 
 /// 拒绝重复键（任意嵌套对象层级）：原文层扫描，不依赖 serde 的后者覆盖行为。
+#[allow(dead_code)]
 fn reject_duplicate_keys(raw: &str) -> Result<(), CanonicalJsonError> {
     struct Frame {
         keys: std::collections::BTreeSet<String>,

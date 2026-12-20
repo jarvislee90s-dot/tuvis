@@ -197,12 +197,7 @@ fn detect_runtime(session: &Session) -> OwnedRuntime {
     // 不从 Cookie/请求/端口/feature 名构造。未装配 ⇒ 落回下方 legacy/policy 判定。
     #[cfg(all(
         windows,
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     if let Some(runtime) = crate::remote::ordinary_dev_native_send::runtime() {
         let _ = runtime;

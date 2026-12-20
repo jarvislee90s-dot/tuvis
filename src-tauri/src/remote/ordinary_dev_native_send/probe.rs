@@ -83,6 +83,7 @@ pub(crate) struct ObservedApproval {
 /// 观测**当前**事实（生产与测试共用同一入口）。
 ///
 /// `None` 的 `argv`/`storage`/`formal` 表示该项未证——策略层只关闭受影响能力。
+#[allow(dead_code)]
 pub(crate) fn observe_facts(
     host_generation: &str,
     expected: &crate::remote::codex_native_queue_reader::protocol::Expected,
@@ -412,7 +413,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         )
     }
 
-    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
         let (file, path, stamp) =
             crate::remote::codex_native_queue::host_probe_kernel::open_cli_shared_read(
                 install_root,
@@ -1227,7 +1228,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         same_file_identity_posix(image, expected)
     }
 
-    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
         open_macos_cli_in_bundle(install_root)
     }
 
@@ -2543,6 +2544,7 @@ fn originator_allowlist() -> Vec<String> {
 /// 两侧必须完全一致，否则「登记脚本写出的黄金向量」与「运行端真实观测」会算出
 /// 不同 F，证据永远无法命中。因此这里直接复用生产侧同一组常量与列表构造器
 /// （唯一差别是 `history_columns` 取 reader 实际消费的完整列清单）。
+#[allow(dead_code)]
 fn default_formal() -> FormalContract {
     FormalContract {
         // 与生产同形：reader 实际消费的 state 列按同一顺序进 F。
@@ -2576,6 +2578,7 @@ fn default_formal() -> FormalContract {
 /// 规则侧 argv 契约（`codex queue` 的唯一已消费形状）。
 ///
 /// 仅在**声明探针已通过**时由调用方使用；本函数不做 spawn。
+#[allow(dead_code)]
 pub(crate) fn canonical_argv_contract() -> ArgvContract {
     ArgvContract {
         subcommand: "queue".into(),
@@ -2604,6 +2607,7 @@ pub(crate) fn canonical_argv_contract() -> ArgvContract {
 }
 
 /// 规则侧 queue 存储契约（现场 `queue_1.sqlite` 的两张表形状）。
+#[allow(dead_code)]
 pub(crate) fn canonical_storage_contract() -> StorageContract {
     // 与生产观测（`read_table_contract`）**逐字同形**：`PRAGMA table_info` 对
     // 主键列给出的 `pk` 序号是非零值，黄金向量必须同形，否则同一张表在「真实
@@ -2653,6 +2657,7 @@ pub(crate) fn canonical_storage_contract() -> StorageContract {
 }
 
 /// 规则侧正式记录契约。
+#[allow(dead_code)]
 pub(crate) fn canonical_formal_contract() -> FormalContract {
     default_formal()
 }
@@ -2671,6 +2676,7 @@ pub(crate) fn canonical_formal_contract() -> FormalContract {
 /// ```
 ///
 /// 任一项契约缺失 ⇒ `None`（不导出半份契约，避免把「未证」伪装成已证）。
+#[allow(dead_code)]
 pub(crate) fn export_observed_contracts_json(facts: &ObservedFacts) -> Option<String> {
     let argv = facts.argv.as_ref()?;
     let storage = facts.storage.as_ref()?;

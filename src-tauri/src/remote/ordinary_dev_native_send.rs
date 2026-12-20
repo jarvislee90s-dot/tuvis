@@ -26,14 +26,7 @@
 
 #![cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +125,7 @@ pub(crate) struct OrdinaryOffer {
     /// 设置 epoch。
     pub settings_epoch: u64,
     /// 宿主代际（票上冻结值）。
+    #[allow(dead_code)]
     pub host_generation: String,
     /// 包/CLI 版本（票上冻结值）。
     #[allow(dead_code)]
@@ -217,12 +211,14 @@ impl OfferBookInner {
         Some(self.entries.remove(index))
     }
 
+    #[allow(dead_code)]
     fn get(&self, action_id: &str) -> Option<&OrdinaryOffer> {
         self.entries
             .iter()
             .find(|entry| entry.action_id == action_id)
     }
 
+    #[allow(dead_code)]
     fn len_after_cleanup(&mut self, now: i64) -> usize {
         self.entries.retain(|entry| entry.expires_at > now);
         self.entries.len()
@@ -894,6 +890,7 @@ pub(crate) fn runtime() -> Option<Arc<OrdinaryDevRuntime>> {
 }
 
 /// 清空运行许可与 offer 簿（仅测试与进程退出清理）。
+#[allow(dead_code)]
 pub(crate) fn reset_runtime() {
     *runtime_slot()
         .lock()
@@ -946,6 +943,7 @@ pub(crate) fn publish_offer(offer: OrdinaryOffer, now: i64) -> bool {
 }
 
 /// 读取（不消费）某 action 的 offer（用于 GET 幂等投影 / 状态核对）。
+#[allow(dead_code)]
 pub(crate) fn peek_offer(action_id: &str) -> Option<OrdinaryOffer> {
     book()
         .lock()
@@ -972,6 +970,7 @@ pub(crate) fn take_offer(
 }
 
 /// 当前活跃 offer 数（清理过期后；诊断与测试断言用）。
+#[allow(dead_code)]
 pub(crate) fn active_offer_count(now: i64) -> usize {
     book()
         .lock()
@@ -982,6 +981,7 @@ pub(crate) fn active_offer_count(now: i64) -> usize {
 /// 设置 epoch 变化时撤销全部未登记 offer（已登记动作走持久证据，不依赖本簿）。
 ///
 /// 返回撤销条数。只清内存簿，不写账本、不删持久事实。
+#[allow(dead_code)]
 pub(crate) fn revoke_all_offers() -> usize {
     let mut inner = book().lock().unwrap_or_else(|error| error.into_inner());
     let count = inner.entries.len();
@@ -1039,6 +1039,7 @@ impl BindError {
 /// * `Expected` 随返回的 `OrdinaryOffer` 按动作持有。
 ///
 /// 必须在受控阻塞边界（`spawn_blocking`）内调用：它启动 reader 子进程。
+#[allow(dead_code)]
 pub(crate) fn bind_action_target(
     runtime: &OrdinaryDevRuntime,
     data_root: &std::path::Path,

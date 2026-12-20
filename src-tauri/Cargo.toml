@@ -91,9 +91,11 @@ native-queue-reader-tests = ["native-queue-e2e"]
 # 路由门。`windows-codex-native-core` 只表示共用内核已编入，**不构成**正向装配：
 # 「scope 真、native-dev 假」但编入了 core 的构建不得判 `ProvenAbsent`（按
 # `Unavailable` 处理）。
-# 跨平台（Windows / macOS debug）普通 dev 原生队列核心与运行策略：
+# 跨平台（Windows / macOS）普通原生队列核心与运行策略：
 codex-native-queue-core = []
-codex-ordinary-native-dev = ["codex-native-queue-core"]
+# 生产正式版可编入的普通原生队列入口（支持 debug 与 release）。
+codex-ordinary-native = ["codex-native-queue-core"]
+codex-ordinary-native-dev = ["codex-ordinary-native"]
 
 windows-codex-dev-policy = []
 windows-codex-dev-scope = ["windows-codex-dev-policy"]

@@ -3773,14 +3773,7 @@ fn resolve_session_thread_key(
     }
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     if crate::remote::ordinary_dev_native_send::assembled()
         && session.form == crate::session::ProcessForm::App
@@ -3814,17 +3807,18 @@ pub(crate) const CANDIDATE_THREAD_MISMATCH: &str = "codex_candidate_thread_misma
 /// 后者是**静态身份不符**（线程/形态/宿主错配）。
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub(crate) const CANDIDATE_SEND_ROUTE_CHANGED: &str = "codex_send_route_changed";
@@ -4871,26 +4865,12 @@ async fn native_queue_action_status(
     let candidate = super::codex_native_queue::candidate_enabled();
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     let ordinary = crate::remote::ordinary_dev_native_send::assembled();
     #[cfg(not(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     )))]
     let ordinary = false;
     if !candidate && !ordinary {
@@ -6317,14 +6297,7 @@ pub async fn queue_edit(
         }
         #[cfg(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         if !crate::remote::ordinary_dev_native_send::validate_path_reference_attachments(
             &session.project_path,
@@ -6444,16 +6417,7 @@ pub async fn queue_force_continue(
         Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     };
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     let is_ordinary_nq = {
         use crate::services::codex_desktop_ipc::types::ControlRoute;
         matches!(
@@ -6461,16 +6425,7 @@ pub async fn queue_force_continue(
             Ok(Some(ref row)) if row.route == ControlRoute::DesktopNativeQueue
         ) && crate::remote::ordinary_dev_native_send::assembled()
     };
-    #[cfg(not(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    )))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
     let is_ordinary_nq = false;
     if !is_ordinary_nq {
         if let Err(code) = st.codex_control.send_gate_static() {
@@ -6721,29 +6676,11 @@ pub async fn queue_resume(
     let Some(key) = resolve_session_thread(&st, &session) else {
         return not_found();
     };
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     let is_ordinary_nq = session.agent_type.tool_id() == "codex"
         && session.form == crate::session::ProcessForm::App
         && crate::remote::ordinary_dev_native_send::assembled();
-    #[cfg(not(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    )))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
     let is_ordinary_nq = false;
     if !is_ordinary_nq {
         if let Err(code) = st.codex_control.send_gate_static() {

@@ -4,20 +4,21 @@
 fn main() {
     // R6-0：原生队列隔离读者的**第一分支**。必须在 `lib::run()` / Tauri / 日志 /
     // 数据库 / 监听 / 配对 / CLI / monitor 之前分派；命中唯一保留参数后无论成功
-    // 与否都立即退出，绝不落回主应用。只有 Windows debug 且相关特性打开时编入，
-    // 普通发行/非 Windows 不存在此分支。
+    // 与否都立即退出，绝不落回主应用。仅在编入 `codex-native-queue-core`（含正式版）
+    // 或 debug 候选/测试特性时编入。
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
             feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope"
+                )
+            )
         )
     ))]
     if let Some(exit_code) =
@@ -32,16 +33,17 @@ fn main() {
     // `--tuvis-nq-reader-v1` 必须非零退出，绝不启动日志/建库/监听/配对。
     #[cfg(not(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
             feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope"
+                )
+            )
         )
     )))]
     if std::env::args_os()

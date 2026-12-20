@@ -13,6 +13,21 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.7.2] - 2026-12-20
+
+### Fixed
+
+- **Enabled Codex Desktop native queue sending in Release builds (macOS & Windows).** Fixed v0.7.1 official Release builds omitting `codex-ordinary-native` and the `--tuvis-nq-reader-v1` isolated reader, which caused macOS and Windows clients to fall back to the legacy Desktop IPC path and show `capability_unverified`. Added the release-capable `codex-ordinary-native` Cargo feature (`codex-ordinary-native-dev` remains as a compatible alias) and enabled it in `release.yml` and CI.
+- **Built-in verified contract fingerprint (Option A).** Official builds now embed the live-verified `codex queue` contract fingerprint (`60570621…`) without pinning Codex app versions or binary hashes, so users can send immediately without running an offline registration script. Every action still performs full runtime read-only verification of the officially signed host, bundled Mach-O/EXE, live `argv`, `queue_1.sqlite` schema, and `formal` contract; upstream contract drift still fails closed, and local `evidence-v1.json` revocations or corruption always override the built-in entry.
+
+### Upgrade notes
+
+- **macOS Accessibility re-authorization:** The official `Tuvis.app` binary uses a separate signature from dev builds. To use narrow AX stop/continue in the official app, re-enable Accessibility permission for `Tuvis.app` under System Settings → Privacy & Security → Accessibility.
+
+### Engineering
+
+- Hardened macOS `evidence-v1.json` reading with `file.take(EVIDENCE_MAX_BYTES + 1)` against TOCTOU growth, and added unit tests covering built-in contract hash parity and local-vs-builtin resolution precedence.
+
 ## [0.7.1] - 2026-12-19
 
 ### Added

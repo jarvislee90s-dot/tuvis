@@ -708,14 +708,7 @@ pub fn run() {
     //   ② identifier 是普通 Windows 实例（不是 M1/UIA/Mac 候选、不是专用 dev）；
     //   ③ 候选互斥已判完：M1 与 UIA 候选都未接管本次进程（会提前 return/exit）。
     // 错误候选先拒绝，**不**在判定前触碰惰性 DB（那会先迁移/建库）。
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-ordinary-native"))]
     {
         let identifier = context.config().identifier.as_str();
         // 资格判定是**纯函数**（不碰 DB）；不成立就直接跳过，绝不先访问惰性库。
@@ -724,15 +717,12 @@ pub fn run() {
         // 记录装配结果（不再 `let _ =` 丢弃）：装配失败必须能在启动日志里查到，
         // 否则「运行态没起来」只能靠后续请求 503 反推。
         let installed = remote::ordinary_dev_native_send::startup_install_if_eligible(
-            cfg!(any(
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-ordinary-native-dev"
-            )),
+            cfg!(feature = "codex-ordinary-native"),
             identifier,
             isolated_candidate,
         );
         log::info!(
-            "普通 dev 原生队列装配结果: installed={} touched_store={}",
+            "普通原生队列装配结果: installed={} touched_store={}",
             installed.installed,
             installed.touched_store
         );

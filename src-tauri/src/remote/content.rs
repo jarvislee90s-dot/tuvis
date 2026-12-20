@@ -4370,17 +4370,18 @@ pub(crate) fn read_codex_thread_rows_bound(
 /// debug/release、非 Windows 不编入）。
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub(crate) fn messages_page_from_reader(

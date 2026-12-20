@@ -48,51 +48,54 @@ pub const NATIVE_QUEUE_TICKET_TTL_MS: i64 = 120_000;
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue;
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue_delivery;
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue_identity;
@@ -101,17 +104,18 @@ pub mod codex_native_queue_identity;
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue_reader;
@@ -147,14 +151,19 @@ compile_error!("native-queue-reader-tests is only allowed in Windows/macOS debug
 // ============================================================
 #[cfg(all(
     feature = "codex-native-queue-core",
-    not(all(any(windows, target_os = "macos"), debug_assertions))
+    not(any(windows, target_os = "macos"))
 ))]
-compile_error!("codex-native-queue-core is only allowed in Windows/macOS debug builds");
+compile_error!("codex-native-queue-core is only allowed on Windows/macOS");
+#[cfg(all(
+    feature = "codex-ordinary-native",
+    not(any(windows, target_os = "macos"))
+))]
+compile_error!("codex-ordinary-native is only allowed on Windows/macOS");
 #[cfg(all(
     feature = "codex-ordinary-native-dev",
-    not(all(any(windows, target_os = "macos"), debug_assertions))
+    not(any(windows, target_os = "macos"))
 ))]
-compile_error!("codex-ordinary-native-dev is only allowed in Windows/macOS debug builds");
+compile_error!("codex-ordinary-native-dev is only allowed on Windows/macOS");
 #[cfg(all(
     feature = "windows-codex-dev-policy",
     not(all(windows, debug_assertions))
@@ -252,27 +261,23 @@ pub mod power;
 // 绑定与有界 offer，不碰 M1 全局单例、不建专用 profile。门与内核族一致。
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 pub mod ordinary_dev_native_send;
 // macOS 官方宿主探测与原生 CLI 执行器（TeamIdentifier + Mach-O + 拒 bin/codex shell 包装）。
 #[cfg(all(
     target_os = "macos",
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue_macos;
@@ -825,27 +830,13 @@ pub fn remote_set_windows_codex_text_preference(kind: String, enabled: bool) -> 
     // 只在本进程已装配普通运行许可时推进（专用/M1/发行构建不消费该 epoch）。
     // 已登记动作**不受**偏好变化影响（其核对只走持久证据原路），因此这里只清
     // 内存簿，不改动作行、不改设备批准、不触发探测或投递。
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-ordinary-native"))]
     if changed {
         if let Some(runtime) = crate::remote::ordinary_dev_native_send::runtime() {
             runtime.advance_settings_epoch();
         }
     }
-    #[cfg(not(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-ordinary-native-dev"
-        )
-    )))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-ordinary-native")))]
     let _ = changed;
     Ok(())
 }
@@ -3529,29 +3520,13 @@ pub(crate) async fn run_server_task_with_revision(
             if setup_hub.http_bound_token() == 0 {
                 setup_state.codex_control.stop();
                 crate::inject::queue::abort_flush_loop();
-                #[cfg(all(
-                    windows,
-                    debug_assertions,
-                    any(
-                        feature = "windows-codex-native-core",
-                        feature = "windows-codex-ordinary-native-dev"
-                    )
-                ))]
+                #[cfg(all(windows, feature = "codex-native-queue-core"))]
                 ordinary_dev_native_send::abort_ordinary_flush_loop();
             }
         }
     };
     server::run_ordinary_dev_recovery(&state);
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     ordinary_dev_native_send::spawn_ordinary_flush_loop(state.clone());
     #[cfg(windows)]
     serve_control.spawn_setup(setup_future);
@@ -4311,16 +4286,7 @@ fn stop_server_core(
     // 后、落账前」+ stop→start 间隙丢失的跃迁事件。abort_flush_loop 自取
     // FLUSH_LOOP_HANDLE 自己的锁，与 SERVER_HANDLE 不嵌套（两把锁不嵌套纪律保持）
     crate::inject::queue::abort_flush_loop();
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev"
-        )
-    ))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     ordinary_dev_native_send::abort_ordinary_flush_loop();
     // M4 T0a：停止 = 已建立 SSE 连接即时断开。热重启路径同样断——监听没了连接必死，
     // 显式断开让注册表即刻一致，不依赖任务 abort 的 Drop 时序
