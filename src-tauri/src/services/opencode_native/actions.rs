@@ -11034,34 +11034,34 @@ fn turn_evidence_for_record(
         .filter(|s| !s.is_empty())
         .unwrap_or(native_id)
         .to_owned();
-    let linked_reply = records.iter().find(|item| {
-        let role = item
-            .get("type")
-            .or_else(|| item.get("role"))
-            .or_else(|| item.pointer("/info/role"))
-            .and_then(Value::as_str);
-        if role != Some("assistant") {
-            return false;
-        }
-        let parent = item
-            .get("parentID")
-            .or_else(|| item.get("parent_id"))
-            .or_else(|| item.get("replyTo"))
-            .or_else(|| item.pointer("/info/parentID"))
-            .and_then(Value::as_str);
-        let turn = item
-            .get("turnID")
-            .or_else(|| item.get("turn_id"))
-            .or_else(|| item.pointer("/info/turnID"))
-            .and_then(Value::as_str);
-        parent == Some(native_id) || turn == Some(started_turn_id.as_str())
-    });
-    let terminal = if let Some(reply) = linked_reply {
-        let interrupted = reply.get("interrupted").and_then(Value::as_bool) == Some(true)
-            || reply
-                .pointer("/info/interrupted")
-                .and_then(Value::as_bool)
-                == Some(true)
+    let linked_replies: Vec<&Value> = records
+        .iter()
+        .filter(|item| {
+            let role = item
+                .get("type")
+                .or_else(|| item.get("role"))
+                .or_else(|| item.pointer("/info/role"))
+                .and_then(Value::as_str);
+            if role != Some("assistant") {
+                return false;
+            }
+            let parent = item
+                .get("parentID")
+                .or_else(|| item.get("parent_id"))
+                .or_else(|| item.get("replyTo"))
+                .or_else(|| item.pointer("/info/parentID"))
+                .and_then(Value::as_str);
+            let turn = item
+                .get("turnID")
+                .or_else(|| item.get("turn_id"))
+                .or_else(|| item.pointer("/info/turnID"))
+                .and_then(Value::as_str);
+            parent == Some(native_id) || turn == Some(started_turn_id.as_str())
+        })
+        .collect();
+    let is_interrupted = |reply: &Value| {
+        reply.get("interrupted").and_then(Value::as_bool) == Some(true)
+            || reply.pointer("/info/interrupted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 reply
                     .get("finish")
@@ -11073,29 +11073,29 @@ fn turn_evidence_for_record(
                 .pointer("/error/name")
                 .or_else(|| reply.pointer("/info/error/name"))
                 .and_then(Value::as_str)
-                == Some("MessageAbortedError");
-        if interrupted {
-            Some("interrupted")
+                == Some("MessageAbortedError")
+    };
+    let terminal = if linked_replies.iter().any(|reply| is_interrupted(reply)) {
+        Some("interrupted")
+    } else if let Some(reply) = linked_replies.last().copied() {
+        let completed = reply
+            .pointer("/time/completed")
+            .or_else(|| reply.pointer("/info/time/completed"))
+            .and_then(Value::as_i64)
+            .is_some()
+            || matches!(
+                reply
+                    .get("finish")
+                    .or_else(|| reply.pointer("/info/finish"))
+                    .and_then(Value::as_str),
+                Some("stop" | "end_turn")
+            );
+        if completed && matches!(session_turn, SessionTurnObservation::Idle { .. }) {
+            Some("natural_end")
+        } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+            Some("active")
         } else {
-            let completed = reply
-                .pointer("/time/completed")
-                .or_else(|| reply.pointer("/info/time/completed"))
-                .and_then(Value::as_i64)
-                .is_some()
-                || matches!(
-                    reply
-                        .get("finish")
-                        .or_else(|| reply.pointer("/info/finish"))
-                        .and_then(Value::as_str),
-                    Some("stop" | "end_turn")
-                );
-            if completed && matches!(session_turn, SessionTurnObservation::Idle { .. }) {
-                Some("natural_end")
-            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
-                Some("active")
-            } else {
-                None
-            }
+            None
         }
     } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
         Some("active")
@@ -11223,41 +11223,9 @@ impl NativeHub {
                         .map_err(store_error)?;
                     }
                 }
-            } else if let Some(evidence) =
-                queue::get_turn_evidence_conn(conn, head_action_id).map_err(store_error)?
-            {
-                if evidence.started_turn_id.is_none() {
-                    if let Some(prev_turn_id) = evidence.previous_turn_id.as_deref() {
-                        if let (
-                            Some(expected_busy),
-                            SessionTurnObservation::Idle {
-                                busy: Some(observed_busy),
-                                idle: Some(observed_idle),
-                            },
-                        ) = (
-                            prev_turn_id
-                                .strip_prefix("busy:")
-                                .and_then(|s| s.parse::<i64>().ok()),
-                            session_turn,
-                        ) {
-                            if *observed_busy == expected_busy && *observed_idle >= *observed_busy {
-                                queue::record_previous_turn_terminal_for_queued_row_conn(
-                                    conn,
-                                    head_action_id,
-                                    &head_row.session_id,
-                                    &head_row.directory,
-                                    &head_row.service_id,
-                                    head_row.runtime_pid,
-                                    head_row.runtime_started_at_ms,
-                                    prev_turn_id,
-                                    "natural_end",
-                                )
-                                .map_err(store_error)?;
-                            }
-                        }
-                    }
-                }
             }
+            // 无前序队列行时绝不仅凭 time.idle >= time.busy 推导 natural_end；
+            // 缺少与上一回合匹配的助手终态证据时保持 Unknown，交由用户显式动作处理。
             Ok(())
         })
     }

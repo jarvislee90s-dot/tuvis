@@ -85,6 +85,9 @@ pub(crate) struct OutboxRuntime {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// (store epoch, listener token, worker)。listener token 0 = 非 Windows 生命周期。
     task: Mutex<Option<(u64, u64, tokio::task::JoinHandle<()>)>>,
+    /// 逐 scope 的轻量退避：针对 `Active`/`Unknown` 队首记录 `(head_action_id, next_allowed, streak)`，
+    /// 避免在 1 Hz tick 下无限高频空转观察。
+    scope_backoff: Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
 }
 
 /// `start_outbox_gated` 在同一所有权闸内的决定：启动、已运行、拒绝旧装配。
@@ -102,6 +105,7 @@ impl Default for OutboxRuntime {
             ready_token: AtomicU64::new(0),
             locks: Mutex::new(HashMap::new()),
             task: Mutex::new(None),
+            scope_backoff: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -470,43 +474,55 @@ impl NativeHub {
     pub(crate) fn windows_outbox_worker_scopes(
         &self,
     ) -> Result<Vec<(String, String, String)>, super::types::NativeError> {
-        self.store().with(|conn| {
-            // 逐窗路径不再 JOIN 旧 SID 路由表：这里只枚举 scope 与 FIFO 顺序；
-            // 路由完整键、active 与版本由 `flush_outbox_scoped` 的最终 claim 逐窗
-            // CAS 权威判定（不匹配只会被 claim 拒绝并给队首记换窗原因，不会绕过守卫）。
-            //
-            // H1（后台不能清除拒绝原因后悄悄投递）：带**永久拒绝原因**（换窗 CAS
-            // 拒绝 / 附件内容证据拒绝）的排队项不计入 worker 唤醒——与
-            // `flush_outbox_scoped` 的队首永久阻断臂同源，二者排除同一原因集合。
-            // 若该行不是队首，scope 仍会经其它可派发行被枚举，flush 逐项查询照旧
-            // 在队首处整队停止；若 scope 只剩阻断行，则不再每轮空转唤醒。
-            let mut stmt = conn.prepare("SELECT x.scope,a.session_id,a.directory,o.action_id,MIN(o.seq)
-                FROM opencode_windows_queue_actions x JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
-                JOIN opencode_outbox o ON o.action_id=x.action_id
-                JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
-                WHERE t.paused=0 AND a.state IN ('queued','dispatching')
-                    AND (a.reason_code IS NULL OR (a.state='queued'
-                        AND a.reason_code IS NOT ?1 AND a.reason_code IS NOT ?2))
-                GROUP BY x.scope,a.session_id,a.directory ORDER BY MIN(o.seq)")?;
-            let rows = stmt.query_map(
-                [
-                    super::types::codes::OC_ROUTE_WINDOW_MISMATCH,
-                    super::types::codes::OC_ATTACHMENT_REFUSED,
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
+        if !self.outbox_runtime().enabled.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let candidates = self.store().with(|conn| {
+            // 逐窗路径不再 JOIN 旧 SID 路由表：先找每个 `(scope, session_id, directory)`
+            // 的真实队首 `MIN(o.seq)`，再排除队首本身带永久拒绝原因（或正在 dispatching）的 scope；
+            // 避免把永久阻断的队首在 GROUP BY 前滤掉而误选第二行导致每轮空转唤醒。
+            let mut stmt = conn.prepare(
+                "SELECT x.scope, a.session_id, a.directory, o.action_id, a.state, a.reason_code
+                 FROM opencode_windows_queue_actions x
+                 JOIN opencode_windows_queue_scopes t ON t.scope = x.scope
+                 JOIN opencode_outbox o ON o.action_id = x.action_id
+                 JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id
+                 WHERE t.paused = 0
+                   AND a.state IN ('queued', 'dispatching')
+                   AND o.seq = (
+                       SELECT MIN(o2.seq)
+                       FROM opencode_windows_queue_actions x2
+                       JOIN opencode_outbox o2 ON o2.action_id = x2.action_id
+                       JOIN opencode_native_actions a2 ON a2.action_id = o2.action_id AND a2.session_id = o2.session_id
+                       WHERE x2.scope = x.scope
+                         AND a2.session_id = a.session_id
+                         AND a2.directory = a.directory
+                         AND a2.state IN ('queued', 'dispatching')
+                   )
+                 ORDER BY o.seq",
             )?;
-            let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst);
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?;
             let mut out = Vec::new();
             for row in rows {
-                let (scope, session_id, directory, head_action_id) = row?;
-                if !claim_open {
+                let (scope, session_id, directory, head_action_id, head_state, head_reason) = row?;
+                if head_state == "dispatching"
+                    || matches!(
+                        head_reason.as_deref(),
+                        Some(
+                            super::types::codes::OC_ROUTE_WINDOW_MISMATCH
+                                | super::types::codes::OC_ATTACHMENT_REFUSED
+                        )
+                    )
+                {
                     continue;
                 }
                 let previous = crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
@@ -519,11 +535,50 @@ impl NativeHub {
                 // 仅被明确中断的队首停止轮询；Active/Unknown 仍唤醒以便 flush 执行
                 // 只读观察并持久化自然结束/中断证据，实际派发仍由 flush 与 claim 双重校验。
                 if previous != PreviousTurn::Interrupted {
-                    out.push((scope, session_id, directory));
+                    out.push((scope, session_id, directory, head_action_id, previous));
                 }
             }
             Ok::<_, rusqlite::Error>(out)
-        }).map_err(|_| super::types::NativeError::new(super::actions::action_codes::STORE_FAILED, "outbox unavailable"))
+        }).map_err(|_| super::types::NativeError::new(super::actions::action_codes::STORE_FAILED, "outbox unavailable"))?;
+
+        let now = std::time::Instant::now();
+        let mut backoff = self
+            .outbox_runtime()
+            .scope_backoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = Vec::new();
+        for (scope, session_id, directory, head_action_id, previous) in candidates {
+            if matches!(previous, PreviousTurn::Active | PreviousTurn::Unknown) {
+                if let Some((last_head, next_allowed, streak)) = backoff.get_mut(&scope) {
+                    if *last_head == head_action_id {
+                        if now < *next_allowed {
+                            continue;
+                        }
+                        *streak = streak.saturating_add(1).min(3);
+                        let delay_secs = match *streak {
+                            1 => 2,
+                            2 => 4,
+                            _ => 8,
+                        };
+                        *next_allowed = now + std::time::Duration::from_secs(delay_secs);
+                    } else {
+                        *last_head = head_action_id;
+                        *streak = 0;
+                        *next_allowed = now + std::time::Duration::from_secs(2);
+                    }
+                } else {
+                    backoff.insert(
+                        scope.clone(),
+                        (head_action_id, now + std::time::Duration::from_secs(2), 0),
+                    );
+                }
+            } else {
+                backoff.remove(&scope);
+            }
+            out.push((scope, session_id, directory));
+        }
+        Ok(out)
     }
 
     /// 远程生命周期中的唯一后台消费者；不依赖 watch/详情页订阅。

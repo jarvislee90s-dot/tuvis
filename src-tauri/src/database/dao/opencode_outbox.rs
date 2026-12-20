@@ -671,12 +671,14 @@ pub(crate) fn bind_started_turn_for_row_conn(
     conn.execute(
         "UPDATE opencode_outbox SET \
             turn_terminal_evidence = CASE \
-                WHEN started_turn_id IS NULL THEN ?8 \
-                ELSE COALESCE(turn_terminal_evidence, ?8) \
+                WHEN turn_terminal_evidence IS NULL OR turn_terminal_evidence = 'active' \
+                    THEN COALESCE(?8, turn_terminal_evidence) \
+                ELSE turn_terminal_evidence \
             END, \
             started_turn_id = COALESCE(started_turn_id, ?7) \
          WHERE action_id = ?1 \
            AND session_id = ?2 \
+           AND (started_turn_id IS NULL OR started_turn_id = ?7) \
            AND EXISTS ( \
                SELECT 1 FROM opencode_native_actions a \
                WHERE a.action_id = opencode_outbox.action_id \
@@ -745,7 +747,7 @@ pub(crate) fn record_turn_terminal_for_row_conn(
 /// F5（A09）：队列首行在入队时观察到原回合正在执行（previous_turn_id 已记录，
 /// started_turn_id 为空），当观察到该原回合自然结束或中断时，更新本行的
 /// turn_terminal_evidence；绝不把不同回合号的事件归给它。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn record_previous_turn_terminal_for_queued_row_conn(
     conn: &Connection,
     action_id: &str,
@@ -2976,5 +2978,62 @@ mod tests {
             super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", None).unwrap(),
             PreviousTurn::NaturalEnd
         );
+    }
+
+    #[test]
+    fn rework_bind_started_turn_preserves_interrupted_and_rejects_mismatch() {
+        let conn = queued_fixture();
+        // 先将 turn_terminal_evidence 置为 interrupted（此时 started_turn_id 仍为 NULL）。
+        super::set_turn_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: None,
+                started_turn_id: None,
+                turn_terminal_evidence: Some("interrupted".into()),
+            },
+        )
+        .unwrap();
+        // 绑定 started_turn_id 时传入 natural_end / active / None 都绝不得覆盖已有的 interrupted。
+        let updated = super::bind_started_turn_for_row_conn(
+            &conn,
+            "a",
+            "s",
+            "/project",
+            "svc",
+            1,
+            1,
+            "turn-1",
+            Some("natural_end"),
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+        let evidence = super::get_turn_evidence_conn(&conn, "a").unwrap().unwrap();
+        assert_eq!(evidence.started_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(
+            evidence.turn_terminal_evidence.as_deref(),
+            Some("interrupted"),
+            "started_turn_id 为空时绑定也不得覆盖已有的 interrupted"
+        );
+        // 传入不同的 started_turn_id 必须拒绝更新（返回 0 行）。
+        let mismatched = super::bind_started_turn_for_row_conn(
+            &conn,
+            "a",
+            "s",
+            "/project",
+            "svc",
+            1,
+            1,
+            "turn-2",
+            Some("natural_end"),
+        )
+        .unwrap();
+        assert_eq!(
+            mismatched, 0,
+            "started_turn_id 已绑定为 turn-1 时必须拒绝 turn-2"
+        );
+        let after = super::get_turn_evidence_conn(&conn, "a").unwrap().unwrap();
+        assert_eq!(after.started_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(after.turn_terminal_evidence.as_deref(), Some("interrupted"));
     }
 }

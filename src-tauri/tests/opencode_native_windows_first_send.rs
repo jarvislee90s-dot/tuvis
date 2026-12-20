@@ -14346,14 +14346,75 @@ fn seed_f5_assistant_reply(
 #[tokio::test]
 async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     let _serial = fixture_serial_guard().await;
+    // 子场景 A：原回合仍忙时入队；仅将 time.idle >= time.busy 而不给助手完成证据时，
+    // 绝不得推导 natural_end 或自动派发首项。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 99}));
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (status, text) = post_action(
+            &f,
+            json!({
+                "actionId": "act_rework_f5_busy_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pause failed: {text}");
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (status, text) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_rework_f5_busy_a", "忙时入队"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "enqueue busy_a: {text}");
+        assert_eq!(json(&text)["state"], "queued", "{text}");
+        assert_eq!(f.service.prompt_posts(), 0, "暂停期间零派发");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (status, text) = post_action(
+            &f,
+            json!({
+                "actionId": "act_rework_f5_busy_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resume failed: {text}");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(f.service.prompt_posts(), 0, "原回合仍忙时恢复不得派发");
+
+        // 仅翻转 time.idle >= time.busy（无助手完成证据）：保持 Unknown/Active，不得派发。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        assert_eq!(
+            f.service.prompt_posts(),
+            0,
+            "缺少正向助手终态证据时不得仅凭 time.idle >= time.busy 放行"
+        );
+    }
+
+    // 子场景 B：无在途原回合（no_previous_proven）时暂停入队甲、乙、丙；
+    // 恢复后严格按 甲 confirmed -> 甲自然结束 -> 乙 confirmed -> 乙自然结束 -> 丙 confirmed 接力。
     let f = production_case(Case::RegisteredA).await;
     let sid = f.session_id.clone();
     let token = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
 
-    // 1. 原回合仍忙：无历史队列行也不得误判为 no_previous_proven。
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 99}));
-
-    // 暂停本地队列（通过真实 Router set_outbox_paused）。
     let rev = product_outbox(&f).await["revision"]
         .as_u64()
         .expect("outbox revision");
@@ -14371,7 +14432,6 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     assert_eq!(status, StatusCode::OK, "pause failed: {text}");
     assert_eq!(f.service.prompt_posts(), 0);
 
-    // 暂停下依次排入甲、乙、丙。
     let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
     for (id, msg) in [
         ("act_rework_f5_a", "甲"),
@@ -14384,7 +14444,6 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     }
     assert_eq!(f.service.prompt_posts(), 0, "暂停期间零派发");
 
-    // 2. 原回合仍忙时恢复：新增业务派发 0。
     let rev = product_outbox(&f).await["revision"]
         .as_u64()
         .expect("outbox revision");
@@ -14400,16 +14459,12 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "resume failed: {text}");
-    tokio::time::sleep(Duration::from_millis(1600)).await;
-    assert_eq!(f.service.prompt_posts(), 0, "原回合仍忙时恢复不得派发");
 
-    // 3. 原回合自然结束：只放行甲。
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
     let a = wait_action_state(&f.app, "act_rework_f5_a", "confirmed", Duration::from_secs(15)).await;
     assert_eq!(a["nativeId"], "msg_act_rework_f5_a");
     assert_eq!(f.service.prompt_posts(), 1, "只应派发甲");
 
-    // 4. 甲已 confirmed（但无回合自然结束证据）：乙不得被放行。
+    // 甲已 confirmed（但无回合自然结束证据）：乙不得被放行。
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(
         f.service.prompt_posts(),
@@ -14417,7 +14472,7 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
         "confirmed 仅证明送达，不得释放乙"
     );
 
-    // 5. 甲回合自然结束（关联 msg_act_rework_f5_a）：放行乙。
+    // 甲回合自然结束（关联 msg_act_rework_f5_a）：放行乙。
     seed_f5_assistant_reply(
         &f.service,
         "reply_rework_f5_a",
@@ -14434,7 +14489,7 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(f.service.prompt_posts(), 2, "乙未自然结束不得释放丙");
 
-    // 6. 乙回合自然结束：放行丙。
+    // 乙回合自然结束：放行丙。
     seed_f5_assistant_reply(
         &f.service,
         "reply_rework_f5_b",
@@ -14495,8 +14550,8 @@ async fn rework_f5_interrupted_turn_blocks_successor() {
     let sid = f.session_id.clone();
     let token = f.binding_token.clone();
 
-    // 暂停后排入甲、乙，恢复并在原回合自然结束后只发甲；甲中断后乙永久不得续派。
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    // 无在途原回合时暂停排入甲、乙，恢复后只发甲；甲中断后乙永久不得续派。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 201}));
     let rev = product_outbox(&f).await["revision"]
         .as_u64()
         .expect("outbox revision");
@@ -14539,8 +14594,7 @@ async fn rework_f5_interrupted_turn_blocks_successor() {
     .await;
     assert_eq!(status, StatusCode::OK, "resume failed: {text}");
 
-    // 原回合结束，只发甲。
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 201}));
+    // 只发甲。
     let a = wait_action_state(
         &f.app,
         "act_rework_f5_int_a",
