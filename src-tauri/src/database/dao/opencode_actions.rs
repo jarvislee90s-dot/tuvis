@@ -439,6 +439,30 @@ pub(crate) fn reserve_scoped_in_transaction(
     windows_send_binding: Option<&str>,
     scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
 ) -> rusqlite::Result<ReserveDao> {
+    reserve_scoped_with_revisions_in_transaction(
+        tx,
+        new,
+        now_ms,
+        windows_send_binding,
+        scope,
+        None,
+        None,
+    )
+}
+
+/// F4：与 [`reserve_scoped_in_transaction`] 同一事务，在**新建行**时原子写入
+/// 观测到的 `capability_revision` 与 `object_revision`；既有行（含历史 NULL 行）
+/// 绝不借新请求的重算修订号补写或覆盖。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_scoped_with_revisions_in_transaction(
+    tx: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+) -> rusqlite::Result<ReserveDao> {
     if let Some(row) = get_action_conn(tx, new.action_id)? {
         if row.device_id != new.device_id {
             return Ok(ReserveDao::Hidden);
@@ -476,8 +500,9 @@ pub(crate) fn reserve_scoped_in_transaction(
     tx.execute(
         "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
          runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
-         occupancy_key, state, created_at, updated_at, windows_send_binding) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13)",
+         occupancy_key, state, created_at, updated_at, windows_send_binding, \
+         capability_revision, object_revision) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13, ?14, ?15)",
         params![
             new.action_id,
             new.device_id,
@@ -491,7 +516,9 @@ pub(crate) fn reserve_scoped_in_transaction(
             new.payload_sha256,
             new.occupancy_key,
             now_ms,
-            windows_send_binding
+            windows_send_binding,
+            capability_revision,
+            object_revision
         ],
     )?;
     if let Some((scope, version)) = scope {
@@ -2976,6 +3003,77 @@ mod tests {
         assert_eq!(
             action_count_and_updated_at(&conn, "act-g2-old-null"),
             (1, 4_000)
+        );
+    }
+
+    #[test]
+    fn rework_reserve_persists_revisions_atomically_and_never_overwrites_legacy() {
+        let conn = mem();
+        let target = target();
+        let new = send_action("act-f4-new", &target);
+        let tx = conn.unchecked_transaction().unwrap();
+        let reserved = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            1_000,
+            None,
+            None,
+            Some("cap-v1"),
+            Some("obj-v1"),
+        )
+        .unwrap();
+        assert!(matches!(reserved, ReserveDao::New));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 重放同动作带不同修订号：返回 Existing，原修订绝不被覆盖。
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            2_000,
+            None,
+            None,
+            Some("cap-v2"),
+            Some("obj-v2"),
+        )
+        .unwrap();
+        assert!(matches!(replayed, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 历史 NULL 修订行：重放带新修订号时保持 NULL，不补写伪造依据。
+        let legacy = send_action("act-f4-legacy", &target);
+        assert!(matches!(
+            reserve_conn(&conn, &legacy, 3_000).unwrap(),
+            ReserveDao::New
+        ));
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed_legacy = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &legacy,
+            4_000,
+            None,
+            None,
+            Some("cap-recomputed"),
+            Some("obj-recomputed"),
+        )
+        .unwrap();
+        assert!(matches!(replayed_legacy, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
         );
     }
 }

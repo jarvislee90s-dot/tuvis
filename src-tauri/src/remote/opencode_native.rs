@@ -4408,25 +4408,17 @@ pub async fn native_action_execute(
         let action_id = command.action_id.clone();
         return match st
             .opencode_native
-            .execute_windows_native_action(&actor, command)
+            .execute_windows_native_action_with_revisions(
+                &actor,
+                command,
+                Some(&observed_revisions),
+            )
             .await
         {
-            Ok(view) => {
-                if let Err(err) = st.store.with(|conn| {
-                    crate::database::dao::opencode_actions::record_revisions_conn(
-                        conn,
-                        &action_id,
-                        observed_revisions.capability_revision.as_deref(),
-                        observed_revisions.object_revision.as_deref(),
-                    )
-                }) {
-                    log::warn!("opencode action revision persistence failed: {err}");
-                }
-                json_no_store(
-                    StatusCode::OK,
-                    serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
-                )
-            }
+            Ok(view) => json_no_store(
+                StatusCode::OK,
+                serde_json::to_value(view).unwrap_or_else(|_| serde_json::json!({})),
+            ),
             Err(error) => {
                 attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &error)
                     .unwrap_or_else(|| native_error_response(&error))
@@ -4525,25 +4517,19 @@ pub async fn native_action_execute(
         let action_id = command.action_id.clone();
         match st
             .opencode_native
-            .execute_pinned(&actor, &ctx.session, command, ctx.expected_target.as_ref())
+            .execute_pinned_with_revisions(
+                &actor,
+                &ctx.session,
+                command,
+                ctx.expected_target.as_ref(),
+                Some(&observed_revisions),
+            )
             .await
         {
-            Ok(view) => {
-                if let Err(err) = st.store.with(|conn| {
-                    crate::database::dao::opencode_actions::record_revisions_conn(
-                        conn,
-                        &action_id,
-                        observed_revisions.capability_revision.as_deref(),
-                        observed_revisions.object_revision.as_deref(),
-                    )
-                }) {
-                    log::warn!("opencode action revision persistence failed: {err}");
-                }
-                json_no_store(
-                    StatusCode::OK,
-                    serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
-                )
-            }
+            Ok(view) => json_no_store(
+                StatusCode::OK,
+                serde_json::to_value(&view).unwrap_or_else(|_| serde_json::json!({})),
+            ),
             Err(err) => {
                 attachment_refused_error_response(st.as_ref(), &actor.device_id, &action_id, &err)
                     .unwrap_or_else(|| native_error_response(&err))

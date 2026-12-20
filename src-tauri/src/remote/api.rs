@@ -6541,6 +6541,7 @@ pub async fn session_attachment(
             window_identity,
             binding.unwrap_or_default().to_owned(),
             body,
+            observed_revisions,
         )
         .await;
     }
@@ -7018,6 +7019,7 @@ async fn native_window_attachment(
     window_identity: String,
     binding: String,
     body: axum::body::Bytes,
+    observed_revisions: Option<crate::services::opencode_native::types::ObservedRevisions>,
 ) -> Response {
     let identity =
         match native_upload_identity(&st.opencode_native, &session, &window_identity, &binding)
@@ -7194,6 +7196,23 @@ async fn native_window_attachment(
                 );
             }
         };
+    // F4：签发对象前（DB 锁外）再次核对入口观测修订号，防止读取正文/异步核验期间漂移。
+    if let Some(observed) = observed_revisions.as_ref() {
+        let current = st
+            .opencode_native
+            .observed_revisions_for(&device_id, &session.id, &binding)
+            .map(|snapshot| snapshot.capability_revision);
+        if !crate::services::opencode_native::types::same_revision(
+            observed.capability_revision.as_deref(),
+            current.as_deref(),
+        ) {
+            discard_native_prepared_upload(prepared).await;
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "OC_BINDING_STALE" }),
+            );
+        }
+    }
     // 阶段 3：设备三查 + 对象行签发（单条短事务）。失败时回滚守卫 Drop 删除本次
     // 副本；对象行提交成功才把副本转为正式附件。
     let store = Arc::clone(&st);

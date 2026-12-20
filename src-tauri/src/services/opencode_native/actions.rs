@@ -371,6 +371,18 @@ impl NativeActionStore {
         self.reserve_with_windows_binding(device_id, target, command, None, None)
     }
 
+    pub(crate) fn reserve_with_revisions(
+        &self,
+        device_id: &str,
+        target: &NativeTarget,
+        command: &NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
+    ) -> Result<ReserveOutcome, NativeError> {
+        self.reserve_with_windows_binding_and_revisions(
+            device_id, target, command, None, None, observed,
+        )
+    }
+
     fn reserve_with_windows_binding(
         &self,
         device_id: &str,
@@ -378,6 +390,20 @@ impl NativeActionStore {
         command: &NativeCommand,
         binding: Option<&str>,
         scope: Option<crate::database::dao::opencode_outbox::WindowsActionScope<'_>>,
+    ) -> Result<ReserveOutcome, NativeError> {
+        self.reserve_with_windows_binding_and_revisions(
+            device_id, target, command, binding, scope, None,
+        )
+    }
+
+    fn reserve_with_windows_binding_and_revisions(
+        &self,
+        device_id: &str,
+        target: &NativeTarget,
+        command: &NativeCommand,
+        binding: Option<&str>,
+        scope: Option<crate::database::dao::opencode_outbox::WindowsActionScope<'_>>,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ReserveOutcome, NativeError> {
         if command.session_id != target.session_id {
             return Err(NativeError::new(
@@ -398,15 +424,18 @@ impl NativeActionStore {
             occupancy_key: occupancy.as_deref(),
         };
         let now = now_ms();
+        let cap_rev = observed.and_then(|o| o.capability_revision.as_deref());
+        let obj_rev = observed.and_then(|o| o.object_revision.as_deref());
         let outcome = self.store.with(|conn| {
-            if scope.is_some() {
-                dao::reserve_scoped_conn(conn, &new, now, binding, scope)
-            } else if binding.is_some() {
-                dao::reserve_with_windows_binding_conn(conn, &new, now, binding)
-            } else {
-                dao::reserve_conn(conn, &new, now)
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
+            let outcome = dao::reserve_scoped_with_revisions_in_transaction(
+                &tx, &new, now, binding, scope, cap_rev, obj_rev,
+            )
+            .map_err(store_error)?;
+            if matches!(&outcome, ReserveDao::New) {
+                tx.commit().map_err(store_error)?;
             }
-            .map_err(store_error)
+            Ok(outcome)
         })?;
         Ok(match outcome {
             ReserveDao::New => ReserveOutcome::New,
@@ -1101,6 +1130,18 @@ impl NativeHub {
         command: NativeCommand,
         expected: Option<&NativeTarget>,
     ) -> Result<ActionView, NativeError> {
+        self.execute_pinned_with_revisions(actor, session, command, expected, None)
+            .await
+    }
+
+    pub(crate) async fn execute_pinned_with_revisions(
+        &self,
+        actor: &NativeActor,
+        session: &Session,
+        command: NativeCommand,
+        expected: Option<&NativeTarget>,
+        observed: Option<&super::types::ObservedRevisions>,
+    ) -> Result<ActionView, NativeError> {
         // **既有行幂等回执严格零持久化**（复审阻断项）：认证 + 原 owner + 原 SID
         // + 同意图指纹命中既有行（只读回显）或同 ID 冲突时，在**创建计时器之前**
         // 返回——timings 行、计时日志、预算读取一概不产生。这两类都不是一次新的
@@ -1150,6 +1191,7 @@ impl NativeHub {
                             expected,
                             None,
                             Some(permit),
+                            observed,
                             &mut read_only,
                         )
                         .await;
@@ -1176,6 +1218,7 @@ impl NativeHub {
                 expected,
                 None,
                 None,
+                observed,
                 &mut read_only,
             )
             .await;
@@ -1202,6 +1245,17 @@ impl NativeHub {
         &self,
         actor: &NativeActor,
         command: NativeCommand,
+    ) -> Result<ActionView, NativeError> {
+        self.execute_windows_native_action_with_revisions(actor, command, None)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn execute_windows_native_action_with_revisions(
+        &self,
+        actor: &NativeActor,
+        command: NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ActionView, NativeError> {
         if !windows_action_entry_supported(&command.operation) {
             return Err(command_unsupported());
@@ -1306,6 +1360,7 @@ impl NativeHub {
                     None,
                     Some(snapshot),
                     Some(permit),
+                    observed,
                     &mut read_only,
                 )
                 .await
@@ -1840,6 +1895,7 @@ impl NativeHub {
         actor: &NativeActor,
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ReserveOutcome, RouteReserveWriteError> {
         let target = &snapshot.target;
         // 与重选/归还的写锁配对：认领期间不能换窗。
@@ -1982,12 +2038,14 @@ impl NativeHub {
                 payload_sha256: &fingerprint,
                 occupancy_key: occupancy.as_deref(),
             };
-            let reserved = match dao::reserve_scoped_in_transaction(
+            let reserved = match dao::reserve_scoped_with_revisions_in_transaction(
                 &tx,
                 &new,
                 now,
                 frozen.as_deref(),
                 Some((&scope, Some(version))),
+                observed.and_then(|o| o.capability_revision.as_deref()),
+                observed.and_then(|o| o.object_revision.as_deref()),
             )
             .map_err(RouteReserveWriteError::store)?
             {
@@ -2280,6 +2338,7 @@ impl NativeHub {
         expected: Option<&NativeTarget>,
         supplied_snapshot: Option<DispatchSnapshot>,
         supplied_permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+        observed: Option<&super::types::ObservedRevisions>,
         read_only: &mut bool,
     ) -> Result<ActionView, NativeError> {
         // 纯本地安全操作（暂停本地派发 / 撤回尚未 claim 的本地项）不需要服务身份；
@@ -2643,7 +2702,7 @@ impl NativeHub {
             // Database 计时段（网络等待不计入数据库段）。旧实现同样只对
             // `store.reserve` 计数据库段，这里保留该口径（合并后 DB 段很短）。
             let outcome = self
-                .claim_route_and_reserve_windows_action(actor, &snapshot, &command)
+                .claim_route_and_reserve_windows_action(actor, &snapshot, &command, observed)
                 .await;
             match outcome {
                 Ok(outcome) => Some(outcome),
@@ -2682,7 +2741,7 @@ impl NativeHub {
             Some(outcome) => outcome,
             None => {
                 let _db = timing.span(super::budget::Segment::Database);
-                store.reserve(&actor.device_id, &snapshot.target, &command)?
+                store.reserve_with_revisions(&actor.device_id, &snapshot.target, &command, observed)?
             }
         };
         match reserve_result {
@@ -6871,7 +6930,10 @@ impl NativeHub {
             // 回滚 = 零写：本控制动作自己也不留行（调用方按既有语义定案拒绝）。
             if claimed {
                 if let Some(target) = prioritize_target_action_id(&command.operation) {
-                    let promoted = queue::claim_scoped_prioritized_in_transaction(
+                    let expected_cap = dao::get_revisions_conn(&tx, &command.action_id)
+                        .map_err(claim_store_error)?
+                        .and_then(|(cap, _)| cap);
+                    let promoted = queue::claim_scoped_prioritized_checked_in_transaction(
                         &tx,
                         &actor.device_id,
                         &command.session_id,
@@ -6880,6 +6942,9 @@ impl NativeHub {
                         &store.epoch,
                         now_ms(),
                         scoped,
+                        expected_cap.as_deref(),
+                        None,
+                        true,
                     )
                     .map_err(claim_store_error)?;
                     if !promoted {

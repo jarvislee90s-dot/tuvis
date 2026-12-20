@@ -14228,3 +14228,89 @@ async fn rework_recursive_ref_delivery_rejects_send() {
     assert_eq!(f.service.prompt_posts(), 0);
     assert_eq!(f.service.writes(), 0);
 }
+
+#[tokio::test]
+async fn rework_f4_reserve_persists_revisions_atomically_on_valid_first_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let expected_cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision in view")
+        .to_owned();
+    assert!(!expected_cap.is_empty());
+
+    // 稳定视图重复刷新后，合法首发仍恰好 1 次。
+    let view2 = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    assert_eq!(
+        view2["capabilityRevision"].as_str(),
+        Some(expected_cap.as_str()),
+        "stable refresh must keep capabilityRevision unchanged"
+    );
+
+    let action_id = "act_rework_f4_atomic_rev";
+    let (status, text) = post_at_view(
+        &f,
+        &view2,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello f4"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+
+    let stored_cap: Option<String> = f
+        .store
+        .with(|conn| {
+            conn.query_row(
+                "SELECT capability_revision FROM opencode_native_actions WHERE action_id = ?1",
+                [action_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+    assert_eq!(
+        stored_cap.as_deref(),
+        Some(expected_cap.as_str()),
+        "capability_revision must be persisted atomically during reserve"
+    );
+}
+
+#[tokio::test]
+async fn rework_f4_rejects_stale_capability_revision_with_zero_writes() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let stale_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+
+    // 契约变更后刷新，产生新的 capabilityRevision。
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["description"] =
+        json!("contract-drift-f4");
+    f.service.set_contract(contract);
+    let fresh_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    assert_ne!(
+        stale_view["capabilityRevision"], fresh_view["capabilityRevision"],
+        "contract-only drift must rotate capabilityRevision"
+    );
+
+    let (status, text) = post_at_view(
+        &f,
+        &stale_view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_f4_stale_cap",
+            "must not write",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("OC_BINDING_STALE"),
+        "expected OC_BINDING_STALE, got {text}"
+    );
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}

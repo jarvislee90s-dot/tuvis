@@ -2320,7 +2320,8 @@ impl NativeHub {
             );
     }
 
-    /// T4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源与投影事实计算 `capabilityRevision`。
+    /// T4/F4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源、已锁窗口身份、双构建摘要
+    /// 与完整操作契约计算 `capabilityRevision`。
     #[cfg(not(windows))]
     pub(crate) fn compute_mac_capability_revision(
         &self,
@@ -2328,7 +2329,15 @@ impl NativeHub {
         view: &PublicNativeView,
         route_version: Option<i64>,
     ) -> String {
-        let (listener_generation, service_started_at_ms, explicit, service_version, project_id) = {
+        let (
+            listener_generation,
+            service_started_at_ms,
+            explicit,
+            service_version,
+            project_id,
+            contract_attachments,
+            contract_steer,
+        ) = {
             let state = self.inner.state_lock();
             let source = state.source.as_ref();
             let started = source
@@ -2338,6 +2347,8 @@ impl NativeHub {
             let version = source
                 .map(|s| s.descriptor.version.clone())
                 .unwrap_or_default();
+            let contract_attachments = source.is_some_and(|s| s.contract_attachments);
+            let contract_steer = source.is_some_and(|s| s.contract_steer);
             let project_id = state
                 .sessions
                 .get(&view.session_id)
@@ -2350,25 +2361,64 @@ impl NativeHub {
                 explicit,
                 version,
                 project_id,
+                contract_attachments,
+                contract_steer,
             )
         };
+        // F4：纳入实际已锁窗口的 pid / started_at_ms / boot，禁止退化为静态桌面标志。
+        let pinned = self
+            .inner
+            .pinned_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&view.session_id)
+            .cloned();
+        let (window_pid, window_started_at_ms, window_boot) = pinned
+            .as_ref()
+            .map(|p| {
+                (
+                    Some(p.window.pid),
+                    p.window.started_at_ms,
+                    p.window.boot.as_deref().unwrap_or_default(),
+                )
+            })
+            .unwrap_or((None, 0, ""));
         let window_binding = format!(
-            "{}:{}",
+            "{}:{}:{}:{}:{}",
             if view.desktop_bound {
                 "desktop_bound"
             } else {
                 "desktop_unbound"
             },
-            if explicit { "explicit" } else { "managed" }
+            if explicit { "explicit" } else { "managed" },
+            window_pid.map(|p| p.to_string()).unwrap_or_default(),
+            window_started_at_ms,
+            window_boot,
         );
-        let contract_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
-        let contract_digest =
-            super::types::revision_digest("oc-mac-contract-v1", &[&contract_json]);
-        let version_digest = if service_version.is_empty() {
-            String::new()
-        } else {
-            super::types::revision_digest("oc-mac-build-v1", &[&service_version])
-        };
+        // F4：双构建摘要分别从真实 TUI 进程与服务进程取样，不再复用同一个版本串摘要。
+        let tui_sha256 = window_pid
+            .and_then(|pid| (self.inner.tui_binary_sha)(pid))
+            .unwrap_or_default();
+        let service_sha256 = view
+            .service_pid
+            .and_then(|pid| (self.inner.service_binary_sha)(pid))
+            .unwrap_or_default();
+        // F4：契约摘要包含规范化操作表、逐操作裁决、子能力（附件/改投）及服务版本，
+        // 不能只序列化 capabilities 表代替契约。
+        let capabilities_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
+        let decisions_json = serde_json::to_string(&view.operation_decisions).unwrap_or_default();
+        let attachments_flag = if contract_attachments { "1" } else { "0" };
+        let steer_flag = if contract_steer { "1" } else { "0" };
+        let contract_digest = super::types::revision_digest(
+            "oc-mac-contract-v2",
+            &[
+                &service_version,
+                &capabilities_json,
+                &decisions_json,
+                attachments_flag,
+                steer_flag,
+            ],
+        );
         let input = super::types::CapabilityRevisionInput {
             platform: "macos",
             window_binding: &window_binding,
@@ -2381,8 +2431,8 @@ impl NativeHub {
             project_id: &project_id,
             directory: view.directory.as_deref().unwrap_or_default(),
             route_version,
-            tui_sha256: &version_digest,
-            service_sha256: &version_digest,
+            tui_sha256: &tui_sha256,
+            service_sha256: &service_sha256,
             contract_sha256: &contract_digest,
             rule_revision: super::types::ADMISSION_RULE_REVISION,
         };

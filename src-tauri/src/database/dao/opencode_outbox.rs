@@ -1193,7 +1193,7 @@ fn enqueue_with_window_guards(
     if inserted != 1 {
         return Err(rusqlite::Error::StatementChangedRows(inserted));
     }
-    // T4（A04）：入队时同事务冻结目标/作用域/修订号证据（缺失的字段保持 NULL）。
+    // T4/F4（A04）：入队时同事务冻结目标/作用域/路由版本/契约摘要/修订号证据（不写空串占位）。
     let (target_json, capability_revision, object_revision): (
         Option<String>,
         Option<String>,
@@ -1209,16 +1209,24 @@ fn enqueue_with_window_guards(
         )
         .optional()?
         .unwrap_or((None, None, None));
-    let route_version: Option<i64> = tx
-        .query_row(
-            "SELECT route_version FROM opencode_native_routes WHERE session_id=?1",
-            [&command.session_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let (frozen_scope, route_version) = if scoped {
+        match windows_action_scope(tx, &command.action_id)? {
+            Some((scope, version)) => (Some(scope), version),
+            None => (None, None),
+        }
+    } else {
+        let version: Option<i64> = tx
+            .query_row(
+                "SELECT route_version FROM opencode_native_routes WHERE session_id=?1",
+                [&command.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        (None, version)
+    };
     let frozen_evidence = OutboxFrozenEvidence {
         target_json,
-        scope: None,
+        scope: frozen_scope,
         route_version,
         contract_sha256: None,
         object_revision,
@@ -1305,9 +1313,60 @@ pub(crate) fn claim_scoped_prioritized_in_transaction(
     now_ms: i64,
     scoped: bool,
 ) -> rusqlite::Result<bool> {
+    claim_scoped_prioritized_checked_in_transaction(
+        conn, device_id, session_id, directory, action_id, epoch, now_ms, scoped, None, None, false,
+    )
+}
+
+/// F4：插队认领事务内同时复核当前设备有效性及目标行的冻结修订证据。
+/// - `require_device_valid = true` 时，设备被吊销或过期直接返回 `Ok(false)`；
+/// - `expected_capability_revision` / `expected_object_revision` 为 `Some(rev)` 时，
+///   目标队列行（`opencode_outbox.frozen_*`）必须非空且与 `rev` 逐字全等；
+///   旧行缺失冻结证据时一律拒绝提升，不自动派发。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "授权、目标、事务锚点与冻结修订独立传入，避免在校验前丢失或混用。"
+)]
+pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    directory: &str,
+    action_id: &str,
+    epoch: &str,
+    now_ms: i64,
+    scoped: bool,
+    expected_capability_revision: Option<&str>,
+    expected_object_revision: Option<&str>,
+    require_device_valid: bool,
+) -> rusqlite::Result<bool> {
     use crate::services::opencode_native::types::codes::{
         OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH,
     };
+    if require_device_valid && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)? {
+        return Ok(false);
+    }
+    if expected_capability_revision.is_some() || expected_object_revision.is_some() {
+        let Some(frozen) = get_frozen_evidence_conn(conn, action_id)? else {
+            return Ok(false);
+        };
+        if let Some(expected_cap) = expected_capability_revision {
+            if !crate::services::opencode_native::types::same_revision(
+                Some(expected_cap),
+                frozen.capability_revision.as_deref(),
+            ) {
+                return Ok(false);
+            }
+        }
+        if let Some(expected_obj) = expected_object_revision {
+            if !crate::services::opencode_native::types::same_revision(
+                Some(expected_obj),
+                frozen.object_revision.as_deref(),
+            ) {
+                return Ok(false);
+            }
+        }
+    }
     let pause_gate = if scoped {
         "AND EXISTS (SELECT 1 FROM opencode_windows_queue_actions x
             JOIN opencode_windows_queue_scopes t ON t.scope=x.scope WHERE x.action_id=?1 AND t.paused=0)"
@@ -2357,5 +2416,109 @@ mod tests {
             super::target_state_conn(&conn, "s", "/project").unwrap(),
             (7, true)
         );
+    }
+
+    #[test]
+    fn rework_claim_scoped_prioritized_rejects_revision_and_missing_legacy_evidence() {
+        let conn = queued_fixture();
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='s' AND directory='/project'",
+            [],
+        )
+        .unwrap();
+        // 插入冻结证据为 cap-v1 / obj-v1
+        super::set_frozen_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxFrozenEvidence {
+                target_json: Some("{}".to_owned()),
+                scope: None,
+                route_version: Some(1),
+                contract_sha256: Some("ctr-v1".to_owned()),
+                object_revision: Some("obj-v1".to_owned()),
+                capability_revision: Some("cap-v1".to_owned()),
+            },
+        )
+        .unwrap();
+        // 修订不符 -> 拒绝提升，状态保持 queued
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            1000,
+            false,
+            Some("cap-v2"),
+            Some("obj-v1"),
+            false,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM opencode_native_actions WHERE action_id='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
+
+        // 修订完全匹配 -> 提升成功
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            1000,
+            false,
+            Some("cap-v1"),
+            Some("obj-v1"),
+            false,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM opencode_native_actions WHERE action_id='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "dispatching");
+    }
+
+    #[test]
+    fn rework_claim_scoped_prioritized_rejects_legacy_null_revision() {
+        let conn = queued_fixture();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            1000,
+            false,
+            Some("cap-v1"),
+            None,
+            false,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM opencode_native_actions WHERE action_id='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
     }
 }
