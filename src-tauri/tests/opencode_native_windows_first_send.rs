@@ -346,6 +346,8 @@ struct SendServiceState {
     pending_fault_responses: AtomicUsize,
     prompt_bodies: StdMutex<Vec<Value>>,
     prompt_file_bytes: StdMutex<Vec<Vec<u8>>>,
+    /// 下一次 prompt 覆盖应答状态码与 JSON 正文；只影响一次请求。
+    prompt_reply_override: StdMutex<Option<(StatusCode, Value)>>,
     /// 下一次 prompt 已写入正式消息页，但只回 2xx 头 + 不可解析正文：
     /// 等价于「回执丢失/不可读」，客户端只能记 Unknown，绝不能自动重发。
     lose_next_prompt_reply: AtomicBool,
@@ -523,6 +525,7 @@ impl SendService {
             pending_fault_responses: AtomicUsize::new(0),
             prompt_bodies: StdMutex::new(Vec::new()),
             prompt_file_bytes: StdMutex::new(Vec::new()),
+            prompt_reply_override: StdMutex::new(None),
             lose_next_prompt_reply: AtomicBool::new(false),
             drop_next_prompt_record: AtomicBool::new(false),
             pending_fault: StdMutex::new(None),
@@ -659,6 +662,11 @@ impl SendService {
             "text": text,
             "time": { "created": created },
         }));
+    }
+
+    /// 覆盖下一次 prompt 的应答状态码与 JSON 正文；只影响一次请求。
+    fn override_next_prompt_reply(&self, status: StatusCode, body: Value) {
+        *self.state.prompt_reply_override.lock().unwrap() = Some((status, body));
     }
 
     /// 让下一次 prompt 在正式入库后丢失可读回执；只影响一次请求。
@@ -1273,6 +1281,9 @@ fn ingest_prompt(state: Arc<SendServiceState>, session_id: String, body: Value) 
     }
     state.prompt_posts.fetch_add(1, Ordering::SeqCst);
     state.prompt_bodies.lock().unwrap().push(body);
+    if let Some((status, body)) = state.prompt_reply_override.lock().unwrap().take() {
+        return (status, Json(body)).into_response();
+    }
     if state.lose_next_prompt_reply.swap(false, Ordering::SeqCst) {
         // 正式消息页已经写入（上面的 messages.push），但从客户端视角回执不可读：
         // 2xx 头后跟被截断的 JSON。生产客户端必须把结果记 Unknown，且重复同一
@@ -14619,5 +14630,176 @@ async fn rework_f5_interrupted_turn_blocks_successor() {
         f.service.prompt_posts(),
         1,
         "甲中断后乙绝不得自动续派"
+    );
+}
+
+#[tokio::test]
+async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_restart() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    let count_revocations = |store: &multi_agents_manager_lib::remote::pairing::DeviceStore| -> i64 {
+        store.with(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM opencode_native_revocations", [], |r| {
+                r.get(0)
+            })
+            .expect("count revocations")
+        })
+    };
+
+    // 1. 2xx 显式回显矛盾 messageID：经真实 settle -> record_verified_windows_revocation -> SQLite 落库。
+    f.service.override_next_prompt_reply(
+        StatusCode::OK,
+        json!({
+            "data": {
+                "messageID": "msg_contradiction_999",
+                "sessionID": sid,
+            }
+        }),
+    );
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_revoke", "触发反例撤销"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "contradicting send action: {text}");
+    let posts_after_contradiction = f.service.prompt_posts();
+    assert_eq!(posts_after_contradiction, 1, "contradicting send text={text}");
+
+    // 核对 SQLite 撤销行字段与派发契约摘要完全一致（只读查询，无直接 SQL INSERT）。
+    let rows: Vec<(String, String, String, String, String, String, String, String)> =
+        f.state.store.with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code
+                     FROM opencode_native_revocations",
+                )
+                .expect("prepare revocation query");
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .expect("query revocations")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect revocations")
+        });
+    assert_eq!(rows.len(), 1, "应恰好写入 1 条持久撤销行: {rows:?}");
+    let (scope, platform, launch_form, tui_sha, service_sha, contract_sha, operation, reason_code) =
+        &rows[0];
+    assert_eq!(scope, "operation");
+    assert_eq!(platform, "windows");
+    assert!(!launch_form.is_empty());
+    assert!(!tui_sha.is_empty());
+    assert!(!service_sha.is_empty());
+    let expected_contract_sha: String = {
+        use sha2::{Digest, Sha256};
+        let mut canonical = f.service.state.contract.lock().unwrap().clone();
+        canonical.sort_all_objects();
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(&canonical).unwrap_or_default());
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    assert_eq!(
+        contract_sha, &expected_contract_sha,
+        "撤销行 contract_sha256 必须精确等于派发时核验的契约摘要"
+    );
+    assert_eq!(operation, "send");
+    assert_eq!(reason_code, "OC_CONTRACT_ID_UNSUPPORTED");
+
+    // 另一操作/其它组合不受影响：只读核对撤销表未命中，且视图中其它操作仍不被该原因码禁用。
+    let other_count: i64 = f.state.store.with(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM opencode_native_revocations
+             WHERE (scope_kind = 'identity' AND platform = ?1 AND launch_form = ?2 AND tui_sha256 = ?3 AND service_sha256 = ?4)
+                OR (platform = ?1 AND launch_form = ?2 AND tui_sha256 = ?3 AND service_sha256 = ?4 AND contract_sha256 = ?5 AND operation = 'stop_session')
+                OR (platform = ?1 AND launch_form = ?2 AND tui_sha256 = 'other-tui-sha' AND service_sha256 = ?4 AND contract_sha256 = ?5 AND operation = 'send')",
+            rusqlite::params![platform, launch_form, tui_sha, service_sha, contract_sha],
+            |r| r.get(0),
+        )
+        .expect("count unrelated revocations")
+    });
+    assert_eq!(other_count, 0, "同组合其它操作或其它摘要组合不得被误撤销");
+
+    // 3. 同一组合后续 send 必须被拒绝且零新增上游 POST。
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_after_revoke", "撤销后禁止发送"),
+    )
+    .await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        posts_after_contradiction,
+        "撤销后不得继续向上游派发 send: status={status} text={text}"
+    );
+    assert!(
+        status != StatusCode::OK || text.contains("OC_CONTRACT_ID_UNSUPPORTED"),
+        "撤销后必须明确拒绝: status={status} text={text}"
+    );
+
+    // 4. 重启后同一组合仍被拒绝且零新增上游 POST。
+    let f = f.restart_router().await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    let view_after_restart = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    assert_eq!(
+        view_after_restart["capabilities"]["send"]["allowed"],
+        json!(false),
+        "重启后视图中 send 能力必须仍被撤销: {view_after_restart}"
+    );
+    let (status, text) = post_at_view(
+        &f,
+        &view_after_restart,
+        send_body(&sid, &token, "act_rework_f6_after_restart", "重启后仍禁止发送"),
+    )
+    .await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        posts_after_contradiction,
+        "重启后撤销仍必须生效且零新增上游 POST: status={status} text={text}"
+    );
+    assert!(
+        status != StatusCode::OK || text.contains("OC_CONTRACT_ID_UNSUPPORTED"),
+        "重启后必须明确拒绝: status={status} text={text}"
+    );
+    drop(f);
+
+    // 5. 独立夹具：非 2xx 拒绝（即使携带矛盾 messageID）不得写入任何撤销行。
+    let f_refused = production_case(Case::RegisteredA).await;
+    let sid = f_refused.session_id.clone();
+    let token = f_refused.binding_token.clone();
+    f_refused.service.override_next_prompt_reply(
+        StatusCode::CONFLICT,
+        json!({ "messageID": "msg_conflict_ignored" }),
+    );
+    let view = wait_view(&f_refused.app, &f_refused.home, &f_refused.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f_refused,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_refused", "非2xx拒绝"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refused send action: {text}");
+    assert_eq!(f_refused.service.prompt_posts(), 1);
+    assert_eq!(
+        count_revocations(&f_refused.state.store),
+        0,
+        "非 2xx 拒绝绝不得写入持久撤销"
     );
 }

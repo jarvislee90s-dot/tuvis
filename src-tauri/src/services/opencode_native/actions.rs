@@ -6522,6 +6522,10 @@ impl NativeHub {
             self.legacy_lock(&command.session_id).read_owned().await
         };
         #[cfg(windows)]
+        let dispatched_contract_sha256 = verified_contract.clone();
+        #[cfg(not(windows))]
+        let dispatched_contract_sha256: Option<String> = None;
+        #[cfg(windows)]
         let prepared = {
             let result = match verified_contract
                 .ok_or_else(binding_stale)
@@ -7419,8 +7423,17 @@ impl NativeHub {
                 .finish_dispatch_budget_cutoff(actor, &command, timing)
                 .await;
         }
-        self.settle(actor, &source, snapshot, &command, &plan, reply, timing)
-            .await
+        self.settle(
+            actor,
+            &source,
+            snapshot,
+            &command,
+            &plan,
+            dispatched_contract_sha256.as_deref(),
+            reply,
+            timing,
+        )
+        .await
     }
 
     /// **claim 事务提交前的通用授权锚点复核**（普通 Send 即时认领与重绑共用）：
@@ -8469,6 +8482,7 @@ impl NativeHub {
         &self,
         source: &Source,
         snapshot: &DispatchSnapshot,
+        dispatched_contract_sha256: Option<&str>,
         scope: dao::RevocationScope,
         operation: &str,
         reason_code: &str,
@@ -8480,6 +8494,7 @@ impl NativeHub {
                     .record_verified_windows_revocation(
                         source,
                         snapshot,
+                        dispatched_contract_sha256,
                         scope,
                         operation,
                         reason_code,
@@ -8498,7 +8513,14 @@ impl NativeHub {
         }
         #[cfg(not(windows))]
         {
-            let _ = (source, snapshot, scope, operation, reason_code);
+            let _ = (
+                source,
+                snapshot,
+                dispatched_contract_sha256,
+                scope,
+                operation,
+                reason_code,
+            );
         }
     }
 
@@ -8510,6 +8532,7 @@ impl NativeHub {
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
         plan: &Plan,
+        dispatched_contract_sha256: Option<&str>,
         reply: Result<NativeWriteReply, NativeError>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
@@ -8647,6 +8670,8 @@ impl NativeHub {
                     source,
                     snapshot,
                     command,
+                    plan,
+                    dispatched_contract_sha256,
                     target,
                     client_message_id,
                     reply,
@@ -8659,12 +8684,19 @@ impl NativeHub {
             Err(err) => Outcome::unconfirmed(Some(err.code)),
             Ok(reply) => {
                 // 正式应答反例检查：仅在 2xx 显式回显矛盾 ID 或错认 sessionID 时，
-                // 按服务端已核实身份/契约摘要写入持久撤销。瞬态超时/空列表/无 ACK/非 2xx 预期拒绝绝不撤销。
+                // 按派发时刻已核实身份/契约摘要写入持久撤销。瞬态超时/空列表/无 ACK/非 2xx 预期拒绝绝不撤销。
                 if let Some((scope, op, reason_code)) =
                     proven_reply_counterexample(plan, &snapshot.target.session_id, &reply)
                 {
-                    self.record_verified_revocation(source, snapshot, scope, op, reason_code)
-                        .await;
+                    self.record_verified_revocation(
+                        source,
+                        snapshot,
+                        dispatched_contract_sha256,
+                        scope,
+                        op,
+                        reason_code,
+                    )
+                    .await;
                 }
                 let directory = snapshot.target.directory.to_string_lossy().into_owned();
                 let card = session_card(&snapshot.target.session_id, &directory);
@@ -8772,15 +8804,32 @@ impl NativeHub {
         source: &Source,
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
+        plan: &Plan,
+        dispatched_contract_sha256: Option<&str>,
         target: &str,
         client_message_id: &str,
         reply: Result<NativeWriteReply, NativeError>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
-        // 写调用本身失败：服务端是否收到不可知 —— 原行只记未知，绝不重试。
+        // 写调用本身失败：服务端是否收到不可知 —— 原行只记未知，绝不重试，绝不写永久撤销。
         let outcome = match reply {
             Err(err) => Outcome::unconfirmed(Some(err.code)),
             Ok(reply) => {
+                // 与 settle 对齐：仅在 2xx 显式回显矛盾 ID 或错认 sessionID 时，
+                // 按派发时刻已核实身份/契约摘要写入持久撤销。
+                if let Some((scope, op, reason_code)) =
+                    proven_reply_counterexample(plan, &snapshot.target.session_id, &reply)
+                {
+                    self.record_verified_revocation(
+                        source,
+                        snapshot,
+                        dispatched_contract_sha256,
+                        scope,
+                        op,
+                        reason_code,
+                    )
+                    .await;
+                }
                 let directory = snapshot.target.directory.to_string_lossy().into_owned();
                 let card = session_card(&snapshot.target.session_id, &directory);
                 let Ok(fresh) = self.dispatch_readback(snapshot, &card).await else {
@@ -9796,10 +9845,52 @@ pub(super) fn session_card(session_id: &str, directory: &str) -> Session {
     }
 }
 
+fn non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()))
+}
+
+/// 判断 JSON 对象是否**无歧义地**表示一条原生消息对象（避免把包装/信封/会话对象的 `id` 误判为消息 ID）。
+fn is_unambiguous_message_object(obj: &Value) -> bool {
+    obj.is_object()
+        && (obj.get("parts").is_some_and(Value::is_array)
+            || obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| !role.is_empty())
+            || matches!(
+                obj.get("type")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str),
+                Some("message")
+            ))
+}
+
+/// 判断 JSON 对象是否**无歧义地**表示一条 inbox 队列项对象。
+fn is_unambiguous_inbox_item_object(obj: &Value) -> bool {
+    obj.is_object()
+        && (obj
+            .get("delivery")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.is_empty())
+            || matches!(
+                obj.get("type")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str),
+                Some("inbox" | "inbox_item")
+            )
+            || (obj.get("parts").is_some_and(Value::is_array)
+                && matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("queued" | "steered" | "cancelled" | "promoted")
+                )))
+}
+
 /// 从已核实的服务端正式应答中识别**可确定的行为矛盾/身份错认**反例。
 ///
 /// 严格边界：
-/// * 仅在 `2xx` 应答显式回显了矛盾的非空 ID 或错认的非空 `sessionID` 时触发；
+/// * 仅在 `2xx` 应答显式回显了无歧义实体字段的矛盾非空 ID 或错认的非空 `sessionID` 时触发；
+/// * 任意包装/信封/会话对象上的裸 `id` 不得触发永久撤销；
 /// * 超时、网络错误、设备库忙、空列表、缺少 ACK、非 2xx 预期拒绝一律返回 `None`，
 ///   绝不制造永久撤销。
 fn proven_reply_counterexample(
@@ -9817,12 +9908,7 @@ fn proven_reply_counterexample(
         .unwrap_or(body);
 
     // 身份反例（最高优先级）：2xx 正式应答显式声明了不同的非空 sessionID。
-    if let Some(actual_session_id) = root
-        .get("sessionID")
-        .or_else(|| root.get("sessionId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(actual_session_id) = non_empty_str(root, &["sessionID", "sessionId"]) {
         if actual_session_id != expected_session_id {
             return Some((
                 dao::RevocationScope::Identity,
@@ -9832,18 +9918,28 @@ fn proven_reply_counterexample(
         }
     }
 
-    // 操作反例：2xx 正式应答显式回显了与请求不同的非空标识。
+    // 操作反例：仅检查无歧义的实体 ID 字段。
     match plan {
         Plan::Send {
             client_message_id, ..
         } => {
-            let echoed = root
-                .get("id")
-                .or_else(|| root.get("messageID"))
-                .or_else(|| root.get("messageId"))
-                .or_else(|| root.pointer("/info/id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            let echoed = non_empty_str(root, &["messageID", "messageId"])
+                .or_else(|| {
+                    root.get("info")
+                        .filter(|v| v.is_object())
+                        .and_then(|info| {
+                            non_empty_str(info, &["messageID", "messageId"]).or_else(|| {
+                                is_unambiguous_message_object(info)
+                                    .then(|| non_empty_str(info, &["id"]))
+                                    .flatten()
+                            })
+                        })
+                })
+                .or_else(|| {
+                    is_unambiguous_message_object(root)
+                        .then(|| non_empty_str(root, &["id"]))
+                        .flatten()
+                });
             if let Some(echoed_id) = echoed {
                 if echoed_id != client_message_id {
                     return Some((
@@ -9855,12 +9951,17 @@ fn proven_reply_counterexample(
             }
         }
         Plan::Promote { item_id } => {
-            let echoed = root
-                .get("id")
-                .or_else(|| root.get("messageID"))
-                .or_else(|| root.get("messageId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            let echoed = non_empty_str(root, &["inboxID", "inboxId"])
+                .or_else(|| {
+                    root.get("item")
+                        .filter(|v| is_unambiguous_inbox_item_object(v))
+                        .and_then(|item| non_empty_str(item, &["inboxID", "inboxId", "id"]))
+                })
+                .or_else(|| {
+                    is_unambiguous_inbox_item_object(root)
+                        .then(|| non_empty_str(root, &["id"]))
+                        .flatten()
+                });
             if let Some(echoed_id) = echoed {
                 if echoed_id != item_id {
                     return Some((
@@ -27288,13 +27389,29 @@ mod tests {
             item_id: "item_expected_1".to_string(),
         };
 
-        // 正例：2xx send 显式回显了不同的 id -> 操作级反例撤销。
+        // 正例：2xx send 显式回显了不同的 messageID -> 操作级反例撤销。
         let mismatch_send = NativeWriteReply {
             status: 200,
-            body: Some(serde_json::json!({ "id": "msg_other_9" })),
+            body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
         };
         assert_eq!(
             proven_reply_counterexample(&send_plan, "ses-1", &mismatch_send),
+            Some((
+                dao::RevocationScope::Operation,
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            ))
+        );
+
+        // 正例：2xx send 显式回显了无歧义消息对象且 id 不符 -> 操作级反例撤销。
+        let mismatch_send_msg = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({
+                "info": { "id": "msg_other_9", "role": "user", "parts": [] }
+            })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &mismatch_send_msg),
             Some((
                 dao::RevocationScope::Operation,
                 "send",
@@ -27306,7 +27423,7 @@ mod tests {
         let wrong_session = NativeWriteReply {
             status: 200,
             body: Some(serde_json::json!({
-                "data": { "sessionID": "ses-other", "id": "msg_other_9" }
+                "data": { "sessionID": "ses-other", "messageID": "msg_other_9" }
             })),
         };
         assert_eq!(
@@ -27318,25 +27435,58 @@ mod tests {
             ))
         );
 
-        // 正例：2xx promote 显式回显了不同的 id -> 操作级反例撤销。
-        let mismatch_promote = NativeWriteReply {
-            status: 200,
-            body: Some(serde_json::json!({ "messageID": "item_other_2" })),
-        };
-        assert_eq!(
-            proven_reply_counterexample(&promote_plan, "ses-1", &mismatch_promote),
-            Some((
-                dao::RevocationScope::Operation,
-                "promote_inbox",
-                codes::OC_CONTRACT_ID_UNSUPPORTED,
-            ))
-        );
+        // 正例：2xx promote 显式回显了不同的 inboxID 或无歧义 inbox item -> 操作级反例撤销。
+        for mismatch_promote in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "inboxID": "item_other_2" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "item_other_2", "delivery": "steer" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&promote_plan, "ses-1", &mismatch_promote),
+                Some((
+                    dao::RevocationScope::Operation,
+                    "promote_inbox",
+                    codes::OC_CONTRACT_ID_UNSUPPORTED,
+                ))
+            );
+        }
 
-        // 反例：匹配回显、缺失 ACK（无 body / 空字段）、预期拒绝（400/403/409/500/503）绝不撤销。
+        // 反例：promote 遇到 messageID 或裸 id 包装对象不得误触发撤销。
+        for non_revoking_promote in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "messageID": "item_other_2" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "req_envelope_1" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&promote_plan, "ses-1", &non_revoking_promote),
+                None,
+                "must not revoke promote for {non_revoking_promote:?}"
+            );
+        }
+
+        // 反例：匹配回显、任意包装/信封/会话对象的裸 id、缺失 ACK（无 body / 空字段）、预期拒绝（400/403/409/500/503）绝不撤销。
         for non_revoking in [
             NativeWriteReply {
                 status: 200,
-                body: Some(serde_json::json!({ "sessionID": "ses-1", "id": "msg_expected_1" })),
+                body: Some(serde_json::json!({ "sessionID": "ses-1", "messageID": "msg_expected_1" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "req_envelope_9" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "info": { "id": "wrapper_9" } })),
             },
             NativeWriteReply {
                 status: 200,
@@ -27348,11 +27498,11 @@ mod tests {
             },
             NativeWriteReply {
                 status: 200,
-                body: Some(serde_json::json!({ "sessionID": "", "id": "" })),
+                body: Some(serde_json::json!({ "sessionID": "", "messageID": "" })),
             },
             NativeWriteReply {
                 status: 400,
-                body: Some(serde_json::json!({ "id": "msg_other_9" })),
+                body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
             },
             NativeWriteReply {
                 status: 403,
@@ -27360,7 +27510,7 @@ mod tests {
             },
             NativeWriteReply {
                 status: 409,
-                body: Some(serde_json::json!({ "id": "msg_other_9" })),
+                body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
             },
             NativeWriteReply {
                 status: 503,

@@ -3493,30 +3493,48 @@ impl NativeHub {
     }
 
     /// 从服务端已核实的绑定、契约与构建摘要写入一条持久撤销记录。
+    ///
+    /// * `Operation` 级撤销必须绑定派发/认领时刻核验的 `dispatched_contract_sha256`；
+    ///   若应答后的实时 OpenAPI 摘要与派发摘要不一致，拒绝把反例记到新契约上。
+    /// * `Identity` 级撤销不绑定契约摘要（归一化为 `""`）。
     pub(in crate::services::opencode_native) async fn record_verified_windows_revocation(
         &self,
         source: &Source,
         snapshot: &DispatchSnapshot,
+        dispatched_contract_sha256: Option<&str>,
         revocation_scope: crate::database::dao::opencode_actions::RevocationScope,
         operation: &str,
         reason_code: &str,
     ) -> Result<bool, NativeError> {
         let binding = self.windows_action_binding(snapshot)?;
-        let openapi = source.client.read_json(OPENAPI_PATH, &[]).await?;
+        let contract_sha = match revocation_scope {
+            crate::database::dao::opencode_actions::RevocationScope::Identity => "",
+            crate::database::dao::opencode_actions::RevocationScope::Operation => {
+                let Some(dispatched) = dispatched_contract_sha256.filter(|s| !s.is_empty()) else {
+                    return Ok(false);
+                };
+                let openapi = source.client.read_json(OPENAPI_PATH, &[]).await?;
+                let live_contract_sha = super::super::client::contract_sha256(&openapi);
+                // 应答后若服务契约已漂移，不得对新契约写入操作级永久撤销。
+                if live_contract_sha != dispatched {
+                    return Ok(false);
+                }
+                dispatched
+            }
+        };
         let scope = self.windows_hub_scope(
             &binding.key.session_id,
             &binding.evidence.window,
             binding.evidence.creation,
             &binding.source.descriptor,
             binding.evidence.peer,
-            &openapi,
+            &serde_json::Value::Null,
             self.windows_bound_ready().is_some(),
         );
-        let (Some(launch_form), Some(tui_sha), Some(service_sha), Some(contract_sha)) = (
+        let (Some(launch_form), Some(tui_sha), Some(service_sha)) = (
             scope.launch_form.filter(|s| !s.is_empty()),
             scope.tui_sha256.as_deref().filter(|s| !s.is_empty()),
             scope.service_sha256.as_deref().filter(|s| !s.is_empty()),
-            scope.contract_sha256.as_deref().filter(|s| !s.is_empty()),
         ) else {
             return Ok(false);
         };
