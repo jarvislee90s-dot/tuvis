@@ -100,9 +100,9 @@ describe("OpenCode macOS admission & diagnostics", () => {
       })
     );
     render(<OpenCodeNativePanel sessionId="ses_mac_1" expectedHostId="host_1" />);
-    const send = await screen.findByTestId("native-send");
-    expect(send).toBeDisabled();
-    fireEvent.click(send);
+    await waitFor(() => expect(fetchOpenCodeView).toHaveBeenCalled());
+    expect(screen.queryByTestId("native-send")).toBeNull();
+    expect(screen.queryByTestId("native-attach")).toBeNull();
     expect(submitOpenCodeAction).not.toHaveBeenCalled();
   });
 

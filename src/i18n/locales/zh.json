@@ -4480,6 +4480,9 @@
         "bindingDetails": "查看重连命令",
         "detailsToggle": "连接详情",
         "unclaimedReason": "会话仍有未完成的旧交互或路由尚未就绪，请处理后重新读取。",
+        "unclaimedReasonContract": "当前操作契约不兼容，请核对版本或契约诊断。",
+        "unclaimedReasonOwnership": "实例归属尚未核验，请确认原窗口连接后重新读取。",
+        "unclaimedReasonGeneric": "当前路由暂不可写，请查看诊断信息后重试。",
         "admissionEvidence": {
           "title": "Windows 准入证据（只读）",
           "notAuthorization": "以下是只读取证摘要，不是写授权；正式写入仍需服务端逐操作准入。",
@@ -4501,7 +4504,7 @@
           "notReady": "未就绪",
           "sha": "TUI {{tui}} · 服务 {{service}} · 契约 {{contract}}",
           "operations": "逐操作契约与准入：",
-          "operationRow": "{{operation}} · 契约 {{contract}} · 准入 {{admission}} · 放行 {{allowed}}",
+          "operationRow": "{{operation}} · 契约 {{contract}} · 历史登记 {{admission}} · 放行 {{allowed}}",
           "unknown": "未知",
           "yes": "是",
           "no": "否"
@@ -4538,7 +4541,7 @@
       "actionListRetry": "重试读取",
       "reselectCheckRequest": "核对本次重选",
       "reselectUnconfirmed": "重新选择请求的结果未确认：可能已生效。请先核对当前连接再决定是否重试，不要盲目重发。",
-      "limitations": "本批未接入：权限规则读写与权限模式选择（always 永久授权关闭）。Build/Plan 切换已接入且影响后续回合；未接入能力不会用旧终端按键顶替。",
+      "limitations": "权限决策与规则回读按当前能力与服务端声明动态显示；Build/Plan 切换已接入且影响后续回合；未接入能力不会用旧终端按键顶替。",
       "mode": {
         "modeTitle": "后续回合模式",
         "modeCurrent": "当前模式：{{agent}}",

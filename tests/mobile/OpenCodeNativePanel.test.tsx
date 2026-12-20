@@ -72,22 +72,35 @@ function nativeSendInfo(over: Partial<SendInfo> = {}): SendInfo {
 }
 
 function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
-  return Object.fromEntries(
-    Object.entries(capabilities).flatMap(([key, value]) =>
-      value
-        ? [
-            [
-              key,
-              {
-                compatibility: "supported" as const,
-                allowed: value.allowed,
-                reasonCode: value.reasonCode ?? null,
-              },
-            ],
-          ]
-        : []
-    )
+  const entries = Object.entries(capabilities).flatMap(([key, value]) =>
+    value
+      ? [
+          [
+            key,
+            {
+              compatibility: "supported" as const,
+              allowed: value.allowed,
+              reasonCode: value.reasonCode ?? null,
+            },
+          ],
+        ]
+      : []
   );
+  const decisions = Object.fromEntries(entries);
+  // 与服务端 build_operation_decisions 对齐：夹具声明 send 时同步声明独立的子能力键。
+  if (capabilities.send) {
+    decisions.attachments = {
+      compatibility: "supported" as const,
+      allowed: capabilities.send.allowed,
+      reasonCode: capabilities.send.reasonCode ?? null,
+    };
+    decisions.rebind_outbox = {
+      compatibility: "supported" as const,
+      allowed: capabilities.send.allowed,
+      reasonCode: capabilities.send.reasonCode ?? null,
+    };
+  }
+  return decisions;
 }
 
 /** 权威视图夹具（与 Rust `PublicNativeView` 的 serde 形状逐字段对应）。 */
@@ -1965,7 +1978,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     const input = (await screen.findByTestId("native-input")) as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "能力未放行" } });
     expect(await screen.findByTestId("native-send-blocked")).toBeTruthy();
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
   });
 
   it("原生窗口按 kind 渲染（复用 renderBody）：tool-result 走 <pre>、thinking 不走 markdown", async () => {
@@ -3580,7 +3593,7 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       expect(screen.queryByTestId("card-dock")).toBeNull();
       expect(screen.queryByTestId("status-row")).toBeNull();
       expect(screen.queryByTestId("native-return-legacy")).toBeNull();
-      expect(screen.getByTestId("native-send")).toBeDisabled();
+      expect(screen.queryByTestId("native-send")).toBeNull();
       const legacyRequest =
         /\/(?:session-(?:send(?!-info)|queue|approve|question|mode|plan-feedback|input)|[^/?]*terminal)/;
       expect(calls.filter((url) => legacyRequest.test(url))).toEqual([]);
@@ -4915,7 +4928,7 @@ describe("只读体验：身份与绑定", () => {
     const toggle = await screen.findByTestId("native-messages-toggle");
     fireEvent.click(toggle);
     expect(screen.getByText("原生只读正文")).toBeVisible();
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     expect(legacySendCalls).toBe(0);
     expect(actionBodies).toHaveLength(0);
   });
@@ -4964,7 +4977,7 @@ describe("只读体验：身份与绑定", () => {
     expect.soft(screen.queryByText("预发布")).toBeVisible();
     expect.soft(screen.queryByText("生产")).toBeVisible();
     expect.soft(screen.queryByRole("button", { name: /重新核验|重新检测|重新读取/ })).toBeVisible();
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     const submit = screen.queryByTestId("opencode-q-submit");
     if (submit) expect(submit).toBeDisabled();
     expect(actionBodies).toHaveLength(0);
@@ -5782,7 +5795,7 @@ describe("T2 ownership", () => {
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     const input = await screen.findByTestId("native-input");
     fireEvent.change(input, { target: { value: "hello" } });
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     expect(screen.getByTestId("native-route-notice").textContent).not.toBe(
       i18n.t("mobile.openCodeNative.route.notice")
     );
@@ -6105,10 +6118,14 @@ describe("停止或恢复派发前绑定失效", () => {
 
     await screen.findByText(staleCopy(), { exact: false });
     expect(screen.getByTestId("native-input")).toHaveValue(draft);
-    // 暂停态只在发送键上体现（不再有独立恢复按钮/说明框）
-    await waitFor(() =>
-      expect(screen.getByTestId("native-send")).toHaveAttribute("data-paused", "true")
-    );
+    // 暂停态只在发送键上体现（运行中空稿停止失效时不误显示发送）
+    if (button === "native-stop") {
+      await waitFor(() => expect(screen.queryByTestId("native-send")).toBeNull());
+    } else {
+      await waitFor(() =>
+        expect(screen.getByTestId("native-send")).toHaveAttribute("data-paused", "true")
+      );
+    }
     // 该夹具为空队列 ⇒ 队列区整块不渲染；暂停只由发送键体现（无独立框）。
     expect(screen.queryByTestId("native-outbox")).toBeNull();
     expect(screen.queryByTestId("outbox-pause")).toBeNull();
@@ -7160,7 +7177,7 @@ describe("首次原生视图读取失败", () => {
       expect(document.body.textContent).not.toContain(
         i18n.t("mobile.openCodeNative.composer.capabilityBlockedGeneric")
       );
-      expect(screen.getByTestId("native-send")).toBeDisabled();
+      expect(screen.queryByTestId("native-send")).toBeNull();
       const retry = within(error).getByRole("button", { name: /重新读取|重试/ });
       expect(retry).toBeEnabled();
 
@@ -7465,6 +7482,7 @@ describe("权限规则写入", () => {
       evidence: "contract: always",
       reasonCode: null,
     };
+    view.permissionRulesKnown = true;
     view.operationDecisions = {
       ...view.operationDecisions,
       permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
@@ -9100,5 +9118,209 @@ describe("输入区单键与附件问号（用户口径）", () => {
     expect(screen.queryByTestId("native-attach-hint")).toBeNull();
     expect(screen.getByTestId("native-attach")).not.toHaveAttribute("aria-expanded");
     expect(screen.queryByText(/\.tuvis-attachments\//)).toBeNull();
+  });
+});
+
+describe("F2 三态统一渲染与子能力独立性", () => {
+  it("(a) 发送契约不兼容时隐藏发送与附件入口并保留草稿，零新请求", async () => {
+    installFetch();
+    routes.view = nativeView({
+      capabilities: {
+        send: { allowed: false, evidence: "contract", reasonCode: "OC_CONTRACT_MISSING" },
+      },
+      operationDecisions: {
+        send: {
+          compatibility: "unsupported",
+          allowed: false,
+          reasonCode: "OC_CONTRACT_MISSING",
+        },
+        attachments: {
+          compatibility: "unsupported",
+          allowed: false,
+          reasonCode: "OC_CONTRACT_MISSING",
+        },
+      },
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "待保留的草稿" } });
+    expect(screen.queryByTestId("native-send")).toBeNull();
+    expect(screen.queryByTestId("native-attach")).toBeNull();
+    expect(screen.getByTestId("native-input")).toHaveValue("待保留的草稿");
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("(b) 发送受支持但待办状态暂不可读时发送键存在且禁用，点击零业务请求", async () => {
+    installFetch();
+    routes.view = nativeView({
+      formsUnavailable: "OC_READ_BUSY",
+      capabilities: {
+        send: { allowed: false, evidence: "pending", reasonCode: "OC_READ_BUSY" },
+      },
+      operationDecisions: {
+        send: {
+          compatibility: "supported",
+          allowed: false,
+          reasonCode: "OC_READ_BUSY",
+        },
+        attachments: {
+          compatibility: "supported",
+          allowed: false,
+          reasonCode: "OC_READ_BUSY",
+        },
+      },
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "暂时受阻的草稿" } });
+    const send = screen.getByTestId("native-send");
+    expect(send).toBeInTheDocument();
+    expect(send).toBeDisabled();
+    fireEvent.click(send);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("(c) 附件不受支持时隐藏附件入口，仍允许纯文字发送", async () => {
+    installFetch();
+    routes.view = nativeView({
+      capabilities: {
+        send: { allowed: true, evidence: "contract", reasonCode: null },
+      },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: true, reasonCode: null },
+        attachments: {
+          compatibility: "unsupported",
+          allowed: false,
+          reasonCode: "OC_CONTRACT_MISSING",
+        },
+      },
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const input = await screen.findByTestId("native-input");
+    expect(screen.queryByTestId("native-attach")).toBeNull();
+    fireEvent.change(input, { target: { value: "纯文字消息" } });
+    const send = screen.getByTestId("native-send");
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    expect(JSON.parse(actionBodies[0]).operation).toMatchObject({
+      kind: "send",
+      text: "纯文字消息",
+    });
+  });
+
+  it("(d) 发送不支持时仍保留可用的停止、答题与审批入口", async () => {
+    installFetch();
+    routes.view = nativeView({
+      runtimeState: "running",
+      capabilities: {
+        send: { allowed: false, evidence: "contract", reasonCode: "OC_CONTRACT_MISSING" },
+        stop_session: { allowed: true, evidence: "contract", reasonCode: null },
+        answer_group: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_once: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_reject: { allowed: true, evidence: "contract", reasonCode: null },
+      },
+      operationDecisions: {
+        send: {
+          compatibility: "unsupported",
+          allowed: false,
+          reasonCode: "OC_CONTRACT_MISSING",
+        },
+        attachments: {
+          compatibility: "unsupported",
+          allowed: false,
+          reasonCode: "OC_CONTRACT_MISSING",
+        },
+        stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+        answer_group: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
+      pending: [
+        {
+          kind: "permission",
+          id: "perm-f2",
+          title: "Run command",
+          decisions: ["once", "reject"],
+          contextToken: "ctx-f2",
+        },
+      ],
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    expect(await screen.findByTestId("native-stop")).toBeEnabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
+    expect(screen.getAllByTestId("native-decision").map((b) => b.dataset.decision)).toEqual([
+      "once",
+      "reject",
+    ]);
+  });
+
+  it("(e) 缺持久规则回读仅隐藏永久允许；临时受阻恢复后重算按钮且不自动重发", async () => {
+    installFetch();
+    routes.view = nativeView({
+      permissionRulesKnown: false,
+      capabilities: {
+        send: { allowed: false, evidence: "pending", reasonCode: "OC_READ_BUSY" },
+        permission_once: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_always: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_reject: { allowed: true, evidence: "contract", reasonCode: null },
+      },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: false, reasonCode: "OC_READ_BUSY" },
+        attachments: { compatibility: "supported", allowed: false, reasonCode: "OC_READ_BUSY" },
+        permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
+      pending: [
+        {
+          kind: "permission",
+          id: "perm-no-rules",
+          title: "Approve tool",
+          decisions: ["once", "always", "reject"],
+          contextToken: "ctx-nr",
+        },
+      ],
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "等待恢复" } });
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    const decisions = screen.getAllByTestId("native-decision").map((b) => b.dataset.decision);
+    expect(decisions).toEqual(["once", "reject"]);
+
+    // 模拟能力恢复后刷新视图：按钮恢复可用，但不自动发送。
+    routes.view = nativeView({
+      revision: 2,
+      permissionRulesKnown: false,
+      capabilities: {
+        send: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_once: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_always: { allowed: true, evidence: "contract", reasonCode: null },
+        permission_reject: { allowed: true, evidence: "contract", reasonCode: null },
+      },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: true, reasonCode: null },
+        attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+        permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
+      pending: [
+        {
+          kind: "permission",
+          id: "perm-no-rules",
+          title: "Approve tool",
+          decisions: ["once", "always", "reject"],
+          contextToken: "ctx-nr",
+        },
+      ],
+    });
+    // 模拟能力恢复后收到 revision=2 刷新事件：按钮恢复可用，但不自动发送。
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    expect(actionBodies).toHaveLength(0);
+    expect(screen.getByTestId("native-input")).toHaveValue("等待恢复");
   });
 });

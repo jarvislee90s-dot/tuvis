@@ -7635,6 +7635,12 @@ impl NativeHub {
             NativeOperation::RebindOutbox(_) => {
                 require_capability(snapshot, NativeOperationId::Send)?;
                 let frozen = self.rebind_payload(command)?;
+                if frozen.send.delivery == DeliveryKind::Steer && !snapshot.contract_steer {
+                    return Err(command_unsupported());
+                }
+                if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
+                    return Err(attachment_refused());
+                }
                 Ok(Plan::Send {
                     text: frozen.send.text,
                     files: verified_attachments(&snapshot.target, &frozen.attachment_paths)?,
@@ -7644,9 +7650,15 @@ impl NativeHub {
                 })
             }
             NativeOperation::PrioritizeOutbox(source) => {
-                // 插队 = 「把既有队列行提前派发」：能力仍是 send（同一条 POST /prompt）。
+                // 插队 = 「把既有队列行提前派发」并把投递改为 steer：必须同时满足 Send 与 steer 子能力。
                 require_capability(snapshot, NativeOperationId::Send)?;
+                if !snapshot.contract_steer {
+                    return Err(command_unsupported());
+                }
                 let frozen = self.frozen_outbox_row(command)?;
+                if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
+                    return Err(attachment_refused());
+                }
                 Ok(Plan::Send {
                     text: frozen.send.text,
                     // 附件用原行冻结的只读副本；不改、不重新冻结。
@@ -13314,6 +13326,8 @@ mod tests {
                 directory: directory.canonicalize().expect("测试项目目录"),
             },
             capabilities: Default::default(),
+            contract_attachments: false,
+            contract_steer: false,
             binding_token: "local-form-binding".into(),
             records: Vec::new(),
             complete: true,

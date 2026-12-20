@@ -1565,12 +1565,18 @@ export default function OpenCodeNativePanel({
     }
   }, [readFailed, readBinding]);
   const sendDecision = view?.operationDecisions?.send;
-  const sendAllowed =
-    owned && view !== null && operationState(sendDecision, true, true) === "enabled";
-  /** 附件入口（选文件/上传）可用态 = 公共写门 ∧ Send 操作能力（H：与发送入口同源）。
-   *  `bindingRequired=true` 时 `writeGateOpen=false` 仍整表只读；只有 Send 不准入时
-   *  仅禁用附件入口，不连带审批/答题/停止/模式等其它逐操作能力。 */
-  const attachmentEntryAllowed = attachmentsEnabled && writeGateOpen && sendAllowed;
+  const sendState = operationState(sendDecision, owned && view !== null, writeGateOpen);
+  const sendAllowed = sendState === "enabled";
+  /** 附件入口（选文件/上传）可用态 = 附件独立子能力 ∧ 公共写门 ∧ 文字通道存在。
+   *  不支持/未知/不适用时隐藏；临时受阻时置灰。 */
+  const attachmentsDecision = view?.operationDecisions?.attachments;
+  const attachmentsState = operationState(
+    attachmentsDecision,
+    owned && view !== null && attachmentsEnabled,
+    writeGateOpen && sendState !== "hidden"
+  );
+  const attachmentsAllowed = attachmentsState === "enabled";
+  const attachmentEntryAllowed = attachmentsAllowed;
   /** 2026-11-22 用户口径：运行中发送键**就地**变停止键（不再有常驻插队按钮，
    *  也不再有暂停框）。会话级停止能力/写门/未决动作单飞闸统一由下方 `stopAvailable`
    *  判定——渲染与点击共用同一个判据，避免出现「可见但点不动」的停止键。 */
@@ -1599,17 +1605,13 @@ export default function OpenCodeNativePanel({
     view?.macosAdmissionEvidence != null ||
     allowLegacy;
   /** 发送阻断行的文案（单点）：受控码先走本地化映射（含归属族门码专属短语）；
-   *  缺原因词 = 能力整键缺席 → 通用句；未收录的能力词原样展示（便于排障，不编文案）。 */
+   *  历史未登记（admissionRecorded=false）绝不作为拒绝或覆盖真实原因的依据。 */
   const sendBlockedCopy = (() => {
     if (view?.bindingRequired === false && sendReasonCode === "OC_INSTANCE_OWNERSHIP_UNVERIFIED") {
       const sendEvidence = view.windowsAdmissionEvidence?.operations?.find(
         (operation) => operation.operation === "send"
       );
-      if (
-        sendEvidence?.contractSupported &&
-        !sendEvidence.admissionRecorded &&
-        !sendEvidence.allowed
-      ) {
+      if (sendEvidence?.contractSupported && !sendEvidence.allowed) {
         return i18n.t("mobile.openCodeNative.composer.sendNotAdmitted");
       }
       return i18n.t("mobile.openCodeNative.composer.capabilityBlockedGeneric");
@@ -1708,9 +1710,11 @@ export default function OpenCodeNativePanel({
    *  `rejected`，于是锚还活着却既不算「未收敛」（发送键被放回）又被渲染门挡住
    *  （面板不可见）——正是 F2 要关掉的隐式重发路径。 */
   const unresolved = anchor !== null;
+  const hasAttachments = attachments.length > 0;
   const canSend =
     writeGateOpen &&
     sendAllowed &&
+    (!hasAttachments || attachmentsAllowed) &&
     !sending &&
     !stopping &&
     !uploading &&
@@ -1874,6 +1878,7 @@ export default function OpenCodeNativePanel({
   const handleSend = useCallback(
     async (delivery: DeliveryKind) => {
       if (!canSend || view === null || sendingRef.current || stoppingRef.current) return;
+      if (readyAttachmentRefs.length > 0 && !attachmentsAllowed) return;
       sendingRef.current = true;
       const frozenText = draft;
       // 点击即冻结本次提交引用（objectId 优先、path 回退）：发送在途新加的附件不属于本次意图。
@@ -2412,6 +2417,7 @@ export default function OpenCodeNativePanel({
       // 能力门（缺键 = 未判定 = 不放行）：判定就地进行，回调依赖表因此只含 view。
       // always 单独走 permission_always——后端只放行子集时它绝不能搭 once 的车。
       const capability = decisionCapability(decision);
+      if (decision === "always" && view.permissionRulesKnown !== true) return;
       if (operationState(view.operationDecisions?.[capability], true, true) !== "enabled") return;
       const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
       if (decidingRef.current.has(item.id)) return; // 同步单飞：连点只发一次
@@ -4087,7 +4093,21 @@ export default function OpenCodeNativePanel({
                 </div>
               )}
             {view?.routeReasonCode && !readOnlyNative && (
-              <p>{i18n.t("mobile.openCodeNative.route.unclaimedReason")}</p>
+              <p>
+                {i18n.t(
+                  view.routeReasonCode === "OC_CONTRACT_MISSING" ||
+                    view.routeReasonCode === "OC_COMMAND_UNSUPPORTED" ||
+                    view.routeReasonCode === "OC_FORM_UNSUPPORTED" ||
+                    view.routeReasonCode === "OC_ANSWER_UNSUPPORTED"
+                    ? "mobile.openCodeNative.route.unclaimedReasonContract"
+                    : isOwnershipRefusalCode(view.routeReasonCode)
+                      ? "mobile.openCodeNative.route.unclaimedReasonOwnership"
+                      : view.routeReasonCode.toLowerCase().includes("legacy") ||
+                          view.routeReasonCode.toLowerCase().includes("pending")
+                        ? "mobile.openCodeNative.route.unclaimedReason"
+                        : "mobile.openCodeNative.route.unclaimedReasonGeneric"
+                )}
+              </p>
             )}
             {/* R3 能力告警/兼容详情也收进连接详情（默认收起），不再常驻主聊天页 */}
             <p
@@ -4794,13 +4814,14 @@ export default function OpenCodeNativePanel({
                   !view.permissionsUnavailable &&
                   !hasUnresolvedAction(sessionId, "decide", p.id, view.bindingToken, windowIdentity)
                     ? DECISION_WORDS.filter(
-                        (word) =>
-                          p.decisions.includes(word) &&
-                          operationState(
-                            view.operationDecisions?.[decisionCapability(word)],
-                            true,
-                            true
-                          ) === "enabled"
+                      (word) =>
+                        p.decisions.includes(word) &&
+                        (word !== "always" || view.permissionRulesKnown === true) &&
+                        operationState(
+                          view.operationDecisions?.[decisionCapability(word)],
+                          true,
+                          true
+                        ) === "enabled"
                       )
                     : []
                 }
@@ -5154,29 +5175,33 @@ export default function OpenCodeNativePanel({
         className="composer-text block max-h-40 min-h-9 w-full resize-none rounded-2xl bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--tx)] outline-none"
       />
       <div className="composer-toolrow">
-        <button
-          type="button"
-          data-testid="native-attach"
-          aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
-          disabled={!attachmentEntryAllowed}
-          onClick={() => fileInputRef.current?.click()}
-          className="ui-button composer-attachment-button"
-        >
-          <Plus size={20} />
-        </button>
-        <input
-          ref={fileInputRef}
-          data-testid="native-file-input"
-          disabled={!attachmentEntryAllowed}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            const files = Array.from(e.target.files ?? []);
-            e.target.value = "";
-            if (files.length > 0) addFiles(files);
-          }}
-        />
+        {attachmentsState !== "hidden" && (
+          <>
+            <button
+              type="button"
+              data-testid="native-attach"
+              aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
+              disabled={!attachmentEntryAllowed}
+              onClick={() => fileInputRef.current?.click()}
+              className="ui-button composer-attachment-button"
+            >
+              <Plus size={20} />
+            </button>
+            <input
+              ref={fileInputRef}
+              data-testid="native-file-input"
+              disabled={!attachmentEntryAllowed}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (files.length > 0) addFiles(files);
+              }}
+            />
+          </>
+        )}
         {(currentMode !== null || outboxControl !== null) && (
           <button
             type="button"
@@ -5205,31 +5230,40 @@ export default function OpenCodeNativePanel({
             <ChevronDown size={15} aria-hidden="true" />
           </button>
         )}
-        <ComposerPrimaryAction
-          key={stopInlineVisible ? "stop" : "send"}
-          testId={stopInlineVisible ? "native-stop" : "native-send"}
-          action={
-            stopInlineVisible
-              ? { kind: "stop", enabled: sending || (stopAvailable && !stopping) }
-              : { kind: "send", enabled: canSend }
-          }
-          stopBusy={stopping}
-          paused={outboxPaused}
-          sendLabel={i18n.t(
-            outboxPaused
-              ? "mobile.openCodeNative.composer.holdDraft"
-              : "mobile.openCodeNative.composer.send"
-          )}
-          reasonText={
-            stopInlineVisible
-              ? i18n.t("mobile.openCodeNative.composer.stopInline")
-              : outboxPaused
-                ? i18n.t("mobile.openCodeNative.composer.pausedShort")
-                : null
-          }
-          onSend={() => void handleSend("queue")}
-          onStop={handleInlineStop}
-        />
+        {stopInlineVisible ? (
+          <ComposerPrimaryAction
+            key="stop"
+            testId="native-stop"
+            action={{ kind: "stop", enabled: sending || (stopAvailable && !stopping) }}
+            stopBusy={stopping}
+            paused={outboxPaused}
+            sendLabel={i18n.t(
+              outboxPaused
+                ? "mobile.openCodeNative.composer.holdDraft"
+                : "mobile.openCodeNative.composer.send"
+            )}
+            reasonText={i18n.t("mobile.openCodeNative.composer.stopInline")}
+            onSend={() => void handleSend("queue")}
+            onStop={handleInlineStop}
+          />
+        ) : sendState === "hidden" ||
+          (view?.runtimeState === "running" && !hasDraft && stopState !== "enabled") ? null : (
+          <ComposerPrimaryAction
+            key="send"
+            testId="native-send"
+            action={{ kind: "send", enabled: canSend }}
+            stopBusy={stopping}
+            paused={outboxPaused}
+            sendLabel={i18n.t(
+              outboxPaused
+                ? "mobile.openCodeNative.composer.holdDraft"
+                : "mobile.openCodeNative.composer.send"
+            )}
+            reasonText={outboxPaused ? i18n.t("mobile.openCodeNative.composer.pausedShort") : null}
+            onSend={() => void handleSend("queue")}
+            onStop={handleInlineStop}
+          />
+        )}
       </div>
       {attachmentPreview !== null && (
         <NativeAttachmentPreview

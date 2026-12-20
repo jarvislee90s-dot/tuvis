@@ -193,7 +193,18 @@ describe("发送被 echo 写门拒绝：单处专属文案 + 确定零写出 + �
         const url = String(input);
         if (url.endsWith("/opencode/actions") && init?.method === "POST")
           return new Response(JSON.stringify({ error: code, reasonCode: code }), { status: 409 });
-        if (url.includes("/opencode/view")) return Response.json(baseView());
+        if (url.includes("/opencode/view"))
+          return Response.json(
+            baseView({
+              operationDecisions: {
+                send: { compatibility: "supported", allowed: true, reasonCode: null },
+                attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+                retract: { compatibility: "supported", allowed: true, reasonCode: null },
+                stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+                set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              },
+            })
+          );
         if (url.includes("/opencode/outbox"))
           return Response.json({ sessionId, revision: 1, paused: false, items: [] });
         if (url.includes("/opencode/agents")) return Response.json({ current: null, options: [] });
@@ -453,7 +464,18 @@ describe("上传口过门 = 提前失败：门拒绝原因如实呈现", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("/opencode/view")) return Response.json(baseView());
+        if (url.includes("/opencode/view"))
+          return Response.json(
+            baseView({
+              operationDecisions: {
+                send: { compatibility: "supported", allowed: true, reasonCode: null },
+                attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+                retract: { compatibility: "supported", allowed: true, reasonCode: null },
+                stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+                set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              },
+            })
+          );
         if (url.includes("/opencode/outbox"))
           return Response.json({ sessionId, revision: 1, paused: false, items: [] });
         if (url.includes("/opencode/agents")) return Response.json({ current: null, options: [] });
@@ -685,7 +707,13 @@ describe("队列的门码呈现与按钮跟随能力", () => {
       })
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    render(<OpenCodeNativeQueue sessionId="q" bindingToken="binding" />);
+    render(
+      <OpenCodeNativeQueue
+        sessionId="q"
+        bindingToken="binding"
+        operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("outbox-rebind-local-1"));
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(confirm).toHaveBeenCalled();
@@ -721,6 +749,7 @@ describe("队列的门码呈现与按钮跟随能力", () => {
         sessionId="q2"
         bindingToken="binding"
         writeBlockedCode="OC_GATE_NO_ACK"
+        operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
       />
     );
     await screen.findByTestId("outbox-local-local-1");

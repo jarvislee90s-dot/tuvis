@@ -173,7 +173,14 @@ it("孤儿待发项（无理由 not_sent）可见：正文未知占位 + 撤回�
 
 it("没有在线绑定仍可读本地项；本地撤回可用，重绑仍禁用（无恢复按钮）", async () => {
   mockPausedOutbox();
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken={null} readBindingToken="binding" />);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken={null}
+      readBindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   await screen.findByTestId("outbox-local-local");
   const outboxCalls = vi
     .mocked(fetch)
@@ -190,7 +197,13 @@ it("没有在线绑定仍可读本地项；本地撤回可用，重绑仍禁用�
 
 it("重新绑定必须明确确认，取消没有远程副作用", async () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   fireEvent.click(await screen.findByTestId("outbox-rebind-local"));
   expect(confirm).toHaveBeenCalledOnce();
   expect(bodies).toHaveLength(0);
@@ -272,7 +285,13 @@ it("已有原生归属但 B1 拒写：明确原因、清除本次锚、不重发
     })
   );
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  const view = render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  const view = render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   fireEvent.click(await screen.findByTestId("outbox-rebind-local"));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(confirm).toHaveBeenCalled();
@@ -287,7 +306,13 @@ it("已有原生归属但 B1 拒写：明确原因、清除本次锚、不重发
   expect(actionReads).toHaveLength(0);
   // 不重发：刷新/重挂后仍只有最初一次 POST，也不产生核对读取
   view.unmount();
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   await screen.findByTestId("outbox-rebind-local");
   await waitFor(() => expect(screen.getByTestId("outbox-rebind-local")).not.toBeDisabled());
   expect(posts).toHaveLength(1);
@@ -311,7 +336,13 @@ it("传输/响应类 409 仍是未知结局：保留锚并锁住，不能当确�
     })
   );
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  const view = render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  const view = render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   fireEvent.click(await screen.findByTestId("outbox-rebind-local"));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(confirm).toHaveBeenCalled();
@@ -319,7 +350,13 @@ it("传输/响应类 409 仍是未知结局：保留锚并锁住，不能当确�
   expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).not.toBeNull();
   await waitFor(() => expect(screen.getByTestId("outbox-rebind-local")).toBeDisabled());
   view.unmount();
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   await screen.findByTestId("outbox-unknown");
   expect(posts).toHaveLength(1);
   expect(screen.getByTestId("outbox-rebind-local")).toBeDisabled();
@@ -353,6 +390,7 @@ it("已知 B1 阻断由会话级解释，队列不重复提示且未知动作仍
       sessionId="s"
       bindingToken="binding"
       writeBlockedCode="OC_INSTANCE_OWNERSHIP_UNVERIFIED"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
     />
   );
   expect(await screen.findByTestId("outbox-local-local")).toBeTruthy();
@@ -434,7 +472,14 @@ it.each(["dispatching", "unconfirmed"] as const)(
         );
       })
     );
-    render(<OpenCodeNativeQueue sessionId="s" bindingToken={null} readBindingToken="binding" />);
+    render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken={null}
+      readBindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
     const button = await screen.findByTestId("outbox-verify-background");
     expect(button).not.toBeDisabled();
     fireEvent.click(button);
@@ -469,7 +514,14 @@ it("逐项核对不能清掉另一个本地控制动作的未知锚", async () =
       return original(input, init);
     })
   );
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken={null} readBindingToken="binding" />);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken={null}
+      readBindingToken="binding"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
   fireEvent.click(await screen.findByTestId("outbox-verify-unknown"));
   await waitFor(() => expect(screen.getByTestId("outbox-verify-unknown")).not.toBeDisabled());
   expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).toBe("control_unknown");
@@ -497,6 +549,7 @@ it("已知 B1 但无未决锚时：恢复受限但本地撤回可用，重绑仍
       bindingToken={null}
       readBindingToken="binding"
       writeBlockedCode="OC_INSTANCE_OWNERSHIP_UNVERIFIED"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
     />
   );
   await screen.findByTestId("outbox-local-local");

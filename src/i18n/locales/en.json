@@ -4480,6 +4480,9 @@
         "bindingDetails": "Show reconnect command",
         "detailsToggle": "Connection details",
         "unclaimedReason": "The session has pending legacy interactions or its route is not ready. Resolve them and refresh.",
+        "unclaimedReasonContract": "Current operation contract is incompatible. Check version or contract diagnostics.",
+        "unclaimedReasonOwnership": "Instance ownership is not verified yet. Confirm the original window connection and refresh.",
+        "unclaimedReasonGeneric": "Current route is not writable yet. Check diagnostics and retry.",
         "admissionEvidence": {
           "title": "Windows admission evidence (read-only)",
           "notAuthorization": "This is a read-only evidence summary, not write authorization. Writes still require per-operation server admission.",
@@ -4501,7 +4504,7 @@
           "notReady": "not ready",
           "sha": "TUI {{tui}} · service {{service}} · contract {{contract}}",
           "operations": "Per-operation contract and admission:",
-          "operationRow": "{{operation}} · contract {{contract}} · admission {{admission}} · allowed {{allowed}}",
+          "operationRow": "{{operation}} · contract {{contract}} · Historical registration {{admission}} · allowed {{allowed}}",
           "unknown": "unknown",
           "yes": "yes",
           "no": "no"
@@ -4538,7 +4541,7 @@
       "actionListRetry": "Retry",
       "reselectCheckRequest": "Check this selection",
       "reselectUnconfirmed": "The reselection result is unconfirmed: it may have taken effect. Verify the current connection before retrying; do not resend blindly.",
-      "limitations": "Not wired in this batch: permission-rule read/write and permission-mode selection (always is closed). Build/Plan switching is wired for subsequent turns; unwired capabilities are never replaced by legacy terminal buttons.",
+      "limitations": "Permission decisions and rule readback reflect current capabilities and server declarations; Build/Plan switching is wired for subsequent turns; unwired capabilities are never replaced by legacy terminal buttons.",
       "mode": {
         "modeTitle": "Mode for subsequent turns",
         "modeCurrent": "Current mode: {{agent}}",

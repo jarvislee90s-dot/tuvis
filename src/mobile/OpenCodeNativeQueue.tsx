@@ -800,33 +800,42 @@ export default function OpenCodeNativeQueue({
                   >
                     {t("retract")}
                   </button>
-                  {item.state === "queued" && (
-                    <button
-                      type="button"
-                      data-testid={`outbox-rebind-${item.actionId}`}
-                      disabled={disabledNative}
-                      onClick={() => {
-                        const frozenCapRev = capabilityRevision;
-                        const frozenRowRev = item.rowRevision ?? undefined;
-                        if (
-                          window.confirm(
-                            i18n.t("mobile.openCodeNative.outbox.confirmRebind", {
-                              summary: item.textSummary,
-                            })
+                  {(() => {
+                    const rebindState = operationState(
+                      operationDecisions?.rebind_outbox,
+                      item.state === "queued",
+                      !disabledNative
+                    );
+                    if (rebindState === "hidden") return null;
+                    return (
+                      <button
+                        type="button"
+                        data-testid={`outbox-rebind-${item.actionId}`}
+                        disabled={rebindState !== "enabled"}
+                        onClick={() => {
+                          if (rebindState !== "enabled") return;
+                          const frozenCapRev = capabilityRevision;
+                          const frozenRowRev = item.rowRevision ?? undefined;
+                          if (
+                            window.confirm(
+                              i18n.t("mobile.openCodeNative.outbox.confirmRebind", {
+                                summary: item.textSummary,
+                              })
+                            )
                           )
-                        )
-                          void execute(
-                            { kind: "rebind_outbox", targetActionId: item.actionId },
-                            undefined,
-                            frozenCapRev,
-                            frozenRowRev
-                          );
-                      }}
-                      className="shrink-0 underline disabled:opacity-50"
-                    >
-                      {t("rebind")}
-                    </button>
-                  )}
+                            void execute(
+                              { kind: "rebind_outbox", targetActionId: item.actionId },
+                              undefined,
+                              frozenCapRev,
+                              frozenRowRev
+                            );
+                        }}
+                        className="shrink-0 underline disabled:opacity-50"
+                      >
+                        {t("rebind")}
+                      </button>
+                    );
+                  })()}
                 </>
               )}
             </div>

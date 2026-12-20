@@ -45,6 +45,8 @@ fn source(runtime: RuntimeKey, port: u16) -> Arc<Source> {
         descriptor,
         client,
         capabilities: BTreeMap::new(),
+        contract_attachments: false,
+        contract_steer: false,
     })
 }
 
@@ -83,10 +85,16 @@ fn registered_source(port: u16, password: &str, version: &str) -> Arc<Source> {
         .expect("读取 OpenAPI 契约夹具"),
     )
     .expect("OpenAPI 契约夹具必须是合法 JSON");
+    let op_contract =
+        crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+            &openapi,
+        );
     Arc::new(Source {
         descriptor,
         client,
         capabilities: evaluate_contract(&openapi),
+        contract_attachments: op_contract.attachments,
+        contract_steer: op_contract.steer,
     })
 }
 
@@ -176,6 +184,10 @@ fn snapshot(
         session: card.clone(),
         target,
         capabilities: BTreeMap::new(),
+        contract_attachments: true,
+        contract_steer: true,
+        #[cfg(windows)]
+        local_queue_admission: None,
         messages: vec![assistant_text(text, Some(1))],
         files: BTreeMap::new(),
         complete: true,

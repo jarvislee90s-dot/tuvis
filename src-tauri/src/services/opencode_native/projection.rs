@@ -1329,6 +1329,14 @@ struct PendingForm {
     content_hash: String,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LocalQueueAdmission {
+    pub(super) steer_admitted: bool,
+    pub(super) prioritize_admitted: bool,
+    pub(super) rebind_admitted: bool,
+}
+
 /// 一次成功投影的完整快照（watch 发布的修订号与它对应）。
 struct Snapshot {
     source_client: Arc<NativeClient>,
@@ -1342,6 +1350,10 @@ struct Snapshot {
     session: Session,
     target: NativeTarget,
     capabilities: Capabilities,
+    contract_attachments: bool,
+    contract_steer: bool,
+    #[cfg(windows)]
+    local_queue_admission: Option<LocalQueueAdmission>,
     messages: Vec<SessionMessage>,
     /// R5c：原生 user 消息附件，按消息 `seq` 关联。
     files: BTreeMap<i64, Vec<NativeFileView>>,
@@ -1399,6 +1411,10 @@ struct RawSnapshot {
     session: Session,
     target: NativeTarget,
     capabilities: Capabilities,
+    contract_attachments: bool,
+    contract_steer: bool,
+    #[cfg(windows)]
+    local_queue_admission: Option<LocalQueueAdmission>,
     records: Vec<Value>,
     /// 已投影消息（与 `records` 同源）：`refresh` 直接复用，避免对同一页投影两次。
     messages: Vec<SessionMessage>,
@@ -1434,6 +1450,10 @@ pub(crate) struct DispatchSnapshot {
     pub target: NativeTarget,
     /// 逐操作能力表（缺键 = 未判定 = 不放行）。
     pub capabilities: Capabilities,
+    /// OpenAPI 契约是否声明附件上传子能力（独立于文字 Send）。
+    pub contract_attachments: bool,
+    /// OpenAPI 契约是否声明 `steer` 投递子能力（独立于普通 `queue` Send）。
+    pub contract_steer: bool,
     /// 当前 binding token：命令携带的令牌必须与它逐字相等。
     pub binding_token: String,
     /// 原始消息记录（带原生 `id`）。
@@ -1462,6 +1482,8 @@ pub(crate) struct Source {
     pub(crate) descriptor: ServiceDescriptor,
     pub(crate) client: Arc<NativeClient>,
     pub(crate) capabilities: Capabilities,
+    pub(crate) contract_attachments: bool,
+    pub(crate) contract_steer: bool,
 }
 
 /// 一条下游订阅所依赖的固定来源与上游实例。
@@ -4414,6 +4436,8 @@ impl NativeHub {
             read_epoch: self.inner.epoch(),
             target: raw.target,
             capabilities: raw.capabilities,
+            contract_attachments: raw.contract_attachments,
+            contract_steer: raw.contract_steer,
             binding_token: raw.binding_token,
             records: raw.records,
             complete: raw.complete,
@@ -5474,10 +5498,14 @@ impl NativeHub {
                     let client = Arc::new(NativeClient::new(descriptor.clone())?);
                     let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
                     // 能力表只承载结构性判定；写归属门在下面逐次核对，不在这里预判。
+                    let op_contract =
+                        super::contract::operation::evaluate_operation_contract(&openapi);
                     let source = Arc::new(Source {
                         descriptor,
                         client,
                         capabilities: evaluate_contract(&openapi),
+                        contract_attachments: op_contract.attachments,
+                        contract_steer: op_contract.steer,
                     });
                     (source, installed_now)
                 }
@@ -6890,11 +6918,14 @@ impl HubInner {
         // 动态证据判定（R2 服务身份门），在 reserve/claim 前逐次核对，不在这里
         // 按任何静态归属状态预关写能力。
         let capabilities = evaluate_contract(&openapi);
+        let op_contract = super::contract::operation::evaluate_operation_contract(&openapi);
         self.install_guarded(
             Arc::new(Source {
                 descriptor,
                 client,
                 capabilities,
+                contract_attachments: op_contract.attachments,
+                contract_steer: op_contract.steer,
             }),
             epoch,
             Some(source_revision),
@@ -7352,6 +7383,10 @@ impl HubInner {
             session: raw.session,
             target: raw.target,
             capabilities: raw.capabilities,
+            contract_attachments: raw.contract_attachments,
+            contract_steer: raw.contract_steer,
+            #[cfg(windows)]
+            local_queue_admission: raw.local_queue_admission,
             messages: raw.messages,
             files: raw.files,
             complete: raw.complete,
@@ -7593,6 +7628,10 @@ impl HubInner {
             session: session.clone(),
             target,
             capabilities: source.capabilities.clone(),
+            contract_attachments: source.contract_attachments,
+            contract_steer: source.contract_steer,
+            #[cfg(windows)]
+            local_queue_admission: None,
             records,
             messages: projection.messages,
             files,
@@ -8969,30 +9008,12 @@ fn build_operation_decisions(
         .clone()
         .or_else(|| snapshot.permissions_unavailable.clone());
 
-    // attachments: 跟随 Send 的当前许可与 pending 守卫；不单独放宽。
-    let (att_allowed, att_reason, att_compat) = match &send_decision {
-        Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
-        None => (
-            false,
-            Some(codes::OC_CONTRACT_MISSING.to_owned()),
-            Compatibility::Unknown,
-        ),
-    };
-    decisions.insert(
-        "attachments".to_owned(),
-        OperationDecision {
-            compatibility: att_compat,
-            allowed: att_allowed,
-            reason_code: att_reason,
-        },
-    );
-
-    // steer: 跟随 Send，但保留只读/未准入隔离（若 pending 失败则阻断）。
-    let (steer_allowed, steer_reason, steer_compat) = if cfg!(windows) {
+    // attachments: 独立核验契约附件子能力与 Send 文字通道，不复制 Send 的契约支持结论。
+    let (att_allowed, att_reason, att_compat) = if !snapshot.contract_attachments {
         (
             false,
-            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-            Compatibility::Unknown,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
         )
     } else {
         match &send_decision {
@@ -9005,28 +9026,51 @@ fn build_operation_decisions(
         }
     };
     decisions.insert(
-        "steer".to_owned(),
+        "attachments".to_owned(),
         OperationDecision {
-            compatibility: steer_compat,
-            allowed: steer_allowed,
-            reason_code: steer_reason,
+            compatibility: att_compat,
+            allowed: att_allowed,
+            reason_code: att_reason,
         },
     );
 
-    // prioritize_outbox / rebind_outbox: 若 pending 任一源不可用，则保守阻断。
-    for extra in ["prioritize_outbox", "rebind_outbox"] {
-        let base_compat = send_decision
-            .as_ref()
-            .map_or(Compatibility::Unknown, |send| send.compatibility);
-        let (allowed, reason_code, compatibility) = if let Some(ref code) = pending_blocked {
-            (false, Some(code.clone()), base_compat)
-        } else if cfg!(windows) {
-            (
-                false,
-                Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                Compatibility::Unknown,
-            )
-        } else {
+    // steer: 独立核验契约 steer 子能力、pending 守卫与（Windows）独立子登记。
+    // 直接新稿 Send(Steer) 无原待发行仍由后端动作入口拒绝。
+    let (steer_allowed, steer_reason, steer_compat) = if !snapshot.contract_steer {
+        (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
+        )
+    } else if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (false, Some(code.clone()), Compatibility::Supported)
+    } else {
+        #[cfg(windows)]
+        {
+            if snapshot
+                .local_queue_admission
+                .is_some_and(|local| local.steer_admitted)
+            {
+                (true, None, Compatibility::Supported)
+            } else {
+                (
+                    false,
+                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                    Compatibility::Supported,
+                )
+            }
+        }
+        #[cfg(not(windows))]
+        {
             match &send_decision {
                 Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
                 None => (
@@ -9035,16 +9079,126 @@ fn build_operation_decisions(
                     Compatibility::Unknown,
                 ),
             }
-        };
-        decisions.insert(
-            extra.to_owned(),
-            OperationDecision {
-                compatibility,
-                allowed,
-                reason_code,
-            },
-        );
-    }
+        }
+    };
+    decisions.insert(
+        "steer".to_owned(),
+        OperationDecision {
+            compatibility: steer_compat,
+            allowed: steer_allowed,
+            reason_code: steer_reason,
+        },
+    );
+
+    // prioritize_outbox: 实际以 DeliveryKind::Steer 重发原队列行，要求 contract_steer + Send + pending 就绪。
+    let (prio_allowed, prio_reason, prio_compat) = if !snapshot.contract_steer {
+        (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
+        )
+    } else if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (false, Some(code.clone()), Compatibility::Supported)
+    } else {
+        #[cfg(windows)]
+        {
+            if snapshot
+                .local_queue_admission
+                .is_some_and(|local| local.prioritize_admitted)
+            {
+                (true, None, Compatibility::Supported)
+            } else {
+                (
+                    false,
+                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                    Compatibility::Supported,
+                )
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+    };
+    decisions.insert(
+        "prioritize_outbox".to_owned(),
+        OperationDecision {
+            compatibility: prio_compat,
+            allowed: prio_allowed,
+            reason_code: prio_reason,
+        },
+    );
+
+    // rebind_outbox: 按原冻结行重新派发，要求 Send 契约支持 + pending 就绪 +（Windows）独立子登记。
+    let (rebind_allowed, rebind_reason, rebind_compat) = if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (
+            false,
+            Some(code.clone()),
+            send_decision
+                .as_ref()
+                .map_or(Compatibility::Unknown, |d| d.compatibility),
+        )
+    } else {
+        #[cfg(windows)]
+        {
+            if snapshot
+                .local_queue_admission
+                .is_some_and(|local| local.rebind_admitted)
+            {
+                (true, None, Compatibility::Supported)
+            } else {
+                (
+                    false,
+                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                    Compatibility::Supported,
+                )
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+    };
+    decisions.insert(
+        "rebind_outbox".to_owned(),
+        OperationDecision {
+            compatibility: rebind_compat,
+            allowed: rebind_allowed,
+            reason_code: rebind_reason,
+        },
+    );
 
     decisions
 }
@@ -14244,6 +14398,8 @@ mod tests {
                 client: Arc::new(NativeClient::new(descriptor.clone()).unwrap()),
                 descriptor,
                 capabilities: old.capabilities.clone(),
+                contract_attachments: old.contract_attachments,
+                contract_steer: old.contract_steer,
             });
             assert_eq!(replacement.descriptor.runtime, old.descriptor.runtime);
             state.source = Some(replacement);
@@ -14607,6 +14763,8 @@ mod tests {
                 descriptor: old.descriptor.clone(),
                 client: Arc::new(NativeClient::new(old.descriptor.clone()).unwrap()),
                 capabilities: old.capabilities.clone(),
+                contract_attachments: old.contract_attachments,
+                contract_steer: old.contract_steer,
             });
             assert!(!Arc::ptr_eq(&old.client, &replacement.client));
             state.source = Some(replacement);
@@ -16715,5 +16873,133 @@ mod tests {
         assert!(!capabilities.read_agents);
         assert!(capabilities.read_outbox, "已核验窗口开放忙时队列读取");
         assert!(!capabilities.reconnect_command, "托管 A 不需要桌面重连命令");
+    }
+
+    #[test]
+    fn rework_operation_decisions_preserve_full_contract_subcapabilities() {
+        use super::super::types::{Compatibility, OperationAvailability};
+        let snapshot_for = |attachments: bool,
+                            steer: bool,
+                            forms_unavailable: Option<&str>,
+                            local_queue: Option<(bool, bool, bool)>| {
+            let mut capabilities = Capabilities::new();
+            capabilities.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: true,
+                    evidence: "contract".to_owned(),
+                    reason_code: None,
+                },
+            );
+            let target = NativeTarget {
+                runtime: RuntimeKey {
+                    service_id: "svc-rework".to_owned(),
+                    pid: 42,
+                    started_at_ms: 1000,
+                },
+                session_id: "ses-rework".to_owned(),
+                directory: std::path::PathBuf::from("/tmp/rework"),
+            };
+            let descriptor = ServiceDescriptor {
+                runtime: target.runtime.clone(),
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
+                password: "pw".to_owned(),
+                version: "2.6.4".to_owned(),
+                explicit: false,
+            };
+            let client = Arc::new(NativeClient::new(descriptor).unwrap());
+            let mut session = super::super::actions::session_card("ses-rework", "/tmp/rework");
+            session.status = crate::session::SessionStatus::Idle;
+            Snapshot {
+                source_client: client,
+                #[cfg(windows)]
+                native_title: None,
+                #[cfg(windows)]
+                native_updated_at_ms: None,
+                message_ids: BTreeMap::new(),
+                tool_call_ids: BTreeMap::new(),
+                question_answers: BTreeMap::new(),
+                session,
+                target,
+                capabilities: capabilities.clone(),
+                contract_attachments: attachments,
+                contract_steer: steer,
+                #[cfg(windows)]
+                local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
+                    steer_admitted: s,
+                    prioritize_admitted: p,
+                    rebind_admitted: r,
+                }),
+                messages: Vec::new(),
+                files: BTreeMap::new(),
+                complete: true,
+                partial_reason: None,
+                pending: Vec::new(),
+                pending_unavailable: forms_unavailable.map(str::to_owned),
+                forms_unavailable: forms_unavailable.map(str::to_owned),
+                permissions_unavailable: None,
+                messages_unavailable: None,
+                inbox_unavailable: None,
+                agents_unavailable: None,
+                inbox: Vec::new(),
+                runtime_state: "idle".to_owned(),
+                service_url: "http://127.0.0.1:4096".to_owned(),
+                permission_rules: Vec::new(),
+                permission_rules_known: false,
+                model: None,
+                binding_token: "tok".to_owned(),
+            }
+        };
+
+        // 缺附件与 steer 契约时，即使 Send 允许，子能力也必须独立判为 Unsupported。
+        let no_sub = snapshot_for(false, false, None, Some((true, true, true)));
+        let decisions = build_operation_decisions(&no_sub.capabilities, &no_sub);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Supported);
+        assert!(decisions["send"].allowed);
+        assert_eq!(
+            decisions["attachments"].compatibility,
+            Compatibility::Unsupported
+        );
+        assert!(!decisions["attachments"].allowed);
+        assert_eq!(decisions["steer"].compatibility, Compatibility::Unsupported);
+        assert!(!decisions["steer"].allowed);
+        assert_eq!(
+            decisions["prioritize_outbox"].compatibility,
+            Compatibility::Unsupported
+        );
+        assert!(!decisions["prioritize_outbox"].allowed);
+        // rebind_outbox 不依赖 steer 契约，在条件满足时不得固定为 Unknown。
+        assert_eq!(
+            decisions["rebind_outbox"].compatibility,
+            Compatibility::Supported
+        );
+        assert!(decisions["rebind_outbox"].allowed);
+
+        // 具备子能力但 pending 暂不可读时，steer / prioritize / rebind 为 Supported + 禁用。
+        let pending_err = snapshot_for(true, true, Some(codes::OC_READ_BUSY), Some((true, true, true)));
+        let decisions = build_operation_decisions(&pending_err.capabilities, &pending_err);
+        for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+            assert_eq!(
+                decisions[key].compatibility,
+                Compatibility::Supported,
+                "{key} 应保持 Supported"
+            );
+            assert!(!decisions[key].allowed, "{key} 在 pending 不可读时不得放行");
+            assert_eq!(
+                decisions[key].reason_code.as_deref(),
+                Some(codes::OC_READ_BUSY)
+            );
+        }
+
+        // Windows 独立子登记：steer=false, prioritize=true, rebind=true 各自独立生效。
+        #[cfg(windows)]
+        {
+            let split = snapshot_for(true, true, None, Some((false, true, true)));
+            let decisions = build_operation_decisions(&split.capabilities, &split);
+            assert_eq!(decisions["steer"].compatibility, Compatibility::Supported);
+            assert!(!decisions["steer"].allowed);
+            assert!(decisions["prioritize_outbox"].allowed);
+            assert!(decisions["rebind_outbox"].allowed);
+        }
     }
 }
