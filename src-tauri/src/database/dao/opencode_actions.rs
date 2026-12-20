@@ -1374,7 +1374,8 @@ pub(crate) struct RevocationHit {
 
 /// 写入（或幂等更新）一条已确认的反例撤销记录。
 /// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
-/// * 调用方不得在单次超时场景下调用本函数。
+/// * 内置瞬态错误守卫与必填字段校验：拒绝空 `reason_code`、`OC_TRANSPORT_TIMEOUT`、
+///   `OC_READ_BUSY`、`OC_TRANSPORT_FAILED` 及缺必填键（返回 `Ok(false)`、零写入）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation_conn(
     conn: &Connection,
@@ -1387,10 +1388,31 @@ pub(crate) fn record_revocation_conn(
     operation: &str,
     reason_code: &str,
     now_ms: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
+    use crate::services::opencode_native::types::codes;
+    if reason_code.is_empty()
+        || matches!(
+            reason_code,
+            codes::OC_TRANSPORT_TIMEOUT | codes::OC_READ_BUSY | codes::OC_TRANSPORT_FAILED
+        )
+    {
+        return Ok(false);
+    }
+    if platform.is_empty()
+        || launch_form.is_empty()
+        || tui_sha256.is_empty()
+        || service_sha256.is_empty()
+    {
+        return Ok(false);
+    }
     let (contract, op) = match scope {
         RevocationScope::Identity => ("", ""),
-        RevocationScope::Operation => (contract_sha256, operation),
+        RevocationScope::Operation => {
+            if contract_sha256.is_empty() || operation.is_empty() {
+                return Ok(false);
+            }
+            (contract_sha256, operation)
+        }
     };
     conn.execute(
         "INSERT INTO opencode_native_revocations \
@@ -1410,7 +1432,7 @@ pub(crate) fn record_revocation_conn(
             now_ms,
         ],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// 查询身份级反例撤销（高优先级）。

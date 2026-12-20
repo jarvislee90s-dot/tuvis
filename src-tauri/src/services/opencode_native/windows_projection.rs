@@ -3431,6 +3431,57 @@ impl NativeHub {
     /// 一次已证目标上的只读权威核验：完成动作绑定、唯一选窗、契约能力、逐操作
     /// 准入与桥会话确认，并从同一份证据构造完整逐窗路由键。**零 DB 写**；产出的
     /// seed 只能经本模块的 `verify/claim_or_verify` 落成写权。
+    /// 查询持久反例撤销表（先查身份级高优先级，再查操作级）。
+    /// 数据库读失败一律 fail-closed 返回 `Err`，调用方不得放行写操作或广告 `allowed=true`。
+    pub(in crate::services::opencode_native) fn check_windows_revocation(
+        &self,
+        scope: &WindowsHubScope,
+        operation: NativeOperationId,
+    ) -> Result<Option<crate::database::dao::opencode_actions::RevocationHit>, NativeError> {
+        let (Some(launch_form), Some(tui_sha), Some(service_sha), Some(contract_sha)) = (
+            scope.launch_form,
+            scope.tui_sha256.as_deref(),
+            scope.service_sha256.as_deref(),
+            scope.contract_sha256.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        self.action_store().lookup_revocation(
+            super::super::windows_admission::platform_word(),
+            launch_form,
+            tui_sha,
+            service_sha,
+            contract_sha,
+            operation.as_str(),
+        )
+    }
+
+    /// 最终派发（claim）前的实时撤销复核：绑定与契约任一读取失败或命中撤销记录均 fail-closed 拒绝。
+    pub(in crate::services::opencode_native) async fn check_windows_snapshot_revocation(
+        &self,
+        snapshot: &DispatchSnapshot,
+        operation: NativeOperationId,
+    ) -> Result<(), NativeError> {
+        let binding = self.windows_action_binding(snapshot)?;
+        let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
+        let scope = self.windows_hub_scope(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            &binding.source.descriptor,
+            binding.evidence.peer,
+            &openapi,
+            self.windows_bound_ready().is_some(),
+        );
+        if let Some(hit) = self.check_windows_revocation(&scope, operation)? {
+            return Err(NativeError::new(
+                &hit.reason_code,
+                "native operation or identity revoked",
+            ));
+        }
+        Ok(())
+    }
+
     pub(in crate::services::opencode_native) async fn windows_action_authority_seed(
         &self,
         snapshot: &DispatchSnapshot,
@@ -3445,6 +3496,22 @@ impl NativeHub {
             .filter(|value| !value.is_empty())
             .ok_or_else(source_changed)?;
         let openapi = binding.source.client.read_json(OPENAPI_PATH, &[]).await?;
+        // 持久撤销注册表优先于静态登记与测试证据；DB 读错误同样 fail-closed 拒绝。
+        let revocation_scope = self.windows_hub_scope(
+            &binding.key.session_id,
+            &binding.evidence.window,
+            binding.evidence.creation,
+            &binding.source.descriptor,
+            binding.evidence.peer,
+            &openapi,
+            self.windows_bound_ready().is_some(),
+        );
+        if let Some(hit) = self.check_windows_revocation(&revocation_scope, operation)? {
+            return Err(NativeError::new(
+                &hit.reason_code,
+                "native operation or identity revoked",
+            ));
+        }
         if !self.windows_dispatch_unique(&binding)
             || !crate::services::opencode_native::contract::operation::evaluate_operation_contract(
                 &openapi,
@@ -6052,13 +6119,19 @@ impl NativeHub {
                 let decision = hub.decision(operation);
                 let ownership_verified =
                     decision.selected_window_unique && decision.service_creation_matches;
+                // 持久撤销注册表（identity 高于 operation）；读库异常按 fail-closed 禁用。
+                let not_revoked = read_only
+                    || matches!(self.check_windows_revocation(&hub, operation), Ok(None));
                 WindowsAdmissionOperation {
                     operation: operation.as_str().to_owned(),
                     contract_supported,
                     admission_recorded: !read_only && decision.admission_recorded,
                     allowed: contract_supported
                         && (read_only
-                            || (bridge == "confirmed" && ownership_verified && decision.admitted)),
+                            || (bridge == "confirmed"
+                                && ownership_verified
+                                && decision.admitted
+                                && not_revoked)),
                 }
             })
             .collect();

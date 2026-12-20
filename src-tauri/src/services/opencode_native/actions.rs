@@ -556,7 +556,7 @@ impl NativeActionStore {
     }
 
     /// 持久化一条已确认的反例撤销记录（语义反例 `Operation` 或高优先级身份反例 `Identity`）。
-    /// 硬纪律：单次超时（`OC_TRANSPORT_TIMEOUT`）绝不得写入撤销表。
+    /// 瞬态错误（超时/锁忙/传输失败）与缺必填键守卫由 `dao::record_revocation_conn` 统一执行。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_revocation(
         &self,
@@ -569,9 +569,6 @@ impl NativeActionStore {
         operation: &str,
         reason_code: &str,
     ) -> Result<bool, NativeError> {
-        if reason_code == codes::OC_TRANSPORT_TIMEOUT {
-            return Ok(false);
-        }
         let now = now_ms();
         self.store.with(|conn| {
             dao::record_revocation_conn(
@@ -586,8 +583,7 @@ impl NativeActionStore {
                 reason_code,
                 now,
             )
-            .map_err(store_error)?;
-            Ok(true)
+            .map_err(store_error)
         })
     }
 
@@ -5955,6 +5951,18 @@ impl NativeHub {
             }
         }
         if matches!(plan, Plan::LocalOutbox) {
+            if depends_on_pending(&command.operation) {
+                #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+                self.pass_dispatch_final_pending_hold().await;
+                if let Err(error) = self.reread_dispatch_pending(snapshot).await {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
+            }
             let result = self.store().with(|conn| {
                 if !local_only && timing.exceeded(self) {
                     timing.mark_budget_refused();
@@ -6203,6 +6211,21 @@ impl NativeHub {
                     &command.action_id,
                     error,
                 );
+            }
+        }
+        // 最终 claim 前再核一次持久反例撤销表（覆盖后台 flush/出队与预留后撤销）；
+        // 命中撤销或读库失败一律 fail-closed 拒绝，零写出。
+        #[cfg(windows)]
+        if snapshot.source_client.verified_peer().is_some() {
+            if let Ok(cap) = windows_action_capability(&command.operation) {
+                if let Err(error) = self.check_windows_snapshot_revocation(snapshot, cap).await {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
             }
         }
         // 与既有重选/归还的写锁配对。按窗口终验和业务发包期间，不能改变已选路由。
@@ -26356,7 +26379,55 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("revocations-timeout.db");
         let store = open_revocation_store(&db, "epoch-1");
-        let recorded = store
+        for transient in [
+            "",
+            codes::OC_TRANSPORT_TIMEOUT,
+            codes::OC_READ_BUSY,
+            codes::OC_TRANSPORT_FAILED,
+        ] {
+            let recorded = store
+                .record_revocation(
+                    dao::RevocationScope::Operation,
+                    "windows",
+                    "managed",
+                    "tui-t",
+                    "svc-t",
+                    "contract-1",
+                    "send",
+                    transient,
+                )
+                .expect("transient/empty reason must not error");
+            assert!(
+                !recorded,
+                "reason_code={transient:?} must never persist revocation"
+            );
+        }
+        // 必填字段为空时同样拒绝写入。
+        assert!(!store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("empty platform"));
+        assert!(!store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("empty contract for op revocation"));
+        assert!(!store
             .record_revocation(
                 dao::RevocationScope::Operation,
                 "windows",
@@ -26364,11 +26435,10 @@ mod tests {
                 "tui-t",
                 "svc-t",
                 "contract-1",
-                "send",
-                codes::OC_TRANSPORT_TIMEOUT,
+                "",
+                "OC_CONTRACT_ID_UNSUPPORTED",
             )
-            .expect("timeout must not error");
-        assert!(!recorded, "single timeout must never persist revocation");
+            .expect("empty operation for op revocation"));
         assert!(store
             .lookup_revocation("windows", "managed", "tui-t", "svc-t", "contract-1", "send")
             .expect("lookup")

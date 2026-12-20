@@ -13745,3 +13745,131 @@ async fn per_op_pending_write_guard_blocks_at_start_for_form_and_permission() {
         assert_eq!(f.service.prompt_posts(), 1, "exactly one new prompt write");
     }
 }
+
+#[tokio::test]
+async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view0 = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let ev0 = &view0["windowsAdmissionEvidence"];
+    let launch_form = ev0["launchForm"].as_str().expect("launchForm").to_owned();
+    let tui_sha = ev0["tuiSha256"].as_str().expect("tuiSha256").to_owned();
+    let service_sha = ev0["serviceSha256"].as_str().expect("serviceSha256").to_owned();
+    let contract_sha = ev0["contractSha256"].as_str().expect("contractSha256").to_owned();
+
+    // 先完成一次正常发送，用于验证后续身份撤销下既有动作仍只读可读。
+    let (s_ok, t_ok) = post_at_view(
+        &f,
+        &view0,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_existing_ok",
+            "before revocation",
+        ),
+    )
+    .await;
+    assert_eq!(s_ok, StatusCode::OK, "initial send must succeed: {t_ok}");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 1. 写入操作级反例撤销（仅 send）
+    f.store
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_revocations \
+                 (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+                 VALUES ('operation', 'windows', ?1, ?2, ?3, ?4, 'send', 'OC_CONTRACT_ID_UNSUPPORTED', 1000)",
+                rusqlite::params![launch_form, tui_sha, service_sha, contract_sha],
+            )
+            .expect("insert op revocation");
+            Ok::<(), String>(())
+        })
+        .expect("store op revocation");
+
+    let view_op = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let ops_op = view_op["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .unwrap();
+    let send_op = ops_op.iter().find(|o| o["operation"] == "send").unwrap();
+    let stop_op = ops_op
+        .iter()
+        .find(|o| o["operation"] == "stop_session")
+        .unwrap();
+    assert_eq!(send_op["allowed"], false, "revoked send must be disallowed in view");
+    assert_eq!(stop_op["allowed"], true, "other operation must stay allowed");
+
+    let (s_blk, t_blk) = post_at_view(
+        &f,
+        &view_op,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_op_blocked",
+            "must be blocked",
+        ),
+    )
+    .await;
+    assert_eq!(s_blk, StatusCode::CONFLICT, "revoked send must fail closed: {t_blk}");
+    assert_eq!(f.service.prompt_posts(), 1, "revoked send must emit 0 new prompt writes");
+
+    // 2. 写入更高优先级的身份级反例撤销（覆盖所有操作）
+    f.store
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_revocations \
+                 (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+                 VALUES ('identity', 'windows', ?1, ?2, ?3, '', '', 'OC_GATE_SEMANTICS_UNPROVEN', 2000)",
+                rusqlite::params![launch_form, tui_sha, service_sha],
+            )
+            .expect("insert identity revocation");
+            Ok::<(), String>(())
+        })
+        .expect("store identity revocation");
+
+    let view_id = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    for op in view_id["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .unwrap()
+    {
+        let name = op["operation"].as_str().unwrap();
+        let read_only = matches!(
+            name,
+            "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+        );
+        if !read_only {
+            assert_eq!(
+                op["allowed"], false,
+                "identity revocation must block {name} in view"
+            );
+        }
+    }
+
+    let (s_stop, t_stop) = post_at_view(
+        &f,
+        &view_id,
+        stop_body(&f.session_id, &f.binding_token, "act_rev_id_stop_blocked"),
+    )
+    .await;
+    assert_eq!(
+        s_stop,
+        StatusCode::CONFLICT,
+        "identity revocation must block stop at runtime: {t_stop}"
+    );
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 既有已确认动作仍可只读回显（零重放）。
+    let (s_ro, t_ro) = post_at_view(
+        &f,
+        &view_id,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_existing_ok",
+            "before revocation",
+        ),
+    )
+    .await;
+    assert_eq!(s_ro, StatusCode::OK, "existing action readback must remain intact: {t_ro}");
+    assert_eq!(json(&t_ro)["state"], "confirmed");
+    assert_eq!(f.service.prompt_posts(), 1);
+}
