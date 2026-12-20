@@ -32,7 +32,10 @@ it.each(["failed", "unconfirmed"] as const)(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+        if (
+          new URL(url, "http://localhost").pathname.endsWith("/opencode/actions") &&
+          init?.method === "POST"
+        ) {
           const id = JSON.parse(String(init.body)).actionId;
           sends.push(id);
           return Response.json({ actionId: id, state: "unconfirmed" });
@@ -59,6 +62,9 @@ it.each(["failed", "unconfirmed"] as const)(
             revision: 1,
             complete: true,
             capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
             readCapabilities: { readActionList: true },
             messages: [],
             pending: [],

@@ -268,9 +268,7 @@ describe("inbox 重新编辑", () => {
   it("确认弹窗期间 windowIdentity 变化：中止撤回、零请求且不回填草稿", async () => {
     routes.inbox = [{ id: "msg_win_switch", text: "窗口A的正文", delivery: "queue" }];
     installServer();
-    const { rerender } = render(
-      <OpenCodeNativePanel sessionId={session} windowIdentity="win-a" />
-    );
+    const { rerender } = render(<OpenCodeNativePanel sessionId={session} windowIdentity="win-a" />);
     const toggle = await screen.findByTestId("native-inbox-toggle");
     if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
     await screen.findAllByTestId("native-inbox-item");

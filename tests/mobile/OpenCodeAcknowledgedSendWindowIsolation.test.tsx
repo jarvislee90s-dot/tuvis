@@ -56,6 +56,9 @@ function installFetch() {
           revision: 1,
           complete: true,
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           readCapabilities: { readActionList: false },
           messages: [],
           pending: [],

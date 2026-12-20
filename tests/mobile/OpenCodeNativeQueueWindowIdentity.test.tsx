@@ -57,11 +57,27 @@ it("同会话窗口各自读取队列并隔离控制锚，所有控制动作携�
       );
     })
   );
+  const decisions = {
+    pause_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    resume_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    retract_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    rebind_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+  };
   const a = render(
-    <OpenCodeNativeQueue sessionId={sid} bindingToken="binding" windowIdentity="a" />
+    <OpenCodeNativeQueue
+      sessionId={sid}
+      bindingToken="binding"
+      windowIdentity="a"
+      operationDecisions={decisions}
+    />
   );
   const b = render(
-    <OpenCodeNativeQueue sessionId={sid} bindingToken="binding" windowIdentity="b" />
+    <OpenCodeNativeQueue
+      sessionId={sid}
+      bindingToken="binding"
+      windowIdentity="b"
+      operationDecisions={decisions}
+    />
   );
   await within(a.container).findByTestId("outbox-local-item-a");
   await within(b.container).findByTestId("outbox-local-item-b");

@@ -1148,7 +1148,7 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
 
   it("once 点击即提交：一次 decide POST、只含后端列出的决定词、不弹二次确认", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const view = nativeView({ pending: [permission] });
+    const view = nativeView({ pending: [permission], permissionRulesKnown: true });
     view.capabilities.permission_always = {
       allowed: true,
       evidence: "contract: always",

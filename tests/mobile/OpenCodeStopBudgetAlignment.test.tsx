@@ -169,6 +169,12 @@ function nativeView(runtimeState: string): PublicNativeView {
       stop_session: { allowed: true, evidence: "contract: interrupt", reasonCode: null },
       set_agent: { allowed: true, evidence: "contract: agent", reasonCode: null },
     },
+    operationDecisions: {
+      send: { compatibility: "supported", allowed: true, reasonCode: null },
+      retract: { compatibility: "supported", allowed: true, reasonCode: null },
+      stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+      set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+    },
     messages: [],
     pending: [],
     inbox: [],

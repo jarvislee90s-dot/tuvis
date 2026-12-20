@@ -474,13 +474,13 @@ it.each(["dispatching", "unconfirmed"] as const)(
       })
     );
     render(
-    <OpenCodeNativeQueue
-      sessionId="s"
-      bindingToken={null}
-      readBindingToken="binding"
-      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
-    />
-  );
+      <OpenCodeNativeQueue
+        sessionId="s"
+        bindingToken={null}
+        readBindingToken="binding"
+        operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+      />
+    );
     const button = await screen.findByTestId("outbox-verify-background");
     expect(button).not.toBeDisabled();
     fireEvent.click(button);

@@ -5763,6 +5763,13 @@ describe("评审 Blocker 1：候选路由的进入与退回", () => {
       capabilities: {
         send: { allowed: false, evidence: "", reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED" },
       },
+      operationDecisions: {
+        send: {
+          compatibility: "supported",
+          allowed: false,
+          reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+        },
+      },
       messages: [],
       pending: [],
       inbox: [],
@@ -5778,7 +5785,7 @@ describe("评审 Blocker 1：候选路由的进入与退回", () => {
     expect(screen.getByTestId("opencode-native-panel")).toBeTruthy();
     expect(screen.getByTestId("native-messages-toggle")).toBeTruthy();
     fireEvent.change(screen.getByTestId("native-input"), { target: { value: "待发送草稿" } });
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     expect(screen.queryByTestId("native-route-fallback")).toBeNull();
     expect(screen.queryByTestId("composer-input")).toBeNull();
     expect(screen.queryByTestId("composer-send")).toBeNull();

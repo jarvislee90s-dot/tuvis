@@ -22,6 +22,9 @@ vi.mock("@/mobile/useOpenCodeNative", () => ({
       revision: route.version,
       complete: true,
       capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
       readCapabilities: { readActionList: false },
       messages: [],
       pending: [],
@@ -55,7 +58,10 @@ beforeEach(() => {
         const id = decodeURIComponent(new URL(url, "http://localhost").pathname.split("/").at(-2)!);
         return new Promise<Response>((resolve) => verifies.push({ id, resolve }));
       }
-      if (init?.method === "POST" && url.endsWith("/opencode/actions")) {
+      if (
+        init?.method === "POST" &&
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions")
+      ) {
         const id = JSON.parse(String(init.body)).actionId;
         posts.push(id);
         return Response.json({ actionId: id, state: "unconfirmed" });

@@ -2451,7 +2451,15 @@ export default function OpenCodeNativePanel({
           setReEditNotice(i18n.t("mobile.openCodeNative.outbox.reEditRetractFailed"));
       }
     },
-    [awaitRetractOutcome, draft, performInboxRetract, retractAllowed, view, windowIdentity, writeGateOpen]
+    [
+      awaitRetractOutcome,
+      draft,
+      performInboxRetract,
+      retractAllowed,
+      view,
+      windowIdentity,
+      writeGateOpen,
+    ]
   );
 
   /** 本地待发项的「重新编辑」：面板做防覆盖确认并提出回填函数（子组件不直接改父状态）。
@@ -4900,14 +4908,14 @@ export default function OpenCodeNativePanel({
                   !view.permissionsUnavailable &&
                   !hasUnresolvedAction(sessionId, "decide", p.id, view.bindingToken, windowIdentity)
                     ? DECISION_WORDS.filter(
-                      (word) =>
-                        p.decisions.includes(word) &&
-                        (word !== "always" || view.permissionRulesKnown === true) &&
-                        operationState(
-                          view.operationDecisions?.[decisionCapability(word)],
-                          true,
-                          true
-                        ) === "enabled"
+                        (word) =>
+                          p.decisions.includes(word) &&
+                          (word !== "always" || view.permissionRulesKnown === true) &&
+                          operationState(
+                            view.operationDecisions?.[decisionCapability(word)],
+                            true,
+                            true
+                          ) === "enabled"
                       )
                     : []
                 }

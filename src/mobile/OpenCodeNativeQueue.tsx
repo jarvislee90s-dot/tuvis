@@ -417,9 +417,7 @@ export default function OpenCodeNativeQueue({
         );
         const applicable = target?.state === "queued";
         const ready = operation.kind === "prioritize_outbox" ? snapshot?.paused !== true : true;
-        if (
-          operationState(operationDecisions?.[operation.kind], applicable, ready) !== "enabled"
-        ) {
+        if (operationState(operationDecisions?.[operation.kind], applicable, ready) !== "enabled") {
           return false;
         }
       }

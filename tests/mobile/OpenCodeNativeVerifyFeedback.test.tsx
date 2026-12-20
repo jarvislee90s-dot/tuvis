@@ -67,6 +67,13 @@ function installServer(routes: Routes) {
             permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
             ...routes.capabilities,
           },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
+          permissionRulesKnown: true,
           readCapabilities: routes.readCapabilities ?? { readActionList: true },
           messages: [],
           pending: routes.pending ?? [],
