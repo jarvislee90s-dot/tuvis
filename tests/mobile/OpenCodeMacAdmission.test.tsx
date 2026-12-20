@@ -65,6 +65,14 @@ describe("OpenCode macOS admission & diagnostics", () => {
     await i18n.changeLanguage("zh");
     sessionStorage.clear();
     vi.clearAllMocks();
+    if (typeof HTMLDialogElement !== "undefined") {
+      HTMLDialogElement.prototype.showModal = function () {
+        this.setAttribute("open", "");
+      };
+      HTMLDialogElement.prototype.close = function () {
+        this.removeAttribute("open");
+      };
+    }
     vi.mocked(fetchOpenCodeAgents).mockResolvedValue({ current: null, options: [] });
     vi.mocked(fetchOpenCodeSessionActions).mockResolvedValue([]);
     vi.mocked(fetchNativeOutbox).mockResolvedValue({
@@ -180,5 +188,39 @@ describe("OpenCode macOS admission & diagnostics", () => {
         "second draft"
       );
     });
+  });
+
+  it("空队列且 readAgents=false 时会话选项中的暂停/恢复仍可达", async () => {
+    vi.mocked(fetchOpenCodeView).mockResolvedValue(
+      baseView({
+        readCapabilities: {
+          readAgents: false,
+          readActionList: false,
+          readOutbox: true,
+          verifyAction: false,
+          confirmUnknown: false,
+          reselect: false,
+          reconnectCommand: false,
+        },
+      })
+    );
+    vi.mocked(fetchNativeOutbox).mockResolvedValue({
+      sessionId: "ses_mac_1",
+      revision: 3,
+      paused: true,
+      items: [],
+    });
+    vi.mocked(submitOpenCodeAction).mockResolvedValue({
+      actionId: "act_resume_1",
+      state: "confirmed",
+    });
+
+    render(<OpenCodeNativePanel sessionId="ses_mac_1" expectedHostId="host_1" />);
+    const trigger = await screen.findByTestId("native-session-options-trigger");
+    expect(screen.queryByTestId("native-mode-select")).toBeNull();
+    fireEvent.click(trigger);
+    const resumeBtn = await screen.findByTestId("session-options-outbox-pause");
+    expect(resumeBtn).toBeEnabled();
+    expect(resumeBtn.textContent).toContain("恢复");
   });
 });

@@ -1499,7 +1499,7 @@ export default function OpenCodeNativePanel({
   const [modeOpen, setModeOpen] = useState(false);
   useEffect(() => {
     if (!modeDialog.current) setModeOpen(false);
-  }, [agentView, agentViewApplicable]);
+  }, [agentView, agentViewApplicable, outboxControl]);
   const agentReadAllowedRef = useRef(agentViewApplicable);
   useLayoutEffect(() => {
     agentReadAllowedRef.current = agentViewApplicable;
@@ -1591,6 +1591,8 @@ export default function OpenCodeNativePanel({
     !owned ||
     (view?.routeReasonCode !== undefined && view?.routeReasonCode !== null) ||
     routeReason !== null ||
+    view?.windowsAdmissionEvidence != null ||
+    view?.macosAdmissionEvidence != null ||
     allowLegacy;
   /** 发送阻断行的文案（单点）：受控码先走本地化映射（含归属族门码专属短语）；
    *  缺原因词 = 能力整键缺席 → 通用句；未收录的能力词原样展示（便于排障，不编文案）。 */
@@ -4179,7 +4181,8 @@ export default function OpenCodeNativePanel({
             </button>
           </div>
         )}
-      {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+      {((agentViewApplicable && agentView !== null && agentView.options.length > 0) ||
+        outboxControl !== null) && (
         <div data-testid="native-mode" className="text-xs">
           <dialog
             ref={modeDialog}
@@ -4193,41 +4196,46 @@ export default function OpenCodeNativePanel({
               </header>
               <div className="session-options-identity break-all">{sessionId}</div>
               <div className="session-options-fields">
-                <span className="break-all">{currentMode}</span>
-                <select
-                  data-testid="native-mode-select"
-                  aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
-                  value={agentChoice}
-                  disabled={
-                    !owned ||
-                    operationState(view?.operationDecisions?.set_agent, true, true) !== "enabled" ||
-                    !writeGateOpen ||
-                    agentSwitching ||
-                    sending ||
-                    stopping
-                  }
-                  onChange={(event) => setAgentChoice(event.target.value)}
-                  className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
-                >
-                  {agentView.options.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.name}
-                    </option>
-                  ))}
-                </select>
-                {agentView.model !== undefined && agentView.model !== null && (
-                  <span
-                    data-testid="native-model"
-                    data-provider={agentView.model.providerID}
-                    data-model={agentView.model.id}
-                    title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
-                    className="min-w-0 break-all text-[var(--mut)]"
-                  >
-                    {agentView.model.providerID} · {agentView.modelName ?? agentView.model.id} ·{" "}
-                    {i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
-                  </span>
+                {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+                  <>
+                    <span className="break-all">{currentMode}</span>
+                    <select
+                      data-testid="native-mode-select"
+                      aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
+                      value={agentChoice}
+                      disabled={
+                        !owned ||
+                        operationState(view?.operationDecisions?.set_agent, true, true) !==
+                          "enabled" ||
+                        !writeGateOpen ||
+                        agentSwitching ||
+                        sending ||
+                        stopping
+                      }
+                      onChange={(event) => setAgentChoice(event.target.value)}
+                      className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
+                    >
+                      {agentView.options.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.name}
+                        </option>
+                      ))}
+                    </select>
+                    {agentView.model !== undefined && agentView.model !== null && (
+                      <span
+                        data-testid="native-model"
+                        data-provider={agentView.model.providerID}
+                        data-model={agentView.model.id}
+                        title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                        className="min-w-0 break-all text-[var(--mut)]"
+                      >
+                        {agentView.model.providerID} · {agentView.modelName ?? agentView.model.id} ·{" "}
+                        {i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                      </span>
+                    )}
+                    {modeOpen && modeReceipts}
+                  </>
                 )}
-                {modeOpen && modeReceipts}
                 {outboxControl !== null && (
                   <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--bd)] pt-2">
                     <button
@@ -4260,38 +4268,45 @@ export default function OpenCodeNativePanel({
                 >
                   {i18n.t("settings.close")}
                 </button>
-                <button
-                  type="button"
-                  data-testid="native-mode-switch"
-                  className="session-options-primary"
-                  disabled={
-                    !owned ||
-                    operationState(view?.operationDecisions?.set_agent, true, true) !== "enabled" ||
-                    !writeGateOpen ||
-                    agentSwitching ||
-                    agentReadStale ||
-                    agentView.current === null ||
-                    (view !== null &&
-                      hasUnresolvedAction(
-                        sessionId,
-                        "set_agent",
-                        sessionId,
-                        view.bindingToken,
-                        windowIdentity
-                      )) ||
-                    sending ||
-                    stopping ||
-                    !agentView.options.some((option) => option.id === agentChoice) ||
-                    agentChoice === agentView.current
-                  }
-                  onClick={() => void switchAgent()}
-                >
-                  {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
-                </button>
+                {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="native-mode-switch"
+                    className="session-options-primary"
+                    disabled={
+                      !owned ||
+                      operationState(view?.operationDecisions?.set_agent, true, true) !==
+                        "enabled" ||
+                      !writeGateOpen ||
+                      agentSwitching ||
+                      agentReadStale ||
+                      agentView.current === null ||
+                      (view !== null &&
+                        hasUnresolvedAction(
+                          sessionId,
+                          "set_agent",
+                          sessionId,
+                          view.bindingToken,
+                          windowIdentity
+                        )) ||
+                      sending ||
+                      stopping ||
+                      !agentView.options.some((option) => option.id === agentChoice) ||
+                      agentChoice === agentView.current
+                    }
+                    onClick={() => void switchAgent()}
+                  >
+                    {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
+                  </button>
+                )}
               </footer>
             </div>
           </dialog>
-          {!modeOpen && modeReceipts}
+          {!modeOpen &&
+            agentViewApplicable &&
+            agentView !== null &&
+            agentView.options.length > 0 &&
+            modeReceipts}
         </div>
       )}
 
@@ -4758,7 +4773,11 @@ export default function OpenCodeNativePanel({
                 <PendingFormRow
                   key={`form-${p.id}`}
                   item={p}
-                  blockedReason={view.capabilities.answer_group?.reasonCode ?? null}
+                  blockedReason={
+                    view.operationDecisions?.answer_group?.reasonCode ??
+                    view.capabilities.answer_group?.reasonCode ??
+                    null
+                  }
                 />
               )
             ) : (
@@ -5170,12 +5189,15 @@ export default function OpenCodeNativePanel({
             if (files.length > 0) addFiles(files);
           }}
         />
-        {currentMode !== null && (
+        {(currentMode !== null || outboxControl !== null) && (
           <button
             type="button"
             className="composer-summary"
+            data-testid="native-session-options-trigger"
             aria-haspopup="dialog"
-            aria-label={i18n.t("mobile.sessionOptions.summaryAria", { summary: modeSummary })}
+            aria-label={i18n.t("mobile.sessionOptions.summaryAria", {
+              summary: currentMode !== null ? modeSummary : i18n.t("mobile.sessionOptions.title"),
+            })}
             onClick={() => {
               modeDialog.current?.showModal();
               setModeOpen(true);
@@ -5183,8 +5205,14 @@ export default function OpenCodeNativePanel({
           >
             <SlidersHorizontal size={15} aria-hidden="true" />
             <span>
-              <span data-testid="native-mode-current">{modeLabel}</span>
-              {modelSummary && ` · ${modelSummary}`}
+              {currentMode !== null ? (
+                <>
+                  <span data-testid="native-mode-current">{modeLabel}</span>
+                  {modelSummary && ` · ${modelSummary}`}
+                </>
+              ) : (
+                <span>{i18n.t("mobile.sessionOptions.title")}</span>
+              )}
             </span>
             <ChevronDown size={15} aria-hidden="true" />
           </button>

@@ -413,7 +413,7 @@ export default function OpenCodeNativeQueue({
         undefined,
         undefined,
         windowIdentity,
-        frozenCapabilityRevision ?? capabilityRevision,
+        frozenCapabilityRevision,
         undefined,
         frozenRowRevision
       );
@@ -453,7 +453,6 @@ export default function OpenCodeNativeQueue({
   }, [
     anchor,
     bindingToken,
-    capabilityRevision,
     historyIncomplete,
     load,
     loadError,
@@ -602,11 +601,15 @@ export default function OpenCodeNativeQueue({
             disabled={disabledLocal || snapshot === null || (snapshot.paused && disabledNative)}
             onClick={() =>
               snapshot &&
-              void execute({
-                kind: "set_outbox_paused",
-                paused: !snapshot.paused,
-                expectedRevision: snapshot.revision,
-              })
+              void execute(
+                {
+                  kind: "set_outbox_paused",
+                  paused: !snapshot.paused,
+                  expectedRevision: snapshot.revision,
+                },
+                undefined,
+                capabilityRevision
+              )
             }
             className="underline disabled:opacity-50"
           >
@@ -709,17 +712,11 @@ export default function OpenCodeNativeQueue({
                       steer 自带打断当前回合，所以我们不先调 stop_session。
                       点击前明说会打断——用户必须知道这一步会中断正在跑的回合。 */}
                   {(() => {
-                    const prioritizeState = operationDecisions
-                      ? operationState(
-                          operationDecisions.prioritize_outbox,
-                          item.state === "queued",
-                          !disabledPrioritize
-                        )
-                      : SHOW_OPENCODE_STEER_CONTROLS && item.state === "queued"
-                        ? disabledPrioritize
-                          ? "disabled"
-                          : "enabled"
-                        : "hidden";
+                    const prioritizeState = operationState(
+                      operationDecisions?.prioritize_outbox,
+                      item.state === "queued",
+                      !disabledPrioritize
+                    );
                     if (prioritizeState === "hidden") return null;
                     return (
                       <button
@@ -766,10 +763,15 @@ export default function OpenCodeNativeQueue({
                         onClick={() => {
                           const commit = onEditDraft(reEditText);
                           if (commit === null) return;
-                          void execute({
-                            kind: "retract_outbox",
-                            targetActionId: item.actionId,
-                          }).then((accepted) => {
+                          void execute(
+                            {
+                              kind: "retract_outbox",
+                              targetActionId: item.actionId,
+                            },
+                            undefined,
+                            capabilityRevision,
+                            item.rowRevision ?? undefined
+                          ).then((accepted) => {
                             // 撤回确定已受理才回填；未确认/被拒不回填（原项保留）。
                             if (accepted) commit();
                           });
@@ -784,7 +786,12 @@ export default function OpenCodeNativeQueue({
                     data-testid={`outbox-retract-${item.actionId}`}
                     disabled={disabledLocal}
                     onClick={() =>
-                      void execute({ kind: "retract_outbox", targetActionId: item.actionId })
+                      void execute(
+                        { kind: "retract_outbox", targetActionId: item.actionId },
+                        undefined,
+                        capabilityRevision,
+                        item.rowRevision ?? undefined
+                      )
                     }
                     className="shrink-0 underline disabled:opacity-50"
                   >
