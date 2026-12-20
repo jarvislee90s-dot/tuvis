@@ -2769,7 +2769,12 @@ impl NativeHub {
             Some(outcome) => outcome,
             None => {
                 let _db = timing.span(super::budget::Segment::Database);
-                store.reserve_with_revisions(&actor.device_id, &snapshot.target, &command, observed)?
+                store.reserve_with_revisions(
+                    &actor.device_id,
+                    &snapshot.target,
+                    &command,
+                    observed,
+                )?
             }
         };
         match reserve_result {
@@ -4051,7 +4056,7 @@ impl NativeHub {
             return keep();
         }
         let identity_json = match self.store().with(|conn| {
-        use rusqlite::OptionalExtension;
+            use rusqlite::OptionalExtension;
             conn.query_row(
                 "SELECT s.identity_json FROM opencode_windows_queue_actions x \
                  JOIN opencode_windows_queue_scopes s ON s.scope=x.scope WHERE x.action_id=?1",
@@ -6508,6 +6513,27 @@ impl NativeHub {
                 }
             }
         }
+        #[cfg(not(windows))]
+        {
+            if let Err(error) = self.check_macos_bridge_conflict(&snapshot.target).await {
+                return resolve_dispatch_failure(
+                    store,
+                    &actor.device_id,
+                    &command.action_id,
+                    error,
+                );
+            }
+            if let Ok(cap) = windows_action_capability(&command.operation) {
+                if let Err(error) = self.check_macos_snapshot_revocation(&source, snapshot, cap) {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
+            }
+        }
         // 与既有重选/归还的写锁配对。按窗口终验和业务发包期间，不能改变已选路由。
         #[cfg(windows)]
         let route_read_permit = {
@@ -6524,7 +6550,13 @@ impl NativeHub {
         #[cfg(windows)]
         let dispatched_contract_sha256 = verified_contract.clone();
         #[cfg(not(windows))]
-        let dispatched_contract_sha256: Option<String> = None;
+        let dispatched_contract_sha256: Option<String> = if !snapshot.contract_sha256.is_empty() {
+            Some(snapshot.contract_sha256.clone())
+        } else if !source.contract_sha256.is_empty() {
+            Some(source.contract_sha256.clone())
+        } else {
+            None
+        };
         #[cfg(windows)]
         let prepared = {
             let result = match verified_contract
@@ -8391,7 +8423,7 @@ impl NativeHub {
             // 一次决定只在已认领的同一连接上提交一次；丢回执后只读核对原请求，不重写。
             return ready
                 .send(self, || {
-        use std::sync::atomic::Ordering;
+                    use std::sync::atomic::Ordering;
                     if !self.outbox_runtime().enabled.load(Ordering::SeqCst)
                         || self.outbox_runtime().epoch.load(Ordering::SeqCst) != delivery_epoch
                     {
@@ -8513,14 +8545,25 @@ impl NativeHub {
         }
         #[cfg(not(windows))]
         {
-            let _ = (
-                source,
-                snapshot,
-                dispatched_contract_sha256,
-                scope,
-                operation,
-                reason_code,
-            );
+            if let Err(err) = self
+                .record_verified_macos_revocation(
+                    source,
+                    snapshot,
+                    dispatched_contract_sha256,
+                    scope,
+                    operation,
+                    reason_code,
+                )
+                .await
+            {
+                log::warn!(
+                    "opencode native revocation write skipped: scope={} op={} reason={} err={}",
+                    scope.as_str(),
+                    operation,
+                    reason_code,
+                    err.code
+                );
+            }
         }
     }
 
@@ -9846,8 +9889,11 @@ pub(super) fn session_card(session_id: &str, directory: &str) -> Session {
 }
 
 fn non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()))
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 /// 判断 JSON 对象是否**无歧义地**表示一条原生消息对象（避免把包装/信封/会话对象的 `id` 误判为消息 ID）。
@@ -9925,15 +9971,13 @@ fn proven_reply_counterexample(
         } => {
             let echoed = non_empty_str(root, &["messageID", "messageId"])
                 .or_else(|| {
-                    root.get("info")
-                        .filter(|v| v.is_object())
-                        .and_then(|info| {
-                            non_empty_str(info, &["messageID", "messageId"]).or_else(|| {
-                                is_unambiguous_message_object(info)
-                                    .then(|| non_empty_str(info, &["id"]))
-                                    .flatten()
-                            })
+                    root.get("info").filter(|v| v.is_object()).and_then(|info| {
+                        non_empty_str(info, &["messageID", "messageId"]).or_else(|| {
+                            is_unambiguous_message_object(info)
+                                .then(|| non_empty_str(info, &["id"]))
+                                .flatten()
                         })
+                    })
                 })
                 .or_else(|| {
                     is_unambiguous_message_object(root)
@@ -11215,8 +11259,14 @@ fn session_busy_from_times(busy: Option<i64>, idle: Option<i64>) -> bool {
 /// F5（A09）：实时读取的会话回合状态。缺失或畸形一律归入 `Unknown`，绝不当作空闲。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SessionTurnObservation {
-    Idle { busy: Option<i64>, idle: Option<i64> },
-    Busy { turn_id: String, busy: i64 },
+    Idle {
+        busy: Option<i64>,
+        idle: Option<i64>,
+    },
+    Busy {
+        turn_id: String,
+        busy: i64,
+    },
     Unknown,
 }
 
@@ -11999,7 +12049,6 @@ fn windows_frozen_queue_send_supported(
 /// `Send`。审批（once/always/reject）等有独立操作 ID 的形态照常映射；
 /// `always` 的放行不只看本映射：`PermissionAlways` 还须契约能力与 Windows 逐操作
 /// 准入同时成立（未登记即 fail-closed），写后再经 `/api/permission/saved` 回读。
-#[cfg(windows)]
 fn windows_action_capability(
     operation: &NativeOperation,
 ) -> Result<NativeOperationId, NativeError> {
@@ -27478,7 +27527,9 @@ mod tests {
         for non_revoking in [
             NativeWriteReply {
                 status: 200,
-                body: Some(serde_json::json!({ "sessionID": "ses-1", "messageID": "msg_expected_1" })),
+                body: Some(
+                    serde_json::json!({ "sessionID": "ses-1", "messageID": "msg_expected_1" }),
+                ),
             },
             NativeWriteReply {
                 status: 200,
@@ -27579,7 +27630,9 @@ mod tests {
             .expect("after restart lookup")
             .expect("after restart unlocked");
         assert_eq!(
-            after_restart.hit_for("send").map(|h| h.reason_code.as_str()),
+            after_restart
+                .hit_for("send")
+                .map(|h| h.reason_code.as_str()),
             Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
         );
         let other = store2

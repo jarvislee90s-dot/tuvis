@@ -10569,6 +10569,18 @@ async fn per_op_mac_projection_registered_preflight_keeps_live_ack_unexecuted() 
     );
     let evidence = &view["macosAdmissionEvidence"];
     assert_eq!(
+        evidence["h02Applicable"], true,
+        "已登记 macOS 构建预检应判定 H02 适用：{evidence}"
+    );
+    assert_eq!(
+        evidence["observerState"], "observed",
+        "已绑定观察窗口时 observerState 应为 observed：{evidence}"
+    );
+    assert_eq!(
+        evidence["bridgeState"], "absent",
+        "未启动 Unix 桥时不得伪报 unix_bridge：{evidence}"
+    );
+    assert_eq!(
         evidence["verificationState"], "unexecuted",
         "只读视图不得声称已执行实时 ACK 验证：{evidence}"
     );
@@ -10579,6 +10591,10 @@ async fn per_op_mac_projection_registered_preflight_keeps_live_ack_unexecuted() 
     assert!(
         evidence.get("password").is_none() && evidence.get("token").is_none(),
         "不得泄漏凭据或可重放令牌：{evidence}"
+    );
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], true,
+        "已登记 macOS 构建预检应放行 send 决策（写入仍走实时门控）：{view}"
     );
     assert_eq!(f.peer.probe_writes(), 0, "只读投影不得发起探针");
     assert_eq!(f.peer.prompt_writes(), 0, "只读投影不得产生用户会话写");
@@ -10592,35 +10608,83 @@ async fn per_op_mac_projection_unregistered_preserves_reads_and_blocks_writes() 
 
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "未登记 macOS 构建仍应保留只读视图：{view}");
-    assert_eq!(
-        view["capabilities"]["read_messages"]["allowed"], true,
-        "只读能力必须保留：{view}"
-    );
-    let decisions = view["operationDecisions"]
-        .as_object()
-        .expect("operationDecisions 应为对象");
-    assert!(
-        decisions.contains_key("send"),
-        "operationDecisions 应含 send：{view}"
-    );
+    assert_eq!(view["macosAdmissionEvidence"]["h02Applicable"], false);
+    assert_eq!(view["operationDecisions"]["send"]["allowed"], false);
+    assert_eq!(view["capabilities"]["read_messages"]["allowed"], true);
+    assert_eq!(f.peer.probe_writes(), 0);
+    assert_eq!(f.peer.prompt_writes(), 0);
     assert_eq!(
         view["macosAdmissionEvidence"]["verificationState"], "unexecuted",
         "未登记构建不得声称已执行实时 ACK：{view}"
     );
-    assert_eq!(f.peer.probe_writes(), 0, "零探针写");
-    assert_eq!(f.peer.prompt_writes(), 0, "零用户会话写");
+    assert_eq!(
+        view["macosAdmissionEvidence"]["observerState"], "observed",
+        "未登记构建仍应如实报告观察窗口状态：{view}"
+    );
+    assert_eq!(
+        view["macosAdmissionEvidence"]["bridgeState"], "absent",
+        "未启动 Unix 桥时不得伪报 unix_bridge：{view}"
+    );
+    assert_eq!(
+        view["macosAdmissionEvidence"]["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN",
+        "未登记构建应透出语义未证原因码：{view}"
+    );
+    let decisions = view["operationDecisions"]
+        .as_object()
+        .expect("operationDecisions 应为对象");
+    for write_op in [
+        "send",
+        "retract",
+        "promote_inbox",
+        "permission_once",
+        "permission_reject",
+        "permission_always",
+        "answer_group",
+        "stop_session",
+        "set_agent",
+        "attachments",
+        "steer",
+        "prioritize_outbox",
+        "rebind_outbox",
+    ] {
+        let decision = decisions
+            .get(write_op)
+            .unwrap_or_else(|| panic!("operationDecisions 缺少写操作键 {write_op}：{view}"));
+        assert_eq!(
+            decision["allowed"], false,
+            "未登记构建写操作 {write_op} 必须关闭：{decision}"
+        );
+        assert_eq!(
+            decision["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN",
+            "未登记构建写操作 {write_op} 原因码必须一致：{decision}"
+        );
+    }
 
     let token = view["bindingToken"].as_str().expect("绑定令牌").to_string();
-    let (status, reply) = post(
+    let capability_revision = view["capabilityRevision"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("未登记构建视图仍应携带非空 capabilityRevision")
+        .to_string();
+    let (status, reply) = post_with_revision_headers(
         &f.app,
         "/m/api/v1/opencode/actions",
         COOKIE,
         gate_send_body("act_per_op_mac_proj_unreg", &token, &[]),
+        &[capability_revision.as_str()],
     )
     .await;
     assert_eq!(status, 409, "未登记构建远端写必须拒绝：{reply}");
     let body: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(body["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN");
+    assert_eq!(f.peer.probe_writes(), 0, "拒绝路径零探针写");
+    assert_eq!(f.peer.prompt_writes(), 0, "拒绝路径零业务派发");
+    assert_eq!(
+        action_row_count(&f, "act_per_op_mac_proj_unreg"),
+        0,
+        "拒绝路径零业务动作行"
+    );
+    assert_eq!(gate_outbox_rows(&f), 0, "拒绝路径零新队列项");
 }
 
 async fn post_with_revision_headers(

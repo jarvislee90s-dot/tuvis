@@ -3819,7 +3819,13 @@ pub async fn native_view_with(
             #[cfg(not(windows))]
             let mut view = view;
             #[cfg(not(windows))]
-            {
+            let macos_admission_evidence = {
+                let bridge = st.opencode_native.bridge_status().await;
+                let evidence = st.opencode_native.apply_mac_admission_and_evidence(
+                    &mut view,
+                    claim.declined_reason,
+                    bridge.as_ref(),
+                );
                 view.capability_revision = st.opencode_native.compute_mac_capability_revision(
                     &ctx.device_id,
                     &view,
@@ -3827,7 +3833,8 @@ pub async fn native_view_with(
                 );
                 st.opencode_native
                     .record_observed_revisions(&ctx.device_id, &view);
-            }
+                evidence
+            };
             let body = NativeRouteView {
                 view,
                 route: if claim.owned {
@@ -3840,23 +3847,7 @@ pub async fn native_view_with(
                 #[cfg(windows)]
                 windows_admission_evidence: None,
                 #[cfg(not(windows))]
-                macos_admission_evidence: Some(
-                    crate::services::opencode_native::types::MacosAdmissionEvidence {
-                        observer_state: if claim.owned {
-                            "observed".to_owned()
-                        } else {
-                            "unobserved".to_owned()
-                        },
-                        h02_applicable: cfg!(target_os = "macos"),
-                        verification_state: "unexecuted".to_owned(),
-                        bridge_state: if cfg!(target_os = "macos") {
-                            "unix_bridge".to_owned()
-                        } else {
-                            "absent".to_owned()
-                        },
-                        reason_code: claim.declined_reason.map(str::to_owned),
-                    },
-                ),
+                macos_admission_evidence: Some(macos_admission_evidence),
             };
             json_no_store(
                 StatusCode::OK,
