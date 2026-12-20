@@ -412,7 +412,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         )
     }
 
-    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
         let (file, path, stamp) =
             crate::remote::codex_native_queue::host_probe_kernel::open_cli_shared_read(
                 install_root,
@@ -1227,7 +1227,7 @@ impl OrdinaryHostPrimitives for KernelPrimitives {
         same_file_identity_posix(image, expected)
     }
 
-    fn open_cli(&self, _install_root: &Path) -> Option<OpenedCli> {
+    fn open_cli(&self, install_root: &Path) -> Option<OpenedCli> {
         open_macos_cli_in_bundle(install_root)
     }
 

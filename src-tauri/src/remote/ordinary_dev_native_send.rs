@@ -26,14 +26,7 @@
 
 #![cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 
 use std::sync::atomic::{AtomicU64, Ordering};

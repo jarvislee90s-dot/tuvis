@@ -713,26 +713,12 @@ pub(crate) fn advancing_clock(base: i64) -> std::sync::Arc<dyn Fn() -> i64 + Sen
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 type OrdinaryHeldCli = crate::remote::ordinary_dev_native_send::probe::HeldCli;
 #[cfg(not(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 )))]
 type OrdinaryHeldCli = ();
 
@@ -762,14 +748,7 @@ pub(crate) enum DeliveryEntry {
     /// 已消费），也不读 M1 单例或全局 `Expected` 槽。
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     Ordinary {
         locator: NativeQueueAppThreadLocator,
@@ -821,14 +800,7 @@ pub(crate) async fn deliver_native_queue_with(
 
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_ordinary_local_queued_action(
@@ -981,14 +953,7 @@ async fn deliver_native_queue_action_inner(
         },
         #[cfg(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         DeliveryEntry::Ordinary { locator, .. } => {
             // 入口交来的定位器必须与本次线程逐字一致（不换目标）。
@@ -1005,14 +970,7 @@ async fn deliver_native_queue_action_inner(
             DeliveryEntry::Candidate => None,
             #[cfg(all(
                 any(windows, target_os = "macos"),
-                debug_assertions,
-                any(
-                    feature = "windows-codex-native-core",
-                    feature = "windows-codex-ordinary-native-dev",
-                    feature = "codex-native-queue-core",
-                    feature = "codex-ordinary-native-dev",
-                    test
-                )
+                any(feature = "codex-native-queue-core", all(debug_assertions, test))
             ))]
             DeliveryEntry::Ordinary { expected, .. } => Some(expected.clone()),
         };
@@ -1021,14 +979,7 @@ async fn deliver_native_queue_action_inner(
             DeliveryEntry::Candidate => None,
             #[cfg(all(
                 any(windows, target_os = "macos"),
-                debug_assertions,
-                any(
-                    feature = "windows-codex-native-core",
-                    feature = "windows-codex-ordinary-native-dev",
-                    feature = "codex-native-queue-core",
-                    feature = "codex-ordinary-native-dev",
-                    test
-                )
+                any(feature = "codex-native-queue-core", all(debug_assertions, test))
             ))]
             DeliveryEntry::Ordinary { startup, .. } => Some(startup.clone()),
         };
@@ -1039,14 +990,7 @@ async fn deliver_native_queue_action_inner(
     // 且都与签票时冻结的快照一致；任一漂移 ⇒ 拒绝原票、零写、零 CLI。
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     let ordinary_fresh =
         if let (DeliveryEntry::Ordinary { capability, .. }, Some(expected), Some(startup)) = (
@@ -1103,14 +1047,7 @@ async fn deliver_native_queue_action_inner(
     } else {
         #[cfg(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         {
             let Some(fresh) = ordinary_fresh.as_ref() else {
@@ -1129,14 +1066,7 @@ async fn deliver_native_queue_action_inner(
         }
         #[cfg(not(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-native-core",
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                feature = "codex-ordinary-native-dev",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         )))]
         {
             return NativeQueueDeliveryOutcome::Conflict(NQ_PACKAGE_CLI_UNVERIFIED);
@@ -1423,14 +1353,7 @@ async fn deliver_native_queue_action_inner(
     // 票据 / 屏障保留。
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     let held_cli: Option<OrdinaryHeldCli> = match ordinary_cli.as_ref() {
         Some(approved) => {
@@ -1474,14 +1397,7 @@ async fn deliver_native_queue_action_inner(
     };
     #[cfg(not(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            feature = "codex-ordinary-native-dev",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     )))]
     let held_cli: Option<OrdinaryHeldCli> = {
         let _: Option<()> = ordinary_cli;
@@ -2432,14 +2348,7 @@ fn rollout_identity_digest(watermark: &FormalWatermark) -> String {
 /// 任一不成立 ⇒ 返回对外拒绝结果（零冻结、零 CLI）。
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
-    any(
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 fn ordinary_lock_check(
     capability: &crate::remote::ordinary_dev_native_send::OrdinaryCapabilitySnapshot,
@@ -2638,14 +2547,7 @@ pub(crate) fn prepare_reconcile_reader(
     let (locator, expected, startup) = {
         #[cfg(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "windows-codex-native-core",
-                feature = "codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         {
             if crate::remote::ordinary_dev_native_send::assembled() {
@@ -2668,14 +2570,7 @@ pub(crate) fn prepare_reconcile_reader(
         }
         #[cfg(not(all(
             any(windows, target_os = "macos"),
-            debug_assertions,
-            any(
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "windows-codex-native-core",
-                feature = "codex-ordinary-native-dev",
-                feature = "codex-native-queue-core",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         )))]
         {
             match established_locator(&facts.watermark.session_meta_id) {
@@ -2796,14 +2691,7 @@ fn reconcile_with_facts(
         None => {
             #[cfg(all(
                 any(windows, target_os = "macos"),
-                debug_assertions,
-                any(
-                    feature = "windows-codex-ordinary-native-dev",
-                    feature = "windows-codex-native-core",
-                    feature = "codex-ordinary-native-dev",
-                    feature = "codex-native-queue-core",
-                    test
-                )
+                any(feature = "codex-native-queue-core", all(debug_assertions, test))
             ))]
             {
                 match crate::remote::ordinary_dev_native_send::recover_binding_from_persistent_action(
@@ -2820,14 +2708,7 @@ fn reconcile_with_facts(
             }
             #[cfg(not(all(
                 any(windows, target_os = "macos"),
-                debug_assertions,
-                any(
-                    feature = "windows-codex-ordinary-native-dev",
-                    feature = "windows-codex-native-core",
-                    feature = "codex-ordinary-native-dev",
-                    feature = "codex-native-queue-core",
-                    test
-                )
+                any(feature = "codex-native-queue-core", all(debug_assertions, test))
             )))]
             {
                 return Ok(Some(facts.clone()));

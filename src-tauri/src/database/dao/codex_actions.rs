@@ -478,28 +478,38 @@ pub(crate) fn recover_reserved_conn(conn: &Connection, now_ms: i64) -> rusqlite:
     // debug/release、非 Windows 未编入）。未编入时该表不存在，也就没有需要
     // 先行收敛的原生队列行 —— 直接跳过，通用 reserved 恢复循环照常执行。
     #[cfg(all(
-        windows,
-        debug_assertions,
+        any(windows, target_os = "macos"),
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            test
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
         )
     ))]
     let mut n = crate::database::dao::codex_native_queue::recover_interrupted_native_queue_conn(
         conn, now_ms,
     )?;
     #[cfg(not(all(
-        windows,
-        debug_assertions,
+        any(windows, target_os = "macos"),
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            test
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
         )
     )))]
     let mut n = 0usize;

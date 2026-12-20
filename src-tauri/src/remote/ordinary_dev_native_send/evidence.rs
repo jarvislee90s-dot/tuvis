@@ -239,7 +239,71 @@ pub(crate) fn install_test_evidence(load: Option<EvidenceLoad>) {
         .unwrap_or_else(|error| error.into_inner()) = load;
 }
 
-/// 装载当前运行态的证据（生产读固定路径；测试默认恒为空）。
+/// 随正式版内置的已实机验证契约证据（仅保存契约指纹，不锁版本号或制品哈希）。
+///
+/// 运行期仍会对官方签名宿主、包内 CLI、实时 `argv` / `queue_1.sqlite` schema /
+/// `formal` 契约做完整只读核验；一旦上游改变契约指纹，本表不再命中，自动 fail-closed。
+/// 本机 `evidence-v1.json` 若存在同指纹的 `revoked` 或损坏记录，一律优先覆盖内置项。
+#[derive(Debug, Clone, Copy)]
+struct BuiltinEvidenceRecord {
+    operation: &'static str,
+    rule_version: u32,
+    fingerprint: &'static str,
+    argv_hash: &'static str,
+    storage_hash: &'static str,
+    formal_hash: &'static str,
+}
+
+const BUILTIN_VERIFIED_EVIDENCE: &[BuiltinEvidenceRecord] = &[BuiltinEvidenceRecord {
+    operation: "enqueue_loaded_idle_text",
+    rule_version: 1,
+    fingerprint: "60570621396997a2254fe856a15682b0fbd39d6f969fd651b63e0aa99c7988e9",
+    argv_hash: "09555f71b677683c32dc64083bf449d979df47c216cc26f11eb68cb1f82d2951",
+    storage_hash: "d81d1e3fcda00941e1263e8701e4042de79f48263e0a6e1bda910acaa19ceb9e",
+    formal_hash: "c84f83500e9a7e308a6060aeac78c5099b0b8327860d981407b1fd341817c009",
+}];
+
+/// 仅当当前契约指纹与内置已验证记录**逐字一致**且规则代际相符时返回可用证据。
+#[allow(dead_code)]
+pub(crate) fn lookup_builtin_evidence(current_fingerprint: Option<&str>) -> EvidenceLoad {
+    let Some(current) = current_fingerprint else {
+        return EvidenceLoad::Absent;
+    };
+    let Some(record) = BUILTIN_VERIFIED_EVIDENCE.iter().find(|entry| {
+        entry.operation == "enqueue_loaded_idle_text"
+            && entry.rule_version == CONTRACT_RULE_VERSION
+            && entry.fingerprint == current
+    }) else {
+        return EvidenceLoad::Absent;
+    };
+    EvidenceLoad::Usable(SemanticEvidence {
+        operation: record.operation.to_string(),
+        fingerprint: record.fingerprint.to_string(),
+        argv_hash: Some(record.argv_hash.to_string()),
+        storage_hash: Some(record.storage_hash.to_string()),
+        formal_hash: Some(record.formal_hash.to_string()),
+        revoked: false,
+        rule_version: record.rule_version,
+    })
+}
+
+/// 合并本机证据与内置已验证证据：
+/// * 本机 `Usable` 优先；
+/// * 本机 `Unusable`（撤销 / 损坏）**必须**覆盖内置项（fail-closed）；
+/// * 仅当本机 `Absent`（文件缺失或无当前指纹条目）时回退内置记录。
+#[allow(dead_code)]
+pub(crate) fn resolve_runtime_evidence(
+    local: EvidenceLoad,
+    current_fingerprint: Option<&str>,
+) -> EvidenceLoad {
+    match local {
+        EvidenceLoad::Usable(evidence) => EvidenceLoad::Usable(evidence),
+        EvidenceLoad::Unusable(code) => EvidenceLoad::Unusable(code),
+        EvidenceLoad::Absent => lookup_builtin_evidence(current_fingerprint),
+    }
+}
+
+/// 装载当前运行态的证据（生产读固定路径并合并内置已验证指纹；测试默认恒为空）。
 pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoad {
     #[cfg(test)]
     let _ = current_fingerprint;
@@ -258,19 +322,25 @@ pub(crate) fn load_for_runtime(current_fingerprint: Option<&str>) -> EvidenceLoa
     }
     #[cfg(all(not(test), windows))]
     {
-        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-            return EvidenceLoad::Absent;
+        let local = match std::env::var_os("LOCALAPPDATA") {
+            Some(base) => {
+                let path = std::path::PathBuf::from(base).join(EVIDENCE_RELATIVE_PATH);
+                load_from_windows_path(&path, current_fingerprint)
+            }
+            None => EvidenceLoad::Absent,
         };
-        let path = std::path::PathBuf::from(base).join(EVIDENCE_RELATIVE_PATH);
-        load_from_windows_path(&path, current_fingerprint)
+        resolve_runtime_evidence(local, current_fingerprint)
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        let Some(home) = std::env::var_os("HOME") else {
-            return EvidenceLoad::Absent;
+        let local = match std::env::var_os("HOME") {
+            Some(home) => {
+                let path = std::path::PathBuf::from(home).join(EVIDENCE_RELATIVE_PATH);
+                load_from_macos_path(&path, current_fingerprint)
+            }
+            None => EvidenceLoad::Absent,
         };
-        let path = std::path::PathBuf::from(home).join(EVIDENCE_RELATIVE_PATH);
-        load_from_macos_path(&path, current_fingerprint)
+        resolve_runtime_evidence(local, current_fingerprint)
     }
 }
 
@@ -326,7 +396,7 @@ fn load_from_macos_path(path: &std::path::Path, current_fingerprint: Option<&str
             EvidenceLoad::Unusable("evidence_corrupted")
         };
     }
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
     if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
         return EvidenceLoad::Unusable("evidence_corrupted");
@@ -339,10 +409,18 @@ fn load_from_macos_path(path: &std::path::Path, current_fingerprint: Option<&str
     {
         return EvidenceLoad::Unusable("evidence_corrupted");
     }
-    let mut content = String::new();
-    if file.read_to_string(&mut content).is_err() {
+    let mut bytes = Vec::new();
+    if file
+        .take(EVIDENCE_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > EVIDENCE_MAX_BYTES
+    {
         return EvidenceLoad::Unusable("evidence_corrupted");
     }
+    let Ok(content) = String::from_utf8(bytes) else {
+        return EvidenceLoad::Unusable("evidence_corrupted");
+    };
     match current_fingerprint {
         Some(fp) => parse_evidence_for(&content, fp),
         None => parse_evidence(&content),
@@ -654,4 +732,124 @@ fn read_file_bounded(file: &std::fs::File, expected_len: u64) -> Result<String, 
         return Err(());
     }
     String::from_utf8(bytes).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::ordinary_dev_native_send::capability::{
+        argv_contract_hash, contract_fingerprint, formal_contract_hash, storage_contract_hash,
+        StorageColumn, StorageContract, StorageMigration, StorageTable,
+    };
+    use crate::remote::ordinary_dev_native_send::probe::{
+        canonical_argv_contract, canonical_formal_contract,
+    };
+
+    #[test]
+    fn builtin_evidence_matches_real_live_contract_hashes() {
+        let col =
+            |name: &str, column_type: &str, not_null: bool, primary_key: bool| StorageColumn {
+                name: name.into(),
+                column_type: column_type.into(),
+                not_null,
+                primary_key,
+                default_value: None,
+                primary_key_order: primary_key.then_some(1),
+            };
+        let storage = StorageContract {
+            migrations: vec![
+                StorageMigration {
+                    version: 1,
+                    description: "queued items".into(),
+                    checksum: Some(
+                        "cea113c9a74fe4ed12cf41951b57c66ca375a14a722ac28d41bc06a096ed3e1d777ac0710c5377e8cd75f645c99ca03c"
+                            .into(),
+                    ),
+                },
+                StorageMigration {
+                    version: 2,
+                    description: "queued thread revisions".into(),
+                    checksum: Some(
+                        "983a2b17b454feb00d7c221d7f556e900e7f9ade4aef395e854ed9093fa21237fd3fd93f99c66758b489c0f376f56570"
+                            .into(),
+                    ),
+                },
+            ],
+            tables: vec![
+                StorageTable {
+                    name: "queued_items".into(),
+                    columns: vec![
+                        col("id", "TEXT", true, true),
+                        col("thread_id", "TEXT", true, false),
+                        col("payload_json", "TEXT", true, false),
+                        col("queue_order", "INTEGER", true, false),
+                        col("created_at_ms", "INTEGER", true, false),
+                        col("updated_at_ms", "INTEGER", true, false),
+                    ],
+                },
+                StorageTable {
+                    name: "queued_thread_revisions".into(),
+                    columns: vec![
+                        col("revision", "INTEGER", false, true),
+                        col("thread_id", "TEXT", true, false),
+                    ],
+                },
+            ],
+        };
+        let argv = canonical_argv_contract();
+        let formal = canonical_formal_contract();
+        let builtin = &BUILTIN_VERIFIED_EVIDENCE[0];
+        assert_eq!(argv_contract_hash(&argv), builtin.argv_hash);
+        assert_eq!(storage_contract_hash(&storage), builtin.storage_hash);
+        assert_eq!(formal_contract_hash(&formal), builtin.formal_hash);
+        assert_eq!(
+            contract_fingerprint(&argv, &storage, &formal),
+            builtin.fingerprint
+        );
+    }
+
+    #[test]
+    fn resolve_runtime_evidence_precedence() {
+        let builtin_fp = BUILTIN_VERIFIED_EVIDENCE[0].fingerprint;
+        match resolve_runtime_evidence(EvidenceLoad::Absent, Some(builtin_fp)) {
+            EvidenceLoad::Usable(ev) => {
+                assert_eq!(ev.fingerprint, builtin_fp);
+                assert!(!ev.revoked);
+                assert_eq!(ev.rule_version, CONTRACT_RULE_VERSION);
+            }
+            other => panic!("expected Usable built-in evidence, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_runtime_evidence(EvidenceLoad::Absent, Some("unknown-fingerprint")),
+            EvidenceLoad::Absent
+        );
+        assert_eq!(
+            resolve_runtime_evidence(EvidenceLoad::Absent, None),
+            EvidenceLoad::Absent
+        );
+        assert_eq!(
+            resolve_runtime_evidence(EvidenceLoad::Unusable("evidence_revoked"), Some(builtin_fp)),
+            EvidenceLoad::Unusable("evidence_revoked")
+        );
+        assert_eq!(
+            resolve_runtime_evidence(
+                EvidenceLoad::Unusable("evidence_corrupted"),
+                Some(builtin_fp)
+            ),
+            EvidenceLoad::Unusable("evidence_corrupted")
+        );
+        let local = SemanticEvidence {
+            operation: "enqueue_loaded_idle_text".into(),
+            fingerprint: builtin_fp.into(),
+            argv_hash: Some("local-argv".into()),
+            storage_hash: Some("local-storage".into()),
+            formal_hash: Some("local-formal".into()),
+            revoked: false,
+            rule_version: CONTRACT_RULE_VERSION,
+        };
+        assert_eq!(
+            resolve_runtime_evidence(EvidenceLoad::Usable(local.clone()), Some(builtin_fp)),
+            EvidenceLoad::Usable(local)
+        );
+    }
 }

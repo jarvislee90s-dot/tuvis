@@ -3282,15 +3282,18 @@ pub async fn session_messages(
     // 局部的，worker 线程上看不到）。`None` = 未装配端口 → 正式历史不可读。
     #[cfg(all(
         windows,
-        debug_assertions,
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            test
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
         )
     ))]
     let nq_reader_port = crate::remote::codex_native_queue_identity::capture_reader_port();
@@ -3431,12 +3434,7 @@ pub async fn session_messages(
         // **不**由 `agent`、`history=1` 或来源参数单独定性。
         #[cfg(all(
             windows,
-            debug_assertions,
-            any(
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "windows-codex-native-core",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         // 普通形态**一次快照定论**（审查 B1-1）：判形在此处求值一次，三个分支
         // （AppReader / LegacyUntouched / Refuse）都直接 return，因此本请求内
@@ -3997,42 +3995,41 @@ pub(crate) enum NativeSenderAssembly {
 pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
     #[cfg(all(
         windows,
-        debug_assertions,
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            test
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
         )
     ))]
     {
-        if let Some(overridden) = test_native_sender_assembly() {
-            return overridden;
+        #[cfg(all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        ))]
+        {
+            if let Some(overridden) = test_native_sender_assembly() {
+                return overridden;
+            }
+            if crate::remote::codex_native_queue::candidate_enabled() {
+                return NativeSenderAssembly::Available;
+            }
         }
-        if crate::remote::codex_native_queue::candidate_enabled() {
-            return NativeSenderAssembly::Available;
-        }
-        // **正向未装配**必须同时满足两个事实，缺一即 `Unavailable`：
-        // 1. 编译期：编入了 dev scope 但**没有**编入原生发送执行器；
-        // 2. 运行期：本进程确实是**已通过的专用 dev 启动**——专用 listener 已在
-        //    服务（守卫 + 正式 reader/A 建立的必然结果）。
-        //
-        // 只凭 (1) 不够：同一个二进制也可能以普通 identifier 启动（未过专用守卫、
-        // 无正式 reader/A），那种情况下「本进程没有原生发送能力」只是**未建立
-        // 运行态**，属未知，按 D23 不得回落。
-        //
-        // 2026-12-10 追加（计划 Task 3）：编入共用内核的构建（`windows-codex-native-core`
-        // 或 `windows-codex-ordinary-native-dev`）**不得**判正向未装配——「内核在」
-        // 只是能力边界事实，不是「本构建没有原生发送器」的证明。该条件是纯追加：
-        // 未编入 core 的既有形态（scope 真 + native-dev 假）判据逐字不变。
-        //
-        // 必须用真正 `#[cfg]` 分支而不是 `cfg!(...)`：后者两个分支都要通过类型检查，
-        // 而 `windows_codex_native_dev_listening_port()` 只在专用门内存在，普通
-        // core 构建引用它就会悬空（2026-12-10 实测）。
         #[cfg(any(
+            feature = "codex-native-queue-core",
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev"
         ))]
@@ -4040,6 +4037,7 @@ pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
             NativeSenderAssembly::Unavailable
         }
         #[cfg(not(any(
+            feature = "codex-native-queue-core",
             feature = "windows-codex-native-core",
             feature = "windows-codex-ordinary-native-dev"
         )))]
@@ -4056,15 +4054,18 @@ pub(crate) fn native_sender_assembly() -> NativeSenderAssembly {
     }
     #[cfg(not(all(
         windows,
-        debug_assertions,
         any(
-            feature = "native-queue-phase1-candidate",
-            feature = "native-queue-reader-tests",
-            feature = "native-queue-e2e",
-            feature = "windows-codex-dev-scope",
-            feature = "windows-codex-native-core",
-            feature = "windows-codex-ordinary-native-dev",
-            test
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
         )
     )))]
     {
@@ -5066,12 +5067,7 @@ async fn macos_ipc_verified_ready(st: &RemoteState, session: &crate::session::Se
 
 #[cfg(all(
     target_os = "macos",
-    debug_assertions,
-    any(
-        feature = "codex-ordinary-native-dev",
-        feature = "codex-native-queue-core",
-        test
-    )
+    any(feature = "codex-native-queue-core", all(debug_assertions, test))
 ))]
 fn macos_ordinary_assembled() -> bool {
     super::ordinary_dev_native_send::assembled()
@@ -5079,14 +5075,7 @@ fn macos_ordinary_assembled() -> bool {
 
 #[cfg(all(
     target_os = "macos",
-    not(all(
-        debug_assertions,
-        any(
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
-    ))
+    not(any(feature = "codex-native-queue-core", all(debug_assertions, test)))
 ))]
 fn macos_ordinary_assembled() -> bool {
     false
@@ -5748,14 +5737,7 @@ pub async fn session_send(
     // * 不进旧 IPC/无头/UIA 路径，不放行旧包装的 `candidate_enabled()`。
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     if crate::remote::ordinary_dev_native_send::assembled() {
         // 显式原生路由：走普通同票内核（唯一合法通道，评估拒绝直接返回，零退回 AX）。
@@ -7437,11 +7419,9 @@ pub async fn session_send_info(
     #[allow(dead_code)]
     const ORDINARY_ENTRY_COMPILED: bool = cfg!(all(
         windows,
-        debug_assertions,
         any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            test
+            feature = "codex-native-queue-core",
+            all(debug_assertions, test)
         )
     ));
     // 快照内 `session_id` 是否恰好对应一条 Codex **App** 会话（同 ID 多条 /
@@ -7593,26 +7573,12 @@ pub async fn session_send_info(
     let probe_agent_type = agent_type.clone();
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     let ordinary_qualify = super::ordinary_dev_native_send::assembled();
     #[cfg(not(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     )))]
     let ordinary_qualify = false;
     let qualify_sid = sid.clone();
@@ -7666,12 +7632,7 @@ pub async fn session_send_info(
     // =========================================================================
     #[cfg(all(
         target_os = "macos",
-        debug_assertions,
-        any(
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     if codex_app_form(&session) {
         let explicit_route = params.get("codexRoute").map(String::as_str);
@@ -7764,12 +7725,7 @@ pub async fn session_send_info(
     // 报告 `native_ready`（不先亮灯再补认票）。
     #[cfg(all(
         windows,
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     if !params.contains_key("codexRoute") {
         if let Some(device) = super::gate::extract_device(&headers) {
@@ -7805,12 +7761,7 @@ pub async fn session_send_info(
         // 开出第二套票。
         #[cfg(all(
             windows,
-            debug_assertions,
-            any(
-                feature = "windows-codex-ordinary-native-dev",
-                feature = "windows-codex-native-core",
-                test
-            )
+            any(feature = "codex-native-queue-core", all(debug_assertions, test))
         ))]
         if super::ordinary_dev_native_send::assembled() {
             let Some(device) = super::gate::extract_device(&headers) else {

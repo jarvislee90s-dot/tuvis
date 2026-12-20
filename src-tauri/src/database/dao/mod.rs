@@ -11,17 +11,18 @@ pub mod codex_ipc_probe;
 // 家族未编入时必须一起消失，否则普通 Windows debug/release 会悬空。
 #[cfg(all(
     any(windows, target_os = "macos"),
-    debug_assertions,
     any(
-        feature = "native-queue-phase1-candidate",
-        feature = "native-queue-reader-tests",
-        feature = "native-queue-e2e",
-        feature = "windows-codex-dev-scope",
-        feature = "windows-codex-native-core",
-        feature = "windows-codex-ordinary-native-dev",
         feature = "codex-native-queue-core",
-        feature = "codex-ordinary-native-dev",
-        test
+        all(
+            debug_assertions,
+            any(
+                feature = "native-queue-phase1-candidate",
+                feature = "native-queue-reader-tests",
+                feature = "native-queue-e2e",
+                feature = "windows-codex-dev-scope",
+                test
+            )
+        )
     )
 ))]
 pub mod codex_native_queue;

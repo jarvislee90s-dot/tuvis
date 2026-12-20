@@ -1314,28 +1314,14 @@ impl ReconciliationFacts {
 ///
 /// 不可证（未装配 / 绑定失败 / 读失败）一律 `Err` —— 绝不洗成 Idle。
 /// 未编入普通入口特性时该模块不存在，这里保守返回 `Err`。
-#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "codex-ordinary-native"))]
 fn ordinary_reconcile_busy(
     thread_id: &str,
 ) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
-    #[cfg(any(
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-ordinary-native-dev"
-    ))]
-    {
-        return crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(thread_id);
-    }
-    #[cfg(not(any(
-        feature = "windows-codex-ordinary-native-dev",
-        feature = "codex-ordinary-native-dev"
-    )))]
-    {
-        let _ = thread_id;
-        Err("nq_locator_not_established".to_string())
-    }
+    crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(thread_id)
 }
 
-#[cfg(not(all(any(windows, target_os = "macos"), debug_assertions)))]
+#[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-ordinary-native")))]
 fn ordinary_reconcile_busy(
     _thread_id: &str,
 ) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {

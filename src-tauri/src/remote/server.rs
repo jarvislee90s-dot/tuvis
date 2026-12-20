@@ -4257,14 +4257,7 @@ impl Drop for BindReceiptGuard {
 pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
     #[cfg(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     ))]
     {
         if super::ordinary_dev_native_send::assembled() {
@@ -4286,14 +4279,7 @@ pub(super) fn run_ordinary_dev_recovery(state: &RemoteState) {
     }
     #[cfg(not(all(
         any(windows, target_os = "macos"),
-        debug_assertions,
-        any(
-            feature = "windows-codex-ordinary-native-dev",
-            feature = "windows-codex-native-core",
-            feature = "codex-ordinary-native-dev",
-            feature = "codex-native-queue-core",
-            test
-        )
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
     )))]
     let _ = state;
 }
