@@ -58,7 +58,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, CircleHelp, Plus, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
 import i18n from "@/i18n";
 import ComposerPrimaryAction from "./ComposerPrimaryAction";
 import { collapsedLabel, isProcessKind, type NativeProcessFold } from "./message-fold";
@@ -600,6 +600,9 @@ export interface OpenCodeNativePanelProps {
   onSnapshot?: (view: PublicNativeView) => void;
   showConversation?: boolean;
   processFold?: NativeProcessFold;
+  /** 本地「上传附件」偏好开关（默认 true，便于独立调用方/测试）。
+   *  关闭时仅禁止继续添加新附件，不取消在途上传、不删除已选附件。 */
+  attachmentsEnabled?: boolean;
   /** 后端下发的路由说明（send-info 的 interactionRouteReason，终端侧原文，不翻译） */
   routeReason?: string | null;
   allowLegacy?: boolean;
@@ -657,6 +660,7 @@ export default function OpenCodeNativePanel({
   onSnapshot,
   showConversation = true,
   processFold,
+  attachmentsEnabled = true,
   routeReason = null,
   allowLegacy = true,
   autoVerifyDelayMs = 15_000,
@@ -818,8 +822,6 @@ export default function OpenCodeNativePanel({
   /** 原生 inbox（排队/插队待消费项）**默认展开**：用户要求队列项默认以一行可见，
    *  不再藏在折叠入口后；展开状态仍纯本地。 */
   const [inboxOpen, setInboxOpen] = useState(true);
-  /** D（2026-11-22 用户口径）：附件提示改为「+」旁小问号按需展开（不再常驻一行说明）。 */
-  const [attachHintOpen, setAttachHintOpen] = useState(false);
   /** R5c：正在预览的原生附件（只含后端下发的受控 previewPath；无它不显示按钮）。 */
   const [attachmentPreview, setAttachmentPreview] = useState<{
     name: string;
@@ -1568,7 +1570,7 @@ export default function OpenCodeNativePanel({
   /** 附件入口（选文件/上传）可用态 = 公共写门 ∧ Send 操作能力（H：与发送入口同源）。
    *  `bindingRequired=true` 时 `writeGateOpen=false` 仍整表只读；只有 Send 不准入时
    *  仅禁用附件入口，不连带审批/答题/停止/模式等其它逐操作能力。 */
-  const attachmentEntryAllowed = writeGateOpen && sendAllowed;
+  const attachmentEntryAllowed = attachmentsEnabled && writeGateOpen && sendAllowed;
   /** 2026-11-22 用户口径：运行中发送键**就地**变停止键（不再有常驻插队按钮，
    *  也不再有暂停框）。会话级停止能力/写门/未决动作单飞闸统一由下方 `stopAvailable`
    *  判定——渲染与点击共用同一个判据，避免出现「可见但点不动」的停止键。 */
@@ -5128,24 +5130,6 @@ export default function OpenCodeNativePanel({
           {i18n.t("mobile.openCodeNative.composer.lockedByUnresolved")}
         </p>
       )}
-      <button
-        type="button"
-        data-testid="native-attach-help"
-        aria-label={i18n.t("mobile.composer.attachHelpAria")}
-        aria-expanded={attachHintOpen}
-        onClick={() => setAttachHintOpen((open) => !open)}
-        className="shrink-0 rounded-full p-0.5 text-[10px] leading-none text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-      >
-        <CircleHelp size={16} />
-      </button>
-      {attachHintOpen && (
-        <p
-          data-testid="native-attach-hint"
-          className="mt-1 rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)]"
-        >
-          {i18n.t("mobile.openCodeNative.composer.attachHintNative")}
-        </p>
-      )}
       {outboxPaused && (
         <p role="status" className="mb-1 text-xs text-[var(--mut)]">
           {i18n.t("mobile.openCodeNative.composer.pausedShort")}
@@ -5169,7 +5153,6 @@ export default function OpenCodeNativePanel({
           type="button"
           data-testid="native-attach"
           aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
-          aria-expanded={attachHintOpen}
           disabled={!attachmentEntryAllowed}
           onClick={() => fileInputRef.current?.click()}
           className="ui-button composer-attachment-button"

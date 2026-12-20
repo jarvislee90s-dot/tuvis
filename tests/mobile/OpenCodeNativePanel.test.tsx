@@ -9094,22 +9094,11 @@ describe("输入区单键与附件问号（用户口径）", () => {
     expect(screen.queryByTestId("native-attachment-limit")).toBeNull();
   });
 
-  it("「+」旁小问号可展开附件提示，再点收起（含原生通道上限）", async () => {
+  it("逐操作保留附件入口并移除原生说明", async () => {
     await renderNative();
-    expect(screen.getByTestId("native-attach")).toBeTruthy();
-    const help = screen.getByTestId("native-attach-help");
-    expect(help).toHaveAttribute("aria-label", i18n.t("mobile.composer.attachHelpAria"));
-    expect(help).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("native-attach-help")).toBeNull();
     expect(screen.queryByTestId("native-attach-hint")).toBeNull();
-
-    fireEvent.click(help);
-    const hint = await screen.findByTestId("native-attach-hint");
-    expect(hint).toHaveTextContent("5 MiB");
-    expect(hint.textContent).toContain(i18n.t("mobile.openCodeNative.composer.attachHintNative"));
-    expect(help).toHaveAttribute("aria-expanded", "true");
-
-    fireEvent.click(help);
-    await waitFor(() => expect(screen.queryByTestId("native-attach-hint")).toBeNull());
-    expect(help).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("native-attach")).not.toHaveAttribute("aria-expanded");
+    expect(screen.queryByText(/\.tuvis-attachments\//)).toBeNull();
   });
 });

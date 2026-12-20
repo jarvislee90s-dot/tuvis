@@ -4207,6 +4207,7 @@ export default function MessageComposer({
         }}
         showConversation={showConversation}
         processFold={nativeProcessFold}
+        attachmentsEnabled={attachmentsEnabled}
         // 候选形态没有「已归原生」的说明句（后端只在已归时才给）
         allowLegacy={!nativeOnly && !windowsReadOnly}
         routeReason={nativeCandidate ? null : (sendInfo?.interactionRouteReason ?? null)}

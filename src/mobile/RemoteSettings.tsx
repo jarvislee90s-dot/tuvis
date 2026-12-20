@@ -394,6 +394,9 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
                 <span className="mt-1 block text-[11px] text-[var(--mut)]">
                   {i18n.t("mobile.composer.attachHint")}
                 </span>
+                <span className="mt-1 block text-[11px] text-[var(--mut)]">
+                  {i18n.t("mobile.remoteSettings.openCodeAttachmentLimits")}
+                </span>
               </div>
               <button
                 type="button"

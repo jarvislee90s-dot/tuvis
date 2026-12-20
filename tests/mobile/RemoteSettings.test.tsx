@@ -197,6 +197,15 @@ describe("S5 设置分组、预览与显式保存", () => {
     expect(currentUiConfig()).toMatchObject({ daySkin: "lpure", radius: 18 });
     expect(currentRemotePreferences().textSize).toBe("large");
   });
+
+  it("逐操作在远程设置标明 OpenCode 原生限额", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const limit = /OpenCode.*5 MiB.*20 MiB.*10/;
+    expect(screen.getByText(limit)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("attachment-pref-toggle"));
+    expect(screen.getByText(limit)).toBeTruthy();
+    expect(screen.getByText(/\.tuvis-attachments\//)).toBeTruthy();
+  });
 });
 
 // ============================================================
