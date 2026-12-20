@@ -435,6 +435,54 @@ pub struct PublicNativeView {
     pub question_answers: BTreeMap<i64, Vec<NativeFormAnswerView>>,
 }
 
+#[cfg(feature = "opencode-coordinator-tests")]
+impl PublicNativeView {
+    /// 仅供 `opencode-coordinator-tests` 构造最小合成视图，不代表真实 `NativeHub::view` 链路。
+    pub fn coordinator_test_fixture_with_messages(
+        session_id: &str,
+        service_id: &str,
+        service_pid: u32,
+        service_url: &str,
+        messages: Vec<SessionMessage>,
+    ) -> Self {
+        Self {
+            message_ids: Default::default(),
+            session_id: session_id.into(),
+            model: None,
+            service_id: Some(service_id.into()),
+            service_pid: Some(service_pid),
+            service_url: Some(service_url.into()),
+            directory: None,
+            binding_required: false,
+            desktop_bound: true,
+            binding_token: String::new(),
+            revision: 1,
+            complete: true,
+            partial_reason: None,
+            capabilities: Default::default(),
+            read_capabilities: Default::default(),
+            messages,
+            pending: Vec::new(),
+            pending_unavailable: None,
+            forms_unavailable: None,
+            permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
+            operation_decisions: Default::default(),
+            inbox: Vec::new(),
+            runtime_state: "ready".into(),
+            permission_rules: Vec::new(),
+            permission_rules_known: true,
+            files: Default::default(),
+            tool_call_ids: Default::default(),
+            capability_revision: None,
+            object_revision: None,
+            question_answers: Default::default(),
+        }
+    }
+}
+
 /// 原生 Session.Info.permissions 的一条原始规则。只展示 action/resource/effect 三个
 /// 真实字段；不推断继承、合并或“最终有效权限”。规则数量/字段长度有硬上限。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

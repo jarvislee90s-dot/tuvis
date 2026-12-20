@@ -1267,7 +1267,7 @@ impl NativeHub {
     /// 派发链内完成；Steer 与 Queue 共用同一条 prompt 契约，但首入站与派发前的两条
     /// 权威路径都额外要求**本地队列子准入**（Steer 独立登记），Queue `Send` 的登记
     /// 不会外溢放行插队/重绑。
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) async fn execute_windows_native_action(
         &self,
         actor: &NativeActor,

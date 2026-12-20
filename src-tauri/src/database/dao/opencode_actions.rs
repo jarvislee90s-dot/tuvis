@@ -391,6 +391,7 @@ pub(crate) enum ReserveDao {
 ///    任一不等 = Conflict（含另一台设备重放同 id：不给它复用别人的写出权）；
 /// 2. 不存在 → 插动作行（not_sent）；
 /// 3. 有占用键 → 插唯一占用；主键/唯一冲突 = 该表单或审批已有活占用 → 回滚并 Conflict。
+#[cfg(test)]
 pub(crate) fn reserve_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -400,6 +401,7 @@ pub(crate) fn reserve_conn(
 }
 
 /// 仅新登记时冻结原 Send 目标，既有动作不能补写或换绑。
+#[cfg(test)]
 pub(crate) fn reserve_with_windows_binding_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -409,6 +411,7 @@ pub(crate) fn reserve_with_windows_binding_conn(
     reserve_scoped_conn(conn, new, now_ms, windows_send_binding, None)
 }
 
+#[cfg(test)]
 pub(crate) fn reserve_scoped_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -1512,8 +1515,7 @@ pub(crate) fn lookup_revocations_batch_conn(
     service_sha256: &str,
     contract_sha256: &str,
 ) -> rusqlite::Result<RevocationSnapshot> {
-    let identity =
-        identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?;
+    let identity = identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?;
     let mut operations = std::collections::BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT operation, reason_code, created_at_ms FROM opencode_native_revocations \

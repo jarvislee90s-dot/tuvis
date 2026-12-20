@@ -671,7 +671,7 @@ pub(crate) fn bind_started_turn_for_row_conn(
     conn.execute(
         "UPDATE opencode_outbox SET \
             turn_terminal_evidence = CASE \
-                WHEN turn_terminal_evidence IS NULL OR turn_terminal_evidence = 'active' \
+                WHEN turn_terminal_evidence IS NULL OR turn_terminal_evidence IN ('active', 'no_previous_proven') \
                     THEN COALESCE(?8, turn_terminal_evidence) \
                 ELSE turn_terminal_evidence \
             END, \
@@ -721,7 +721,7 @@ pub(crate) fn record_turn_terminal_for_row_conn(
          WHERE action_id = ?1 \
            AND session_id = ?2 \
            AND started_turn_id = ?7 \
-           AND (turn_terminal_evidence IS NULL OR turn_terminal_evidence = 'active') \
+           AND (turn_terminal_evidence IS NULL OR turn_terminal_evidence IN ('active', 'no_previous_proven')) \
            AND EXISTS ( \
                SELECT 1 FROM opencode_native_actions a \
                WHERE a.action_id = opencode_outbox.action_id \
@@ -829,6 +829,7 @@ pub(crate) fn record_active_turn_interrupted_for_target_conn(
 }
 
 /// T6（A09）：读取队列行的回合证据。
+#[cfg(test)]
 pub(crate) fn get_turn_evidence_conn(
     conn: &Connection,
     action_id: &str,
@@ -1137,6 +1138,7 @@ pub(crate) fn enqueue_frozen_in_transaction(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_scoped_frozen_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     command: &crate::services::opencode_native::types::NativeCommand,
@@ -1456,6 +1458,7 @@ fn enqueue_with_window_guards(
 /// 调用方必须把整个事务回滚：本函数与「本次插队动作自己的 claim」在**同一事务**里，
 /// 任一失败即零写出。成功才清除可重试原因和冻结载荷（与 claim 同纪律：`dispatching`
 /// 即「可能已发出」，此后不会再有第二次派发）。
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "授权、目标和事务锚点独立传入，避免在校验前丢失或混用。"
@@ -1500,7 +1503,9 @@ pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
     use crate::services::opencode_native::types::codes::{
         OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH,
     };
-    if require_device_valid && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)? {
+    if require_device_valid
+        && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)?
+    {
         return Ok(false);
     }
     // F4：绝不因 `(expected_cap, expected_obj)` 同时为 `None` 而跳过冻结修订核验；
@@ -1533,8 +1538,7 @@ pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
         let Some((scope, Some(version))) = windows_action_scope(conn, action_id)? else {
             return Ok(false);
         };
-        if frozen.scope.as_deref() != Some(scope.as_str())
-            || frozen.route_version != Some(version)
+        if frozen.scope.as_deref() != Some(scope.as_str()) || frozen.route_version != Some(version)
         {
             return Ok(false);
         }
@@ -2721,17 +2725,7 @@ mod tests {
         // (None, None) against legacy NULL row -> MUST fail closed (not skip revision check!)
         let tx = conn.unchecked_transaction().unwrap();
         assert!(!super::claim_scoped_prioritized_checked_in_transaction(
-            &tx,
-            "d",
-            "s",
-            "/project",
-            "a",
-            "ep-1",
-            1000,
-            false,
-            None,
-            None,
-            false,
+            &tx, "d", "s", "/project", "a", "ep-1", 1000, false, None, None, false,
         )
         .unwrap());
         tx.commit().unwrap();
@@ -2817,11 +2811,8 @@ mod tests {
         tx.commit().unwrap();
 
         // Unrevoke device -> claim succeeds
-        conn.execute(
-            "UPDATE remote_devices SET revoked=0 WHERE id='d'",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE remote_devices SET revoked=0 WHERE id='d'", [])
+            .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         assert!(super::claim_scoped_prioritized_checked_in_transaction(
             &tx,
@@ -2901,7 +2892,9 @@ mod tests {
         .unwrap();
         assert!(enqueued);
         tx.commit().unwrap();
-        let frozen = super::get_frozen_evidence_conn(&conn, "a").unwrap().unwrap();
+        let frozen = super::get_frozen_evidence_conn(&conn, "a")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             frozen.contract_sha256.as_deref(),
             Some("sha256-openapi-contract"),

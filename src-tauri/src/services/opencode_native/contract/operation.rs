@@ -8,9 +8,9 @@ use super::super::types::{codes, Capabilities, NativeOperationId, OperationAvail
 use super::{
     correlation_id_gaps, decision_words, delivery_words, form_detail_known, has_success_response,
     has_word, list_readable, only_delivery_words, operation, permission_request_known,
-    read_agents_allowed, request_schema, resolve, saved_permissions_readable,
-    schema_ref_has_constraints, schema_property, success_json_schema, verdict, AGENT_PATH,
-    FORM_LIST_PATH, FORM_REPLY_PATH, INBOX_ITEM_PATH, INBOX_PATH, INTERRUPT_PATH, MESSAGE_PATH,
+    read_agents_allowed, request_schema, resolve, saved_permissions_readable, schema_property,
+    schema_ref_has_constraints, success_json_schema, verdict, AGENT_PATH, FORM_LIST_PATH,
+    FORM_REPLY_PATH, INBOX_ITEM_PATH, INBOX_PATH, INTERRUPT_PATH, MESSAGE_PATH,
     PERMISSION_LIST_PATH, PERMISSION_REPLY_PATH, PERMISSION_SAVED_PATH, PROMPT_PATH,
 };
 
@@ -387,7 +387,8 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
             && response_delivery_safe(doc, op)
     });
 
-    let prompt_delivery = prompt_req.and_then(|schema| raw_schema_property(doc, schema, "delivery"));
+    let prompt_delivery =
+        prompt_req.and_then(|schema| raw_schema_property(doc, schema, "delivery"));
     let prompt_supports_queue =
         prompt_delivery.is_some_and(|schema| supports_delivery(doc, schema, "queue"));
     let prompt_supports_steer =

@@ -7011,6 +7011,7 @@ async fn discard_native_prepared_upload(prepared: NativePreparedUpload) {
 ///    对象，对象行提交成功才把副本转为正式附件。
 ///
 /// 不调用任何 OpenCode 写 API；客户端文件名与路径都不参与授权。
+#[allow(clippy::too_many_arguments)]
 async fn native_window_attachment(
     st: Arc<RemoteState>,
     device_id: String,

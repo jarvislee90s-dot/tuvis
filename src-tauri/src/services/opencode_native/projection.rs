@@ -1354,7 +1354,7 @@ struct Snapshot {
     capabilities: Capabilities,
     contract_attachments: bool,
     contract_steer: bool,
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[allow(dead_code)]
     contract_sha256: String,
     #[cfg(windows)]
     local_queue_admission: Option<LocalQueueAdmission>,

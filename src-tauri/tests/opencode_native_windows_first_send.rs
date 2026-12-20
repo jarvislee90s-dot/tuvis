@@ -11068,6 +11068,28 @@ async fn p2_attachment_only_send_delivers_uploaded_bytes() {
     body["operation"]["attachmentPaths"] = json!([object_id]);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "纯附件发送必须受理：{text}");
+    assert_eq!(
+        json(&text)["state"],
+        "queued",
+        "前序回合未自然结束时必须先入队等待：{text}"
+    );
+    assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+    seed_f5_assistant_reply(
+        &f.service,
+        "reply_p2_attachment_only_bind",
+        "msg_act_p2_attachment_bind",
+        "stop",
+        Some(110),
+        false,
+    );
+    wait_action_state(
+        &f.app,
+        "act_p2_attachment_only",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -11114,6 +11136,15 @@ async fn p2_attachment_count_limit_case(count: usize, size: usize, action: &str)
     body["operation"]["attachmentPaths"] = json!(ids);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert!(!status.is_success(), "超限发送必须拒绝：{status}: {text}");
+    let rejection = json(&text);
+    let reason = rejection["reasonCode"]
+        .as_str()
+        .or_else(|| rejection["error"].as_str());
+    assert_eq!(
+        reason,
+        Some("OC_ATTACHMENT_REFUSED"),
+        "超限发送必须命中 OC_ATTACHMENT_REFUSED，不得被其它错误码冒充：{status}: {text}"
+    );
     assert_eq!(f.service.writes(), writes, "超限发送不得产生业务写");
 }
 
@@ -11252,15 +11283,51 @@ async fn p2_attachment_same_session_other_window_cannot_consume_object() {
             false,
             &[NativeOperationId::Send],
         );
+    let query_a = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("session_id", &f.session_id)
+        .append_pair("windowIdentity", &identity_a)
+        .finish();
+    let (status, text) = call(
+        &f.app,
+        opencode_http::req(
+            "GET",
+            &format!("/m/api/v1/opencode/view?{query_a}"),
+            Some(COOKIE),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "A 窗 view 必须可读：{text}");
+    let view_a = json(&text);
+    let token_a = view_a["bindingToken"].as_str().unwrap().to_string();
     let mut body = json(&send_body(
         &f.session_id,
-        &f.binding_token,
+        &token_a,
         "act_p2_cross_window_a",
         "原窗",
     ));
     body["operation"]["attachmentPaths"] = json!([object_id]);
-    let (status, text) = post_action(&f, body.to_string()).await;
+    let (status, text) = post_at_view(&f, &view_a, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "A 窗必须能消费自己对象：{text}");
+    if json(&text)["state"] == "queued" {
+        assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+        seed_f5_assistant_reply(
+            &f.service,
+            "reply_p2_cross_window_bind",
+            "msg_act_p2_attachment_bind",
+            "stop",
+            Some(110),
+            false,
+        );
+        wait_action_state(
+            &f.app,
+            "act_p2_cross_window_a",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+    }
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -11462,6 +11529,28 @@ async fn p2_attachment_same_name_distinct_bytes_and_text_are_delivered_once() {
     body["operation"]["attachmentPaths"] = json!(ids);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "混合发送必须受理：{text}");
+    assert_eq!(
+        json(&text)["state"],
+        "queued",
+        "前序回合未自然结束时必须先入队等待：{text}"
+    );
+    assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+    seed_f5_assistant_reply(
+        &f.service,
+        "reply_p2_attachment_mixed_bind",
+        "msg_act_p2_attachment_bind",
+        "stop",
+        Some(110),
+        false,
+    );
+    wait_action_state(
+        &f.app,
+        "act_p2_attachment_mixed",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -14079,7 +14168,10 @@ async fn rework_nullable_delivery_registered_a_sends_once() {
     assert_eq!(send["admissionRecorded"], false, "{send}");
     assert_eq!(send["contractSupported"], true, "{send}");
     assert_eq!(send["allowed"], true, "{send}");
-    assert_eq!(view["operationDecisions"]["send"]["allowed"], true, "{view}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], true,
+        "{view}"
+    );
 
     let before_messages = f.service.state.messages.lock().unwrap().len();
     let action_id = "act_rework_nullable_delivery_ok";
@@ -14129,7 +14221,10 @@ async fn rework_steer_only_nullable_delivery_rejects_send() {
         .expect("send entry");
     assert_eq!(send["contractSupported"], false, "{send}");
     assert_eq!(send["allowed"], false, "{send}");
-    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
 
     let (status, text) = post_at_view(
         &f,
@@ -14175,7 +14270,10 @@ async fn rework_missing_correlation_id_rejects_send() {
         .expect("send entry");
     assert_eq!(send["contractSupported"], false, "{send}");
     assert_eq!(send["allowed"], false, "{send}");
-    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
 
     let (status, text) = post_at_view(
         &f,
@@ -14222,7 +14320,10 @@ async fn rework_recursive_ref_delivery_rejects_send() {
         .expect("send entry");
     assert_eq!(send["contractSupported"], false, "{send}");
     assert_eq!(send["allowed"], false, "{send}");
-    assert_eq!(view["operationDecisions"]["send"]["allowed"], false, "{view}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
 
     let (status, text) = post_at_view(
         &f,
@@ -14272,16 +14373,14 @@ async fn rework_f4_reserve_persists_revisions_atomically_on_valid_first_send() {
     assert_eq!(f.service.prompt_posts(), 1);
     assert_eq!(f.service.writes(), 1);
 
-    let stored_cap: Option<String> = f
-        .store
-        .with(|conn| {
-            conn.query_row(
-                "SELECT capability_revision FROM opencode_native_actions WHERE action_id = ?1",
-                [action_id],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
+    let stored_cap: Option<String> = f.store.with(|conn| {
+        conn.query_row(
+            "SELECT capability_revision FROM opencode_native_actions WHERE action_id = ?1",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
     assert_eq!(
         stored_cap.as_deref(),
         Some(expected_cap.as_str()),
@@ -14471,11 +14570,21 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     .await;
     assert_eq!(status, StatusCode::OK, "resume failed: {text}");
 
-    let a = wait_action_state(&f.app, "act_rework_f5_a", "confirmed", Duration::from_secs(15)).await;
+    // 模拟生产环境 lib.rs 每 COLLECT_CADENCE_MS = 2s 的后台观察采集节拍，
+    // 防止三轮顺序接力总耗时超过 OBSERVATION_FRESH_MS (15s) 触发合法的新鲜度拒绝。
+    f.sources.collect(&f.home).await;
+    let a = wait_action_state(
+        &f.app,
+        "act_rework_f5_a",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
     assert_eq!(a["nativeId"], "msg_act_rework_f5_a");
     assert_eq!(f.service.prompt_posts(), 1, "只应派发甲");
 
     // 甲已 confirmed（但无回合自然结束证据）：乙不得被放行。
+    f.sources.collect(&f.home).await;
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(
         f.service.prompt_posts(),
@@ -14484,6 +14593,7 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
     );
 
     // 甲回合自然结束（关联 msg_act_rework_f5_a）：放行乙。
+    f.sources.collect(&f.home).await;
     seed_f5_assistant_reply(
         &f.service,
         "reply_rework_f5_a",
@@ -14492,15 +14602,23 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
         Some(110),
         false,
     );
-    let b = wait_action_state(&f.app, "act_rework_f5_b", "confirmed", Duration::from_secs(15)).await;
+    let b = wait_action_state(
+        &f.app,
+        "act_rework_f5_b",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
     assert_eq!(b["nativeId"], "msg_act_rework_f5_b");
     assert_eq!(f.service.prompt_posts(), 2, "甲自然结束后应只放行乙");
 
     // 重复事件/继续等待：无乙终态时丙不得被放行。
+    f.sources.collect(&f.home).await;
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(f.service.prompt_posts(), 2, "乙未自然结束不得释放丙");
 
     // 乙回合自然结束：放行丙。
+    f.sources.collect(&f.home).await;
     seed_f5_assistant_reply(
         &f.service,
         "reply_rework_f5_b",
@@ -14509,11 +14627,18 @@ async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
         Some(120),
         false,
     );
-    let c = wait_action_state(&f.app, "act_rework_f5_c", "confirmed", Duration::from_secs(15)).await;
+    let c = wait_action_state(
+        &f.app,
+        "act_rework_f5_c",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
     assert_eq!(c["nativeId"], "msg_act_rework_f5_c");
     assert_eq!(f.service.prompt_posts(), 3, "乙自然结束后应放行丙");
 
     // 重复轮询零额外派发，顺序严格为甲 -> 乙 -> 丙。
+    f.sources.collect(&f.home).await;
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(f.service.prompt_posts(), 3, "完成后零额外派发");
     let bodies = f.service.prompt_bodies();
@@ -14626,11 +14751,7 @@ async fn rework_f5_interrupted_turn_blocks_successor() {
         true,
     );
     tokio::time::sleep(Duration::from_millis(2200)).await;
-    assert_eq!(
-        f.service.prompt_posts(),
-        1,
-        "甲中断后乙绝不得自动续派"
-    );
+    assert_eq!(f.service.prompt_posts(), 1, "甲中断后乙绝不得自动续派");
 }
 
 #[tokio::test]
@@ -14640,14 +14761,17 @@ async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_resta
     let sid = f.session_id.clone();
     let token = f.binding_token.clone();
 
-    let count_revocations = |store: &multi_agents_manager_lib::remote::pairing::DeviceStore| -> i64 {
-        store.with(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM opencode_native_revocations", [], |r| {
-                r.get(0)
+    let count_revocations =
+        |store: &multi_agents_manager_lib::remote::pairing::DeviceStore| -> i64 {
+            store.with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM opencode_native_revocations",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count revocations")
             })
-            .expect("count revocations")
-        })
-    };
+        };
 
     // 1. 2xx 显式回显矛盾 messageID：经真实 settle -> record_verified_windows_revocation -> SQLite 落库。
     f.service.override_next_prompt_reply(
@@ -14668,7 +14792,10 @@ async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_resta
     .await;
     assert_eq!(status, StatusCode::OK, "contradicting send action: {text}");
     let posts_after_contradiction = f.service.prompt_posts();
-    assert_eq!(posts_after_contradiction, 1, "contradicting send text={text}");
+    assert_eq!(
+        posts_after_contradiction, 1,
+        "contradicting send text={text}"
+    );
 
     // 核对 SQLite 撤销行字段与派发契约摘要完全一致（只读查询，无直接 SQL INSERT）。
     let rows: Vec<(String, String, String, String, String, String, String, String)> =
@@ -14766,7 +14893,12 @@ async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_resta
     let (status, text) = post_at_view(
         &f,
         &view_after_restart,
-        send_body(&sid, &token, "act_rework_f6_after_restart", "重启后仍禁止发送"),
+        send_body(
+            &sid,
+            &token,
+            "act_rework_f6_after_restart",
+            "重启后仍禁止发送",
+        ),
     )
     .await;
     assert_eq!(
