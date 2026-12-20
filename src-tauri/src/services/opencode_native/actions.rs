@@ -2558,6 +2558,7 @@ impl NativeHub {
                     &command,
                     delivery_epoch,
                     local_expected,
+                    observed,
                 )
                 .await;
         }
@@ -2794,7 +2795,7 @@ impl NativeHub {
         command: &NativeCommand,
         delivery_epoch: u64,
     ) -> Result<ActionView, NativeError> {
-        self.execute_local_outbox_pinned(actor, session, command, delivery_epoch, None)
+        self.execute_local_outbox_pinned(actor, session, command, delivery_epoch, None, None)
             .await
     }
 
@@ -2806,6 +2807,7 @@ impl NativeHub {
         command: &NativeCommand,
         delivery_epoch: u64,
         expected: Option<&NativeTarget>,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ActionView, NativeError> {
         let store = self.action_store();
         let (target, reserved_route_version) = self.store().with(|conn| {
@@ -3022,8 +3024,16 @@ impl NativeHub {
                 payload_sha256: &fingerprint,
                 occupancy_key: occupancy.as_deref(),
             };
-            match dao::reserve_scoped_in_transaction(&tx, &new, now, None, None)
-                .map_err(store_error)?
+            match dao::reserve_scoped_with_revisions_in_transaction(
+                &tx,
+                &new,
+                now,
+                None,
+                None,
+                observed.and_then(|o| o.capability_revision.as_deref()),
+                observed.and_then(|o| o.object_revision.as_deref()),
+            )
+            .map_err(store_error)?
             {
                 ReserveDao::Hidden => {
                     return Err(NativeError::new(
@@ -5816,6 +5826,8 @@ impl NativeHub {
                         check_frozen_source(&tx)?;
                         // Windows verified 分支用与最终 claim 同一份完整窗期望入队；
                         // 其它平台/旧接口保持原 scoped 入队语义。
+                        let contract_digest = (!snapshot.contract_sha256.is_empty())
+                            .then_some(snapshot.contract_sha256.as_str());
                         #[cfg(windows)]
                         let enqueued = if let Some(guard) = windows_guard.as_ref() {
                             queue::enqueue_windows_frozen_capturing_evidence(
@@ -5826,6 +5838,7 @@ impl NativeHub {
                                 &send,
                                 rebind_source,
                                 &guard.expected,
+                                contract_digest,
                             )
                             .map_err(store_error)?
                             .0
@@ -5838,6 +5851,7 @@ impl NativeHub {
                                 rebind_source,
                                 expected_window.as_ref(),
                                 scoped,
+                                contract_digest,
                             )
                             .map_err(store_error)?
                         };
@@ -5850,6 +5864,7 @@ impl NativeHub {
                             rebind_source,
                             expected_window.as_ref(),
                             scoped,
+                            contract_digest,
                         )
                         .map_err(store_error)?;
                         // **Task 5a · 入队后提交前复核**：入队 UPDATE 与源行撤回
@@ -6752,6 +6767,8 @@ impl NativeHub {
                 check_frozen_source(&tx)?;
                 // Windows verified 分支与最终 claim 共用同一完整窗期望；其它平台
                 // /旧接口保持原 scoped 入队捕获证据的语义。
+                let contract_digest = (!snapshot.contract_sha256.is_empty())
+                    .then_some(snapshot.contract_sha256.as_str());
                 #[cfg(windows)]
                 let (enqueued, captured) = if let Some(guard) = windows_guard.as_ref() {
                     queue::enqueue_windows_frozen_capturing_evidence(
@@ -6764,6 +6781,7 @@ impl NativeHub {
                         send,
                         Some(*source_id),
                         &guard.expected,
+                        contract_digest,
                     )
                     .map_err(claim_store_error)?
                 } else {
@@ -6775,6 +6793,7 @@ impl NativeHub {
                         Some(*source_id),
                         expected_window.as_ref(),
                         scoped,
+                        contract_digest,
                     )
                     .map_err(claim_store_error)?
                 };
@@ -6787,6 +6806,7 @@ impl NativeHub {
                     Some(*source_id),
                     expected_window.as_ref(),
                     scoped,
+                    contract_digest,
                 )
                 .map_err(claim_store_error)?;
                 if !enqueued {
@@ -7106,9 +7126,16 @@ impl NativeHub {
             // 回滚 = 零写：本控制动作自己也不留行（调用方按既有语义定案拒绝）。
             if claimed {
                 if let Some(target) = prioritize_target_action_id(&command.operation) {
-                    let expected_cap = dao::get_revisions_conn(&tx, &command.action_id)
-                        .map_err(claim_store_error)?
-                        .and_then(|(cap, _)| cap);
+                    let (expected_cap, expected_obj) =
+                        dao::get_revisions_conn(&tx, &command.action_id)
+                            .map_err(claim_store_error)?
+                            .unwrap_or((None, None));
+                    let Some(expected_cap) = expected_cap.filter(|s| !s.is_empty()) else {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "missing capability revision for prioritize claim",
+                        ));
+                    };
                     let promoted = queue::claim_scoped_prioritized_checked_in_transaction(
                         &tx,
                         &actor.device_id,
@@ -7118,8 +7145,8 @@ impl NativeHub {
                         &store.epoch,
                         now_ms(),
                         scoped,
-                        expected_cap.as_deref(),
-                        None,
+                        Some(expected_cap.as_str()),
+                        expected_obj.as_deref(),
                         true,
                     )
                     .map_err(claim_store_error)?;
@@ -13890,6 +13917,7 @@ mod tests {
             capabilities: Default::default(),
             contract_attachments: false,
             contract_steer: false,
+            contract_sha256: String::new(),
             binding_token: "local-form-binding".into(),
             records: Vec::new(),
             complete: true,

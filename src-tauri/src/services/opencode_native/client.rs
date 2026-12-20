@@ -1362,7 +1362,6 @@ impl WindowsWritePlan {
 
 /// 契约规范化哈希：同一份 OpenAPI JSON 的稳定字节摘要；用于把「本连接读到的
 /// 契约」和「计划准备时核验的契约」绑定在一起。
-#[cfg(windows)]
 pub(super) fn contract_sha256(contract: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

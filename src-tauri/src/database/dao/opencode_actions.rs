@@ -1227,7 +1227,7 @@ fn transition_allowed(
 }
 
 /// T4（A04）：写入动作行观测到的修订号（仅填空或同值写入，绝不改写状态/占用）。
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn record_revisions_conn(
     conn: &Connection,
     action_id: &str,
@@ -1244,7 +1244,6 @@ pub(crate) fn record_revisions_conn(
 }
 
 /// T4（A04）：读取动作行记录的修订号证据。
-#[allow(dead_code)]
 pub(crate) fn get_revisions_conn(
     conn: &Connection,
     action_id: &str,

@@ -47,6 +47,7 @@ fn source(runtime: RuntimeKey, port: u16) -> Arc<Source> {
         capabilities: BTreeMap::new(),
         contract_attachments: false,
         contract_steer: false,
+        contract_sha256: String::new(),
     })
 }
 
@@ -95,6 +96,7 @@ fn registered_source(port: u16, password: &str, version: &str) -> Arc<Source> {
         capabilities: evaluate_contract(&openapi),
         contract_attachments: op_contract.attachments,
         contract_steer: op_contract.steer,
+        contract_sha256: crate::services::opencode_native::client::contract_sha256(&openapi),
     })
 }
 
@@ -186,6 +188,7 @@ fn snapshot(
         capabilities: BTreeMap::new(),
         contract_attachments: true,
         contract_steer: true,
+        contract_sha256: String::new(),
         #[cfg(windows)]
         local_queue_admission: None,
         messages: vec![assistant_text(text, Some(1))],

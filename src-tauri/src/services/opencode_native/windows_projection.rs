@@ -3957,6 +3957,7 @@ impl NativeHub {
             capabilities,
             contract_attachments: op_contract.attachments,
             contract_steer: op_contract.steer,
+            contract_sha256: super::super::client::contract_sha256(&openapi),
         });
         let mut session =
             super::super::actions::session_card(&saved.target.session_id, &verified.location);
@@ -4178,6 +4179,7 @@ impl NativeHub {
             capabilities: op_contract.operations,
             contract_attachments: op_contract.attachments,
             contract_steer: op_contract.steer,
+            contract_sha256: super::super::client::contract_sha256(&openapi),
         });
         let raw = inner
             .refresh_raw_from_source(
@@ -4219,6 +4221,7 @@ impl NativeHub {
             capabilities: raw.capabilities,
             contract_attachments: raw.contract_attachments,
             contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
             binding_token: raw.binding_token,
             records: raw.records,
             complete: raw.complete,
@@ -4388,6 +4391,7 @@ impl NativeHub {
                         capabilities: op_contract.operations,
                         contract_attachments: op_contract.attachments,
                         contract_steer: op_contract.steer,
+                        contract_sha256: super::super::client::contract_sha256(&openapi),
                     }),
                     None,
                 )
@@ -4444,6 +4448,7 @@ impl NativeHub {
                 capabilities: raw.capabilities,
                 contract_attachments: raw.contract_attachments,
                 contract_steer: raw.contract_steer,
+                contract_sha256: raw.contract_sha256,
                 binding_token: raw.binding_token,
                 records: raw.records,
                 complete: raw.complete,
@@ -4509,6 +4514,7 @@ impl NativeHub {
             capabilities: raw.capabilities,
             contract_attachments: raw.contract_attachments,
             contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
             binding_token: raw.binding_token,
             records: raw.records,
             complete: raw.complete,
@@ -5587,6 +5593,7 @@ impl NativeHub {
                     capabilities: op_contract.operations,
                     contract_attachments: op_contract.attachments,
                     contract_steer: op_contract.steer,
+                    contract_sha256: super::super::client::contract_sha256(&openapi),
                 });
                 if publish_view {
                     inner.install_windows_source(source, epoch, Some(revision))?

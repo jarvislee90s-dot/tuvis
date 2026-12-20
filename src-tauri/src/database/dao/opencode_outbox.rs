@@ -1131,6 +1131,7 @@ pub(crate) fn enqueue_frozen_in_transaction(
         source_action_id,
         expected_window,
         false,
+        None,
     )
 }
 
@@ -1142,6 +1143,7 @@ pub(crate) fn enqueue_scoped_frozen_in_transaction(
     source_action_id: Option<&str>,
     expected_window: Option<&super::opencode_actions::ExpectedWindow>,
     scoped: bool,
+    contract_sha256: Option<&str>,
 ) -> rusqlite::Result<bool> {
     enqueue_scoped_frozen_capturing_evidence(
         tx,
@@ -1151,6 +1153,7 @@ pub(crate) fn enqueue_scoped_frozen_in_transaction(
         source_action_id,
         expected_window,
         scoped,
+        contract_sha256,
     )
     .map(|(enqueued, _)| enqueued)
 }
@@ -1158,6 +1161,7 @@ pub(crate) fn enqueue_scoped_frozen_in_transaction(
 /// 与 [`enqueue_scoped_frozen_in_transaction`] 同一实现，但把事务内固定的证据
 /// 期望带回调用方：重绑 claim 事务在最后一次写之后、commit 之前，用这份期望
 /// 再回读比对一次（而不是只看库内是否自洽）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
     tx: &rusqlite::Transaction<'_>,
     command: &crate::services::opencode_native::types::NativeCommand,
@@ -1166,6 +1170,7 @@ pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
     source_action_id: Option<&str>,
     expected_window: Option<&super::opencode_actions::ExpectedWindow>,
     scoped: bool,
+    contract_sha256: Option<&str>,
 ) -> rusqlite::Result<(bool, Option<RebindEvidenceExpectation>)> {
     enqueue_with_window_guards(
         tx,
@@ -1177,6 +1182,7 @@ pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
         expected_window,
         None,
         scoped,
+        contract_sha256,
     )
 }
 
@@ -1186,6 +1192,7 @@ pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
 /// 一一对应）：随冻结载荷持久化，供队列重投/冷恢复按同一份内容证据复验。带附件
 /// 而证据条数不符时拒绝入队（fail-closed，绝不写「无证据可复验」的排队项）。
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_windows_frozen_capturing_evidence(
     tx: &rusqlite::Transaction<'_>,
     command: &crate::services::opencode_native::types::NativeCommand,
@@ -1194,6 +1201,7 @@ pub(crate) fn enqueue_windows_frozen_capturing_evidence(
     send: &crate::services::opencode_native::types::SendPayload,
     source_action_id: Option<&str>,
     expected: &super::opencode_actions::ExpectedWindowsWindow,
+    contract_sha256: Option<&str>,
 ) -> rusqlite::Result<(bool, Option<RebindEvidenceExpectation>)> {
     if !expected.is_complete() || attachment_paths.len() != attachment_sha256.len() {
         return Ok((false, None));
@@ -1208,6 +1216,7 @@ pub(crate) fn enqueue_windows_frozen_capturing_evidence(
         None,
         Some(expected),
         true,
+        contract_sha256,
     )
 }
 
@@ -1222,6 +1231,7 @@ fn enqueue_with_window_guards(
     expected_window: Option<&super::opencode_actions::ExpectedWindow>,
     expected_windows: Option<&super::opencode_actions::ExpectedWindowsWindow>,
     scoped: bool,
+    contract_sha256: Option<&str>,
 ) -> rusqlite::Result<(bool, Option<RebindEvidenceExpectation>)> {
     use crate::services::opencode_native::actions::payload_sha256;
     // 摘要证据只按「逐份对应」解释：非空必与路径等长，否则整体拒绝（绝不部分绑定）。
@@ -1397,7 +1407,9 @@ fn enqueue_with_window_guards(
         target_json,
         scope: frozen_scope,
         route_version,
-        contract_sha256: None,
+        contract_sha256: contract_sha256
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         object_revision,
         capability_revision,
     };
@@ -1489,23 +1501,57 @@ pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
     if require_device_valid && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)? {
         return Ok(false);
     }
-    if expected_capability_revision.is_some() || expected_object_revision.is_some() {
-        let Some(frozen) = get_frozen_evidence_conn(conn, action_id)? else {
-            return Ok(false);
-        };
-        if let Some(expected_cap) = expected_capability_revision {
-            if !crate::services::opencode_native::types::same_revision(
-                Some(expected_cap),
-                frozen.capability_revision.as_deref(),
-            ) {
-                return Ok(false);
-            }
-        }
-        if let Some(expected_obj) = expected_object_revision {
-            if !crate::services::opencode_native::types::same_revision(
+    // F4：绝不因 `(expected_cap, expected_obj)` 同时为 `None` 而跳过冻结修订核验；
+    // 缺少非空 `expected_capability_revision` 或目标行缺失冻结证据时一律 fail closed。
+    let Some(expected_cap) = expected_capability_revision.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(frozen) = get_frozen_evidence_conn(conn, action_id)? else {
+        return Ok(false);
+    };
+    if !crate::services::opencode_native::types::same_revision(
+        Some(expected_cap),
+        frozen.capability_revision.as_deref(),
+    ) {
+        return Ok(false);
+    }
+    if let Some(expected_obj) = expected_object_revision {
+        if expected_obj.is_empty()
+            || !crate::services::opencode_native::types::same_revision(
                 Some(expected_obj),
                 frozen.object_revision.as_deref(),
-            ) {
+            )
+        {
+            return Ok(false);
+        }
+    }
+    // F4：逐窗队列（scoped == true）在认领事务内复核目标行的冻结 scope / route_version，
+    // 并在 Windows 上重验 opencode_windows_window_routes 为 active 且 route_version 精确匹配。
+    if scoped {
+        let Some((scope, Some(version))) = windows_action_scope(conn, action_id)? else {
+            return Ok(false);
+        };
+        if frozen.scope.as_deref() != Some(scope.as_str())
+            || frozen.route_version != Some(version)
+        {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            let identity_json: Option<String> = conn
+                .query_row(
+                    "SELECT identity_json FROM opencode_windows_queue_scopes WHERE scope=?1",
+                    [&scope],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(identity_json) = identity_json else {
+                return Ok(false);
+            };
+            let Ok(identity) = serde_json::from_str::<WindowsQueueIdentity>(&identity_json) else {
+                return Ok(false);
+            };
+            if identity.current_route(conn)? != Some(Some(version)) {
                 return Ok(false);
             }
         }
@@ -2639,6 +2685,12 @@ mod tests {
     #[test]
     fn rework_claim_scoped_prioritized_rejects_legacy_null_revision() {
         let conn = queued_fixture();
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='s' AND directory='/project'",
+            [],
+        )
+        .unwrap();
+        // (Some, None) against legacy NULL row -> rejected
         let tx = conn.unchecked_transaction().unwrap();
         assert!(!super::claim_scoped_prioritized_checked_in_transaction(
             &tx,
@@ -2663,6 +2715,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "queued");
+
+        // (None, None) against legacy NULL row -> MUST fail closed (not skip revision check!)
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            1000,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM opencode_native_actions WHERE action_id='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
+    }
+
+    #[test]
+    fn rework_claim_scoped_prioritized_rejects_revoked_and_expired_device() {
+        let conn = queued_fixture();
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='s' AND directory='/project'",
+            [],
+        )
+        .unwrap();
+        super::set_frozen_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxFrozenEvidence {
+                target_json: Some("{}".to_owned()),
+                scope: None,
+                route_version: Some(1),
+                contract_sha256: Some("ctr-v1".to_owned()),
+                object_revision: Some("obj-v1".to_owned()),
+                capability_revision: Some("cap-v1".to_owned()),
+            },
+        )
+        .unwrap();
+
+        // Insert expired device 'd' (DEVICE_TTL_MS = 30 days)
+        let expired_seen = 1_000_i64 - crate::remote::pairing::DEVICE_TTL_MS - 1;
+        let now = 1_000_i64;
+        conn.execute(
+            "INSERT INTO remote_devices(id, name, ua, origin_ip, fingerprint, via, first_paired_at, last_seen_at, revoked) \
+             VALUES ('d', 'test', '', '', '', '', 0, ?1, 0)",
+            [expired_seen],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            now,
+            false,
+            Some("cap-v1"),
+            Some("obj-v1"),
+            true,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+
+        // Make device unexpired but revoked
+        conn.execute(
+            "UPDATE remote_devices SET last_seen_at=?1, revoked=1 WHERE id='d'",
+            [now],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            now,
+            false,
+            Some("cap-v1"),
+            Some("obj-v1"),
+            true,
+        )
+        .unwrap());
+        tx.commit().unwrap();
+
+        // Unrevoke device -> claim succeeds
+        conn.execute(
+            "UPDATE remote_devices SET revoked=0 WHERE id='d'",
+            [],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(super::claim_scoped_prioritized_checked_in_transaction(
+            &tx,
+            "d",
+            "s",
+            "/project",
+            "a",
+            "ep-1",
+            now,
+            false,
+            Some("cap-v1"),
+            Some("obj-v1"),
+            true,
+        )
+        .unwrap());
+        tx.commit().unwrap();
     }
 
     #[test]
@@ -2713,11 +2886,25 @@ mod tests {
             delivery: DeliveryKind::Queue,
         };
         let tx = conn.unchecked_transaction().unwrap();
-        let enqueued =
-            super::enqueue_scoped_frozen_in_transaction(&tx, &command, &[], &send, None, None, false)
-                .unwrap();
+        let enqueued = super::enqueue_scoped_frozen_in_transaction(
+            &tx,
+            &command,
+            &[],
+            &send,
+            None,
+            None,
+            false,
+            Some("sha256-openapi-contract"),
+        )
+        .unwrap();
         assert!(enqueued);
         tx.commit().unwrap();
+        let frozen = super::get_frozen_evidence_conn(&conn, "a").unwrap().unwrap();
+        assert_eq!(
+            frozen.contract_sha256.as_deref(),
+            Some("sha256-openapi-contract"),
+            "入队时必须持久化已核验的规范化契约摘要"
+        );
         let evidence = super::get_turn_evidence_conn(&conn, "a").unwrap().unwrap();
         assert_eq!(
             evidence.turn_terminal_evidence, None,

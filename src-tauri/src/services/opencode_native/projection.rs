@@ -1352,6 +1352,8 @@ struct Snapshot {
     capabilities: Capabilities,
     contract_attachments: bool,
     contract_steer: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    contract_sha256: String,
     #[cfg(windows)]
     local_queue_admission: Option<LocalQueueAdmission>,
     messages: Vec<SessionMessage>,
@@ -1413,6 +1415,8 @@ struct RawSnapshot {
     capabilities: Capabilities,
     contract_attachments: bool,
     contract_steer: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    contract_sha256: String,
     #[cfg(windows)]
     local_queue_admission: Option<LocalQueueAdmission>,
     records: Vec<Value>,
@@ -1454,6 +1458,8 @@ pub(crate) struct DispatchSnapshot {
     pub contract_attachments: bool,
     /// OpenAPI 契约是否声明 `steer` 投递子能力（独立于普通 `queue` Send）。
     pub contract_steer: bool,
+    /// 本代际已核验 OpenAPI 契约的规范化 SHA-256 摘要（空串 = 缺失）。
+    pub contract_sha256: String,
     /// 当前 binding token：命令携带的令牌必须与它逐字相等。
     pub binding_token: String,
     /// 原始消息记录（带原生 `id`）。
@@ -1484,6 +1490,7 @@ pub(crate) struct Source {
     pub(crate) capabilities: Capabilities,
     pub(crate) contract_attachments: bool,
     pub(crate) contract_steer: bool,
+    pub(crate) contract_sha256: String,
 }
 
 /// 一条下游订阅所依赖的固定来源与上游实例。
@@ -2321,14 +2328,15 @@ impl NativeHub {
     }
 
     /// T4/F4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源、已锁窗口身份、双构建摘要
-    /// 与完整操作契约计算 `capabilityRevision`。
+    /// 与完整操作契约（含规范化 OpenAPI 契约摘要）计算 `capabilityRevision`。
+    /// 任一关键锚点（TUI 构建摘要、服务构建摘要、规范化 OpenAPI 摘要）缺失时 fail closed 返回 `None`。
     #[cfg(not(windows))]
     pub(crate) fn compute_mac_capability_revision(
         &self,
         device_id: &str,
         view: &PublicNativeView,
         route_version: Option<i64>,
-    ) -> String {
+    ) -> Option<String> {
         let (
             listener_generation,
             service_started_at_ms,
@@ -2337,6 +2345,7 @@ impl NativeHub {
             project_id,
             contract_attachments,
             contract_steer,
+            openapi_contract_sha256,
         ) = {
             let state = self.inner.state_lock();
             let source = state.source.as_ref();
@@ -2349,6 +2358,9 @@ impl NativeHub {
                 .unwrap_or_default();
             let contract_attachments = source.is_some_and(|s| s.contract_attachments);
             let contract_steer = source.is_some_and(|s| s.contract_steer);
+            let openapi_contract_sha256 = source
+                .map(|s| s.contract_sha256.clone())
+                .unwrap_or_default();
             let project_id = state
                 .sessions
                 .get(&view.session_id)
@@ -2363,8 +2375,12 @@ impl NativeHub {
                 project_id,
                 contract_attachments,
                 contract_steer,
+                openapi_contract_sha256,
             )
         };
+        if openapi_contract_sha256.is_empty() {
+            return None;
+        }
         // F4：纳入实际已锁窗口的 pid / started_at_ms / boot，禁止退化为静态桌面标志。
         let pinned = self
             .inner
@@ -2383,28 +2399,32 @@ impl NativeHub {
                 )
             })
             .unwrap_or((None, 0, ""));
-        let window_binding = format!(
-            "{}:{}:{}:{}:{}",
-            if view.desktop_bound {
-                "desktop_bound"
-            } else {
-                "desktop_unbound"
-            },
-            if explicit { "explicit" } else { "managed" },
-            window_pid.map(|p| p.to_string()).unwrap_or_default(),
-            window_started_at_ms,
-            window_boot,
+        let window_pid_str = window_pid.map(|p| p.to_string()).unwrap_or_default();
+        let window_started_str = window_started_at_ms.to_string();
+        let window_binding = super::types::revision_digest(
+            "oc-mac-window-binding-v1",
+            &[
+                if view.desktop_bound {
+                    "desktop_bound"
+                } else {
+                    "desktop_unbound"
+                },
+                if explicit { "explicit" } else { "managed" },
+                &window_pid_str,
+                &window_started_str,
+                window_boot,
+            ],
         );
-        // F4：双构建摘要分别从真实 TUI 进程与服务进程取样，不再复用同一个版本串摘要。
+        // F4：双构建摘要分别从真实 TUI 进程与服务进程取样；任一不可证时 fail closed 返回 None，
+        // 绝不静默用空串冒充可写 capability_revision。
         let tui_sha256 = window_pid
             .and_then(|pid| (self.inner.tui_binary_sha)(pid))
-            .unwrap_or_default();
+            .filter(|s| !s.is_empty())?;
         let service_sha256 = view
             .service_pid
             .and_then(|pid| (self.inner.service_binary_sha)(pid))
-            .unwrap_or_default();
-        // F4：契约摘要包含规范化操作表、逐操作裁决、子能力（附件/改投）及服务版本，
-        // 不能只序列化 capabilities 表代替契约。
+            .filter(|s| !s.is_empty())?;
+        // F4：契约摘要包含规范化 OpenAPI 摘要、操作表、逐操作裁决、子能力（附件/改投）及服务版本。
         let capabilities_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
         let decisions_json = serde_json::to_string(&view.operation_decisions).unwrap_or_default();
         let attachments_flag = if contract_attachments { "1" } else { "0" };
@@ -2412,6 +2432,7 @@ impl NativeHub {
         let contract_digest = super::types::revision_digest(
             "oc-mac-contract-v2",
             &[
+                &openapi_contract_sha256,
                 &service_version,
                 &capabilities_json,
                 &decisions_json,
@@ -2436,7 +2457,7 @@ impl NativeHub {
             contract_sha256: &contract_digest,
             rule_revision: super::types::ADMISSION_RULE_REVISION,
         };
-        super::types::compute_capability_revision(&input)
+        Some(super::types::compute_capability_revision(&input))
     }
 
     /// T4（A04）：读取某设备/会话/绑定令牌最近一次已发布的修订快照。
@@ -4488,6 +4509,7 @@ impl NativeHub {
             capabilities: raw.capabilities,
             contract_attachments: raw.contract_attachments,
             contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
             binding_token: raw.binding_token,
             records: raw.records,
             complete: raw.complete,
@@ -5556,6 +5578,7 @@ impl NativeHub {
                         capabilities: evaluate_contract(&openapi),
                         contract_attachments: op_contract.attachments,
                         contract_steer: op_contract.steer,
+                        contract_sha256: super::client::contract_sha256(&openapi),
                     });
                     (source, installed_now)
                 }
@@ -6976,6 +6999,7 @@ impl HubInner {
                 capabilities,
                 contract_attachments: op_contract.attachments,
                 contract_steer: op_contract.steer,
+                contract_sha256: super::client::contract_sha256(&openapi),
             }),
             epoch,
             Some(source_revision),
@@ -7435,6 +7459,7 @@ impl HubInner {
             capabilities: raw.capabilities,
             contract_attachments: raw.contract_attachments,
             contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
             #[cfg(windows)]
             local_queue_admission: raw.local_queue_admission,
             messages: raw.messages,
@@ -7680,6 +7705,7 @@ impl HubInner {
             capabilities: source.capabilities.clone(),
             contract_attachments: source.contract_attachments,
             contract_steer: source.contract_steer,
+            contract_sha256: source.contract_sha256.clone(),
             #[cfg(windows)]
             local_queue_admission: None,
             records,
@@ -14497,6 +14523,7 @@ mod tests {
                 capabilities: old.capabilities.clone(),
                 contract_attachments: old.contract_attachments,
                 contract_steer: old.contract_steer,
+                contract_sha256: old.contract_sha256.clone(),
             });
             assert_eq!(replacement.descriptor.runtime, old.descriptor.runtime);
             state.source = Some(replacement);
@@ -14862,6 +14889,7 @@ mod tests {
                 capabilities: old.capabilities.clone(),
                 contract_attachments: old.contract_attachments,
                 contract_steer: old.contract_steer,
+                contract_sha256: old.contract_sha256.clone(),
             });
             assert!(!Arc::ptr_eq(&old.client, &replacement.client));
             state.source = Some(replacement);
@@ -17021,6 +17049,7 @@ mod tests {
                 capabilities: capabilities.clone(),
                 contract_attachments: attachments,
                 contract_steer: steer,
+                contract_sha256: String::new(),
                 #[cfg(windows)]
                 local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
                     steer_admitted: s,
@@ -17139,6 +17168,7 @@ mod tests {
                 capabilities,
                 contract_attachments: true,
                 contract_steer: true,
+                contract_sha256: String::new(),
                 #[cfg(windows)]
                 local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
                     steer_admitted: s,

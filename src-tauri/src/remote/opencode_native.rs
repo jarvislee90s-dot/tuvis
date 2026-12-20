@@ -3820,12 +3820,11 @@ pub async fn native_view_with(
             let mut view = view;
             #[cfg(not(windows))]
             {
-                view.capability_revision =
-                    Some(st.opencode_native.compute_mac_capability_revision(
-                        &ctx.device_id,
-                        &view,
-                        claim.route_version,
-                    ));
+                view.capability_revision = st.opencode_native.compute_mac_capability_revision(
+                    &ctx.device_id,
+                    &view,
+                    claim.route_version,
+                );
                 st.opencode_native
                     .record_observed_revisions(&ctx.device_id, &view);
             }
