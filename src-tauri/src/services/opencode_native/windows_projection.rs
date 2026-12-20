@@ -720,6 +720,9 @@ impl WindowsDisplayMetadataCache {
     /// 只保留完整窗键仍在新观察里的条目；`fresh` 为空（观察器可能瞬时不可用）
     /// 时保持条目不动——它们只可能被同窗键命中，且有容量上限兜底。
     fn prune(&mut self, fresh: &[WindowsDisplayKey]) {
+        if fresh.is_empty() {
+            return;
+        }
         // 只剪枝**已缓存条目**；`in_flight` 登记只能由对应的预拉守卫释放。
         // 用某次请求的窗口集剪在飞登记会让并发等待者提前返回、同窗重复预拉。
         let fresh: HashSet<&WindowsDisplayKey> = fresh.iter().collect();

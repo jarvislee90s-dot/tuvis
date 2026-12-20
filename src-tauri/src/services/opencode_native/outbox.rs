@@ -829,7 +829,6 @@ mod listener_gate_tests {
     use super::*;
     use crate::remote::pairing::DeviceStore;
     use crate::services::opencode_native::types::DiscoveryInput;
-    use std::time::Duration;
 
     fn hub(temp: &tempfile::TempDir) -> Arc<NativeHub> {
         Arc::new(NativeHub::with_sources(
@@ -868,24 +867,10 @@ mod listener_gate_tests {
         assert_eq!(hub.http_bound_token(), current_token);
 
         hub.start_outbox_for_listener(Arc::new(Vec::new), old_token);
-        assert!(hub.outbox_runtime().task.lock().unwrap().is_some());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if hub
-                    .outbox_runtime()
-                    .task
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|(_, _, task)| task.is_finished())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("旧监听令牌对应的 outbox 任务应自行结束");
+        assert!(
+            hub.outbox_runtime().task.lock().unwrap().is_none(),
+            "旧监听令牌在 Windows 上必须在派发前直接拒绝，不启动 outbox 任务"
+        );
     }
 }
 

@@ -2073,9 +2073,86 @@ mod tests {
         conn.execute("INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) SELECT 'later',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,'queued','retry',0,0 FROM opencode_native_actions WHERE action_id='a'", []).unwrap();
         conn.execute("INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('later','s','later payload','summary',0)", []).unwrap();
         add_scoped_row(&conn, "scoped", "queued", Some("retry"));
+        super::set_frozen_evidence_conn(
+            &conn,
+            "later",
+            &super::OutboxFrozenEvidence {
+                target_json: Some("{}".to_owned()),
+                scope: None,
+                route_version: Some(1),
+                contract_sha256: Some("ctr-v1".to_owned()),
+                object_revision: Some("obj-v1".to_owned()),
+                capability_revision: Some("cap-v1".to_owned()),
+            },
+        )
+        .unwrap();
+        #[cfg(windows)]
+        {
+            let identity = super::WindowsQueueIdentity {
+                target: crate::services::opencode_native::types::NativeTarget {
+                    runtime: crate::services::opencode_native::types::RuntimeKey {
+                        service_id: "svc".to_owned(),
+                        pid: 1,
+                        started_at_ms: 1,
+                    },
+                    session_id: "s".to_owned(),
+                    directory: std::path::PathBuf::from("/project"),
+                },
+                window_pid: 1,
+                window_started_at_ms: 1,
+                window_boot: "boot-1".to_owned(),
+                window_creation: 1,
+                service_creation: 1,
+                service_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4096)),
+                location: "/project".to_owned(),
+                window_identity: Some("win-1".to_owned()),
+                project_id: Some("proj-1".to_owned()),
+            };
+            let identity_json = serde_json::to_string(&identity).unwrap();
+            conn.execute(
+                "UPDATE opencode_windows_queue_scopes SET identity_json=?1 WHERE scope='scope-test'",
+                [identity_json],
+            )
+            .unwrap();
+            crate::database::migration::ensure_windows_window_routes_shape(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO opencode_windows_window_routes(session_id,window_identity,window_pid,window_creation,window_boot,window_started_at_ms,anchor_route_version,service_id,runtime_pid,runtime_started_at_ms,service_creation,directory,normalized_address,location,project_id,route_state,route_version,created_at,updated_at) \
+                 VALUES ('s','win-1',1,1,'boot-1',1,1,'svc',1,1,1,'/project','127.0.0.1:4096','/project','proj-1','active',1,0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE opencode_windows_queue_actions SET route_version=1 WHERE action_id='scoped'",
+            [],
+        )
+        .unwrap();
+        super::set_frozen_evidence_conn(
+            &conn,
+            "scoped",
+            &super::OutboxFrozenEvidence {
+                target_json: Some("{}".to_owned()),
+                scope: Some("scope-test".to_owned()),
+                route_version: Some(1),
+                contract_sha256: Some("ctr-v1".to_owned()),
+                object_revision: Some("obj-v1".to_owned()),
+                capability_revision: Some("cap-v1".to_owned()),
+            },
+        )
+        .unwrap();
         for (id, scoped) in [("later", false), ("scoped", true)] {
-            assert!(super::claim_scoped_prioritized_in_transaction(
-                &conn, "d", "s", "/project", id, "new", 20, scoped
+            assert!(super::claim_scoped_prioritized_checked_in_transaction(
+                &conn,
+                "d",
+                "s",
+                "/project",
+                id,
+                "new",
+                20,
+                scoped,
+                Some("cap-v1"),
+                Some("obj-v1"),
+                false,
             )
             .unwrap());
             let row = action_snapshot(&conn, id);
@@ -2083,8 +2160,18 @@ mod tests {
                 row,
                 ("dispatching".into(), None, Some("new".into()), 20, None)
             );
-            assert!(!super::claim_scoped_prioritized_in_transaction(
-                &conn, "d", "s", "/project", id, "other", 30, scoped
+            assert!(!super::claim_scoped_prioritized_checked_in_transaction(
+                &conn,
+                "d",
+                "s",
+                "/project",
+                id,
+                "other",
+                30,
+                scoped,
+                Some("cap-v1"),
+                Some("obj-v1"),
+                false,
             )
             .unwrap());
             assert_eq!(action_snapshot(&conn, id), row);

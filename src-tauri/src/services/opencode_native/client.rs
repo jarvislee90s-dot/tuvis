@@ -1138,7 +1138,9 @@ impl NativeClient {
                     .is_some_and(|rest| !rest.starts_with(['/', '\\']))
                     || (path.is_absolute()
                         && matches!(path.components().next(), Some(Component::Prefix(prefix))
-                            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))))
+                            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                                || (matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+                                    && value.starts_with(r"\\"))))
             });
             valid && values.next().is_none()
         };

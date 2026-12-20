@@ -865,7 +865,12 @@ fn production_process_env(pid: u32, key: &str) -> Option<String> {
     process.environ().iter().find_map(|entry| {
         let rendered = entry.to_string_lossy();
         let (name, value) = rendered.split_once('=')?;
-        (name == key && !value.is_empty()).then(|| value.to_string())
+        let matched = if cfg!(windows) {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        };
+        (matched && !value.is_empty()).then(|| value.to_string())
     })
 }
 
@@ -3960,6 +3965,17 @@ impl NativeHub {
 
     /// 测试/隔离夹具的真实 HTTP bind：成功后才把当前 bridge epoch 发布为已绑定代际。
     /// listener 暂存在 hub 内，使 server.rs 的 bind 函数能原样返回「listener + 代际」。
+    #[cfg(all(test, windows))]
+    pub(crate) async fn bind_test_listener_and_outbox(&self) {
+        let token = self.reserve_listener_token_for_tests();
+        self.bind_http_listener_for_tests("127.0.0.1", 0, token)
+            .await
+            .expect("bind isolated test listener");
+        self.outbox_runtime()
+            .ready_token
+            .store(token, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
     pub async fn bind_http_listener_for_tests(
         &self,
@@ -13534,6 +13550,8 @@ mod tests {
         let project = fixture.project.canonicalize().unwrap();
         let peer = Peer::start(Script::new(&project)).await;
         let hub = hub(&fixture, peer.port);
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
 
         let (first, claim) = hub
             .view_and_claim(&fixture.card, true)
@@ -13593,6 +13611,8 @@ mod tests {
             verified.state
         );
 
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let (reopened, claim) = hub
             .view_and_claim(&fixture.card, true)
             .await
@@ -13683,6 +13703,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         assert!(hub
             .inner
             .store
@@ -13768,6 +13790,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let hold = Arc::new(ThreadHold::new());
         *hub.inner.after_claim_test_hold.lock().unwrap() = Some(hold.clone());
         let view_hub = hub.clone();
@@ -13830,6 +13854,8 @@ mod tests {
             s.pages = vec![vec![user_message("msg_b", "服务 B", 2)]];
         });
         let hub = Arc::new(hub(&fixture, old_peer.port));
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         if claim {
             hub.view_and_claim(&fixture.card, true)
                 .await
@@ -13939,6 +13965,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let (initial, _) = hub
             .view_and_claim(&fixture.card, true)
             .await
@@ -14033,6 +14061,8 @@ mod tests {
         let peer = Peer::start(Script::new(&fixture.project.canonicalize().unwrap())).await;
         peer.set(|s| s.pages = vec![vec![user_message("old", "旧投影", 1)]]);
         let hub = Arc::new(hub(&fixture, peer.port).with_test_ownership_evidence());
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let hold = Arc::new(Hold::new());
         *hub.inner.before_claim_test_hold.lock().unwrap() = Some(hold.clone());
         let task_hub = hub.clone();
@@ -14869,10 +14899,13 @@ mod tests {
             .unwrap());
             crate::database::dao::opencode_actions::route_conn(conn, SESSION_ID).unwrap()
         });
-        let (baseline, baseline_claim) = hub
-            .view_and_claim_pinned(&fixture.card, true, Some(&target_a))
-            .await
-            .expect("登记 A 时，既有固定授权必须可读");
+        let (baseline, baseline_claim) = {
+            #[cfg(windows)]
+            hub.bind_test_listener_and_outbox().await;
+            hub.view_and_claim_pinned(&fixture.card, true, Some(&target_a))
+                .await
+                .expect("登记 A 时，既有固定授权必须可读")
+        };
         assert!(baseline_claim.owned);
         assert_eq!(
             baseline_claim.declined_reason,
@@ -16331,6 +16364,13 @@ mod tests {
         );
         let paths = BridgePaths::in_dir(temp.path().join("bridge"));
         let fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync> = Arc::new(|_pid| Some(12_000));
+        #[cfg(windows)]
+        {
+            let token = hub.reserve_listener_token_for_tests();
+            hub.bind_http_listener_for_tests("127.0.0.1", 0, token)
+                .await
+                .unwrap();
+        }
         hub.start_bridge_with(paths.clone(), input.clone(), Arc::clone(&fact))
             .await
             .unwrap();
