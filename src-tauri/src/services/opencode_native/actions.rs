@@ -11825,7 +11825,8 @@ impl NativeHub {
         use crate::database::dao::opencode_outbox as queue;
         use rusqlite::OptionalExtension;
         self.store().with(|conn| {
-            let current_meta: Option<(i64, Option<String>, Option<String>, Option<String>)> = conn
+            type OutboxRowMeta = (i64, Option<String>, Option<String>, Option<String>);
+            let current_meta: Option<OutboxRowMeta> = conn
                 .query_row(
                     "SELECT seq, previous_turn_id, started_turn_id, turn_terminal_evidence \
                      FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",

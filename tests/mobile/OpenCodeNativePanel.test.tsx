@@ -9329,3 +9329,85 @@ describe("F2 三态统一渲染与子能力独立性", () => {
     expect(screen.getByTestId("native-input")).toHaveValue("等待恢复");
   });
 });
+
+describe("G6 / S2 问答卡与独立权限审批卡分离验证", () => {
+  it("真实形状的 Questions 问答卡提交 answer，不触发 permission decide", async () => {
+    installFetch();
+    routes.view = writableView([
+      nativeForm({
+        id: "frm-g6-questions",
+        title: "需要确认部署目标",
+        context_token: "ctx-g6-q",
+        fields: [
+          {
+            key: "env",
+            title: "选择目标环境",
+            required: true,
+            kind: {
+              kind: "text",
+              custom: false,
+              options: [
+                { value: "staging", label: "预发布环境" },
+                { value: "prod", label: "生产环境" },
+              ],
+            },
+          },
+        ],
+      }),
+    ]);
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const opts = await screen.findAllByTestId("opencode-q-option");
+    expect(opts.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(optionButton("env", "staging"));
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    const submitted = JSON.parse(actionBodies[0]);
+    expect(submitted.operation.kind).toBe("answer");
+    expect(submitted.operation.formId).toBe("frm-g6-questions");
+    expect(submitted.operation.contextToken).toBe("ctx-g6-q");
+    expect(submitted.operation.answers).toMatchObject({
+      env: { kind: "text", value: "staging" },
+    });
+    expect(submitted.operation.kind).not.toBe("decide");
+  });
+
+  it("独立的 Permission 审批卡点击允许一次提交 decide，不与问答表单混用", async () => {
+    installFetch();
+    routes.view = writableView(
+      [
+        {
+          kind: "permission",
+          id: "perm-g6-independent",
+          title: "bash",
+          detail: "git status",
+          decisions: ["once", "always", "reject"],
+          context_token: "ctx-g6-perm",
+        },
+      ],
+      {
+        permissionRulesKnown: true,
+        capabilities: {
+          ...nativeView().capabilities,
+          permission_once: { allowed: true, evidence: "contract: once", reasonCode: null },
+          permission_always: { allowed: true, evidence: "contract: always", reasonCode: null },
+          permission_reject: { allowed: true, evidence: "contract: reject", reasonCode: null },
+        },
+      }
+    );
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const onceBtn = (await screen.findAllByTestId("native-decision")).find(
+      (b) => b.dataset.decision === "once"
+    );
+    expect(onceBtn).toBeDefined();
+    expect(screen.queryByTestId("opencode-q-submit")).toBeNull();
+    fireEvent.click(onceBtn!);
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    const submitted = JSON.parse(actionBodies[0]);
+    expect(submitted.operation).toEqual({
+      kind: "decide",
+      requestId: "perm-g6-independent",
+      contextToken: "ctx-g6-perm",
+      decision: "once",
+    });
+  });
+});
