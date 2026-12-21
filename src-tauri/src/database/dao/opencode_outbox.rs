@@ -668,11 +668,12 @@ pub(crate) fn bind_started_turn_for_row_conn(
     started_turn_id: &str,
     initial_terminal: Option<&str>,
 ) -> rusqlite::Result<usize> {
+    // 首次绑定仅替换入队前遗留的旧回合占位态，不覆盖 interrupted 或其他未知已定终态。
     conn.execute(
         "UPDATE opencode_outbox SET \
             turn_terminal_evidence = CASE \
                 WHEN turn_terminal_evidence = 'interrupted' THEN 'interrupted' \
-                WHEN started_turn_id IS NULL THEN ?8 \
+                WHEN started_turn_id IS NULL AND (turn_terminal_evidence IS NULL OR turn_terminal_evidence IN ('active', 'no_previous_proven', 'natural_end')) THEN ?8 \
                 WHEN turn_terminal_evidence IS NULL OR turn_terminal_evidence IN ('active', 'no_previous_proven') \
                     THEN COALESCE(?8, turn_terminal_evidence) \
                 ELSE turn_terminal_evidence \
@@ -1551,6 +1552,7 @@ pub(crate) fn compute_current_outbox_row_revision_conn(
     clippy::too_many_arguments,
     reason = "授权、目标、事务锚点与冻结修订独立传入，避免在校验前丢失或混用。"
 )]
+#[cfg(test)]
 pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
     conn: &Connection,
     device_id: &str,

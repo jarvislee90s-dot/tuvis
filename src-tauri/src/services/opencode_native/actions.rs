@@ -2019,7 +2019,7 @@ impl NativeHub {
             if pending != 0 {
                 return Err(RouteReserveWriteError::Invalid(route_not_owned()));
             }
-            let (route, _created) = self
+            let (route, route_created) = self
                 .claim_or_verify_window_route_in_tx(&tx, &seed, now)
                 .map_err(RouteReserveWriteError::Invalid)?;
             // 已核验路由必须正是本命令的会话与目标；任何错位都按受控拒绝整体回滚
@@ -2065,13 +2065,34 @@ impl NativeHub {
                 payload_sha256: &fingerprint,
                 occupancy_key: occupancy.as_deref(),
             };
+            // G4：全新未建路由窗口（视图曾下发 route_version=None 对应的能力修订）在首次
+            // 认领路由后才落定 route_version=Some(version)。仅当客户端上报的能力修订缺失
+            // 或恰好等于 route_version=None 的预期修订时，才升级为同口径的 route_version=Some(version)
+            // 冻结修订；若上报修订与当前窗口/服务/契约不符则原样保留，不放宽 F4 校验。
+            let observed_cap_rev = observed.and_then(|o| o.capability_revision.as_deref());
+            let effective_cap_rev: Option<String> = if route_created {
+                let listener_gen = self.http_bound_token();
+                let pre_route_rev =
+                    seed.capability_revision_for_route(&actor.device_id, listener_gen, None);
+                if observed_cap_rev.is_none() || observed_cap_rev == Some(pre_route_rev.as_str()) {
+                    Some(seed.capability_revision_for_route(
+                        &actor.device_id,
+                        listener_gen,
+                        Some(version),
+                    ))
+                } else {
+                    observed_cap_rev.map(ToOwned::to_owned)
+                }
+            } else {
+                observed_cap_rev.map(ToOwned::to_owned)
+            };
             let reserved = match dao::reserve_scoped_with_revisions_in_transaction(
                 &tx,
                 &new,
                 now,
                 frozen.as_deref(),
                 Some((&scope, Some(version))),
-                observed.and_then(|o| o.capability_revision.as_deref()),
+                effective_cap_rev.as_deref(),
                 observed.and_then(|o| o.object_revision.as_deref()),
             )
             .map_err(RouteReserveWriteError::store)?
@@ -8050,21 +8071,61 @@ impl NativeHub {
                 })
             }
             NativeOperation::SetAgent(payload) => {
-                require_capability(snapshot, NativeOperationId::SetAgent)?;
+                // G5：保留原有终态兼容性（not_sent / precheck_failed），同时记录脱敏的失败阶段与
+                // 稳定原因码（仅匿名动作代号、阶段、原因码与计数；不输出正文/答案/凭据/路径/私网地址/令牌）。
+                if let Err(err) = require_capability(snapshot, NativeOperationId::SetAgent) {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=capability code={}",
+                        command.action_id,
+                        err.code
+                    );
+                    return Err(err);
+                }
                 if !is_agent_id(&payload.agent) {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=invalid_agent_id code={}",
+                        command.action_id,
+                        codes::OC_ACTION_INVALID
+                    );
                     return Err(action_invalid());
                 }
                 // 只允许空闲切换：读会话权威 time.busy/time.idle；读不到或正在执行
                 // 一律拒绝（零原生写），不在忙时并发切换。
                 let session_path =
                     format!("/api/session/{}", segment(&snapshot.target.session_id)?);
-                let state = source.client.read_json(&session_path, &[]).await?;
+                let state = match source.client.read_json(&session_path, &[]).await {
+                    Ok(state) => state,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=session_read code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
                 // SetAgent 仅空闲且受支持；缺少权威活动时间时保持未知并拒绝。
-                if session_activity_for_write(&state, &snapshot.target.session_id)? {
+                let busy = match session_activity_for_write(&state, &snapshot.target.session_id) {
+                    Ok(busy) => busy,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=activity_check code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
+                if busy {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=activity_busy code={}",
+                        command.action_id,
+                        action_codes::CONFLICT
+                    );
                     return Err(session_busy());
                 }
                 // 目标必须来自本实例当前 primary 选项；不用显示名/任意字符串。
-                let agents = source
+                let agents = match source
                     .client
                     .read_json(
                         "/api/agent",
@@ -8073,18 +8134,47 @@ impl NativeHub {
                             snapshot.target.directory.to_string_lossy().into_owned(),
                         )],
                     )
-                    .await?;
-                let valid = agents
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
-                                && item.get("mode").and_then(Value::as_str) == Some("primary")
-                                && item.get("hidden").and_then(Value::as_bool) != Some(true)
-                        })
-                    });
+                    .await
+                {
+                    Ok(agents) => agents,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=agent_list_read code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
+                let items = agents.get("data").and_then(Value::as_array);
+                let agent_count = items.map_or(0, Vec::len);
+                let primary_count = items.map_or(0, |list| {
+                    list.iter()
+                        .filter(|item| item.get("mode").and_then(Value::as_str) == Some("primary"))
+                        .count()
+                });
+                let hidden_match = items.is_some_and(|list| {
+                    list.iter().any(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
+                            && item.get("hidden").and_then(Value::as_bool) == Some(true)
+                    })
+                });
+                let valid = items.is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
+                            && item.get("mode").and_then(Value::as_str) == Some("primary")
+                            && item.get("hidden").and_then(Value::as_bool) != Some(true)
+                    })
+                });
                 if !valid {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=agent_not_allowed code={} agent_count={} primary_count={} hidden_match={}",
+                        command.action_id,
+                        codes::OC_COMMAND_UNSUPPORTED,
+                        agent_count,
+                        primary_count,
+                        hidden_match
+                    );
                     return Err(command_unsupported());
                 }
                 // 切换前消息流水位：结算只认水位之后出现的「下一回合 agent」事实。
@@ -11582,7 +11672,7 @@ fn evaluate_segment_terminal(
                             .pointer("/time/created")
                             .or_else(|| item.pointer("/info/time/created"))
                             .and_then(Value::as_i64);
-                        if created.is_some_and(|ts| ts < min_ts) {
+                        if !created.is_some_and(|ts| ts >= min_ts) {
                             return None;
                         }
                     }
@@ -11699,8 +11789,6 @@ fn turn_evidence_for_record(
             } else {
                 None
             }
-        } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
-            Some("active")
         } else {
             None
         };
@@ -12014,6 +12102,20 @@ mod turn_evidence_g2_tests {
                 busy: Some(400),
                 idle: Some(420),
             }),
+            None
+        );
+        // G4 加固：idle 缺少 time.created 且存在 min_idle_created 时必须 fail-closed 返回 None。
+        let recs_no_idle_ts = vec![
+            user_rec("origin"),
+            ast_completed("a0", 305),
+            json!({
+                "id": "i0",
+                "type": "idle",
+                "outcome": "succeeded",
+            }),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_no_idle_ts, true, "busy:300", &idle_300),
             None
         );
     }

@@ -345,12 +345,50 @@ pub(in crate::services::opencode_native) struct WindowsVerifiedRouteSeed {
     peer: VerifiedPeer,
     location: String,
     project_id: String,
+    tui_sha256: Option<String>,
+    service_sha256: Option<String>,
     contract_sha256: String,
 }
 
 impl WindowsVerifiedRouteSeed {
     pub(in crate::services::opencode_native) fn contract_sha256(&self) -> &str {
         &self.contract_sha256
+    }
+
+    /// 与 `windows_projection` 视图发布同口径的 `capabilityRevision` 计算，
+    /// 供首次认领路由（`route_version: None -> Some(v)`）的事务内冻结对齐使用。
+    pub(in crate::services::opencode_native) fn capability_revision_for_route(
+        &self,
+        device_id: &str,
+        listener_generation: u64,
+        route_version: Option<i64>,
+    ) -> String {
+        let window_binding = format!(
+            "{}:{}:{}:{}",
+            self.key.window_identity,
+            self.key.window_pid,
+            self.key.window_creation,
+            self.key.window_boot
+        );
+        let directory = self.target.directory.to_string_lossy();
+        let cap_input = super::super::types::CapabilityRevisionInput {
+            platform: super::super::windows_admission::platform_word(),
+            window_binding: &window_binding,
+            device_id,
+            listener_generation,
+            service_id: &self.target.runtime.service_id,
+            service_pid: self.target.runtime.pid,
+            service_started_at_ms: self.target.runtime.started_at_ms,
+            service_creation: self.peer.creation,
+            project_id: &self.project_id,
+            directory: &directory,
+            route_version,
+            tui_sha256: self.tui_sha256.as_deref().unwrap_or_default(),
+            service_sha256: self.service_sha256.as_deref().unwrap_or_default(),
+            contract_sha256: &self.contract_sha256,
+            rule_revision: super::super::types::ADMISSION_RULE_REVISION,
+        };
+        super::super::types::compute_capability_revision(&cap_input)
     }
 
     /// seed 上**只读**构造的完整逐窗队列身份（不建路由、不写库、不发起原生写）。
@@ -3664,6 +3702,8 @@ impl NativeHub {
         let location = evidence.location.clone();
         let peer = evidence.peer;
         let project_id = project_id.to_owned();
+        let tui_sha256 = revocation_scope.tui_sha256;
+        let service_sha256 = revocation_scope.service_sha256;
         let contract_sha256 = super::super::client::contract_sha256(&openapi);
         Ok(WindowsVerifiedRouteSeed {
             binding,
@@ -3674,6 +3714,8 @@ impl NativeHub {
             peer,
             location,
             project_id,
+            tui_sha256,
+            service_sha256,
             contract_sha256,
         })
     }

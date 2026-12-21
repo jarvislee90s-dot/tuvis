@@ -14750,10 +14750,20 @@ async fn rework_f4_reserve_persists_revisions_atomically_on_valid_first_send() {
         )
         .unwrap()
     });
+    // G4：首发前 view2 尚无持久化路由（route_version=None）；认领 route_version=1 后，
+    // 账本持久化的 capability_revision 必须与落定路由后的视图同口径，且与首发前不同。
+    let view_after = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let post_route_cap = view_after["capabilityRevision"]
+        .as_str()
+        .expect("post-route capabilityRevision in view");
     assert_eq!(
         stored_cap.as_deref(),
-        Some(expected_cap.as_str()),
-        "capability_revision must be persisted atomically during reserve"
+        Some(post_route_cap),
+        "capability_revision must match post-route view revision (pre={expected_cap} post={post_route_cap})"
+    );
+    assert_ne!(
+        post_route_cap, expected_cap,
+        "route_version=None -> Some(1) should produce distinct capabilityRevision"
     );
 }
 
@@ -16088,4 +16098,208 @@ async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
         queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
         queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
     );
+}
+
+#[tokio::test]
+async fn queue_r2_g4_first_unrouted_window_enqueue_then_idle_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    // 明确空闲，且当前窗口尚未建立任何持久化路由（route_version = None）。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+
+    // 先暂停本地派发，让全新未建路由窗口的首条消息直接进入 queued。
+    let rev0 = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_st, p_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_g4_first_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev0}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_st, StatusCode::OK, "g4 pause: {p_tx}");
+
+    let view_pre_route = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_pre_route = view_pre_route["capabilityRevision"]
+        .as_str()
+        .expect("pre-route capabilityRevision")
+        .to_string();
+    let (q_st, q_tx) = post_at_view(
+        &f,
+        &view_pre_route,
+        send_body(&sid, &token, "act_g4_first_queued", "首条即排队"),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK, "g4 first enqueue HTTP: {q_tx}");
+    assert_eq!(json(&q_tx)["state"], "queued", "g4 first enqueue: {q_tx}");
+    assert_eq!(f.service.prompt_posts(), 0, "暂停入队不得写出");
+
+    // 路由落定后重新读取视图，验证冻结能力修订与视图同口径。
+    let view_post_route = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_post_route = view_post_route["capabilityRevision"]
+        .as_str()
+        .expect("post-route capabilityRevision")
+        .to_string();
+    let frozen_cap: Option<String> = f.state.store.with(|conn| {
+        conn.query_row(
+            "SELECT frozen_capability_revision FROM opencode_outbox WHERE action_id='act_g4_first_queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        frozen_cap.as_deref(),
+        Some(cap_post_route.as_str()),
+        "首条未建路由窗口入队后，frozen_capability_revision 必须与落定 route_version=1 后的视图一致（pre={cap_pre_route} post={cap_post_route}）"
+    );
+    assert_ne!(
+        cap_post_route, cap_pre_route,
+        "route_version=None -> Some(1) 必须产出不同的 capabilityRevision"
+    );
+
+    // 恢复派发后，首条行必须能立即正常派发并 confirmed（仅投递 1 次，无 F4 修订漂移拒绝）。
+    let rev1 = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision after enqueue");
+    let (r_st, r_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_g4_first_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev1}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_st, StatusCode::OK, "g4 resume: {r_tx}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && f.service.prompt_posts() == 0 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "g4 first queued row must deliver exactly once after resume"
+    );
+    let diag = queue_r2_action_diag(&f, "act_g4_first_queued");
+    assert!(
+        diag.contains("state=confirmed"),
+        "g4 first queued row must confirm after resume: {diag}"
+    );
+}
+
+#[tokio::test]
+async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 1. 忙态切换模式：precheck 拒绝为 409 OC_ACTION_CONFLICT（账本落 not_sent / precheck_failed），不产生队列项。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    let view_busy = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (busy_st, busy_tx) = post_at_view(
+        &f,
+        &view_busy,
+        json!({
+            "actionId": "act_g5_agent_busy",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(busy_st, StatusCode::CONFLICT, "g5 busy HTTP: {busy_tx}");
+    assert_eq!(
+        json(&busy_tx)["reasonCode"], "OC_ACTION_CONFLICT",
+        "g5 busy reason: {busy_tx}"
+    );
+    assert!(
+        queue_r2_action_diag(&f, "act_g5_agent_busy").contains("state=not_sent reason=precheck_failed"),
+        "g5 busy ledger state: {}",
+        queue_r2_action_diag(&f, "act_g5_agent_busy")
+    );
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "模式失败不得产生队列项"
+    );
+
+    // 2. 持续空闲但选择不存在/非 primary 的智能体：precheck 拒绝，零队列项。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 205}));
+    let view_idle = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (bad_st, bad_tx) = post_at_view(
+        &f,
+        &view_idle,
+        json!({
+            "actionId": "act_g5_agent_unknown",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-missing"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(
+        bad_st == StatusCode::CONFLICT || bad_st == StatusCode::BAD_REQUEST,
+        "g5 unknown agent HTTP: {bad_st} {bad_tx}"
+    );
+    assert!(
+        queue_r2_action_diag(&f, "act_g5_agent_unknown").contains("state=not_sent reason=precheck_failed"),
+        "g5 unknown ledger state: {}",
+        queue_r2_action_diag(&f, "act_g5_agent_unknown")
+    );
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "非法智能体不得产生队列项"
+    );
+
+    // 3. 持续空闲且选择合法 primary 智能体：切换成功，且不锁住后续普通发送。
+    f.service
+        .state
+        .emit_agent_switch_record
+        .store(true, Ordering::SeqCst);
+    let view_ok = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (ok_st, ok_tx) = post_at_view(
+        &f,
+        &view_ok,
+        json!({
+            "actionId": "act_g5_agent_ok",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::OK, "g5 ok HTTP: {ok_tx}");
+    assert_ne!(json(&ok_tx)["state"], "not_sent", "g5 ok: {ok_tx}");
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "模式切换不得产生队列项"
+    );
+
+    let view_send = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (send_st, send_tx) = post_at_view(
+        &f,
+        &view_send,
+        send_body(&sid, &token, "act_g5_after_agent_send", "切模式后正常发送"),
+    )
+    .await;
+    assert_eq!(send_st, StatusCode::OK, "g5 send HTTP: {send_tx}");
+    assert_eq!(json(&send_tx)["state"], "confirmed", "g5 send: {send_tx}");
+    assert_eq!(f.service.prompt_posts(), 1, "g5 send must post exactly once");
 }
