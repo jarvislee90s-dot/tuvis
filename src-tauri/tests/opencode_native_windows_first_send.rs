@@ -391,6 +391,7 @@ struct SendServiceState {
     emit_agent_switch_record: AtomicBool,
     agent_read_hold: StdMutex<Option<(String, Arc<BridgeStartHold>)>>,
     messages_fault: StdMutex<Option<ReadFault>>,
+    messages_cursor: StdMutex<Option<String>>,
     agents_fault: StdMutex<Option<ReadFault>>,
     inbox_fault: StdMutex<Option<ReadFault>>,
     forms_http_fault: StdMutex<Option<ReadFault>>,
@@ -552,6 +553,7 @@ impl SendService {
             emit_agent_switch_record: AtomicBool::new(false),
             agent_read_hold: StdMutex::new(None),
             messages_fault: StdMutex::new(None),
+            messages_cursor: StdMutex::new(None),
             agents_fault: StdMutex::new(None),
             inbox_fault: StdMutex::new(None),
             forms_http_fault: StdMutex::new(None),
@@ -804,10 +806,12 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                         }
                         None => {}
                     }
+                    let cursor = state.messages_cursor.lock().unwrap().clone();
                     Json(json!({
                         "data": state.messages.lock().unwrap().clone(),
                         // 文档尾页：`cursor: null` = 无下一页（投影 complete=true）。
-                        "cursor": null,
+                        // 缺页负例可通过 `messages_cursor` 注入非空游标。
+                        "cursor": cursor,
                     }))
                     .into_response()
                 }
@@ -14933,5 +14937,789 @@ async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_resta
         count_revocations(&f_refused.state.store),
         0,
         "非 2xx 拒绝绝不得写入持久撤销"
+    );
+}
+
+// ============================================================
+// G0 第二轮返工复现：queue_r2_（S1–S4 先红复现）
+// 合成结构不含 parentID / parent_id / replyTo / turnID / turn_id
+// ============================================================
+
+fn queue_r2_terminal_records(
+    assistant_id: &str,
+    idle_id: &str,
+    created: i64,
+    outcome: &str,
+) -> Vec<Value> {
+    let mut assistant = json!({
+        "id": assistant_id,
+        "type": "assistant",
+        "time": { "created": created, "completed": created + 10 },
+        "content": [{ "type": "text", "text": "ok" }],
+        "finish": if outcome == "interrupted" { "abort" } else { "stop" }
+    });
+    if outcome == "interrupted" {
+        assistant["interrupted"] = json!(true);
+    }
+    vec![
+        assistant,
+        json!({
+            "id": idle_id,
+            "type": "idle",
+            "time": { "created": created + 11 },
+            "outcome": outcome
+        }),
+    ]
+}
+
+fn queue_r2_append_terminal(
+    service: &SendService,
+    assistant_id: &str,
+    idle_id: &str,
+    created: i64,
+    outcome: &str,
+) {
+    let records = queue_r2_terminal_records(assistant_id, idle_id, created, outcome);
+    for rec in &records {
+        for forbidden in ["parentID", "parent_id", "replyTo", "turnID", "turn_id"] {
+            assert!(
+                rec.get(forbidden).is_none(),
+                "queue_r2 synthetic terminal fixture must omit {forbidden}"
+            );
+        }
+    }
+    service.state.messages.lock().unwrap().extend(records);
+}
+
+fn queue_r2_action_diag(f: &FirstSendFixture, action_id: &str) -> String {
+    f.store.with(|conn| {
+        let act = conn
+            .query_row(
+                "SELECT state, COALESCE(reason_code,''), COALESCE(native_id,'')
+                 FROM opencode_native_actions
+                 WHERE action_id = ?1",
+                [action_id],
+                |r| {
+                    Ok(format!(
+                        "action={action_id} state={} reason={} native_id={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|e| format!("action={action_id} <missing: {e}>"));
+        let ob = conn
+            .query_row(
+                "SELECT COALESCE(started_turn_id,''),
+                        COALESCE(previous_turn_id,''),
+                        COALESCE(turn_terminal_evidence,'')
+                 FROM opencode_outbox
+                 WHERE action_id = ?1",
+                [action_id],
+                |r| {
+                    Ok(format!(
+                        "started_turn={} prev_turn={} turn_term={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|_| "outbox=<none>".to_string());
+        format!("{act} {ob}")
+    })
+}
+
+async fn queue_r2_wait_window_view(
+    f: &FirstSendFixture,
+    sid: &str,
+    window_identity: &str,
+) -> Value {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("session_id", sid)
+        .append_pair("windowIdentity", window_identity)
+        .finish();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        f.sources.collect(&f.home).await;
+        let (status, text) = call(
+            &f.app,
+            opencode_http::req(
+                "GET",
+                &format!("/m/api/v1/opencode/view?{query}"),
+                Some(COOKIE),
+                None,
+            ),
+        )
+        .await;
+        if status == StatusCode::OK {
+            return json(&text);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window {window_identity} view not ready: {status} {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+
+    // 1. 首条发送：必须成功 confirmed。
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_queue_r2_s1_1", "第一条消息"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "s1 first send failed: {text}");
+    let first = json(&text);
+    assert_eq!(first["state"], "confirmed", "s1 first send must confirm: {text}");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 模拟真实回合结束：无 parentID/parent_id/replyTo/turnID/turn_id 的 assistant + idle(succeeded)。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s1_assistant_1",
+        "msg_r2_s1_idle_1",
+        105,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 102, "idle": 116}));
+    f.sources.collect(&f.home).await;
+    let view_after_1 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+
+    // 1b. 插入一次切 Plan 预检失败（模拟 S1：fail_agent_write），再重试成功（不创建发送队列项）。
+    f.service.state.fail_agent_write.store(true, Ordering::SeqCst);
+    let (agent_fail_status, agent_fail_text) = post_at_view(
+        &f,
+        &view_after_1,
+        json!({
+            "actionId": "act_queue_r2_s1_agent_fail",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] agent_fail status={agent_fail_status} body={agent_fail_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_agent_fail")
+    );
+    f.service.state.fail_agent_write.store(false, Ordering::SeqCst);
+    f.service
+        .state
+        .emit_agent_switch_record
+        .store(true, Ordering::SeqCst);
+    let view_retry_agent = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (agent_ok_status, agent_ok_text) = post_at_view(
+        &f,
+        &view_retry_agent,
+        json!({
+            "actionId": "act_queue_r2_s1_agent_ok",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] agent_ok status={agent_ok_status} body={agent_ok_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_agent_ok")
+    );
+
+    // 2. 第二条发送：同会话在无 parentID 终态后再次主动发送，必须直发成功而非滞留 queued。
+    let view_2 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status2, text2) = post_at_view(
+        &f,
+        &view_2,
+        send_body(&sid, &token, "act_queue_r2_s1_2", "第二条消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] send_1={} send_2_status={status2} send_2_body={text2} send_2={} prompt_posts={} writes={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s1_2"),
+        f.service.prompt_posts(),
+        f.service.writes(),
+    );
+    assert_eq!(status2, StatusCode::OK, "s1 second send HTTP: {text2}");
+    let second = json(&text2);
+    assert_eq!(
+        second["state"], "confirmed",
+        "s1 second send after natural end (no parentID) must confirm, not stall: {text2}; diag1={}; diag2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s1_2"),
+    );
+
+    // 3. 第三条发送：再补无 parentID 终态后继续发送。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s1_assistant_2",
+        "msg_r2_s1_idle_2",
+        130,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 120, "idle": 141}));
+    f.sources.collect(&f.home).await;
+    let view_3 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status3, text3) = post_at_view(
+        &f,
+        &view_3,
+        send_body(&sid, &token, "act_queue_r2_s1_3", "第三条消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] send_3_status={status3} send_3_body={text3} send_3={} prompt_posts={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_3"),
+        f.service.prompt_posts(),
+    );
+    assert_eq!(status3, StatusCode::OK, "s1 third send HTTP: {text3}");
+    assert_eq!(
+        json(&text3)["state"], "confirmed",
+        "s1 third send must confirm: {text3}; diag3={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_3"),
+    );
+    assert_eq!(f.service.prompt_posts(), 3);
+}
+
+#[tokio::test]
+async fn queue_r2_s2_stop_continue_answer_then_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 原回合忙碌 -> 停止回合（必须带 view["objectRevision"]）。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    let view_busy = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_busy = view_busy["capabilityRevision"]
+        .as_str()
+        .expect("busy capabilityRevision");
+    let obj_busy = view_busy["objectRevision"].as_str();
+    let (stop_status, stop_text) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            json!({
+                "actionId": "act_queue_r2_s2_stop",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "stop_session"}
+            })
+            .to_string(),
+            Some(cap_busy),
+            obj_busy,
+            None,
+        ),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] stop status={stop_status} body={stop_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_stop")
+    );
+    assert_eq!(stop_status, StatusCode::OK, "s2 stop HTTP: {stop_text}");
+
+    // 停止后明确变为已结束/空闲，再发新消息 1。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s2_assistant_0",
+        "msg_r2_s2_idle_0",
+        201,
+        "interrupted",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 212}));
+    f.sources.collect(&f.home).await;
+    let view_1 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (s1_status, s1_text) = post_at_view(
+        &f,
+        &view_1,
+        send_body(&sid, &token, "act_queue_r2_s2_new_1", "停止后新消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] new_1 status={s1_status} body={s1_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1")
+    );
+    assert_eq!(s1_status, StatusCode::OK, "s2 new_1 HTTP: {s1_text}");
+    assert_eq!(
+        json(&s1_text)["state"], "confirmed",
+        "s2 new_1 must confirm: {s1_text}"
+    );
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 新回合发起 Questions 表单并回答成功。
+    f.service.seed_permission(&sid);
+    f.service.state.form_mode.store(true, Ordering::SeqCst);
+    *f.service.state.form_status.lock().unwrap() = "pending".to_string();
+    f.sources.collect(&f.home).await;
+    let view_form = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let form_item = view_form["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "form")
+        .expect("s2 form pending item must exist");
+    let (ans_status, ans_text) = post_at_view(
+        &f,
+        &view_form,
+        json!({
+            "actionId": "act_queue_r2_s2_answer",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {
+                "kind": "answer",
+                "formId": "frm-lane",
+                "contextToken": form_item["context_token"],
+                "answers": {"q0": {"kind": "text", "value": "blue"}}
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] answer status={ans_status} body={ans_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_answer")
+    );
+    assert_eq!(ans_status, StatusCode::OK, "s2 answer HTTP: {ans_text}");
+    assert_eq!(json(&ans_text)["state"], "confirmed", "s2 answer must confirm: {ans_text}");
+    f.service.state.form_mode.store(false, Ordering::SeqCst);
+
+    // 回答后无 parentID 自然结束，再发新消息 2。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s2_assistant_1",
+        "msg_r2_s2_idle_1",
+        220,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 215, "idle": 231}));
+    f.sources.collect(&f.home).await;
+    let view_2 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (s2_status, s2_text) = post_at_view(
+        &f,
+        &view_2,
+        send_body(&sid, &token, "act_queue_r2_s2_new_2", "回答后继续发送"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] new_2 status={s2_status} body={s2_text} diag1={} diag2={} prompt_posts={} writes={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_2"),
+        f.service.prompt_posts(),
+        f.service.writes(),
+    );
+    assert_eq!(s2_status, StatusCode::OK, "s2 new_2 HTTP: {s2_text}");
+    assert_eq!(
+        json(&s2_text)["state"], "confirmed",
+        "s2 new_2 after answer + natural end (no parentID) must confirm: {s2_text}; diag1={}; diag2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_2"),
+    );
+    assert_eq!(f.service.prompt_posts(), 2);
+}
+
+#[tokio::test]
+async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 同一忙碌原回合下暂停，排入甲、乙、丙。
+    f.service.seed_user_message("msg_r2_s3_origin", "原忙碌回合");
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 299}));
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_status, p_text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s3_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_status, StatusCode::OK, "s3 pause: {p_text}");
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    for (id, msg) in [
+        ("act_queue_r2_s3_a", "甲"),
+        ("act_queue_r2_s3_b", "乙"),
+        ("act_queue_r2_s3_c", "丙"),
+    ] {
+        let (st, tx) = post_at_view(&f, &view, send_body(&sid, &token, id, msg)).await;
+        assert_eq!(st, StatusCode::OK, "s3 enqueue {id}: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "s3 enqueue {id}: {tx}");
+    }
+    assert_eq!(f.service.prompt_posts(), 0);
+
+    // 恢复本地派发：原回合仍忙 -> 0。
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (r_status, r_text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s3_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_status, StatusCode::OK, "s3 resume: {r_text}");
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.service.prompt_posts(), 0, "仍忙时恢复不得派发");
+
+    // 仅变空闲（无终态记录）-> 仍 0。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 301}));
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.service.prompt_posts(), 0, "仅 time.idle >= time.busy 不得派发");
+
+    // 缺页（非空 cursor）即使有终态也不得自动接力。
+    *f.service.state.messages_cursor.lock().unwrap() = Some("cursor-page-gap".to_string());
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_0",
+        "msg_r2_s3_idle_0",
+        305,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    eprintln!(
+        "[queue_r2_s3] after_gap prompt_posts={} a={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a")
+    );
+    assert_eq!(f.service.prompt_posts(), 0, "缺页时不得触发自动接力");
+
+    // 清除缺页游标，此时原回合已有无 parentID 的 assistant + idle(succeeded) 完整自然结束证据。
+    *f.service.state.messages_cursor.lock().unwrap() = None;
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() == 0 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "[queue_r2_s3] after_origin_end prompt_posts={} a={} b={} c={} outbox={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_b"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_c"),
+        product_outbox(&f).await,
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "原回合无 parentID 自然结束后应只放行甲 1 次; a={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+    );
+
+    // 乙必须等待甲自然结束；甲中断/失败时不得释放乙。
+    let _a = wait_action_state(&f.app, "act_queue_r2_s3_a", "confirmed", Duration::from_secs(10)).await;
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.service.prompt_posts(), 1, "甲 confirmed 未结束不得放行乙");
+
+    // 甲无 parentID 自然结束 -> 期望放行乙。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_a",
+        "msg_r2_s3_idle_a",
+        320,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() < 2 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "[queue_r2_s3] after_a_end prompt_posts={} a={} b={} c={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_b"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_c"),
+    );
+    assert_eq!(f.service.prompt_posts(), 2, "甲自然结束后应放行乙");
+
+    // 乙无 parentID 自然结束 -> 期望放行丙。
+    let _b = wait_action_state(&f.app, "act_queue_r2_s3_b", "confirmed", Duration::from_secs(10)).await;
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_b",
+        "msg_r2_s3_idle_b",
+        340,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() < 3 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(f.service.prompt_posts(), 3, "乙自然结束后应放行丙");
+}
+
+#[tokio::test]
+async fn queue_r2_s3_negative_interrupt_and_failed_no_relay() {
+    let _serial = fixture_serial_guard().await;
+    for outcome in ["interrupted", "failed"] {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let orig_id = format!("msg_r2_s3_neg_origin_{outcome}");
+        let a_id = format!("act_queue_r2_s3_neg_{outcome}_a");
+        f.service.seed_user_message(&orig_id, "原回合");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 399}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_status, p_text) = post_action(
+            &f,
+            json!({
+                "actionId": format!("act_queue_r2_s3_neg_pause_{outcome}"),
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_status, StatusCode::OK, "{outcome} pause: {p_text}");
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (enq_st, enq_tx) = post_at_view(&f, &view, send_body(&sid, &token, &a_id, "禁发项")).await;
+        assert_eq!(enq_st, StatusCode::OK, "{outcome} enqueue: {enq_tx}");
+        assert_eq!(json(&enq_tx)["state"], "queued");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_status, r_text) = post_action(
+            &f,
+            json!({
+                "actionId": format!("act_queue_r2_s3_neg_resume_{outcome}"),
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_status, StatusCode::OK, "{outcome} resume: {r_text}");
+
+        queue_r2_append_terminal(
+            &f.service,
+            &format!("msg_r2_s3_neg_ast_{outcome}"),
+            &format!("msg_r2_s3_neg_idle_{outcome}"),
+            405,
+            outcome,
+        );
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 416}));
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            f.service.prompt_posts(),
+            0,
+            "{outcome} 终态绝不得触发自动接力; diag={}",
+            queue_r2_action_diag(&f, &a_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
+    use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token_a = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 500, "idle": 501}));
+
+    // 同一套服务、账本与 Router 下增加第二个真实隔离窗口 B。
+    let mut window_b = WindowProcess::spawn(
+        fixture_executable(),
+        &f.home,
+        "queue-r2-s4-window-b",
+        &sid,
+        &f.directory,
+        ServiceTarget::Ordinary {
+            endpoint: f.service.endpoint().to_string(),
+        },
+    )
+    .await;
+    window_b.wait_registration(&f.home).await;
+    register_fixture_window(&mut window_b, &f.sources, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (identity_a, identity_b) = loop {
+        f.sources.collect(&f.home).await;
+        let (status, text) = call(
+            &f.app,
+            opencode_http::req("GET", "/m/api/v1/sessions", Some(COOKIE), None),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && json(&text)["error"].as_str() == Some("board_snapshot_unavailable")
+            && json(&text)["retryable"].as_bool() == Some(true)
+        {
+            assert!(Instant::now() < deadline, "双窗看板持续不可用：{text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "双窗看板必须可读：{text}");
+        let cards = json(&text);
+        let arr = cards["sessions"].as_array().unwrap();
+        let a = arr
+            .iter()
+            .find(|card| {
+                card["id"] == sid && card["pid"].as_u64() == Some(u64::from(f.window.pid()))
+            })
+            .and_then(|card| card["windowIdentity"].as_str());
+        let b = arr
+            .iter()
+            .find(|card| {
+                card["id"] == sid && card["pid"].as_u64() == Some(u64::from(window_b.pid()))
+            })
+            .and_then(|card| card["windowIdentity"].as_str());
+        if let (Some(ia), Some(ib)) = (a, b) {
+            break (ia.to_string(), ib.to_string());
+        }
+        assert!(Instant::now() < deadline, "双窗 A/B 未投影到看板：{text}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_ne!(identity_a, identity_b, "双窗必须各有独立 identity");
+    f.state
+        .opencode_native
+        .set_windows_operation_evidence_for_tests(
+            window_b.pid(),
+            std::process::id(),
+            false,
+            &[NativeOperationId::Send],
+        );
+
+    // 1. 窗口 A 发送第一条 -> confirmed，然后无 parentID 自然结束。
+    let view_a1 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (s1_st, s1_tx) = post_at_view(
+        &f,
+        &view_a1,
+        send_body(&sid, &token_a, "act_queue_r2_s4_a1", "A窗第一条"),
+    )
+    .await;
+    assert_eq!(s1_st, StatusCode::OK, "s4 a1 HTTP: {s1_tx}");
+    assert_eq!(json(&s1_tx)["state"], "confirmed", "s4 a1: {s1_tx}");
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s4_assistant_a1",
+        "msg_r2_s4_idle_a1",
+        505,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 502, "idle": 516}));
+
+    // 2. 切到窗口 B 拉取只读 view，零业务写。
+    let _view_b = queue_r2_wait_window_view(&f, &sid, &identity_b).await;
+    assert_eq!(f.service.prompt_posts(), 1, "切到 B 不得产生额外发送");
+
+    // 3. 切回窗口 A 发新消息。
+    let view_a2 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (s2_st, s2_tx) = post_at_view(
+        &f,
+        &view_a2,
+        send_body(&sid, &token_a, "act_queue_r2_s4_a2", "切回A窗新消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s4] back_to_a status={s2_st} body={s2_tx} a1={} a2={} prompt_posts={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
+        f.service.prompt_posts(),
+    );
+
+    // 4. 在同一会话核对 rebind_outbox 预检失败（not_sent / precheck_failed）后不留下幽灵控制锁或阻塞队列。
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_st, p_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s4_pause",
+            "sessionId": sid,
+            "bindingToken": token_a,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_st, StatusCode::OK, "s4 pause: {p_tx}");
+    let view_p = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (q_st, q_tx) = post_at_view(
+        &f,
+        &view_p,
+        send_body(&sid, &token_a, "act_queue_r2_s4_queued", "待重绑项"),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK, "s4 enqueue: {q_tx}");
+    let outbox_before_rb = product_outbox(&f).await;
+    let queued_row_rev = outbox_before_rb["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["actionId"] == "act_queue_r2_s4_queued")
+                .and_then(|item| item["rowRevision"].as_str())
+        })
+        .expect("s4 queued rowRevision");
+    let cap_p = view_p["capabilityRevision"]
+        .as_str()
+        .expect("s4 pause capabilityRevision");
+    let (rb_st, rb_tx) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            json!({
+                "actionId": "act_queue_r2_s4_rebind",
+                "sessionId": sid,
+                "bindingToken": token_a,
+                "operation": {"kind": "rebind_outbox", "targetActionId": "act_queue_r2_s4_queued"}
+            })
+            .to_string(),
+            Some(cap_p),
+            None,
+            Some(queued_row_rev),
+        ),
+    )
+    .await;
+    let outbox_after_rb = product_outbox(&f).await;
+    eprintln!(
+        "[queue_r2_s4] rebind status={rb_st} body={rb_tx} diag={} outbox={outbox_after_rb}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_rebind"),
+    );
+
+    // 断言切回 A 的新消息必须 confirmed（不得卡在 queued 或 OC_ACTION_CONFLICT）。
+    assert_eq!(s2_st, StatusCode::OK, "s4 back_to_a HTTP: {s2_tx}");
+    assert_eq!(
+        json(&s2_tx)["state"], "confirmed",
+        "s4 back_to_a must confirm, not stall: {s2_tx}; a1={}; a2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
     );
 }
