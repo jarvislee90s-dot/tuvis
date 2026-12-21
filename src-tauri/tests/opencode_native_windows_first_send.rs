@@ -12398,7 +12398,7 @@ async fn winclose_task_7a_b_triggers_head_a_without_claiming_b_through_product_r
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{b_text}");
-    assert_eq!(json(&b_text)["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(json(&b_text)["reasonCode"], "OC_LEGACY_DISABLED");
     assert!(injector.calls.lock().unwrap().is_empty());
     assert!(injector.keys.lock().unwrap().is_empty());
     store.with(|conn| {
@@ -12704,7 +12704,7 @@ async fn winclose_task_7a_missing_original_target_rejects_without_writes() {
         .send("no original target", Some("act_7a_no_target"), false)
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
     f.assert_no_effects();
     f.store.with(|conn| {
         for table in [
@@ -12768,6 +12768,13 @@ async fn winclose_task_7a_named_same_sid_routes_to_the_selected_tool() {
     for (agent, pid) in [("claude", 28), ("opencode", 27)] {
         let f = Task7aFixture::with_agents(vec![AgentType::OpenCode, AgentType::Claude]);
         let (status, body) = f.typed_send(Some(agent), "selected", false).await;
+        if agent == "opencode" {
+            // D23 NativeOnly：OpenCode 旧通道停用且零写；Claude 仍按所选工具路由。
+            assert_eq!(status, StatusCode::CONFLICT, "{agent}: {body}");
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+            f.assert_no_effects();
+            continue;
+        }
         assert_eq!(status, StatusCode::OK, "{agent}: {body}");
         assert!(
             matches!(body["status"].as_str(), Some("delivered" | "submitted")),
@@ -12914,34 +12921,10 @@ async fn winclose_task_7a_opencode_without_id_dispatches_without_arbitration() {
     let _serial = fixture_serial_guard().await;
     let f = Task7aFixture::new(AgentType::OpenCode);
     let (status, body) = f.send("no id message", None, false).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        matches!(body["status"].as_str(), Some("delivered" | "submitted")),
-        "{body}"
-    );
-    assert_eq!(
-        *f.injector.calls.lock().unwrap(),
-        vec![(27, "no id message".to_string())]
-    );
-    f.store.with(|conn| {
-        let (source, action): (String, Option<String>) = conn
-            .query_row(
-                "SELECT identity_source, action_id FROM inject_queue WHERE session_id=?1",
-                ["ses-task7a-extra"],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(source, "no_id");
-        assert_eq!(action, None);
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM opencode_action_arbitration",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
-    });
+    // D23 NativeOnly：OpenCode 旧终端注入通道已停用，必须 409 OC_LEGACY_DISABLED 且零写。
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+    f.assert_no_effects();
 }
 
 #[tokio::test]
@@ -13081,7 +13064,7 @@ async fn winclose_task_7a_restart_frozen_head_never_replays_or_blocks_later_acti
     });
     let (status, trigger) = f.send("trigger C", Some("act_7a_trigger"), false).await;
     assert_eq!(status, StatusCode::CONFLICT, "{trigger}");
-    assert_eq!(trigger["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(trigger["reasonCode"], "OC_LEGACY_DISABLED");
     assert!(f.injector.calls.lock().unwrap().is_empty());
     assert!(f.injector.keys.lock().unwrap().is_empty());
     f.store.with(|conn| {
