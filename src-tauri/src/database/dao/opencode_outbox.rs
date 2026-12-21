@@ -671,6 +671,8 @@ pub(crate) fn bind_started_turn_for_row_conn(
     conn.execute(
         "UPDATE opencode_outbox SET \
             turn_terminal_evidence = CASE \
+                WHEN turn_terminal_evidence = 'interrupted' THEN 'interrupted' \
+                WHEN started_turn_id IS NULL THEN ?8 \
                 WHEN turn_terminal_evidence IS NULL OR turn_terminal_evidence IN ('active', 'no_previous_proven') \
                     THEN COALESCE(?8, turn_terminal_evidence) \
                 ELSE turn_terminal_evidence \
@@ -747,7 +749,7 @@ pub(crate) fn record_turn_terminal_for_row_conn(
 /// F5（A09）：队列首行在入队时观察到原回合正在执行（previous_turn_id 已记录，
 /// started_turn_id 为空），当观察到该原回合自然结束或中断时，更新本行的
 /// turn_terminal_evidence；绝不把不同回合号的事件归给它。
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_previous_turn_terminal_for_queued_row_conn(
     conn: &Connection,
     action_id: &str,

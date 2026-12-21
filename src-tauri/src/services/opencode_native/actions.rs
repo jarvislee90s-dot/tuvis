@@ -11429,17 +11429,179 @@ fn snapshot_pending_clear(snapshot: &DispatchSnapshot) -> bool {
         && snapshot.permissions_trusted
 }
 
-/// F5（A09）：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
-/// 仅看到用户消息记录（等价于 `confirmed`）绝不推导 `natural_end`。
+fn record_role(item: &Value) -> Option<&str> {
+    item.get("type")
+        .or_else(|| item.get("role"))
+        .or_else(|| item.pointer("/info/role"))
+        .and_then(Value::as_str)
+}
+
+fn explicit_parent_link(item: &Value) -> Option<&str> {
+    item.get("parentID")
+        .or_else(|| item.get("parent_id"))
+        .or_else(|| item.get("replyTo"))
+        .or_else(|| item.pointer("/info/parentID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn explicit_turn_link(item: &Value) -> Option<&str> {
+    item.get("turnID")
+        .or_else(|| item.get("turn_id"))
+        .or_else(|| item.pointer("/info/turnID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_record_interrupted(item: &Value) -> bool {
+    item.get("interrupted").and_then(Value::as_bool) == Some(true)
+        || item.pointer("/info/interrupted").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            item.get("finish")
+                .or_else(|| item.pointer("/info/finish"))
+                .and_then(Value::as_str),
+            Some("abort" | "aborted" | "interrupted")
+        )
+        || item
+            .pointer("/error/name")
+            .or_else(|| item.pointer("/info/error/name"))
+            .and_then(Value::as_str)
+            == Some("MessageAbortedError")
+        || (record_role(item) == Some("idle")
+            && matches!(
+                item.get("outcome")
+                    .or_else(|| item.pointer("/info/outcome"))
+                    .and_then(Value::as_str),
+                Some("interrupted" | "aborted" | "failed" | "error")
+            ))
+}
+
+fn assistant_completed(item: &Value) -> bool {
+    item.pointer("/time/completed")
+        .or_else(|| item.pointer("/info/time/completed"))
+        .and_then(Value::as_i64)
+        .is_some()
+        || matches!(
+            item.get("finish")
+                .or_else(|| item.pointer("/info/finish"))
+                .and_then(Value::as_str),
+            Some("stop" | "end_turn")
+        )
+}
+
+fn evaluate_segment_terminal(
+    segment: &[Value],
+    session_turn: &SessionTurnObservation,
+    min_idle_created: Option<i64>,
+) -> Option<&'static str> {
+    // 任一记录显式携带中断/失败证据，绝不可被助手 completed 误判为 natural_end。
+    if segment.iter().any(is_record_interrupted) {
+        return Some("interrupted");
+    }
+    let mut last_completed_assistant_idx: Option<usize> = None;
+    let mut last_succeeded_idle_idx: Option<usize> = None;
+    for (idx, item) in segment.iter().enumerate() {
+        match record_role(item) {
+            Some("assistant") => {
+                // 段内助手若显式指向其它消息/回合，视为多归属歧义，保持 Unknown。
+                if explicit_parent_link(item).is_some() || explicit_turn_link(item).is_some() {
+                    return None;
+                }
+                if assistant_completed(item) {
+                    last_completed_assistant_idx = Some(idx);
+                }
+            }
+            Some("idle") => {
+                let outcome = item
+                    .get("outcome")
+                    .or_else(|| item.pointer("/info/outcome"))
+                    .and_then(Value::as_str);
+                if outcome == Some("succeeded") {
+                    if let Some(min_ts) = min_idle_created {
+                        let created = item
+                            .pointer("/time/created")
+                            .or_else(|| item.pointer("/info/time/created"))
+                            .and_then(Value::as_i64);
+                        if created.is_some_and(|ts| ts < min_ts) {
+                            return None;
+                        }
+                    }
+                    last_succeeded_idle_idx = Some(idx);
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(ast_idx), Some(idle_idx)) =
+        (last_completed_assistant_idx, last_succeeded_idle_idx)
+    {
+        if idle_idx > ast_idx {
+            return if matches!(session_turn, SessionTurnObservation::Idle { .. }) {
+                Some("natural_end")
+            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+                Some("active")
+            } else {
+                None
+            };
+        }
+    }
+    if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+        Some("active")
+    } else {
+        None
+    }
+}
+
+/// G2（A09）：针对 busy 入队时记录了 `previous_turn_id = "busy:<ts>"`、且尚未绑定
+/// `started_turn_id` 的队首行，仅在同目标/代次、消息序列完整、且当前 `session_turn`
+/// 为同一 `<ts>` 对应的 `Idle` 时，核对最后一条正式用户消息之后的完整回合段。
+fn previous_turn_terminal_from_records(
+    records: &[Value],
+    messages_complete: bool,
+    expected_previous_turn_id: &str,
+    session_turn: &SessionTurnObservation,
+) -> Option<&'static str> {
+    if !messages_complete {
+        return None;
+    }
+    let expected_busy = expected_previous_turn_id
+        .strip_prefix("busy:")
+        .and_then(|s| s.parse::<i64>().ok())?;
+    let current_busy = match session_turn {
+        SessionTurnObservation::Idle {
+            busy: Some(busy_ts),
+            ..
+        } => *busy_ts,
+        _ => return None,
+    };
+    if current_busy != expected_busy {
+        return None;
+    }
+    let last_user_idx = records
+        .iter()
+        .rposition(|item| record_role(item) == Some("user"))?;
+    let segment = &records[last_user_idx + 1..];
+    evaluate_segment_terminal(segment, session_turn, Some(expected_busy))
+}
+
+/// F5（A09）+ G2：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
+/// 仅看到用户消息记录（等价于 `confirmed`）或单独看到 `idle:succeeded` 绝不推导 `natural_end`。
+/// 缺少显式 parentID/turnID 时，仅在 `messages_complete == true` 且段内无歧义时按顺序归属。
 fn turn_evidence_for_record(
     records: &[Value],
     native_id: &str,
     session_turn: &SessionTurnObservation,
+    messages_complete: bool,
 ) -> Option<(String, Option<&'static str>)> {
-    let user_record = records.iter().find(|item| {
-        item.get("id").and_then(Value::as_str) == Some(native_id)
-            || item.pointer("/info/id").and_then(Value::as_str) == Some(native_id)
-    })?;
+    let mut matching_user_indices = records.iter().enumerate().filter_map(|(idx, item)| {
+        let is_match = item.get("id").and_then(Value::as_str) == Some(native_id)
+            || item.pointer("/info/id").and_then(Value::as_str) == Some(native_id);
+        is_match.then_some(idx)
+    });
+    let user_idx = matching_user_indices.next()?;
+    let user_record = &records[user_idx];
     let started_turn_id = user_record
         .get("turn_id")
         .or_else(|| user_record.get("turnId"))
@@ -11449,70 +11611,52 @@ fn turn_evidence_for_record(
         .filter(|s| !s.is_empty())
         .unwrap_or(native_id)
         .to_owned();
+    // 同一 native_id 出现多次属于多归属歧义，保持 Unknown。
+    if matching_user_indices.next().is_some() {
+        return Some((started_turn_id, None));
+    }
     let linked_replies: Vec<&Value> = records
         .iter()
         .filter(|item| {
-            let role = item
-                .get("type")
-                .or_else(|| item.get("role"))
-                .or_else(|| item.pointer("/info/role"))
-                .and_then(Value::as_str);
-            if role != Some("assistant") {
+            if record_role(item) != Some("assistant") {
                 return false;
             }
-            let parent = item
-                .get("parentID")
-                .or_else(|| item.get("parent_id"))
-                .or_else(|| item.get("replyTo"))
-                .or_else(|| item.pointer("/info/parentID"))
-                .and_then(Value::as_str);
-            let turn = item
-                .get("turnID")
-                .or_else(|| item.get("turn_id"))
-                .or_else(|| item.pointer("/info/turnID"))
-                .and_then(Value::as_str);
+            let parent = explicit_parent_link(item);
+            let turn = explicit_turn_link(item);
             parent == Some(native_id) || turn == Some(started_turn_id.as_str())
         })
         .collect();
-    let is_interrupted = |reply: &Value| {
-        reply.get("interrupted").and_then(Value::as_bool) == Some(true)
-            || reply.pointer("/info/interrupted").and_then(Value::as_bool) == Some(true)
-            || matches!(
-                reply
-                    .get("finish")
-                    .or_else(|| reply.pointer("/info/finish"))
-                    .and_then(Value::as_str),
-                Some("abort" | "aborted" | "interrupted")
-            )
-            || reply
-                .pointer("/error/name")
-                .or_else(|| reply.pointer("/info/error/name"))
-                .and_then(Value::as_str)
-                == Some("MessageAbortedError")
-    };
-    let terminal = if linked_replies.iter().any(|reply| is_interrupted(reply)) {
-        Some("interrupted")
-    } else if let Some(reply) = linked_replies.last().copied() {
-        let completed = reply
-            .pointer("/time/completed")
-            .or_else(|| reply.pointer("/info/time/completed"))
-            .and_then(Value::as_i64)
-            .is_some()
-            || matches!(
-                reply
-                    .get("finish")
-                    .or_else(|| reply.pointer("/info/finish"))
-                    .and_then(Value::as_str),
-                Some("stop" | "end_turn")
-            );
-        if completed && matches!(session_turn, SessionTurnObservation::Idle { .. }) {
-            Some("natural_end")
+    if !linked_replies.is_empty() {
+        let terminal = if linked_replies.iter().any(|reply| is_record_interrupted(reply)) {
+            Some("interrupted")
+        } else if let Some(reply) = linked_replies.last().copied() {
+            if assistant_completed(reply)
+                && matches!(session_turn, SessionTurnObservation::Idle { .. })
+            {
+                Some("natural_end")
+            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+                Some("active")
+            } else {
+                None
+            }
         } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
             Some("active")
         } else {
             None
-        }
-    } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+        };
+        return Some((started_turn_id, terminal));
+    }
+    if messages_complete {
+        let rest = &records[user_idx + 1..];
+        let seg_len = rest
+            .iter()
+            .position(|item| record_role(item) == Some("user"))
+            .unwrap_or(rest.len());
+        let segment = &rest[..seg_len];
+        let terminal = evaluate_segment_terminal(segment, session_turn, None);
+        return Some((started_turn_id, terminal));
+    }
+    let terminal = if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
         Some("active")
     } else {
         None
@@ -11521,7 +11665,7 @@ fn turn_evidence_for_record(
 }
 
 impl NativeHub {
-    /// F5（A09）：基于已核实的同目标会话快照，将观察到的起跑回合关联与终态证据持久化。
+    /// F5（A09）+ G2：基于已核实的同目标会话快照，将观察到的起跑回合关联与终态证据持久化。
     fn record_outbox_turn_evidence(
         &self,
         head_action_id: &str,
@@ -11533,15 +11677,18 @@ impl NativeHub {
         use crate::database::dao::opencode_outbox as queue;
         use rusqlite::OptionalExtension;
         self.store().with(|conn| {
-            let current_seq: Option<i64> = conn
+            let current_meta: Option<(i64, Option<String>, Option<String>, Option<String>)> = conn
                 .query_row(
-                    "SELECT seq FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",
+                    "SELECT seq, previous_turn_id, started_turn_id, turn_terminal_evidence \
+                     FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",
                     rusqlite::params![head_action_id, head_row.session_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(store_error)?;
-            let Some(current_seq) = current_seq else {
+            let Some((current_seq, own_prev_turn_id, own_started_turn_id, own_terminal)) =
+                current_meta
+            else {
                 return Ok(());
             };
             let prev: Option<(String, String, String, String, i64, i64)> = if let Some(scope) = scope {
@@ -11608,9 +11755,12 @@ impl NativeHub {
             };
             if let Some((prev_id, prev_sid, prev_dir, prev_svc, prev_pid, prev_started)) = prev {
                 let native_id = client_message_id_of(&prev_id);
-                if let Some((started_turn_id, terminal)) =
-                    turn_evidence_for_record(&snapshot.records, &native_id, session_turn)
-                {
+                if let Some((started_turn_id, terminal)) = turn_evidence_for_record(
+                    &snapshot.records,
+                    &native_id,
+                    session_turn,
+                    snapshot.complete,
+                ) {
                     queue::bind_started_turn_for_row_conn(
                         conn,
                         &prev_id,
@@ -11638,11 +11788,174 @@ impl NativeHub {
                         .map_err(store_error)?;
                     }
                 }
+            } else if own_started_turn_id.is_none()
+                && matches!(own_terminal.as_deref(), None | Some("active"))
+            {
+                if let Some(expected_prev_turn_id) = own_prev_turn_id.as_deref() {
+                    if let Some(term @ ("natural_end" | "interrupted")) =
+                        previous_turn_terminal_from_records(
+                            &snapshot.records,
+                            snapshot.complete,
+                            expected_prev_turn_id,
+                            session_turn,
+                        )
+                    {
+                        queue::record_previous_turn_terminal_for_queued_row_conn(
+                            conn,
+                            head_action_id,
+                            &head_row.session_id,
+                            &head_row.directory,
+                            &head_row.service_id,
+                            head_row.runtime_pid,
+                            head_row.runtime_started_at_ms,
+                            expected_prev_turn_id,
+                            term,
+                        )
+                        .map_err(store_error)?;
+                    }
+                }
             }
-            // 无前序队列行时绝不仅凭 time.idle >= time.busy 推导 natural_end；
-            // 缺少与上一回合匹配的助手终态证据时保持 Unknown，交由用户显式动作处理。
+            // 无前序队列行且缺少与原回合匹配的完整终态证据时保持 active/Unknown。
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod turn_evidence_g2_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn user_rec(id: &str) -> Value {
+        json!({ "id": id, "type": "user", "text": "hi" })
+    }
+
+    fn ast_completed(id: &str, created: i64) -> Value {
+        json!({
+            "id": id,
+            "type": "assistant",
+            "time": { "created": created, "completed": created + 10 },
+            "finish": "stop"
+        })
+    }
+
+    fn idle_rec(id: &str, created: i64, outcome: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "idle",
+            "time": { "created": created },
+            "outcome": outcome
+        })
+    }
+
+    #[test]
+    fn no_parent_id_requires_complete_messages_and_assistant_before_idle_succeeded() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        let recs = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        // 完整序列 + 助手完成 + 独立 idle:succeeded -> natural_end
+        assert_eq!(
+            turn_evidence_for_record(&recs, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+        // 缺页 -> None
+        assert_eq!(
+            turn_evidence_for_record(&recs, "u1", &idle_turn, false),
+            Some(("u1".to_owned(), None))
+        );
+        // 仅 idle:succeeded 无助手完成 -> None
+        let idle_only = vec![user_rec("u1"), idle_rec("i1", 316, "succeeded")];
+        assert_eq!(
+            turn_evidence_for_record(&idle_only, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+        // 助手 completed 但 idle:failed -> interrupted
+        let failed = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+        // 段内助手带显式 parentID 指向其它回合 -> 歧义返回 None
+        let other_link = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_other",
+                "type": "assistant",
+                "parentID": "u_other",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&other_link, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+        // 重复 user native_id -> 多归属歧义返回 None
+        let dup_user = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "succeeded"),
+            user_rec("u1"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&dup_user, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn previous_turn_terminal_rejects_mismatched_busy_ts_and_incomplete_pages() {
+        let recs = vec![
+            user_rec("origin"),
+            ast_completed("a0", 305),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        let idle_300 = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:300", &idle_300),
+            Some("natural_end")
+        );
+        // 缺页 -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, false, "busy:300", &idle_300),
+            None
+        );
+        // 回合号不匹配 -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:999", &idle_300),
+            None
+        );
+        // 仍忙 -> None
+        let busy_300 = SessionTurnObservation::Busy {
+            turn_id: "busy:300".to_owned(),
+            busy: 300,
+        };
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:300", &busy_300),
+            None
+        );
+        // 旧 idle 时间戳早于 busy_ts -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:400", &SessionTurnObservation::Idle {
+                busy: Some(400),
+                idle: Some(420),
+            }),
+            None
+        );
     }
 }
 
