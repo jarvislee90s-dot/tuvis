@@ -5906,11 +5906,41 @@ impl NativeHub {
                         // 有窗口 CAS 时精确版本与 pin 三元组全等；重绑的源行确已
                         // 变成带碑文的墓碑且载荷已清。任一不符 → Err 整体回滚。
                         if enqueued {
-                            // F5（A09）：入队事务内持久化真实前序回合证据。
-                            // 若已有更早的非撤回队列行，保持 turn_terminal_evidence=NULL 等前序行终态；
-                            // 若无更早队列行，按真实观察记录 active / no_previous_proven / None(Unknown)。
-                            let has_prior_row: bool = tx
-                                .query_row(
+                            // F5（A09）+ G1：入队事务内持久化真实前序回合证据。
+                            // 仅将同作用域内仍处于待派发/在途/未决态（queued/dispatching/unconfirmed/acknowledged）
+                            // 的前序队列行视为须等待的本地积压屏障；历史上已 confirmed / 终结的旧行不再锁住新动作。
+                            let enqueue_scope: Option<String> = if scoped {
+                                queue::windows_action_scope(&tx, &command.action_id)
+                                    .map_err(store_error)?
+                                    .map(|(scope, _)| scope)
+                            } else {
+                                None
+                            };
+                            let has_prior_row: bool = if let Some(scope) = enqueue_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_prev
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_windows_queue_actions x_prev
+                                          ON x_prev.action_id = o_prev.action_id AND x_prev.scope = ?3
+                                        JOIN opencode_native_actions a_cur ON a_cur.action_id = ?1
+                                        WHERE o_prev.action_id <> ?1
+                                          AND o_prev.session_id = a_cur.session_id
+                                          AND a_prev.directory = a_cur.directory
+                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
+                                          AND a_prev.reason_code IS NOT ?2
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        queue::OUTBOX_RETRACTED,
+                                        scope,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(store_error)?
+                            } else {
+                                tx.query_row(
                                     "SELECT EXISTS(
                                         SELECT 1 FROM opencode_outbox o_prev
                                         JOIN opencode_native_actions a_prev
@@ -5919,13 +5949,15 @@ impl NativeHub {
                                         WHERE o_prev.action_id <> ?1
                                           AND o_prev.session_id = a_cur.session_id
                                           AND a_prev.directory = a_cur.directory
-                                          AND a_prev.state <> 'not_sent'
+                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
                                           AND a_prev.reason_code IS NOT ?2
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
                                     )",
                                     rusqlite::params![command.action_id, queue::OUTBOX_RETRACTED],
                                     |r| r.get(0),
                                 )
-                                .map_err(store_error)?;
+                                .map_err(store_error)?
+                            };
                             let (previous_turn_id, turn_terminal_evidence) = match &enqueue_turn {
                                 SessionTurnObservation::Busy { turn_id, .. } => (
                                     Some(turn_id.clone()),
@@ -7130,37 +7162,114 @@ impl NativeHub {
                         );
                         let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst)
                             && self.outbox_runtime().epoch.load(Ordering::SeqCst) == delivery_epoch;
-                        // F5（A09 / D24）：本地队列接力项（后台 worker 派发 / 已有前序行）必须严格通过
-                        // `auto_dispatchable`；未暂停的新直接 `Send(Queue)` 且无前序本地队列行时，
-                        // 按 D24 交原生队列受理 1 次（仍受 paused/claim_open/pending_clear 约束）。
+                        // F5（A09 / D24）+ G1：本地队列接力项（后台 worker 派发 / 已有须保序积压行）
+                        // 必须严格通过 `auto_dispatchable`；未暂停的全新用户主动 `Send` 在同作用域无
+                        // 待派发/在途/未决本地积压、且同目标无其他设备已认领或未决动作屏障时，按 D24
+                        // 直发/交原生队列受理 1 次（仍受 paused/claim_open/pending_clear 约束）。
                         let direct_native_queue = current.state == ActionState::NotSent
                             && matches!(command.operation, NativeOperation::Send(_))
                             && !paused_now
                             && claim_open
                             && live_pending_clear;
                         let has_prior_row: bool = if direct_native_queue {
-                            tx.query_row(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM opencode_outbox o_cur
-                                    JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
-                                    JOIN opencode_native_actions a_prev
-                                      ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
-                                    WHERE o_cur.action_id = ?1
-                                      AND o_cur.session_id = ?2
-                                      AND o_prev.session_id = ?2
-                                      AND a_prev.directory = ?3
-                                      AND a_prev.state <> 'not_sent'
-                                      AND a_prev.reason_code IS NOT ?4
-                                )",
-                                rusqlite::params![
-                                    command.action_id,
-                                    command.session_id,
-                                    snapshot.target.directory.to_string_lossy(),
-                                    queue::OUTBOX_RETRACTED,
-                                ],
-                                |r| r.get(0),
-                            )
-                            .map_err(claim_store_error)?
+                            let dir = snapshot.target.directory.to_string_lossy();
+                            let has_outbox_barrier: bool = if let Some(scope) = outbox_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_cur
+                                        JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_windows_queue_actions x_prev
+                                          ON x_prev.action_id = o_prev.action_id AND x_prev.scope = ?5
+                                        WHERE o_cur.action_id = ?1
+                                          AND o_cur.session_id = ?2
+                                          AND o_prev.session_id = ?2
+                                          AND a_prev.directory = ?3
+                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
+                                          AND a_prev.reason_code IS NOT ?4
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        queue::OUTBOX_RETRACTED,
+                                        scope,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_cur
+                                        JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        WHERE o_cur.action_id = ?1
+                                          AND o_cur.session_id = ?2
+                                          AND o_prev.session_id = ?2
+                                          AND a_prev.directory = ?3
+                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
+                                          AND a_prev.reason_code IS NOT ?4
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        queue::OUTBOX_RETRACTED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            };
+                            let has_other_device_barrier: bool = if has_outbox_barrier {
+                                true
+                            } else if let Some(scope) = outbox_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        JOIN opencode_windows_queue_actions x_other
+                                          ON x_other.action_id = a_other.action_id AND x_other.scope = ?5
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND a_other.device_id <> ?4
+                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        actor.device_id,
+                                        scope,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND a_other.device_id <> ?4
+                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a_other.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        actor.device_id,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            };
+                            has_outbox_barrier || has_other_device_barrier
                         } else {
                             true
                         };

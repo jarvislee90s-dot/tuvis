@@ -15294,6 +15294,7 @@ async fn queue_r2_s2_stop_continue_answer_then_send() {
     assert_eq!(ans_status, StatusCode::OK, "s2 answer HTTP: {ans_text}");
     assert_eq!(json(&ans_text)["state"], "confirmed", "s2 answer must confirm: {ans_text}");
     f.service.state.form_mode.store(false, Ordering::SeqCst);
+    *f.service.state.pending_owner.lock().unwrap() = None;
 
     // 回答后无 parentID 自然结束，再发新消息 2。
     queue_r2_append_terminal(
