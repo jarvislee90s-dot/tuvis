@@ -1037,7 +1037,20 @@ export default function OpenCodeNativeQueue({
                     ? "needsRebind"
                     : item.reasonCode === "OC_ATTACHMENT_REFUSED"
                       ? "attachmentUnavailable"
-                      : "waitingConnection"
+                      : item.reasonCode === "OC_ACTION_CONFLICT"
+                        ? "waitingPreviousTurn"
+                        : item.reasonCode === "OC_GENERATION_MISMATCH"
+                          ? "generationMismatch"
+                          : item.reasonCode === "OC_ROUTE_WINDOW_MISMATCH"
+                            ? "routeWindowMismatch"
+                            : item.reasonCode === "previous_turn_unconfirmed" ||
+                                item.reasonCode === "turn_end_unconfirmed" ||
+                                item.reasonCode === "waiting_previous_turn_end"
+                              ? "waitingTurnEnd"
+                              : item.reasonCode === "paused" ||
+                                  item.reasonCode === "outbox_paused"
+                                ? "pausedInline"
+                                : "waitingConnection"
                 )}
               </p>
             )}

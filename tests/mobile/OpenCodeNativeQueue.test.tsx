@@ -1397,3 +1397,94 @@ it("确认弹窗打开期间发生原行/修订更新：取消插队且零中断
   });
   expect(bodies).toHaveLength(0);
 });
+
+it("G4/S4：rebind_outbox 预检失败（not_sent / precheck_failed）释放控制锁且保留原队列行", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        return Response.json({
+          actionId: body.actionId,
+          state: "not_sent",
+          reasonCode: "precheck_failed",
+        });
+      }
+      return Response.json({
+        sessionId: "s",
+        revision: 4,
+        paused: false,
+        items: [
+          {
+            actionId: "orig-row",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "原待发消息",
+            attachmentCount: 0,
+            rowRevision: "row-rev-orig",
+          },
+        ],
+      });
+    })
+  );
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      capabilityRevision="cap-rev-1"
+      operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+    />
+  );
+  const rebindBtn = await screen.findByTestId("outbox-rebind-orig-row");
+  fireEvent.click(rebindBtn);
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  await waitFor(() => expect(screen.queryByTestId("outbox-unknown")).toBeNull());
+  expect(screen.getByTestId("outbox-local-orig-row")).toBeInTheDocument();
+  expect(screen.getByTestId("outbox-rebind-orig-row")).not.toBeDisabled();
+});
+
+it.each([
+  {
+    code: "OC_ACTION_CONFLICT",
+    expectedKey: "mobile.openCodeNative.outbox.waitingPreviousTurn",
+  },
+  {
+    code: "OC_GENERATION_MISMATCH",
+    expectedKey: "mobile.openCodeNative.outbox.generationMismatch",
+  },
+  {
+    code: "OC_ROUTE_WINDOW_MISMATCH",
+    expectedKey: "mobile.openCodeNative.outbox.routeWindowMismatch",
+  },
+  {
+    code: "waiting_previous_turn_end",
+    expectedKey: "mobile.openCodeNative.outbox.waitingTurnEnd",
+  },
+  {
+    code: "paused",
+    expectedKey: "mobile.openCodeNative.outbox.pausedInline",
+  },
+  {
+    code: "OC_TRANSPORT_FAILED",
+    expectedKey: "mobile.openCodeNative.outbox.waitingConnection",
+  },
+])("G5：队列原因码 $code 显示对应语义文案，不误报等待连接", async ({ code, expectedKey }) => {
+  await renderQueueSnapshot([
+    {
+      actionId: `row-${code}`,
+      owner: "tuvis",
+      state: "queued",
+      reasonCode: code,
+      textSummary: "待发消息",
+      attachmentCount: 0,
+    },
+  ]);
+  expect(screen.getByText(i18n.t(expectedKey))).toBeInTheDocument();
+  if (expectedKey !== "mobile.openCodeNative.outbox.waitingConnection") {
+    expect(
+      screen.queryByText(i18n.t("mobile.openCodeNative.outbox.waitingConnection"))
+    ).toBeNull();
+  }
+});
