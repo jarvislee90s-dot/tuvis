@@ -746,12 +746,14 @@ pub enum NativeOperation {
     SetOutboxPaused(OutboxPausePayload),
     RetractOutbox(OutboxRetractPayload),
     RebindOutbox(OutboxRetractPayload),
-    /// 插队派发**既有队列行**：载荷只有 `targetActionId`（复用
-    /// [`OutboxRetractPayload`] 的 `deny_unknown_fields`——带 `text`/`content` 等正文
-    /// 副本一律反序列化失败 = 400）。派发的是原行冻结的正文与 `clientMessageId`，
-    /// 唯一允许的改动是投递方式 queue → steer（OpenCode 原生 steer 自带打断当前回合，
-    /// 不需要先调 stop_session）。不经本地 FIFO，也不新增第二个写入口。
-    PrioritizeOutbox(OutboxRetractPayload),
+    /// 插队或空闲立即发送**既有队列行**：载荷只有 `targetActionId` 与可选的
+    /// `expectedState`（`deny_unknown_fields`——带 `text`/`content` 等正文副本一律
+    /// 反序列化失败 = 400）。派发的是原行冻结的正文与 `clientMessageId`。
+    /// - `expectedState = Some(Idle)`：空闲立即发送，走普通 `DeliveryKind::Queue`，
+    ///   不打断、不 steer；若目标已变忙则拒绝（`OC_SESSION_BUSY`）。
+    /// - `expectedState = Some(Busy) | None`：运行中插队，投递方式 queue → steer
+    ///   （OpenCode 原生 steer 自带打断当前回合，不需要先调 stop_session）。
+    PrioritizeOutbox(OutboxPrioritizePayload),
     StopSession(StopSessionPayload),
     SetAgent(SetAgentPayload),
 }
@@ -805,6 +807,23 @@ pub struct OutboxPausePayload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OutboxRetractPayload {
     pub target_action_id: String,
+}
+
+/// 队列行立即派发的预期会话状态（分流空闲直接发送与运行中插队）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxPrioritizeState {
+    Idle,
+    Busy,
+}
+
+/// `prioritize_outbox` 载荷：不含正文副本，可选 `expectedState` 冻结用户看到的动作意图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutboxPrioritizePayload {
+    pub target_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<OutboxPrioritizeState>,
 }
 
 /// `send` 载荷。

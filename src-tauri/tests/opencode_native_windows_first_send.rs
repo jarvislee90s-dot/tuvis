@@ -13615,56 +13615,421 @@ async fn per_op_object_revision_rejects_stop_retract_promote_when_object_revisio
     assert_eq!(f.service.prompt_posts(), 0);
 }
 
+fn prioritize_outbox_body_with_state(
+    session_id: &str,
+    binding: &str,
+    action_id: &str,
+    target_action_id: &str,
+    expected_state: &str,
+) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": {
+            "kind": "prioritize_outbox",
+            "targetActionId": target_action_id,
+            "expectedState": expected_state,
+        }
+    })
+    .to_string()
+}
+
+async fn wait_view_runtime_state(
+    f: &FirstSendFixture,
+    sid: &str,
+    expected_prefix: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = wait_view(&f.app, &f.home, &f.sources, sid).await;
+        if view["runtimeState"]
+            .as_str()
+            .is_some_and(|s| s == expected_prefix || s.starts_with(&format!("{expected_prefix}:")))
+        {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for runtimeState={expected_prefix}, last={view}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_outbox_row_revision(f: &FirstSendFixture, target_action_id: &str) -> String {
+    let snapshot = product_outbox(f).await;
+    snapshot["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["actionId"] == target_action_id)
+                .and_then(|item| item["rowRevision"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| panic!("missing rowRevision for {target_action_id}: {snapshot}"))
+}
+
 #[tokio::test]
 async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_changes() {
     let _serial = fixture_serial_guard().await;
-    let f = start_case(Case::RegisteredA).await;
-    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
-    assert_eq!(v_status, StatusCode::OK, "{view}");
-    let cap = view["capabilityRevision"]
-        .as_str()
-        .expect("capabilityRevision")
-        .to_owned();
+    // Part 1: 保留原“不存在的行”反例（row stale / turn stale 均 409 且零写）。
+    {
+        let f = start_case(Case::RegisteredA).await;
+        let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+        assert_eq!(v_status, StatusCode::OK, "{view}");
+        let cap = view["capabilityRevision"]
+            .as_str()
+            .expect("capabilityRevision")
+            .to_owned();
 
-    // (a) changed row revision
-    let (s_row, t_row) = call(
-        &f.app,
-        req_with_revisions(
-            COOKIE,
-            prioritize_outbox_body(
-                &f.session_id,
-                &f.binding_token,
-                "act_rev_prio_row_stale",
-                "act_missing_row",
+        // (a) changed row revision
+        let (s_row, t_row) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body(
+                    &f.session_id,
+                    &f.binding_token,
+                    "act_rev_prio_row_stale",
+                    "act_missing_row",
+                ),
+                Some(&cap),
+                view["objectRevision"].as_str(),
+                Some("row-v1-stale"),
             ),
-            Some(&cap),
-            view["objectRevision"].as_str(),
-            Some("row-v1-stale"),
-        ),
-    )
-    .await;
-    assert_eq!(s_row, StatusCode::CONFLICT, "{t_row}");
+        )
+        .await;
+        assert_eq!(s_row, StatusCode::CONFLICT, "{t_row}");
 
-    // (b) changed turn revision (same row header, wrong turn header)
-    let (s_turn, t_turn) = call(
-        &f.app,
-        req_with_revisions(
-            COOKIE,
-            prioritize_outbox_body(
-                &f.session_id,
-                &f.binding_token,
-                "act_rev_prio_turn_stale",
-                "act_missing_row",
+        // (b) changed turn revision (same row header, wrong turn header)
+        let (s_turn, t_turn) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body(
+                    &f.session_id,
+                    &f.binding_token,
+                    "act_rev_prio_turn_stale",
+                    "act_missing_row",
+                ),
+                Some(&cap),
+                Some("turn-v1-changed"),
+                Some("row-v1-stale"),
             ),
-            Some(&cap),
-            Some("turn-v1-changed"),
-            Some("row-v1-stale"),
-        ),
-    )
-    .await;
-    assert_eq!(s_turn, StatusCode::CONFLICT, "{t_turn}");
+        )
+        .await;
+        assert_eq!(s_turn, StatusCode::CONFLICT, "{t_turn}");
 
-    assert_eq!(f.service.prompt_posts(), 0);
+        assert_eq!(f.service.prompt_posts(), 0);
+    }
+
+    // Part 2: 经正常路径生成真实可操作待发项（先建立 route_version=1），验证空闲“立即发送”正例 + 仅行变化反例 + 空闲变忙拒绝。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let view_init = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (init_st, init_tx) = post_at_view(
+            &f,
+            &view_init,
+            send_body(&sid, &token, "act_g3_idle_seed", "建立路由的首条消息"),
+        )
+        .await;
+        assert_eq!(init_st, StatusCode::OK, "g3 idle seed: {init_tx}");
+        // 先暂停入队（产生真实 queued 行，且入队时为 busy 回合）。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 99}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_st, p_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_idle_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "g3 idle pause: {p_tx}");
+        let view_q = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (q_st, q_tx) = post_at_view(
+            &f,
+            &view_q,
+            send_body(&sid, &token, "act_g3_idle_target", "G3空闲立即发送"),
+        )
+        .await;
+        assert_eq!(q_st, StatusCode::OK, "g3 idle enqueue: {q_tx}");
+        assert_eq!(json(&q_tx)["state"], "queued", "{q_tx}");
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_st, r_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_idle_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_st, StatusCode::OK, "g3 idle resume: {r_tx}");
+        let row_rev = wait_outbox_row_revision(&f, "act_g3_idle_target").await;
+
+        // 空闲变忙反例：expectedState="idle" 但当前服务仍 busy -> 拒绝且零写出。
+        let view_busy = wait_view_runtime_state(&f, &sid, "running").await;
+        let cap_busy = view_busy["capabilityRevision"]
+            .as_str()
+            .expect("cap busy")
+            .to_owned();
+        let posts_before_idle = f.service.prompt_posts();
+        assert_eq!(posts_before_idle, 1, "only seed message should be sent so far");
+        let (b_st, b_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_when_busy",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_busy),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(b_st, StatusCode::CONFLICT, "expected idle when busy: {b_tx}");
+        assert_eq!(json(&b_tx)["reasonCode"], "OC_ACTION_CONFLICT", "{b_tx}");
+        assert_eq!(f.service.prompt_posts(), posts_before_idle, "busy rejection must be zero write");
+
+        // 切到空闲：追加 idle 终态记录并更新 session_activity，等待权威视图观测到 idle。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 120}));
+        f.service.state.messages.lock().unwrap().push(json!({
+            "id": "msg_g3_idle_end",
+            "type": "idle",
+            "time": { "created": 120 },
+            "outcome": "succeeded"
+        }));
+        let view_idle = wait_view_runtime_state(&f, &sid, "idle").await;
+        assert!(
+            view_idle["objectRevision"].is_null(),
+            "idle view must not emit busy objectRevision: {view_idle}"
+        );
+        let cap_idle = view_idle["capabilityRevision"]
+            .as_str()
+            .expect("cap idle")
+            .to_owned();
+        let (sr_st, sr_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_row_stale",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_idle),
+                None,
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        assert_eq!(sr_st, StatusCode::CONFLICT, "row stale: {sr_tx}");
+        assert_eq!(f.service.prompt_posts(), posts_before_idle);
+
+        // 空闲立即发送正例：无 objectRevision，仅传 capabilityRevision + outboxRowRevision -> 交付 1 次，delivery=queue，无打断！
+        let (ok_st, ok_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_ok",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_idle),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "idle send ok: {ok_tx}");
+        assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
+        assert!(
+            json(&ok_tx)["reasonCode"].is_null(),
+            "idle send must not stamp steered_interrupt: {ok_tx}"
+        );
+        assert_eq!(f.service.prompt_posts(), posts_before_idle + 1, "idle send must deliver once");
+        let last_body = f
+            .service
+            .prompt_bodies()
+            .into_iter()
+            .last()
+            .expect("prompt body");
+        assert_eq!(last_body["delivery"], json!("queue"), "{last_body}");
+        assert_eq!(
+            last_body["id"],
+            json!("msg_act_g3_idle_target"),
+            "{last_body}"
+        );
+    }
+
+    // Part 3: 经正常路径生成真实可操作待发项（先建立 route_version=1），验证运行中“插队”三修订独立校验正例 + 仅行/仅回合变化反例。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let view_init = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (init_st, init_tx) = post_at_view(
+            &f,
+            &view_init,
+            send_body(&sid, &token, "act_g3_busy_seed", "建立路由的首条消息"),
+        )
+        .await;
+        assert_eq!(init_st, StatusCode::OK, "g3 busy seed: {init_tx}");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_st, p_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_busy_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "g3 busy pause: {p_tx}");
+        let view_q = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (q_st, q_tx) = post_at_view(
+            &f,
+            &view_q,
+            send_body(&sid, &token, "act_g3_busy_target", "G3忙时插队"),
+        )
+        .await;
+        assert_eq!(q_st, StatusCode::OK, "g3 busy enqueue: {q_tx}");
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_st, r_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_busy_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_st, StatusCode::OK, "g3 busy resume: {r_tx}");
+        let row_rev = wait_outbox_row_revision(&f, "act_g3_busy_target").await;
+        let view_busy = wait_view_runtime_state(&f, &sid, "running").await;
+        let cap_busy = view_busy["capabilityRevision"]
+            .as_str()
+            .expect("cap busy")
+            .to_owned();
+        let turn_obj = view_busy["objectRevision"]
+            .as_str()
+            .expect("busy objectRevision")
+            .to_owned();
+
+        // 仅行变化反例（回合正确，行修订错）-> 409
+        let (r_bad, r_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_row_stale",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some(&turn_obj),
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        let posts_before_busy = f.service.prompt_posts();
+        assert_eq!(posts_before_busy, 1, "only seed message should be sent so far");
+        assert_eq!(r_bad, StatusCode::CONFLICT, "row stale: {r_tx}");
+
+        // 仅回合变化反例（行正确，回合修订错）-> 409
+        let (t_bad, t_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_turn_stale",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some("turn-v1-changed"),
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(t_bad, StatusCode::CONFLICT, "turn stale: {t_tx}");
+        assert_eq!(f.service.prompt_posts(), posts_before_busy);
+
+        // 忙时插队正例（三修订均正确）-> 交付 1 次，delivery=steer，reasonCode=steered_interrupt
+        let (ok_st, ok_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_ok",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some(&turn_obj),
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "busy prioritize ok: {ok_tx}");
+        assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
+        assert_eq!(
+            json(&ok_tx)["reasonCode"], "steered_interrupt",
+            "busy steer must stamp steered_interrupt: {ok_tx}"
+        );
+        assert_eq!(f.service.prompt_posts(), posts_before_busy + 1, "busy steer must deliver once");
+        let last_body = f
+            .service
+            .prompt_bodies()
+            .into_iter()
+            .last()
+            .expect("prompt body");
+        assert_eq!(last_body["delivery"], json!("steer"), "{last_body}");
+        assert_eq!(
+            last_body["id"],
+            json!("msg_act_g3_busy_target"),
+            "{last_body}"
+        );
+    }
 }
 
 #[tokio::test]

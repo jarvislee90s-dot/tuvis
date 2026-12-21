@@ -4834,6 +4834,10 @@
         "resume": "Resume delivery",
         "pausedInline": "Delivery paused: messages stay local",
         "prioritize": "Send now",
+        "prioritizeInterrupt": "Interrupt & send",
+        "prioritizeMissingRevision": "Missing current revision evidence; refresh and try again",
+        "prioritizePaused": "Delivery is paused: resume before sending now or interrupting",
+        "prioritizeStateUnknown": "Session state is unknown; cannot send now or interrupt yet",
         "confirmPrioritize": "Sending now hands this message to OpenCode immediately and interrupts the running turn. Continue?\n\n{{summary}}"
       },
       "confirmUnknown": "Confirm unknown outcome and unlock reselection",

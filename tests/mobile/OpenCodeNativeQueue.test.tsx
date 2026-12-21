@@ -1003,7 +1003,11 @@ it("插队（prioritize_outbox）透传冻结修订且请求头顺序一致", as
   fireEvent.click(await screen.findByTestId("outbox-prioritize-row-1"));
   await waitFor(() => expect(bodies).toHaveLength(1));
   expect(confirm).toHaveBeenCalledOnce();
-  expect(bodies[0].operation).toEqual({ kind: "prioritize_outbox", targetActionId: "row-1" });
+  expect(bodies[0].operation).toEqual({
+    kind: "prioritize_outbox",
+    targetActionId: "row-1",
+    expectedState: "busy",
+  });
   expect(capturedHeaders[0]).toEqual([
     ["content-type", "application/json"],
     ["x-opencode-capability-revision", "cap-rev-1"],
@@ -1092,9 +1096,182 @@ it.each([
       operationDecisions={{ prioritize_outbox: { compatibility: "supported", allowed: true } }}
     />
   );
-  fireEvent.click(await screen.findByTestId("outbox-prioritize-row-missing"));
+  const btn = await screen.findByTestId("outbox-prioritize-row-missing");
+  expect((btn as HTMLButtonElement).disabled).toBe(true);
+  expect(btn.getAttribute("title")).toBeTruthy();
+  fireEvent.click(btn);
   expect(confirm).not.toHaveBeenCalled();
   expect(bodies).toHaveLength(0);
+});
+
+it("空闲立即发送：无 objectRevision 仍可点击，不弹打断确认，仅发 capability 与 row 修订头", async () => {
+  const capturedHeaders: Array<Array<[string, string]>> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        const h = init.headers as Record<string, string>;
+        capturedHeaders.push(Object.entries(h));
+        return Response.json({ actionId: body.actionId, state: "settled" });
+      }
+      return Response.json({
+        sessionId: "s",
+        revision: 4,
+        paused: false,
+        items: [
+          {
+            actionId: "row-idle-1",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "空闲待发消息",
+            attachmentCount: 0,
+            rowRevision: "row-rev-idle-1",
+          },
+        ],
+      });
+    })
+  );
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      runtimeState="idle"
+      capabilityRevision="cap-rev-idle"
+      operationDecisions={{
+        send: { compatibility: "supported", allowed: true },
+        prioritize_outbox: { compatibility: "unsupported", allowed: false },
+      }}
+    />
+  );
+  const btn = await screen.findByTestId("outbox-prioritize-row-idle-1");
+  expect((btn as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(btn);
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(bodies[0].operation).toEqual({
+    kind: "prioritize_outbox",
+    targetActionId: "row-idle-1",
+    expectedState: "idle",
+  });
+  expect(capturedHeaders[0]).toEqual([
+    ["content-type", "application/json"],
+    ["x-opencode-capability-revision", "cap-rev-idle"],
+    ["x-opencode-outbox-row-revision", "row-rev-idle-1"],
+  ]);
+});
+
+it("空闲态（idle:succeeded）同样识别为空闲立即发送", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        bodies.push(body);
+        return Response.json({ actionId: body.actionId, state: "settled" });
+      }
+      return Response.json({
+        sessionId: "s",
+        revision: 4,
+        paused: false,
+        items: [
+          {
+            actionId: "row-idle-succ",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "idle:succeeded 消息",
+            attachmentCount: 0,
+            rowRevision: "row-rev-idle-succ",
+          },
+        ],
+      });
+    })
+  );
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      runtimeState="idle:succeeded"
+      capabilityRevision="cap-rev-idle"
+      operationDecisions={{ send: { compatibility: "supported", allowed: true } }}
+    />
+  );
+  const btn = await screen.findByTestId("outbox-prioritize-row-idle-succ");
+  expect((btn as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(btn);
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(bodies[0].operation).toEqual({
+    kind: "prioritize_outbox",
+    targetActionId: "row-idle-succ",
+    expectedState: "idle",
+  });
+});
+
+it("空闲态暂停或运行态未知时置灰并说明原因，不支持时隐藏", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        sessionId: "s",
+        revision: 4,
+        paused: true,
+        items: [
+          {
+            actionId: "row-paused",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "暂停中消息",
+            attachmentCount: 0,
+            rowRevision: "row-rev-p",
+          },
+        ],
+      })
+    )
+  );
+  const { rerender } = render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      runtimeState="idle"
+      capabilityRevision="cap-rev-1"
+      operationDecisions={{ send: { compatibility: "supported", allowed: true } }}
+    />
+  );
+  const pausedBtn = await screen.findByTestId("outbox-prioritize-row-paused");
+  expect((pausedBtn as HTMLButtonElement).disabled).toBe(true);
+  expect(pausedBtn.getAttribute("title")).toBeTruthy();
+
+  rerender(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      runtimeState="unknown"
+      capabilityRevision="cap-rev-1"
+      operationDecisions={{ send: { compatibility: "supported", allowed: true } }}
+    />
+  );
+  const unknownBtn = await screen.findByTestId("outbox-prioritize-row-paused");
+  expect((unknownBtn as HTMLButtonElement).disabled).toBe(true);
+  expect(unknownBtn.getAttribute("title")).toBeTruthy();
+
+  rerender(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      runtimeState="running"
+      capabilityRevision="cap-rev-1"
+      objectRevision="turn-obj-1"
+      operationDecisions={{
+        send: { compatibility: "supported", allowed: true },
+        prioritize_outbox: { compatibility: "unsupported", allowed: false },
+      }}
+    />
+  );
+  expect(screen.queryByTestId("outbox-prioritize-row-paused")).toBeNull();
 });
 
 it.each([

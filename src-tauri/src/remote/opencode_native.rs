@@ -337,18 +337,32 @@ fn enforce_action_revisions(
             }
         }
         Op::PrioritizeOutbox(payload) => {
+            use crate::services::opencode_native::types::OutboxPrioritizeState;
             let current =
                 lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
             if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
                 return stale("the outbox row revision changed");
             }
-            if (snapshot.turn_object_revision.is_some() || observed.object_revision.is_some())
-                && !same_revision(
-                    observed.object_revision.as_deref(),
-                    snapshot.turn_object_revision.as_deref(),
-                )
-            {
-                return stale("the busy turn revision changed");
+            match payload.expected_state {
+                Some(OutboxPrioritizeState::Idle) => {
+                    if snapshot.turn_object_revision.is_some() {
+                        return Err(native_error_response(&NativeError::new(
+                            crate::services::opencode_native::actions::action_codes::CONFLICT,
+                            "the session is no longer idle",
+                        )));
+                    }
+                    if observed.object_revision.is_some() {
+                        return stale("idle send must not carry a busy turn revision");
+                    }
+                }
+                Some(OutboxPrioritizeState::Busy) | None => {
+                    if !same_revision(
+                        observed.object_revision.as_deref(),
+                        snapshot.turn_object_revision.as_deref(),
+                    ) {
+                        return stale("the busy turn revision changed");
+                    }
+                }
             }
         }
         _ => {}
@@ -4357,7 +4371,14 @@ pub async fn native_action_execute(
             {
                 Some("attachment send has no recoverable Windows binding")
             }
-            Op::PrioritizeOutbox(source) | Op::RebindOutbox(source)
+            Op::PrioritizeOutbox(source)
+                if st
+                    .opencode_native
+                    .windows_existing_action_binding_missing(&source.target_action_id) =>
+            {
+                Some("the original queued action has no recoverable Windows binding")
+            }
+            Op::RebindOutbox(source)
                 if st
                     .opencode_native
                     .windows_existing_action_binding_missing(&source.target_action_id) =>

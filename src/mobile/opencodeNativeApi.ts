@@ -291,9 +291,11 @@ export type NativeOperation =
   | { kind: "retract"; itemId: string }
   | { kind: "set_outbox_paused"; paused: boolean; expectedRevision: number }
   | { kind: "retract_outbox" | "rebind_outbox"; targetActionId: string }
-  /** 插队（本地待发 → 原生）：把队列里**既有那一行**以 OpenCode 原生 steer 投出去
-   *  （自带打断当前回合）。载荷只有目标 actionId——**不携带正文副本**。 */
-  | { kind: "prioritize_outbox"; targetActionId: string }
+  /** 插队或空闲立即发送（本地待发 → 原生）：把队列里**既有那一行**交给 OpenCode。
+   *  - `expectedState: "idle"`：空闲立即发送，走普通 queue 投递，不打断、不 steer；
+   *  - `expectedState: "busy"`（缺省兼容）：运行中插队，原生 steer 自带打断当前回合。
+   *  载荷只有目标 actionId 与预期状态——**不携带正文副本**。 */
+  | { kind: "prioritize_outbox"; targetActionId: string; expectedState?: "idle" | "busy" }
   /** 插队（原生 inbox 内）：把**已在 OpenCode 队列**的 queue 项 PATCH 成 steer，
    *  由上游在当前回合交付并打断。载荷只有 inbox 项 id——同样不带正文。 */
   | { kind: "promote_inbox"; itemId: string }

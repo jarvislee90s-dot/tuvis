@@ -4512,6 +4512,7 @@ export default function OpenCodeNativePanel({
           windowIdentity={windowIdentity}
           capabilityRevision={view.capabilityRevision ?? undefined}
           objectRevision={view.objectRevision ?? undefined}
+          runtimeState={view.runtimeState}
           operationDecisions={view.operationDecisions}
           readBindingToken={readBinding}
           confirmUnknownAllowed={confirmUnknownAllowed}

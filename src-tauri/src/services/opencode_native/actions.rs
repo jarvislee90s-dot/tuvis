@@ -2790,6 +2790,7 @@ impl NativeHub {
                         intent,
                         None,
                         delivery_epoch,
+                        observed.and_then(|o| o.outbox_row_revision.as_deref()),
                         timing,
                     )
                     .await
@@ -2812,6 +2813,7 @@ impl NativeHub {
                     intent,
                     None,
                     delivery_epoch,
+                    observed.and_then(|o| o.outbox_row_revision.as_deref()),
                     timing,
                 )
                 .await
@@ -3709,6 +3711,7 @@ impl NativeHub {
                     intent,
                     Some(attachment_paths),
                     delivery_epoch,
+                    None,
                     &mut timing,
                 )
                 .await;
@@ -5028,6 +5031,7 @@ impl NativeHub {
         mut intent: Intent,
         frozen_paths: Option<Vec<String>>,
         delivery_epoch: u64,
+        observed_row_revision: Option<&str>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
         use crate::database::dao::opencode_outbox as queue;
@@ -5686,8 +5690,10 @@ impl NativeHub {
             ..
         } = &mut plan
         {
-            if *delivery != DeliveryKind::Queue {
-                // steer 是直接投递，不进入本地 FIFO；暂停/撤回只约束 queue。
+            if *delivery != DeliveryKind::Queue
+                || matches!(&command.operation, NativeOperation::PrioritizeOutbox(_))
+            {
+                // steer 与空闲立即发送（PrioritizeOutbox(Idle)）均直接派发既有行，不重新入本地 FIFO。
             } else {
                 let (send, rebind_source, rebind_paths) = match &command.operation {
                     NativeOperation::Send(send) => (send.clone(), None, None),
@@ -7298,7 +7304,7 @@ impl NativeHub {
             // 回滚 = 零写：本控制动作自己也不留行（调用方按既有语义定案拒绝）。
             if claimed {
                 if let Some(target) = prioritize_target_action_id(&command.operation) {
-                    let (expected_cap, expected_obj) =
+                    let (expected_cap, _control_turn_obj) =
                         dao::get_revisions_conn(&tx, &command.action_id)
                             .map_err(claim_store_error)?
                             .unwrap_or((None, None));
@@ -7308,7 +7314,12 @@ impl NativeHub {
                             "missing capability revision for prioritize claim",
                         ));
                     };
-                    let promoted = queue::claim_scoped_prioritized_checked_in_transaction(
+                    // G3：三种修订各自独立校验：
+                    // - `capability_revision`（控制动作冻结）核对目标行 `frozen.capability_revision`；
+                    // - `object_revision`（当前忙碌回合修订）只在入口/忙时核对观察回合，不传给队列行
+                    //   的 `frozen.object_revision` 比较（原行通常为 None 或旧回合）；
+                    // - `outbox_row_revision` 传入事务并按与视图/API 完全相同的规则重算目标行修订比对。
+                    let promoted = queue::claim_scoped_prioritized_with_row_revision_in_transaction(
                         &tx,
                         &actor.device_id,
                         &command.session_id,
@@ -7318,12 +7329,13 @@ impl NativeHub {
                         now_ms(),
                         scoped,
                         Some(expected_cap.as_str()),
-                        expected_obj.as_deref(),
+                        None,
+                        observed_row_revision,
                         true,
                     )
                     .map_err(claim_store_error)?;
                     if !promoted {
-                        // 回滚整个事务（含本动作自己的 claim）：目标已不在队列。
+                        // 回滚整个事务（含本动作自己的 claim）：目标已不在队列或修订已变化。
                         return Err(NativeError::new(
                             action_codes::CONFLICT,
                             "native action conflicts with a live one",
@@ -8098,12 +8110,27 @@ impl NativeHub {
                     prioritize_target: None,
                 })
             }
-            NativeOperation::PrioritizeOutbox(source) => {
-                // 插队 = 「把既有队列行提前派发」并把投递改为 steer：必须同时满足 Send 与 steer 子能力。
+            NativeOperation::PrioritizeOutbox(payload) => {
+                // G3：分流空闲立即发送（Queue，无打断/无 steer）与运行中插队（Steer，需 contract_steer）。
                 require_capability(snapshot, NativeOperationId::Send)?;
-                if !snapshot.contract_steer {
-                    return Err(command_unsupported());
-                }
+                let idle_send = matches!(
+                    payload.expected_state,
+                    Some(super::types::OutboxPrioritizeState::Idle)
+                );
+                let delivery = if idle_send {
+                    let session_path =
+                        format!("/api/session/{}", segment(&snapshot.target.session_id)?);
+                    let state = source.client.read_json(&session_path, &[]).await?;
+                    if session_activity_for_write(&state, &snapshot.target.session_id)? {
+                        return Err(session_busy());
+                    }
+                    DeliveryKind::Queue
+                } else {
+                    if !snapshot.contract_steer {
+                        return Err(command_unsupported());
+                    }
+                    DeliveryKind::Steer
+                };
                 let frozen = self.frozen_outbox_row(command)?;
                 if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
                     return Err(attachment_refused());
@@ -8112,12 +8139,10 @@ impl NativeHub {
                     text: frozen.send.text,
                     // 附件用原行冻结的只读副本；不改、不重新冻结。
                     files: verified_attachments(&snapshot.target, &frozen.attachment_paths)?,
-                    // Task C：唯一被允许的改动——投递方式 queue → steer。OpenCode 的
-                    // steer 自带打断当前回合，因此**不**先调 stop_session。
-                    delivery: DeliveryKind::Steer,
+                    delivery,
                     // 关联 id 必须是原行的：这条消息就是原队列行本身，不是新消息。
-                    client_message_id: client_message_id_of(&source.target_action_id),
-                    prioritize_target: Some(source.target_action_id.clone()),
+                    client_message_id: client_message_id_of(&payload.target_action_id),
+                    prioritize_target: Some(payload.target_action_id.clone()),
                 })
             }
             NativeOperation::Send(payload) => {
@@ -9003,8 +9028,23 @@ impl NativeHub {
                 }
             }
         };
-        self.finish_prioritized_rows(actor, command.action_id.as_str(), target, outcome, timing)
-            .await
+        let steered = !matches!(
+            &command.operation,
+            NativeOperation::PrioritizeOutbox(p)
+                if matches!(
+                    p.expected_state,
+                    Some(super::types::OutboxPrioritizeState::Idle)
+                )
+        );
+        self.finish_prioritized_rows_mode(
+            actor,
+            command.action_id.as_str(),
+            target,
+            outcome,
+            steered,
+            timing,
+        )
+        .await
     }
 
     async fn dispatch_readback(
@@ -9025,7 +9065,7 @@ impl NativeHub {
     ///
     /// 控制动作的结论**跟随原行的证据**（不冒充）：
     /// * 原行 `confirmed`/`acknowledged` ⇒ 插队确实被原生受理 ⇒ `settled` +
-    ///   [`reason_words::STEERED_INTERRUPT`]（用户可判定的「会打断」信号）。
+    ///   [`reason_words::STEERED_INTERRUPT`]（仅忙时 steer 携带；空闲立即发送无打断）。
     /// * 原行仍是未知（`unconfirmed`）⇒ 控制动作同样 `unconfirmed` + 同一理由码：
     ///   只收到受理/根本没读到回执时，不得声称插队已生效。核对出口在原行上。
     async fn finish_prioritized_rows(
@@ -9036,6 +9076,26 @@ impl NativeHub {
         target_outcome: Outcome,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
+        self.finish_prioritized_rows_mode(
+            actor,
+            control_action_id,
+            target,
+            target_outcome,
+            true,
+            timing,
+        )
+        .await
+    }
+
+    async fn finish_prioritized_rows_mode(
+        &self,
+        actor: &NativeActor,
+        control_action_id: &str,
+        target: &str,
+        target_outcome: Outcome,
+        steered: bool,
+        timing: &mut super::budget::ActionTiming,
+    ) -> Result<ActionView, NativeError> {
         let store = self.action_store();
         let control = if matches!(
             target_outcome.state,
@@ -9044,7 +9104,7 @@ impl NativeHub {
             Outcome::terminal(
                 ActionState::Settled,
                 None,
-                Some(reason_words::STEERED_INTERRUPT),
+                steered.then_some(reason_words::STEERED_INTERRUPT),
             )
         } else {
             Outcome::unconfirmed(
@@ -12519,7 +12579,14 @@ fn windows_local_queue_form(operation: &NativeOperation) -> Option<WindowsLocalQ
         NativeOperation::Send(send) if send.delivery == DeliveryKind::Steer => {
             Some(WindowsLocalQueueForm::Steer)
         }
-        NativeOperation::PrioritizeOutbox(_) => Some(WindowsLocalQueueForm::Prioritize),
+        NativeOperation::PrioritizeOutbox(p)
+            if !matches!(
+                p.expected_state,
+                Some(super::types::OutboxPrioritizeState::Idle)
+            ) =>
+        {
+            Some(WindowsLocalQueueForm::Prioritize)
+        }
         NativeOperation::RebindOutbox(_) => Some(WindowsLocalQueueForm::Rebind),
         _ => None,
     }
@@ -12601,9 +12668,10 @@ fn request_key_of(op: &NativeOperation) -> Option<String> {
     Some(match op {
         NativeOperation::SetOutboxPaused(_) => return None,
         // 插队的「目标」也是账本上的既有队列行；指纹只含目标 id（无正文字段）。
-        NativeOperation::RetractOutbox(p)
-        | NativeOperation::RebindOutbox(p)
-        | NativeOperation::PrioritizeOutbox(p) => p.target_action_id.clone(),
+        NativeOperation::RetractOutbox(p) | NativeOperation::RebindOutbox(p) => {
+            p.target_action_id.clone()
+        }
+        NativeOperation::PrioritizeOutbox(p) => p.target_action_id.clone(),
         NativeOperation::Send(_) => return None,
         NativeOperation::PromoteInbox(p) => p.item_id.clone(),
         NativeOperation::Answer(p) => p.form_id.clone(),
@@ -12669,8 +12737,15 @@ pub fn payload_sha256(command: &NativeCommand) -> String {
         NativeOperation::RetractOutbox(p) | NativeOperation::RebindOutbox(p) => {
             feed(&mut h, p.target_action_id.as_bytes())
         }
-        // 插队的意图 = 「把这一行提前派发」；正文不在载荷里，也不参与指纹。
-        NativeOperation::PrioritizeOutbox(p) => feed(&mut h, p.target_action_id.as_bytes()),
+        // 插队/空闲立即发送的意图：正文不在载荷里，但预期状态（idle/busy）参与指纹防止碰撞。
+        NativeOperation::PrioritizeOutbox(p) => {
+            feed(&mut h, p.target_action_id.as_bytes());
+            h.update([match p.expected_state {
+                None => 0u8,
+                Some(super::types::OutboxPrioritizeState::Idle) => 1u8,
+                Some(super::types::OutboxPrioritizeState::Busy) => 2u8,
+            }]);
+        }
         // 原生插队 = 「把这一既有 inbox 项改成 steer」；同样只含目标 id。
         NativeOperation::PromoteInbox(p) => feed(&mut h, p.item_id.as_bytes()),
         NativeOperation::Send(p) => {
@@ -12921,7 +12996,12 @@ mod tests {
             &[]
         ));
         assert!(!windows_frozen_queue_send_supported(
-            &NativeOperation::PrioritizeOutbox(target()),
+            &NativeOperation::PrioritizeOutbox(
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
+                    target_action_id: target().target_action_id,
+                    expected_state: None,
+                },
+            ),
             &queue_send,
             &[]
         ));
@@ -13116,8 +13196,9 @@ mod tests {
     #[test]
     fn windows_action_entry_accepts_prioritize_shape_with_prioritize_form() {
         let op = NativeOperation::PrioritizeOutbox(
-            crate::services::opencode_native::types::OutboxRetractPayload {
+            crate::services::opencode_native::types::OutboxPrioritizePayload {
                 target_action_id: "act_1".into(),
+                expected_state: None,
             },
         );
         assert!(windows_action_entry_supported(&op));
@@ -14506,7 +14587,12 @@ mod tests {
                 client_message_id: "msg_x".into(),
             }),
             NativeOperation::RebindOutbox(target()),
-            NativeOperation::PrioritizeOutbox(target()),
+            NativeOperation::PrioritizeOutbox(
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
+                    target_action_id: target().target_action_id,
+                    expected_state: None,
+                },
+            ),
         ];
         // 第一层：形态可达（不再被 Queue Send 的旧入口误拒），能力映射统一为 Send。
         let expected_forms = [
@@ -15442,6 +15528,7 @@ mod tests {
                 intent,
                 None,
                 epoch,
+                None,
                 &mut timing,
             )
             .await;
@@ -19485,6 +19572,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -19610,6 +19698,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -20307,6 +20396,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -20468,8 +20558,9 @@ mod tests {
             session_id: SESSION_ID.to_string(),
             binding_token: binding.to_string(),
             operation: NativeOperation::PrioritizeOutbox(
-                crate::services::opencode_native::types::OutboxRetractPayload {
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
                     target_action_id: target_action_id.to_string(),
+                    expected_state: None,
                 },
             ),
         }
@@ -21081,6 +21172,7 @@ mod tests {
                 intent,
                 None,
                 epoch,
+                None,
                 &mut timing,
             )
             .await;

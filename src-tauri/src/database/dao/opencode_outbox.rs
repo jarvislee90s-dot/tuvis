@@ -1480,6 +1480,68 @@ pub(crate) fn claim_scoped_prioritized_in_transaction(
     )
 }
 
+/// 按与 `outbox_view_for_target` / `windows_outbox_view` 完全相同的规则重算某条 outbox 行的 `rowRevision`。
+pub(crate) fn compute_current_outbox_row_revision_conn(
+    conn: &Connection,
+    action_id: &str,
+    scoped: bool,
+) -> rusqlite::Result<Option<String>> {
+    use crate::services::opencode_native::types::{compute_outbox_row_revision, ActionState};
+    let Some(action) = crate::database::dao::opencode_actions::get_action_conn(conn, action_id)?
+    else {
+        return Ok(None);
+    };
+    let command_json: Option<String> = conn
+        .query_row(
+            "SELECT command_json FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",
+            params![action_id, action.session_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let owner = if matches!(action.state, ActionState::Queued | ActionState::NotSent) {
+        "tuvis"
+    } else {
+        "native"
+    };
+    let payload_digest = command_json.as_deref().unwrap_or(&action.payload_sha256);
+    if scoped {
+        let Some((scope, route_version)) = windows_action_scope(conn, action_id)? else {
+            return Ok(None);
+        };
+        let target_route = format!(
+            "{}:{}:{}:{}:{}",
+            action.service_id,
+            action.runtime_pid,
+            action.runtime_started_at_ms,
+            action.directory,
+            route_version.map(|v| v.to_string()).unwrap_or_default()
+        );
+        Ok(Some(compute_outbox_row_revision(
+            owner,
+            &scope,
+            action_id,
+            &target_route,
+            &format!("{:?}", action.state),
+            payload_digest,
+        )))
+    } else {
+        let scope = format!("{}:{}", action.session_id, action.directory);
+        let target_route = format!(
+            "{}:{}:{}:{}",
+            action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory
+        );
+        Ok(Some(compute_outbox_row_revision(
+            owner,
+            &scope,
+            action_id,
+            &target_route,
+            &format!("{:?}", action.state),
+            payload_digest,
+        )))
+    }
+}
+
 /// F4：插队认领事务内同时复核当前设备有效性及目标行的冻结修订证据。
 /// - `require_device_valid = true` 时，设备被吊销或过期直接返回 `Ok(false)`；
 /// - `expected_capability_revision` / `expected_object_revision` 为 `Some(rev)` 时，
@@ -1500,6 +1562,42 @@ pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
     scoped: bool,
     expected_capability_revision: Option<&str>,
     expected_object_revision: Option<&str>,
+    require_device_valid: bool,
+) -> rusqlite::Result<bool> {
+    claim_scoped_prioritized_with_row_revision_in_transaction(
+        conn,
+        device_id,
+        session_id,
+        directory,
+        action_id,
+        epoch,
+        now_ms,
+        scoped,
+        expected_capability_revision,
+        expected_object_revision,
+        None,
+        require_device_valid,
+    )
+}
+
+/// G3：在插队/空闲立即发送认领事务内按与视图/API 完全相同的规则重算目标行 `rowRevision`
+/// 并逐字比对，与 `capability_revision` 及（忙时）观察回合 `object_revision` 各自独立校验。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "授权、目标、事务锚点与三种独立修订分别传入，避免混用。"
+)]
+pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    directory: &str,
+    action_id: &str,
+    epoch: &str,
+    now_ms: i64,
+    scoped: bool,
+    expected_capability_revision: Option<&str>,
+    expected_object_revision: Option<&str>,
+    expected_row_revision: Option<&str>,
     require_device_valid: bool,
 ) -> rusqlite::Result<bool> {
     use crate::services::opencode_native::types::codes::{
@@ -1529,6 +1627,17 @@ pub(crate) fn claim_scoped_prioritized_checked_in_transaction(
             || !crate::services::opencode_native::types::same_revision(
                 Some(expected_obj),
                 frozen.object_revision.as_deref(),
+            )
+        {
+            return Ok(false);
+        }
+    }
+    if let Some(expected_row) = expected_row_revision {
+        let current_row = compute_current_outbox_row_revision_conn(conn, action_id, scoped)?;
+        if expected_row.is_empty()
+            || !crate::services::opencode_native::types::same_revision(
+                Some(expected_row),
+                current_row.as_deref(),
             )
         {
             return Ok(false);

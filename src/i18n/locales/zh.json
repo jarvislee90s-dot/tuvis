@@ -4834,6 +4834,10 @@
         "resume": "恢复派发",
         "pausedInline": "派发已暂停：消息先留在本地",
         "prioritize": "立即发送",
+        "prioritizeInterrupt": "插队",
+        "prioritizeMissingRevision": "缺少当前修订依据，请刷新后重试",
+        "prioritizePaused": "已暂停派发：恢复后才可立即发送或插队",
+        "prioritizeStateUnknown": "当前会话状态未知，暂不可立即发送或插队",
         "confirmPrioritize": "插队会把这一条立即交给 OpenCode，并打断当前正在运行的回合。确认插队？\n\n{{summary}}"
       },
       "confirmUnknown": "确认终态未知并解锁重选",

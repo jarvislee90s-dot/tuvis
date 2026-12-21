@@ -41,6 +41,8 @@ interface Props {
   capabilityRevision?: string;
   /** 当前运行回合（busy turn）的对象修订号，用于中断类插队冻结校验。 */
   objectRevision?: string;
+  /** 会话运行态（`"idle"` / `"running"` / 未知），用于分流空闲立即发送与运行中插队。 */
+  runtimeState?: string;
   operationDecisions?: Record<string, OperationDecision>;
   onOutboxControlChange?: (ctrl: OutboxPauseControl | null) => void;
   /** 已由权威视图确认的写阻断码：B1 同实例归属门 + 归属未证呈现族（H05 起传导
@@ -252,6 +254,7 @@ export default function OpenCodeNativeQueue({
   windowIdentity,
   capabilityRevision,
   objectRevision,
+  runtimeState,
   operationDecisions,
   onOutboxControlChange,
   writeBlockedCode,
@@ -285,6 +288,7 @@ export default function OpenCodeNativeQueue({
     readBindingToken,
     capabilityRevision,
     objectRevision,
+    runtimeState,
     items: snapshot?.items ?? [],
   });
   useLayoutEffect(() => {
@@ -308,6 +312,7 @@ export default function OpenCodeNativeQueue({
       readBindingToken,
       capabilityRevision,
       objectRevision,
+      runtimeState,
       items: snapshot?.items ?? [],
     };
   });
@@ -416,8 +421,11 @@ export default function OpenCodeNativeQueue({
           (entry) => entry.actionId === operation.targetActionId
         );
         const applicable = target?.state === "queued";
+        const isIdleSend =
+          operation.kind === "prioritize_outbox" && operation.expectedState === "idle";
+        const decisionKey = isIdleSend ? "send" : operation.kind;
         const ready = operation.kind === "prioritize_outbox" ? snapshot?.paused !== true : true;
-        if (operationState(operationDecisions?.[operation.kind], applicable, ready) !== "enabled") {
+        if (operationState(operationDecisions?.[decisionKey], applicable, ready) !== "enabled") {
           return false;
         }
       }
@@ -747,22 +755,62 @@ export default function OpenCodeNativeQueue({
                   排队项开放（孤儿没有冻结载荷可重绑）。 */}
               {(item.state === "queued" || (item.state === "not_sent" && !item.reasonCode)) && (
                 <>
-                  {/* 插队（2026-11-22 用户口径）：不是独立常驻按钮，而是**对队列里这一条**的
-                      行内动作。它派发的就是本行（原 actionId / 原正文），依靠 OpenCode 原生
-                      steer 自带打断当前回合，所以我们不先调 stop_session。
-                      点击前明说会打断——用户必须知道这一步会中断正在跑的回合。 */}
+                  {/* G3：分流空闲“立即发送”（expectedState=idle，普通 queue，不要求忙碌回合修订、
+                      不弹打断确认）与运行中“插队”（expectedState=busy，原生 steer，必验三修订并先确认）。
+                      暂停 / 状态未知 / 缺少必需修订依据一律置灰并说明原因，消除静默 return 死入口。 */}
                   {(() => {
+                    if (item.state !== "queued") return null;
+                    const isIdleState = (state?: string) =>
+                      state === "idle" || Boolean(state?.startsWith("idle:"));
+                    const isIdleMode = isIdleState(runtimeState);
+                    const isBusyMode =
+                      runtimeState === "running" ||
+                      (runtimeState === undefined && Boolean(objectRevision));
+                    const isUnknownMode = !isIdleMode && !isBusyMode;
+                    const rowRev = item.rowRevision ?? undefined;
+                    if (isUnknownMode) {
+                      const anySupported =
+                        operationDecisions?.prioritize_outbox?.compatibility === "supported" ||
+                        operationDecisions?.send?.compatibility === "supported";
+                      if (!anySupported) return null;
+                      return (
+                        <button
+                          type="button"
+                          data-testid={`outbox-prioritize-${item.actionId}`}
+                          disabled
+                          title={t("prioritizeStateUnknown")}
+                          className="shrink-0 underline disabled:opacity-50"
+                        >
+                          {t("prioritize")}
+                        </button>
+                      );
+                    }
+                    const decision = isIdleMode
+                      ? operationDecisions?.send
+                      : operationDecisions?.prioritize_outbox;
+                    const hasRequiredRevisions = isIdleMode
+                      ? Boolean(capabilityRevision && rowRev)
+                      : Boolean(capabilityRevision && objectRevision && rowRev);
                     const prioritizeState = operationState(
-                      operationDecisions?.prioritize_outbox,
-                      item.state === "queued",
-                      !disabledPrioritize
+                      decision,
+                      true,
+                      !disabledPrioritize && hasRequiredRevisions
                     );
                     if (prioritizeState === "hidden") return null;
+                    const disabledReason =
+                      prioritizeState === "enabled"
+                        ? undefined
+                        : paused
+                          ? t("prioritizePaused")
+                          : !hasRequiredRevisions
+                            ? t("prioritizeMissingRevision")
+                            : undefined;
                     return (
                       <button
                         type="button"
                         data-testid={`outbox-prioritize-${item.actionId}`}
                         disabled={prioritizeState !== "enabled"}
+                        title={disabledReason}
                         onClick={() => {
                           if (prioritizeState !== "enabled") return;
                           const frozenEpoch = loadEpoch.current;
@@ -771,10 +819,24 @@ export default function OpenCodeNativeQueue({
                           const frozenBindingToken = bindingToken;
                           const frozenCapRev = capabilityRevision;
                           const frozenObjRev = objectRevision;
-                          const frozenRowRev = item.rowRevision ?? undefined;
+                          const frozenRowRev = rowRev;
                           const frozenActionId = item.actionId;
-                          // 缺必要依据不能发请求（后端仍独立拒绝）。
-                          if (!frozenCapRev || !frozenObjRev || !frozenRowRev) return;
+                          if (!frozenCapRev || !frozenRowRev) return;
+                          if (isIdleMode) {
+                            void execute(
+                              {
+                                kind: "prioritize_outbox",
+                                targetActionId: frozenActionId,
+                                expectedState: "idle",
+                              },
+                              undefined,
+                              frozenCapRev,
+                              undefined,
+                              frozenRowRev
+                            );
+                            return;
+                          }
+                          if (!frozenObjRev) return;
                           if (
                             !window.confirm(
                               i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
@@ -784,7 +846,7 @@ export default function OpenCodeNativeQueue({
                           ) {
                             return;
                           }
-                          // 确认弹窗期间若切窗、切绑定、原行更新或切回合：取消操作，不改投新对象。
+                          // 确认弹窗期间若切窗、切绑定、原行更新、切回合或变为空闲：取消操作，不改投新对象。
                           const latest = latestContextRef.current;
                           if (
                             loadEpoch.current !== frozenEpoch ||
@@ -792,7 +854,8 @@ export default function OpenCodeNativeQueue({
                             latest.windowIdentity !== frozenWindowIdentity ||
                             latest.bindingToken !== frozenBindingToken ||
                             latest.capabilityRevision !== frozenCapRev ||
-                            latest.objectRevision !== frozenObjRev
+                            latest.objectRevision !== frozenObjRev ||
+                            isIdleState(latest.runtimeState)
                           ) {
                             return;
                           }
@@ -810,6 +873,7 @@ export default function OpenCodeNativeQueue({
                             {
                               kind: "prioritize_outbox",
                               targetActionId: frozenActionId,
+                              expectedState: "busy",
                             },
                             undefined,
                             frozenCapRev,
@@ -819,7 +883,7 @@ export default function OpenCodeNativeQueue({
                         }}
                         className="shrink-0 underline disabled:opacity-50"
                       >
-                        {t("prioritize")}
+                        {isIdleMode ? t("prioritize") : t("prioritizeInterrupt")}
                       </button>
                     );
                   })()}
