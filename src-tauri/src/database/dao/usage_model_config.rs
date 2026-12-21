@@ -56,7 +56,8 @@ const IDENTITY_WHERE: &str = "provider_raw = ?1
 const SELECT_COLUMNS: &str =
     "provider_raw, source_id, model_raw, display_name, pricing_provider, pricing_model";
 
-/// 把一行数据库记录解码为配置。未知 sourceId 响亮失败（`usage-db-failed`）；
+/// 把一行数据库记录解码为配置。未知 `sourceId` 记 warn 并返回 `Ok(None)`（跳过该行、
+/// 不删库里原始行，与 `services::usage::v2::query` 前向兼容策略一致）；
 /// 「非空 provider + 非 NULL source_id」形状已被表级 CHECK 在写入侧排除、读取侧实际不可达，
 /// 真出现时按空 provider 条目同形折叠为 `source_id = None`（防御性归一，不算脏数据报错）。
 fn decode_record(
@@ -66,31 +67,29 @@ fn decode_record(
     display_name: Option<String>,
     pricing_provider: Option<String>,
     pricing_model: Option<String>,
-) -> Result<ModelConfigRecord, UsageError> {
+) -> Result<Option<ModelConfigRecord>, UsageError> {
     let source_id = match source_raw.as_deref() {
         None => None,
         Some(raw) => {
             if provider_raw.is_empty() {
-                let parsed = parse_source_id(raw).ok_or_else(|| {
-                    db_failed(
-                        "model config decode failed",
-                        format!("row has unknown sourceId {raw:?}"),
-                    )
-                })?;
+                let Some(parsed) = parse_source_id(raw) else {
+                    log::warn!("usage model config: skipping row with unknown sourceId {raw:?}");
+                    return Ok(None);
+                };
                 Some(parsed)
             } else {
                 None
             }
         }
     };
-    Ok(ModelConfigRecord {
+    Ok(Some(ModelConfigRecord {
         provider_raw,
         source_id,
         model_raw,
         display_name,
         pricing_provider,
         pricing_model,
-    })
+    }))
 }
 
 type RawRow = (
@@ -125,14 +124,16 @@ pub fn load_all_conn(conn: &Connection) -> Result<Vec<ModelConfigRecord>, UsageE
     for row in rows {
         let (provider_raw, source_raw, model_raw, display_name, pricing_provider, pricing_model) =
             row.map_err(|e| db_failed("model config row read failed", e))?;
-        records.push(decode_record(
+        if let Some(record) = decode_record(
             provider_raw,
             source_raw,
             model_raw,
             display_name,
             pricing_provider,
             pricing_model,
-        )?);
+        )? {
+            records.push(record);
+        }
     }
     Ok(records)
 }
@@ -161,19 +162,28 @@ pub fn find_conn(
         )
         .optional()
         .map_err(|e| db_failed("model config find failed", e))?;
-    raw.map(
-        |(provider_raw, source_raw, model_raw, display_name, pricing_provider, pricing_model)| {
-            decode_record(
+    Ok(raw
+        .map(
+            |(
                 provider_raw,
                 source_raw,
                 model_raw,
                 display_name,
                 pricing_provider,
                 pricing_model,
-            )
-        },
-    )
-    .transpose()
+            )| {
+                decode_record(
+                    provider_raw,
+                    source_raw,
+                    model_raw,
+                    display_name,
+                    pricing_provider,
+                    pricing_model,
+                )
+            },
+        )
+        .transpose()?
+        .flatten())
 }
 
 /// 按 id（= 身份派生）插入或更新两段配置；身份列不更新（身份即键）。
@@ -219,4 +229,66 @@ pub fn delete_conn(
     )
     .map_err(|e| db_failed("model config delete failed", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_model_config (
+                id               TEXT PRIMARY KEY,
+                provider_raw     TEXT NOT NULL,
+                source_id        TEXT,
+                model_raw        TEXT NOT NULL,
+                display_name     TEXT,
+                pricing_provider TEXT,
+                pricing_model    TEXT,
+                updated_at       INTEGER NOT NULL,
+                CHECK (
+                    (provider_raw <> '' AND source_id IS NULL)
+                    OR (provider_raw = '' AND source_id IS NOT NULL)
+                ),
+                CHECK ((pricing_provider IS NULL) = (pricing_model IS NULL)),
+                CHECK (pricing_provider IS NULL OR (pricing_provider <> '' AND pricing_model <> ''))
+            );
+            CREATE UNIQUE INDEX idx_usage_model_config_identity
+                ON usage_model_config(provider_raw, COALESCE(source_id, ''), model_raw);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn load_all_skips_unknown_source_id_without_deleting_row() {
+        let conn = mem_conn();
+        conn.execute(
+            "INSERT INTO usage_model_config
+             (id, provider_raw, source_id, model_raw, display_name, pricing_provider, pricing_model, updated_at)
+             VALUES (?1, '', 'codex', 'gpt-5', 'GPT-5', NULL, NULL, 1000)",
+            ["cfg-codex"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_model_config
+             (id, provider_raw, source_id, model_raw, display_name, pricing_provider, pricing_model, updated_at)
+             VALUES (?1, '', 'antigravity-app', 'gemini-4-neon-high', 'gemini-4-neon', NULL, NULL, 1001)",
+            ["cfg-antigravity"],
+        )
+        .unwrap();
+
+        let records = load_all_conn(&conn).expect("unknown sourceId should be skipped");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_id, Some(UsageSourceId::Codex));
+        assert_eq!(records[0].model_raw, "gpt-5");
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_model_config", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2, "raw unknown sourceId row must remain in database");
+    }
 }
