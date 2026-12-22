@@ -444,6 +444,12 @@ fn default_discovery_factories(production: bool) -> Arc<dyn DiscoveryFactories> 
     })
 }
 
+/// 停机票据：同步前半段关闭新准入并捕获目标写代际，异步后半段等待提交门后撤销并释放。
+pub struct CodexStopTicket {
+    target_gen: u64,
+    adapter: Arc<DesktopIpcAdapter>,
+}
+
 impl CodexControlHub {
     /// T05：终止类动作（cancel／interrupt）的**共享前置暂停**。
     ///
@@ -1434,13 +1440,8 @@ impl CodexControlHub {
         *self.sched.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    /// 停止调度循环（remote 关闭/热重启；R7.5：调度器 + 启动恢复/周期对账 + 事件
-    /// 订阅一并关闭——它们同住本循环；已派发任务（IPC 在途 RPC、detached 派发任务）
-    /// 不取消——留至落账或 unknown（T 自结算单点收尾）。
-    /// 2026-10-17 复审 C4：adapter 一并进入停机（恢复循环/重拉/转发不再重启、
-    /// ensure 不再新建连接）并关闭连接（对端见 EOF）——stop 后推进退避时间也不
-    /// 再有新 connect/follow；重新 start（resume）后仅装配一套任务。
-    pub fn stop(&self) {
+    /// 停机同步前半段：关闭 question-skip、调度循环与 adapter 新准入，返回待异步等待的票据。
+    pub fn begin_stop(&self) -> Option<CodexStopTicket> {
         // Source/live（合同 §6）：hub stop 在其他收尾前 shutdown——所有旧票失效，
         // 之后 begin/finish/try_source 恒 Closed。
         self.question_skip_live.shutdown();
@@ -1450,24 +1451,56 @@ impl CodexControlHub {
             .unwrap_or_else(|e| e.into_inner())
             .advance_and_clear();
         if !self.capable {
-            return;
+            return None;
         }
-        self.adapter.begin_remote_shutdown();
-        let generation = self.adapter.remote_generation();
+        let target_gen = self.adapter.remote_generation();
+        self.adapter.close_remote_admission();
         self.running.store(false, Ordering::SeqCst);
         if let Some(h) = self.sched.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
-        // 连接关闭是异步收尾（conn 锁）：后台执行，peer 侧看到 EOF。
-        // 必须 tauri::async_runtime::spawn：本函数经 stop_server_with 从**同步命令**
-        // （remote_toggle(false) / 通道热重启）的内联线程调——无 runtime 上下文，
-        // 裸 tokio::spawn 直接 panic「no reactor running」，且 panic 落在 WebView2
-        // IPC 回调边界不可 unwind → abort 整个进程（v0.6.1 三次切换开关闪退的根因，
-        // WER 0xc0000409/FAST_FAIL=7 + mam.log panic 记录实证）
-        let adapter = self.adapter.clone();
-        tauri::async_runtime::spawn(
-            async move { adapter.finish_remote_shutdown(generation).await },
-        );
+        Some(CodexStopTicket {
+            target_gen,
+            adapter: self.adapter.clone(),
+        })
+    }
+
+    /// 停机异步后半段：等待 `final_gate_sync` 后按代际撤销写权限并收尾跟随/连接。
+    pub async fn complete_stop(ticket: Option<CodexStopTicket>) {
+        let Some(ticket) = ticket else {
+            return;
+        };
+        let (_, stopped_gen) = ticket
+            .adapter
+            .revoke_remote_writes_for_generation(ticket.target_gen)
+            .await;
+        ticket.adapter.finish_remote_shutdown(stopped_gen).await;
+    }
+
+    /// 异步完整停机（供 async 停服与测试直接 await，保证返回前已完成撤权与收尾）。
+    pub async fn stop_async(&self) {
+        let ticket = self.begin_stop();
+        Self::complete_stop(ticket).await;
+    }
+
+    /// 停止调度循环（remote 关闭/热重启；R7.5：调度器 + 启动恢复/周期对账 + 事件
+    /// 订阅一并关闭——它们同住本循环；已派发任务（IPC 在途 RPC、detached 派发任务）
+    /// 不取消——留至落账或 unknown（T 自结算单点收尾）。
+    /// 2026-10-17 复审 C4：adapter 一并进入停机（恢复循环/重拉/转发不再重启、
+    /// ensure 不再新建连接）并关闭连接（对端见 EOF）——stop 后推进退避时间也不
+    /// 再有新 connect/follow；重新 start（resume）后仅装配一套任务。
+    pub fn stop(&self) {
+        let ticket = self.begin_stop();
+        if ticket.is_none() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(Self::complete_stop(ticket));
+        } else {
+            // 同步命令线程无当前 runtime：必须经 `tauri::async_runtime::spawn`
+            // 避免裸 tokio::spawn panic（v0.6.1 闪退根因）。
+            tauri::async_runtime::spawn(Self::complete_stop(ticket));
+        }
     }
 }
 
@@ -7966,16 +7999,33 @@ pub async fn queue_force_continue(
         Ok(None) => {}
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     }
+    // 单次权威读取动作行：读失败直接 500，缺失回 404，绝不掉进无门禁 fallback。
+    let action_row = match st
+        .store
+        .with(|conn| crate::database::dao::codex_actions::get_row(conn, &action_id))
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    };
+    if action_row.device_id != device_id {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let ordinary_assembled = crate::remote::ordinary_dev_native_send::assembled();
     #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     let is_ordinary_nq = {
         use crate::services::codex_desktop_ipc::types::ControlRoute;
-        matches!(
-            st.store.with(|conn| crate::database::dao::codex_actions::get_row(conn, &action_id)),
-            Ok(Some(ref row)) if row.route == ControlRoute::DesktopNativeQueue
-        ) && crate::remote::ordinary_dev_native_send::assembled()
+        action_row.route == ControlRoute::DesktopNativeQueue && ordinary_assembled
     };
     #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
     let is_ordinary_nq = false;
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let is_ordinary_nq_accepted_unbound = is_ordinary_nq
+        && action_row.state == ActionState::Accepted
+        && action_row.compat_turn_id.is_none();
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
+    let is_ordinary_nq_accepted_unbound = false;
     if !is_ordinary_nq {
         if let Err(code) = st.codex_control.send_gate_static() {
             let (status, reason) = static_gate_refusal(code);
@@ -7985,7 +8035,7 @@ pub async fn queue_force_continue(
             );
         }
     }
-    let key = local_key(&action_thread_id(store, &action_id));
+    let key = local_key(&action_row.thread_id);
     // Task2：受限目标（静态门关闭 / 候选授权范围内）在**任何持久变更前**拒绝；
     // 过期/无镜像投影不是放行证据。已获明确证据的旧原生通道（静态门开、非候选
     // 范围）继续按既有账本资格处理，不因本项被误禁。
@@ -8004,88 +8054,99 @@ pub async fn queue_force_continue(
     let mut nq_commit_expectation: Option<
         crate::services::codex_desktop_ipc::adapter::LiveClearExpectation,
     > = None;
-    if let Ok(Some(view)) = store.get_for_device(&action_id, &device_id) {
-        if view.state == ActionState::Accepted && store.bound_turn_id(&action_id).is_none() {
-            if is_ordinary_nq {
-                #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
-                {
-                    let pre_conn_epoch = st.codex_control.adapter.connection_epoch();
-                    let tid = action_thread_id(store, &action_id);
-                    let busy_check = tokio::task::spawn_blocking(move || {
-                        crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(&tid)
-                    })
-                    .await;
-                    if matches!(
-                        busy_check,
-                        Ok(Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy))
-                    ) {
+    if is_ordinary_nq_accepted_unbound {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        {
+            let pre_conn_epoch = st.codex_control.adapter.connection_epoch();
+            let tid = action_row.thread_id.clone();
+            let busy_check = tokio::task::spawn_blocking(move || {
+                crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(&tid)
+            })
+            .await;
+            if matches!(
+                busy_check,
+                Ok(Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy))
+            ) {
+                return error_body(
+                    StatusCode::CONFLICT,
+                    "target_not_inputtable",
+                    Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                );
+            }
+            // 所有可能等待的设置库读取在最终同步点之前完成。
+            let (ipc_gate, expectation) = if !st.codex_control.adapter.is_remote_admitting()
+                || st.codex_control.send_gate_static().is_err()
+                || reject_restricted_target(&st, &key).await
+            {
+                (None, None)
+            } else if pre_conn_epoch > 0
+                && st.codex_control.adapter.connection_epoch() != pre_conn_epoch
+            {
+                (Some(SendGate::StateUnknown), None)
+            } else {
+                let (ensured_gate, exp) =
+                    fresh_send_gate_with_expectation(&st.codex_control, &key).await;
+                if pre_conn_epoch > 0 && exp.as_ref().is_some_and(|e| e.epoch != pre_conn_epoch) {
+                    (Some(SendGate::StateUnknown), None)
+                } else {
+                    (Some(ensured_gate), exp)
+                }
+            };
+            match ordinary_nq_force_continue_gate(ipc_gate, busy_check, &action_id) {
+                OrdinaryNqForceContinueDecision::Clear => {
+                    let Some(exp) = expectation else {
                         return error_body(
                             StatusCode::CONFLICT,
                             "target_not_inputtable",
-                            Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                            Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
                         );
-                    }
-                    // 所有可能等待的设置库读取在最终同步点之前完成。
-                    let (ipc_gate, expectation) = if st.codex_control.send_gate_static().is_err()
-                        || reject_restricted_target(&st, &key).await
-                    {
-                        (None, None)
-                    } else if pre_conn_epoch > 0
-                        && st.codex_control.adapter.connection_epoch() != pre_conn_epoch
-                    {
-                        (Some(SendGate::StateUnknown), None)
-                    } else {
-                        let (ensured_gate, exp) =
-                            fresh_send_gate_with_expectation(&st.codex_control, &key).await;
-                        if pre_conn_epoch > 0 && exp.is_some_and(|e| e.epoch != pre_conn_epoch) {
-                            (Some(SendGate::StateUnknown), None)
-                        } else {
-                            (Some(ensured_gate), exp)
-                        }
                     };
-                    match ordinary_nq_force_continue_gate(ipc_gate, busy_check, &action_id) {
-                        OrdinaryNqForceContinueDecision::Clear => {
-                            nq_commit_expectation = expectation;
-                        }
-                        OrdinaryNqForceContinueDecision::Busy => {
-                            return error_body(
-                                StatusCode::CONFLICT,
-                                "target_not_inputtable",
-                                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
-                            );
-                        }
-                        OrdinaryNqForceContinueDecision::Pending => {
-                            return error_body(
-                                StatusCode::CONFLICT,
-                                "target_not_inputtable",
-                                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求），请先处理后再解除"),
-                            );
-                        }
-                        OrdinaryNqForceContinueDecision::Unconfirmed => {
-                            return error_body(
-                                StatusCode::CONFLICT,
-                                "target_not_inputtable",
-                                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
-                            );
-                        }
-                    }
+                    nq_commit_expectation = Some(exp);
                 }
-            } else {
-                let hub = &st.codex_control;
-                let key = local_key(&action_thread_id(store, &action_id));
-                let gate = fresh_send_gate(hub, &key).await;
-                if gate != SendGate::Clear {
+                OrdinaryNqForceContinueDecision::Busy => {
                     return error_body(
                         StatusCode::CONFLICT,
                         "target_not_inputtable",
-                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                    );
+                }
+                OrdinaryNqForceContinueDecision::Pending => {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求），请先处理后再解除"),
+                    );
+                }
+                OrdinaryNqForceContinueDecision::Unconfirmed => {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
                     );
                 }
             }
         }
+    } else if action_row.state == ActionState::Accepted && store.bound_turn_id(&action_id).is_none()
+    {
+        let hub = &st.codex_control;
+        let gate = fresh_send_gate(hub, &key).await;
+        if gate != SendGate::Clear {
+            return error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
+            );
+        }
     }
     #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
-    let release = if let Some(expected) = nq_commit_expectation {
+    let release = if is_ordinary_nq_accepted_unbound {
+        let Some(expected) = nq_commit_expectation else {
+            return error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+            );
+        };
         #[cfg(test)]
         run_test_before_nq_commit_hook().await;
         // 将 `blocking_lock` 与 SQLite `tx.commit()` 移到阻塞线程池，不阻塞 IPC 异步工作线程。
@@ -8095,9 +8156,12 @@ pub async fn queue_force_continue(
         let action_bg = action_id.clone();
         let device_bg = device_id.clone();
         let joined = tokio::task::spawn_blocking(move || {
-            store_bg.force_release_barrier_with_commit_gate(&action_bg, &device_bg, |commit| {
-                adapter_bg.with_final_commit_gate(&gate_key, expected, commit)
-            })
+            store_bg.force_release_barrier_with_commit_gate_scoped(
+                &action_bg,
+                &device_bg,
+                crate::database::dao::codex_actions::ForceReleaseScope::OrdinaryNqAcceptedUnbound,
+                |commit| adapter_bg.with_final_commit_gate(&gate_key, expected, commit),
+            )
         })
         .await;
         match joined {
@@ -8127,7 +8191,13 @@ pub async fn queue_force_continue(
             }
         }
     } else {
-        match store.force_release_barrier(&action_id, &device_id) {
+        match store.force_release_barrier_scoped(
+            &action_id,
+            &device_id,
+            crate::database::dao::codex_actions::ForceReleaseScope::Legacy {
+                reject_ordinary_nq_accepted_unbound: ordinary_assembled,
+            },
+        ) {
             Ok(v) => v,
             Err(e) => {
                 log::error!("codex/queue/force-continue 解除失败: {e}");
@@ -8512,8 +8582,16 @@ async fn fresh_send_gate_with_expectation(
     Option<crate::services::codex_desktop_ipc::adapter::LiveClearExpectation>,
 ) {
     let adapter = hub.adapter.clone();
-    let k = key.clone();
+    if !adapter.is_remote_admitting() {
+        return (SendGate::StateUnknown, None);
+    }
+    adapter.refresh_adapt_fact();
+    if hub.send_gate_static().is_err() {
+        return (SendGate::StateUnknown, None);
+    }
     let write_generation = adapter.capture_write_generation();
+    let static_gate_version = adapter.static_gate_version();
+    let k = key.clone();
     let fut = async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -8524,16 +8602,21 @@ async fn fresh_send_gate_with_expectation(
     let deadline =
         crate::services::codex_desktop_ipc::budget::Deadline::after_ms(hub.verify_budget_ms());
     match deadline.within(fut).await {
-        Ok(Ok(Ok(p))) => (
-            classify_send_gate(&p),
-            Some(
-                crate::services::codex_desktop_ipc::adapter::LiveClearExpectation {
-                    epoch: p.owner_epoch,
-                    revision: p.revision,
-                    write_generation,
-                },
-            ),
-        ),
+        Ok(Ok(Ok(p))) => {
+            let gate = classify_send_gate(&p);
+            if gate != SendGate::Clear {
+                return (gate, None);
+            }
+            let exp = hub
+                .adapter
+                .capture_live_clear_expectation(key, write_generation, static_gate_version)
+                .await;
+            if exp.is_some() {
+                (SendGate::Clear, exp)
+            } else {
+                (SendGate::StateUnknown, None)
+            }
+        }
         _ => (SendGate::StateUnknown, None),
     }
 }

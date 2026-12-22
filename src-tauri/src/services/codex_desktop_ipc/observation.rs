@@ -87,6 +87,24 @@ impl RemoteWriteGeneration {
             }
         }
     }
+    /// 仅当当前仍处于指定奇数写代际 `expected` 时停用（防迟到旧停机任务撤销已重启的新代）。
+    pub fn stop_if_generation(&self, expected: u64) -> bool {
+        let _notify = GenerationChangeOnDrop(&self.2);
+        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::Ordering;
+        if expected % 2 != 1 {
+            return false;
+        }
+        self.0
+            .compare_exchange(
+                expected,
+                expected.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+    #[cfg(test)]
     pub fn resume(&self) {
         let _notify = GenerationChangeOnDrop(&self.2);
         let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,6 +117,27 @@ impl RemoteWriteGeneration {
                 .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+    /// 推进到新的奇数写代际：偶数 +1，奇数 +2（保证旧停机票的 `stop_if_generation` 必败）。
+    pub fn resume_next(&self) -> u64 {
+        let _notify = GenerationChangeOnDrop(&self.2);
+        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::Ordering;
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            let next = if current % 2 == 1 {
+                current.wrapping_add(2)
+            } else {
+                current.wrapping_add(1)
+            };
+            match self
+                .0
+                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
                 Err(actual) => current = actual,
             }
         }

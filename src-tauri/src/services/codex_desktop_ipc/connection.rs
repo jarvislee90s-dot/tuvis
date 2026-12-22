@@ -518,14 +518,6 @@ impl ConnectionHandle {
     }
 
     /// 注入断链置位前必须获取的共享串行化锁（覆盖同代 EOF 尚未标 stale 的窗口）。
-    pub(crate) fn set_close_sync(&self, sync: Option<Arc<tokio::sync::Mutex<()>>>) {
-        *self
-            .shared
-            .close_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = sync;
-    }
-
     /// 复审 R-T1：注入**取得首次写出权**的 claim（生产 = remote 层；`None` =
     /// 放行）。最终判定之后、write_all 之前执行。
     #[doc(hidden)]
@@ -916,6 +908,18 @@ pub fn spawn_with_tuning(
     tuning: ConnTuning,
     late: Arc<LateSlotRegistry>,
 ) -> ConnectionHandle {
+    spawn_with_tuning_and_close_sync(io, profile, epoch, tuning, late, None)
+}
+
+/// 在 reader/writer 任务启动前即装入 `close_sync`，消除 spawn 后再注入的竞态窗口。
+pub fn spawn_with_tuning_and_close_sync(
+    io: super::transport::BoxIo,
+    profile: super::profile::ProtocolProfile,
+    epoch: u64,
+    tuning: ConnTuning,
+    late: Arc<LateSlotRegistry>,
+    close_sync: Option<Arc<tokio::sync::Mutex<()>>>,
+) -> ConnectionHandle {
     let (events, _) = broadcast::channel(256);
     let (main_tx, main_rx) = mpsc::channel::<FrameCmd>(64);
     let (disc_tx, disc_rx) = mpsc::channel::<FrameCmd>(8);
@@ -939,7 +943,7 @@ pub fn spawn_with_tuning(
         tuning,
         late,
         write_right_check: std::sync::Mutex::new(None),
-        close_sync: std::sync::Mutex::new(None),
+        close_sync: std::sync::Mutex::new(close_sync),
         write_right_claim: std::sync::Mutex::new(None),
         write_right_gate: std::sync::Mutex::new(None),
         write_right_reached: AtomicBool::new(false),

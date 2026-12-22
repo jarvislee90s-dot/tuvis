@@ -339,11 +339,15 @@ struct AdapterInner {
     followings: Mutex<FollowingSet>,
     remote_write_generation: Arc<super::observation::RemoteWriteGeneration>,
     /// 与解除屏障 SQLite 落账共享的串行化锁（`tokio::sync::Mutex`）：
-    /// 所有实时状态变更（`mirror.apply`、失效、`epoch` 换代、`conn` 置位关闭、写权限撤销）
+    /// 所有实时状态变更（`mirror.apply`、失效、`epoch` 换代、`conn` 置位关闭、owner 失效/重绑/释放、写权限撤销）
     /// 均在**实际修改状态之前**取得该锁；解除提交仅在 `spawn_blocking` 线程经 `blocking_lock`
-    /// 持锁核验并 `tx.commit()`。锁序：`permit_gate -> DeviceStore -> final_gate_sync -> (conn / mirrors)`。
+    /// 持锁核验并 `tx.commit()`。锁序：`permit_gate -> DeviceStore -> final_gate_sync -> (conn / mirrors -> owners)`。
     /// 绝不在此锁内读取设置库、绝不反向获取 `permit_gate` 或 `DeviceStore`。
     final_gate_sync: Arc<tokio::sync::Mutex<()>>,
+    /// 生产停机准入闸：进入停机立即置 `false` 阻止新操作/解除通过，但不抢先撤销 `remote_write_generation`。
+    remote_admitting: AtomicBool,
+    /// 静态写门版本：每次 `set_profile`、`set_auto_adapt_gate` 或 `adapt_fact` 变化/清空递增。
+    static_gate_version: AtomicU64,
     estimate_pins: std::sync::atomic::AtomicUsize,
     connection_lifecycle: tokio::sync::Mutex<()>,
     release_follow_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -910,11 +914,14 @@ fn run_test_inside_final_commit_gate_hook() {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveClearExpectation {
+    pub key: ThreadKey,
     pub epoch: u64,
+    pub owner_lease: OwnerLease,
     pub revision: Option<u64>,
     pub write_generation: u64,
+    pub static_gate_version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1305,6 +1312,8 @@ impl DesktopIpcAdapter {
                 followings: Mutex::new(FollowingSet::default()),
                 remote_write_generation: Arc::default(),
                 final_gate_sync: Arc::new(tokio::sync::Mutex::new(())),
+                remote_admitting: AtomicBool::new(true),
+                static_gate_version: AtomicU64::new(1),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
                 release_follow_gate: std::sync::Mutex::new(None),
@@ -2362,6 +2371,9 @@ impl DesktopIpcAdapter {
     /// 更新当前 profile（同步短临界区；guard 不进入 async 栈帧）。
     fn set_profile(&self, profile: ProtocolProfile) {
         *self.inner.profile.lock().expect("profile lock") = profile;
+        self.inner
+            .static_gate_version
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     fn current_caps(&self) -> CapabilitySet {
@@ -2721,6 +2733,9 @@ impl DesktopIpcAdapter {
             .auto_adapt_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = gate;
+        self.inner
+            .static_gate_version
+            .fetch_add(1, Ordering::SeqCst);
         // A2.2/T8：门即事实源——装配/换缝后同步刷新内存事实一次，未装载缺省
         // 不再参与后续求值（测试缝直接 set gate 的语义与生产 notify 入口一致）。
         self.refresh_adapt_fact();
@@ -2791,7 +2806,7 @@ impl DesktopIpcAdapter {
     /// A2.2/T8：变化点同步刷新自动适配事实（notify 入口；闭包单次调用）。
     /// A2/M4：gate 锁只用于取闭包（闭包可能读设置 DB，不得持锁调用）；
     /// 读取世代在取值前登记，迟到读不覆盖新读。
-    fn refresh_adapt_fact(&self) {
+    pub(crate) fn refresh_adapt_fact(&self) {
         // 终审 M2：**先登记读世代、再克隆闭包**——换源（set_auto_adapt_gate）
         // 会推进世代，旧闭包因此拿不到「更新」的号（旧实现先 clone 再登记，
         // 换源时旧闭包反而取得较新号）。
@@ -2827,6 +2842,9 @@ impl DesktopIpcAdapter {
                 if fact.1.is_some() {
                     fact.0 = fact.0.wrapping_add(1);
                     fact.1 = None;
+                    self.inner
+                        .static_gate_version
+                        .fetch_add(1, Ordering::SeqCst);
                 }
             }
             return;
@@ -2849,6 +2867,9 @@ impl DesktopIpcAdapter {
         if fact.1 != Some(value) {
             fact.0 = fact.0.wrapping_add(1);
             fact.1 = Some(value);
+            self.inner
+                .static_gate_version
+                .fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -6468,14 +6489,14 @@ impl DesktopIpcAdapter {
                 key: None,
             });
             self.set_profile(profile.clone());
-            let conn = super::connection::spawn_with_tuning(
+            let conn = super::connection::spawn_with_tuning_and_close_sync(
                 io,
                 profile.clone(),
                 epoch,
                 self.conn_tuning(),
                 self.inner.late.clone(),
+                Some(self.inner.final_gate_sync.clone()),
             );
-            conn.set_close_sync(Some(self.inner.final_gate_sync.clone()));
             // 终审 R2：写右判定随连接注入（每次新连接重新转发——连接级缝逐连接）
             {
                 let checker = self
@@ -6767,11 +6788,13 @@ impl DesktopIpcAdapter {
             }
         }
         let lease = {
+            let _final_gate_guard = self.inner.final_gate_sync.lock().await;
             let mut owners = self.inner.owners.lock().await;
             let lease = bind_lease(&mut owners, key, owner_id, conn.epoch());
             // A4/T10：bind 的换代撤销在临界区外后台执行。
             let pending = owners.take_pending_revocations();
             drop(owners);
+            drop(_final_gate_guard);
             self.spawn_authority_revocations(pending);
             lease
         };
@@ -6789,13 +6812,16 @@ impl DesktopIpcAdapter {
         // 第四轮复审 B3：declare **之前**最后核验——bind/declare 窗口内已卸载则
         // 不声明（清刚 bind 的复活 lease 与镜像，bail 交调用方退避/跳过）
         if !self.inner.followings.lock().await.is_following(key) {
-            let pending = {
+            let (pending, removed) = {
+                let _final_gate_guard = self.inner.final_gate_sync.lock().await;
+                let mut mirrors = self.inner.mirrors.lock().await;
                 let mut owners = self.inner.owners.lock().await;
                 owners.release(key);
-                owners.take_pending_revocations()
+                let pending = owners.take_pending_revocations();
+                let removed = mirrors.remove(key);
+                (pending, removed)
             };
             self.spawn_authority_revocations(pending);
-            let removed = self.inner.mirrors.lock().await.remove(key);
             self.notify_auto_relay_mirror_change();
             drop(removed);
             return Err(ProtocolError::StaleContext(
@@ -6829,13 +6855,16 @@ impl DesktopIpcAdapter {
                     )
                     .await;
             }
-            let pending = {
+            let (pending, removed) = {
+                let _final_gate_guard = self.inner.final_gate_sync.lock().await;
+                let mut mirrors = self.inner.mirrors.lock().await;
                 let mut owners = self.inner.owners.lock().await;
                 owners.release(key);
-                owners.take_pending_revocations()
+                let pending = owners.take_pending_revocations();
+                let removed = mirrors.remove(key);
+                (pending, removed)
             };
             self.spawn_authority_revocations(pending);
-            let removed = self.inner.mirrors.lock().await.remove(key);
             self.notify_auto_relay_mirror_change();
             drop(removed);
             return Err(ProtocolError::StaleContext(
@@ -7095,6 +7124,77 @@ impl DesktopIpcAdapter {
         self.inner.remote_write_generation.capture()
     }
 
+    /// 当前静态写门版本。
+    pub fn static_gate_version(&self) -> u64 {
+        self.inner.static_gate_version.load(Ordering::SeqCst)
+    }
+
+    /// 当前是否仍在接受新的远程操作 / 人工解除。
+    pub fn is_remote_admitting(&self) -> bool {
+        self.inner.remote_admitting.load(Ordering::SeqCst)
+            && !self.inner.stopping.load(Ordering::SeqCst)
+    }
+
+    /// 停机入口：立即关闭新操作准入，但不抢先撤销 `remote_write_generation`。
+    pub fn close_remote_admission(&self) {
+        self.inner.remote_admitting.store(false, Ordering::SeqCst);
+    }
+
+    /// 捕获完整实时 Clear 期望（`key + epoch + owner_lease + revision + write_generation + static_gate_version`）。
+    ///
+    /// 按 `mirrors -> owners` 锁序短读，不构造完整历史投影、不读取设置库。
+    pub async fn capture_live_clear_expectation(
+        &self,
+        key: &ThreadKey,
+        write_generation: u64,
+        static_gate_version: u64,
+    ) -> Option<LiveClearExpectation> {
+        if !self.is_remote_admitting()
+            || !self.inner.remote_write_generation.valid(write_generation)
+            || self.static_gate_version() != static_gate_version
+            || self.send_gate_static_cached().is_err()
+        {
+            return None;
+        }
+        let epoch = self.inner.epoch.load(Ordering::SeqCst);
+        if epoch == 0 {
+            return None;
+        }
+        {
+            let conn_guard = self.inner.conn.lock().await;
+            let alive = conn_guard
+                .as_ref()
+                .is_some_and(|c| !c.is_closed() && c.epoch() == epoch);
+            if !alive {
+                return None;
+            }
+        }
+        let mirrors = self.inner.mirrors.lock().await;
+        let owners = self.inner.owners.lock().await;
+        let owner_lease = owners.current(key)?;
+        if owner_lease.key != *key || owner_lease.epoch != epoch || !owners.is_current(&owner_lease)
+        {
+            return None;
+        }
+        let mirror = mirrors.get(key)?;
+        if mirror.is_stale() || mirror.raw_state().is_none() || mirror.lease() != Some(&owner_lease)
+        {
+            return None;
+        }
+        let (runtime_status, has_pending) = mirror.operation_preview();
+        if has_pending || matches!(runtime_status.as_str(), "active" | "unknown") {
+            return None;
+        }
+        Some(LiveClearExpectation {
+            key: key.clone(),
+            epoch,
+            owner_lease,
+            revision: mirror.revision(),
+            write_generation,
+            static_gate_version,
+        })
+    }
+
     #[cfg(all(test, feature = "codex-native-queue-core"))]
     pub(crate) fn install_test_inside_final_commit_gate_hook(
         hook: Arc<dyn Fn() + Send + Sync>,
@@ -7105,11 +7205,13 @@ impl DesktopIpcAdapter {
         TestInsideFinalCommitGateGuard
     }
 
-    /// 在与镜像变更、连接关闭/换代及写权限撤销共享的串行化锁内，核验最新实时状态并提交 SQLite 事务。
+    /// 在与镜像变更、owner 失效/重绑/释放、连接关闭/换代及写权限撤销共享的串行化锁内，
+    /// 核验完整实时身份并提交 SQLite 事务。
     ///
     /// 注意：**只能在 `tokio::task::spawn_blocking` 或非 async 线程调用**（内部使用 `blocking_lock`
     /// 避免阻塞 IPC 异步工作线程）。`commit()` 会执行 SQLite 磁盘提交，因此本锁不是「纯内存锁」。
-    /// `conn` 与 `mirrors` 仅做 `try_lock` 且在 `commit()` 前释放；绝不在此锁内读取设置库。
+    /// `conn`、`mirrors`、`owners` 仅做 `try_lock` 且在 `commit()` 前释放；不构造完整历史投影、
+    /// 绝不在此锁内读取设置库。
     pub fn with_final_commit_gate<R, F>(
         &self,
         key: &ThreadKey,
@@ -7120,6 +7222,12 @@ impl DesktopIpcAdapter {
         F: FnOnce() -> R,
     {
         let _sync = self.inner.final_gate_sync.blocking_lock();
+        if expected.key != *key {
+            return Err(LiveCommitCheck::Unconfirmed);
+        }
+        if !self.is_remote_admitting() {
+            return Err(LiveCommitCheck::Unconfirmed);
+        }
         if expected.epoch == 0 || self.inner.epoch.load(Ordering::SeqCst) != expected.epoch {
             return Err(LiveCommitCheck::Unconfirmed);
         }
@@ -7127,6 +7235,11 @@ impl DesktopIpcAdapter {
             .inner
             .remote_write_generation
             .valid(expected.write_generation)
+        {
+            return Err(LiveCommitCheck::Unconfirmed);
+        }
+        if self.inner.static_gate_version.load(Ordering::SeqCst) != expected.static_gate_version
+            || self.send_gate_static_cached().is_err()
         {
             return Err(LiveCommitCheck::Unconfirmed);
         }
@@ -7144,29 +7257,41 @@ impl DesktopIpcAdapter {
             }
         }
         let gate_state = {
-            let caps = self.current_caps();
             let mirrors = self
                 .inner
                 .mirrors
                 .try_lock()
                 .map_err(|_| LiveCommitCheck::Unconfirmed)?;
-            let Some(mirror) = mirrors.get(key) else {
-                return Err(LiveCommitCheck::Unconfirmed);
-            };
-            if mirror.is_stale() {
-                return Err(LiveCommitCheck::Unconfirmed);
-            }
-            let projection = mirror.project(caps);
-            if projection.stale || projection.owner_epoch != expected.epoch {
-                LiveCommitCheck::Unconfirmed
-            } else if !projection.pending.is_empty() {
-                LiveCommitCheck::Pending
-            } else if matches!(projection.runtime_status.as_str(), "active" | "unknown") {
-                LiveCommitCheck::Busy
-            } else if projection.revision != expected.revision {
+            let owners = self
+                .inner
+                .owners
+                .try_lock()
+                .map_err(|_| LiveCommitCheck::Unconfirmed)?;
+            if owners.current(key).as_ref() != Some(&expected.owner_lease)
+                || !owners.is_current(&expected.owner_lease)
+            {
                 LiveCommitCheck::Unconfirmed
             } else {
-                LiveCommitCheck::Clear
+                let Some(mirror) = mirrors.get(key) else {
+                    return Err(LiveCommitCheck::Unconfirmed);
+                };
+                if mirror.is_stale()
+                    || mirror.raw_state().is_none()
+                    || mirror.lease() != Some(&expected.owner_lease)
+                {
+                    LiveCommitCheck::Unconfirmed
+                } else {
+                    let (runtime_status, has_pending) = mirror.operation_preview();
+                    if has_pending {
+                        LiveCommitCheck::Pending
+                    } else if matches!(runtime_status.as_str(), "active" | "unknown") {
+                        LiveCommitCheck::Busy
+                    } else if mirror.revision() != expected.revision {
+                        LiveCommitCheck::Unconfirmed
+                    } else {
+                        LiveCommitCheck::Clear
+                    }
+                }
             }
         };
         if gate_state != LiveCommitCheck::Clear {
@@ -7717,16 +7842,19 @@ impl DesktopIpcAdapter {
                 }
             }
         }
-        let pending = {
+        let (pending, removed) = {
+            let _final_gate_guard = self.inner.final_gate_sync.lock().await;
+            let mut mirrors = self.inner.mirrors.lock().await;
             let mut owners = self.inner.owners.lock().await;
             owners.release(key);
-            owners.take_pending_revocations()
+            let pending = owners.take_pending_revocations();
+            let removed = mirrors.remove(key);
+            (pending, removed)
         };
         self.spawn_authority_revocations(pending);
         // Source/live（合同 §6 行 2）：unfollow/release 已原子撤销 proof；移除镜像
         // 前先失效受影响 source（换代/移除后不保留可用 source）。
         self.invalidate_question_skip_source(key, LiveRefusal::Unknown);
-        let removed = self.inner.mirrors.lock().await.remove(key);
         self.notify_auto_relay_mirror_change();
         drop(removed); // Drop 释放字节账本占用
     }
@@ -7747,7 +7875,7 @@ impl DesktopIpcAdapter {
                 .remote_write_generation
                 .valid(self.inner.remote_write_generation.capture())
         {
-            self.begin_shutdown();
+            self.begin_shutdown_async().await;
             // 终审 Blocker 3（生产停机路径）：远程停止也走**同一** worker 监督——
             // 关准入 + 断开入队口 + 3s 有界等待（超时句柄仍被回收者持有）。
             self.inner
@@ -7807,25 +7935,91 @@ impl DesktopIpcAdapter {
 
     /// 异步串行撤销远程写权限：先持 `final_gate_sync`，再置 `remote_write_generation.stop()`。
     pub async fn revoke_remote_writes_synced(&self) {
+        self.close_remote_admission();
         let _sync = self.inner.final_gate_sync.lock().await;
         self.inner.remote_write_generation.stop();
     }
 
-    /// 关闭远程写权限；仍有测速租约时保留只读连接。
-    pub fn begin_remote_shutdown(&self) -> bool {
-        let _guard = self.inner.final_gate_sync.try_lock();
-        self.inner.remote_write_generation.stop();
-        drop(_guard);
-        if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
-            self.begin_shutdown();
-            true
-        } else {
-            false
+    /// 按目标写代际异步串行撤销远程写权限（防迟到旧停机任务撤销已重启的新代）。
+    ///
+    /// 返回 `(是否同时置 stopping, 停机后的写代际)`。
+    pub async fn revoke_remote_writes_for_generation(&self, target_gen: u64) -> (bool, u64) {
+        self.close_remote_admission();
+        let _sync = self.inner.final_gate_sync.lock().await;
+        let stopped = self
+            .inner
+            .remote_write_generation
+            .stop_if_generation(target_gen);
+        let cur = self.inner.remote_write_generation.capture();
+        let should_stop_adapter = self.inner.estimate_pins.load(Ordering::SeqCst) == 0
+            && !self.inner.remote_write_generation.valid(cur)
+            && (stopped || cur == target_gen.wrapping_add(1) || target_gen.is_multiple_of(2));
+        if should_stop_adapter {
+            self.inner.stopping.store(true, Ordering::SeqCst);
         }
+        (should_stop_adapter, cur)
+    }
+
+    /// 异步串行停机：先关新准入，再持 `final_gate_sync` 撤销写代际并置 `stopping`。
+    pub async fn begin_shutdown_async(&self) {
+        self.close_remote_admission();
+        let _sync = self.inner.final_gate_sync.lock().await;
+        self.inner.remote_write_generation.stop();
+        self.inner.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// 关闭远程写权限；仍有测速租约时保留只读连接。
+    ///
+    /// 严禁在 `try_lock()` 失败时绕过 `final_gate_sync` 直接 `stop()`：
+    /// 非 async 线程使用 `blocking_lock()` 串行等待；async 线程若门正忙则先关准入，
+    /// 并派生受代际保护的异步撤权任务等待提交门释放后再撤销。
+    pub fn begin_remote_shutdown(&self) -> bool {
+        self.close_remote_admission();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(_guard) = self.inner.final_gate_sync.try_lock() {
+                self.inner.remote_write_generation.stop();
+                let no_pins = self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
+                if no_pins {
+                    self.inner.stopping.store(true, Ordering::SeqCst);
+                }
+                return no_pins;
+            }
+            let target_gen = self.inner.remote_write_generation.capture();
+            let adapter = self.clone();
+            handle.spawn(async move {
+                let _ = adapter
+                    .revoke_remote_writes_for_generation(target_gen)
+                    .await;
+            });
+            return self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
+        }
+        let _guard = self.inner.final_gate_sync.blocking_lock();
+        self.inner.remote_write_generation.stop();
+        let no_pins = self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
+        if no_pins {
+            self.inner.stopping.store(true, Ordering::SeqCst);
+        }
+        no_pins
     }
 
     pub fn begin_shutdown(&self) {
-        let _guard = self.inner.final_gate_sync.try_lock();
+        self.close_remote_admission();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(_guard) = self.inner.final_gate_sync.try_lock() {
+                self.inner.remote_write_generation.stop();
+                self.inner.stopping.store(true, Ordering::SeqCst);
+                return;
+            }
+            let target_gen = self.inner.remote_write_generation.capture();
+            let adapter = self.clone();
+            handle.spawn(async move {
+                let _ = adapter
+                    .revoke_remote_writes_for_generation(target_gen)
+                    .await;
+            });
+            return;
+        }
+        let _guard = self.inner.final_gate_sync.blocking_lock();
         self.inner.remote_write_generation.stop();
         self.inner.stopping.store(true, Ordering::SeqCst);
     }
@@ -7838,7 +8032,8 @@ impl DesktopIpcAdapter {
         // 写边界的活值门始终权威），再开放运行准入与 worker——避免「先开放后刷新」
         // 的过时资格窗口。
         self.refresh_adapt_fact();
-        self.inner.remote_write_generation.resume();
+        self.inner.remote_write_generation.resume_next();
+        self.inner.remote_admitting.store(true, Ordering::SeqCst);
         self.inner.stopping.store(false, Ordering::SeqCst);
         // 终审 Blocker 2：旧 worker 仍在飞 → **不重开**（替代运行须等旧排空；
         // 旧回收者在代次不变时才会清槽，故此处不推进代次）。
@@ -10636,29 +10831,47 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
     if frame["params"]["status"].as_str() != Some("disconnected") {
         return;
     }
-    // 短锁 A：候选 keys（mirror 存在的 thread）
-    let candidates: Vec<ThreadKey> = {
-        let mirrors = adapter.inner.mirrors.lock().await;
-        mirrors.keys().cloned().collect()
-    };
-    // 短锁 B：owners——收集受影响 thread + invalidate_client
-    // A4/T10：gate 撤销在临界区外后台执行（forwarder 不等待慢提交）。
+    // 先持 final_gate_sync 再读取/作废 owners 与 mirrors，确保权威 lease 作废不会抢在解除提交之前生效。
+    adapter.run_caps_observe_gate("client_status_changed");
     let pending_revocations;
-    let affected: Vec<ThreadKey> = {
-        let mut owners = adapter.inner.owners.lock().await;
-        let affected: Vec<ThreadKey> = candidates
-            .into_iter()
-            .filter(|k| {
-                owners
-                    .current(k)
-                    .map(|l| l.client_id == client_id)
-                    .unwrap_or(false)
-            })
-            .collect();
-        owners.invalidate_client(client_id);
-        pending_revocations = owners.take_pending_revocations();
-        affected
-    };
+    let affected: Vec<ThreadKey>;
+    let mut projections = Vec::new();
+    {
+        let _final_gate_guard = adapter.inner.final_gate_sync.lock().await;
+        let mut mirrors = adapter.inner.mirrors.lock().await;
+        let candidates: Vec<ThreadKey> = mirrors.keys().cloned().collect();
+        let (aff, pending) = {
+            let mut owners = adapter.inner.owners.lock().await;
+            let aff: Vec<ThreadKey> = candidates
+                .into_iter()
+                .filter(|k| {
+                    owners
+                        .current(k)
+                        .map(|l| l.client_id == client_id)
+                        .unwrap_or(false)
+                })
+                .collect();
+            owners.invalidate_client(client_id);
+            let pending = owners.take_pending_revocations();
+            (aff, pending)
+        };
+        affected = aff;
+        pending_revocations = pending;
+        if !affected.is_empty() {
+            // 复审 round 6（Q1）：caps 与盖章同一临界区（Q1① 同款论证与锁纪律）。
+            let caps = adapter.effective_projection_caps();
+            for key in &affected {
+                if let Some(m) = mirrors.get_mut(key) {
+                    m.invalidate();
+                    let (mut p, _) = adapter.project_mirror(key, m, caps);
+                    // 复审 round 5（W1）：发布 payload 以镜像临界区内的盖章声明内容
+                    // 版本——发布点的 CAS 以它为比较值。
+                    p.local_seq = adapter.seal_snapshot_seq();
+                    projections.push((key.clone(), p));
+                }
+            }
+        }
+    }
     adapter.spawn_authority_revocations(pending_revocations);
     if affected.is_empty() {
         return;
@@ -10689,27 +10902,6 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
     };
     if affected_observation {
         adapter.invalidate_body_observation();
-    }
-    // 短锁 C：mirror invalidate + 投影；顺带清该 thread 的提交互斥（owner 换代即新世界）
-    // 复审 round 6（Q1）测试缝：「caps 观察窗」（修复后 caps 在临界区内读取，无害
-    // 定序——见 handle_state_changed 同款注释）。
-    adapter.run_caps_observe_gate("client_status_changed");
-    let mut projections = Vec::new();
-    {
-        let _final_gate_guard = adapter.inner.final_gate_sync.lock().await;
-        let mut mirrors = adapter.inner.mirrors.lock().await;
-        // 复审 round 6（Q1）：caps 与盖章同一临界区（Q1① 同款论证与锁纪律）。
-        let caps = adapter.effective_projection_caps();
-        for key in &affected {
-            if let Some(m) = mirrors.get_mut(key) {
-                m.invalidate();
-                let (mut p, _) = adapter.project_mirror(key, m, caps);
-                // 复审 round 5（W1）：发布 payload 以镜像临界区内的盖章声明内容
-                // 版本——发布点的 CAS 以它为比较值。
-                p.local_seq = adapter.seal_snapshot_seq();
-                projections.push((key.clone(), p));
-            }
-        }
     }
     if !projections.is_empty() {
         adapter.notify_auto_relay_mirror_change();

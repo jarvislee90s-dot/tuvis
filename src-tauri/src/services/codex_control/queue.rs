@@ -2008,23 +2008,48 @@ impl ActionStore {
         action_id: &str,
         device_id: &str,
     ) -> Result<BarrierRelease, StoreError> {
+        self.force_release_barrier_scoped(
+            action_id,
+            device_id,
+            dao::ForceReleaseScope::Legacy {
+                reject_ordinary_nq_accepted_unbound: false,
+            },
+        )
+    }
+
+    pub(crate) fn force_release_barrier_scoped(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        scope: dao::ForceReleaseScope,
+    ) -> Result<BarrierRelease, StoreError> {
         let permit_gate = self.uia_write_permit_gate();
         let _permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
         self.with(|c| {
             Self::map_force_release_row(
                 c,
-                dao::force_release_barrier_conn(c, action_id, device_id, now_ms())
-                    .map_err(db_err)?,
+                dao::force_release_barrier_checked_conn(
+                    c,
+                    action_id,
+                    device_id,
+                    now_ms(),
+                    scope,
+                    |commit| Ok::<_, rusqlite::Error>(commit()),
+                )
+                .map_err(db_err)?
+                .map_err(db_err)?,
             )
         })
     }
 
     /// 带提交同步点回调的人工解除保守屏障：先取得写许可锁与 SQLite 锁并完成 CAS UPDATE +
     /// 审计写入，再在 `tx.commit()` 前进入 `commit_gate` 核验最新实时状态。
-    pub fn force_release_barrier_with_commit_gate<E, F>(
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    pub(crate) fn force_release_barrier_with_commit_gate_scoped<E, F>(
         &self,
         action_id: &str,
         device_id: &str,
+        scope: dao::ForceReleaseScope,
         commit_gate: F,
     ) -> Result<Result<BarrierRelease, E>, StoreError>
     where
@@ -2040,6 +2065,7 @@ impl ActionStore {
                 action_id,
                 device_id,
                 now_ms(),
+                scope,
                 commit_gate,
             )
             .map_err(db_err)?
