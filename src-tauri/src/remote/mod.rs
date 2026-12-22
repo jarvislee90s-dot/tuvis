@@ -11112,6 +11112,9 @@ mod nq_a_only_source_tests {
                 unread_turned_green_at_ms: None,
                 dsh_instance_id: None,
                 dsh_subagent: None,
+                pending_object_id: None,
+                status_uncertain: None,
+                status_reason: None,
                 turn_termination: crate::session::TurnTermination::Unknown,
             })
             .collect(),
@@ -11310,6 +11313,9 @@ mod ordinary_dev_production_startup_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             turn_termination: crate::session::TurnTermination::Unknown,
         };
         let eligibility = crate::remote::ordinary_dev_native_send::evaluate_eligibility(

@@ -28337,6 +28337,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             turn_termination: crate::session::TurnTermination::Unknown,
         };
         let sessions = vec![session];
@@ -30957,6 +30960,9 @@ mod nq_task1_a_only_endpoint_tests {
                 unread_turned_green_at_ms: None,
                 dsh_instance_id: None,
                 dsh_subagent: None,
+                pending_object_id: None,
+                status_uncertain: None,
+                status_reason: None,
                 turn_termination: crate::session::TurnTermination::Unknown,
             })
             .collect(),
