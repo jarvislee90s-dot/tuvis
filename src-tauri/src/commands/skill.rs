@@ -38,18 +38,19 @@ pub fn install_skill(
 #[tauri::command]
 pub fn rescan_skills() -> Result<crate::services::ImportStats, String> {
     let home = dirs::home_dir().unwrap_or_default();
-    let mut skill_sources: Vec<crate::services::resource::SkillScanSource> = crate::adapter::TOOL_IDS
-        .iter()
-        .copied()
-        .filter_map(|tool_id| {
-            crate::adapter::primary_skill_dir(tool_id).map(|dir| {
-                crate::services::resource::SkillScanSource::Tool {
-                    id: tool_id.to_string(),
-                    dir,
-                }
+    let mut skill_sources: Vec<crate::services::resource::SkillScanSource> =
+        crate::adapter::TOOL_IDS
+            .iter()
+            .copied()
+            .filter_map(|tool_id| {
+                crate::adapter::primary_skill_dir(tool_id).map(|dir| {
+                    crate::services::resource::SkillScanSource::Tool {
+                        id: tool_id.to_string(),
+                        dir,
+                    }
+                })
             })
-        })
-        .collect();
+            .collect();
     skill_sources.push(crate::services::resource::SkillScanSource::Shared {
         dir: home.join(".agents").join("skills"),
     });
@@ -79,8 +80,7 @@ pub(crate) fn rescan_skills_with(
     plugin_sources: &[(String, std::path::PathBuf)],
     run_global_sync: bool,
 ) -> Result<crate::services::ImportStats, String> {
-    let _guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     {
         let conn = db
             .lock()
@@ -131,7 +131,9 @@ pub fn assign_skill_to_subagent(
     sub_agent_id: String,
 ) -> Result<(), String> {
     if tool_id == "antigravity" {
-        return Err("ANTIGRAVITY_DEDICATED_IPC: use the dedicated Antigravity resource API".to_string());
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: use the dedicated Antigravity resource API".to_string(),
+        );
     }
     // W5：未勾选工具的分配操作直接拒绝（数据保留在 DB）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
@@ -244,7 +246,10 @@ mod tests {
                 id: "claude".into(),
                 dir: h1.join(".claude").join("skills"),
             }];
-            let _ = tx1.send(("rescan", rescan_skills_with(&h1, &db1, &sources, &[], false).map(|_| ())));
+            let _ = tx1.send((
+                "rescan",
+                rescan_skills_with(&h1, &db1, &sources, &[], false).map(|_| ()),
+            ));
         });
 
         let h2 = home.clone();
@@ -282,7 +287,9 @@ mod tests {
         });
 
         for _ in 0..2 {
-            let (tag, res) = rx.recv_timeout(Duration::from_secs(3)).expect("concurrent rescan+install deadlock");
+            let (tag, res) = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("concurrent rescan+install deadlock");
             res.unwrap_or_else(|e| panic!("{tag} failed: {e}"));
         }
         assert!(home.join(".tuvis/skills/alpha/SKILL.md").is_file());
@@ -309,7 +316,10 @@ mod tests {
                 id: "claude".into(),
                 dir: h1.join(".claude").join("skills"),
             }];
-            let _ = tx1.send(("rescan", rescan_skills_with(&h1, &db1, &sources, &[], false).map(|_| ())));
+            let _ = tx1.send((
+                "rescan",
+                rescan_skills_with(&h1, &db1, &sources, &[], false).map(|_| ()),
+            ));
         });
 
         let h2 = home.clone();
@@ -317,12 +327,23 @@ mod tests {
         std::thread::spawn(move || {
             let _g = crate::services::resource::antigravity::actions::lock_skill_mutations();
             let conn = db2.lock().unwrap();
-            let errs = crate::services::resource::antigravity::actions::disable_all_deployments(&h2, &conn);
-            let _ = tx.send(("toggle", if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }));
+            let errs = crate::services::resource::antigravity::actions::disable_all_deployments(
+                &h2, &conn,
+            );
+            let _ = tx.send((
+                "toggle",
+                if errs.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errs.join("; "))
+                },
+            ));
         });
 
         for _ in 0..2 {
-            let (tag, res) = rx.recv_timeout(Duration::from_secs(3)).expect("concurrent rescan+toggle deadlock");
+            let (tag, res) = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("concurrent rescan+toggle deadlock");
             res.unwrap_or_else(|e| panic!("{tag} failed: {e}"));
         }
     }

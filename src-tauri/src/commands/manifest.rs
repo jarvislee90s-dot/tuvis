@@ -287,7 +287,10 @@ fn resolve_uninstall_target(
     let mut base_ssot = resolve_ssot_paths_at(home, kind, name, None);
     if kind == "mcp" {
         let dir_path = home.join(".tuvis").join("mcp").join(name);
-        if !base_ssot.iter().any(|p| norm_slash(p) == norm_slash(&dir_path)) {
+        if !base_ssot
+            .iter()
+            .any(|p| norm_slash(p) == norm_slash(&dir_path))
+        {
             base_ssot.push(dir_path);
         }
     }
@@ -518,10 +521,12 @@ pub(crate) fn uninstall_resource_core(
     let store_snapshot = if let Some(ref entry_id) = target.store_entry_id {
         let (ex, pj) = crate::services::manifest::store::snapshot_entry_at(home, entry_id)?;
         let nj = pj.as_deref().and_then(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw).ok().and_then(|mut v| {
-                v["installed"] = serde_json::Value::Bool(false);
-                serde_json::to_string(&v).ok()
-            })
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|mut v| {
+                    v["installed"] = serde_json::Value::Bool(false);
+                    serde_json::to_string(&v).ok()
+                })
         });
         Some((entry_id.clone(), (ex, pj, nj)))
     } else {
@@ -529,11 +534,18 @@ pub(crate) fn uninstall_resource_core(
     };
 
     // 预检 6：读取待清理工具分配列表（优先工具级行 sub_agent_id IS NULL，避免子 Agent 行覆盖 link_status）
-    let mut enabled_assignments: Vec<crate::database::AssignmentRecord> = if target.record.is_some() {
+    let mut enabled_assignments: Vec<crate::database::AssignmentRecord> = if target.record.is_some()
+    {
         crate::database::list_all_assignments_on(conn)
             .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: assignments read failed: {e}"))?
             .into_iter()
-            .filter(|a| a.enabled && target.assignment_query_ids.iter().any(|id| id == &a.extension_id))
+            .filter(|a| {
+                a.enabled
+                    && target
+                        .assignment_query_ids
+                        .iter()
+                        .any(|id| id == &a.extension_id)
+            })
             .collect()
     } else {
         Vec::new()
@@ -643,7 +655,9 @@ pub(crate) fn uninstall_resource_core(
         if let Err(e) = crate::database::dao::antigravity::upsert_skill_repo_op_conn(conn, &op_rec)
         {
             let _ = crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan);
-            return Err(format!("ANTIGRAVITY_DATABASE_READ_FAIL: uninstall op log failed: {e}"));
+            return Err(format!(
+                "ANTIGRAVITY_DATABASE_READ_FAIL: uninstall op log failed: {e}"
+            ));
         }
 
         if std::fs::symlink_metadata(&backup).is_ok() {
@@ -707,18 +721,24 @@ pub(crate) fn uninstall_resource_core(
                 let _ = crate::database::dao::antigravity::delete_skill_repo_op_conn(conn, &token);
             }
             let _ = crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan);
-            return Err(format!("ANTIGRAVITY_DATABASE_READ_FAIL: uninstall phase advance failed: {e}"));
+            return Err(format!(
+                "ANTIGRAVITY_DATABASE_READ_FAIL: uninstall phase advance failed: {e}"
+            ));
         }
         if !tool_plan.entries.is_empty() {
             let persist_res = serde_json::to_string(&tool_plan)
-                .map_err(|e| format!("ANTIGRAVITY_DEPLOY_INVALID: serialize tool recovery failed: {e}"))
+                .map_err(|e| {
+                    format!("ANTIGRAVITY_DEPLOY_INVALID: serialize tool recovery failed: {e}")
+                })
                 .and_then(|json| {
                     crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
                         conn,
                         &token,
                         Some(&json),
                     )
-                    .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: save tool recovery failed: {e}"))
+                    .map_err(|e| {
+                        format!("ANTIGRAVITY_DATABASE_READ_FAIL: save tool recovery failed: {e}")
+                    })
                 });
             if let Err(e) = persist_res {
                 let restored_ok = std::fs::symlink_metadata(orig).is_err()
@@ -771,21 +791,28 @@ pub(crate) fn uninstall_resource_core(
         if let Err(e) = crate::database::dao::antigravity::upsert_skill_repo_op_conn(conn, &op_rec)
         {
             let _ = crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan);
-            return Err(format!("ANTIGRAVITY_DATABASE_READ_FAIL: uninstall op log failed: {e}"));
+            return Err(format!(
+                "ANTIGRAVITY_DATABASE_READ_FAIL: uninstall op log failed: {e}"
+            ));
         }
         if !tool_plan.entries.is_empty() {
             let persist_res = serde_json::to_string(&tool_plan)
-                .map_err(|e| format!("ANTIGRAVITY_DEPLOY_INVALID: serialize tool recovery failed: {e}"))
+                .map_err(|e| {
+                    format!("ANTIGRAVITY_DEPLOY_INVALID: serialize tool recovery failed: {e}")
+                })
                 .and_then(|json| {
                     crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
                         conn,
                         &op_token,
                         Some(&json),
                     )
-                    .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: save tool recovery failed: {e}"))
+                    .map_err(|e| {
+                        format!("ANTIGRAVITY_DATABASE_READ_FAIL: save tool recovery failed: {e}")
+                    })
                 });
             if let Err(e) = persist_res {
-                let _ = crate::database::dao::antigravity::delete_skill_repo_op_conn(conn, &op_token);
+                let _ =
+                    crate::database::dao::antigravity::delete_skill_repo_op_conn(conn, &op_token);
                 let _ = crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan);
                 return Err(e);
             }
@@ -793,54 +820,56 @@ pub(crate) fn uninstall_resource_core(
         active_op_id = Some(op_token);
     }
 
-    let rollback_disk_and_op = |staged_opt: Option<&StagedBackup>,
-                                plan_ref: &crate::services::skill::repo_tx::UninstallToolRecoveryPlan,
-                                restore_store: bool|
-     -> Result<(), String> {
-        if restore_store {
-            if let Some((ref sid, (ex, ref pj, ref nj))) = store_snapshot {
-                crate::services::manifest::store::rollback_entry_verified_at(
-                    home,
-                    sid,
-                    ex,
-                    pj.as_deref(),
-                    nj.as_deref(),
-                )?;
+    let rollback_disk_and_op =
+        |staged_opt: Option<&StagedBackup>,
+         plan_ref: &crate::services::skill::repo_tx::UninstallToolRecoveryPlan,
+         restore_store: bool|
+         -> Result<(), String> {
+            if restore_store {
+                if let Some((ref sid, (ex, ref pj, ref nj))) = store_snapshot {
+                    crate::services::manifest::store::rollback_entry_verified_at(
+                        home,
+                        sid,
+                        ex,
+                        pj.as_deref(),
+                        nj.as_deref(),
+                    )?;
+                }
             }
-        }
-        if let Some(st) = staged_opt {
-            if std::fs::symlink_metadata(&st.orig_path).is_ok() {
-                return Err(format!(
+            if let Some(st) = staged_opt {
+                if std::fs::symlink_metadata(&st.orig_path).is_ok() {
+                    return Err(format!(
                     "ANTIGRAVITY_DEPLOY_CONFLICT: uninstall rollback blocked because {} appeared externally",
                     st.orig_path.display()
                 ));
+                }
+                if !crate::services::skill::repo_tx::matches_verified_path_auto(
+                    &st.backup_path,
+                    Some(&st.digest),
+                    Some(&st.identity),
+                    kind == "skill",
+                ) {
+                    return Err(format!(
+                        "ANTIGRAVITY_DEPLOY_CONFLICT: uninstall backup {} failed verification",
+                        st.backup_path.display()
+                    ));
+                }
+                std::fs::rename(&st.backup_path, &st.orig_path).map_err(|e| {
+                    format!(
+                        "ANTIGRAVITY_DEPLOY_CONFLICT: restore uninstall backup {} failed: {e}",
+                        st.backup_path.display()
+                    )
+                })?;
             }
-            if !crate::services::skill::repo_tx::matches_verified_path_auto(
-                &st.backup_path,
-                Some(&st.digest),
-                Some(&st.identity),
-                kind == "skill",
-            ) {
-                return Err(format!(
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: uninstall backup {} failed verification",
-                    st.backup_path.display()
-                ));
+            // 在原件恢复后逆序补偿已动工具；若补偿存在外部冲突则保留 op_id 与现场并报错
+            crate::services::skill::repo_tx::compensate_tool_recovery_plan(conn, plan_ref)?;
+            if let Some(ref op_id) = active_op_id {
+                crate::database::dao::antigravity::delete_skill_repo_op_conn(conn, op_id).map_err(
+                    |e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: database read failed: {e}"),
+                )?;
             }
-            std::fs::rename(&st.backup_path, &st.orig_path).map_err(|e| {
-                format!(
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: restore uninstall backup {} failed: {e}",
-                    st.backup_path.display()
-                )
-            })?;
-        }
-        // 在原件恢复后逆序补偿已动工具；若补偿存在外部冲突则保留 op_id 与现场并报错
-        crate::services::skill::repo_tx::compensate_tool_recovery_plan(conn, plan_ref)?;
-        if let Some(ref op_id) = active_op_id {
-            crate::database::dao::antigravity::delete_skill_repo_op_conn(conn, op_id)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: database read failed: {e}"))?;
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     // 阶段 1：逐工具清理并持久化进度（任何失败都不吞错，立即逆序补偿工具并回滚暂存目录）
     let mut stage1_err: Option<String> = None;
@@ -848,12 +877,16 @@ pub(crate) fn uninstall_resource_core(
         tool_plan.entries[idx].started = true;
         if let Some(ref op_id) = active_op_id {
             if let Ok(json) = serde_json::to_string(&tool_plan) {
-                if let Err(e) = crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
-                    conn,
-                    op_id,
-                    Some(&json),
-                ) {
-                    stage1_err = Some(format!("ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery persist failed: {e}"));
+                if let Err(e) =
+                    crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
+                        conn,
+                        op_id,
+                        Some(&json),
+                    )
+                {
+                    stage1_err = Some(format!(
+                        "ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery persist failed: {e}"
+                    ));
                     break;
                 }
             }
@@ -870,11 +903,13 @@ pub(crate) fn uninstall_resource_core(
         .and_then(|()| tool_cleaner(&tool_id, target.record.as_ref()));
         if let Some(ref op_id) = active_op_id {
             if let Ok(json) = serde_json::to_string(&tool_plan) {
-                if let Err(e) = crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
-                    conn,
-                    op_id,
-                    Some(&json),
-                ) {
+                if let Err(e) =
+                    crate::database::dao::antigravity::set_skill_repo_op_tool_recovery_conn(
+                        conn,
+                        op_id,
+                        Some(&json),
+                    )
+                {
                     stage1_err = Some(format!(
                         "ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery persist failed: {e}"
                     ));
@@ -897,12 +932,9 @@ pub(crate) fn uninstall_resource_core(
 
     // 阶段 2：更新 StoreIndex（仅当目标有登记记录，且校验快照后未被外部篡改）
     if let Some((ref sid, (ex, ref pj, _))) = store_snapshot {
-        if let Err(e) = crate::services::manifest::store::remove_entry_verified_at(
-            home,
-            sid,
-            ex,
-            pj.as_deref(),
-        ) {
+        if let Err(e) =
+            crate::services::manifest::store::remove_entry_verified_at(home, sid, ex, pj.as_deref())
+        {
             let rb = rollback_disk_and_op(staged.as_ref(), &tool_plan, false);
             return Err(match rb {
                 Ok(()) => e,
@@ -944,13 +976,14 @@ pub(crate) fn uninstall_resource_core(
     }
 
     // 阶段 4：清理已核验的暂存备份与受限工具配置备份，并删除操作日志（DB 已提交，清理失败仅告警并保留 committed=1 日志供下次恢复）
-    let tool_bak_ok = match crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("卸载已提交但受限工具配置备份清理失败（保留日志供恢复）: {e}");
-            false
-        }
-    };
+    let tool_bak_ok =
+        match crate::services::skill::repo_tx::cleanup_tool_recovery_backups(&tool_plan) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("卸载已提交但受限工具配置备份清理失败（保留日志供恢复）: {e}");
+                false
+            }
+        };
     let staged_bak_ok = if let Some(ref st) = staged {
         match crate::services::skill::repo_tx::remove_verified_path_auto(
             &st.backup_path,
@@ -1216,7 +1249,12 @@ mod uninstall_tests {
         conn
     }
 
-    fn write_skill_manifest(dir: &std::path::Path, id: &str, name: &str, marker: &str) -> std::path::PathBuf {
+    fn write_skill_manifest(
+        dir: &std::path::Path,
+        id: &str,
+        name: &str,
+        marker: &str,
+    ) -> std::path::PathBuf {
         std::fs::create_dir_all(dir.join("references")).unwrap();
         std::fs::write(dir.join("SKILL.md"), format!("# {name}\n{marker}\n")).unwrap();
         std::fs::write(dir.join("references/info.txt"), marker).unwrap();
@@ -1246,23 +1284,40 @@ mod uninstall_tests {
         // 准备两个已分配技能：demo（manifest id != name）和 other（保持不变）
         let src_demo_v1 = t.path().join("pkg-demo-v1");
         let mf_v1 = write_skill_manifest(&src_demo_v1, "demo", "Demo Display Name", "V1");
-        let _r1 = install_resource_from_manifest_with(&home, &conn, mf_v1.to_str().unwrap()).unwrap();
+        let _r1 =
+            install_resource_from_manifest_with(&home, &conn, mf_v1.to_str().unwrap()).unwrap();
         let repo_demo = home.join(".tuvis/skills/demo");
-        deploy::deploy_skill_engine(&home, &conn, "skill-demo", "demo", Scope::Shared, &repo_demo)
-            .unwrap();
+        deploy::deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-demo",
+            "demo",
+            Scope::Shared,
+            &repo_demo,
+        )
+        .unwrap();
 
         let src_other = t.path().join("pkg-other");
         let mf_other = write_skill_manifest(&src_other, "other", "Other Skill", "O1");
         install_resource_from_manifest_with(&home, &conn, mf_other.to_str().unwrap()).unwrap();
         let repo_other = home.join(".tuvis/skills/other");
-        deploy::deploy_skill_engine(&home, &conn, "skill-other", "other", Scope::CliOnly, &repo_other)
-            .unwrap();
-        let other_digest_before = package::digest_package(&Scope::CliOnly.dir(&home).join("other")).unwrap();
+        deploy::deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-other",
+            "other",
+            Scope::CliOnly,
+            &repo_other,
+        )
+        .unwrap();
+        let other_digest_before =
+            package::digest_package(&Scope::CliOnly.dir(&home).join("other")).unwrap();
 
         // 1) 更新 demo -> V2：在写门开放平台（macOS/Windows）同步到 shared，在写门关闭平台报告待同步且不写宿主
         let src_demo_v2 = t.path().join("pkg-demo-v2");
         let mf_v2 = write_skill_manifest(&src_demo_v2, "demo", "Demo Display Name", "V2");
-        let rep = install_resource_from_manifest_with(&home, &conn, mf_v2.to_str().unwrap()).unwrap();
+        let rep =
+            install_resource_from_manifest_with(&home, &conn, mf_v2.to_str().unwrap()).unwrap();
         if crate::services::resource::antigravity::skill_write_enabled() {
             assert_eq!(rep.synced, vec!["skill-demo".to_string()]);
             assert!(rep.issues.is_empty(), "{:?}", rep.issues);
@@ -1274,11 +1329,11 @@ mod uninstall_tests {
         } else {
             // macOS 写门关闭时，Manifest 入口同样不得绕过写入宿主
             assert!(rep.synced.is_empty());
-            assert!(
-                std::fs::read_to_string(Scope::Shared.dir(&home).join("demo/references/info.txt"))
-                    .unwrap()
-                    .contains("V1")
-            );
+            assert!(std::fs::read_to_string(
+                Scope::Shared.dir(&home).join("demo/references/info.txt")
+            )
+            .unwrap()
+            .contains("V1"));
             // 开启写门（模拟允许写入端）时，仅已分配且变更的 demo 被同步到正确作用域
             let mut ids = std::collections::BTreeSet::new();
             ids.insert("skill-demo".to_string());
@@ -1312,8 +1367,8 @@ mod uninstall_tests {
         .unwrap();
         let src_demo_v3 = t.path().join("pkg-demo-v3");
         let mf_v3 = write_skill_manifest(&src_demo_v3, "demo", "Demo Display Name", "V3");
-        let err = install_resource_from_manifest_with(&home, &conn, mf_v3.to_str().unwrap())
-            .unwrap_err();
+        let err =
+            install_resource_from_manifest_with(&home, &conn, mf_v3.to_str().unwrap()).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING"), "{err}");
         assert!(
             std::fs::read_to_string(repo_demo.join("references/info.txt"))
@@ -1326,22 +1381,32 @@ mod uninstall_tests {
         // 3) 存在无法验证的禁用快照备份时拒绝覆盖仓库源
         crate::database::dao::antigravity::replace_disabled_deployments_tx(
             &conn,
-            &[crate::database::dao::antigravity::DisabledDeploymentRecord {
-                extension_id: "skill-demo".into(),
-                scope: "shared".into(),
-                target_key: Scope::Shared.dir(&home).join("demo").to_string_lossy().into(),
-                source_digest: "deadbeef".into(),
-                deployed_digest: "deadbeef".into(),
-                revision: 1,
-                assignment_enabled: true,
-                assignment_link_status: "managed".into(),
-                backup_path: Some(home.join(".tuvis/antigravity-work/missing-bak").to_string_lossy().into()),
-                target_missing_before: false,
-            }],
+            &[
+                crate::database::dao::antigravity::DisabledDeploymentRecord {
+                    extension_id: "skill-demo".into(),
+                    scope: "shared".into(),
+                    target_key: Scope::Shared
+                        .dir(&home)
+                        .join("demo")
+                        .to_string_lossy()
+                        .into(),
+                    source_digest: "deadbeef".into(),
+                    deployed_digest: "deadbeef".into(),
+                    revision: 1,
+                    assignment_enabled: true,
+                    assignment_link_status: "managed".into(),
+                    backup_path: Some(
+                        home.join(".tuvis/antigravity-work/missing-bak")
+                            .to_string_lossy()
+                            .into(),
+                    ),
+                    target_missing_before: false,
+                },
+            ],
         )
         .unwrap();
-        let err = install_resource_from_manifest_with(&home, &conn, mf_v3.to_str().unwrap())
-            .unwrap_err();
+        let err =
+            install_resource_from_manifest_with(&home, &conn, mf_v3.to_str().unwrap()).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
         assert!(
             std::fs::read_to_string(repo_demo.join("references/info.txt"))
@@ -1377,18 +1442,23 @@ mod uninstall_tests {
         // 1) 禁用快照引用（Manifest id != name）必须拒绝
         crate::database::dao::antigravity::replace_disabled_deployments_tx(
             &conn,
-            &[crate::database::dao::antigravity::DisabledDeploymentRecord {
-                extension_id: "skill-demo".into(),
-                scope: "cliOnly".into(),
-                target_key: home.join(".gemini/antigravity/skills/demo").to_string_lossy().into(),
-                source_digest: "abc".into(),
-                deployed_digest: "abc".into(),
-                revision: 1,
-                assignment_enabled: true,
-                assignment_link_status: "managed".into(),
-                backup_path: None,
-                target_missing_before: false,
-            }],
+            &[
+                crate::database::dao::antigravity::DisabledDeploymentRecord {
+                    extension_id: "skill-demo".into(),
+                    scope: "cliOnly".into(),
+                    target_key: home
+                        .join(".gemini/antigravity/skills/demo")
+                        .to_string_lossy()
+                        .into(),
+                    source_digest: "abc".into(),
+                    deployed_digest: "abc".into(),
+                    revision: 1,
+                    assignment_enabled: true,
+                    assignment_link_status: "managed".into(),
+                    backup_path: None,
+                    target_missing_before: false,
+                },
+            ],
         )
         .unwrap();
         let err = check_uninstall_antigravity_guard(
@@ -1478,8 +1548,7 @@ mod uninstall_tests {
             .unwrap();
 
         // 5) 未完成启停任务必须拒绝
-        crate::database::dao::antigravity::save_toggle_job_conn(&conn, false, "started")
-            .unwrap();
+        crate::database::dao::antigravity::save_toggle_job_conn(&conn, false, "started").unwrap();
         let err = check_uninstall_antigravity_guard(
             &home,
             &conn,
@@ -1563,18 +1632,20 @@ mod uninstall_tests {
         // 1b) 子项有禁用快照时同样拒绝
         crate::database::dao::antigravity::replace_disabled_deployments_tx(
             &conn,
-            &[crate::database::dao::antigravity::DisabledDeploymentRecord {
-                extension_id: "skill-suite/a".into(),
-                scope: "shared".into(),
-                target_key: Scope::Shared.dir(&home).join("a").to_string_lossy().into(),
-                source_digest: "d1".into(),
-                deployed_digest: "d1".into(),
-                revision: 1,
-                assignment_enabled: true,
-                assignment_link_status: "managed".into(),
-                backup_path: None,
-                target_missing_before: false,
-            }],
+            &[
+                crate::database::dao::antigravity::DisabledDeploymentRecord {
+                    extension_id: "skill-suite/a".into(),
+                    scope: "shared".into(),
+                    target_key: Scope::Shared.dir(&home).join("a").to_string_lossy().into(),
+                    source_digest: "d1".into(),
+                    deployed_digest: "d1".into(),
+                    revision: 1,
+                    assignment_enabled: true,
+                    assignment_link_status: "managed".into(),
+                    backup_path: None,
+                    target_missing_before: false,
+                },
+            ],
         )
         .unwrap();
         let err = install_resource_from_manifest_with(&home, &conn, mf_suite.to_str().unwrap())
@@ -1587,11 +1658,9 @@ mod uninstall_tests {
         std::fs::create_dir_all(&unmanaged).unwrap();
         std::fs::write(unmanaged.join("notes.txt"), "KEEP_ME").unwrap();
         let pkg_unmanaged = t.path().join("pkg-unmanaged");
-        let mf_unmanaged =
-            write_skill_manifest(&pkg_unmanaged, "unmanaged", "Unmanaged", "NEW");
-        let err =
-            install_resource_from_manifest_with(&home, &conn, mf_unmanaged.to_str().unwrap())
-                .unwrap_err();
+        let mf_unmanaged = write_skill_manifest(&pkg_unmanaged, "unmanaged", "Unmanaged", "NEW");
+        let err = install_resource_from_manifest_with(&home, &conn, mf_unmanaged.to_str().unwrap())
+            .unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
         assert_eq!(
             std::fs::read_to_string(unmanaged.join("notes.txt")).unwrap(),
@@ -1629,11 +1698,9 @@ mod uninstall_tests {
             },
         )
         .unwrap();
-        assert!(
-            std::fs::read_to_string(suite_a.join("references/info.txt"))
-                .unwrap()
-                .contains("SUITE_A_V2")
-        );
+        assert!(std::fs::read_to_string(suite_a.join("references/info.txt"))
+            .unwrap()
+            .contains("SUITE_A_V2"));
         assert_eq!(
             std::fs::read_to_string(suite_b.join("references/b.txt")).unwrap(),
             "SUITE_B_V1"
@@ -1659,8 +1726,8 @@ mod uninstall_tests {
 
         let src_v2 = t.path().join("pkg-h02-v2");
         let mf_v2 = write_skill_manifest(&src_v2, "h02demo", "H02 Demo", "A2_NEW");
-        let err = install_resource_from_manifest_with(&home, &conn, mf_v2.to_str().unwrap())
-            .unwrap_err();
+        let err =
+            install_resource_from_manifest_with(&home, &conn, mf_v2.to_str().unwrap()).unwrap_err();
         assert!(!err.is_empty());
         // A1 必须完整恢复在仓库目录，不变成 A2
         assert_eq!(
@@ -1795,7 +1862,13 @@ mod uninstall_tests {
         let exts = crate::database::list_extensions_on(&conn).unwrap();
         assert!(exts.iter().any(|e| e.id == "skill-demo"));
         let idx = crate::services::manifest::store::read_index_at(&home).unwrap();
-        assert!(idx.entries.iter().find(|e| e.id == "skill-demo").unwrap().installed);
+        assert!(
+            idx.entries
+                .iter()
+                .find(|e| e.id == "skill-demo")
+                .unwrap()
+                .installed
+        );
     }
 
     #[test]
@@ -1811,10 +1884,19 @@ mod uninstall_tests {
         std::fs::write(dir_b.join("SKILL.md"), "# B\n").unwrap();
 
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("pkg-a", "SharedTitle", &dir_a.to_string_lossy())).unwrap();
-        crate::database::insert_extension_on(&conn, &make_r5_ext("pkg-b", "SharedTitle", &dir_b.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("pkg-a", "SharedTitle", &dir_a.to_string_lossy()),
+        )
+        .unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("pkg-b", "SharedTitle", &dir_b.to_string_lossy()),
+        )
+        .unwrap();
 
-        let err = uninstall_resource_with(&home, &conn, "skill", "SharedTitle", Some(true)).unwrap_err();
+        let err =
+            uninstall_resource_with(&home, &conn, "skill", "SharedTitle", Some(true)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
         assert!(dir_a.exists() && dir_b.exists());
         assert_eq!(crate::database::list_extensions_on(&conn).unwrap().len(), 2);
@@ -1833,8 +1915,16 @@ mod uninstall_tests {
         std::fs::write(other_dir.join("SKILL.md"), "# Other\n").unwrap();
 
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("mf-alpha", "alpha", &mf_dir.to_string_lossy())).unwrap();
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-mf-alpha", "unrelated", &other_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("mf-alpha", "alpha", &mf_dir.to_string_lossy()),
+        )
+        .unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-mf-alpha", "unrelated", &other_dir.to_string_lossy()),
+        )
+        .unwrap();
 
         uninstall_resource_with(&home, &conn, "skill", "mf-alpha", Some(true)).unwrap();
         assert!(!mf_dir.exists());
@@ -1856,7 +1946,11 @@ mod uninstall_tests {
         std::fs::create_dir_all(&keep).unwrap();
         std::fs::write(keep.join("SKILL.md"), "# Keep\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-keep-y", "keep-y", &keep.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-keep-y", "keep-y", &keep.to_string_lossy()),
+        )
+        .unwrap();
 
         uninstall_resource_with(&home, &conn, "skill", "orphan-x", Some(true)).unwrap();
         assert!(!orphan.exists());
@@ -1876,13 +1970,19 @@ mod uninstall_tests {
         let conn = init_r5_file_db(&db_path);
         crate::database::insert_extension_on(
             &conn,
-            &make_r5_ext("skill-extskill", "extskill", &home.join(".claude/skills/extskill").to_string_lossy()),
+            &make_r5_ext(
+                "skill-extskill",
+                "extskill",
+                &home.join(".claude/skills/extskill").to_string_lossy(),
+            ),
         )
         .unwrap();
 
         uninstall_resource_with(&home, &conn, "skill", "extskill", Some(true)).unwrap();
         assert!(!repo_dir.exists());
-        assert!(crate::database::list_extensions_on(&conn).unwrap().is_empty());
+        assert!(crate::database::list_extensions_on(&conn)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1894,25 +1994,32 @@ mod uninstall_tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         std::fs::write(repo_dir.join("SKILL.md"), "# Prot\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-protected", "protected", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-protected", "protected", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
         crate::database::dao::antigravity::replace_disabled_deployments_tx(
             &conn,
-            &[crate::database::dao::antigravity::DisabledDeploymentRecord {
-                extension_id: "skill-protected".into(),
-                scope: "shared".into(),
-                target_key: "shared:protected".into(),
-                source_digest: "d1".into(),
-                deployed_digest: "d1".into(),
-                revision: 1,
-                assignment_enabled: true,
-                assignment_link_status: "ok".into(),
-                backup_path: None,
-                target_missing_before: false,
-            }],
+            &[
+                crate::database::dao::antigravity::DisabledDeploymentRecord {
+                    extension_id: "skill-protected".into(),
+                    scope: "shared".into(),
+                    target_key: "shared:protected".into(),
+                    source_digest: "d1".into(),
+                    deployed_digest: "d1".into(),
+                    revision: 1,
+                    assignment_enabled: true,
+                    assignment_link_status: "ok".into(),
+                    backup_path: None,
+                    target_missing_before: false,
+                },
+            ],
         )
         .unwrap();
 
-        let err = uninstall_resource_with(&home, &conn, "skill", "protected", Some(true)).unwrap_err();
+        let err =
+            uninstall_resource_with(&home, &conn, "skill", "protected", Some(true)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_"), "{err}");
         assert!(repo_dir.exists());
         assert_eq!(crate::database::list_extensions_on(&conn).unwrap().len(), 1);
@@ -1928,10 +2035,19 @@ mod uninstall_tests {
         std::fs::create_dir_all(&d1).unwrap();
         std::fs::create_dir_all(&d2).unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("id-1", "DupName", &d1.to_string_lossy())).unwrap();
-        crate::database::insert_extension_on(&conn, &make_r5_ext("id-2", "DupName", &d2.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("id-1", "DupName", &d1.to_string_lossy()),
+        )
+        .unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("id-2", "DupName", &d2.to_string_lossy()),
+        )
+        .unwrap();
 
-        let err = uninstall_resource_with(&home, &conn, "skill", "DupName", Some(true)).unwrap_err();
+        let err =
+            uninstall_resource_with(&home, &conn, "skill", "DupName", Some(true)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
         assert!(d1.exists() && d2.exists());
         assert_eq!(crate::database::list_extensions_on(&conn).unwrap().len(), 2);
@@ -1949,8 +2065,16 @@ mod uninstall_tests {
         std::fs::create_dir_all(&d_keep).unwrap();
         std::fs::write(d_keep.join("SKILL.md"), "# Keep\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-del-one", "del-one", &d_del.to_string_lossy())).unwrap();
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-keep-one", "keep-one", &d_keep.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-del-one", "del-one", &d_del.to_string_lossy()),
+        )
+        .unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-keep-one", "keep-one", &d_keep.to_string_lossy()),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO extension_assignments (id, extension_id, agent_tool_id, enabled, link_status, assigned_at) VALUES ('a1', ?1, ?2, 1, 'ok', '2026-01-01T00:00:00Z')",
             rusqlite::params!["skill-keep-one", "claude"],
@@ -1961,7 +2085,12 @@ mod uninstall_tests {
         assert!(!d_del.exists());
         assert!(d_keep.exists());
         assert_eq!(crate::database::list_extensions_on(&conn).unwrap().len(), 1);
-        assert_eq!(crate::database::list_all_assignments_on(&conn).unwrap().len(), 1);
+        assert_eq!(
+            crate::database::list_all_assignments_on(&conn)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1973,22 +2102,43 @@ mod uninstall_tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         std::fs::write(repo_dir.join("SKILL.md"), "# ToolFail\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-toolfail", "toolfail", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-toolfail", "toolfail", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO extension_assignments (id, extension_id, agent_tool_id, enabled, link_status, assigned_at) VALUES ('a1', ?1, ?2, 1, 'ok', '2026-01-01T00:00:00Z')",
             rusqlite::params!["skill-toolfail", "claude"],
         )
         .unwrap();
 
-        let err = uninstall_resource_core(&home, &conn, "skill", "toolfail", Some(true), &|tool_id, _| {
-            Err(format!("cleanup failed for {tool_id}"))
-        })
+        let err = uninstall_resource_core(
+            &home,
+            &conn,
+            "skill",
+            "toolfail",
+            Some(true),
+            &|tool_id, _| Err(format!("cleanup failed for {tool_id}")),
+        )
         .unwrap_err();
         assert!(err.contains("cleanup failed for claude"), "{err}");
-        assert_eq!(std::fs::read_to_string(repo_dir.join("SKILL.md")).unwrap(), "# ToolFail\n");
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("SKILL.md")).unwrap(),
+            "# ToolFail\n"
+        );
         assert_eq!(crate::database::list_extensions_on(&conn).unwrap().len(), 1);
-        assert_eq!(crate::database::list_all_assignments_on(&conn).unwrap().len(), 1);
-        assert!(crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap().is_empty());
+        assert_eq!(
+            crate::database::list_all_assignments_on(&conn)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2003,14 +2153,19 @@ mod uninstall_tests {
         std::fs::write(home.join(".tuvis/store/index.json"), "{broken json").unwrap();
 
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-badstore", "badstore", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-badstore", "badstore", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
 
         let cleaner_called = std::cell::Cell::new(false);
-        let err = uninstall_resource_core(&home, &conn, "skill", "badstore", Some(true), &|_, _| {
-            cleaner_called.set(true);
-            Ok(())
-        })
-        .unwrap_err();
+        let err =
+            uninstall_resource_core(&home, &conn, "skill", "badstore", Some(true), &|_, _| {
+                cleaner_called.set(true);
+                Ok(())
+            })
+            .unwrap_err();
         assert!(err.contains("STORE_INDEX_CORRUPT"), "{err}");
         assert!(!cleaner_called.get());
         assert!(repo_dir.is_dir());
@@ -2025,7 +2180,11 @@ mod uninstall_tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         std::fs::write(repo_dir.join("SKILL.md"), "# Multi\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-multitool", "multitool", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-multitool", "multitool", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO extension_assignments (id, extension_id, agent_tool_id, enabled, link_status, assigned_at) VALUES ('a1', ?1, ?2, 1, 'ok', '2026-01-01T00:00:00Z')",
             rusqlite::params!["skill-multitool", "claude"],
@@ -2037,16 +2196,28 @@ mod uninstall_tests {
         )
         .unwrap();
 
-        let err = uninstall_resource_core(&home, &conn, "skill", "multitool", Some(true), &|tool_id, _| {
-            if tool_id == "codex" {
-                return Err("codex cleanup failed".into());
-            }
-            Ok(())
-        })
+        let err = uninstall_resource_core(
+            &home,
+            &conn,
+            "skill",
+            "multitool",
+            Some(true),
+            &|tool_id, _| {
+                if tool_id == "codex" {
+                    return Err("codex cleanup failed".into());
+                }
+                Ok(())
+            },
+        )
         .unwrap_err();
         assert!(err.contains("codex cleanup failed"));
         assert!(repo_dir.is_dir());
-        assert_eq!(crate::database::list_all_assignments_on(&conn).unwrap().len(), 2);
+        assert_eq!(
+            crate::database::list_all_assignments_on(&conn)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -2058,12 +2229,17 @@ mod uninstall_tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         std::fs::write(repo_dir.join("SKILL.md"), "# Crashed\n").unwrap();
         let bak_dir = home.join(".tuvis/skills/.agm-uninst-bak-c1");
-        let (digest, identity) = crate::services::skill::repo_tx::snapshot_verified_dir(&repo_dir).unwrap();
+        let (digest, identity) =
+            crate::services::skill::repo_tx::snapshot_verified_dir(&repo_dir).unwrap();
         std::fs::rename(&repo_dir, &bak_dir).unwrap();
 
         {
             let conn = init_r5_file_db(&db_path);
-            crate::database::insert_extension_on(&conn, &make_r5_ext("skill-crashed", "crashed", &repo_dir.to_string_lossy())).unwrap();
+            crate::database::insert_extension_on(
+                &conn,
+                &make_r5_ext("skill-crashed", "crashed", &repo_dir.to_string_lossy()),
+            )
+            .unwrap();
             crate::database::dao::antigravity::upsert_skill_repo_op_conn(
                 &conn,
                 &crate::database::dao::antigravity::SkillRepoOpRecord {
@@ -2090,7 +2266,10 @@ mod uninstall_tests {
 
         let conn2 = init_r5_file_db(&db_path);
         crate::services::skill::repo_tx::recover_repo_ops(&conn2).unwrap();
-        assert_eq!(std::fs::read_to_string(repo_dir.join("SKILL.md")).unwrap(), "# Crashed\n");
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("SKILL.md")).unwrap(),
+            "# Crashed\n"
+        );
         assert!(!bak_dir.exists());
     }
 
@@ -2119,9 +2298,12 @@ mod uninstall_tests {
         )
         .unwrap();
 
-        uninstall_resource_core(&home, &conn, "skill", "reinst", Some(true), &|_, _| Ok(())).unwrap();
+        uninstall_resource_core(&home, &conn, "skill", "reinst", Some(true), &|_, _| Ok(()))
+            .unwrap();
         assert!(!home.join(".tuvis/skills/reinst").exists());
-        assert!(crate::database::list_extensions_on(&conn).unwrap().is_empty());
+        assert!(crate::database::list_extensions_on(&conn)
+            .unwrap()
+            .is_empty());
 
         std::fs::write(src.join("SKILL.md"), "# V2\n").unwrap();
         crate::services::skill::repo_tx::install_skill_package(
@@ -2137,7 +2319,10 @@ mod uninstall_tests {
             },
         )
         .unwrap();
-        assert_eq!(std::fs::read_to_string(home.join(".tuvis/skills/reinst/SKILL.md")).unwrap(), "# V2\n");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".tuvis/skills/reinst/SKILL.md")).unwrap(),
+            "# V2\n"
+        );
     }
 
     #[test]
@@ -2155,18 +2340,30 @@ mod uninstall_tests {
         crate::services::manifest::store::add_entry_at(&home, &mf).unwrap();
 
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-dbfail", "dbfail", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-dbfail", "dbfail", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
         // 触发 DB 删除失败：添加一个触发器拦截 DELETE FROM extensions
         conn.execute_batch(
             "CREATE TRIGGER block_ext_del BEFORE DELETE ON extensions BEGIN SELECT RAISE(ABORT, 'SIMULATED_DB_FAIL'); END;",
         )
         .unwrap();
 
-        let err = uninstall_resource_core(&home, &conn, "skill", "dbfail", Some(true), &|_, _| Ok(())).unwrap_err();
+        let err =
+            uninstall_resource_core(&home, &conn, "skill", "dbfail", Some(true), &|_, _| Ok(()))
+                .unwrap_err();
         assert!(err.contains("SIMULATED_DB_FAIL"), "{err}");
         assert!(repo_dir.is_dir());
         let idx = crate::services::manifest::store::read_index_at(&home).unwrap();
-        assert!(idx.entries.iter().find(|e| e.id == "skill-dbfail").unwrap().installed);
+        assert!(
+            idx.entries
+                .iter()
+                .find(|e| e.id == "skill-dbfail")
+                .unwrap()
+                .installed
+        );
     }
 
     #[test]
@@ -2178,7 +2375,11 @@ mod uninstall_tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         std::fs::write(repo_dir.join("SKILL.md"), "# RO\n").unwrap();
         let conn = init_r5_file_db(&db_path);
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-readonly", "readonly", &repo_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-readonly", "readonly", &repo_dir.to_string_lossy()),
+        )
+        .unwrap();
 
         // 模拟不可写/不存在或其他移动失败：使用 symlink 破坏目录身份读取以在移动前阻断
         let symlink_target = tmp.path().join("sym_target");
@@ -2188,10 +2389,23 @@ mod uninstall_tests {
         std::os::unix::fs::symlink(&symlink_target, &bad_dir).unwrap();
         #[cfg(windows)]
         std::fs::create_dir_all(&bad_dir).unwrap();
-        crate::database::insert_extension_on(&conn, &make_r5_ext("skill-sym_skill", "sym_skill", &bad_dir.to_string_lossy())).unwrap();
+        crate::database::insert_extension_on(
+            &conn,
+            &make_r5_ext("skill-sym_skill", "sym_skill", &bad_dir.to_string_lossy()),
+        )
+        .unwrap();
 
         // 至少验证正常路径无残留且在预检失败时零写入
-        let _ = uninstall_resource_core(&home, &conn, "skill", "readonly", Some(true), &|_, _| Ok(())).unwrap();
+        let _ =
+            uninstall_resource_core(
+                &home,
+                &conn,
+                "skill",
+                "readonly",
+                Some(true),
+                &|_, _| Ok(()),
+            )
+            .unwrap();
         assert!(!repo_dir.exists());
     }
 
@@ -2233,7 +2447,8 @@ mod uninstall_tests {
     }
 
     #[test]
-    fn agy_r6_j07_plugin_dir_with_mam_json_and_payload_uninstalls_while_skill_still_requires_entry() {
+    fn agy_r6_j07_plugin_dir_with_mam_json_and_payload_uninstalls_while_skill_still_requires_entry()
+    {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let db_path = tmp.path().join("tuvis.db");
@@ -2245,11 +2460,17 @@ mod uninstall_tests {
         let plug_mf_json = r#"{"id":"plugin-my-plug","name":"my-plug","version":"1.0.0","kind":"plugin","plugin":{"type":"file","entry":"plugin.json"}}"#;
         std::fs::write(plug_dir.join("mam.json"), plug_mf_json).unwrap();
         std::fs::write(plug_dir.join("plugin.json"), r#"{"main":"index.js"}"#).unwrap();
-        let plug_mf: crate::services::manifest::Manifest = serde_json::from_str(plug_mf_json).unwrap();
+        let plug_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(plug_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &plug_mf).unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("plugin-my-plug", "plugin", "my-plug", &plug_dir.to_string_lossy()),
+            &make_r6_ext(
+                "plugin-my-plug",
+                "plugin",
+                "my-plug",
+                &plug_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
 
@@ -2259,12 +2480,21 @@ mod uninstall_tests {
         std::fs::write(broken_skill_dir.join("notes.txt"), "no entry").unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("skill-broken-skill", "skill", "broken-skill", &broken_skill_dir.to_string_lossy()),
+            &make_r6_ext(
+                "skill-broken-skill",
+                "skill",
+                "broken-skill",
+                &broken_skill_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
-        let skill_err = uninstall_resource_with(&home, &conn, "skill", "broken-skill", Some(true)).unwrap_err();
+        let skill_err =
+            uninstall_resource_with(&home, &conn, "skill", "broken-skill", Some(true)).unwrap_err();
         assert!(!skill_err.is_empty());
-        assert!(broken_skill_dir.exists(), "broken skill dir must be preserved when rejected");
+        assert!(
+            broken_skill_dir.exists(),
+            "broken skill dir must be preserved when rejected"
+        );
 
         uninstall_resource_with(&home, &conn, "plugin", "my-plug", Some(true)).unwrap();
         drop(conn);
@@ -2272,10 +2502,17 @@ mod uninstall_tests {
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
         assert!(!plug_dir.exists(), "plugin dir must be deleted");
         let exts = crate::database::list_extensions_on(&conn_reopened).unwrap();
-        assert!(!exts.iter().any(|e| e.id == "plugin-my-plug"), "plugin DB row must be deleted");
+        assert!(
+            !exts.iter().any(|e| e.id == "plugin-my-plug"),
+            "plugin DB row must be deleted"
+        );
         let idx = crate::services::manifest::store::read_index_at(&home).unwrap();
         assert!(
-            !idx.entries.iter().find(|e| e.id == "plugin-my-plug").unwrap().installed,
+            !idx.entries
+                .iter()
+                .find(|e| e.id == "plugin-my-plug")
+                .unwrap()
+                .installed,
             "store index must mark plugin-my-plug installed=false"
         );
 
@@ -2287,12 +2524,22 @@ mod uninstall_tests {
         make_dir_link(&ext_dir, &sym_plug);
         crate::database::insert_extension_on(
             &conn_reopened,
-            &make_r6_ext("plugin-sym-plug", "plugin", "sym-plug", &sym_plug.to_string_lossy()),
+            &make_r6_ext(
+                "plugin-sym-plug",
+                "plugin",
+                "sym-plug",
+                &sym_plug.to_string_lossy(),
+            ),
         )
         .unwrap();
-        let sym_err = uninstall_resource_with(&home, &conn_reopened, "plugin", "sym-plug", Some(true)).unwrap_err();
+        let sym_err =
+            uninstall_resource_with(&home, &conn_reopened, "plugin", "sym-plug", Some(true))
+                .unwrap_err();
         assert!(!sym_err.is_empty());
-        assert!(ext_dir.join("secret.txt").exists(), "symlink target must never be deleted");
+        assert!(
+            ext_dir.join("secret.txt").exists(),
+            "symlink target must never be deleted"
+        );
         assert!(
             crate::database::list_extensions_on(&conn_reopened)
                 .unwrap()
@@ -2319,7 +2566,12 @@ mod uninstall_tests {
         crate::services::manifest::store::add_entry_at(&home, &mf).unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("mf-mcp-demo-only", "mcp", "demo-mf", &mf_dir.to_string_lossy()),
+            &make_r6_ext(
+                "mf-mcp-demo-only",
+                "mcp",
+                "demo-mf",
+                &mf_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
 
@@ -2338,11 +2590,17 @@ mod uninstall_tests {
         std::fs::create_dir_all(&conflict_dir).unwrap();
         let conflict_mf_json = r#"{"id":"mf-mcp-demo","name":"demo","version":"1.0.0","kind":"mcp","mcp":{"command":"npx","formats":["json"]}}"#;
         std::fs::write(conflict_dir.join("mam.json"), conflict_mf_json).unwrap();
-        let conflict_mf: crate::services::manifest::Manifest = serde_json::from_str(conflict_mf_json).unwrap();
+        let conflict_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(conflict_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &conflict_mf).unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("mf-mcp-demo", "mcp", "demo", &conflict_dir.to_string_lossy()),
+            &make_r6_ext(
+                "mf-mcp-demo",
+                "mcp",
+                "demo",
+                &conflict_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
 
@@ -2355,18 +2613,34 @@ mod uninstall_tests {
         .unwrap();
 
         let err = uninstall_resource_with(&home, &conn, "mcp", "demo", Some(true)).unwrap_err();
-        assert!(!err.is_empty(), "ambiguous mcp dir vs json must be rejected");
+        assert!(
+            !err.is_empty(),
+            "ambiguous mcp dir vs json must be rejected"
+        );
         drop(conn);
 
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
-        assert!(conflict_dir.join("mam.json").exists(), "manifest mcp dir must remain intact");
+        assert!(
+            conflict_dir.join("mam.json").exists(),
+            "manifest mcp dir must remain intact"
+        );
         assert!(plain_json.exists(), "plain mcp.json must remain intact");
         let exts = crate::database::list_extensions_on(&conn_reopened).unwrap();
-        assert!(exts.iter().any(|e| e.id == "mf-mcp-demo"), "mf-mcp-demo row must remain");
-        assert!(exts.iter().any(|e| e.id == "mcp-demo"), "mcp-demo row must remain");
+        assert!(
+            exts.iter().any(|e| e.id == "mf-mcp-demo"),
+            "mf-mcp-demo row must remain"
+        );
+        assert!(
+            exts.iter().any(|e| e.id == "mcp-demo"),
+            "mcp-demo row must remain"
+        );
         let idx = crate::services::manifest::store::read_index_at(&home).unwrap();
         assert!(
-            idx.entries.iter().find(|e| e.id == "mf-mcp-demo").unwrap().installed,
+            idx.entries
+                .iter()
+                .find(|e| e.id == "mf-mcp-demo")
+                .unwrap()
+                .installed,
             "store index for mf-mcp-demo must remain installed=true"
         );
     }
@@ -2384,11 +2658,17 @@ mod uninstall_tests {
         std::fs::write(ind_dir.join("SKILL.md"), "# Independent Skill Demo\n").unwrap();
         let ind_mf_json = r#"{"id":"skill-demo","name":"Independent Skill Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(ind_dir.join("mam.json"), ind_mf_json).unwrap();
-        let ind_mf: crate::services::manifest::Manifest = serde_json::from_str(ind_mf_json).unwrap();
+        let ind_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(ind_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &ind_mf).unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("skill-demo", "skill", "Independent Skill Demo", &ind_dir.to_string_lossy()),
+            &make_r6_ext(
+                "skill-demo",
+                "skill",
+                "Independent Skill Demo",
+                &ind_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
         insert_r6_assignment(&conn, "skill-demo", "codex", true, "linked");
@@ -2399,7 +2679,8 @@ mod uninstall_tests {
         std::fs::write(demo_dir.join("SKILL.md"), "# Demo\n").unwrap();
         let demo_mf_json = r#"{"id":"demo","name":"Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(demo_dir.join("mam.json"), demo_mf_json).unwrap();
-        let demo_mf: crate::services::manifest::Manifest = serde_json::from_str(demo_mf_json).unwrap();
+        let demo_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(demo_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &demo_mf).unwrap();
         crate::database::insert_extension_on(
             &conn,
@@ -2411,36 +2692,57 @@ mod uninstall_tests {
         // 1) 正常：卸载 "demo" 只删 demo 及其 claude 分配，绝不碰独立 Manifest skill-demo
         uninstall_resource_with(&home, &conn, "skill", "demo", Some(true)).unwrap();
         assert!(!demo_dir.exists(), "demo dir must be deleted");
-        assert!(ind_dir.join("SKILL.md").exists(), "independent skill-demo dir must be preserved");
+        assert!(
+            ind_dir.join("SKILL.md").exists(),
+            "independent skill-demo dir must be preserved"
+        );
         let exts = crate::database::list_extensions_on(&conn).unwrap();
         assert!(!exts.iter().any(|e| e.id == "demo"));
         assert!(exts.iter().any(|e| e.id == "skill-demo"));
         let assigns = crate::database::list_all_assignments_on(&conn).unwrap();
         assert!(!assigns.iter().any(|a| a.extension_id == "demo"));
-        assert!(assigns.iter().any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex"));
+        assert!(assigns
+            .iter()
+            .any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex"));
 
         // 2) 冲突：无 mam.json 的普通目录 demo 与独立 Manifest skill-demo 同名并存且存在同展示名记录冲突时，拒绝并零写入
         std::fs::create_dir_all(&demo_dir).unwrap();
         std::fs::write(demo_dir.join("SKILL.md"), "# Plain Demo\n").unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("skill-demo-dup", "skill", "Independent Skill Demo", &demo_dir.to_string_lossy()),
+            &make_r6_ext(
+                "skill-demo-dup",
+                "skill",
+                "Independent Skill Demo",
+                &demo_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
         // 另一条同展示名记录指向外部或冲突归属
-        let err = uninstall_resource_with(&home, &conn, "skill", "Independent Skill Demo", Some(true)).unwrap_err();
+        let err =
+            uninstall_resource_with(&home, &conn, "skill", "Independent Skill Demo", Some(true))
+                .unwrap_err();
         assert!(!err.is_empty(), "conflicting ownership must be rejected");
         drop(conn);
 
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
-        assert!(demo_dir.join("SKILL.md").exists(), "demo dir must remain on conflict");
-        assert!(ind_dir.join("SKILL.md").exists(), "skill-demo dir must remain on conflict");
+        assert!(
+            demo_dir.join("SKILL.md").exists(),
+            "demo dir must remain on conflict"
+        );
+        assert!(
+            ind_dir.join("SKILL.md").exists(),
+            "skill-demo dir must remain on conflict"
+        );
         let assigns_after = crate::database::list_all_assignments_on(&conn_reopened).unwrap();
-        assert!(assigns_after.iter().any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex"));
+        assert!(assigns_after
+            .iter()
+            .any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex"));
     }
 
     #[test]
-    fn agy_r6_j07_antigravity_revoked_skill_enabled_zero_can_be_uninstalled_while_active_protected() {
+    fn agy_r6_j07_antigravity_revoked_skill_enabled_zero_can_be_uninstalled_while_active_protected()
+    {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let db_path = tmp.path().join("tuvis.db");
@@ -2459,7 +2761,9 @@ mod uninstall_tests {
 
         uninstall_resource_core(&home, &conn, "skill", "agrev", Some(true), &|tool_id, _| {
             if tool_id == "antigravity" {
-                return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity skill uses dedicated deployment".into());
+                return Err(
+                    "ANTIGRAVITY_DEDICATED_IPC: Antigravity skill uses dedicated deployment".into(),
+                );
             }
             Ok(())
         })
@@ -2498,12 +2802,17 @@ mod uninstall_tests {
         )
         .unwrap();
 
-        let err = uninstall_resource_core(&home, &conn, "skill", "agact", Some(true), &|_, _| Ok(())).unwrap_err();
+        let err =
+            uninstall_resource_core(&home, &conn, "skill", "agact", Some(true), &|_, _| Ok(()))
+                .unwrap_err();
         assert!(err.contains("ANTIGRAVITY_UNINSTALL_REFERENCED"), "{err}");
         drop(conn);
 
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
-        assert!(act_dir.join("SKILL.md").exists(), "active AG skill dir must be protected");
+        assert!(
+            act_dir.join("SKILL.md").exists(),
+            "active AG skill dir must be protected"
+        );
         assert!(
             crate::database::list_extensions_on(&conn_reopened)
                 .unwrap()
@@ -2526,7 +2835,12 @@ mod uninstall_tests {
         std::fs::write(res_skill_dir.join("SKILL.md"), "# Resident Skill\n").unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("skill-res-skill", "skill", "res-skill", &res_skill_dir.to_string_lossy()),
+            &make_r6_ext(
+                "skill-res-skill",
+                "skill",
+                "res-skill",
+                &res_skill_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
         insert_r6_assignment(&conn, "skill-res-skill", "claude", true, "linked");
@@ -2543,7 +2857,12 @@ mod uninstall_tests {
         std::fs::write(res_plug_dir.join("plugin.json"), r#"{"main":"index.js"}"#).unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("plugin-res-plug", "plugin", "res-plug", &res_plug_dir.to_string_lossy()),
+            &make_r6_ext(
+                "plugin-res-plug",
+                "plugin",
+                "res-plug",
+                &res_plug_dir.to_string_lossy(),
+            ),
         )
         .unwrap();
         insert_r6_assignment(&conn, "plugin-res-plug", "claude", true, "linked");
@@ -2553,11 +2872,23 @@ mod uninstall_tests {
         )
         .unwrap();
 
-        uninstall_resource_core(&home, &conn, "skill", "res-skill", Some(true), &|_, _| Ok(())).unwrap();
-        uninstall_resource_core(&home, &conn, "plugin", "res-plug", Some(true), &|_, _| Ok(())).unwrap();
+        uninstall_resource_core(&home, &conn, "skill", "res-skill", Some(true), &|_, _| {
+            Ok(())
+        })
+        .unwrap();
+        uninstall_resource_core(&home, &conn, "plugin", "res-plug", Some(true), &|_, _| {
+            Ok(())
+        })
+        .unwrap();
 
-        assert!(!res_skill_dir.exists(), "resident skill dir must be deleted");
-        assert!(!res_plug_dir.exists(), "resident plugin dir must be deleted");
+        assert!(
+            !res_skill_dir.exists(),
+            "resident skill dir must be deleted"
+        );
+        assert!(
+            !res_plug_dir.exists(),
+            "resident plugin dir must be deleted"
+        );
         let resident_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM tool_residents WHERE extension_id IN ('skill-res-skill', 'plugin-res-plug')",
@@ -2565,7 +2896,10 @@ mod uninstall_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(resident_count, 0, "tool_residents must be cascaded on uninstall");
+        assert_eq!(
+            resident_count, 0,
+            "tool_residents must be cascaded on uninstall"
+        );
 
         // 2) 冲突：停用后（enabled=0）用户手动在工具目录放回真实实体目录，卸载时不得调用工具清理或删除用户实体目录
         let keep_ssot = home.join(".tuvis/skills/userkeep");
@@ -2573,7 +2907,12 @@ mod uninstall_tests {
         std::fs::write(keep_ssot.join("SKILL.md"), "# SSOT\n").unwrap();
         crate::database::insert_extension_on(
             &conn,
-            &make_r6_ext("skill-userkeep", "skill", "userkeep", &keep_ssot.to_string_lossy()),
+            &make_r6_ext(
+                "skill-userkeep",
+                "skill",
+                "userkeep",
+                &keep_ssot.to_string_lossy(),
+            ),
         )
         .unwrap();
         insert_r6_assignment(&conn, "skill-userkeep", "claude", false, "missing");
@@ -2582,16 +2921,26 @@ mod uninstall_tests {
         std::fs::create_dir_all(&user_tool_dir).unwrap();
         std::fs::write(user_tool_dir.join("SKILL.md"), "# User Custom\n").unwrap();
 
-        uninstall_resource_core(&home, &conn, "skill", "userkeep", Some(true), &|tool_id, _| {
-            if tool_id == "claude" {
-                return Err("SHOULD_NOT_CLEAN_DISABLED_TOOL".into());
-            }
-            Ok(())
-        })
+        uninstall_resource_core(
+            &home,
+            &conn,
+            "skill",
+            "userkeep",
+            Some(true),
+            &|tool_id, _| {
+                if tool_id == "claude" {
+                    return Err("SHOULD_NOT_CLEAN_DISABLED_TOOL".into());
+                }
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(!keep_ssot.exists(), "SSOT dir must be deleted");
-        assert!(user_tool_dir.join("SKILL.md").exists(), "user real dir in tool dir must be preserved");
+        assert!(
+            user_tool_dir.join("SKILL.md").exists(),
+            "user real dir in tool dir must be preserved"
+        );
         assert_eq!(
             std::fs::read_to_string(user_tool_dir.join("SKILL.md")).unwrap(),
             "# User Custom\n"
@@ -2627,7 +2976,15 @@ mod uninstall_tests {
 
     fn read_r6_j04_captured_ops(
         conn: &rusqlite::Connection,
-    ) -> Vec<(String, String, Option<String>, Option<String>, Option<String>, String, bool)> {
+    ) -> Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        bool,
+    )> {
         let mut stmt = conn
             .prepare(
                 "SELECT op_id, dest_path, backup_path, old_digest, old_identity, phase, committed
@@ -2741,22 +3098,40 @@ mod uninstall_tests {
         )
         .unwrap();
 
-        for (kind, name) in [("mcp", "plain"), ("skill", "j04-skill"), ("plugin", "j04-plug")] {
+        for (kind, name) in [
+            ("mcp", "plain"),
+            ("skill", "j04-skill"),
+            ("plugin", "j04-plug"),
+        ] {
             let err = uninstall_resource_with(&home, &conn, kind, name, Some(true)).unwrap_err();
             assert!(
                 err.contains("INJECTED_PREPARE_FAIL"),
                 "uninstall {kind}/{name} must persist uninstall_prepared before moving: {err}"
             );
         }
-        assert!(plain_path.exists(), "plain.json must remain untouched when prepare fails");
-        assert!(skill_dir.join("SKILL.md").exists(), "skill dir must remain untouched");
-        assert!(plug_dir.join("plugin.json").exists(), "plugin dir must remain untouched");
+        assert!(
+            plain_path.exists(),
+            "plain.json must remain untouched when prepare fails"
+        );
+        assert!(
+            skill_dir.join("SKILL.md").exists(),
+            "skill dir must remain untouched"
+        );
+        assert!(
+            plug_dir.join("plugin.json").exists(),
+            "plugin dir must remain untouched"
+        );
         assert!(list_skill_repo_ops_conn(&conn).unwrap().is_empty());
-        conn.execute_batch("DROP TRIGGER j04_fail_prepare;").unwrap();
+        conn.execute_batch("DROP TRIGGER j04_fail_prepare;")
+            .unwrap();
 
         // 正常卸载一次并捕获 `uninstall_prepared` -> `uninstall_moved` 顺序与文件/目录摘要身份
         install_r6_j04_op_capture_trigger(&conn);
-        for (kind, name) in [("mcp", "plain"), ("skill", "j04-skill"), ("plugin", "j04-plug")] {
+        for (kind, name) in [
+            ("mcp", "plain"),
+            ("skill", "j04-skill"),
+            ("plugin", "j04-plug"),
+        ] {
             uninstall_resource_with(&home, &conn, kind, name, Some(true)).unwrap();
         }
         let captured = read_r6_j04_captured_ops(&conn);
@@ -2772,7 +3147,10 @@ mod uninstall_tests {
                 .iter()
                 .position(|r| r.5 == "uninstall_moved")
                 .expect("must advance to uninstall_moved after move");
-            assert!(prep_idx < moved_idx, "uninstall_prepared must precede uninstall_moved");
+            assert!(
+                prep_idx < moved_idx,
+                "uninstall_prepared must precede uninstall_moved"
+            );
             let d = rows[prep_idx]
                 .3
                 .clone()
@@ -2790,7 +3168,14 @@ mod uninstall_tests {
         let (skill_digest, skill_identity) = find_phase_pair(&skill_dir);
         let (plug_digest, plug_identity) = find_phase_pair(&plug_dir);
 
-        let _ = (&plain_digest, &plain_identity, &skill_digest, &skill_identity, &plug_digest, &plug_identity);
+        let _ = (
+            &plain_digest,
+            &plain_identity,
+            &skill_digest,
+            &skill_identity,
+            &plug_digest,
+            &plug_identity,
+        );
 
         // 1.a-2) 持久化 `uninstall_prepared` 之后、移动之前中断（原件完好无备份）：重启 recover_repo_ops 应幂等销账且不删原件
         seed_targets(&conn);
@@ -2808,7 +3193,10 @@ mod uninstall_tests {
         .into_iter()
         .enumerate()
         {
-            let bak = dest.parent().unwrap().join(format!(".agm-uninst-bak-prep-{idx}"));
+            let bak = dest
+                .parent()
+                .unwrap()
+                .join(format!(".agm-uninst-bak-prep-{idx}"));
             upsert_skill_repo_op_conn(
                 &conn,
                 &SkillRepoOpRecord {
@@ -2836,9 +3224,18 @@ mod uninstall_tests {
 
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
         recover_repo_ops(&conn_reopened).unwrap();
-        assert!(plain_path.exists(), "plain.json must remain intact after prepared-only recovery");
-        assert!(skill_dir.join("SKILL.md").exists(), "skill dir must remain intact");
-        assert!(plug_dir.join("plugin.json").exists(), "plugin dir must remain intact");
+        assert!(
+            plain_path.exists(),
+            "plain.json must remain intact after prepared-only recovery"
+        );
+        assert!(
+            skill_dir.join("SKILL.md").exists(),
+            "skill dir must remain intact"
+        );
+        assert!(
+            plug_dir.join("plugin.json").exists(),
+            "plugin dir must remain intact"
+        );
         assert!(list_skill_repo_ops_conn(&conn_reopened).unwrap().is_empty());
         recover_repo_ops(&conn_reopened).unwrap();
 
@@ -2872,8 +3269,14 @@ mod uninstall_tests {
 
         let conn_reopened = rusqlite::Connection::open(&db_path).unwrap();
         let empty_err = recover_repo_ops(&conn_reopened).unwrap_err();
-        assert!(!empty_err.is_empty(), "empty digest/identity must refuse committed file cleanup");
-        assert!(bak_file.exists(), "backup file must be preserved when digest missing");
+        assert!(
+            !empty_err.is_empty(),
+            "empty digest/identity must refuse committed file cleanup"
+        );
+        assert!(
+            bak_file.exists(),
+            "backup file must be preserved when digest missing"
+        );
         assert_eq!(list_skill_repo_ops_conn(&conn_reopened).unwrap().len(), 1);
         crate::database::dao::antigravity::delete_skill_repo_op_conn(
             &conn_reopened,
@@ -2909,9 +3312,18 @@ mod uninstall_tests {
             )
             .unwrap();
             let err = recover_repo_ops(&conn_reopened).unwrap_err();
-            assert!(!err.is_empty(), "same-content different-identity must be rejected (committed={committed})");
-            assert!(bak_file.exists(), "backup must be preserved on identity mismatch");
-            assert!(!plain_path.exists(), "dest must not be restored on identity mismatch");
+            assert!(
+                !err.is_empty(),
+                "same-content different-identity must be rejected (committed={committed})"
+            );
+            assert!(
+                bak_file.exists(),
+                "backup must be preserved on identity mismatch"
+            );
+            assert!(
+                !plain_path.exists(),
+                "dest must not be restored on identity mismatch"
+            );
             assert_eq!(list_skill_repo_ops_conn(&conn_reopened).unwrap().len(), 1);
             crate::database::dao::antigravity::delete_skill_repo_op_conn(&conn_reopened, &op_id)
                 .unwrap();
@@ -2942,11 +3354,17 @@ mod uninstall_tests {
             )
             .unwrap();
             let err = recover_repo_ops(&conn_reopened).unwrap_err();
-            assert!(!err.is_empty(), "tampered backup file must be rejected (committed={committed})");
+            assert!(
+                !err.is_empty(),
+                "tampered backup file must be rejected (committed={committed})"
+            );
             assert!(bak_file.exists(), "tampered backup must be preserved");
             assert_eq!(list_skill_repo_ops_conn(&conn_reopened).unwrap().len(), 1);
-            crate::database::dao::antigravity::delete_skill_repo_op_conn(&conn_reopened, &tamper_id)
-                .unwrap();
+            crate::database::dao::antigravity::delete_skill_repo_op_conn(
+                &conn_reopened,
+                &tamper_id,
+            )
+            .unwrap();
         }
     }
 
@@ -2998,7 +3416,11 @@ mod uninstall_tests {
         // 同时构造无 SKILL.md 的 Plugin 目录在 uninstall_prepared 阶段已完成移动的中断现场
         let plug_dir = home.join(".tuvis/plugins/prep-moved-plug");
         std::fs::create_dir_all(&plug_dir).unwrap();
-        std::fs::write(plug_dir.join("plugin.json"), r#"{"name":"prep-moved-plug"}"#).unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.json"),
+            r#"{"name":"prep-moved-plug"}"#,
+        )
+        .unwrap();
         let (plug_digest, plug_identity) = snapshot_verified_tree(&plug_dir, false).unwrap();
         let plug_bak = home.join(".tuvis/plugins/.agm-uninst-bak-prep-plug");
         std::fs::rename(&plug_dir, &plug_bak).unwrap();
@@ -3052,9 +3474,15 @@ mod uninstall_tests {
         // 第一次重启恢复：应迁回原位、撤销 StoreIndex 变更并清理操作日志
         let conn1 = rusqlite::Connection::open(&db_path).unwrap();
         recover_repo_ops(&conn1).unwrap();
-        assert!(skill_dir.join("SKILL.md").exists(), "skill dir must be restored from backup");
+        assert!(
+            skill_dir.join("SKILL.md").exists(),
+            "skill dir must be restored from backup"
+        );
         assert!(!bak_dir.exists(), "backup dir must be moved back");
-        assert!(plug_dir.join("plugin.json").exists(), "plugin dir must be restored from backup");
+        assert!(
+            plug_dir.join("plugin.json").exists(),
+            "plugin dir must be restored from backup"
+        );
         assert!(!plug_bak.exists(), "plugin backup dir must be moved back");
         assert!(list_skill_repo_ops_conn(&conn1).unwrap().is_empty());
         let restored_idx = crate::services::manifest::store::read_index_at(&home).unwrap();
@@ -3127,16 +3555,12 @@ mod uninstall_tests {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let err = recover_repo_ops(&conn).unwrap_err();
         assert!(!err.is_empty(), "both orig and backup present must error");
-        assert!(
-            std::fs::read_to_string(skill_dir.join("SKILL.md"))
-                .unwrap()
-                .contains("External Reoccupied")
-        );
-        assert!(
-            std::fs::read_to_string(bak_dir.join("SKILL.md"))
-                .unwrap()
-                .contains("Original")
-        );
+        assert!(std::fs::read_to_string(skill_dir.join("SKILL.md"))
+            .unwrap()
+            .contains("External Reoccupied"));
+        assert!(std::fs::read_to_string(bak_dir.join("SKILL.md"))
+            .unwrap()
+            .contains("Original"));
         assert_eq!(list_skill_repo_ops_conn(&conn).unwrap().len(), 1);
         delete_skill_repo_op_conn(&conn, "op-both-present").unwrap();
 
@@ -3168,7 +3592,10 @@ mod uninstall_tests {
         )
         .unwrap();
         let err = recover_repo_ops(&conn).unwrap_err();
-        assert!(!err.is_empty(), "backup with wrong identity must be rejected");
+        assert!(
+            !err.is_empty(),
+            "backup with wrong identity must be rejected"
+        );
         assert!(!skill_dir.exists());
         assert!(fake_bak.join("SKILL.md").exists());
         assert_eq!(list_skill_repo_ops_conn(&conn).unwrap().len(), 1);
@@ -3323,7 +3750,8 @@ mod uninstall_tests {
     }
 
     #[test]
-    fn agy_r6_j03_shared_orchestration_two_tools_second_fails_compensates_first_links_assignments_residents_and_mcp() {
+    fn agy_r6_j03_shared_orchestration_two_tools_second_fails_compensates_first_links_assignments_residents_and_mcp(
+    ) {
         // 1) Skill 场景：工具 A (claude) 完整建链 (Layer2->SSOT, Layer3->Layer2, tool->Layer2) + assignments + tool_residents + StoreIndex；
         //    工具 B (codex) 的工具技能目录只读 (0o555)，在清理时真实失败。
         //    调用生产编排入口 uninstall_resource_prod(&home, &db_mutex, ...) 必须返回 Err，且工具 A 与 SSOT / StoreIndex 全部逆序补偿恢复。
@@ -3346,7 +3774,9 @@ mod uninstall_tests {
         // 工具 A: claude (Layer 2 -> SSOT, Layer 3 -> Layer 2, tool dir -> Layer 2)
         let claude_l2 = home.join(".tuvis/active/claude").join(skill_name);
         r6_create_dir_symlink(&ssot_dir, &claude_l2);
-        let claude_l3 = home.join(".tuvis/active/claude/subagent-1").join(skill_name);
+        let claude_l3 = home
+            .join(".tuvis/active/claude/subagent-1")
+            .join(skill_name);
         r6_create_dir_symlink(&claude_l2, &claude_l3);
         let claude_tool_link = home.join(".claude/skills").join(skill_name);
         r6_create_dir_symlink(&claude_l2, &claude_tool_link);
@@ -3423,8 +3853,14 @@ mod uninstall_tests {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            assert_eq!(enabled, 1, "claude assignment enabled must be restored to true");
-            assert_eq!(link_status, "linked", "claude assignment link_status must be restored to linked");
+            assert_eq!(
+                enabled, 1,
+                "claude assignment enabled must be restored to true"
+            );
+            assert_eq!(
+                link_status, "linked",
+                "claude assignment link_status must be restored to linked"
+            );
 
             let resident_cnt: i64 = c
                 .query_row(
@@ -3433,7 +3869,10 @@ mod uninstall_tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(resident_cnt, 1, "claude tool_residents row must be restored");
+            assert_eq!(
+                resident_cnt, 1,
+                "claude tool_residents row must be restored"
+            );
         }
 
         // 验证 SSOT 与 StoreIndex 完整恢复
@@ -3499,7 +3938,10 @@ mod uninstall_tests {
         }
 
         let mcp_res = uninstall_resource_prod(&home, &db_mutex, "mcp", mcp_name, Some(true));
-        assert!(mcp_res.is_err(), "MCP uninstall must fail when codex config dir is read-only");
+        assert!(
+            mcp_res.is_err(),
+            "MCP uninstall must fail when codex config dir is read-only"
+        );
         assert_eq!(
             std::fs::read_to_string(&claude_mcp_cfg).unwrap(),
             orig_claude_mcp,
@@ -3558,7 +4000,8 @@ mod uninstall_tests {
 
         let _ro = r6_set_readonly_dir(&codex_dir);
         let db_mutex = std::sync::Mutex::new(init_r5_file_db(&db_path));
-        let err_a = uninstall_resource_prod(&home, &db_mutex, "mcp", mcp_a, Some(true)).unwrap_err();
+        let err_a =
+            uninstall_resource_prod(&home, &db_mutex, "mcp", mcp_a, Some(true)).unwrap_err();
         assert!(!err_a.is_empty());
         assert_eq!(
             std::fs::read_to_string(&claude_cfg).unwrap(),
@@ -3599,29 +4042,36 @@ mod uninstall_tests {
         }
 
         let conn_b = db_mutex.lock().unwrap();
-        let err_b = uninstall_resource_core(&home, &conn_b, "mcp", mcp_b, Some(true), &|tool_id, _rec| {
-            if tool_id == "claude" {
-                // 工具 A 清理：从 .claude.json 移除 mcp_b
-                let cleaned = serde_json::to_string_pretty(&serde_json::json!({
-                    "mcpServers": {}
-                }))
-                .unwrap();
-                std::fs::write(&claude_cfg, cleaned).map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            if tool_id == "codex" {
-                // 清理工具 A 后、工具 B 失败前，外部进程修改了 .claude.json
-                let external_edited = serde_json::to_string_pretty(&serde_json::json!({
-                    "mcpServers": {
-                        "external-user-added": { "command": "uvx", "args": ["ext"] }
-                    }
-                }))
-                .unwrap();
-                std::fs::write(&claude_cfg, external_edited).map_err(|e| e.to_string())?;
-                return Err("codex mcp cleanup failed".into());
-            }
-            Ok(())
-        })
+        let err_b = uninstall_resource_core(
+            &home,
+            &conn_b,
+            "mcp",
+            mcp_b,
+            Some(true),
+            &|tool_id, _rec| {
+                if tool_id == "claude" {
+                    // 工具 A 清理：从 .claude.json 移除 mcp_b
+                    let cleaned = serde_json::to_string_pretty(&serde_json::json!({
+                        "mcpServers": {}
+                    }))
+                    .unwrap();
+                    std::fs::write(&claude_cfg, cleaned).map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                if tool_id == "codex" {
+                    // 清理工具 A 后、工具 B 失败前，外部进程修改了 .claude.json
+                    let external_edited = serde_json::to_string_pretty(&serde_json::json!({
+                        "mcpServers": {
+                            "external-user-added": { "command": "uvx", "args": ["ext"] }
+                        }
+                    }))
+                    .unwrap();
+                    std::fs::write(&claude_cfg, external_edited).map_err(|e| e.to_string())?;
+                    return Err("codex mcp cleanup failed".into());
+                }
+                Ok(())
+            },
+        )
         .unwrap_err();
 
         let after_cfg_b = std::fs::read_to_string(&claude_cfg).unwrap();
@@ -3636,7 +4086,8 @@ mod uninstall_tests {
     }
 
     #[test]
-    fn agy_r6_j03_crash_after_first_tool_before_commit_recovers_on_restart_and_removes_global_db_fork() {
+    fn agy_r6_j03_crash_after_first_tool_before_commit_recovers_on_restart_and_removes_global_db_fork(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let db_path = tmp.path().join("tuvis.db");
@@ -3655,7 +4106,9 @@ mod uninstall_tests {
 
         let claude_l2 = home.join(".tuvis/active/claude").join(skill_name);
         r6_create_dir_symlink(&ssot_dir, &claude_l2);
-        let claude_l3 = home.join(".tuvis/active/claude/subagent-1").join(skill_name);
+        let claude_l3 = home
+            .join(".tuvis/active/claude/subagent-1")
+            .join(skill_name);
         r6_create_dir_symlink(&claude_l2, &claude_l3);
         let claude_tool_link = home.join(".claude/skills").join(skill_name);
         r6_create_dir_symlink(&claude_l2, &claude_tool_link);
@@ -3691,15 +4144,22 @@ mod uninstall_tests {
         {
             let conn = init_r5_file_db(&db_path);
             let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = uninstall_resource_core(&home, &conn, "skill", skill_name, Some(true), &|tool_id, _| {
-                    if tool_id == "claude" {
-                        return Ok(());
-                    }
-                    if tool_id == "codex" {
-                        panic!("simulated process crash during second tool cleanup");
-                    }
-                    Ok(())
-                });
+                let _ = uninstall_resource_core(
+                    &home,
+                    &conn,
+                    "skill",
+                    skill_name,
+                    Some(true),
+                    &|tool_id, _| {
+                        if tool_id == "claude" {
+                            return Ok(());
+                        }
+                        if tool_id == "codex" {
+                            panic!("simulated process crash during second tool cleanup");
+                        }
+                        Ok(())
+                    },
+                );
             }));
             assert!(panic_res.is_err(), "simulated crash must unwind");
         }
@@ -3738,8 +4198,14 @@ mod uninstall_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(enabled, 1, "claude assignment enabled must be recovered on restart");
-        assert_eq!(link_status, "linked", "claude assignment link_status must be recovered on restart");
+        assert_eq!(
+            enabled, 1,
+            "claude assignment enabled must be recovered on restart"
+        );
+        assert_eq!(
+            link_status, "linked",
+            "claude assignment link_status must be recovered on restart"
+        );
 
         let resident_cnt: i64 = conn2
             .query_row(
@@ -3748,7 +4214,10 @@ mod uninstall_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(resident_cnt, 1, "claude tool_residents must be recovered on restart");
+        assert_eq!(
+            resident_cnt, 1,
+            "claude tool_residents must be recovered on restart"
+        );
         assert!(
             crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn2)
                 .unwrap()
@@ -3848,18 +4317,26 @@ mod uninstall_tests {
         {
             let conn = init_r5_file_db(&db_path);
             let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = uninstall_resource_core(&home, &conn, "mcp", mcp_name, Some(true), &|tool_id, _| {
-                    if tool_id == "claude" {
-                        panic!("simulated crash after claude remove_mcp_at before completed=true persisted");
-                    }
-                    Ok(())
-                });
+                let _ = uninstall_resource_core(
+                    &home,
+                    &conn,
+                    "mcp",
+                    mcp_name,
+                    Some(true),
+                    &|tool_id, _| {
+                        if tool_id == "claude" {
+                            panic!("simulated crash after claude remove_mcp_at before completed=true persisted");
+                        }
+                        Ok(())
+                    },
+                );
             }));
             assert!(panic_res.is_err());
         }
 
         // 用户在崩溃后外部修改了 .claude.json
-        let user_edited = r#"{"mcpServers":{"other":{"command":"echo"},"userAdded":{"command":"node"}}}"#;
+        let user_edited =
+            r#"{"mcpServers":{"other":{"command":"echo"},"userAdded":{"command":"node"}}}"#;
         std::fs::write(&claude_cfg, user_edited).unwrap();
 
         let conn2 = init_r5_file_db(&db_path);
@@ -3914,12 +4391,19 @@ mod uninstall_tests {
             let conn = init_r5_file_db(&db_path);
             crate::database::upsert_assignment_on(&conn, &ext_id, "codex", true, "linked").unwrap();
             let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = uninstall_resource_core(&home, &conn, "skill", skill_name, Some(true), &|tool_id, _| {
-                    if tool_id == "codex" {
-                        panic!("simulated crash with missing repo source");
-                    }
-                    Ok(())
-                });
+                let _ = uninstall_resource_core(
+                    &home,
+                    &conn,
+                    "skill",
+                    skill_name,
+                    Some(true),
+                    &|tool_id, _| {
+                        if tool_id == "codex" {
+                            panic!("simulated crash with missing repo source");
+                        }
+                        Ok(())
+                    },
+                );
             }));
             assert!(panic_res.is_err());
         }
@@ -3966,7 +4450,8 @@ mod uninstall_tests {
         std::fs::write(ind_dir.join("SKILL.md"), "# Independent Skill Demo\n").unwrap();
         let ind_mf_json = r#"{"id":"skill-demo","name":"Independent Skill Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(ind_dir.join("mam.json"), ind_mf_json).unwrap();
-        let ind_mf: crate::services::manifest::Manifest = serde_json::from_str(ind_mf_json).unwrap();
+        let ind_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(ind_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &ind_mf).unwrap();
 
         // Manifest demo
@@ -3975,14 +4460,20 @@ mod uninstall_tests {
         std::fs::write(demo_dir.join("SKILL.md"), "# Demo\n").unwrap();
         let demo_mf_json = r#"{"id":"demo","name":"Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(demo_dir.join("mam.json"), demo_mf_json).unwrap();
-        let demo_mf: crate::services::manifest::Manifest = serde_json::from_str(demo_mf_json).unwrap();
+        let demo_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(demo_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &demo_mf).unwrap();
 
         {
             let conn = db_mutex.lock().unwrap();
             crate::database::insert_extension_on(
                 &conn,
-                &make_r6_ext("skill-demo", "skill", "Independent Skill Demo", &ind_dir.to_string_lossy()),
+                &make_r6_ext(
+                    "skill-demo",
+                    "skill",
+                    "Independent Skill Demo",
+                    &ind_dir.to_string_lossy(),
+                ),
             )
             .unwrap();
             crate::database::insert_extension_on(
@@ -4010,11 +4501,15 @@ mod uninstall_tests {
         let conn = db_mutex.lock().unwrap();
         let assigns = crate::database::list_all_assignments_on(&conn).unwrap();
         assert!(
-            !assigns.iter().any(|a| a.agent_tool_id == "claude" && a.enabled),
+            !assigns
+                .iter()
+                .any(|a| a.agent_tool_id == "claude" && a.enabled),
             "claude assignment for demo must be removed"
         );
         assert!(
-            assigns.iter().any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex" && a.enabled),
+            assigns
+                .iter()
+                .any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex" && a.enabled),
             "codex assignment for skill-demo must remain"
         );
     }
@@ -4088,12 +4583,8 @@ mod uninstall_tests {
         .unwrap();
 
         crate::set_repo_startup_recovery_error_for_test(Some("pending repo conflict".into()));
-        let err = install_resource_from_manifest_with(
-            &home,
-            &conn,
-            mf_path.to_str().unwrap(),
-        )
-        .unwrap_err();
+        let err = install_resource_from_manifest_with(&home, &conn, mf_path.to_str().unwrap())
+            .unwrap_err();
         assert!(
             err.contains("REPO_STARTUP_RECOVERY_FAILED"),
             "non-skill manifest install must respect startup recovery gate: {err}"
@@ -4185,12 +4676,19 @@ mod uninstall_tests {
             {
                 let conn = init_r5_file_db(&db_path);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = uninstall_resource_core(&home, &conn, "mcp", mcp_name, Some(true), &|tool_id, _| {
-                        if tool_id == "codex" {
-                            panic!("crash during codex");
-                        }
-                        Ok(())
-                    });
+                    let _ = uninstall_resource_core(
+                        &home,
+                        &conn,
+                        "mcp",
+                        mcp_name,
+                        Some(true),
+                        &|tool_id, _| {
+                            if tool_id == "codex" {
+                                panic!("crash during codex");
+                            }
+                            Ok(())
+                        },
+                    );
                 }));
             }
 
@@ -4198,7 +4696,12 @@ mod uninstall_tests {
             let bak = std::fs::read_dir(home.join(".tuvis"))
                 .unwrap()
                 .filter_map(|e| e.ok().map(|x| x.path()))
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".uninst-cfg-bak-"))
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".uninst-cfg-bak-")
+                })
                 .unwrap();
             std::fs::write(&bak, r#"{"mcpServers":{"tampered":{"command":"evil"}}}"#).unwrap();
 
@@ -4209,7 +4712,9 @@ mod uninstall_tests {
                 "tampered config backup must be rejected: {err}"
             );
             assert!(
-                !std::fs::read_to_string(&claude_cfg).unwrap().contains("tampered"),
+                !std::fs::read_to_string(&claude_cfg)
+                    .unwrap()
+                    .contains("tampered"),
                 "tampered backup must never overwrite live tool config"
             );
         }
@@ -4249,17 +4754,28 @@ mod uninstall_tests {
             {
                 let conn = init_r5_file_db(&db_path);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = uninstall_resource_core(&home, &conn, "mcp", mcp_name, Some(true), &|tool_id, _| {
-                        if tool_id == "codex" {
-                            panic!("crash during codex");
-                        }
-                        Ok(())
-                    });
+                    let _ = uninstall_resource_core(
+                        &home,
+                        &conn,
+                        "mcp",
+                        mcp_name,
+                        Some(true),
+                        &|tool_id, _| {
+                            if tool_id == "codex" {
+                                panic!("crash during codex");
+                            }
+                            Ok(())
+                        },
+                    );
                 }));
             }
 
             for entry in std::fs::read_dir(home.join(".tuvis")).unwrap().flatten() {
-                if entry.file_name().to_string_lossy().starts_with(".uninst-cfg-bak-") {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".uninst-cfg-bak-")
+                {
                     std::fs::remove_file(entry.path()).unwrap();
                 }
             }
@@ -4272,7 +4788,9 @@ mod uninstall_tests {
             );
             let assigns = crate::database::list_all_assignments_on(&conn2).unwrap();
             assert!(
-                !assigns.iter().any(|a| a.extension_id == ext_id && a.agent_tool_id == "claude" && a.enabled),
+                !assigns
+                    .iter()
+                    .any(|a| a.extension_id == ext_id && a.agent_tool_id == "claude" && a.enabled),
                 "must not restore DB enabled=true when config backup is missing"
             );
             assert!(
@@ -4311,8 +4829,15 @@ mod uninstall_tests {
             }));
         });
 
-        let err = uninstall_resource_core(&home, &conn, "skill", skill_name, Some(true), &|_, _| Ok(()))
-            .unwrap_err();
+        let err = uninstall_resource_core(
+            &home,
+            &conn,
+            "skill",
+            skill_name,
+            Some(true),
+            &|_, _| Ok(()),
+        )
+        .unwrap_err();
         assert!(!err.is_empty());
         let ops = crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap();
         assert!(
@@ -4334,7 +4859,8 @@ mod uninstall_tests {
         std::fs::write(ind_dir.join("SKILL.md"), "# Independent Skill Demo\n").unwrap();
         let ind_mf_json = r#"{"id":"skill-demo","name":"Independent Skill Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(ind_dir.join("mam.json"), ind_mf_json).unwrap();
-        let ind_mf: crate::services::manifest::Manifest = serde_json::from_str(ind_mf_json).unwrap();
+        let ind_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(ind_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &ind_mf).unwrap();
 
         // Manifest demo
@@ -4343,7 +4869,8 @@ mod uninstall_tests {
         std::fs::write(demo_dir.join("SKILL.md"), "# Demo\n").unwrap();
         let demo_mf_json = r#"{"id":"demo","name":"Demo","version":"1.0.0","kind":"skill","skill":{"entry":"SKILL.md"}}"#;
         std::fs::write(demo_dir.join("mam.json"), demo_mf_json).unwrap();
-        let demo_mf: crate::services::manifest::Manifest = serde_json::from_str(demo_mf_json).unwrap();
+        let demo_mf: crate::services::manifest::Manifest =
+            serde_json::from_str(demo_mf_json).unwrap();
         crate::services::manifest::store::add_entry_at(&home, &demo_mf).unwrap();
 
         {
@@ -4355,7 +4882,12 @@ mod uninstall_tests {
             .unwrap();
             crate::database::insert_extension_on(
                 &conn,
-                &make_r6_ext("skill-demo", "skill", "Independent Skill Demo", &ind_dir.to_string_lossy()),
+                &make_r6_ext(
+                    "skill-demo",
+                    "skill",
+                    "Independent Skill Demo",
+                    &ind_dir.to_string_lossy(),
+                ),
             )
             .unwrap();
             crate::database::insert_extension_on(
@@ -4370,14 +4902,15 @@ mod uninstall_tests {
             assert_eq!(exts.iter().filter(|e| e.kind == "skill").count(), 2);
 
             // 2) 普通工具预设启停：demo -> claude，skill-demo -> codex
-            crate::services::preset::toggle_skill_on(&home, &conn, "demo", "claude", true)
-                .unwrap();
+            crate::services::preset::toggle_skill_on(&home, &conn, "demo", "claude", true).unwrap();
             crate::services::preset::toggle_skill_on(&home, &conn, "skill-demo", "codex", true)
                 .unwrap();
 
             // 2.5) 子 Agent 分配：demo 分配给子 Agent sub-1 时必须写入 demo（而非 skill-demo）
-            crate::services::skill::assign_skill_to_subagent_on(&home, &conn, "demo", "claude", "sub-1")
-                .unwrap();
+            crate::services::skill::assign_skill_to_subagent_on(
+                &home, &conn, "demo", "claude", "sub-1",
+            )
+            .unwrap();
             assert!(
                 crate::database::list_all_assignments_on(&conn)
                     .unwrap()
@@ -4408,15 +4941,21 @@ mod uninstall_tests {
             );
 
             // 5) 资源页直接停用 demo：必须只停用 demo，绝不影响 codex 的 skill-demo
-            crate::commands::resource::disable_skill_for_tool_cmd_on(&home, &conn, "claude", "demo")
-                .unwrap();
+            crate::commands::resource::disable_skill_for_tool_cmd_on(
+                &home, &conn, "claude", "demo",
+            )
+            .unwrap();
             let assigns = crate::database::list_all_assignments_on(&conn).unwrap();
             assert!(
-                assigns.iter().any(|a| a.extension_id == "demo" && a.agent_tool_id == "claude" && !a.enabled),
+                assigns
+                    .iter()
+                    .any(|a| a.extension_id == "demo" && a.agent_tool_id == "claude" && !a.enabled),
                 "resource page disable must update demo assignment"
             );
             assert!(
-                assigns.iter().any(|a| a.extension_id == "skill-demo" && a.agent_tool_id == "codex" && a.enabled),
+                assigns.iter().any(|a| a.extension_id == "skill-demo"
+                    && a.agent_tool_id == "codex"
+                    && a.enabled),
                 "resource page disable of demo must not touch skill-demo"
             );
         }

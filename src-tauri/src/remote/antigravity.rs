@@ -429,16 +429,29 @@ impl Scope<'_> {
             }
         }
         if !files_only && binding.readable() {
-            meta["control"] = json!(crate::remote::antigravity_control::wire::ControlView::readonly(
-                self.host, self.sid, binding.form));
+            meta["control"] = json!(
+                crate::remote::antigravity_control::wire::ControlView::readonly(
+                    self.host,
+                    self.sid,
+                    binding.form
+                )
+            );
             if binding.form == ProcessForm::Cli && session.status_uncertain != Some(true) {
-                if let Some(mode @ ("plan" | "auto" | "accept-edits")) = binding.view.as_ref().and_then(|v| v.frame.cycle_mode.as_deref()) {
+                if let Some(mode @ ("plan" | "auto" | "accept-edits")) = binding
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.frame.cycle_mode.as_deref())
+                {
                     meta["control"]["currentMode"] = json!(mode);
                 }
             }
         }
         if !files_only && binding.form == ProcessForm::Cli && !binding.ambiguous {
-            if let Some(url) = binding.view.as_ref().and_then(|v| cli_official_url(self.sid, v.born)) {
+            if let Some(url) = binding
+                .view
+                .as_ref()
+                .and_then(|v| cli_official_url(self.sid, v.born))
+            {
                 meta["cliOfficialUrl"] = Value::String(url);
             }
         }
@@ -731,7 +744,13 @@ mod tests {
             host: "test-host-stable",
             sid: "agy:cli:100:17:a",
         };
-        for (mode, expected) in [("plan", Some("plan")), ("auto", Some("auto")), ("accept-edits", Some("accept-edits")), ("other", None), ("plan\n", None)] {
+        for (mode, expected) in [
+            ("plan", Some("plan")),
+            ("auto", Some("auto")),
+            ("accept-edits", Some("accept-edits")),
+            ("other", None),
+            ("plan\n", None),
+        ] {
             let body = scope.payload(200, 0, false, |_, _| panic!(), |_, _| Some(ViewFrame {
                 pid:17, born:100_000_001, order:101_000_001,
                 frame: serde_json::from_value(json!({"conversationId":"a","generationTs":100,"ts":101,"cycleMode":mode})).unwrap(),
@@ -739,7 +758,11 @@ mod tests {
             let control = &body["antigravity"]["control"];
             assert_eq!(control["currentMode"].as_str(), expected);
             assert_eq!(control["allowed"], json!([]));
-            assert!(control["binding"].is_null() && control["modeRevision"].is_null() && control["modes"].is_null());
+            assert!(
+                control["binding"].is_null()
+                    && control["modeRevision"].is_null()
+                    && control["modes"].is_null()
+            );
         }
     }
 
@@ -832,9 +855,14 @@ mod tests {
             )),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         ));
-        let revoked=Scope{device:"unpaired",..scope};
+        let revoked = Scope {
+            device: "unpaired",
+            ..scope
+        };
         assert!(matches!(
-            revoked.read_preview(path, Arc::new(|| panic!("unpaired")), |_,_|frame(101_000_001)),
+            revoked.read_preview(path, Arc::new(|| panic!("unpaired")), |_, _| frame(
+                101_000_001
+            )),
             Err(StatusCode::FORBIDDEN)
         ));
         let mut foreign = frame(101_000_001).unwrap();

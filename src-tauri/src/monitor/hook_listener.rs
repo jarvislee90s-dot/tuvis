@@ -243,14 +243,15 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     // 待答」发出的 message **逐字相同**（均为 `Claude needs your permission`），
     // 单凭该文本无法判别两者——故本字段在消费侧只作次级判据 + 诊断留痕，主判据是
     // PermissionRequest 的 tool_name（见 adapter::apply_hook_event_to_session）
-    let notification_message = if event_name == "Notification" && value.get("conversationId").is_none() {
-        value
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|m| truncate_on_char_boundary(m, NOTIFICATION_MESSAGE_MAX_BYTES))
-    } else {
-        None
-    };
+    let notification_message =
+        if event_name == "Notification" && value.get("conversationId").is_none() {
+            value
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|m| truncate_on_char_boundary(m, NOTIFICATION_MESSAGE_MAX_BYTES))
+        } else {
+            None
+        };
     // Antigravity P2 元数据抽取（仅标量/标识/路径，绝不记录提示词、参数或结果正文）
     let conversation_id = value
         .get("conversationId")
@@ -267,9 +268,9 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     // 只记录错误类别。原错误可能包含提示词、路径或上游响应。
     let termination_reason = if event_name == "Stop"
         && conversation_id.is_some()
-        && value.get("error").is_some_and(|v| {
-            !v.is_null() && v.as_bool() != Some(false) && v.as_str() != Some("")
-        })
+        && value
+            .get("error")
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false) && v.as_str() != Some(""))
     {
         Some("ERROR".into())
     } else {
@@ -496,8 +497,15 @@ pub fn write_event_file(
         let _ = write_clear_spool(events_dir, parsed, ts);
     }
     let (name, body) = if agy {
-        let form = parsed.transcript_path.as_deref().and_then(antigravity_form).unwrap_or("unknown");
-        (format!("ag-{form}-{}", parsed.session_id), event_body(parsed, ts))
+        let form = parsed
+            .transcript_path
+            .as_deref()
+            .and_then(antigravity_form)
+            .unwrap_or("unknown");
+        (
+            format!("ag-{form}-{}", parsed.session_id),
+            event_body(parsed, ts),
+        )
     } else {
         let effective = with_carried_question_fields(events_dir, parsed, ts);
         (parsed.session_id.clone(), event_body(&effective, ts))
@@ -686,8 +694,17 @@ pub fn parse_statusline_stdin(raw: &str) -> Option<ParsedStatusLine> {
     let status = status.filter(|v| {
         matches!(
             v.as_str(),
-            "idle" | "working" | "running" | "tool_use" | "reviewing" | "error"
-                | "authenticating" | "waiting" | "thinking" | "stopped" | "completed"
+            "idle"
+                | "working"
+                | "running"
+                | "tool_use"
+                | "reviewing"
+                | "error"
+                | "authenticating"
+                | "waiting"
+                | "thinking"
+                | "stopped"
+                | "completed"
         )
     });
     let cycle_mode = cycle_mode.filter(|v| {
@@ -1740,7 +1757,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["conversationId"], "conv_root_123");
         assert_eq!(v["rootConversationId"], "root_001");
-        assert_eq!(v["transcriptPath"], "/tmp/.gemini/antigravity/transcript.jsonl");
+        assert_eq!(
+            v["transcriptPath"],
+            "/tmp/.gemini/antigravity/transcript.jsonl"
+        );
         assert_eq!(v["terminationReason"], "completed");
         assert_eq!(v["fullyIdle"], false);
         assert_eq!(v["continuationActive"], true);

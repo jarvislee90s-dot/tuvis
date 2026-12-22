@@ -56,7 +56,9 @@ pub fn toggle_plugin(
     kind: &str,
 ) -> Result<(), String> {
     if tool_id == "antigravity" {
-        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string());
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string(),
+        );
     }
     plugin::toggle_plugin(plugin_name, tool_id, enabled, kind)
 }
@@ -64,7 +66,9 @@ pub fn toggle_plugin(
 /// 为工具启用/禁用 MCP（委托到 mcp 子模块）
 pub fn toggle_mcp(mcp_name: &str, tool_id: &str, enabled: bool) -> Result<(), String> {
     if tool_id == "antigravity" {
-        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity MCP uses change_antigravity_mcp".to_string());
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: Antigravity MCP uses change_antigravity_mcp".to_string(),
+        );
     }
     let ext_id = format!("mcp-{}", mcp_name);
     if !enabled

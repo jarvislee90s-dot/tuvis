@@ -35,11 +35,7 @@ pub fn is_tool_resident(tool_id: &str, extension_id: &str) -> bool {
     is_tool_resident_on(&conn, tool_id, extension_id)
 }
 
-pub fn is_tool_resident_on(
-    conn: &rusqlite::Connection,
-    tool_id: &str,
-    extension_id: &str,
-) -> bool {
+pub fn is_tool_resident_on(conn: &rusqlite::Connection, tool_id: &str, extension_id: &str) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM tool_residents WHERE tool_id = ?1 AND extension_id = ?2",
         params![tool_id, extension_id],

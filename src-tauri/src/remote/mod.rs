@@ -3538,10 +3538,13 @@ pub(crate) async fn run_server_task_with_revision(
         #[cfg(windows)]
         Arc::downgrade(&serve_control),
     );
-    let _agy_worker = agy_listener.start_bound(state.clone()).await.unwrap_or_else(|_| {
-        log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
-        None
-    });
+    let _agy_worker = agy_listener
+        .start_bound(state.clone())
+        .await
+        .unwrap_or_else(|_| {
+            log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
+            None
+        });
     #[cfg(windows)]
     let result = server::serve_on(
         listener,
@@ -3550,7 +3553,11 @@ pub(crate) async fn run_server_task_with_revision(
     )
     .await;
     #[cfg(not(windows))]
-    let result = server::serve_on(listener, server::static_with_runtime(state, agy_listener.0.clone())).await;
+    let result = server::serve_on(
+        listener,
+        server::static_with_runtime(state, agy_listener.0.clone()),
+    )
+    .await;
     drop(agy_listener);
     #[cfg(windows)]
     let stopping = serve_control.shutdown_requested();
@@ -4328,7 +4335,10 @@ pub(crate) async fn stop_server_with_async(
     revoke: bool,
     stop_channels: impl FnOnce(),
 ) -> Result<(), String> {
-    let agy_owner = handle.as_ref().and_then(|slot|slot.as_ref()).map(|h|h.task.inner().id());
+    let agy_owner = handle
+        .as_ref()
+        .and_then(|slot| slot.as_ref())
+        .map(|h| h.task.inner().id());
     let (bridge_stop, stopped) = prepare_stop(state, handle, revoke, stop_channels);
 
     #[cfg(windows)]
@@ -4394,12 +4404,16 @@ pub(crate) async fn stop_server_with_async(
             control,
         );
         // 首个 await 之前必须已登记可续办的排空责任。
-        if let Some(owner)=agy_owner {antigravity_control::runtime::stop_owner(owner).await;}
+        if let Some(owner) = agy_owner {
+            antigravity_control::runtime::stop_owner(owner).await;
+        }
         HTTP_DRAIN.stop().await
     }
     #[cfg(not(windows))]
     {
-        if let Some(owner)=agy_owner {antigravity_control::runtime::stop_owner(owner).await;}
+        if let Some(owner) = agy_owner {
+            antigravity_control::runtime::stop_owner(owner).await;
+        }
         if let Some(task) = stopped.task {
             let _ = task.await;
         }
@@ -5864,7 +5878,9 @@ pub fn remote_revoke_device(id: String) -> Result<(), String> {
         };
         let _ = live.finish_gate_change(update, observed);
     }
-    antigravity_control::runtime::invalidate(Some(&crate::database::dao::antigravity_control::device_key(&id)));
+    antigravity_control::runtime::invalidate(Some(
+        &crate::database::dao::antigravity_control::device_key(&id),
+    ));
     result?;
     let n = STATE.sse_registry.disconnect_device(&id);
     // H09：撤设备必须同时作废该设备签发的控制台能力及其活连接——否则旧令牌
@@ -10943,18 +10959,18 @@ mod zcode_wiring_tests {
     }
 }
 
-fn revoke_agy_devices(c: &rusqlite::Connection, id: Option<&str>) -> Result<usize,String> {
+fn revoke_agy_devices(c: &rusqlite::Connection, id: Option<&str>) -> Result<usize, String> {
     use crate::database::dao::antigravity_control as ledger;
     let count = match id {
-        Some(id) => pairing::revoke_device(c,id)?,
+        Some(id) => pairing::revoke_device(c, id)?,
         None => pairing::revoke_all(c)?,
     };
     #[cfg(test)]
-    pairing::after_commit_probe(c,"revoke");
-    let device=id.map(ledger::device_key);
-    let cleanup=ledger::without_wait(c, || {
-        let tx=c.unchecked_transaction()?;
-        ledger::retire_tx(&tx,device.as_deref())?;
+    pairing::after_commit_probe(c, "revoke");
+    let device = id.map(ledger::device_key);
+    let cleanup = ledger::without_wait(c, || {
+        let tx = c.unchecked_transaction()?;
+        ledger::retire_tx(&tx, device.as_deref())?;
         tx.commit()
     });
     if cleanup.is_err() {

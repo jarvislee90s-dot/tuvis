@@ -67,7 +67,10 @@ fn validate_source_for_repo(home: &Path, source: &Path, rel_name: &str) -> Resul
     Ok(canonical)
 }
 
-fn snapshot_target_with_rule(path: &Path, require_skill_md: bool) -> Result<TargetSnapshot, String> {
+fn snapshot_target_with_rule(
+    path: &Path,
+    require_skill_md: bool,
+) -> Result<TargetSnapshot, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TargetSnapshot {
             exists: false,
@@ -125,8 +128,7 @@ pub(crate) fn matches_verified_tree(
     } else {
         package::digest_directory_tree(path).ok()
     };
-    deploy::path_fs_identity(path).as_deref() == Some(exp_id)
-        && digest.as_deref() == Some(exp_d)
+    deploy::path_fs_identity(path).as_deref() == Some(exp_id) && digest.as_deref() == Some(exp_d)
 }
 
 pub(crate) fn matches_verified_dir(
@@ -179,7 +181,10 @@ pub(crate) fn remove_verified_dir(
     remove_verified_tree(path, expected_digest, expected_identity, true)
 }
 
-pub(crate) fn snapshot_verified_tree(path: &Path, require_skill_md: bool) -> Result<(String, String), String> {
+pub(crate) fn snapshot_verified_tree(
+    path: &Path,
+    require_skill_md: bool,
+) -> Result<(String, String), String> {
     let snap = snapshot_target_with_rule(path, require_skill_md)?;
     match (snap.digest, snap.identity) {
         (Some(d), Some(id)) => Ok((d, id)),
@@ -248,10 +253,12 @@ pub(crate) fn matches_verified_path_auto(
         return matches_verified_tree(path, Some(exp_d), Some(exp_id), require_skill_md);
     }
     if meta.is_file() {
-        let Ok(d) = crate::services::resource::antigravity::package::digest_single_file(path) else {
+        let Ok(d) = crate::services::resource::antigravity::package::digest_single_file(path)
+        else {
             return false;
         };
-        let Some(id) = crate::services::resource::antigravity::deploy::path_fs_identity(path) else {
+        let Some(id) = crate::services::resource::antigravity::deploy::path_fs_identity(path)
+        else {
             return false;
         };
         return d == exp_d && id == exp_id;
@@ -387,7 +394,10 @@ pub fn recover_repo_ops(conn: &Connection) -> Result<(), String> {
                         || op.phase == "uninstall_moved"
                         || (op.phase == "committed" && op.staging_path.is_empty());
                     let req_skill = !is_uninstall
-                        || op.ext_id.as_deref().is_some_and(|id| id.starts_with("skill-"))
+                        || op
+                            .ext_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("skill-"))
                         || op.dest_path.replace('\\', "/").contains("/.tuvis/skills/");
                     if is_uninstall {
                         remove_verified_path_auto(
@@ -407,14 +417,19 @@ pub fn recover_repo_ops(conn: &Connection) -> Result<(), String> {
                 }
             }
             if let Some(tool_json) = dao::get_skill_repo_op_tool_recovery_conn(conn, &op.op_id)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery read failed: {e}"))?
+                .map_err(|e| {
+                    format!("ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery read failed: {e}")
+                })?
             {
-                let plan: UninstallToolRecoveryPlan = serde_json::from_str(&tool_json)
-                    .map_err(|e| format!("ANTIGRAVITY_DEPLOY_CONFLICT: invalid tool recovery json: {e}"))?;
+                let plan: UninstallToolRecoveryPlan =
+                    serde_json::from_str(&tool_json).map_err(|e| {
+                        format!("ANTIGRAVITY_DEPLOY_CONFLICT: invalid tool recovery json: {e}")
+                    })?;
                 cleanup_tool_recovery_backups(&plan)?;
             }
-            dao::delete_skill_repo_op_conn(conn, &op.op_id)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op delete failed: {e}"))?;
+            dao::delete_skill_repo_op_conn(conn, &op.op_id).map_err(|e| {
+                format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op delete failed: {e}")
+            })?;
             continue;
         }
 
@@ -432,7 +447,10 @@ pub fn recover_repo_ops(conn: &Connection) -> Result<(), String> {
 
         // 卸载未提交事务恢复（phase == "uninstall_prepared" / "uninstall_moved"）：按实际现场判断，双在/双缺失/身份不符一律保留并报错
         if op.phase == "uninstall_prepared" || op.phase == "uninstall_moved" {
-            let req_skill = op.ext_id.as_deref().is_some_and(|id| id.starts_with("skill-"))
+            let req_skill = op
+                .ext_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("skill-"))
                 || op.dest_path.replace('\\', "/").contains("/.tuvis/skills/");
             if let Some(bak) = backup.as_ref() {
                 let dest_exists = path_exists_strict(&dest)?;
@@ -498,14 +516,19 @@ pub fn recover_repo_ops(conn: &Connection) -> Result<(), String> {
                 ));
             }
             if let Some(tool_json) = dao::get_skill_repo_op_tool_recovery_conn(conn, &op.op_id)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery read failed: {e}"))?
+                .map_err(|e| {
+                    format!("ANTIGRAVITY_DATABASE_READ_FAIL: tool recovery read failed: {e}")
+                })?
             {
-                let plan: UninstallToolRecoveryPlan = serde_json::from_str(&tool_json)
-                    .map_err(|e| format!("ANTIGRAVITY_DEPLOY_CONFLICT: invalid tool recovery json: {e}"))?;
+                let plan: UninstallToolRecoveryPlan =
+                    serde_json::from_str(&tool_json).map_err(|e| {
+                        format!("ANTIGRAVITY_DEPLOY_CONFLICT: invalid tool recovery json: {e}")
+                    })?;
                 compensate_tool_recovery_plan(conn, &plan)?;
             }
-            dao::delete_skill_repo_op_conn(conn, &op.op_id)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op delete failed: {e}"))?;
+            dao::delete_skill_repo_op_conn(conn, &op.op_id).map_err(|e| {
+                format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op delete failed: {e}")
+            })?;
             continue;
         }
 
@@ -536,11 +559,8 @@ pub fn recover_repo_ops(conn: &Connection) -> Result<(), String> {
                             dest.display()
                         ));
                     }
-                } else if matches_verified_dir(
-                    &dest,
-                    Some(&op.new_digest),
-                    Some(&op.new_identity),
-                ) {
+                } else if matches_verified_dir(&dest, Some(&op.new_digest), Some(&op.new_identity))
+                {
                     if !bak_exists {
                         return Err(format!(
                             "ANTIGRAVITY_DEPLOY_CONFLICT: backup missing while rolling back {}; preserving",
@@ -617,11 +637,13 @@ pub fn install_skill_package(
     std::fs::create_dir_all(&skills_root).map_err(|e| e.to_string())?;
     let dest_dir = skills_root.join(args.rel_name);
 
-    let ext_id =
-        actions::ensure_skill_repo_mutation_ready(home, conn, &dest_dir, args.overwrite)?;
+    let ext_id = actions::ensure_skill_repo_mutation_ready(home, conn, &dest_dir, args.overwrite)?;
     let before = snapshot_target(&dest_dir)?;
     if before.exists && !args.overwrite {
-        return Err(format!("LINKER_NAME_TAKEN: 已存在同名资源: {}", args.rel_name));
+        return Err(format!(
+            "LINKER_NAME_TAKEN: 已存在同名资源: {}",
+            args.rel_name
+        ));
     }
 
     let parent = dest_dir
@@ -655,7 +677,9 @@ pub fn install_skill_package(
         }
         let skill_md = staging.join("SKILL.md");
         if !skill_md.is_file() {
-            return Err("ANTIGRAVITY_DEPLOY_INVALID: prepared skill package missing SKILL.md".into());
+            return Err(
+                "ANTIGRAVITY_DEPLOY_INVALID: prepared skill package missing SKILL.md".into(),
+            );
         }
         let new_digest = package::digest_package(&staging)?;
         let new_identity = deploy::path_fs_identity(&staging).ok_or_else(|| {
@@ -692,7 +716,11 @@ pub fn install_skill_package(
                     let new_json = match store::entry_json_from_manifest(mf) {
                         Ok(j) => Some(j),
                         Err(e) => {
-                            let _ = remove_verified_dir(&staging, Some(&new_digest), Some(&new_identity));
+                            let _ = remove_verified_dir(
+                                &staging,
+                                Some(&new_digest),
+                                Some(&new_identity),
+                            );
                             return Err(e);
                         }
                     };
@@ -727,7 +755,9 @@ pub fn install_skill_package(
     };
     if let Err(e) = dao::upsert_skill_repo_op_conn(conn, &op_rec) {
         let _ = remove_verified_dir(&staging, Some(&new_digest), Some(&new_identity));
-        return Err(format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op log failed: {e}"));
+        return Err(format!(
+            "ANTIGRAVITY_DATABASE_READ_FAIL: repo op log failed: {e}"
+        ));
     }
     if let Err(e) = trigger_hook(RepoTxHookPointAlias::AfterPrepared) {
         let rollback_res = recover_repo_ops(conn);
@@ -741,14 +771,13 @@ pub fn install_skill_package(
         if let Err(e) = std::fs::rename(&dest_dir, &backup) {
             let _ = remove_verified_dir(&staging, Some(&new_digest), Some(&new_identity));
             let _ = dao::delete_skill_repo_op_conn(conn, &op_rec.op_id);
-            return Err(format!("ANTIGRAVITY_DEPLOY_INVALID: 备份既有仓库技能失败: {e}"));
+            return Err(format!(
+                "ANTIGRAVITY_DEPLOY_INVALID: 备份既有仓库技能失败: {e}"
+            ));
         }
-        if let Err(e) = dao::advance_skill_repo_op_phase_conn(
-            conn,
-            &op_rec.op_id,
-            "prepared",
-            "old_moved",
-        ) {
+        if let Err(e) =
+            dao::advance_skill_repo_op_phase_conn(conn, &op_rec.op_id, "prepared", "old_moved")
+        {
             let rollback_res = recover_repo_ops(conn);
             return Err(match rollback_res {
                 Ok(()) => e,
@@ -1055,7 +1084,9 @@ fn restore_saved_link(snap: &SavedLinkSnapshot) -> Result<(), String> {
             if meta.file_type().is_symlink() {
                 if let Ok(cur_raw) = std::fs::read_link(link) {
                     let cur = if cur_raw.is_relative() {
-                        link.parent().unwrap_or_else(|| Path::new(".")).join(&cur_raw)
+                        link.parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(&cur_raw)
                     } else {
                         cur_raw
                     };
@@ -1129,7 +1160,9 @@ pub(crate) fn prepare_tool_undo_entry(
                     )
                 })?;
                 for entry in rd {
-                    let entry = entry.map_err(|e| format!("LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录项失败: {e}"))?;
+                    let entry = entry.map_err(|e| {
+                        format!("LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录项失败: {e}")
+                    })?;
                     let p = entry.path();
                     if p.is_dir() && !p.is_symlink() {
                         if let Some(sub) = entry.file_name().to_str() {
@@ -1222,7 +1255,9 @@ pub(crate) fn prepare_tool_undo_entry(
                 }
             }
             _ => {
-                return Err(format!("PLUGIN_KIND_UNKNOWN: 未知 Plugin 类型: {plugin_kind}"));
+                return Err(format!(
+                    "PLUGIN_KIND_UNKNOWN: 未知 Plugin 类型: {plugin_kind}"
+                ));
             }
         },
         _ => {}
@@ -1281,23 +1316,25 @@ pub(crate) fn execute_tool_cleanup_step(
                 }
             }
         }
-        "plugin" => {
-            match plugin_kind {
-                "file" => crate::services::plugin::disable_file_plugin_fs_at(home, name, tool_id)?,
-                "config" => {
-                    crate::services::plugin::disable_config_plugin_fs_at(home, name, tool_id)?;
-                    if let Some(ref mut cb) = entry.config_backup {
-                        let cfg_path = Path::new(&cb.config_path);
-                        if path_exists_strict(cfg_path)? {
-                            let (d, id, _) = snapshot_verified_path(cfg_path, false)?;
-                            cb.post_digest = Some(d);
-                            cb.post_identity = Some(id);
-                        }
+        "plugin" => match plugin_kind {
+            "file" => crate::services::plugin::disable_file_plugin_fs_at(home, name, tool_id)?,
+            "config" => {
+                crate::services::plugin::disable_config_plugin_fs_at(home, name, tool_id)?;
+                if let Some(ref mut cb) = entry.config_backup {
+                    let cfg_path = Path::new(&cb.config_path);
+                    if path_exists_strict(cfg_path)? {
+                        let (d, id, _) = snapshot_verified_path(cfg_path, false)?;
+                        cb.post_digest = Some(d);
+                        cb.post_identity = Some(id);
                     }
                 }
-                _ => return Err(format!("PLUGIN_KIND_UNKNOWN: 未知 Plugin 类型: {plugin_kind}")),
             }
-        }
+            _ => {
+                return Err(format!(
+                    "PLUGIN_KIND_UNKNOWN: 未知 Plugin 类型: {plugin_kind}"
+                ))
+            }
+        },
         _ => {}
     }
     crate::database::upsert_assignment_on(conn, &entry.ext_id, tool_id, false, "missing")?;
@@ -1427,7 +1464,9 @@ pub(crate) fn compensate_tool_recovery_plan(
     }
 }
 
-pub(crate) fn cleanup_tool_recovery_backups(plan: &UninstallToolRecoveryPlan) -> Result<(), String> {
+pub(crate) fn cleanup_tool_recovery_backups(
+    plan: &UninstallToolRecoveryPlan,
+) -> Result<(), String> {
     for entry in &plan.entries {
         if let Some(ref cb) = entry.config_backup {
             let bak = Path::new(&cb.backup_path);
@@ -1528,7 +1567,10 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_INVALID"), "{err}");
         let dest = home.join(".tuvis/skills/h02test");
-        assert_eq!(std::fs::read_to_string(dest.join("references/p.txt")).unwrap(), "A1");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("references/p.txt")).unwrap(),
+            "A1"
+        );
 
         // 4) 模拟 old_moved 中断：dest 已被移到 backup，恢复两次均幂等还原 A1
         let bak = home.join(".tuvis/skills/.bak-sim");
@@ -1564,7 +1606,10 @@ mod tests {
         .unwrap();
         recover_repo_ops(&conn).unwrap();
         recover_repo_ops(&conn).unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("references/p.txt")).unwrap(), "A1");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("references/p.txt")).unwrap(),
+            "A1"
+        );
         assert!(!bak.exists());
         assert!(!stg.exists());
     }
@@ -1596,7 +1641,15 @@ mod tests {
 
     fn setup_v1_and_v2(
         base: &Path,
-    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, Manifest, Manifest) {
+    ) -> (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Manifest,
+        Manifest,
+    ) {
         let home = base.join("home");
         let db_path = base.join("tuvis.db");
         let src1 = base.join("src_v1");
@@ -1646,7 +1699,10 @@ mod tests {
 
     fn assert_v1_clean(home: &Path, db_path: &Path) {
         let dest = home.join(".tuvis/skills/demo");
-        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# V1\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# V1\n"
+        );
         let idx: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".tuvis/store/index.json")).unwrap(),
         )
@@ -2107,10 +2163,7 @@ mod tests {
                 if pt == RepoTxHookPoint::BeforeDbCommit {
                     let ext_conn = Connection::open(&db_path_ext).unwrap();
                     ext_conn
-                        .execute(
-                            "UPDATE skill_repo_operations SET phase = 'old_moved'",
-                            [],
-                        )
+                        .execute("UPDATE skill_repo_operations SET phase = 'old_moved'", [])
                         .unwrap();
                 }
                 Ok(())
@@ -2222,7 +2275,10 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().starts_with(".agm-stage-"));
-        assert!(has_staging, "staging directory must be preserved on conflict");
+        assert!(
+            has_staging,
+            "staging directory must be preserved on conflict"
+        );
 
         let conn2 = open_file_db(&db_path);
         assert_eq!(
@@ -2245,7 +2301,8 @@ mod tests {
         set_repo_tx_hook_for_test(Some(Box::new(move |pt| {
             if pt == RepoTxHookPoint::AfterStoreIndex {
                 // 写入 2.0.0 后、DB 提交前，外部把同 ID 条目改成了 3.0.0，同时写入外部条目 B
-                store::add_entry_at(&home_clone, &make_manifest("mf-demo", "demo", "3.0.0")).unwrap();
+                store::add_entry_at(&home_clone, &make_manifest("mf-demo", "demo", "3.0.0"))
+                    .unwrap();
                 store::add_entry_at(&home_clone, &make_manifest("mf-b", "b", "1.2.3")).unwrap();
                 return Err("BREAK_AFTER_STORE_INDEX_EXT_EDIT".into());
             }
@@ -2356,7 +2413,10 @@ mod tests {
             err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"),
             "expected ANTIGRAVITY_DEPLOY_CONFLICT, got: {err}"
         );
-        assert!(stg.is_dir(), "staging must be preserved when dest and backup are both missing");
+        assert!(
+            stg.is_dir(),
+            "staging must be preserved when dest and backup are both missing"
+        );
         assert_eq!(
             dao::list_skill_repo_ops_conn(&conn2).unwrap().len(),
             1,
@@ -2412,7 +2472,10 @@ mod tests {
             err.contains("CONFLICT"),
             "expected conflict error when committed backup dir was replaced by file, got: {err}"
         );
-        assert!(bak.is_file(), "external file at backup_path must not be removed");
+        assert!(
+            bak.is_file(),
+            "external file at backup_path must not be removed"
+        );
         assert_eq!(
             std::fs::read_to_string(&bak).unwrap(),
             "external-file-content"
@@ -2511,7 +2574,10 @@ mod tests {
         let conn_c2 = open_file_db(&db_path);
         recover_repo_ops(&conn_c2).unwrap();
 
-        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# V2\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# V2\n"
+        );
         let idx: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&idx_path).unwrap()).unwrap();
         let entry = idx["entries"]
@@ -2530,7 +2596,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(".agm-"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover staging/backup found after committed recovery");
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging/backup found after committed recovery"
+        );
     }
 
     #[test]
@@ -2561,7 +2630,10 @@ mod tests {
                     kind: "skill".into(),
                     name: "K04".into(),
                     description: None,
-                    source_path: home.join(".tuvis/skills/mf-k04").to_string_lossy().to_string(),
+                    source_path: home
+                        .join(".tuvis/skills/mf-k04")
+                        .to_string_lossy()
+                        .to_string(),
                     source_url: None,
                     version: Some("1.0.0".into()),
                     tags: None,
@@ -2610,7 +2682,10 @@ mod tests {
                     kind: "skill".into(),
                     name: "K04".into(),
                     description: None,
-                    source_path: home.join(".tuvis/skills/mf-k04").to_string_lossy().to_string(),
+                    source_path: home
+                        .join(".tuvis/skills/mf-k04")
+                        .to_string_lossy()
+                        .to_string(),
                     source_url: None,
                     version: Some("2.0.0".into()),
                     tags: None,
@@ -2628,6 +2703,9 @@ mod tests {
         );
         let idx = store::read_index_at(&home).unwrap();
         let entry = idx.entries.iter().find(|e| e.id == "mf-k04").unwrap();
-        assert_eq!(entry.version, "9.9.9", "external same-ID StoreIndex change must be preserved");
+        assert_eq!(
+            entry.version, "9.9.9",
+            "external same-ID StoreIndex change must be preserved"
+        );
     }
 }

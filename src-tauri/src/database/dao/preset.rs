@@ -49,7 +49,6 @@ pub fn create_preset_with_meta(
     Ok(id)
 }
 
-
 /// 旧入口委托：默认通用预设（前端 M2 前的兼容层）
 pub fn create_preset(name: &str, items: &[(String, String)]) -> Result<String, String> {
     create_preset_with_meta(name, "", "universal", None, items)
@@ -284,7 +283,6 @@ pub fn get_preset(preset_id: &str) -> Option<PresetRecord> {
     })
 }
 
-
 /// 连接版读取（调用方已持 DB 锁/事务时使用，避免嵌套锁死锁）。
 pub fn get_preset_conn(conn: &rusqlite::Connection, preset_id: &str) -> Option<PresetRecord> {
     let mut p: PresetRecord = conn
@@ -314,12 +312,16 @@ pub fn get_preset_items_conn_checked(
     conn: &rusqlite::Connection,
     preset_id: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT extension_id, kind FROM preset_items WHERE preset_id = ?1")?;
+    let mut stmt =
+        conn.prepare("SELECT extension_id, kind FROM preset_items WHERE preset_id = ?1")?;
     let rows = stmt.query_map([preset_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect()
 }
 
-pub fn get_preset_items_conn(conn: &rusqlite::Connection, preset_id: &str) -> Vec<(String, String)> {
+pub fn get_preset_items_conn(
+    conn: &rusqlite::Connection,
+    preset_id: &str,
+) -> Vec<(String, String)> {
     conn.prepare("SELECT extension_id, kind FROM preset_items WHERE preset_id = ?1")
         .ok()
         .and_then(|mut stmt| {

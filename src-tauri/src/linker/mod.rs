@@ -152,12 +152,18 @@ pub fn remove_link(target: &Path) -> Result<(), String> {
         if link_is_dir {
             if let Err(e) = fs::remove_dir_all(target) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("LINKER_REMOVE_DIRLINK_FAIL: 移除目录链接失败: {}", e));
+                    return Err(format!(
+                        "LINKER_REMOVE_DIRLINK_FAIL: 移除目录链接失败: {}",
+                        e
+                    ));
                 }
             }
         } else if let Err(e) = fs::remove_file(target) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("LINKER_REMOVE_SYMLINK_FAIL: 移除 symlink 失败: {}", e));
+                return Err(format!(
+                    "LINKER_REMOVE_SYMLINK_FAIL: 移除 symlink 失败: {}",
+                    e
+                ));
             }
         }
     } else if meta.is_dir() {

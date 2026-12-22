@@ -58,9 +58,9 @@ enum ConfigPathKind {
 /// 路径级安全检查：符号链接/非普通文件一律拒绝；仅 NotFound 视为不存在。
 fn inspect_config_path(path: &Path) -> Result<ConfigPathKind, String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(
-            "ANTIGRAVITY_MCP_UNSAFE_PATH: config path is a symlink; refusing modify".into(),
-        ),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("ANTIGRAVITY_MCP_UNSAFE_PATH: config path is a symlink; refusing modify".into())
+        }
         Ok(meta) if !meta.is_file() => Err(
             "ANTIGRAVITY_MCP_UNSAFE_PATH: config path is not a regular file; refusing modify"
                 .into(),
@@ -401,7 +401,11 @@ fn is_readonly_file(path: &Path) -> Result<bool, String> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("ANTIGRAVITY_MCP_READ_FAIL: readonly metadata failed: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "ANTIGRAVITY_MCP_READ_FAIL: readonly metadata failed: {e}"
+            ))
+        }
     };
     #[cfg(unix)]
     {
@@ -422,10 +426,7 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("mcp_config.json");
-    path.with_file_name(format!(
-        ".{name}.tuvis-tmp-{}-{nonce}",
-        std::process::id()
-    ))
+    path.with_file_name(format!(".{name}.tuvis-tmp-{}-{nonce}", std::process::id()))
 }
 
 #[cfg(target_os = "macos")]
@@ -529,9 +530,7 @@ fn exchange_with_old_backup(tmp: &Path, target: &Path, old_slot: &Path) -> Resul
         match atomic_exchange(tmp, target) {
             Ok(true) => {}
             Ok(false) => {
-                return Err(
-                    "ANTIGRAVITY_MCP_RENAME_FAIL: atomic file exchange unavailable".into(),
-                )
+                return Err("ANTIGRAVITY_MCP_RENAME_FAIL: atomic file exchange unavailable".into())
             }
             Err(e) => return Err(format!("ANTIGRAVITY_MCP_RENAME_FAIL: exchange failed: {e}")),
         }
@@ -557,9 +556,7 @@ fn exchange_with_old_backup(tmp: &Path, target: &Path, old_slot: &Path) -> Resul
         match atomic_exchange(tmp, target) {
             Ok(true) => {}
             Ok(false) => {
-                return Err(
-                    "ANTIGRAVITY_MCP_RENAME_FAIL: atomic file exchange unavailable".into(),
-                )
+                return Err("ANTIGRAVITY_MCP_RENAME_FAIL: atomic file exchange unavailable".into())
             }
             Err(e) => return Err(format!("ANTIGRAVITY_MCP_RENAME_FAIL: exchange failed: {e}")),
         }
@@ -627,13 +624,17 @@ fn write_backup_bytes(
     let tmp = atomic_temp_path(backup);
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("ANTIGRAVITY_MCP_WRITE_TMP: backup write failed: {e}"));
+        return Err(format!(
+            "ANTIGRAVITY_MCP_WRITE_TMP: backup write failed: {e}"
+        ));
     }
     #[cfg(unix)]
     if let Some(mode) = mode {
         if let Err(e) = std::fs::set_permissions(&tmp, mode) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("ANTIGRAVITY_MCP_WRITE_TMP: backup chmod failed: {e}"));
+            return Err(format!(
+                "ANTIGRAVITY_MCP_WRITE_TMP: backup chmod failed: {e}"
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -644,7 +645,11 @@ fn write_backup_bytes(
     })
 }
 
-fn write_tmp_with_mode(path: &Path, out: &[u8], mode: Option<std::fs::Permissions>) -> Result<PathBuf, String> {
+fn write_tmp_with_mode(
+    path: &Path,
+    out: &[u8],
+    mode: Option<std::fs::Permissions>,
+) -> Result<PathBuf, String> {
     let tmp = atomic_temp_path(path);
     if let Err(e) = std::fs::write(&tmp, out) {
         let _ = std::fs::remove_file(&tmp);
@@ -663,7 +668,11 @@ fn write_tmp_with_mode(path: &Path, out: &[u8], mode: Option<std::fs::Permission
 }
 
 /// 原子创建目标（绝不覆盖并发出现的同名文件），并回读验证。
-fn write_new_checked(path: &Path, out: &[u8], mode: Option<std::fs::Permissions>) -> Result<(), String> {
+fn write_new_checked(
+    path: &Path,
+    out: &[u8],
+    mode: Option<std::fs::Permissions>,
+) -> Result<(), String> {
     if inspect_config_path(path)? != ConfigPathKind::Absent {
         return Err(
             "ANTIGRAVITY_MCP_STALE_REVISION: target path exists or is unsafe; preserved".into(),
@@ -698,17 +707,13 @@ fn write_new_checked(path: &Path, out: &[u8], mode: Option<std::fs::Permissions>
                         if let Err(e) = std::fs::set_permissions(path, mode) {
                             let _ = remove_checked(path, &sha256_hex(out));
                             let _ = std::fs::remove_file(&tmp);
-                            return Err(format!(
-                                "ANTIGRAVITY_MCP_WRITE_TMP: chmod failed: {e}"
-                            ));
+                            return Err(format!("ANTIGRAVITY_MCP_WRITE_TMP: chmod failed: {e}"));
                         }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(
-                        "ANTIGRAVITY_MCP_STALE_REVISION: file appeared concurrently".into(),
-                    );
+                    return Err("ANTIGRAVITY_MCP_STALE_REVISION: file appeared concurrently".into());
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -765,7 +770,9 @@ fn remove_checked(path: &Path, expected_sha: &str) -> Result<(), String> {
         if e.kind() == std::io::ErrorKind::NotFound {
             return Ok(());
         }
-        return Err(format!("ANTIGRAVITY_MCP_RENAME_FAIL: remove move failed: {e}"));
+        return Err(format!(
+            "ANTIGRAVITY_MCP_RENAME_FAIL: remove move failed: {e}"
+        ));
     }
     if inspect_config_path(&old_slot)
         .map(|k| k != ConfigPathKind::Regular)
@@ -880,7 +887,9 @@ fn compensate_restore(
             } else {
                 // 补偿交换换出了非本次写入内容（外部新版本）。尝试将其换回目标并核验第二次换出内容。
                 #[cfg(test)]
-                if let Some(hook) = BEFORE_SECOND_COMPENSATE_SWAP_HOOK.with(|h| h.borrow_mut().take()) {
+                if let Some(hook) =
+                    BEFORE_SECOND_COMPENSATE_SWAP_HOOK.with(|h| h.borrow_mut().take())
+                {
                     hook();
                 }
                 let preserved_old = atomic_temp_path(path);
@@ -956,11 +965,7 @@ fn replace_existing_checked(
             Err(_) => false,
         };
     if !previous_ok {
-        let current_is_ours = read_config_bytes_strict(path)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(out);
+        let current_is_ours = read_config_bytes_strict(path).ok().flatten().as_deref() == Some(out);
         if current_is_ours {
             if let Err(e) = compensate_restore(
                 path,
@@ -977,11 +982,7 @@ fn replace_existing_checked(
         );
     }
     if let Err(e) = readback_matches(path, out) {
-        let still_ours = read_config_bytes_strict(path)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(out);
+        let still_ours = read_config_bytes_strict(path).ok().flatten().as_deref() == Some(out);
         if still_ours {
             if let Err(comp) = compensate_restore(
                 path,
@@ -1247,12 +1248,10 @@ pub fn restore_from_snapshot_if_current(
                 Some((bytes, mode))
             }
             (None, None) => None,
-            _ => {
-                return Err(
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup/expected digest contract mismatch"
-                        .into(),
-                )
-            }
+            _ => return Err(
+                "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup/expected digest contract mismatch"
+                    .into(),
+            ),
         };
         let verify_restored = |expected_sha: Option<&str>,
                                expected_mode: Option<&std::fs::Permissions>|
@@ -1261,8 +1260,7 @@ pub fn restore_from_snapshot_if_current(
                 Some(sha) => {
                     if inspect_config_path(path)? != ConfigPathKind::Regular {
                         return Err(
-                            "ANTIGRAVITY_MCP_READBACK: restored path is not a regular file"
-                                .into(),
+                            "ANTIGRAVITY_MCP_READBACK: restored path is not a regular file".into(),
                         );
                     }
                     let bytes = std::fs::read(path).map_err(|_| {
@@ -1274,21 +1272,23 @@ pub fn restore_from_snapshot_if_current(
                     #[cfg(unix)]
                     if let Some(mode) = expected_mode {
                         use std::os::unix::fs::PermissionsExt;
-                        let actual = std::fs::metadata(path)
-                            .map_err(|e| format!("ANTIGRAVITY_MCP_READBACK: readback metadata failed: {e}"))?;
+                        let actual = std::fs::metadata(path).map_err(|e| {
+                            format!("ANTIGRAVITY_MCP_READBACK: readback metadata failed: {e}")
+                        })?;
                         if actual.permissions().mode() & 0o7777 != mode.mode() & 0o7777 {
                             return Err(
-                                "ANTIGRAVITY_MCP_READBACK: restored permissions mismatch".into(),
+                                "ANTIGRAVITY_MCP_READBACK: restored permissions mismatch".into()
                             );
                         }
                     }
                     #[cfg(not(unix))]
                     if let Some(mode) = expected_mode {
-                        let actual = std::fs::metadata(path)
-                            .map_err(|e| format!("ANTIGRAVITY_MCP_READBACK: readback metadata failed: {e}"))?;
+                        let actual = std::fs::metadata(path).map_err(|e| {
+                            format!("ANTIGRAVITY_MCP_READBACK: readback metadata failed: {e}")
+                        })?;
                         if actual.permissions().readonly() != mode.readonly() {
                             return Err(
-                                "ANTIGRAVITY_MCP_READBACK: restored permissions mismatch".into(),
+                                "ANTIGRAVITY_MCP_READBACK: restored permissions mismatch".into()
                             );
                         }
                     }
@@ -1311,9 +1311,7 @@ pub fn restore_from_snapshot_if_current(
             (None, None) => Ok(()),
             (None, Some(_)) => {
                 if is_readonly_file(path)? {
-                    return Err(
-                        "ANTIGRAVITY_MCP_READONLY: readonly config, refusing delete".into(),
-                    );
+                    return Err("ANTIGRAVITY_MCP_READONLY: readonly config, refusing delete".into());
                 }
                 let sha = expected_current_sha.ok_or_else(|| {
                     "ANTIGRAVITY_MCP_STALE_REVISION: missing expected current digest".to_string()
@@ -1330,16 +1328,16 @@ pub fn restore_from_snapshot_if_current(
             }
             (Some((bytes, mode)), Some(current)) => {
                 if is_readonly_file(path)? {
-                    return Err("ANTIGRAVITY_MCP_READONLY: readonly config, refusing restore".into());
+                    return Err(
+                        "ANTIGRAVITY_MCP_READONLY: readonly config, refusing restore".into(),
+                    );
                 }
                 let old_sha = expected_current_sha
                     .map(str::to_string)
                     .unwrap_or_else(|| sha256_hex(&current));
                 let cur_mode = Some(
                     std::fs::metadata(path)
-                        .map_err(|e| {
-                            format!("ANTIGRAVITY_MCP_READ_FAIL: metadata failed: {e}")
-                        })?
+                        .map_err(|e| format!("ANTIGRAVITY_MCP_READ_FAIL: metadata failed: {e}"))?
                         .permissions(),
                 );
                 replace_existing_checked(path, bytes, mode.clone().or(cur_mode), &old_sha)?;
@@ -1375,10 +1373,9 @@ pub fn read_snapshot(path: &Path) -> Result<(Value, McpFileRevision), String> {
             let root = parse_root(text)?;
             let servers = match root.get("mcpServers") {
                 None => Map::new(),
-                Some(v) => v
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| "ANTIGRAVITY_MCP_SERVERS_TYPE: mcpServers must be an object".to_string())?,
+                Some(v) => v.as_object().cloned().ok_or_else(|| {
+                    "ANTIGRAVITY_MCP_SERVERS_TYPE: mcpServers must be an object".to_string()
+                })?,
             };
             let mut out = Map::new();
             for (name, value) in servers {
@@ -1491,9 +1488,9 @@ fn minimal_server_view(value: &Value) -> Value {
     );
     view.insert(
         "hasOAuth".into(),
-        Value::Bool(obj.is_some_and(|o| {
-            o.get("oauth").is_some() || o.get("authProviderType").is_some()
-        })),
+        Value::Bool(
+            obj.is_some_and(|o| o.get("oauth").is_some() || o.get("authProviderType").is_some()),
+        ),
     );
     Value::Object(view)
 }
@@ -1545,7 +1542,10 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let rev = read_revision(&path);
         let err = write_config(&path, &rev, &McpOp::Disable { name: "x".into() }).unwrap_err();
-        assert!(err.contains("READONLY") || err.contains("READ_FAIL"), "{err}");
+        assert!(
+            err.contains("READONLY") || err.contains("READ_FAIL"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
     }
@@ -1643,7 +1643,8 @@ mod tests {
         assert!(view["remote"].get("authProviderType").is_none());
         assert_eq!(view["remote"]["connected"], Value::Null);
         // 仅修改 command：env、oauth、未知字段和工具限制原样保留
-        let patch: EditPatch = serde_json::from_value(serde_json::json!({"command":"new"})).unwrap();
+        let patch: EditPatch =
+            serde_json::from_value(serde_json::json!({"command":"new"})).unwrap();
         write_config(
             &path,
             &rev,
@@ -1704,13 +1705,34 @@ mod tests {
         .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"]["local"]["command"], "example-mcp");
-        let rev = write_config(&path, &rev, &McpOp::Disable { name: "local".into() }).unwrap();
+        let rev = write_config(
+            &path,
+            &rev,
+            &McpOp::Disable {
+                name: "local".into(),
+            },
+        )
+        .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"]["local"]["disabled"], true);
-        let rev = write_config(&path, &rev, &McpOp::Enable { name: "local".into() }).unwrap();
+        let rev = write_config(
+            &path,
+            &rev,
+            &McpOp::Enable {
+                name: "local".into(),
+            },
+        )
+        .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"]["local"].get("disabled").is_none());
-        write_config(&path, &rev, &McpOp::Remove { name: "local".into() }).unwrap();
+        write_config(
+            &path,
+            &rev,
+            &McpOp::Remove {
+                name: "local".into(),
+            },
+        )
+        .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("local").is_none());
     }
@@ -1742,7 +1764,15 @@ mod tests {
             "removeHeaders":["H"]
         }))
         .unwrap();
-        write_config(&path, &rev, &McpOp::Edit { name: "x".into(), patch }).unwrap();
+        write_config(
+            &path,
+            &rev,
+            &McpOp::Edit {
+                name: "x".into(),
+                patch,
+            },
+        )
+        .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"]["x"]["command"], "new");
         assert_eq!(root["mcpServers"]["x"]["env"]["A"], "10");
@@ -1776,7 +1806,10 @@ mod tests {
             Some(&wrong),
         )
         .unwrap_err();
-        assert!(err.contains("STALE_REVISION") || err.contains("CONFLICT"), "{err}");
+        assert!(
+            err.contains("STALE_REVISION") || err.contains("CONFLICT"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), current.to_vec());
         let _ = orig_sha;
         // 非法条目的编辑/启停/删除统一只读拒绝
@@ -1784,9 +1817,15 @@ mod tests {
         let rev = read_revision(&path);
         let before = std::fs::read(&path).unwrap();
         for op in [
-            McpOp::Disable { name: "broken".into() },
-            McpOp::Enable { name: "broken".into() },
-            McpOp::Remove { name: "broken".into() },
+            McpOp::Disable {
+                name: "broken".into(),
+            },
+            McpOp::Enable {
+                name: "broken".into(),
+            },
+            McpOp::Remove {
+                name: "broken".into(),
+            },
             McpOp::Edit {
                 name: "broken".into(),
                 patch: serde_json::from_value(serde_json::json!({"command":"demo"})).unwrap(),
@@ -1850,10 +1889,14 @@ mod tests {
         let original = br#"{"mcpServers":{"a":{"command":"orig"}}}"#;
         std::fs::write(&real, original).unwrap();
         symlink(&real, &path).unwrap();
-        assert!(read_revision_result(&path).unwrap_err().contains("UNSAFE_PATH"));
+        assert!(read_revision_result(&path)
+            .unwrap_err()
+            .contains("UNSAFE_PATH"));
         assert!(read_snapshot(&path).unwrap_err().contains("UNSAFE_PATH"));
         let backup = t.path().join("symlink-backup");
-        assert!(snapshot_to_backup(&path, &backup).unwrap_err().contains("UNSAFE_PATH"));
+        assert!(snapshot_to_backup(&path, &backup)
+            .unwrap_err()
+            .contains("UNSAFE_PATH"));
         let expected = McpFileRevision {
             path_kind: "global".into(),
             sha256: sha256_hex(original),
@@ -1861,16 +1904,26 @@ mod tests {
         };
         let err = write_config(&path, &expected, &McpOp::Disable { name: "a".into() }).unwrap_err();
         assert!(err.contains("UNSAFE_PATH"), "{err}");
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read(&real).unwrap(), original.to_vec());
         std::fs::remove_file(&path).unwrap();
         // 悬空链接不得被当作不存在
         symlink(t.path().join("missing-target.json"), &path).unwrap();
-        assert!(read_revision_result(&path).unwrap_err().contains("UNSAFE_PATH"));
-        assert!(snapshot_to_backup(&path, &backup).unwrap_err().contains("UNSAFE_PATH"));
+        assert!(read_revision_result(&path)
+            .unwrap_err()
+            .contains("UNSAFE_PATH"));
+        assert!(snapshot_to_backup(&path, &backup)
+            .unwrap_err()
+            .contains("UNSAFE_PATH"));
         let err = restore_from_snapshot_if_current(&path, None, None, None).unwrap_err();
         assert!(err.contains("UNSAFE_PATH"), "{err}");
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1911,7 +1964,9 @@ mod tests {
             .filter(|p| p != &path)
             .collect();
         assert!(
-            temps.iter().any(|p| std::fs::read(p).ok().as_deref() == Some(v3.as_slice())),
+            temps
+                .iter()
+                .any(|p| std::fs::read(p).ok().as_deref() == Some(v3.as_slice())),
             "最新外部版本 v3 必须保留在现场: {temps:?}"
         );
     }
@@ -1965,7 +2020,10 @@ mod tests {
         );
         assert!(err.contains("target="), "{err}");
         assert!(err.contains("preserved="), "{err}");
-        assert!(!err.contains("v3-newest"), "must not leak MCP content: {err}");
+        assert!(
+            !err.contains("v3-newest"),
+            "must not leak MCP content: {err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), v2);
         let dir = path.parent().unwrap();
         let temps: Vec<_> = std::fs::read_dir(dir)
@@ -1974,7 +2032,9 @@ mod tests {
             .filter(|p| p != &path)
             .collect();
         assert!(
-            temps.iter().any(|p| std::fs::read(p).ok().as_deref() == Some(v3.as_slice())),
+            temps
+                .iter()
+                .any(|p| std::fs::read(p).ok().as_deref() == Some(v3.as_slice())),
             "v3 must be preserved on disk: {temps:?}"
         );
     }

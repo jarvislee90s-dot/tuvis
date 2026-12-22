@@ -96,12 +96,18 @@ pub fn get_tool_settings() -> Vec<ToolSetting> {
                 managed: if *id == "antigravity" {
                     match crate::database::connection::DB.lock() {
                         Ok(conn) => {
-                            let live = crate::database::dao::antigravity::list_deployments_conn(&conn);
-                            let snap = crate::database::dao::antigravity::list_disabled_deployments_conn(&conn);
+                            let live =
+                                crate::database::dao::antigravity::list_deployments_conn(&conn);
+                            let snap =
+                                crate::database::dao::antigravity::list_disabled_deployments_conn(
+                                    &conn,
+                                );
                             match (live, snap) {
                                 (Ok(d), Ok(s)) => !d.is_empty() || !s.is_empty(),
                                 (Err(e), _) | (_, Err(e)) => {
-                                    log::warn!("antigravity managed read failed, reporting managed: {e}");
+                                    log::warn!(
+                                        "antigravity managed read failed, reporting managed: {e}"
+                                    );
                                     true
                                 }
                             }
@@ -164,8 +170,7 @@ pub fn apply_tool_changes_with(
     changes: Vec<ToolSettingChange>,
     restore_preset: &dyn Fn(&str) -> Result<crate::services::preset::RestoreResult, String>,
 ) -> ApplyResult {
-    let _mutation_guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _mutation_guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     let mut result = ApplyResult::default();
     for c in &changes {
         if c.tool_id == "antigravity" {
@@ -192,21 +197,23 @@ pub fn apply_tool_changes_with(
                 continue;
             }
             let errs = if c.enabled {
-                crate::services::resource::antigravity::actions::rebuild_all_deployments(&home, &conn)
+                crate::services::resource::antigravity::actions::rebuild_all_deployments(
+                    &home, &conn,
+                )
             } else {
-                crate::services::resource::antigravity::actions::disable_all_deployments(&home, &conn)
+                crate::services::resource::antigravity::actions::disable_all_deployments(
+                    &home, &conn,
+                )
             };
             if !errs.is_empty() {
-                let committed = match agent_tool::get_tool_enabled_checked_conn(
-                    &conn,
-                    "antigravity",
-                ) {
-                    Ok(v) => v == c.enabled,
-                    Err(e) => {
-                        log::warn!("antigravity toggle commit state read failed: {e}");
-                        false
-                    }
-                };
+                let committed =
+                    match agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity") {
+                        Ok(v) => v == c.enabled,
+                        Err(e) => {
+                            log::warn!("antigravity toggle commit state read failed: {e}");
+                            false
+                        }
+                    };
                 if committed
                     && errs
                         .iter()

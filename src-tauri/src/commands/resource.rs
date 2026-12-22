@@ -132,8 +132,7 @@ pub fn scan_native_resources(tool_id: String) -> Result<Vec<NativeExtensionRecor
 pub fn import_native_resources(
     items: Vec<(String, String, String)>,
 ) -> Result<crate::services::ImportStats, String> {
-    let _guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     {
         let conn = crate::database::connection::DB
             .lock()
@@ -523,8 +522,11 @@ pub(crate) fn list_ssot_resources_on(
             .into_iter()
             .map(|name| {
                 let slashed = slash_rel(&name);
-                let ext_id =
-                    crate::services::skill::resolve_skill_entity_id_from_exts(home, &extensions, &slashed);
+                let ext_id = crate::services::skill::resolve_skill_entity_id_from_exts(
+                    home,
+                    &extensions,
+                    &slashed,
+                );
                 // 1) DB 中有 enabled=true 的记录（仅已勾选工具的列）
                 let mut enabled_tools: Vec<String> = assignments
                     .iter()

@@ -172,7 +172,9 @@ fn ensure_revision(
 fn target_digest(path: &Path) -> Result<Option<String>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("ANTIGRAVITY_DEPLOY_CONFLICT: target stat failed: {e}")),
+        Err(e) => Err(format!(
+            "ANTIGRAVITY_DEPLOY_CONFLICT: target stat failed: {e}"
+        )),
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err("ANTIGRAVITY_DEPLOY_INVALID: target link or non-dir".into());
@@ -252,10 +254,7 @@ pub(crate) fn deployment_state(
                 .ok()
                 .flatten()
                 .filter(|id| deploy::identity_format_valid(id))
-                .and_then(|id| {
-                    deploy::target_fs_identity(&target)
-                        .map(|current| current == id)
-                });
+                .and_then(|id| deploy::target_fs_identity(&target).map(|current| current == id));
             let identity_unverified = identity_verified != Some(true);
             let target_changed = actual != rec.deployed_digest || identity_unverified;
             DeployState {
@@ -601,7 +600,11 @@ fn execute_action_engine_core(
             let scope = match rec.scope.as_str() {
                 "shared" => Scope::Shared,
                 "cliOnly" => Scope::CliOnly,
-                other => return Err(format!("ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}")),
+                other => {
+                    return Err(format!(
+                        "ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}"
+                    ))
+                }
             };
             let state = deployment_state(conn, home, &rec, SourceDigest::Present(&digest));
             if state.conflict {
@@ -680,9 +683,8 @@ fn execute_action_engine_core(
                 Err(_) => rec.source_digest.clone(),
             };
             ensure_revision(conn, id, &digest, revision)?;
-            let (maybe_warn, detail) =
-                deploy::undeploy_skill_with_warning_detail(home, conn, id)
-                    .map_err(|e| e.to_string())?;
+            let (maybe_warn, detail) = deploy::undeploy_skill_with_warning_detail(home, conn, id)
+                .map_err(|e| e.to_string())?;
             if let Some(warn) = maybe_warn {
                 push_cleanup_warning(&mut report, id, "disable", warn, detail);
             }
@@ -706,10 +708,7 @@ pub(crate) fn sync_assigned_after_repo_update_engine_filtered(
         if !super::skill_write_enabled() {
             return report;
         }
-        match crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-            conn,
-            "antigravity",
-        ) {
+        match crate::database::dao::agent_tool::get_tool_enabled_checked_conn(conn, "antigravity") {
             Ok(true) => {}
             Ok(false) => return report,
             Err(e) => {
@@ -946,7 +945,9 @@ fn assignment_snapshot(conn: &Connection, ext_id: &str) -> Result<(bool, String)
 }
 
 fn disable_backup_dir(home: &Path) -> PathBuf {
-    deploy::work_root(home).join("tool-disabled").join(run_token("disabled"))
+    deploy::work_root(home)
+        .join("tool-disabled")
+        .join(run_token("disabled"))
 }
 
 fn run_token(prefix: &str) -> String {
@@ -996,10 +997,12 @@ fn source_for_disabled(home: &Path, r: &dao::DisabledDeploymentRecord) -> Result
         );
     }
     // 无备份：原目标在禁用前已缺失；只有仓库内容与原部署摘要一致才可恢复。
-    let name = r
-        .extension_id
-        .strip_prefix("skill-")
-        .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", r.extension_id))?;
+    let name = r.extension_id.strip_prefix("skill-").ok_or_else(|| {
+        format!(
+            "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+            r.extension_id
+        )
+    })?;
     let repo = home_skills(home).join(name);
     if package::digest_package(&repo).ok().as_deref() == Some(r.deployed_digest.as_str()) {
         return Ok(repo);
@@ -1007,7 +1010,10 @@ fn source_for_disabled(home: &Path, r: &dao::DisabledDeploymentRecord) -> Result
     Err("ANTIGRAVITY_REPO_SKILL_MISSING: source for disabled deployment unavailable or version mismatch".into())
 }
 
-fn restore_assignment_snapshot(conn: &Connection, r: &dao::DisabledDeploymentRecord) -> Result<(), String> {
+fn restore_assignment_snapshot(
+    conn: &Connection,
+    r: &dao::DisabledDeploymentRecord,
+) -> Result<(), String> {
     let updated = conn
         .execute(
             "UPDATE extension_assignments
@@ -1026,10 +1032,7 @@ fn restore_assignment_snapshot(conn: &Connection, r: &dao::DisabledDeploymentRec
     Ok(())
 }
 
-fn cleanup_disabled_backups(
-    home: &Path,
-    records: &[dao::DisabledDeploymentRecord],
-) -> Vec<String> {
+fn cleanup_disabled_backups(home: &Path, records: &[dao::DisabledDeploymentRecord]) -> Vec<String> {
     let mut parents: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut errors = Vec::new();
     for r in records {
@@ -1452,8 +1455,7 @@ pub(crate) fn ensure_repo_overwrite_allowed(
             let p = Path::new(bp);
             deploy::managed_work_path(home, p)
                 && p.is_dir()
-                && package::digest_package(p).ok().as_deref()
-                    == Some(r.deployed_digest.as_str())
+                && package::digest_package(p).ok().as_deref() == Some(r.deployed_digest.as_str())
         });
         if !ok {
             return Err(format!(
@@ -1471,8 +1473,7 @@ pub(crate) fn ensure_repo_overwrite_allowed(
             let p = Path::new(bp);
             deploy::managed_work_path(home, p)
                 && p.is_dir()
-                && package::digest_package(p).ok().as_deref()
-                    == Some(b.deployed_digest.as_str())
+                && package::digest_package(p).ok().as_deref() == Some(b.deployed_digest.as_str())
         });
         if !ok {
             return Err(format!(
@@ -1533,10 +1534,12 @@ fn validate_disabled_sources(
                 ));
             }
         } else {
-            let name = r
-                .extension_id
-                .strip_prefix("skill-")
-                .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", r.extension_id))?;
+            let name = r.extension_id.strip_prefix("skill-").ok_or_else(|| {
+                format!(
+                    "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+                    r.extension_id
+                )
+            })?;
             let repo = home_skills(home).join(name);
             if package::digest_package(&repo).ok().as_deref() != Some(r.deployed_digest.as_str()) {
                 return Err(format!(
@@ -1550,11 +1553,7 @@ fn validate_disabled_sources(
 }
 
 /// 同一 SQLite 事务内更新工具开关、收尾快照/批次（目标工具为 Antigravity）。
-fn finish_toggle_tx(
-    conn: &Connection,
-    enabled: bool,
-    delete_snapshot: bool,
-) -> Result<(), String> {
+fn finish_toggle_tx(conn: &Connection, enabled: bool, delete_snapshot: bool) -> Result<(), String> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("toggle finish transaction failed: {e}"))?;
@@ -1565,7 +1564,8 @@ fn finish_toggle_tx(
     dao::delete_toggle_job_conn(&tx).map_err(|e| e.to_string())?;
     crate::database::dao::agent_tool::ensure_tool_rows_conn(&tx).map_err(|e| e.to_string())?;
     if !enabled {
-        crate::database::dao::antigravity_control::change_tool_epoch(&tx).map_err(|e|e.to_string())?;
+        crate::database::dao::antigravity_control::change_tool_epoch(&tx)
+            .map_err(|e| e.to_string())?;
     }
     let updated = tx
         .execute(
@@ -1582,7 +1582,11 @@ fn finish_toggle_tx(
         .map_err(|e| format!("toggle finish commit failed: {e}"))
 }
 
-fn set_toggle_job_phase(conn: &Connection, target_enabled: bool, phase: &str) -> Result<(), String> {
+fn set_toggle_job_phase(
+    conn: &Connection,
+    target_enabled: bool,
+    phase: &str,
+) -> Result<(), String> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("toggle job phase transaction failed: {e}"))?;
@@ -1625,9 +1629,9 @@ fn classify_enable_record(
             }
         }
         None => match target_d {
-            Some(_) => Err(
-                "ANTIGRAVITY_DEPLOY_CONFLICT: restore target occupied; preserving".into(),
-            ),
+            Some(_) => {
+                Err("ANTIGRAVITY_DEPLOY_CONFLICT: restore target occupied; preserving".into())
+            }
             None => Ok(EnableState::NeedRestore(source_for_disabled(home, r)?)),
         },
     }
@@ -1664,15 +1668,11 @@ fn mark_enable_action_applied(
         || cur.target_key != r.target_key
         || cur.deployed_digest != r.deployed_digest
     {
-        return Err(
-            "ANTIGRAVITY_DEPLOY_CONFLICT: enable result ledger mismatch; preserved".into(),
-        );
+        return Err("ANTIGRAVITY_DEPLOY_CONFLICT: enable result ledger mismatch; preserved".into());
     }
     let target = PathBuf::from(&r.target_key);
     if target_digest(&target)?.as_deref() != Some(r.deployed_digest.as_str()) {
-        return Err(
-            "ANTIGRAVITY_DEPLOY_CONFLICT: enable result target mismatch; preserved".into(),
-        );
+        return Err("ANTIGRAVITY_DEPLOY_CONFLICT: enable result target mismatch; preserved".into());
     }
     let identity = dao::get_deployment_identity_conn(conn, &r.extension_id)
         .map_err(|e| format!("deployment identity read failed: {e}; preserved"))?
@@ -1820,15 +1820,19 @@ fn apply_enable_state_checked(
             restore_assignment_snapshot(conn, r)
         }
         EnableState::NeedRestore(source) => {
-            let name = r
-                .extension_id
-                .strip_prefix("skill-")
-                .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", r.extension_id))?;
+            let name = r.extension_id.strip_prefix("skill-").ok_or_else(|| {
+                format!(
+                    "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+                    r.extension_id
+                )
+            })?;
             let scope = match r.scope.as_str() {
                 "shared" => Scope::Shared,
                 "cliOnly" => Scope::CliOnly,
                 other => {
-                    return Err(format!("ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}"))
+                    return Err(format!(
+                        "ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}"
+                    ))
                 }
             };
             prepare_enable_action(conn, r)?;
@@ -1846,15 +1850,19 @@ fn apply_enable_state_checked(
             restore_assignment_snapshot(conn, r)
         }
         EnableState::NeedRedeploy(source) => {
-            let name = r
-                .extension_id
-                .strip_prefix("skill-")
-                .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", r.extension_id))?;
+            let name = r.extension_id.strip_prefix("skill-").ok_or_else(|| {
+                format!(
+                    "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+                    r.extension_id
+                )
+            })?;
             let scope = match r.scope.as_str() {
                 "shared" => Scope::Shared,
                 "cliOnly" => Scope::CliOnly,
                 other => {
-                    return Err(format!("ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}"))
+                    return Err(format!(
+                        "ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {other}"
+                    ))
                 }
             };
             prepare_enable_action(conn, r)?;
@@ -1953,13 +1961,8 @@ fn resume_pending_repair(
     };
     let meta: ToggleRepairMeta = serde_json::from_str(json)
         .map_err(|_| "ANTIGRAVITY_REPAIR_CONFLICT: corrupt repair state; preserved".to_string())?;
-    let Some(record) = records
-        .iter()
-        .find(|r| r.extension_id == meta.extension_id)
-    else {
-        return Err(
-            "ANTIGRAVITY_REPAIR_CONFLICT: repair record missing; preserved".into(),
-        );
+    let Some(record) = records.iter().find(|r| r.extension_id == meta.extension_id) else {
+        return Err("ANTIGRAVITY_REPAIR_CONFLICT: repair record missing; preserved".into());
     };
     if record.deployed_digest != meta.expected_digest {
         return Err(
@@ -1969,22 +1972,18 @@ fn resume_pending_repair(
     let dest = PathBuf::from(&meta.dest);
     let tmp = PathBuf::from(&meta.temp_path);
     let quarantine = PathBuf::from(&meta.quarantine_path);
-    if !deploy::managed_work_path(home, &dest)
-        || !deploy::managed_work_path(home, &tmp)
-    {
-        return Err(
-            "ANTIGRAVITY_REPAIR_CONFLICT: repair paths unsafe; preserved".into(),
-        );
+    if !deploy::managed_work_path(home, &dest) || !deploy::managed_work_path(home, &tmp) {
+        return Err("ANTIGRAVITY_REPAIR_CONFLICT: repair paths unsafe; preserved".into());
     }
     let dir_state = |path: &Path| -> Result<&'static str, String> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("missing"),
-            Err(_) => Err(
-                "ANTIGRAVITY_REPAIR_CONFLICT: repair path lstat failed; preserved".into(),
-            ),
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => Err(
-                "ANTIGRAVITY_REPAIR_CONFLICT: repair path changed type; preserved".into(),
-            ),
+            Err(_) => {
+                Err("ANTIGRAVITY_REPAIR_CONFLICT: repair path lstat failed; preserved".into())
+            }
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                Err("ANTIGRAVITY_REPAIR_CONFLICT: repair path changed type; preserved".into())
+            }
             Ok(_) => Ok("present"),
         }
     };
@@ -2034,23 +2033,17 @@ fn resume_pending_repair(
                 ));
             }
         } else if tmp_state == "present" {
-            return Err(
-                "ANTIGRAVITY_REPAIR_CONFLICT: leftover temp invalid; preserved".into(),
-            );
+            return Err("ANTIGRAVITY_REPAIR_CONFLICT: leftover temp invalid; preserved".into());
         }
         cleanup_quarantine_verified(home, &quarantine, &meta.corrupt_digest);
         set_repair_state(conn, None, false, None)?;
         return Ok(());
     }
     if !tmp_valid {
-        return Err(
-            "ANTIGRAVITY_REPAIR_CONFLICT: pending repair temp invalid; preserved".into(),
-        );
+        return Err("ANTIGRAVITY_REPAIR_CONFLICT: pending repair temp invalid; preserved".into());
     }
     if !deploy::managed_work_path(home, &quarantine) || quarantine.is_symlink() {
-        return Err(
-            "ANTIGRAVITY_REPAIR_CONFLICT: quarantine path unsafe; preserved".into(),
-        );
+        return Err("ANTIGRAVITY_REPAIR_CONFLICT: quarantine path unsafe; preserved".into());
     }
     let q_state = dir_state(&quarantine)?;
     if dest_state == "corrupt" && q_state == "missing" {
@@ -2076,9 +2069,7 @@ fn resume_pending_repair(
             );
         }
     } else {
-        return Err(
-            "ANTIGRAVITY_REPAIR_CONFLICT: repair state unrecognized; preserved".into(),
-        );
+        return Err("ANTIGRAVITY_REPAIR_CONFLICT: repair state unrecognized; preserved".into());
     }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         return Err(format!(
@@ -2112,37 +2103,35 @@ fn open_or_create_toggle_safety_backups(
 ) -> Result<ToggleSafetyBackups, String> {
     let mut job = dao::get_toggle_job_conn(conn)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "ANTIGRAVITY_DEPLOY_CONFLICT: toggle job missing for safety backup".to_string())?;
+        .ok_or_else(|| {
+            "ANTIGRAVITY_DEPLOY_CONFLICT: toggle job missing for safety backup".to_string()
+        })?;
     if job.repair_json.is_some() {
         resume_pending_repair(home, conn, &job, records)?;
         job = dao::get_toggle_job_conn(conn)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "ANTIGRAVITY_DEPLOY_CONFLICT: toggle job missing after repair".to_string())?;
+            .ok_or_else(|| {
+                "ANTIGRAVITY_DEPLOY_CONFLICT: toggle job missing after repair".to_string()
+            })?;
     }
     if job.safety_conflict {
         let checked_records: Vec<&dao::DisabledDeploymentRecord> =
             match job.safety_conflict_ext.as_deref() {
-                Some(ext) => records
-                    .iter()
-                    .filter(|r| r.extension_id == ext)
-                    .collect(),
+                Some(ext) => records.iter().filter(|r| r.extension_id == ext).collect(),
                 None => records.iter().collect(),
             };
         let snapshots_valid = if checked_records.is_empty() {
             false
         } else {
             checked_records.iter().all(|r| {
-                r.backup_path
-                    .as_deref()
-                    .map(Path::new)
-                    .is_some_and(|p| {
-                        deploy::managed_work_path(home, p)
-                            && std::fs::symlink_metadata(p)
-                                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                                .unwrap_or(false)
-                            && package::digest_package(p).ok().as_deref()
-                                == Some(r.deployed_digest.as_str())
-                    })
+                r.backup_path.as_deref().map(Path::new).is_some_and(|p| {
+                    deploy::managed_work_path(home, p)
+                        && std::fs::symlink_metadata(p)
+                            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        && package::digest_package(p).ok().as_deref()
+                            == Some(r.deployed_digest.as_str())
+                })
             })
         };
         let safety_valid = job.safety_dir.as_deref().is_some_and(|dir| {
@@ -2195,17 +2184,13 @@ fn open_or_create_toggle_safety_backups(
     };
     if !root.exists() {
         std::fs::create_dir_all(&root).map_err(|e| {
-            format!(
-                "ANTIGRAVITY_DEPLOY_CONFLICT: safety backup mkdir failed: {e}; preserved"
-            )
+            format!("ANTIGRAVITY_DEPLOY_CONFLICT: safety backup mkdir failed: {e}; preserved")
         })?;
     }
     if !persisted {
         if let Err(e) = dao::set_toggle_job_safety_conn(conn, Some(&root.to_string_lossy())) {
             let _ = std::fs::remove_dir(&root);
-            return Err(format!(
-                "toggle safety dir persist failed: {e}; preserved"
-            ));
+            return Err(format!("toggle safety dir persist failed: {e}; preserved"));
         }
     }
     let mut entries = Vec::new();
@@ -2855,8 +2840,8 @@ fn verify_disabled_rollback_final_states(
                 r.extension_id
             ));
         }
-        let action = dao::get_enable_action_conn(conn, &r.extension_id)
-            .map_err(|e| e.to_string())?;
+        let action =
+            dao::get_enable_action_conn(conn, &r.extension_id).map_err(|e| e.to_string())?;
         match actual.as_deref() {
             None if r.target_missing_before => {
                 if cur.revision != r.revision {
@@ -3118,12 +3103,8 @@ fn finish_enable_rollback_engine(home: &Path, conn: &Connection) -> Vec<String> 
         Ok(r) => r,
         Err(e) => return vec![e.to_string()],
     };
-    let safety = match open_or_create_toggle_safety_backups(
-        home,
-        conn,
-        &records,
-        "enable-rollback",
-    ) {
+    let safety = match open_or_create_toggle_safety_backups(home, conn, &records, "enable-rollback")
+    {
         Ok(s) => s,
         Err(e) => return vec![e],
     };
@@ -3166,15 +3147,11 @@ fn finish_disable_rollback_engine(home: &Path, conn: &Connection) -> Vec<String>
         Ok(r) => r,
         Err(e) => return vec![e.to_string()],
     };
-    let safety = match open_or_create_toggle_safety_backups(
-        home,
-        conn,
-        &records,
-        "disable-rollback",
-    ) {
-        Ok(s) => s,
-        Err(e) => return vec![e],
-    };
+    let safety =
+        match open_or_create_toggle_safety_backups(home, conn, &records, "disable-rollback") {
+            Ok(s) => s,
+            Err(e) => return vec![e],
+        };
     if let Err(e) = ensure_snapshot_backups_with_safety(home, conn, &records, &safety) {
         return vec![e];
     }
@@ -3220,8 +3197,7 @@ fn finish_disable_rollback_engine(home: &Path, conn: &Connection) -> Vec<String>
                 // 本批次实际重新部署项（NeedRestore/NeedRedeploy 或已有动作记录）必须做归属身份校验；
                 // 仅未触碰且已有健康部署的 Done 项跳过新建动作。
                 let require_ownership = action_exists || !matches!(state, EnableState::Done);
-                if let Err(e) =
-                    apply_enable_state_checked(home, conn, r, state, require_ownership)
+                if let Err(e) = apply_enable_state_checked(home, conn, r, state, require_ownership)
                 {
                     errors.push(format!("{}: {e}", r.extension_id));
                     break;
@@ -3342,8 +3318,8 @@ fn disable_from_snapshot(
         }
     }
     if errors.is_empty() {
-        let final_check =
-            ensure_snapshot_backups_with_safety(home, conn, records, &safety).and_then(|_| {
+        let final_check = ensure_snapshot_backups_with_safety(home, conn, records, &safety)
+            .and_then(|_| {
                 validate_disabled_sources(home, records)
                     .and_then(|_| verify_disabled_removed_states(home, conn, records))
             });
@@ -3626,8 +3602,7 @@ pub fn disable_all_deployments_engine(
                         != Some(d.deployed_digest.as_str())
                     {
                         return Err(
-                            "ANTIGRAVITY_DEPLOY_CONFLICT: backup digest mismatch; preserved"
-                                .into(),
+                            "ANTIGRAVITY_DEPLOY_CONFLICT: backup digest mismatch; preserved".into(),
                         );
                     }
                     Ok(())
@@ -3925,13 +3900,12 @@ pub fn startup_check() -> Vec<String> {
     let Ok(conn) = crate::database::connection::DB.lock() else {
         return vec!["ANTIGRAVITY_DB_LOCK_FAIL: database lock failed for startup check".into()];
     };
-    let enabled = match crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-        &conn,
-        "antigravity",
-    ) {
-        Ok(v) => v,
-        Err(e) => return vec![e],
-    };
+    let enabled =
+        match crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")
+        {
+            Ok(v) => v,
+            Err(e) => return vec![e],
+        };
     scan_deployments_report(&home, &conn, enabled).unwrap_or_else(|e| vec![e])
 }
 
@@ -4210,7 +4184,10 @@ mod tests {
         )
         .unwrap();
         assert!(assign_rep.issues.is_empty(), "{:?}", assign_rep.issues);
-        assert!(assign_rep.synced.contains(&id.to_string()), "{assign_rep:?}");
+        assert!(
+            assign_rep.synced.contains(&id.to_string()),
+            "{assign_rep:?}"
+        );
         let target = Scope::Shared.dir(home).join("pkg-a");
         assert_eq!(
             std::fs::read_to_string(target.join("references/probe.txt")).unwrap(),
@@ -4251,7 +4228,10 @@ mod tests {
         )
         .unwrap();
         assert!(disable_rep.issues.is_empty(), "{:?}", disable_rep.issues);
-        assert!(disable_rep.synced.contains(&id.to_string()), "{disable_rep:?}");
+        assert!(
+            disable_rep.synced.contains(&id.to_string()),
+            "{disable_rep:?}"
+        );
         assert!(!target.exists());
         assert!(dao::get_deployment_conn(&conn, id).unwrap().is_none());
     }
@@ -4335,7 +4315,16 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let id = "skill-pkg-a";
         let repo = home.join(".tuvis/skills/pkg-a");
-        deploy_assign(home, &conn, id, "pkg-a", Scope::Shared, &repo, &source_digest_of_repo(home, "pkg-a").unwrap()).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            id,
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &source_digest_of_repo(home, "pkg-a").unwrap(),
+        )
+        .unwrap();
         let find = || {
             list_repo_sources(home, &conn)
                 .into_iter()
@@ -4373,16 +4362,30 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let id = "skill-pkg-a";
         let repo = home.join(".tuvis/skills/pkg-a");
-        deploy_assign(home, &conn, id, "pkg-a", Scope::Shared, &repo, &source_digest_of_repo(home, "pkg-a").unwrap()).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            id,
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &source_digest_of_repo(home, "pkg-a").unwrap(),
+        )
+        .unwrap();
         std::fs::write(repo.join("references/probe.txt"), "A2").unwrap();
         let report = sync_assigned_after_repo_update_engine(home, &conn, false);
         assert_eq!(report.synced, vec![id.to_string()]);
         assert!(report.issues.is_empty());
         assert_eq!(
-            std::fs::read_to_string(Scope::Shared.dir(home).join("pkg-a/references/probe.txt")).unwrap(),
+            std::fs::read_to_string(Scope::Shared.dir(home).join("pkg-a/references/probe.txt"))
+                .unwrap(),
             "A2"
         );
-        std::fs::write(Scope::Shared.dir(home).join("pkg-a/references/probe.txt"), "USER").unwrap();
+        std::fs::write(
+            Scope::Shared.dir(home).join("pkg-a/references/probe.txt"),
+            "USER",
+        )
+        .unwrap();
         std::fs::write(repo.join("references/probe.txt"), "A3").unwrap();
         let report = sync_assigned_after_repo_update_engine(home, &conn, false);
         assert!(report.synced.is_empty());
@@ -4392,12 +4395,14 @@ mod tests {
             "源已更新且目标外改必须归类为双方冲突"
         );
         assert_eq!(
-            std::fs::read_to_string(Scope::Shared.dir(home).join("pkg-a/references/probe.txt")).unwrap(),
+            std::fs::read_to_string(Scope::Shared.dir(home).join("pkg-a/references/probe.txt"))
+                .unwrap(),
             "USER"
         );
         let scan = scan_deployments_report(home, &conn, false).unwrap();
         assert!(
-            scan.iter().any(|m| m.contains("source and target both changed")),
+            scan.iter()
+                .any(|m| m.contains("source and target both changed")),
             "独立检查报告必须同样按双方冲突输出: {scan:?}"
         );
     }
@@ -4437,15 +4442,22 @@ mod tests {
         let report = scan_deployments_report(home, &conn, true).unwrap();
         if super::super::skill_write_enabled() {
             assert!(
-                report
-                    .iter()
-                    .any(|m| m.contains("recovery") || m.contains("rolled back") || m.contains("uncommitted")),
+                report.iter().any(|m| m.contains("recovery")
+                    || m.contains("rolled back")
+                    || m.contains("uncommitted")),
                 "{report:?}"
             );
-            assert!(dao::get_operation_conn(&conn, "skill-pkg-a").unwrap().is_none());
+            assert!(dao::get_operation_conn(&conn, "skill-pkg-a")
+                .unwrap()
+                .is_none());
         } else {
-            assert!(report.iter().any(|m| m.contains("needs recovery")), "{report:?}");
-            assert!(dao::get_operation_conn(&conn, "skill-pkg-a").unwrap().is_some());
+            assert!(
+                report.iter().any(|m| m.contains("needs recovery")),
+                "{report:?}"
+            );
+            assert!(dao::get_operation_conn(&conn, "skill-pkg-a")
+                .unwrap()
+                .is_some());
         }
     }
     /// I1：工具禁用保存原内容备份；仓库期间更新后重新启用仍恢复停用前版本与原作用域。
@@ -4515,7 +4527,10 @@ mod tests {
         assert!(src.source_missing);
         assert!(!src.reload_required);
         assert!(target.is_dir());
-        assert_eq!(package::digest_package(&target).unwrap(), target_digest_before);
+        assert_eq!(
+            package::digest_package(&target).unwrap(),
+            target_digest_before
+        );
     }
 
     /// I5/R3：显式同步重建缺失目标时保留原作用域与账本，直到新部署提交。
@@ -4587,8 +4602,11 @@ mod tests {
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         assert_eq!(snapshot.len(), 2);
         // 模拟中断：工具仍启用、快照完整、A 已撤销而 B 仍在部署中
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         let rec_b = snapshot
             .iter()
             .find(|r| r.extension_id == "skill-pkg-b")
@@ -4667,7 +4685,9 @@ mod tests {
                 .unwrap(),
             "B1"
         );
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
@@ -4708,8 +4728,11 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         assert!(!Scope::Shared.dir(home).join("pkg-a").exists());
         // 模拟禁用失败后进入 rollback 阶段并退出；启动恢复应还原启用前状态与作用域
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "rollback").unwrap();
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
@@ -4722,7 +4745,9 @@ mod tests {
                 .scope,
             "cliOnly"
         );
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
@@ -4811,12 +4836,16 @@ mod tests {
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b")
+            .unwrap()
+            .is_some());
         assert_eq!(
             package::digest_package(&target).unwrap(),
             rec_b.deployed_digest
         );
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
@@ -4868,10 +4897,13 @@ mod tests {
         assert_eq!(package::digest_package(&target).unwrap(), before);
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING")),
+            errs.iter()
+                .any(|e| e.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING")),
             "{errs:?}"
         );
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
         assert_eq!(package::digest_package(&target).unwrap(), before);
     }
@@ -4962,8 +4994,11 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         // 模拟中断：A 已撤销，B 仍在原目标，批次 disabling、工具仍启用
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         let rec_b = snapshot
             .iter()
             .find(|r| r.extension_id == "skill-pkg-b")
@@ -4985,7 +5020,9 @@ mod tests {
             "B1",
             "备份失效时必须保留未撤销目标"
         );
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b")
+            .unwrap()
+            .is_some());
         assert_eq!(dao::list_disabled_deployments_conn(&conn).unwrap().len(), 2);
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
@@ -5032,8 +5069,11 @@ mod tests {
             apply_enable_state(home, &conn, r, st).unwrap();
         }
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         // B 外部修改导致撤销失败；同时阶段落库被触发器拒绝
         std::fs::write(
             Scope::CliOnly.dir(home).join("pkg-b/references/probe.txt"),
@@ -5049,7 +5089,8 @@ mod tests {
         .unwrap();
         let errs = disable_from_snapshot(home, &conn, &snapshot);
         assert!(
-            errs.iter().any(|e| e.contains("rollback phase persist failed")),
+            errs.iter()
+                .any(|e| e.contains("rollback phase persist failed")),
             "{errs:?}"
         );
         assert!(!Scope::Shared.dir(home).join("pkg-a").exists());
@@ -5094,12 +5135,14 @@ mod tests {
         .unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING")),
+            errs.iter()
+                .any(|e| e.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING")),
             "{errs:?}"
         );
         assert!(Scope::Shared.dir(home).join("pkg-a").is_dir());
         // 清除预设步骤后挂起启停批次，普通 Skill 动作与同步必须拒绝
-        conn.execute("DELETE FROM antigravity_preset_progress", []).unwrap();
+        conn.execute("DELETE FROM antigravity_preset_progress", [])
+            .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
         let err = execute_action_engine(
             home,
@@ -5212,7 +5255,10 @@ mod tests {
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let snap = dao::list_disabled_deployments_conn(&conn).unwrap();
-        assert!(snap[0].backup_path.is_some(), "目标缺失时必须从仓库建立独立备份");
+        assert!(
+            snap[0].backup_path.is_some(),
+            "目标缺失时必须从仓库建立独立备份"
+        );
         // 正常覆盖安装仓库为 A2
         std::fs::write(repo_a.join("references/probe.txt"), "A2").unwrap();
         let errs = rebuild_all_deployments_engine(home, &conn, false);
@@ -5263,13 +5309,19 @@ mod tests {
         };
         dao::replace_base_deployments_tx(&conn, &[base_rec]).unwrap();
         let err = ensure_repo_overwrite_allowed(home, &conn, "skill-pkg-b").unwrap_err();
-        assert!(err.contains("base snapshot backup unavailable or corrupt"), "{err}");
+        assert!(
+            err.contains("base snapshot backup unavailable or corrupt"),
+            "{err}"
+        );
         std::fs::create_dir_all(base_backup.parent().unwrap()).unwrap();
         package::copy_package(&repo_a, &base_backup).unwrap();
         ensure_repo_overwrite_allowed(home, &conn, "skill-pkg-b").unwrap();
         std::fs::write(base_backup.join("references/probe.txt"), "corrupt").unwrap();
         let err = ensure_repo_overwrite_allowed(home, &conn, "skill-pkg-b").unwrap_err();
-        assert!(err.contains("base snapshot backup unavailable or corrupt"), "{err}");
+        assert!(
+            err.contains("base snapshot backup unavailable or corrupt"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5300,7 +5352,8 @@ mod tests {
         });
         let errs = rebuild_all_deployments_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("backup unavailable or corrupt")),
+            errs.iter()
+                .any(|e| e.contains("backup unavailable or corrupt")),
             "{errs:?}"
         );
         assert_eq!(dao::list_disabled_deployments_conn(&conn).unwrap().len(), 1);
@@ -5330,8 +5383,11 @@ mod tests {
         .unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "rollback").unwrap();
         let target = Scope::Shared.dir(home).join("pkg-a");
         TOGGLE_BEFORE_FINISH_HOOK.with(|h| {
@@ -5399,7 +5455,9 @@ mod tests {
             "{errs:?}"
         );
         assert_eq!(dao::list_disabled_deployments_conn(&conn).unwrap().len(), 2);
-        assert!(snapshot.iter().all(|r| Path::new(r.backup_path.as_ref().unwrap()).is_dir()));
+        assert!(snapshot
+            .iter()
+            .all(|r| Path::new(r.backup_path.as_ref().unwrap()).is_dir()));
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
         assert!(!crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
@@ -5411,7 +5469,6 @@ mod tests {
             "EXTERNAL"
         );
     }
-
 
     #[test]
     fn agy_actions_b7_1_overwrite_guard_case_insensitive_and_none_backup() {
@@ -5445,11 +5502,16 @@ mod tests {
         let none_rec = dao::DisabledDeploymentRecord {
             extension_id: "skill-Pkg-A".into(),
             backup_path: None,
-            ..dao::list_disabled_deployments_conn(&conn).unwrap().remove(0)
+            ..dao::list_disabled_deployments_conn(&conn)
+                .unwrap()
+                .remove(0)
         };
         dao::replace_disabled_deployments_tx(&conn, &[none_rec]).unwrap();
         let err = ensure_repo_overwrite_allowed(home, &conn, "skill-pkg-a").unwrap_err();
-        assert!(err.contains("disabled snapshot backup unavailable or corrupt"), "{err}");
+        assert!(
+            err.contains("disabled snapshot backup unavailable or corrupt"),
+            "{err}"
+        );
         dao::delete_disabled_deployments_conn(&conn).unwrap();
         let none_base = dao::BaseDeploymentRecord {
             extension_id: "skill-Pkg-A".into(),
@@ -5462,7 +5524,10 @@ mod tests {
         };
         dao::replace_base_deployments_tx(&conn, &[none_base]).unwrap();
         let err = ensure_repo_overwrite_allowed(home, &conn, "skill-pkg-a").unwrap_err();
-        assert!(err.contains("base snapshot backup unavailable or corrupt"), "{err}");
+        assert!(
+            err.contains("base snapshot backup unavailable or corrupt"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5502,8 +5567,11 @@ mod tests {
             let st = classify_enable_record(home, &conn, r).unwrap();
             apply_enable_state(home, &conn, r, st).unwrap();
         }
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
         let target_b_backup = snapshot
             .iter()
@@ -5535,7 +5603,14 @@ mod tests {
             .unwrap();
         assert!(
             package::digest_package(Path::new(repaired)).ok().as_deref()
-                == Some(after.iter().find(|r| r.extension_id == "skill-pkg-b").unwrap().deployed_digest.as_str()),
+                == Some(
+                    after
+                        .iter()
+                        .find(|r| r.extension_id == "skill-pkg-b")
+                        .unwrap()
+                        .deployed_digest
+                        .as_str()
+                ),
             "批次中损坏的快照备份应从安全副本修复"
         );
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
@@ -5550,24 +5625,20 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn).unwrap();
         crate::database::dao::agent_tool::ensure_tool_rows_conn(&conn).unwrap();
-        assert!(crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-            &conn,
-            "antigravity"
-        )
-        .unwrap());
+        assert!(
+            crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")
+                .unwrap()
+        );
         conn.execute("DELETE FROM agent_tools WHERE id = 'antigravity'", [])
             .unwrap();
-        assert!(crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-            &conn,
-            "antigravity"
-        )
-        .unwrap());
+        assert!(
+            crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")
+                .unwrap()
+        );
         conn.execute("DROP TABLE agent_tools", []).unwrap();
-        let err = crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-            &conn,
-            "antigravity",
-        )
-        .unwrap_err();
+        let err =
+            crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")
+                .unwrap_err();
         assert!(err.contains("ANTIGRAVITY_TOOL_STATE_READ_FAIL"), "{err}");
     }
 
@@ -5595,10 +5666,14 @@ mod tests {
             let st = classify_enable_record(home, &conn, r).unwrap();
             apply_enable_state(home, &conn, r, st).unwrap();
         }
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         let safety_root = safety.root.clone();
         let job = dao::get_toggle_job_conn(&conn).unwrap().unwrap();
         assert_eq!(
@@ -5663,10 +5738,14 @@ mod tests {
             let st = classify_enable_record(home, &conn, r).unwrap();
             apply_enable_state(home, &conn, r, st).unwrap();
         }
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         let safety_root = safety.root.clone();
         // 模拟 A 已撤销且普通快照备份丢失，B 仍在；批次进入 rollback 后重启
         let rec_a = snapshot
@@ -5680,7 +5759,9 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         assert!(Scope::Shared.dir(home).join("pkg-a").is_dir());
         assert!(Scope::CliOnly.dir(home).join("pkg-b").is_dir());
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
@@ -5713,10 +5794,14 @@ mod tests {
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         let st = classify_enable_record(home, &conn, &snapshot[0]).unwrap();
         apply_enable_state(home, &conn, &snapshot[0], st).unwrap();
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         let safety_entry = safety.entries[0].1.clone();
         let secret_file = safety_entry.join("references/probe.txt");
         std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -5729,10 +5814,7 @@ mod tests {
         );
         assert!(safety_entry.is_dir(), "摘要读取失败不得删除安全副本目录");
         std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&secret_file).unwrap(),
-            "A1"
-        );
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "A1");
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
     }
 
@@ -5765,7 +5847,9 @@ mod tests {
             &source_digest_of_repo(home, "pkg-b").unwrap(),
         )
         .unwrap();
-        let before_a = dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let before_a = dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         std::fs::remove_dir_all(Scope::Shared.dir(home).join("pkg-a")).unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
@@ -5776,12 +5860,17 @@ mod tests {
             .unwrap();
         assert!(rec_a.target_missing_before, "禁用快照必须记录目标原本缺失");
         assert!(rec_a.backup_path.is_some());
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "rollback").unwrap();
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
-        let restored_a = dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let restored_a = dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         assert_eq!(restored_a.scope, before_a.scope);
         assert_eq!(restored_a.target_key, before_a.target_key);
         assert_eq!(restored_a.deployed_digest, before_a.deployed_digest);
@@ -5829,10 +5918,14 @@ mod tests {
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         let st = classify_enable_record(home, &conn, &snapshot[0]).unwrap();
         apply_enable_state(home, &conn, &snapshot[0], st).unwrap();
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let _safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let _safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         let backup_path = PathBuf::from(snapshot[0].backup_path.as_ref().unwrap());
         std::fs::remove_dir_all(&backup_path).unwrap();
         std::fs::write(&backup_path, b"user-file-not-managed").unwrap();
@@ -5873,10 +5966,14 @@ mod tests {
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         let st = classify_enable_record(home, &conn, &snapshot[0]).unwrap();
         apply_enable_state(home, &conn, &snapshot[0], st).unwrap();
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         assert!(safety.root.is_dir());
         // 模拟上次修复已检测到外部变化并持久化冲突标志，同时备份路径是外部新内容
         let backup = PathBuf::from(snapshot[0].backup_path.as_ref().unwrap());
@@ -5887,7 +5984,8 @@ mod tests {
         set_toggle_job_phase(&conn, false, "rollback").unwrap();
         let errs = finish_disable_rollback_engine(home, &conn);
         assert!(
-            errs.iter().any(|e| e.contains("ANTIGRAVITY_REPAIR_CONFLICT")),
+            errs.iter()
+                .any(|e| e.contains("ANTIGRAVITY_REPAIR_CONFLICT")),
             "{errs:?}"
         );
         assert!(backup.is_dir());
@@ -5941,15 +6039,12 @@ mod tests {
             .find(|r| r.extension_id == "skill-pkg-a")
             .unwrap();
         let safe_a = root.join(super::super::fs_token("safe", "skill-pkg-a"));
-        package::copy_package(
-            Path::new(rec_a.backup_path.as_ref().unwrap()),
-            &safe_a,
-        )
-        .unwrap();
+        package::copy_package(Path::new(rec_a.backup_path.as_ref().unwrap()), &safe_a).unwrap();
         dao::set_toggle_job_safety_conn(&conn, Some(&root.to_string_lossy())).unwrap();
         // 模拟创建 A 安全副本后、清除初始化标志前中断；B 安全副本尚未创建
         dao::set_toggle_job_safety_conflict_conn(&conn, true, Some("skill-pkg-a")).unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         assert_eq!(safety.entries.len(), 2);
         let job = dao::get_toggle_job_conn(&conn).unwrap().unwrap();
         assert!(!job.safety_conflict);
@@ -5978,10 +6073,14 @@ mod tests {
         let snapshot = dao::list_disabled_deployments_conn(&conn).unwrap();
         let st = classify_enable_record(home, &conn, &snapshot[0]).unwrap();
         apply_enable_state(home, &conn, &snapshot[0], st).unwrap();
-        conn.execute("UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_tools SET enabled = 1 WHERE id = 'antigravity'",
+            [],
+        )
+        .unwrap();
         dao::save_toggle_job_conn(&conn, false, "disabling").unwrap();
-        let safety = open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
+        let safety =
+            open_or_create_toggle_safety_backups(home, &conn, &snapshot, "disable").unwrap();
         let safe_entry = safety.entries[0].1.clone();
         let backup = PathBuf::from(snapshot[0].backup_path.as_ref().unwrap());
         let parent = backup.parent().unwrap().to_path_buf();
@@ -6050,7 +6149,8 @@ mod tests {
         });
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("ANTIGRAVITY_DEPLOY_CONFLICT")),
+            errs.iter()
+                .any(|e| e.contains("ANTIGRAVITY_DEPLOY_CONFLICT")),
             "{errs:?}"
         );
         assert!(target.join("EXTERNAL").exists());
@@ -6133,8 +6233,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let err =
-            register_repo_extension(&conn, "skill-pkg-a", "pkg-a", &repo_dest).unwrap_err();
+        let err = register_repo_extension(&conn, "skill-pkg-a", "pkg-a", &repo_dest).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_REPO_REGISTER_FAIL"), "{err}");
         conn.execute("DROP TRIGGER fail_extensions_insert", [])
             .unwrap();
@@ -6157,7 +6256,16 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let repo = home.join(".tuvis/skills/pkg-a");
         let digest = source_digest_of_repo(home, "pkg-a").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo, &digest).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &digest,
+        )
+        .unwrap();
         let target = Scope::Shared.dir(home).join("pkg-a");
         std::fs::remove_dir_all(&target).unwrap();
         let hook_target = target.clone();
@@ -6171,7 +6279,9 @@ mod tests {
         TOGGLE_BEFORE_UNDEPLOY_HOOK.with(|h| *h.borrow_mut() = None);
         assert!(errs.iter().any(|e| e.contains("reappeared")), "{errs:?}");
         assert!(target.is_dir(), "外部同摘要目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_some());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
         // 清除外部占位后重试恢复可收尾
         std::fs::remove_dir_all(&target).unwrap();
@@ -6188,8 +6298,19 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let repo = home.join(".tuvis/skills/pkg-a");
         let digest = source_digest_of_repo(home, "pkg-a").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo, &digest).unwrap();
-        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &digest,
+        )
+        .unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         let target = PathBuf::from(&rec.target_key);
         let backup = deploy::work_root(home)
             .join("tool-disabled")
@@ -6218,7 +6339,9 @@ mod tests {
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(errs.iter().any(|e| e.contains("reappeared")), "{errs:?}");
         assert!(target.is_dir(), "重启恢复不得撤销外部同摘要目标");
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_some());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
     }
 
@@ -6233,10 +6356,26 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::CliOnly, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::CliOnly,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         let target_b = Scope::CliOnly.dir(home).join("pkg-b");
         std::fs::write(repo_a.join("references/probe.txt"), "A2").unwrap();
@@ -6260,8 +6399,13 @@ mod tests {
         // 仅更新 B 的事件不连坐同步先前待同步 A
         let ids_b: std::collections::BTreeSet<String> =
             std::iter::once("skill-pkg-b".to_string()).collect();
-        let report_b =
-            sync_assigned_after_repo_update_engine_filtered(home, &conn, false, Some(&ids_b), false);
+        let report_b = sync_assigned_after_repo_update_engine_filtered(
+            home,
+            &conn,
+            false,
+            Some(&ids_b),
+            false,
+        );
         assert!(report_b.synced.is_empty(), "{report_b:?}");
         assert_eq!(
             std::fs::read_to_string(target_a.join("references/probe.txt")).unwrap(),
@@ -6270,8 +6414,13 @@ mod tests {
         // 显式同步 A 才更新目标
         let ids_a: std::collections::BTreeSet<String> =
             std::iter::once("skill-pkg-a".to_string()).collect();
-        let report_a =
-            sync_assigned_after_repo_update_engine_filtered(home, &conn, false, Some(&ids_a), false);
+        let report_a = sync_assigned_after_repo_update_engine_filtered(
+            home,
+            &conn,
+            false,
+            Some(&ids_a),
+            false,
+        );
         assert_eq!(report_a.synced, vec!["skill-pkg-a".to_string()]);
         assert_eq!(
             std::fs::read_to_string(target_a.join("references/probe.txt")).unwrap(),
@@ -6288,7 +6437,16 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let repo = home.join(".tuvis/skills/pkg-a");
         let digest = source_digest_of_repo(home, "pkg-a").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo, &digest).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &digest,
+        )
+        .unwrap();
         let target = Scope::Shared.dir(home).join("pkg-a");
         std::fs::write(repo.join("references/probe.txt"), "A2").unwrap();
         std::fs::write(target.join("references/probe.txt"), "EXTERNAL").unwrap();
@@ -6317,17 +6475,37 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         let target_b = Scope::Shared.dir(home).join("pkg-b");
         std::fs::remove_dir_all(&target_a).unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let records = dao::list_disabled_deployments_conn(&conn).unwrap();
-        let rec_a = records.iter().find(|r| r.extension_id == "skill-pkg-a").unwrap().clone();
+        let rec_a = records
+            .iter()
+            .find(|r| r.extension_id == "skill-pkg-a")
+            .unwrap()
+            .clone();
         assert!(rec_a.target_missing_before);
         // 模拟启用批次：A 已由本批次恢复并记录身份，随后批次失败进入回滚
         let state_a = classify_enable_record(home, &conn, &rec_a).unwrap();
@@ -6338,7 +6516,9 @@ mod tests {
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         assert!(!target_a.exists(), "本批次创建的 A 目标必须被撤回");
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_none());
         assert!(!crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
             "antigravity"
@@ -6353,7 +6533,9 @@ mod tests {
             &conn,
             "antigravity"
         ));
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -6367,16 +6549,36 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         std::fs::remove_dir_all(&target_a).unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let records = dao::list_disabled_deployments_conn(&conn).unwrap();
-        let rec_a = records.iter().find(|r| r.extension_id == "skill-pkg-a").unwrap().clone();
+        let rec_a = records
+            .iter()
+            .find(|r| r.extension_id == "skill-pkg-a")
+            .unwrap()
+            .clone();
         let state_a = classify_enable_record(home, &conn, &rec_a).unwrap();
         apply_enable_state(home, &conn, &rec_a, state_a).unwrap();
         // 外部替换为同摘要但不同身份目录（保留旧目录以确保新目录不复用 inode）
@@ -6390,7 +6592,8 @@ mod tests {
         dao::save_toggle_job_conn(&conn, true, "rollback").unwrap();
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("identity changed externally")),
+            errs.iter()
+                .any(|e| e.contains("identity changed externally")),
             "{errs:?}"
         );
         assert!(target_a.is_dir(), "外部同摘要替换目录必须保留");
@@ -6409,20 +6612,42 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         std::fs::remove_dir_all(&target_a).unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let records = dao::list_disabled_deployments_conn(&conn).unwrap();
-        let rec_a = records.iter().find(|r| r.extension_id == "skill-pkg-a").unwrap().clone();
+        let rec_a = records
+            .iter()
+            .find(|r| r.extension_id == "skill-pkg-a")
+            .unwrap()
+            .clone();
         let state_a = classify_enable_record(home, &conn, &rec_a).unwrap();
         apply_enable_state(home, &conn, &rec_a, state_a).unwrap();
         // 模拟“部署已提交但启用动作尚未更新为 applied”的中断窗口
-        let act = dao::get_enable_action_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let act = dao::get_enable_action_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         dao::upsert_enable_action_conn(
             &conn,
             &dao::EnableActionRecord {
@@ -6454,7 +6679,9 @@ mod tests {
             "{errs:?}"
         );
         assert!(target_a.is_dir(), "外部替换目录必须保留");
-        let act_after = dao::get_enable_action_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let act_after = dao::get_enable_action_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         assert_eq!(act_after.phase, "prepared", "不得用当前外部目录补认身份");
         assert_eq!(dao::list_disabled_deployments_conn(&conn).unwrap().len(), 2);
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_some());
@@ -6471,19 +6698,41 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         std::fs::remove_dir_all(&target_a).unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let records = dao::list_disabled_deployments_conn(&conn).unwrap();
-        let rec_a = records.iter().find(|r| r.extension_id == "skill-pkg-a").unwrap().clone();
+        let rec_a = records
+            .iter()
+            .find(|r| r.extension_id == "skill-pkg-a")
+            .unwrap()
+            .clone();
         let state_a = classify_enable_record(home, &conn, &rec_a).unwrap();
         apply_enable_state(home, &conn, &rec_a, state_a).unwrap();
-        let act = dao::get_enable_action_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let act = dao::get_enable_action_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         assert_eq!(act.phase, "applied");
         let keep_a = Scope::Shared.dir(home).join("pkg-a-old-keep");
         std::fs::rename(&target_a, &keep_a).unwrap();
@@ -6495,7 +6744,8 @@ mod tests {
         dao::save_toggle_job_conn(&conn, true, "enabling").unwrap();
         let errs = recover_toggle_job_engine(home, &conn, false);
         assert!(
-            errs.iter().any(|e| e.contains("identity mismatch") || e.contains("externally")),
+            errs.iter()
+                .any(|e| e.contains("identity mismatch") || e.contains("externally")),
             "{errs:?}"
         );
         assert!(target_a.is_dir(), "已 applied 后外部替换必须保留");
@@ -6514,10 +6764,26 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let errs = disable_all_deployments_engine(home, &conn, false);
         assert!(errs.is_empty(), "{errs:?}");
         let target_a = Scope::Shared.dir(home).join("pkg-a");
@@ -6557,10 +6823,26 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
-            .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
-            .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
         let target_a = Scope::Shared.dir(home).join("pkg-a");
         let target_b = Scope::Shared.dir(home).join("pkg-b");
         let hook_target = target_a.clone();
@@ -6574,15 +6856,22 @@ mod tests {
         let errs = disable_all_deployments_engine(home, &conn, false);
         TOGGLE_BEFORE_UNDEPLOY_HOOK.with(|h| *h.borrow_mut() = None);
         assert!(
-            errs.iter().any(|e| e.contains("planned target disappeared")),
+            errs.iter()
+                .any(|e| e.contains("planned target disappeared")),
             "{errs:?}"
         );
         assert!(!target_a.exists(), "回滚不得重建用户已删除的目录");
         assert!(target_b.is_dir());
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_some());
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-b")
+            .unwrap()
+            .is_some());
         assert!(dao::get_toggle_job_conn(&conn).unwrap().is_none());
-        assert!(dao::list_disabled_deployments_conn(&conn).unwrap().is_empty());
+        assert!(dao::list_disabled_deployments_conn(&conn)
+            .unwrap()
+            .is_empty());
         assert!(crate::database::dao::agent_tool::get_tool_enabled_conn(
             &conn,
             "antigravity"
@@ -6599,12 +6888,32 @@ mod tests {
         let repo_b = home.join(".tuvis/skills/pkg-b");
         let digest_a = source_digest_of_repo(home, "pkg-a").unwrap();
         let digest_b = source_digest_of_repo(home, "pkg-b").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo_a, &digest_a)
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo_a,
+            &digest_a,
+        )
+        .unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-b",
+            "pkg-b",
+            Scope::Shared,
+            &repo_b,
+            &digest_b,
+        )
+        .unwrap();
+        let rec_a = dao::get_deployment_conn(conn, "skill-pkg-a")
+            .unwrap()
             .unwrap();
-        deploy_assign(home, &conn, "skill-pkg-b", "pkg-b", Scope::Shared, &repo_b, &digest_b)
+        let rec_b = dao::get_deployment_conn(conn, "skill-pkg-b")
+            .unwrap()
             .unwrap();
-        let rec_a = dao::get_deployment_conn(conn, "skill-pkg-a").unwrap().unwrap();
-        let rec_b = dao::get_deployment_conn(conn, "skill-pkg-b").unwrap().unwrap();
         let target_a = PathBuf::from(&rec_a.target_key);
         let target_b = PathBuf::from(&rec_b.target_key);
         let backup_dir = deploy::work_root(home)
@@ -6731,7 +7040,16 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let repo = home.join(".tuvis/skills/pkg-a");
         let digest = source_digest_of_repo(home, "pkg-a").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo, &digest).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &digest,
+        )
+        .unwrap();
         let target = Scope::Shared.dir(home).join("pkg-a");
         let keep = Scope::Shared.dir(home).join("pkg-a-state-keep");
         std::fs::rename(&target, &keep).unwrap();
@@ -6740,7 +7058,9 @@ mod tests {
             deploy::target_fs_identity(&keep),
             deploy::target_fs_identity(&target)
         );
-        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         let st = deployment_state(&conn, home, &rec, SourceDigest::Present(&digest));
         assert!(st.external_modified && st.conflict, "{st:?}");
         let report =
@@ -6762,21 +7082,34 @@ mod tests {
         make_repo_skill(home, "pkg-a", "A1");
         let repo = home.join(".tuvis/skills/pkg-a");
         let digest = source_digest_of_repo(home, "pkg-a").unwrap();
-        deploy_assign(home, &conn, "skill-pkg-a", "pkg-a", Scope::Shared, &repo, &digest).unwrap();
+        deploy_assign(
+            home,
+            &conn,
+            "skill-pkg-a",
+            "pkg-a",
+            Scope::Shared,
+            &repo,
+            &digest,
+        )
+        .unwrap();
         // 缺失身份 → 冲突且显式同步不假成功
         conn.execute(
             "DELETE FROM antigravity_deployment_identities WHERE extension_id = 'skill-pkg-a'",
             [],
         )
         .unwrap();
-        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .unwrap();
         let st = deployment_state(&conn, home, &rec, SourceDigest::Present(&digest));
         assert!(st.external_modified && st.conflict, "{st:?}");
         let report =
             sync_assigned_after_repo_update_engine_filtered(home, &conn, false, None, true);
         assert!(
-            report.issues.iter().any(|i| i.extension_id == "skill-pkg-a"
-                && i.state == "conflict"),
+            report
+                .issues
+                .iter()
+                .any(|i| i.extension_id == "skill-pkg-a" && i.state == "conflict"),
             "{report:?}"
         );
         let rev = current_revision(&conn, "skill-pkg-a", &digest).unwrap();
@@ -6806,15 +7139,15 @@ mod tests {
         )
         .unwrap();
         let st = deployment_state(&conn, home, &rec, SourceDigest::Present(&digest));
-        assert!(st.external_modified && st.conflict && st.identity_unverified, "{st:?}");
+        assert!(
+            st.external_modified && st.conflict && st.identity_unverified,
+            "{st:?}"
+        );
         let report =
             sync_assigned_after_repo_update_engine_filtered(home, &conn, false, None, true);
         assert!(
-            report
-                .issues
-                .iter()
-                .any(|i| i.extension_id == "skill-pkg-a"
-                    && i.message.contains("ownership identity cannot be verified")),
+            report.issues.iter().any(|i| i.extension_id == "skill-pkg-a"
+                && i.message.contains("ownership identity cannot be verified")),
             "{report:?}"
         );
         // 目标摘要也变化且身份不可核验（源未变）仍必须是冲突
@@ -6824,7 +7157,10 @@ mod tests {
         )
         .unwrap();
         let st = deployment_state(&conn, home, &rec, SourceDigest::Present(&digest));
-        assert!(st.external_modified && st.conflict && st.identity_unverified, "{st:?}");
+        assert!(
+            st.external_modified && st.conflict && st.identity_unverified,
+            "{st:?}"
+        );
     }
 
     #[test]
@@ -6867,9 +7203,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(report.synced.contains(&"skill-pkg-a".to_string()), "{report:?}");
+        assert!(
+            report.synced.contains(&"skill-pkg-a".to_string()),
+            "{report:?}"
+        );
         assert!(!target.exists(), "受管目标应被安全撤销");
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -6909,9 +7250,14 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("CONFLICT") || err.contains("modified"), "{err}");
+        assert!(
+            err.contains("CONFLICT") || err.contains("modified"),
+            "{err}"
+        );
         assert!(target.is_dir(), "外部修改目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-a")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -6936,10 +7282,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("ANTIGRAVITY_REVISION_STALE") || err.contains("ANTIGRAVITY_DEPLOY_MISSING"),
+            err.contains("ANTIGRAVITY_REVISION_STALE")
+                || err.contains("ANTIGRAVITY_DEPLOY_MISSING"),
             "unexpected error: {err}"
         );
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-g05").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-g05")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -6960,7 +7309,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err1.contains("ANTIGRAVITY_REVISION_STALE") || err1.contains("ANTIGRAVITY_DEPLOY_MISSING"),
+            err1.contains("ANTIGRAVITY_REVISION_STALE")
+                || err1.contains("ANTIGRAVITY_DEPLOY_MISSING"),
             "{err1}"
         );
         // 2) 源缺失且未部署
@@ -6975,7 +7325,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err2.contains("ANTIGRAVITY_REVISION_STALE") || err2.contains("ANTIGRAVITY_DEPLOY_MISSING"),
+            err2.contains("ANTIGRAVITY_REVISION_STALE")
+                || err2.contains("ANTIGRAVITY_DEPLOY_MISSING"),
             "{err2}"
         );
         assert!(!err2.contains("ANTIGRAVITY_REPO_SKILL_MISSING"), "{err2}");
@@ -7031,7 +7382,9 @@ mod tests {
                     && i.message.contains("skill-pkg-h05")),
             "expected cleanup residue warning in report.issues: {report:?}"
         );
-        assert!(dao::get_deployment_conn(&conn, "skill-pkg-h05").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-pkg-h05")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -7086,5 +7439,4 @@ mod tests {
             "execute_action_prod / execute_action_engine_locked must persist cleanup warnings to SQLite"
         );
     }
-
 }

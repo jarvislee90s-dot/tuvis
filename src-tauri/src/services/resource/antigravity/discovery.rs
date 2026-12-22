@@ -660,8 +660,11 @@ mod tests {
         std::fs::write(shared.join("README.md"), "not a skill dir").unwrap();
         write_skill(&shared.join("real-skill"), "real-skill", "ok");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(root.path().join("missing-target"), shared.join("broken-link"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("missing-target"),
+            shared.join("broken-link"),
+        )
+        .unwrap();
 
         let sources = discover(root.path(), None).unwrap();
         assert!(!sources.iter().any(|s| s.name == ".DS_Store"));
@@ -683,7 +686,11 @@ mod tests {
 
         let mut entries = Vec::new();
         add_named_files(&mut entries, &rules_dir, "rule", "global");
-        assert!(!entries.iter().any(|(_, name, _, _, _, _)| name == ".DS_Store"));
-        assert!(entries.iter().any(|(_, name, _, _, _, _)| name == "real-rule"));
+        assert!(!entries
+            .iter()
+            .any(|(_, name, _, _, _, _)| name == ".DS_Store"));
+        assert!(entries
+            .iter()
+            .any(|(_, name, _, _, _, _)| name == "real-rule"));
     }
 }

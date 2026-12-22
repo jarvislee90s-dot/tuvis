@@ -64,14 +64,19 @@ fn read_strict_bytes(path: &Path) -> Result<Option<(Vec<u8>, std::fs::Permission
                     "STORE_INDEX_UNSAFE_PATH: store/index.json 不是普通文件，已拒绝修改".into(),
                 );
             }
-            let bytes = std::fs::read(path).map_err(|e| format!("STORE_INDEX_READ_FAIL: 读取商店索引状态失败: {e}"))?;
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("STORE_INDEX_READ_FAIL: 读取商店索引状态失败: {e}"))?;
             Ok(Some((bytes, meta.permissions())))
         }
     }
 }
 
 #[cfg(windows)]
-fn atomic_replace_store_file(tmp_path: &Path, target_path: &Path, target_existed: bool) -> Result<(), String> {
+fn atomic_replace_store_file(
+    tmp_path: &Path,
+    target_path: &Path,
+    target_existed: bool,
+) -> Result<(), String> {
     if !target_existed {
         return std::fs::rename(tmp_path, target_path)
             .map_err(|e| format!("STORE_INDEX_REPLACE_FAIL: 替换商店索引失败: {e}"));
@@ -97,8 +102,13 @@ fn atomic_replace_store_file(tmp_path: &Path, target_path: &Path, target_existed
 }
 
 #[cfg(not(windows))]
-fn atomic_replace_store_file(tmp_path: &Path, target_path: &Path, _target_existed: bool) -> Result<(), String> {
-    std::fs::rename(tmp_path, target_path).map_err(|e| format!("STORE_INDEX_REPLACE_FAIL: 替换商店索引失败: {e}"))?;
+fn atomic_replace_store_file(
+    tmp_path: &Path,
+    target_path: &Path,
+    _target_existed: bool,
+) -> Result<(), String> {
+    std::fs::rename(tmp_path, target_path)
+        .map_err(|e| format!("STORE_INDEX_REPLACE_FAIL: 替换商店索引失败: {e}"))?;
     if let Some(parent) = target_path.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
@@ -137,7 +147,8 @@ fn mutate_store_index_at(
                 );
             }
             if baseline.is_some() {
-                std::fs::remove_file(&path).map_err(|e| format!("STORE_INDEX_DELETE_FAIL: 删除商店索引失败: {e}"))?;
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("STORE_INDEX_DELETE_FAIL: 删除商店索引失败: {e}"))?;
                 #[cfg(not(windows))]
                 if let Some(parent) = path.parent() {
                     if let Ok(dir) = std::fs::File::open(parent) {
@@ -651,7 +662,10 @@ mod tests {
 
         assert!(!path.exists());
         remove_entry_at(home, "nonexistent").unwrap();
-        assert!(!path.exists(), "remove_entry_at 对缺失索引应幂等且不新建文件");
+        assert!(
+            !path.exists(),
+            "remove_entry_at 对缺失索引应幂等且不新建文件"
+        );
 
         add_entry_at(home, &make_manifest("a", "1.0.0")).unwrap();
         assert!(path.exists());
@@ -843,7 +857,10 @@ mod tests {
             })));
             let err = add_entry_at(home, &mf_a2).unwrap_err();
             assert!(err.contains("STORE_INDEX_TEMP_SLOT_BUSY"), "{err}");
-            assert_eq!(std::fs::read_to_string(&occupied_path).unwrap(), "other-proc-temp");
+            assert_eq!(
+                std::fs::read_to_string(&occupied_path).unwrap(),
+                "other-proc-temp"
+            );
             let _ = std::fs::remove_file(&occupied_path);
         }
 
@@ -867,16 +884,25 @@ mod tests {
                         installed: true,
                         featured: false,
                     });
-                    std::fs::write(&idx_path_clone, serde_json::to_string_pretty(&ext_idx).unwrap())
-                        .unwrap();
+                    std::fs::write(
+                        &idx_path_clone,
+                        serde_json::to_string_pretty(&ext_idx).unwrap(),
+                    )
+                    .unwrap();
                 }
                 Ok(None)
             })));
             let err = add_entry_at(home, &mf_a2).unwrap_err();
             assert!(err.contains("STORE_INDEX_CONFLICT"), "{err}");
             let cur = read_index_at(home).unwrap();
-            assert!(cur.entries.iter().any(|e| e.id == "c" && e.version == "9.9.9"));
-            assert_eq!(cur.entries.iter().find(|e| e.id == "a").unwrap().version, "1.0.0");
+            assert!(cur
+                .entries
+                .iter()
+                .any(|e| e.id == "c" && e.version == "9.9.9"));
+            assert_eq!(
+                cur.entries.iter().find(|e| e.id == "a").unwrap().version,
+                "1.0.0"
+            );
         }
 
         // 6) 替换后进程退出：正式文件已是完整可解析的新版
@@ -891,7 +917,10 @@ mod tests {
             let err = add_entry_at(home, &mf_a2).unwrap_err();
             assert!(err.contains("SIM_AFTER_REPLACE_EXIT"), "{err}");
             let cur = read_index_at(home).unwrap();
-            assert_eq!(cur.entries.iter().find(|e| e.id == "a").unwrap().version, "2.0.0");
+            assert_eq!(
+                cur.entries.iter().find(|e| e.id == "a").unwrap().version,
+                "2.0.0"
+            );
             assert!(cur.entries.iter().any(|e| e.id == "b"));
             assert!(cur.entries.iter().any(|e| e.id == "c"));
         }

@@ -20,7 +20,6 @@ pub struct OperationRecord {
     pub recovery_json: String,
 }
 
-
 pub fn antigravity_project_id(path: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -687,13 +686,15 @@ pub fn list_cleanup_warnings_conn(
          ORDER BY created_at ASC, warning_key ASC",
     )?;
     let rows = stmt.query_map([], |row| {
-        Ok(crate::services::resource::antigravity::deploy::CleanupWarning {
-            extension_id: row.get(0)?,
-            operation: row.get(1)?,
-            residue_path: row.get(2)?,
-            reason: row.get(3)?,
-            business_committed: row.get::<_, i64>(4)? != 0,
-        })
+        Ok(
+            crate::services::resource::antigravity::deploy::CleanupWarning {
+                extension_id: row.get(0)?,
+                operation: row.get(1)?,
+                residue_path: row.get(2)?,
+                reason: row.get(3)?,
+                business_committed: row.get::<_, i64>(4)? != 0,
+            },
+        )
     })?;
     rows.collect()
 }
@@ -771,13 +772,23 @@ pub fn parse_manual_recovery_errors(raw: &str) -> Vec<(String, String, String)> 
         let segment = &after[..segment_end];
         if let (Some(t_idx), Some(p_idx), Some(r_idx)) = (
             segment.find("target="),
-            segment.find("| preserved=").or_else(|| segment.find("|preserved=")),
-            segment.find("| reason=").or_else(|| segment.find("|reason=")),
+            segment
+                .find("| preserved=")
+                .or_else(|| segment.find("|preserved=")),
+            segment
+                .find("| reason=")
+                .or_else(|| segment.find("|reason=")),
         ) {
             let target = segment[t_idx + "target=".len()..p_idx].trim().to_string();
-            let p_val_start = segment[p_idx..].find('=').map(|o| p_idx + o + 1).unwrap_or(p_idx);
+            let p_val_start = segment[p_idx..]
+                .find('=')
+                .map(|o| p_idx + o + 1)
+                .unwrap_or(p_idx);
             let preserved = segment[p_val_start..r_idx].trim().to_string();
-            let r_val_start = segment[r_idx..].find('=').map(|o| r_idx + o + 1).unwrap_or(r_idx);
+            let r_val_start = segment[r_idx..]
+                .find('=')
+                .map(|o| r_idx + o + 1)
+                .unwrap_or(r_idx);
             let reason_raw = segment[r_val_start..].trim();
             let reason = reason_raw
                 .split(|c: char| c.is_whitespace() || c == ';')
@@ -901,7 +912,9 @@ pub fn advance_skill_repo_op_phase_conn(
              WHERE op_id = ?2 AND phase = ?3 AND committed = 0",
             params![next_phase, op_id, expected_phase],
         )
-        .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op phase advance failed: {e}"))?;
+        .map_err(|e| {
+            format!("ANTIGRAVITY_DATABASE_READ_FAIL: repo op phase advance failed: {e}")
+        })?;
     if changed != 1 {
         return Err(format!(
             "ANTIGRAVITY_DEPLOY_CONFLICT: repo op {op_id} missing or phase mismatch (expected {expected_phase}, affected {changed}); aborting"
@@ -963,7 +976,10 @@ pub fn list_skill_repo_ops_conn(conn: &Connection) -> rusqlite::Result<Vec<Skill
 
 pub fn delete_skill_repo_op_conn(conn: &Connection, op_id: &str) -> rusqlite::Result<()> {
     ensure_tables_conn(conn)?;
-    conn.execute("DELETE FROM skill_repo_operations WHERE op_id = ?1", [op_id])?;
+    conn.execute(
+        "DELETE FROM skill_repo_operations WHERE op_id = ?1",
+        [op_id],
+    )?;
     Ok(())
 }
 
@@ -1046,7 +1062,6 @@ pub fn delete_preset_scopes_conn(conn: &Connection, preset_id: &str) -> rusqlite
     Ok(())
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisabledDeploymentRecord {
     pub extension_id: String,
@@ -1092,7 +1107,9 @@ pub fn replace_disabled_deployments_tx(
     Ok(())
 }
 
-pub fn list_disabled_deployments_conn(conn: &Connection) -> rusqlite::Result<Vec<DisabledDeploymentRecord>> {
+pub fn list_disabled_deployments_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<DisabledDeploymentRecord>> {
     ensure_tables_conn(conn)?;
     let mut stmt = conn.prepare(
         "SELECT extension_id, scope, target_key, source_digest, deployed_digest, revision,
@@ -1158,7 +1175,9 @@ pub fn replace_base_deployments_tx(
     Ok(())
 }
 
-pub fn list_base_deployments_conn(conn: &Connection) -> rusqlite::Result<Vec<BaseDeploymentRecord>> {
+pub fn list_base_deployments_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<BaseDeploymentRecord>> {
     ensure_tables_conn(conn)?;
     let mut stmt = conn.prepare(
         "SELECT extension_id, scope, target_key, source_digest, deployed_digest, revision, backup_path
@@ -1196,7 +1215,11 @@ pub struct PresetProgressRecord {
     pub detail_json: String,
 }
 
-pub fn delete_preset_progress_conn(conn: &Connection, preset_id: &str, tool_id: &str) -> rusqlite::Result<()> {
+pub fn delete_preset_progress_conn(
+    conn: &Connection,
+    preset_id: &str,
+    tool_id: &str,
+) -> rusqlite::Result<()> {
     ensure_tables_conn(conn)?;
     conn.execute(
         "DELETE FROM antigravity_preset_progress WHERE preset_id = ?1 AND tool_id = ?2",
@@ -1345,7 +1368,10 @@ pub fn save_base_mcp_conn(conn: &Connection, rec: &BaseMcpRecord) -> rusqlite::R
     Ok(())
 }
 
-pub fn get_base_mcp_conn(conn: &Connection, tool_id: &str) -> rusqlite::Result<Option<BaseMcpRecord>> {
+pub fn get_base_mcp_conn(
+    conn: &Connection,
+    tool_id: &str,
+) -> rusqlite::Result<Option<BaseMcpRecord>> {
     ensure_tables_conn(conn)?;
     conn.query_row(
         "SELECT tool_id, backup_path, original_sha, applied_sha, original_existed
@@ -1378,7 +1404,10 @@ pub fn update_base_mcp_applied_conn(
 
 pub fn delete_base_mcp_conn(conn: &Connection, tool_id: &str) -> rusqlite::Result<()> {
     ensure_tables_conn(conn)?;
-    conn.execute("DELETE FROM antigravity_base_mcp WHERE tool_id = ?1", [tool_id])?;
+    conn.execute(
+        "DELETE FROM antigravity_base_mcp WHERE tool_id = ?1",
+        [tool_id],
+    )?;
     Ok(())
 }
 
@@ -1397,8 +1426,8 @@ pub fn get_preset_mcp_ownership_conn(
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let mut names: Vec<String> =
-        serde_json::from_str(&raw).map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let mut names: Vec<String> = serde_json::from_str(&raw)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     names.sort();
     names.dedup();
     Ok(names)
@@ -1760,7 +1789,10 @@ mod tests {
         assert_eq!(rec.name, "project-a");
         let again = register_project_conn(&conn, "/tmp/project-a", "ignored").unwrap();
         assert_eq!(again.id, rec.id);
-        assert_eq!(get_project_conn(&conn, &rec.id).unwrap().unwrap().path, "/tmp/project-a");
+        assert_eq!(
+            get_project_conn(&conn, &rec.id).unwrap().unwrap().path,
+            "/tmp/project-a"
+        );
         assert_eq!(list_projects_conn(&conn).unwrap().len(), 1);
     }
 }

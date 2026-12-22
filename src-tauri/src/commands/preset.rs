@@ -39,7 +39,8 @@ pub struct PresetApplyResult {
     pub restored_native: Vec<String>,
     pub cleanup_warnings: Vec<String>,
     #[serde(default)]
-    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
+    pub cleanup_warning_details:
+        Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 #[tauri::command]
@@ -318,7 +319,6 @@ pub fn restore_stash_entry(id: i64) -> Result<(), String> {
         .ok_or_else(|| format!("暂存账本无此未恢复条目: id={}", id))?;
     crate::services::preset::stash::restore_stashed_skill(&entry)
 }
-
 
 #[cfg(test)]
 mod tests {

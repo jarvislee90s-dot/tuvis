@@ -1676,10 +1676,7 @@ fn is_local_inline_markup_path(p: &str) -> bool {
             && bytes[6] == b'\\';
     }
     let bytes = p.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'/' | b'\\')
-        && matches!(bytes[1], b'/' | b'\\')
-    {
+    if bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\') {
         // 排除 \\ / // / /\ / \/ 全部 UNC 与设备命名空间变体
         return false;
     }
@@ -1694,10 +1691,7 @@ fn is_local_inline_markup_path(p: &str) -> bool {
     // 其余形态：仅首个路径段前出现冒号时按 URI 判定，Windows 绝对盘符路径（如 C:\... / C:/...）除外
     let first_sep = p.find(['/', '\\']).unwrap_or(p.len());
     if let Some(colon) = p[..first_sep].find(':') {
-        return colon == 1
-            && first_sep == 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes.len() > 3;
+        return colon == 1 && first_sep == 2 && bytes[0].is_ascii_alphabetic() && bytes.len() > 3;
     }
     true
 }

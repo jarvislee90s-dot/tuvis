@@ -37,7 +37,10 @@ pub fn insert_extension(ext: &ExtensionRecord) -> Result<(), String> {
     insert_extension_on(&conn, ext)
 }
 
-pub fn insert_extension_on(conn: &rusqlite::Connection, ext: &ExtensionRecord) -> Result<(), String> {
+pub fn insert_extension_on(
+    conn: &rusqlite::Connection,
+    ext: &ExtensionRecord,
+) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute(
         "INSERT OR REPLACE INTO extensions (id, kind, name, description, source_path, source_url, version, tags, suite, source_tool, is_native, installed_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -52,7 +55,10 @@ pub fn ensure_extension(ext: &ExtensionRecord) -> Result<(), String> {
     ensure_extension_on(&conn, ext)
 }
 
-pub fn ensure_extension_on(conn: &rusqlite::Connection, ext: &ExtensionRecord) -> Result<(), String> {
+pub fn ensure_extension_on(
+    conn: &rusqlite::Connection,
+    ext: &ExtensionRecord,
+) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute(
         "INSERT OR IGNORE INTO extensions (id, kind, name, description, source_path, source_url, version, tags, suite, source_tool, is_native, installed_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
@@ -224,7 +230,8 @@ pub fn list_extensions_on(conn: &rusqlite::Connection) -> Result<Vec<ExtensionRe
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// 登记的原生技能名集合（`is_native=1 AND source_tool=tool_id` 行的 name 列）——
@@ -336,7 +343,9 @@ pub fn list_all_assignments() -> Vec<AssignmentRecord> {
     list_all_assignments_on(&conn).unwrap_or_default()
 }
 
-pub fn list_all_assignments_on(conn: &rusqlite::Connection) -> Result<Vec<AssignmentRecord>, String> {
+pub fn list_all_assignments_on(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<AssignmentRecord>, String> {
     let mut stmt = conn
         .prepare("SELECT id, extension_id, agent_tool_id, sub_agent_id, enabled, link_status FROM extension_assignments")
         .map_err(|e| e.to_string())?;
@@ -352,7 +361,8 @@ pub fn list_all_assignments_on(conn: &rusqlite::Connection) -> Result<Vec<Assign
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub fn disable_subagent_assignment(

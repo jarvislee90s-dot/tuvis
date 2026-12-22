@@ -180,8 +180,7 @@ pub struct ImportStats {
     pub suggestion: Option<crate::services::resource::frontmatter::FrontmatterSuggestion>,
     /// 仓库更新触发的 Antigravity 同步结构化结果（无则省略/None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_sync:
-        Option<crate::services::resource::antigravity::actions::SyncReport>,
+    pub antigravity_sync: Option<crate::services::resource::antigravity::actions::SyncReport>,
 }
 
 /// 单次导入决策：SSOT 有无 + 工具显式禁用状态决定复制/补链/跳过
@@ -361,7 +360,8 @@ pub(crate) fn relink_assignments_on(
     let extensions = crate::database::list_extensions_on(conn).unwrap_or_default();
     let repo_skills_root = home.join(".tuvis").join("skills");
     let repo_skills_prefix = format!("{}/", repo_skills_root.to_string_lossy().replace('\\', "/"));
-    let mut assignments: Vec<_> = crate::database::list_all_assignments_on(conn).unwrap_or_default();
+    let mut assignments: Vec<_> =
+        crate::database::list_all_assignments_on(conn).unwrap_or_default();
     assignments.sort_by_key(|a| a.extension_id.matches('/').count());
     for assignment in assignments {
         if !assignment.enabled {
@@ -466,7 +466,12 @@ pub(crate) struct SkillImportDeps<'a> {
     pub insert_extension: &'a dyn Fn(&crate::database::ExtensionRecord),
     pub install_to_repo: &'a dyn Fn(&std::path::Path, &str, bool) -> Result<(), String>,
     pub install_to_repo_tx: Option<
-        &'a dyn Fn(&std::path::Path, &str, bool, crate::database::ExtensionRecord) -> Result<(), String>,
+        &'a dyn Fn(
+            &std::path::Path,
+            &str,
+            bool,
+            crate::database::ExtensionRecord,
+        ) -> Result<(), String>,
     >,
     pub enable_skill: &'a dyn Fn(&str, &str) -> Result<(), String>,
 }
@@ -666,26 +671,27 @@ pub(crate) fn auto_import_extensions_with_ctx_locked(
         }
     };
     let install_to_repo_fn = |_path: &std::path::Path, _name: &str, _overwrite: bool| Ok(());
-    let install_to_repo_tx_fn = |path: &std::path::Path,
-                                 name: &str,
-                                 overwrite: bool,
-                                 ext: crate::database::ExtensionRecord| {
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        let normalized = name.replace('\\', "/");
-        crate::services::skill::repo_tx::install_skill_package(
-            home,
-            &conn,
-            crate::services::skill::repo_tx::RepoSkillInstallArgs {
-                source_dir: path,
-                rel_name: &normalized,
-                overwrite,
-                manifest: None,
-                ext,
-                sync_if_changed: false,
-            },
-        )
-        .map(|_| ())
-    };
+    let install_to_repo_tx_fn =
+        |path: &std::path::Path,
+         name: &str,
+         overwrite: bool,
+         ext: crate::database::ExtensionRecord| {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let normalized = name.replace('\\', "/");
+            crate::services::skill::repo_tx::install_skill_package(
+                home,
+                &conn,
+                crate::services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: path,
+                    rel_name: &normalized,
+                    overwrite,
+                    manifest: None,
+                    ext,
+                    sync_if_changed: false,
+                },
+            )
+            .map(|_| ())
+        };
 
     let deps = SkillImportDeps {
         list_extensions: &list_extensions_fn,

@@ -1066,7 +1066,9 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     let conn = crate::database::connection::DB
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    assert!(crate::database::dao::question_wait::clear_checked(&conn, "claude", &sid));
+    assert!(crate::database::dao::question_wait::clear_checked(
+        &conn, "claude", &sid
+    ));
 }
 
 /// **1.x 同消息终态 + 残留 pending（真实 SQLite）**：assistant 消息带 `finish=stop`

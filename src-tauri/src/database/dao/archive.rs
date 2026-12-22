@@ -315,7 +315,12 @@ fn delete_remote_archive_conn(conn: &Connection, target: Option<&ArchiveDeleteTa
     match target {
         Some(t) if t.agent_type == "antigravity" => 0,
         Some(t) => delete_archive_conn(conn, Some(t)),
-        None => conn.execute("DELETE FROM session_archive WHERE agent_type <> 'antigravity'", []).unwrap_or(0),
+        None => conn
+            .execute(
+                "DELETE FROM session_archive WHERE agent_type <> 'antigravity'",
+                [],
+            )
+            .unwrap_or(0),
     }
 }
 
@@ -470,10 +475,13 @@ mod tests {
     #[test]
     fn agy_p4a_remote_bulk_delete_preserves_read_only_archives() {
         let conn = mem_conn();
-        register_sessions_conn(&conn, &[
-            sess("codex-a", "/work", None),
-            sess_of("agy:app:1:2:root", "/work", None, AgentType::Antigravity),
-        ]);
+        register_sessions_conn(
+            &conn,
+            &[
+                sess("codex-a", "/work", None),
+                sess_of("agy:app:1:2:root", "/work", None, AgentType::Antigravity),
+            ],
+        );
         assert_eq!(delete_remote_archive_conn(&conn, None), 1);
         let archived = query_archive_all_conn(&conn);
         assert_eq!(archived.len(), 1);

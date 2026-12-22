@@ -104,7 +104,8 @@ pub fn cleanup_layer3_on_tool_disable_at(
     })?;
     let mut subagents = Vec::new();
     for entry in read_dir {
-        let entry = entry.map_err(|e| format!("LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录项失败: {e}"))?;
+        let entry = entry
+            .map_err(|e| format!("LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录项失败: {e}"))?;
         let path = entry.path();
         if path.is_dir() && !path.is_symlink() {
             if let Some(name) = entry.file_name().to_str() {

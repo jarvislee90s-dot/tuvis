@@ -1589,7 +1589,10 @@ pub async fn pair_pin(
     // 配对提交全程归原请求持有。多线程执行器可交接其它任务，单线程直接在本次轮询完成。
     let pair = move || pair_pin_blocking(st, addr, headers, req);
     if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-        matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)
+        matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
     }) {
         tokio::task::block_in_place(pair)
     } else {
@@ -1914,11 +1917,14 @@ fn persist_and_cookie(
                 .map_err(|e| e.to_string())?;
             Ok((effective, revoked))
         });
-    let (effective_id,revoked_read)=match persisted {
-        Ok((id,Some(0)))=>(id,Some(0)),
-        _=>{
-            if let Some(update)=device_update {
-                let _=live.finish_gate_change(update,Err(crate::services::codex_question_skip::live::LiveRefusal::Unknown));
+    let (effective_id, revoked_read) = match persisted {
+        Ok((id, Some(0))) => (id, Some(0)),
+        _ => {
+            if let Some(update) = device_update {
+                let _ = live.finish_gate_change(
+                    update,
+                    Err(crate::services::codex_question_skip::live::LiveRefusal::Unknown),
+                );
             }
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -2718,7 +2724,10 @@ pub async fn read_file(
     // `session_source` 猜 cwd。非空时走已核验逐窗分支（窗口失效/归属不符由该
     // 分支受控 404/409，不回退默认路径）。参数完全缺席保持旧行为。
     if antigravity::target(&agent_type, &sid) {
-        if agent_type != "antigravity" || params.contains_key("instanceId") || params.contains_key("windowIdentity") {
+        if agent_type != "antigravity"
+            || params.contains_key("instanceId")
+            || params.contains_key("windowIdentity")
+        {
             return Err(StatusCode::CONFLICT);
         }
         return antigravity::preview(st, headers, roots, sid, expected_host_id, path).await;
@@ -5452,7 +5461,10 @@ pub async fn session_send(
     listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
     Json(mut req): Json<SessionSendReq>,
 ) -> Response {
-    if antigravity::target(req.agent_type.as_deref().unwrap_or_default(), &req.session_id) {
+    if antigravity::target(
+        req.agent_type.as_deref().unwrap_or_default(),
+        &req.session_id,
+    ) {
         return antigravity::denied();
     }
     // 直发/插队与后台 flush 共用「按原监听代登记」的退出凭据：停服先关门时
@@ -9153,7 +9165,8 @@ pub(crate) async fn session_attachment(
 ) -> Response {
     let raw = raw_query.as_deref().unwrap_or_default();
     if super::antigravity_control::uploads::targeted(raw, &headers) {
-        return super::antigravity_control::uploads::handle(st, rt, roots, headers, raw, body).await;
+        return super::antigravity_control::uploads::handle(st, rt, roots, headers, raw, body)
+            .await;
     }
     if antigravity::targeted(&params) {
         return antigravity::denied();
@@ -9573,7 +9586,8 @@ pub(crate) async fn session_attachment(
                 return Ok(None);
             }
             #[cfg(test)]
-            rt.upload_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            rt.upload_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             #[cfg(target_os = "macos")]
             if codex_staging {
                 let Some(home) = (write_state.home_source)() else {
@@ -13947,41 +13961,41 @@ pub async fn sessions_archived(
         let mut rows = (st2.archive_source)();
         let can_clear_all = !rows.iter().any(|row| row.agent_type == "antigravity");
         antigravity::retain_archived(&st2, &mut rows, &live.sessions);
-        let mut items: Vec<(chrono::DateTime<chrono::Utc>, ArchivedSessionDto)> =
-            rows
-                .into_iter()
-                .filter_map(|row| {
-                    if live_ids.contains(&(
-                        row.session_id.as_str(),
-                        row.dsh_instance_id.as_deref(),
-                        row.agent_type.as_str(),
-                    )) {
-                        return None;
-                    }
-                    let seen = chrono::DateTime::parse_from_rfc3339(&row.last_seen)
-                        .ok()?
-                        .with_timezone(&chrono::Utc);
-                    if seen < cutoff {
-                        return None;
-                    }
-                    Some((
-                        seen,
-                        ArchivedSessionDto {
-                            archive_version: (row.agent_type == "antigravity").then_some(row.updated_at),
-                            form: row.form,
-                            session_id: row.session_id,
-                            instance_id: row.dsh_instance_id,
-                            agent_type: row.agent_type,
-                            project_path: row.project_path,
-                            project_name: row.project_name,
-                            title: row.title,
-                            last_status: row.last_status,
-                            last_seen_at: row.last_seen,
-                            hidden_alive: false,
-                        },
-                    ))
-                })
-                .collect();
+        let mut items: Vec<(chrono::DateTime<chrono::Utc>, ArchivedSessionDto)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                if live_ids.contains(&(
+                    row.session_id.as_str(),
+                    row.dsh_instance_id.as_deref(),
+                    row.agent_type.as_str(),
+                )) {
+                    return None;
+                }
+                let seen = chrono::DateTime::parse_from_rfc3339(&row.last_seen)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                if seen < cutoff {
+                    return None;
+                }
+                Some((
+                    seen,
+                    ArchivedSessionDto {
+                        archive_version: (row.agent_type == "antigravity")
+                            .then_some(row.updated_at),
+                        form: row.form,
+                        session_id: row.session_id,
+                        instance_id: row.dsh_instance_id,
+                        agent_type: row.agent_type,
+                        project_path: row.project_path,
+                        project_name: row.project_name,
+                        title: row.title,
+                        last_status: row.last_status,
+                        last_seen_at: row.last_seen,
+                        hidden_alive: false,
+                    },
+                ))
+            })
+            .collect();
         // 软归档活会话合成条目（体验批二）：看板隐藏集合 ∩ 活快照——会话还活着，
         // 历史页把它列出来（hiddenAlive 标记，详情页动作=移回看板），不列则手机上
         // 找不到任何入口找回它。畸形 last_activity_at 按当前时间兜底（排序占位）
@@ -14169,7 +14183,10 @@ pub async fn sessions_archived_delete(
         return bad_request();
     }
     let target = if all && tools[0] == "all" {
-        if (st.archive_source)().iter().any(|row| row.agent_type == "antigravity") {
+        if (st.archive_source)()
+            .iter()
+            .any(|row| row.agent_type == "antigravity")
+        {
             return antigravity::denied();
         }
         None
@@ -19155,7 +19172,10 @@ pub async fn session_open(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionOpenReq>,
 ) -> Response {
-    if antigravity::target(req.agent_type.as_deref().unwrap_or_default(), &req.session_id) {
+    if antigravity::target(
+        req.agent_type.as_deref().unwrap_or_default(),
+        &req.session_id,
+    ) {
         return antigravity::denied();
     }
     // ① 参数校验（trim 判空——与 session-send 同口径）
@@ -21812,7 +21832,13 @@ pub async fn session_mode_switch(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionModeReq>,
 ) -> Response {
-    if antigravity::target(req.agent_type.as_ref().and_then(|s| s.as_deref()).unwrap_or_default(), &req.session_id) {
+    if antigravity::target(
+        req.agent_type
+            .as_ref()
+            .and_then(|s| s.as_deref())
+            .unwrap_or_default(),
+        &req.session_id,
+    ) {
         return antigravity::denied();
     }
     let sid = req.session_id.trim().to_string();
@@ -24955,7 +24981,10 @@ pub async fn session_create(
     } else {
         None
     };
-    let dir = agy_directory.as_ref().map(|value| value.path.clone()).unwrap_or(dir);
+    let dir = agy_directory
+        .as_ref()
+        .map(|value| value.path.clone())
+        .unwrap_or(dir);
     // ④ 黄字信号（探测性扫描不占单飞判定——先取数，后原子占位）
     let probe_st = st.clone();
     let probe_dir = dir.clone();

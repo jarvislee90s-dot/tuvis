@@ -300,7 +300,13 @@ mod tests {
     fn agy_p2_official_hook_event_name_writes_both_forms_without_clear_or_body() {
         let tmp = tempfile::tempdir().unwrap();
         for (root, form) in [("antigravity", "app"), ("antigravity-cli", "cli")] {
-            for event in ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"] {
+            for event in [
+                "SessionStart",
+                "PreInvocation",
+                "PostInvocation",
+                "PostToolUse",
+                "Stop",
+            ] {
                 let raw = serde_json::json!({
                     "hookEventName": event, "conversationId": "same", "rootConversationId": "same",
                     "transcriptPath": format!("/test/.gemini/{root}/brain/same/.system_generated/logs/transcript.jsonl"),
@@ -309,11 +315,14 @@ mod tests {
                 }).to_string();
                 assert!(hook_listener::parse_statusline_stdin(&raw).is_none());
                 run(&raw, tmp.path());
-                let body = std::fs::read_to_string(tmp.path().join(format!("ag-{form}-same.json"))).unwrap();
+                let body = std::fs::read_to_string(tmp.path().join(format!("ag-{form}-same.json")))
+                    .unwrap();
                 assert!(!body.contains("PRIVATE"));
                 let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed["event"], event);
-                if event == "Stop" { assert_eq!(parsed["terminationReason"], "ERROR"); }
+                if event == "Stop" {
+                    assert_eq!(parsed["terminationReason"], "ERROR");
+                }
             }
         }
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);

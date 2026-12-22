@@ -248,7 +248,11 @@ pub fn list_resources(home: &Path, project: Option<&Path>) -> Result<Antigravity
     if let Ok(conn) = crate::database::connection::DB.lock() {
         if let Ok(deployments) = crate::database::dao::antigravity::list_deployments_conn(&conn) {
             for src in &mut sources {
-                if src.kind != "skill" || !src.origin.contains("shared") && !src.origin.contains("cliOnly") && !src.origin.contains("cli") {
+                if src.kind != "skill"
+                    || !src.origin.contains("shared")
+                        && !src.origin.contains("cliOnly")
+                        && !src.origin.contains("cli")
+                {
                     continue;
                 }
                 let target_path = src

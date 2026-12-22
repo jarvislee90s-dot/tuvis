@@ -550,7 +550,11 @@ fn slot_key(path: &Path) -> Option<(u32, u64)> {
     if !matches!(ext, "json" | "lock" | "blocked") {
         return None;
     }
-    let (pid, born) = path.file_stem()?.to_str()?.strip_prefix("ag-view-")?.split_once('-')?;
+    let (pid, born) = path
+        .file_stem()?
+        .to_str()?
+        .strip_prefix("ag-view-")?
+        .split_once('-')?;
     let key = (pid.parse().ok()?, born.parse().ok()?);
     let name = crate::monitor::hook_listener::view::view_slot(key.0, key.1)?;
     (path.with_extension("json").file_name()? == std::ffi::OsStr::new(&name)).then_some(key)
@@ -578,12 +582,12 @@ fn slot_owner(pid: u32) -> SlotOwner {
     }
     #[cfg(windows)]
     {
+        use crate::monitor::hook_listener::view::{process_birth, try_pin_process};
+        use std::os::windows::io::AsRawHandle;
         use windows::Win32::{
             Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-            System::Threading::{WaitForSingleObject},
+            System::Threading::WaitForSingleObject,
         };
-        use crate::monitor::hook_listener::view::{try_pin_process, process_birth};
-        use std::os::windows::io::AsRawHandle;
         match try_pin_process(pid) {
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return SlotOwner::Exited,
             Ok(handle) => {
@@ -615,8 +619,15 @@ fn cleanup_old_events_with(
                   + Send
                   + Sync),
 ) -> CleanupReport {
-    cleanup_with_owner(dir, since, after_enumeration, after_candidate_stat,
-        after_quarantine_move, identity_of, slot_owner)
+    cleanup_with_owner(
+        dir,
+        since,
+        after_enumeration,
+        after_candidate_stat,
+        after_quarantine_move,
+        identity_of,
+        slot_owner,
+    )
 }
 
 fn cleanup_with_owner(
@@ -669,14 +680,17 @@ fn cleanup_with_owner(
                     _ => continue,
                 }
                 let lock_path = path.with_extension("lock");
-                let Ok(lock) = crate::monitor::hook_listener::view::open_regular(&lock_path, true) else {
+                let Ok(lock) = crate::monitor::hook_listener::view::open_regular(&lock_path, true)
+                else {
                     continue;
                 };
                 if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
                     continue;
                 }
                 let id = lock.metadata().ok().and_then(|m| identity_of(&lock, &m));
-                if id.is_none() || event_file_stamp(&lock_path, identity_of).and_then(|s| s.identity) != id {
+                if id.is_none()
+                    || event_file_stamp(&lock_path, identity_of).and_then(|s| s.identity) != id
+                {
                     continue;
                 }
                 guard = Some(lock);
@@ -685,10 +699,11 @@ fn cleanup_with_owner(
                 continue;
             }
         }
-        let stale = slot.is_some() || initial
-            .modified
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > Duration::from_secs(300));
+        let stale = slot.is_some()
+            || initial
+                .modified
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > Duration::from_secs(300));
         let Some(initial_identity) = initial.identity else {
             if stale {
                 report.uncertain = true;
@@ -716,11 +731,12 @@ fn cleanup_with_owner(
         after_quarantine_move(path, &quarantine);
 
         let moved_stamp = event_file_stamp(&quarantine, identity_of);
-        let still_stale = slot.is_some() || moved_stamp
-            .as_ref()
-            .and_then(|stamp| stamp.modified)
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age > Duration::from_secs(300));
+        let still_stale = slot.is_some()
+            || moved_stamp
+                .as_ref()
+                .and_then(|stamp| stamp.modified)
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age > Duration::from_secs(300));
         let unchanged_stale_object = moved_stamp.as_ref().is_some_and(|stamp| {
             stamp.identity == Some(initial_identity)
                 && stamp.len == initial.len
@@ -1139,7 +1155,15 @@ mod tests {
     }
 
     fn clean_slots(dir: &Path, owner: impl Fn(u32) -> SlotOwner) {
-        cleanup_with_owner(dir, SystemTime::now(), || {}, |_| {}, |_, _| {}, &identity_from_file, owner);
+        cleanup_with_owner(
+            dir,
+            SystemTime::now(),
+            || {},
+            |_| {},
+            |_, _| {},
+            &identity_from_file,
+            owner,
+        );
     }
 
     #[test]
@@ -1178,8 +1202,12 @@ mod tests {
     }
 
     fn age_slot(path: &Path) {
-        std::fs::File::options().write(true).open(path).unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
     }
 
     #[test]
@@ -1187,7 +1215,8 @@ mod tests {
         use crate::monitor::hook_listener::{parse_statusline_stdin, view};
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let sl = parse_statusline_stdin(r#"{"conversation_id":"root","agent_state":"idle"}"#).unwrap();
+        let sl =
+            parse_statusline_stdin(r#"{"conversation_id":"root","agent_state":"idle"}"#).unwrap();
         for (pid, frame) in [(17, Some(&sl)), (18, None)] {
             view::publish(dir, pid, 20, 33, frame, 1).unwrap();
             let path = dir.join(view::view_slot(pid, 20).unwrap());

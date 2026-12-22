@@ -298,9 +298,7 @@ pub fn copy_package(source: &Path, target: &Path) -> Result<(), String> {
         let a = digest_package(source)?;
         let b = digest_package(target)?;
         if a != b {
-            return Err(
-                "ANTIGRAVITY_COPY_DIGEST_MISMATCH: digest mismatch after copy".to_string(),
-            );
+            return Err("ANTIGRAVITY_COPY_DIGEST_MISMATCH: digest mismatch after copy".to_string());
         }
         Ok(())
     })();

@@ -148,33 +148,38 @@ fn toggle_preset_for_tool<R: Runtime>(app: &AppHandle<R>, preset_id: &str, tool_
         )
     } else {
         match action {
-        "restore" => crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
-            let result = crate::services::preset::restore_tool(tool_id)?;
-            if !result.conflicts.is_empty() {
-                log::warn!(
-                    "托盘预设恢复存在冲突/未完成项: {preset_id} @ {tool_id}: {:?}",
-                    result.conflicts
-                );
-                return Err(format!("restore incomplete: {}", result.conflicts.join("; ")));
+            "restore" => {
+                crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
+                    let result = crate::services::preset::restore_tool(tool_id)?;
+                    if !result.conflicts.is_empty() {
+                        log::warn!(
+                            "托盘预设恢复存在冲突/未完成项: {preset_id} @ {tool_id}: {:?}",
+                            result.conflicts
+                        );
+                        return Err(format!(
+                            "restore incomplete: {}",
+                            result.conflicts.join("; ")
+                        ));
+                    }
+                    Ok(())
+                })
             }
-            Ok(())
-        }),
-        _ => crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
-            let result = crate::services::preset::apply_preset(preset_id, tool_id)?;
-            if !result.failures.is_empty() || !result.conflicts.is_empty() {
-                log::warn!(
+            _ => crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
+                let result = crate::services::preset::apply_preset(preset_id, tool_id)?;
+                if !result.failures.is_empty() || !result.conflicts.is_empty() {
+                    log::warn!(
                     "托盘预设应用未完全成功: {preset_id} @ {tool_id}: failures={:?} conflicts={:?}",
                     result.failures,
                     result.conflicts
                 );
-                return Err(format!(
-                    "apply incomplete: failures={} conflicts={}",
-                    result.failures.join("; "),
-                    result.conflicts.join("; ")
-                ));
-            }
-            Ok(())
-        }),
+                    return Err(format!(
+                        "apply incomplete: failures={} conflicts={}",
+                        result.failures.join("; "),
+                        result.conflicts.join("; ")
+                    ));
+                }
+                Ok(())
+            }),
         }
     };
     match outcome {

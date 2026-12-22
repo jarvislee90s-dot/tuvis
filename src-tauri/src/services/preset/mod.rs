@@ -25,7 +25,8 @@ pub struct ApplyResult {
     /// 已提交但清理残留的告警（不表示操作失败）
     pub cleanup_warnings: Vec<String>,
     /// 结构化清理告警明细（含资源 ID、操作类型、残余位置、原因与业务提交状态）
-    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
+    pub cleanup_warning_details:
+        Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 /// 统一的 兔维斯 资源启停分派（DRY，缺口表 #28 / Minor#7）：apply_preset 与
@@ -72,8 +73,15 @@ pub(crate) fn toggle_skill_on(
     let relative = extensions
         .iter()
         .find(|e| e.id == ext_id && e.kind == "skill")
-        .and_then(|e| e.source_path.replace('\\', "/").strip_prefix(&prefix).map(str::to_owned));
-    let name = relative.as_deref().unwrap_or_else(|| ext_id.strip_prefix("skill-").unwrap_or(ext_id));
+        .and_then(|e| {
+            e.source_path
+                .replace('\\', "/")
+                .strip_prefix(&prefix)
+                .map(str::to_owned)
+        });
+    let name = relative
+        .as_deref()
+        .unwrap_or_else(|| ext_id.strip_prefix("skill-").unwrap_or(ext_id));
     if on {
         services::skill::enable_skill_for_tool_on(home, conn, name, tool_id)
     } else {
@@ -303,7 +311,8 @@ pub struct RestoreResult {
     pub cleanup_warnings: Vec<String>,
     /// 结构化清理告警明细
     #[serde(default)]
-    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
+    pub cleanup_warning_details:
+        Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
@@ -431,11 +440,7 @@ pub fn restore_tool_with_revision(
                 sp_norm
                     .strip_prefix(&repo_skills_prefix)
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        e.id.strip_prefix("skill-")
-                            .unwrap_or(&e.id)
-                            .to_string()
-                    })
+                    .unwrap_or_else(|| e.id.strip_prefix("skill-").unwrap_or(&e.id).to_string())
             })
             .or_else(|| a.extension_id.strip_prefix("skill-").map(|s| s.to_string()));
         if let Some(name) = skill_name_opt {

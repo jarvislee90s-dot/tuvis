@@ -233,9 +233,7 @@ fn windows_fs_identity(path: &Path) -> Option<String> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return None;
     }
-    if info.dwVolumeSerialNumber == 0
-        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
-    {
+    if info.dwVolumeSerialNumber == 0 || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
         return None;
     }
     let file_id = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
@@ -330,8 +328,7 @@ fn verify_staging_identity_before_place(
         .filter(|id| identity_format_valid(id))
         .ok_or_else(|| {
             DeployError::Conflict(
-                "staging plan identity missing or unsupported before placement; preserving"
-                    .into(),
+                "staging plan identity missing or unsupported before placement; preserving".into(),
             )
         })?;
     let recorded = dao::get_operation_identity_conn(conn, extension_id)
@@ -344,8 +341,7 @@ fn verify_staging_identity_before_place(
     let actual = fs_identity(staging).filter(|id| identity_format_valid(id));
     if actual.as_deref() != Some(plan_id) {
         return Err(DeployError::Conflict(
-            "staging directory identity mismatch or unreadable before placement; preserving"
-                .into(),
+            "staging directory identity mismatch or unreadable before placement; preserving".into(),
         ));
     }
     Ok(plan_id.to_string())
@@ -451,7 +447,10 @@ fn op_id_for(extension_id: &str, revision: i64) -> String {
         .unwrap_or(0);
     super::fs_token(
         "agop",
-        &format!("{extension_id}:{revision}:{seq}:{nanos}:{}", std::process::id()),
+        &format!(
+            "{extension_id}:{revision}:{seq}:{nanos}:{}",
+            std::process::id()
+        ),
     )
 }
 
@@ -472,18 +471,15 @@ fn read_plain_digest(path: &Path) -> Result<Option<String>, DeployError> {
                     "target is link or non-directory; preserving state".into(),
                 ));
             }
-            package::digest_package(path)
-                .map(Some)
-                .map_err(|_| DeployError::Conflict("target digest unreadable; preserving state".into()))
+            package::digest_package(path).map(Some).map_err(|_| {
+                DeployError::Conflict("target digest unreadable; preserving state".into())
+            })
         }
     }
 }
 
 fn read_target_status(path: &Path) -> Result<Option<String>, DeployError> {
-    if path_has_symlink_parent(
-        path.parent().unwrap_or_else(|| Path::new("/")),
-        path,
-    ) {
+    if path_has_symlink_parent(path.parent().unwrap_or_else(|| Path::new("/")), path) {
         return Err(DeployError::Conflict(
             "target path contains link; preserving state".into(),
         ));
@@ -511,7 +507,11 @@ fn verify_and_remove_quarantine(
             .map_err(|e| DeployError::Invalid(format!("quarantine log delete failed: {e}")))?;
         return Ok(());
     }
-    verify_valid_identity(trash, Some(expected_identity), "residue quarantine post-move")?;
+    verify_valid_identity(
+        trash,
+        Some(expected_identity),
+        "residue quarantine post-move",
+    )?;
     match read_plain_digest(trash)? {
         Some(actual) if actual == expected_digest => {}
         Some(_) => {
@@ -666,11 +666,7 @@ fn save_operation(
     .map_err(|e| DeployError::Invalid(format!("save operation log failed: {e}")))
 }
 
-fn set_phase_conn(
-    conn: &Connection,
-    extension_id: &str,
-    phase: &str,
-) -> Result<(), DeployError> {
+fn set_phase_conn(conn: &Connection, extension_id: &str, phase: &str) -> Result<(), DeployError> {
     let Some(mut op) = dao::get_operation_conn(conn, extension_id)
         .map_err(|e| DeployError::Invalid(format!("read operation log failed: {e}")))?
     else {
@@ -788,7 +784,6 @@ pub fn deploy_skill(
     }
     deploy_skill_engine(home, conn, extension_id, name, scope, source)
 }
-
 
 fn quarantine_partial_staging(home: &Path, op_id: &str, staging: &Path) -> bool {
     if !managed_work_path(home, staging) {
@@ -952,7 +947,11 @@ fn deploy_skill_engine_inner(
     }
     let actual = read_target_status(&target)?;
     let existing_identity = if existing.is_some() && actual.is_some() {
-        Some(verify_persisted_target_identity(conn, extension_id, &target)?)
+        Some(verify_persisted_target_identity(
+            conn,
+            extension_id,
+            &target,
+        )?)
     } else {
         None
     };
@@ -1125,14 +1124,16 @@ fn deploy_skill_engine_inner(
         let rec_res = recover_ops(home, conn);
         return Err(match rec_res {
             Ok(_) => DeployError::Conflict(format!("{e}; uncommitted state recovered")),
-            Err(rec_err) => DeployError::Conflict(format!(
-                "{e}; scene & backup preserved ({rec_err})"
-            )),
+            Err(rec_err) => {
+                DeployError::Conflict(format!("{e}; scene & backup preserved ({rec_err})"))
+            }
         });
     }
     std::fs::rename(&staging, &target)
         .map_err(|e| DeployError::Conflict(format!("place new package failed: {e}")))?;
-    if let Err(e) = verify_target_identity(conn, extension_id, &target, plan.new_identity.as_deref()) {
+    if let Err(e) =
+        verify_target_identity(conn, extension_id, &target, plan.new_identity.as_deref())
+    {
         let _ = recover_ops(home, conn);
         return Err(e);
     }
@@ -1166,8 +1167,13 @@ fn deploy_skill_engine_inner(
         match cleanup_committed_plan_detailed(home, conn, &plan) {
             Ok(()) => (None, None),
             Err((residue_path, e)) => {
-                let (msg, detail) =
-                    build_cleanup_warning(extension_id, "deploy", &residue_path, &e.to_string(), true);
+                let (msg, detail) = build_cleanup_warning(
+                    extension_id,
+                    "deploy",
+                    &residue_path,
+                    &e.to_string(),
+                    true,
+                );
                 (Some(msg), Some(detail))
             }
         };
@@ -1245,7 +1251,9 @@ fn migrate_skill_engine_inner(
     // 平台正式写入门由上层 execute_action / 预设入口校验；本引擎供隔离验证。
     let new_target = target_for(home, new_scope, name)?;
     if path_has_symlink_parent(home, &new_target) {
-        return Err(DeployError::Conflict("new target path contains link".into()));
+        return Err(DeployError::Conflict(
+            "new target path contains link".into(),
+        ));
     }
     let source_digest = package::validate_source(source).map_err(DeployError::Invalid)?;
     if let Some(expected) = expected_digest {
@@ -1414,7 +1422,13 @@ fn migrate_skill_engine_inner(
         serde_json::to_string(&plan).map_err(|e| DeployError::Invalid(e.to_string()))?;
     dao::set_operation_identity_conn(conn, extension_id, &staging_identity)
         .map_err(|e| DeployError::Invalid(format!("staging identity persist failed: {e}")))?;
-    save_operation(conn, &op_id, extension_id, "migrate_prepared", &prepared_plan_json)?;
+    save_operation(
+        conn,
+        &op_id,
+        extension_id,
+        "migrate_prepared",
+        &prepared_plan_json,
+    )?;
 
     if fs_identity(&old_target).as_deref() != Some(old_identity.as_str()) {
         return Err(DeployError::Conflict(
@@ -1462,9 +1476,9 @@ fn migrate_skill_engine_inner(
         let rec_res = recover_ops(home, conn);
         return Err(match rec_res {
             Ok(_) => DeployError::Conflict(format!("{e}; uncommitted state recovered")),
-            Err(rec_err) => DeployError::Conflict(format!(
-                "{e}; scene & backup preserved ({rec_err})"
-            )),
+            Err(rec_err) => {
+                DeployError::Conflict(format!("{e}; scene & backup preserved ({rec_err})"))
+            }
         });
     }
     if let Err(e) = std::fs::rename(&staging, &new_target) {
@@ -1473,7 +1487,12 @@ fn migrate_skill_engine_inner(
             "place new package failed: {e}"
         )));
     }
-    if let Err(e) = verify_target_identity(conn, extension_id, &new_target, plan.new_identity.as_deref()) {
+    if let Err(e) = verify_target_identity(
+        conn,
+        extension_id,
+        &new_target,
+        plan.new_identity.as_deref(),
+    ) {
         let _ = recover_ops(home, conn);
         return Err(e);
     }
@@ -1498,7 +1517,8 @@ fn migrate_skill_engine_inner(
         deployed_digest: source_digest.clone(),
         revision,
     };
-    if let Err(e) = commit_deployment_tx(conn, &new_rec, "committed", plan.new_identity.as_deref()) {
+    if let Err(e) = commit_deployment_tx(conn, &new_rec, "committed", plan.new_identity.as_deref())
+    {
         let _ = recover_ops(home, conn);
         return Err(e);
     }
@@ -1547,7 +1567,12 @@ fn cleanup_committed_plan_detailed(
         Some(plan.new_digest.as_str()),
         plan.new_identity.as_deref(),
     )
-    .map_err(|e| (resolve_residue_path_for_error(conn, &plan.extension_id, &staging), e))?;
+    .map_err(|e| {
+        (
+            resolve_residue_path_for_error(conn, &plan.extension_id, &staging),
+            e,
+        )
+    })?;
     if plan.backup_may_exist() {
         cleanup_verified_residue(
             home,
@@ -1557,10 +1582,19 @@ fn cleanup_committed_plan_detailed(
             plan.old_digest.as_deref(),
             plan.old_identity.as_deref(),
         )
-        .map_err(|e| (resolve_residue_path_for_error(conn, &plan.extension_id, &backup), e))?;
+        .map_err(|e| {
+            (
+                resolve_residue_path_for_error(conn, &plan.extension_id, &backup),
+                e,
+            )
+        })?;
     }
-    dao::delete_operation_tx(conn, &plan.extension_id)
-        .map_err(|e| (backup.clone(), DeployError::Invalid(format!("delete op log failed: {e}"))))?;
+    dao::delete_operation_tx(conn, &plan.extension_id).map_err(|e| {
+        (
+            backup.clone(),
+            DeployError::Invalid(format!("delete op log failed: {e}")),
+        )
+    })?;
     let _ = dao::delete_operation_identity_conn(conn, &plan.extension_id);
     Ok(())
 }
@@ -1596,7 +1630,9 @@ fn recover_migration_uncommitted(
     let backup = PathBuf::from(&plan.backup);
     let staging = PathBuf::from(&plan.staging);
     if plan.old_digest.is_none() {
-        return Err(DeployError::Invalid("migration log missing old digest".into()));
+        return Err(DeployError::Invalid(
+            "migration log missing old digest".into(),
+        ));
     }
     if !target_is_in_home(home, &old_target)
         || !target_lexically_in_home(home, &new_target)
@@ -1651,7 +1687,12 @@ fn recover_migration_uncommitted(
             ));
         }
         // 新目标是本次已放置的新包：必须核对计划、操作与磁盘三方身份一致，防外部占位或分裂状态。
-        verify_target_identity(conn, &plan.extension_id, &new_target, plan.new_identity.as_deref())?;
+        verify_target_identity(
+            conn,
+            &plan.extension_id,
+            &new_target,
+            plan.new_identity.as_deref(),
+        )?;
         if let Some(parent) = staging.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| DeployError::Invalid(format!("staging mkdir failed: {e}")))?;
@@ -1809,9 +1850,7 @@ fn recover_deploy_uncommitted(
     } else {
         target_lexically_in_home(home, &target)
     };
-    if !target_in_home_ok
-        || !managed_work_path(home, &staging)
-        || !managed_work_path(home, &backup)
+    if !target_in_home_ok || !managed_work_path(home, &staging) || !managed_work_path(home, &backup)
     {
         return Err(DeployError::Conflict(
             "deployment log paths unsafe; preserving".into(),
@@ -1851,13 +1890,22 @@ fn recover_deploy_uncommitted(
                         "backup missing or modified; preserving new target".into(),
                     ));
                 }
-                verify_valid_identity(&backup, plan.old_identity.as_deref(), "deploy recovery backup")?;
+                verify_valid_identity(
+                    &backup,
+                    plan.old_identity.as_deref(),
+                    "deploy recovery backup",
+                )?;
                 if staging_present {
                     return Err(DeployError::Conflict(
                         "staging slot occupied; preserving".into(),
                     ));
                 }
-                verify_target_identity(conn, &plan.extension_id, &target, plan.new_identity.as_deref())?;
+                verify_target_identity(
+                    conn,
+                    &plan.extension_id,
+                    &target,
+                    plan.new_identity.as_deref(),
+                )?;
                 if let Some(parent) = staging.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1865,7 +1913,12 @@ fn recover_deploy_uncommitted(
                     .map_err(|e| DeployError::Conflict(format!("stash new target failed: {e}")))?;
             } else {
                 // 本次已放置的新目标，先移回 staging，再交给收尾阶段。
-                verify_target_identity(conn, &plan.extension_id, &target, plan.new_identity.as_deref())?;
+                verify_target_identity(
+                    conn,
+                    &plan.extension_id,
+                    &target,
+                    plan.new_identity.as_deref(),
+                )?;
                 if let Some(parent) = staging.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1907,7 +1960,11 @@ fn recover_deploy_closing(
             .ok_or_else(|| DeployError::Invalid("deployment log missing old digest".into()))?;
         match read_plain_digest(&target)? {
             Some(d) if d == old_digest => {
-                verify_valid_identity(&target, plan.old_identity.as_deref(), "deploy closing target")?;
+                verify_valid_identity(
+                    &target,
+                    plan.old_identity.as_deref(),
+                    "deploy closing target",
+                )?;
                 if path_present_strict(&backup)? {
                     return Err(DeployError::Conflict(
                         "target and backup both present during deploy closing; ownership conflict preserved"
@@ -1935,8 +1992,9 @@ fn recover_deploy_closing(
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                std::fs::rename(&backup, &target)
-                    .map_err(|e| DeployError::Conflict(format!("restore old target failed: {e}")))?;
+                std::fs::rename(&backup, &target).map_err(|e| {
+                    DeployError::Conflict(format!("restore old target failed: {e}"))
+                })?;
                 verify_valid_identity(
                     &target,
                     Some(id.as_str()),
@@ -2009,11 +2067,10 @@ fn recover_deploy_plan(
     if !committed && op.phase == "preparing_stage" {
         // 仅完成日志与可能的暂存复制，尚未移动任何旧目标：可安全清理/隔离暂存后结束。
         if plan.is_migrate() {
-            let old_target = PathBuf::from(
-                plan.old_target
-                    .as_deref()
-                    .ok_or_else(|| DeployError::Invalid("migration log missing old target".into()))?,
-            );
+            let old_target =
+                PathBuf::from(plan.old_target.as_deref().ok_or_else(|| {
+                    DeployError::Invalid("migration log missing old target".into())
+                })?);
             if !target_is_in_home(home, &old_target)
                 || !target_lexically_in_home(home, Path::new(&plan.target))
             {
@@ -2027,7 +2084,11 @@ fn recover_deploy_plan(
                     "preparing stage old target changed; log preserved".into(),
                 ));
             }
-            verify_valid_identity(&old_target, plan.old_identity.as_deref(), "preparing stage old target")?;
+            verify_valid_identity(
+                &old_target,
+                plan.old_identity.as_deref(),
+                "preparing stage old target",
+            )?;
         } else if plan.old_digest.is_some() {
             // 仅更新既有部署时目标应为旧版本；首次部署/原目标缺失不读取外部可能占用的新目标。
             let target = PathBuf::from(&plan.target);
@@ -2042,7 +2103,11 @@ fn recover_deploy_plan(
                     "preparing stage target changed externally; log preserved".into(),
                 ));
             }
-            verify_valid_identity(&target, plan.old_identity.as_deref(), "preparing stage target")?;
+            verify_valid_identity(
+                &target,
+                plan.old_identity.as_deref(),
+                "preparing stage target",
+            )?;
         }
         let staging = PathBuf::from(&plan.staging);
         if cleanup_verified_residue(
@@ -2140,7 +2205,11 @@ fn recover_undeploy_plan(
                 "undeploy target re-occupied externally; preserving backup".into(),
             ));
         }
-        let id = verify_valid_identity(&target, up.target_identity.as_deref(), "undeploy recovery target")?;
+        let id = verify_valid_identity(
+            &target,
+            up.target_identity.as_deref(),
+            "undeploy recovery target",
+        )?;
         if path_present_strict(&backup)? {
             return Err(DeployError::Conflict(
                 "undeploy target and backup both present; ownership conflict preserved".into(),
@@ -2154,7 +2223,11 @@ fn recover_undeploy_plan(
                 "undeploy backup missing or modified; preserving log".into(),
             ));
         }
-        let id = verify_valid_identity(&backup, up.target_identity.as_deref(), "undeploy recovery backup")?;
+        let id = verify_valid_identity(
+            &backup,
+            up.target_identity.as_deref(),
+            "undeploy recovery backup",
+        )?;
         if path_present_strict(&target)? {
             return Err(DeployError::Conflict(
                 "undeploy target slot re-occupied; preserving".into(),
@@ -2165,7 +2238,11 @@ fn recover_undeploy_plan(
         }
         std::fs::rename(&backup, &target)
             .map_err(|e| DeployError::Conflict(format!("undeploy restore failed: {e}")))?;
-        verify_valid_identity(&target, Some(id.as_str()), "undeploy recovery restored target")?;
+        verify_valid_identity(
+            &target,
+            Some(id.as_str()),
+            "undeploy recovery restored target",
+        )?;
         if read_plain_digest(&target)?.as_deref() != Some(up.expected_digest.as_str()) {
             return Err(DeployError::Conflict(
                 "undeploy restored digest mismatch; preserving log".into(),
@@ -2258,7 +2335,9 @@ pub fn undeploy_skill(
     conn: &Connection,
     extension_id: &str,
 ) -> Result<(), DeployError> {
-    undeploy_skill_impl(home, conn, extension_id, false, false, None).map(|(w, _)| w).map(|_| ())
+    undeploy_skill_impl(home, conn, extension_id, false, false, None)
+        .map(|(w, _)| w)
+        .map(|_| ())
 }
 
 pub fn undeploy_skill_with_warning(
@@ -2326,7 +2405,15 @@ pub fn undeploy_skill_with_identity(
     extension_id: &str,
     expected_identity: &str,
 ) -> Result<(), DeployError> {
-    undeploy_skill_impl(home, conn, extension_id, false, false, Some(expected_identity)).map(|_| ())
+    undeploy_skill_impl(
+        home,
+        conn,
+        extension_id,
+        false,
+        false,
+        Some(expected_identity),
+    )
+    .map(|_| ())
 }
 
 pub fn undeploy_skill_with_identity_and_warning(
@@ -2335,8 +2422,15 @@ pub fn undeploy_skill_with_identity_and_warning(
     extension_id: &str,
     expected_identity: &str,
 ) -> Result<Option<String>, DeployError> {
-    undeploy_skill_impl(home, conn, extension_id, false, false, Some(expected_identity))
-        .map(|(w, _)| w)
+    undeploy_skill_impl(
+        home,
+        conn,
+        extension_id,
+        false,
+        false,
+        Some(expected_identity),
+    )
+    .map(|(w, _)| w)
 }
 
 fn undeploy_skill_impl(
@@ -2453,7 +2547,9 @@ fn undeploy_skill_impl(
         ));
     }
     let op_id = undeploy_op_id(extension_id, rec.revision);
-    let backup = work_root(home).join("backup").join(format!("{op_id}-undeploy"));
+    let backup = work_root(home)
+        .join("backup")
+        .join(format!("{op_id}-undeploy"));
     if !managed_work_path(home, &backup) {
         return Err(DeployError::Conflict(
             "undeploy managed work path unsafe; preserving".into(),
@@ -2564,13 +2660,8 @@ pub(crate) fn undeploy_skill_with_warning_detail(
 ) -> Result<(Option<String>, Option<CleanupWarning>), DeployError> {
     let warn = undeploy_skill_with_warning(home, conn, extension_id)?;
     let detail = warn.as_deref().map(|w| {
-        let mut d = cleanup_warning_from_legacy_text(
-            extension_id,
-            "disable",
-            Path::new(""),
-            w,
-            true,
-        );
+        let mut d =
+            cleanup_warning_from_legacy_text(extension_id, "disable", Path::new(""), w, true);
         if let Some(start) = w.find("残余位置：") {
             let after = &w[start + "残余位置：".len()..];
             if let Some(end) = after.find('）') {
@@ -2761,7 +2852,11 @@ mod tests {
             kind: "migrate".into(),
             extension_id: "skill-pkg-a".into(),
             scope: "cliOnly".into(),
-            target: Scope::CliOnly.dir(&home).join("pkg-a").to_string_lossy().to_string(),
+            target: Scope::CliOnly
+                .dir(&home)
+                .join("pkg-a")
+                .to_string_lossy()
+                .to_string(),
             staging: staging.to_string_lossy().to_string(),
             backup: backup.to_string_lossy().to_string(),
             target_existed: false,
@@ -2869,19 +2964,12 @@ mod tests {
         let old_digest = package::digest_package(&target).unwrap();
         let new_digest = package::digest_package(&src2).unwrap();
         // 手工构造 swap 后未提交：字面只替换磁盘内容，DB 仍是旧部署记录/A2 新日志
-        let old_rec = dao::get_deployment_conn(&conn, "skill-a")
-            .unwrap()
-            .unwrap();
+        let old_rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let backup = work_root(&home).join("backup/op");
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::rename(&target, &backup).unwrap();
         package::copy_package(&src2, &target).unwrap();
-        dao::set_operation_identity_conn(
-            &conn,
-            "skill-a",
-            &fs_identity(&target).unwrap(),
-        )
-        .unwrap();
+        dao::set_operation_identity_conn(&conn, "skill-a", &fs_identity(&target).unwrap()).unwrap();
         let plan = RecoveryPlan {
             kind: "deploy".into(),
             extension_id: "skill-a".into(),
@@ -2971,9 +3059,7 @@ mod tests {
         assert!(matches!(err, DeployError::Conflict(_)));
         assert_eq!(package::digest_package(&target).unwrap(), external_digest);
         assert!(backup.exists());
-        assert!(dao::get_operation_conn(&conn, "skill-a")
-            .unwrap()
-            .is_some());
+        assert!(dao::get_operation_conn(&conn, "skill-a").unwrap().is_some());
     }
 
     /// R1：目标摘要读取失败 → 零破坏性清理。
@@ -3026,9 +3112,7 @@ mod tests {
             "external"
         );
         assert!(backup.exists());
-        assert!(dao::get_operation_conn(&conn, "skill-a")
-            .unwrap()
-            .is_some());
+        assert!(dao::get_operation_conn(&conn, "skill-a").unwrap().is_some());
     }
 
     /// R1：撤销提交后、清理前退出 → 不复活已撤销技能，只清理备份。
@@ -3040,9 +3124,7 @@ mod tests {
         let src = make_src(t.path(), "A1");
         deploy_skill_engine(&home, &conn, "skill-a", "pkg-a", Scope::Shared, &src).unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-a");
-        let rec = dao::get_deployment_conn(&conn, "skill-a")
-            .unwrap()
-            .unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let backup = work_root(&home).join("backup/und-x");
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::rename(&target, &backup).unwrap();
@@ -3089,9 +3171,7 @@ mod tests {
         let src = make_src(t.path(), "A1");
         deploy_skill_engine(&home, &conn, "skill-a", "pkg-a", Scope::Shared, &src).unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-a");
-        let rec = dao::get_deployment_conn(&conn, "skill-a")
-            .unwrap()
-            .unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let parent = work_root(&home).join("backup");
         let backup = parent.join("und-partial");
         std::fs::create_dir_all(&parent).unwrap();
@@ -3141,9 +3221,7 @@ mod tests {
         let src = make_src(t.path(), "A1");
         deploy_skill_engine(&home, &conn, "skill-a", "pkg-a", Scope::Shared, &src).unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-a");
-        let rec = dao::get_deployment_conn(&conn, "skill-a")
-            .unwrap()
-            .unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let backup = work_root(&home).join("backup/op-idem");
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::rename(&target, &backup).unwrap();
@@ -3289,16 +3367,13 @@ mod tests {
                 std::fs::write(&hook_src, "A3").unwrap();
             }));
         });
-        let err = deploy_skill_engine(
-            &home,
-            &conn,
-            "skill-a",
-            "pkg-a",
-            Scope::Shared,
-            &src_new,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("source changed after digest precheck"), "{err}");
+        let err = deploy_skill_engine(&home, &conn, "skill-a", "pkg-a", Scope::Shared, &src_new)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("source changed after digest precheck"),
+            "{err}"
+        );
         assert_eq!(
             package::digest_package(&target).unwrap(),
             old_digest,
@@ -3418,7 +3493,9 @@ mod tests {
         assert!(target.is_dir(), "外部同摘要目标保留");
         assert!(!staging.exists());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         recover_ops(&home, &conn).unwrap();
         assert!(target.is_dir());
     }
@@ -3696,7 +3773,10 @@ mod tests {
             },
         );
         recover_ops(&home, &conn).unwrap();
-        assert_eq!(std::fs::read(&new_target).unwrap(), b"external-in-preparing");
+        assert_eq!(
+            std::fs::read(&new_target).unwrap(),
+            b"external-in-preparing"
+        );
         assert_eq!(package::digest_package(&old_target).unwrap(), old_digest);
         assert!(!staging.exists());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
@@ -3757,7 +3837,10 @@ mod tests {
         recover_ops(&home, &conn).unwrap();
         assert!(old_target.is_dir());
         assert_eq!(package::digest_package(&old_target).unwrap(), old_digest);
-        assert!(std::fs::symlink_metadata(&new_target).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&new_target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert!(outside.is_dir());
     }
 
@@ -3859,7 +3942,10 @@ mod tests {
         );
         recover_ops(&home, &conn).unwrap();
         assert!(!backup.exists());
-        assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert!(outside.is_dir());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
     }
@@ -3880,9 +3966,14 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         symlink(&outside, root.join("backup")).unwrap();
         let err = undeploy_skill(&home, &conn, "skill-a").unwrap_err();
-        assert!(err.to_string().contains("managed work path unsafe"), "{err}");
+        assert!(
+            err.to_string().contains("managed work path unsafe"),
+            "{err}"
+        );
         assert!(target.is_dir(), "原目标不得移动");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
@@ -3938,7 +4029,10 @@ mod tests {
         assert!(target.is_dir(), "外部同摘要目标不得被移走或删除");
         assert_eq!(package::digest_package(&target).unwrap(), new_digest);
         assert!(backup.is_dir());
-        assert_eq!(package::digest_package(&backup).unwrap(), rec.deployed_digest);
+        assert_eq!(
+            package::digest_package(&backup).unwrap(),
+            rec.deployed_digest
+        );
         assert_eq!(dao::list_operations_conn(&conn).unwrap().len(), 1);
     }
 
@@ -3955,7 +4049,9 @@ mod tests {
         let err = undeploy_skill_with_missing_prestate(&home, &conn, "skill-a").unwrap_err();
         assert!(err.to_string().contains("reappeared"), "{err}");
         assert!(target.is_dir(), "重新出现的外部目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
     }
 
@@ -3978,7 +4074,9 @@ mod tests {
         let err = undeploy_skill_with_missing_prestate(&home, &conn, "skill-a").unwrap_err();
         assert!(err.to_string().contains("reappeared"), "{err}");
         assert!(target.is_dir(), "外部重新出现的目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert_eq!(
             dao::list_deployments_conn(&conn).unwrap().len(),
             1,
@@ -3988,7 +4086,9 @@ mod tests {
         // 外部占位移除后重试幂等收尾
         std::fs::remove_dir_all(&target).unwrap();
         undeploy_skill_with_missing_prestate(&home, &conn, "skill-a").unwrap();
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(windows)]
@@ -4029,7 +4129,9 @@ mod tests {
         let err = undeploy_skill(&home, &conn, "skill-a").unwrap_err();
         assert!(err.to_string().contains("identity"), "{err}");
         assert!(target.is_dir() && keep.is_dir());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(dao::list_operations_conn(&conn).unwrap().is_empty());
     }
 
@@ -4116,7 +4218,9 @@ mod tests {
         let err = undeploy_skill(&home, &conn, "skill-a").unwrap_err();
         assert!(err.to_string().contains("identity"), "{err}");
         assert!(target.is_dir());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -4300,16 +4404,27 @@ mod tests {
             assert_eq!(dig_a, dig_b);
             assert_ne!(id_a, id_b);
         });
-        let err = deploy_skill_engine(&home, &conn, "skill-g01-first", "pkg-g01", Scope::Shared, &src)
-            .unwrap_err();
+        let err = deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-g01-first",
+            "pkg-g01",
+            Scope::Shared,
+            &src,
+        )
+        .unwrap_err();
         assert!(matches!(err, DeployError::Conflict(_)), "{err}");
-        assert!(dao::get_deployment_conn(&conn, "skill-g01-first").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-g01-first")
+            .unwrap()
+            .is_none());
         let target = Scope::Shared.dir(&home).join("pkg-g01");
         assert!(!target.exists(), "swapped B must not be placed into target");
         // 连续两次恢复不得误删 B 或生成部署
         let _ = recover_ops(&home, &conn);
         let _ = recover_ops(&home, &conn);
-        assert!(dao::get_deployment_conn(&conn, "skill-g01-first").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-g01-first")
+            .unwrap()
+            .is_none());
         assert!(!target.exists());
     }
 
@@ -4320,9 +4435,18 @@ mod tests {
         let conn = mem();
         let src1 = make_src(t.path(), "G01U1");
         let src2 = make_src(t.path(), "G01U2");
-        deploy_skill_engine(&home, &conn, "skill-g01-upd", "pkg-g01-u", Scope::Shared, &src1)
+        deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-g01-upd",
+            "pkg-g01-u",
+            Scope::Shared,
+            &src1,
+        )
+        .unwrap();
+        let old_rec = dao::get_deployment_conn(&conn, "skill-g01-upd")
+            .unwrap()
             .unwrap();
-        let old_rec = dao::get_deployment_conn(&conn, "skill-g01-upd").unwrap().unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-g01-u");
         let old_id = fs_identity(&target).unwrap();
 
@@ -4346,10 +4470,19 @@ mod tests {
             *staging_path_hook.borrow_mut() = Some(staging.to_path_buf());
         });
 
-        let err = deploy_skill_engine(&home, &conn, "skill-g01-upd", "pkg-g01-u", Scope::Shared, &src2)
-            .unwrap_err();
+        let err = deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-g01-upd",
+            "pkg-g01-u",
+            Scope::Shared,
+            &src2,
+        )
+        .unwrap_err();
         assert!(matches!(err, DeployError::Conflict(_)), "{err}");
-        let rec_after = dao::get_deployment_conn(&conn, "skill-g01-upd").unwrap().unwrap();
+        let rec_after = dao::get_deployment_conn(&conn, "skill-g01-upd")
+            .unwrap()
+            .unwrap();
         assert_eq!(rec_after.deployed_digest, old_rec.deployed_digest);
         assert_eq!(fs_identity(&target).as_deref(), Some(old_id.as_str()));
         let staging_path = staging_path_cell.borrow().clone().unwrap();
@@ -4359,7 +4492,10 @@ mod tests {
         let _ = recover_ops(&home, &conn);
         let _ = recover_ops(&home, &conn);
         assert_eq!(fs_identity(&target).as_deref(), Some(old_id.as_str()));
-        assert!(staging_path.is_dir(), "swapped B must remain preserved after recovery");
+        assert!(
+            staging_path.is_dir(),
+            "swapped B must remain preserved after recovery"
+        );
     }
 
     #[test]
@@ -4368,8 +4504,15 @@ mod tests {
         let home = t.path().join("home");
         let conn = mem();
         let src = make_src(t.path(), "G01M");
-        deploy_skill_engine(&home, &conn, "skill-g01-mig", "pkg-g01-m", Scope::Shared, &src)
-            .unwrap();
+        deploy_skill_engine(
+            &home,
+            &conn,
+            "skill-g01-mig",
+            "pkg-g01-m",
+            Scope::Shared,
+            &src,
+        )
+        .unwrap();
         let old_target = Scope::Shared.dir(&home).join("pkg-g01-m");
         let new_target = Scope::CliOnly.dir(&home).join("pkg-g01-m");
         let old_id = fs_identity(&old_target).unwrap();
@@ -4401,9 +4544,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, DeployError::Conflict(_)), "{err}");
-        let rec_after = dao::get_deployment_conn(&conn, "skill-g01-mig").unwrap().unwrap();
+        let rec_after = dao::get_deployment_conn(&conn, "skill-g01-mig")
+            .unwrap()
+            .unwrap();
         assert_eq!(rec_after.scope, "shared");
-        assert!(!new_target.exists(), "swapped B must not be placed into new_target");
+        assert!(
+            !new_target.exists(),
+            "swapped B must not be placed into new_target"
+        );
         assert_eq!(fs_identity(&old_target).as_deref(), Some(old_id.as_str()));
         let staging_path = staging_path_cell.borrow().clone().unwrap();
         assert!(staging_path.is_dir(), "swapped B must be preserved");
@@ -4421,7 +4569,9 @@ mod tests {
         let conn = mem();
         let src = make_src(t.path(), "G02A");
         deploy_skill_engine(&home, &conn, "skill-g02", "pkg-g02", Scope::Shared, &src).unwrap();
-        let rec = dao::get_deployment_conn(&conn, "skill-g02").unwrap().unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-g02")
+            .unwrap()
+            .unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-g02");
         let target_id = fs_identity(&target).unwrap();
         let backup = work_root(&home).join("backup/g02-und");
@@ -4456,7 +4606,10 @@ mod tests {
             std::fs::write(trash.join("references/probe.txt"), "EXTERNAL_UNIQUE_EDIT").unwrap();
             let id_after = fs_identity(trash).unwrap();
             let dig_after = package::digest_package(trash).unwrap();
-            assert_eq!(id_before, id_after, "directory identity must remain unchanged");
+            assert_eq!(
+                id_before, id_after,
+                "directory identity must remain unchanged"
+            );
             assert_ne!(dig_before, dig_after, "content digest must change");
             // 原槽位被新内容占用
             std::fs::create_dir_all(orig).unwrap();
@@ -4467,7 +4620,10 @@ mod tests {
         let err1 = recover_ops(&home, &conn).unwrap_err();
         assert!(matches!(err1, DeployError::Conflict(_)), "{err1}");
         let trash_path = trash_cell.borrow().clone().unwrap();
-        assert!(trash_path.is_dir(), "modified quarantine residue must be preserved");
+        assert!(
+            trash_path.is_dir(),
+            "modified quarantine residue must be preserved"
+        );
         assert_eq!(
             std::fs::read_to_string(trash_path.join("references/probe.txt")).unwrap(),
             "EXTERNAL_UNIQUE_EDIT"
@@ -4476,20 +4632,33 @@ mod tests {
             std::fs::read_to_string(backup.join("keep.txt")).unwrap(),
             "reoccupied"
         );
-        assert!(dao::get_deployment_conn(&conn, "skill-g02").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-g02")
+            .unwrap()
+            .is_none());
 
         // 连续两次恢复不得因原槽位为空/被占就把冲突当作成功
         let err2 = recover_ops(&home, &conn).unwrap_err();
-        assert!(matches!(err2, DeployError::Conflict(_)), "2nd recovery: {err2}");
+        assert!(
+            matches!(err2, DeployError::Conflict(_)),
+            "2nd recovery: {err2}"
+        );
         let err3 = recover_ops(&home, &conn).unwrap_err();
-        assert!(matches!(err3, DeployError::Conflict(_)), "3rd recovery: {err3}");
+        assert!(
+            matches!(err3, DeployError::Conflict(_)),
+            "3rd recovery: {err3}"
+        );
         assert!(trash_path.is_dir());
         assert_eq!(
             std::fs::read_to_string(trash_path.join("references/probe.txt")).unwrap(),
             "EXTERNAL_UNIQUE_EDIT"
         );
-        assert!(dao::get_deployment_conn(&conn, "skill-g02").unwrap().is_none());
-        assert!(!target.exists(), "committed undeploy must never resurrect old skill");
+        assert!(dao::get_deployment_conn(&conn, "skill-g02")
+            .unwrap()
+            .is_none());
+        assert!(
+            !target.exists(),
+            "committed undeploy must never resurrect old skill"
+        );
     }
 
     #[test]
@@ -4499,7 +4668,9 @@ mod tests {
         let conn = mem();
         let src = make_src(t.path(), "G02B");
         deploy_skill_engine(&home, &conn, "skill-g02b", "pkg-g02b", Scope::Shared, &src).unwrap();
-        let rec = dao::get_deployment_conn(&conn, "skill-g02b").unwrap().unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-g02b")
+            .unwrap()
+            .unwrap();
         let target = Scope::Shared.dir(&home).join("pkg-g02b");
         let target_id = fs_identity(&target).unwrap();
         let backup = work_root(&home).join("backup/g02b-und");
@@ -4597,7 +4768,9 @@ mod tests {
         let err2 = recover_ops(&home, &conn).unwrap_err();
         assert!(matches!(err2, DeployError::Conflict(_)), "{err2}");
         assert_eq!(fs_identity(&target).as_deref(), Some(id_b.as_str()));
-        assert!(dao::get_deployment_conn(&conn, "skill-h04").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-h04")
+            .unwrap()
+            .is_none());
 
         // 2) 缺身份与旧格式身份均拒绝
         let mut plan_none = plan.clone();
@@ -4611,7 +4784,10 @@ mod tests {
                 recovery_json: serde_json::to_string(&plan_none).unwrap(),
             },
         );
-        assert!(matches!(recover_ops(&home, &conn), Err(DeployError::Conflict(_))));
+        assert!(matches!(
+            recover_ops(&home, &conn),
+            Err(DeployError::Conflict(_))
+        ));
 
         let mut plan_legacy = plan;
         plan_legacy.new_identity = Some("legacy:123".into());
@@ -4624,7 +4800,9 @@ mod tests {
                 recovery_json: serde_json::to_string(&plan_legacy).unwrap(),
             },
         );
-        assert!(matches!(recover_ops(&home, &conn), Err(DeployError::Conflict(_))));
+        assert!(matches!(
+            recover_ops(&home, &conn),
+            Err(DeployError::Conflict(_))
+        ));
     }
-
 }

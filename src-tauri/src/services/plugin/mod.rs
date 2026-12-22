@@ -243,7 +243,8 @@ pub(crate) fn disable_config_plugin_fs_at(
     let config_path = crate::services::mcp::rebase_home_path(&config_paths[0], home);
     match adapter.mcp_format() {
         crate::adapter::McpFormat::Json => {
-            let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
+            let content =
+                std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
             let mut root: serde_json::Value = serde_json::from_str(&content)
                 .map_err(|e| format!("MCP_PARSE_JSON: 解析 JSON 配置失败: {}", e))?;
             if let Some(plugins) = root.get_mut("plugins").and_then(|p| p.as_object_mut()) {
@@ -253,7 +254,8 @@ pub(crate) fn disable_config_plugin_fs_at(
             linker::write_config_locked(&config_path, &pretty)?;
         }
         crate::adapter::McpFormat::Jsonc => {
-            let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
+            let content =
+                std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
             let next = crate::services::mcp::jsonc::remove_entry(&content, "plugins", plugin_name)?;
             linker::write_config_locked(&config_path, &next)?;
         }
@@ -291,7 +293,9 @@ pub fn toggle_plugin(
     kind: &str,
 ) -> Result<(), String> {
     if tool_id == "antigravity" {
-        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string());
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string(),
+        );
     }
     // 常驻=停用防护（用户裁决 2026-09-18）：常驻 on 时手动停用被拒（file/config
     // 两型同护），需先关闭常驻；启用方向不受影响。守卫置于分派之前——命中即

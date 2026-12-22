@@ -2546,11 +2546,16 @@ fn production_file_roots() -> Result<Vec<std::path::PathBuf>, String> {
 /// fallback 命中，让未知 API 路径 200 裸奔
 /// （task7_static_routes_do_not_uncover_unknown_api_paths 复刻的正是本函数的追加动作）
 pub fn router_with_static(state: Arc<RemoteState>) -> Router {
-    static_with_runtime(state, Arc::new(super::antigravity_control::runtime::Runtime::new()))
+    static_with_runtime(
+        state,
+        Arc::new(super::antigravity_control::runtime::Runtime::new()),
+    )
 }
 
-pub(super) fn static_with_runtime(state: Arc<RemoteState>,
-    runtime: Arc<super::antigravity_control::runtime::Runtime>) -> Router {
+pub(super) fn static_with_runtime(
+    state: Arc<RemoteState>,
+    runtime: Arc<super::antigravity_control::runtime::Runtime>,
+) -> Router {
     let mount = state
         .dsh_console_mount
         .clone()
@@ -4377,12 +4382,20 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
         #[cfg(windows)]
         Arc::downgrade(&serve_control),
     );
-    let _agy_worker = agy_listener.start_bound(state.clone()).await.unwrap_or_else(|_| {
-        log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
-        None
-    });
+    let _agy_worker = agy_listener
+        .start_bound(state.clone())
+        .await
+        .unwrap_or_else(|_| {
+            log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
+            None
+        });
     #[cfg(windows)]
-    let result = serve_on(listener, static_with_runtime(state, agy_listener.0.clone()), serve_control).await;
+    let result = serve_on(
+        listener,
+        static_with_runtime(state, agy_listener.0.clone()),
+        serve_control,
+    )
+    .await;
     #[cfg(not(windows))]
     let result = serve_on(listener, static_with_runtime(state, agy_listener.0.clone())).await;
     drop(agy_listener);
@@ -4495,9 +4508,9 @@ pub(crate) mod tests {
     use futures::StreamExt as _;
 
     // T9 round 4：重启后旧 DB 行的端点级只读闸回归（独立文件，零真实 ~/.tuvis）。
+    mod antigravity_control;
     #[path = "antigravity_readonly.rs"]
     mod antigravity_readonly;
-    mod antigravity_control;
 
     #[path = "t9_restart_gate_tests.rs"]
     mod t9_restart_gate;
@@ -5610,7 +5623,11 @@ pub(crate) mod tests {
     async fn mobile_entry_does_not_cache_the_bundle_reference() {
         let app = router_with_static(test_state());
         for path in ["/m", "/m/", "/m/not-a-real-page"] {
-            let r = app.clone().oneshot(req("GET", path, None, None)).await.unwrap();
+            let r = app
+                .clone()
+                .oneshot(req("GET", path, None, None))
+                .await
+                .unwrap();
             assert_eq!(r.status(), 200, "{path}");
             assert_eq!(header(&r, "cache-control"), "no-store", "{path}");
             assert_eq!(header(&r, MAM_REACH_HEADER), MAM_REACH_VALUE, "{path}");

@@ -416,7 +416,12 @@ pub(crate) fn install_antigravity_signal_channels_in(
     helper_path: &std::path::Path,
     is_windows: bool,
 ) -> AntigravitySignalInstallReport {
-    install_antigravity_signal_channels_with_writer(home, helper_path, is_windows, crate::monitor::antigravity::statusline::write_config_pretty)
+    install_antigravity_signal_channels_with_writer(
+        home,
+        helper_path,
+        is_windows,
+        crate::monitor::antigravity::statusline::write_config_pretty,
+    )
 }
 
 fn install_antigravity_signal_channels_with_writer(
@@ -426,16 +431,15 @@ fn install_antigravity_signal_channels_with_writer(
     write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
 ) -> AntigravitySignalInstallReport {
     let hooks_cfg = crate::monitor::hooks::antigravity_hooks_config_path(home);
-    let (hook_outcome, hook_error) =
-        match crate::monitor::hooks::register_antigravity_hooks_in_file(
-            &hooks_cfg,
-            crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS,
-            helper_path,
-        ) {
-            Ok(res) if res.added > 0 || res.updated > 0 => ("installed".to_string(), None),
-            Ok(_) => ("alreadyManaged".to_string(), None),
-            Err(err) => ("failed".to_string(), Some(err)),
-        };
+    let (hook_outcome, hook_error) = match crate::monitor::hooks::register_antigravity_hooks_in_file(
+        &hooks_cfg,
+        crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS,
+        helper_path,
+    ) {
+        Ok(res) if res.added > 0 || res.updated > 0 => ("installed".to_string(), None),
+        Ok(_) => ("alreadyManaged".to_string(), None),
+        Err(err) => ("failed".to_string(), Some(err)),
+    };
 
     let statusline_cfg = crate::monitor::antigravity::statusline::statusline_config_path(home);
     let (statusline_outcome, statusline_error) =
@@ -476,7 +480,11 @@ pub(crate) fn uninstall_antigravity_signal_channels_in(
     home: &std::path::Path,
     helper_path: &std::path::Path,
 ) -> Result<AntigravitySignalUninstallReport, String> {
-    uninstall_antigravity_signal_channels_with_writer(home, helper_path, crate::monitor::antigravity::statusline::write_config_pretty)
+    uninstall_antigravity_signal_channels_with_writer(
+        home,
+        helper_path,
+        crate::monitor::antigravity::statusline::write_config_pretty,
+    )
 }
 
 fn uninstall_antigravity_signal_channels_with_writer(
@@ -520,7 +528,9 @@ pub async fn install_antigravity_signal_channels() -> Result<AntigravitySignalIn
         ))
     })
     .await
-    .map_err(|e| format!("AGY_SIGNAL_INSTALL_TASK_FAILED: 安装 Antigravity 信号通道任务异常: {e}"))?
+    .map_err(|e| {
+        format!("AGY_SIGNAL_INSTALL_TASK_FAILED: 安装 Antigravity 信号通道任务异常: {e}")
+    })?
 }
 
 /// 安全卸载 Antigravity 信号通道（仅移除归属 Tuvis 的条目）。
@@ -531,11 +541,15 @@ pub async fn uninstall_antigravity_signal_channels(
         let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
         let helper = crate::monitor::hooks::antigravity_hook_listener_path(&home);
         uninstall_antigravity_signal_channels_with_writer(
-            &home, &helper, crate::services::antigravity_control::config::write_statusline,
+            &home,
+            &helper,
+            crate::services::antigravity_control::config::write_statusline,
         )
     })
     .await
-    .map_err(|e| format!("AGY_SIGNAL_UNINSTALL_TASK_FAILED: 卸载 Antigravity 信号通道任务异常: {e}"))?
+    .map_err(|e| {
+        format!("AGY_SIGNAL_UNINSTALL_TASK_FAILED: 卸载 Antigravity 信号通道任务异常: {e}")
+    })?
 }
 
 #[cfg(test)]
@@ -629,13 +643,14 @@ mod action_path_snapshot_lock_tests {
         assert_eq!(installed.statusline_state, "managed");
         assert_eq!(installed.hook_outcome, "installed");
         assert_eq!(installed.statusline_outcome, "installed");
-        let hooks_raw =
-            std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
-        assert!(!hooks_raw.contains("PreToolUse"), "默认绝不得注册 PreToolUse");
+        let hooks_raw = std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
+        assert!(
+            !hooks_raw.contains("PreToolUse"),
+            "默认绝不得注册 PreToolUse"
+        );
 
         // 3) 安全卸载：仅移除我方条目，回到 missing
-        let uninstalled =
-            uninstall_antigravity_signal_channels_in(home, &safe_helper).unwrap();
+        let uninstalled = uninstall_antigravity_signal_channels_in(home, &safe_helper).unwrap();
         assert!(uninstalled.hook_removed > 0);
         assert!(uninstalled.statusline_removed);
         assert_eq!(uninstalled.hook_state, "missing");

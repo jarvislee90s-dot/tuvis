@@ -105,9 +105,14 @@ pub fn set_tool_enabled_conn(conn: &rusqlite::Connection, tool_id: &str, enabled
     // 运行时兜底路径照旧吞错（种子失败不改变本函数的容错语义）
     let _ = ensure_tool_rows_conn(conn);
     if tool_id == "antigravity" && !enabled {
-        let Ok(tx) = conn.unchecked_transaction() else {return};
+        let Ok(tx) = conn.unchecked_transaction() else {
+            return;
+        };
         if super::antigravity_control::change_tool_epoch(&tx).is_ok()
-            && tx.execute("UPDATE agent_tools SET enabled=0 WHERE id=?1",[tool_id]).is_ok() {
+            && tx
+                .execute("UPDATE agent_tools SET enabled=0 WHERE id=?1", [tool_id])
+                .is_ok()
+        {
             let _ = tx.commit();
         }
         return;
@@ -137,7 +142,7 @@ pub fn enabled_tool_ids() -> Vec<String> {
 }
 
 pub fn set_tool_enabled(tool_id: &str, enabled: bool) {
-    if tool_id=="antigravity" && !enabled {
+    if tool_id == "antigravity" && !enabled {
         crate::remote::antigravity_control::runtime::invalidate(None);
     }
     let conn = DB.lock().unwrap();

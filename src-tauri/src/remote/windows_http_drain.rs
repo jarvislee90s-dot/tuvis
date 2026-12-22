@@ -1053,10 +1053,13 @@ impl HttpDrain {
 #[test]
 fn agy_p4_t14_shutdown_guard() {
     let control = HttpServeControl::new(1, ListenerTracker::new());
-    assert_eq!(control.while_running(|| {
-        assert!(control.setup.try_lock().is_err());
-        42
-    }), Some(42));
+    assert_eq!(
+        control.while_running(|| {
+            assert!(control.setup.try_lock().is_err());
+            42
+        }),
+        Some(42)
+    );
     control.request_shutdown();
     assert_eq!(control.while_running(|| unreachable!()), None::<()>);
 }

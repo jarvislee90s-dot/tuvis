@@ -11,8 +11,7 @@ pub fn install_skill(
     name: &str,
     overwrite: bool,
 ) -> Result<crate::services::resource::antigravity::actions::SyncReport, String> {
-    let _guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     let source = std::path::Path::new(source_path);
     if !source.exists() {
         return Err(format!(
@@ -65,10 +64,9 @@ pub(crate) fn resolve_skill_entity_id_from_exts(
 ) -> String {
     let repo_skill = home.join(".tuvis").join("skills").join(skill_name);
     let repo_norm = repo_skill.to_string_lossy().replace('\\', "/");
-    if let Some(found) = exts
-        .iter()
-        .find(|e| e.kind == "skill" && (e.source_path.replace('\\', "/") == repo_norm || e.id == skill_name))
-    {
+    if let Some(found) = exts.iter().find(|e| {
+        e.kind == "skill" && (e.source_path.replace('\\', "/") == repo_norm || e.id == skill_name)
+    }) {
         return found.id.clone();
     }
     let mf_path = repo_skill.join("mam.json");
@@ -192,7 +190,10 @@ pub(crate) fn enable_skill_for_tool_on(
 
     let ext_id = resolve_skill_entity_id_on(home, conn, skill_name);
     database::upsert_assignment_on(conn, &ext_id, tool_id, true, "valid")?;
-    info!("Skill {} 已为 {} 启用（Layer 2，entity={}）", skill_name, tool_id, ext_id);
+    info!(
+        "Skill {} 已为 {} 启用（Layer 2，entity={}）",
+        skill_name, tool_id, ext_id
+    );
     Ok(())
 }
 
@@ -244,7 +245,10 @@ pub(crate) fn disable_skill_for_tool_on(
     crate::linker::layer2::unlink_skill_from_layer2_at(home, skill_name, tool_id)?;
 
     database::upsert_assignment_on(conn, &ext_id, tool_id, false, "missing")?;
-    info!("Skill {} 已为 {} 禁用（entity={}）", skill_name, tool_id, ext_id);
+    info!(
+        "Skill {} 已为 {} 禁用（entity={}）",
+        skill_name, tool_id, ext_id
+    );
     Ok(())
 }
 

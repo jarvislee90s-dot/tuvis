@@ -976,8 +976,9 @@ fn load_antigravity_hooks_json(config_path: &Path) -> Result<serde_json::Value, 
     if content.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    let doc: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("HOOKS_PARSE_JSON: Antigravity hooks.json 非法 JSON，拒绝覆盖: {e}"))?;
+    let doc: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        format!("HOOKS_PARSE_JSON: Antigravity hooks.json 非法 JSON，拒绝覆盖: {e}")
+    })?;
     if !doc.is_object() {
         return Err("HOOKS_PARSE_JSON: Antigravity hooks.json 根节点必须是对象，拒绝覆盖".into());
     }
@@ -1089,8 +1090,9 @@ pub(crate) fn register_antigravity_hooks_in_file(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("HOOKS_MKDIR_FAIL: 创建 Antigravity 配置目录失败: {e}"))?;
         }
-        let serialized = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}"))?;
+        let serialized = serde_json::to_string_pretty(&doc).map_err(|e| {
+            format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}")
+        })?;
         crate::linker::write_config_locked(config_path, &serialized)
             .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
     }
@@ -1150,8 +1152,9 @@ pub(crate) fn unregister_antigravity_hooks_in_file(
     }
 
     if removed > 0 {
-        let serialized = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}"))?;
+        let serialized = serde_json::to_string_pretty(&doc).map_err(|e| {
+            format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}")
+        })?;
         crate::linker::write_config_locked(config_path, &serialized)
             .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
     }
@@ -1274,7 +1277,9 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
             let path = entry.path();
             if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
                 if filename.starts_with("ag-view-")
-                    || filename.starts_with(crate::monitor::antigravity::statusline::STATUSLINE_FILE_PREFIX)
+                    || filename.starts_with(
+                        crate::monitor::antigravity::statusline::STATUSLINE_FILE_PREFIX,
+                    )
                 {
                     continue; // Antigravity CLI statusLine 快照非 HookEvent，跳过避免无谓反序列化
                 }
@@ -2155,25 +2160,57 @@ pub struct HookEvent {
     #[serde(default)]
     pub message: Option<String>,
     /// Antigravity P2 可选元数据（缺席 → None，向后兼容所有现有工具事件文件）
-    #[serde(default, rename = "conversationId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "conversationId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub conversation_id: Option<String>,
-    #[serde(default, rename = "rootConversationId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "rootConversationId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub root_conversation_id: Option<String>,
-    #[serde(default, rename = "transcriptPath", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "transcriptPath",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub transcript_path: Option<String>,
-    #[serde(default, rename = "terminationReason", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "terminationReason",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub termination_reason: Option<String>,
     #[serde(default, rename = "fullyIdle", skip_serializing_if = "Option::is_none")]
     pub fully_idle: Option<bool>,
-    #[serde(default, rename = "continuationActive", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "continuationActive",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub continuation_active: Option<bool>,
-    #[serde(default, rename = "invocationNum", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "invocationNum",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub invocation_num: Option<u64>,
-    #[serde(default, rename = "toolCallId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "toolCallId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_call_id: Option<String>,
     #[serde(default, rename = "stepIdx", skip_serializing_if = "Option::is_none")]
     pub step_idx: Option<u64>,
-    #[serde(default, rename = "executionNum", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "executionNum",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub execution_num: Option<u64>,
 }
 
@@ -2258,9 +2295,17 @@ pub fn compute_tool_signal_health(
                     }
                     let (form, generation, pid, root) =
                         crate::monitor::antigravity::parse_session_id(&s.id)?;
-                    if form != s.form || pid != s.pid { return None; }
-                    let tag = if form == crate::session::ProcessForm::App { "app" } else { "cli" };
-                    events.get(&format!("ag-{tag}-{root}")).filter(|event| event.ts >= generation as i64)
+                    if form != s.form || pid != s.pid {
+                        return None;
+                    }
+                    let tag = if form == crate::session::ProcessForm::App {
+                        "app"
+                    } else {
+                        "cli"
+                    };
+                    events
+                        .get(&format!("ag-{tag}-{root}"))
+                        .filter(|event| event.ts >= generation as i64)
                 })
                 .max_by_key(|e| e.ts)
                 .map(|e| e.last_event_at.clone());
@@ -2505,10 +2550,7 @@ pub fn register_all_hooks() {
                     );
                     crate::database::set_setting("hooks_registered_antigravity", "true");
                 }
-                Err(e) => log::warn!(
-                    "Hook 注册失败 Antigravity → {:?}: {}",
-                    agy_config_path, e
-                ),
+                Err(e) => log::warn!("Hook 注册失败 Antigravity → {:?}: {}", agy_config_path, e),
             }
         }
     } else {
@@ -5852,10 +5894,7 @@ mod signal_health_tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let config_path = antigravity_hooks_config_path(home);
-        let helper_path = home
-            .join(".tuvis")
-            .join("bin")
-            .join("tuvis-hook-listener");
+        let helper_path = home.join(".tuvis").join("bin").join("tuvis-hook-listener");
         let events = crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS;
 
         // 默认事件集绝不包含 PreToolUse（H3）
@@ -5911,7 +5950,11 @@ mod signal_health_tests {
             .expect("首次合并安装（含 BOM 原文件）应成功");
         assert_eq!(r1.added, events.len());
         assert_eq!(r1.updated, 0);
-        assert!(antigravity_hooks_verified(&config_path, events, &helper_path));
+        assert!(antigravity_hooks_verified(
+            &config_path,
+            events,
+            &helper_path
+        ));
 
         // 检查合并后结构：无 BOM、保留用户条目和其它键，绝不新增 PreToolUse
         let raw1 = std::fs::read_to_string(&config_path).unwrap();
@@ -5921,7 +5964,11 @@ mod signal_health_tests {
         assert_eq!(v1["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(v1["hooks"]["PreToolUse"][0]["name"], "plugin-guard");
         let stop_entries = v1["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop_entries.len(), 2, "Stop 应保留用户条目 + 我方扁平独立条目");
+        assert_eq!(
+            stop_entries.len(),
+            2,
+            "Stop 应保留用户条目 + 我方扁平独立条目"
+        );
         assert_eq!(
             stop_entries[1]["type"], "command",
             "新写入的 Antigravity Hook 处理器必须包含 type=command"
@@ -5932,7 +5979,11 @@ mod signal_health_tests {
         assert_eq!(ptu_groups.len(), 1, "应合并到同 matcher 组");
         assert_eq!(ptu_groups[0]["matcher"], ".*");
         let ptu_hooks = ptu_groups[0]["hooks"].as_array().unwrap();
-        assert_eq!(ptu_hooks.len(), 2, "PostToolUse 同 matcher 组应含用户 hook + 我方 hook");
+        assert_eq!(
+            ptu_hooks.len(),
+            2,
+            "PostToolUse 同 matcher 组应含用户 hook + 我方 hook"
+        );
         assert_eq!(
             ptu_hooks[1]["type"], "command",
             "嵌套工具事件处理器同样必须包含 type=command"
@@ -5950,7 +6001,10 @@ mod signal_health_tests {
             .as_object_mut()
             .unwrap()
             .remove("type");
-        let legacy_path = home.join(".gemini").join("config").join("legacy-hooks.json");
+        let legacy_path = home
+            .join(".gemini")
+            .join("config")
+            .join("legacy-hooks.json");
         std::fs::write(
             &legacy_path,
             serde_json::to_string_pretty(&legacy_doc).unwrap(),
@@ -5970,7 +6024,13 @@ mod signal_health_tests {
         let v2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(v2["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        assert_eq!(v2["hooks"]["PostToolUse"][0]["hooks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v2["hooks"]["PostToolUse"][0]["hooks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         // 卸载仅移除我方独立命名且命令路径归属 <tuvis_home>/.tuvis/bin/tuvis-hook-listener 的条目
         // 先插入一条同名但路径不归属我方的伪造/用户条目，验证不会被误删
@@ -5988,15 +6048,23 @@ mod signal_health_tests {
         )
         .unwrap();
 
-        let removed = unregister_antigravity_hooks_in_file(&config_path, &helper_path)
-            .expect("卸载应成功");
+        let removed =
+            unregister_antigravity_hooks_in_file(&config_path, &helper_path).expect("卸载应成功");
         assert_eq!(removed, events.len(), "应仅移除我方注册的条目数");
-        assert!(!antigravity_hooks_verified(&config_path, events, &helper_path));
+        assert!(!antigravity_hooks_verified(
+            &config_path,
+            events,
+            &helper_path
+        ));
 
         let v3: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         let stop_after = v3["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop_after.len(), 2, "用户自定义与路径不匹配的条目都必须保留");
+        assert_eq!(
+            stop_after.len(),
+            2,
+            "用户自定义与路径不匹配的条目都必须保留"
+        );
         assert_eq!(v3["hooks"]["PreToolUse"][0]["name"], "plugin-guard");
         // PostToolUse 卸载后同 matcher 组下的用户 hook 必须保留
         let ptu_after = v3["hooks"]["PostToolUse"][0]["hooks"].as_array().unwrap();

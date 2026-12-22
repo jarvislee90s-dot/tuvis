@@ -63,7 +63,10 @@ pub fn unlink_skill_from_layer2_at(
     skill_name: &str,
     tool_id: &str,
 ) -> Result<(), String> {
-    let target = super::dispatch_target(&home.join(".tuvis").join("active").join(tool_id), skill_name);
+    let target = super::dispatch_target(
+        &home.join(".tuvis").join("active").join(tool_id),
+        skill_name,
+    );
     super::remove_link(&target)
 }
 

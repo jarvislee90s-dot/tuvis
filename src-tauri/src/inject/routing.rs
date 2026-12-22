@@ -221,7 +221,10 @@ mod tests {
         for form in [ProcessForm::App, ProcessForm::Cli] {
             for platform in ["windows", "macos", "linux"] {
                 for pid in [0, 42] {
-                    assert!(matches!(route("antigravity", form, pid, platform), RouteOutcome::NotInjectable { .. }));
+                    assert!(matches!(
+                        route("antigravity", form, pid, platform),
+                        RouteOutcome::NotInjectable { .. }
+                    ));
                 }
             }
         }

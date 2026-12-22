@@ -58,7 +58,9 @@ fn repo_skill_path(home: &Path, name: &str) -> PathBuf {
 fn target_digest(path: &Path) -> Result<Option<String>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("ANTIGRAVITY_DEPLOY_CONFLICT: target stat failed: {e}")),
+        Err(e) => Err(format!(
+            "ANTIGRAVITY_DEPLOY_CONFLICT: target stat failed: {e}"
+        )),
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err("ANTIGRAVITY_DEPLOY_INVALID: target link or non-dir".into());
@@ -186,10 +188,7 @@ fn backup_target_before(
 }
 
 fn mcp_source_patch(home: &Path, name: &str) -> Result<ag_mcp::EditPatch, String> {
-    let path = home
-        .join(".tuvis")
-        .join("mcp")
-        .join(format!("{name}.json"));
+    let path = home.join(".tuvis").join("mcp").join(format!("{name}.json"));
     let bytes = std::fs::read(&path)
         .map_err(|_| format!("ANTIGRAVITY_MCP_INVALID_SERVER: SSOT config missing: {name}"))?;
     let text = std::str::from_utf8(&bytes)
@@ -205,13 +204,11 @@ fn mcp_source_patch(home: &Path, name: &str) -> Result<ag_mcp::EditPatch, String
             .collect::<Vec<_>>()
     });
     let map_of = |k: &str| {
-        obj.get(k)
-            .and_then(|v| v.as_object())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect::<BTreeMap<_, _>>()
-            })
+        obj.get(k).and_then(|v| v.as_object()).map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect::<BTreeMap<_, _>>()
+        })
     };
     let patch = ag_mcp::EditPatch {
         command: str_of("command"),
@@ -279,7 +276,8 @@ fn verify_apply_skill_final_states(
         match skill.action {
             SkillAction::NoOp => {
                 let expected = skill.current.as_ref().ok_or_else(|| {
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: NoOp skill missing prestate; preserved".to_string()
+                    "ANTIGRAVITY_DEPLOY_CONFLICT: NoOp skill missing prestate; preserved"
+                        .to_string()
                 })?;
                 let rec = dao::get_deployment_conn(conn, &skill.extension_id)
                     .map_err(|e| e.to_string())?
@@ -423,10 +421,7 @@ fn verify_restore_skill_final_states(
     Ok(())
 }
 
-fn verify_restore_mcp_final_state(
-    home: &Path,
-    analysis: &RestoreAnalysis,
-) -> Result<(), String> {
+fn verify_restore_mcp_final_state(home: &Path, analysis: &RestoreAnalysis) -> Result<(), String> {
     let Some(m) = &analysis.base_mcp else {
         return Ok(());
     };
@@ -522,8 +517,7 @@ fn compute_preset_mcp_owned_names(
         return Ok(Vec::new());
     }
     let base = base.ok_or_else(|| {
-        "ANTIGRAVITY_DEPLOY_CONFLICT: MCP base record missing while computing ownership"
-            .to_string()
+        "ANTIGRAVITY_DEPLOY_CONFLICT: MCP base record missing while computing ownership".to_string()
     })?;
     let path = ag_mcp::config_path(home);
     let final_root = match ag_mcp::read_config_bytes_strict(&path)? {
@@ -544,11 +538,8 @@ fn compute_preset_mcp_owned_names(
         let final_entry = servers.and_then(|s| s.get(&m.name));
         let is_owned = match original {
             OriginalMcpServerState::Absent => final_entry.is_some(),
-            OriginalMcpServerState::Disabled => final_entry.is_some_and(|e| {
-                !e.get("disabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            }),
+            OriginalMcpServerState::Disabled => final_entry
+                .is_some_and(|e| !e.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false)),
             OriginalMcpServerState::Enabled => false,
         };
         if is_owned {
@@ -563,9 +554,8 @@ fn load_preset_plan(
     conn: &Connection,
     preset_id: &str,
 ) -> Result<(PresetPlan, Option<ag_mcp::McpFileRevision>), String> {
-    let preset = crate::database::dao::preset::get_preset_conn(conn, preset_id).ok_or_else(|| {
-        format!("ANTIGRAVITY_PRESET_NOT_FOUND: preset missing: {preset_id}")
-    })?;
+    let preset = crate::database::dao::preset::get_preset_conn(conn, preset_id)
+        .ok_or_else(|| format!("ANTIGRAVITY_PRESET_NOT_FOUND: preset missing: {preset_id}"))?;
     if preset.scope == "tool" && preset.bound_tool.as_deref() != Some(TOOL) {
         return Err(format!(
             "ANTIGRAVITY_PRESET_BOUND_CONFLICT: preset {} not bound to antigravity",
@@ -613,9 +603,7 @@ fn load_preset_plan(
             let source_digest = package::digest_package(&source)
                 .map_err(|e| format!("ANTIGRAVITY_REPO_SKILL_MISSING: {name}: {e}"))?;
             let current_rec = current.iter().find(|d| &d.extension_id == ext_id).cloned();
-            let current_scope = current_rec
-                .as_ref()
-                .and_then(|d| scope_from_str(&d.scope));
+            let current_scope = current_rec.as_ref().and_then(|d| scope_from_str(&d.scope));
             let requested = scope_map.get(ext_id).and_then(|s| scope_from_str(s));
             let scope = resolve_scope(requested, current_scope)?;
             out_scopes.insert(ext_id.clone(), scope.as_str().to_string());
@@ -687,7 +675,9 @@ fn load_preset_plan(
             let name = ext_id
                 .strip_prefix("mcp-")
                 .filter(|n| !n.is_empty())
-                .ok_or_else(|| format!("ANTIGRAVITY_INVALID_MCP_NAME: bad mcp item id: {ext_id}"))?;
+                .ok_or_else(|| {
+                    format!("ANTIGRAVITY_INVALID_MCP_NAME: bad mcp item id: {ext_id}")
+                })?;
             if mcp_revision.is_none() {
                 match ag_mcp::read_snapshot(&mcp_path) {
                     Ok((view, rev)) => {
@@ -701,7 +691,10 @@ fn load_preset_plan(
             let existing = view.and_then(|m| m.get(name));
             let op = match existing {
                 Some(server) => {
-                    let valid = server.get("valid").and_then(|v| v.as_bool()).unwrap_or(false)
+                    let valid = server
+                        .get("valid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
                         && server
                             .get("configured")
                             .and_then(|v| v.as_bool())
@@ -739,7 +732,8 @@ fn load_preset_plan(
 
     // 切换预设：旧预设明确接管且新预设不再包含的 MCP 项按原始基底状态退出（移除/恢复禁用）。
     let base_mcp_record = dao::get_base_mcp_conn(conn, TOOL).map_err(|e| e.to_string())?;
-    let owned_mcp_names = dao::get_preset_mcp_ownership_conn(conn, TOOL).map_err(|e| e.to_string())?;
+    let owned_mcp_names =
+        dao::get_preset_mcp_ownership_conn(conn, TOOL).map_err(|e| e.to_string())?;
     let preset_mcp_names: BTreeSet<String> = mcp_plans.iter().map(|m| m.name.clone()).collect();
     for name in owned_mcp_names {
         if preset_mcp_names.contains(&name) {
@@ -771,7 +765,10 @@ fn load_preset_plan(
             }
             OriginalMcpServerState::Disabled => match current {
                 Some(server) => {
-                    let valid = server.get("valid").and_then(|v| v.as_bool()).unwrap_or(false)
+                    let valid = server
+                        .get("valid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
                         && server
                             .get("configured")
                             .and_then(|v| v.as_bool())
@@ -842,7 +839,8 @@ fn load_preset_plan(
         let rev = ag_mcp::read_revision_result(&mcp_path)?;
         let current_sha = rev.exists.then_some(rev.sha256.as_str());
         let original_state = if base_mcp.original_existed {
-            current_sha == (!base_mcp.original_sha.is_empty()).then_some(base_mcp.original_sha.as_str())
+            current_sha
+                == (!base_mcp.original_sha.is_empty()).then_some(base_mcp.original_sha.as_str())
         } else {
             !rev.exists
         };
@@ -994,15 +992,14 @@ pub(crate) fn preview_apply_engine(
             out.to_enable.push(s.extension_id.clone());
             let current_scope = s.current.as_ref().map(|c| c.scope.clone());
             let target_scope = s.scope.as_str().to_string();
-            let affected_hosts = if current_scope.as_deref() == Some("shared")
-                || target_scope == "shared"
-            {
-                "app_and_cli".to_string()
-            } else {
-                "cli_only".to_string()
-            };
-            out.antigravity_scope_changes.push(
-                crate::services::preset::AntigravityScopeChange {
+            let affected_hosts =
+                if current_scope.as_deref() == Some("shared") || target_scope == "shared" {
+                    "app_and_cli".to_string()
+                } else {
+                    "cli_only".to_string()
+                };
+            out.antigravity_scope_changes
+                .push(crate::services::preset::AntigravityScopeChange {
                     extension_id: s.extension_id.clone(),
                     kind: "skill".into(),
                     action: match s.action {
@@ -1013,8 +1010,7 @@ pub(crate) fn preview_apply_engine(
                     current_scope,
                     target_scope: Some(target_scope),
                     affected_hosts,
-                },
-            );
+                });
         }
     }
     for m in &plan.mcp {
@@ -1034,16 +1030,15 @@ pub(crate) fn preview_apply_engine(
                     ("enable", None, Some("shared".to_string()))
                 }
             };
-            out.antigravity_scope_changes.push(
-                crate::services::preset::AntigravityScopeChange {
+            out.antigravity_scope_changes
+                .push(crate::services::preset::AntigravityScopeChange {
                     extension_id: m.extension_id.clone(),
                     kind: "mcp".into(),
                     action: action.into(),
                     current_scope,
                     target_scope,
                     affected_hosts: "app_and_cli".into(),
-                },
-            );
+                });
         }
     }
     for d in &plan.disable_skills {
@@ -1053,16 +1048,15 @@ pub(crate) fn preview_apply_engine(
         } else {
             "cli_only".to_string()
         };
-        out.antigravity_scope_changes.push(
-            crate::services::preset::AntigravityScopeChange {
+        out.antigravity_scope_changes
+            .push(crate::services::preset::AntigravityScopeChange {
                 extension_id: d.extension_id.clone(),
                 kind: "skill".into(),
                 action: "disable".into(),
                 current_scope: Some(d.scope.clone()),
                 target_scope: None,
                 affected_hosts,
-            },
-        );
+            });
     }
     let touches_mcp = !plan.mcp.is_empty()
         || has_active_mcp_base_conn(conn)?
@@ -1136,8 +1130,10 @@ fn log_step(
     detail: &StepDetail,
 ) -> Result<i64, String> {
     let json = serde_json::to_string(detail).map_err(|e| e.to_string())?;
-    dao::add_preset_progress_conn(conn, preset_id, TOOL, order, action, ext_id, "prepared", &json)
-        .map_err(|e| e.to_string())
+    dao::add_preset_progress_conn(
+        conn, preset_id, TOOL, order, action, ext_id, "prepared", &json,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn set_step_phase(
@@ -1179,7 +1175,10 @@ fn cleanup_capture_base_failed(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            errors.push(format!("{}: untracked content preserved", base_dir.display()));
+            errors.push(format!(
+                "{}: untracked content preserved",
+                base_dir.display()
+            ));
         }
         Err(e) => errors.push(format!("{}: {e}", base_dir.display())),
     }
@@ -1211,10 +1210,12 @@ fn capture_base_snapshot(
                 }
                 None => {
                     // 目标原本缺失但仓库仍保留原版本：从仓库制作并核对独立备份，避免后续覆盖丢失。
-                    let name = rec
-                        .extension_id
-                        .strip_prefix("skill-")
-                        .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", rec.extension_id))?;
+                    let name = rec.extension_id.strip_prefix("skill-").ok_or_else(|| {
+                        format!(
+                            "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+                            rec.extension_id
+                        )
+                    })?;
                     let repo = repo_skill_path(home, name);
                     if package::digest_package(&repo).ok().as_deref()
                         != Some(rec.deployed_digest.as_str())
@@ -1238,8 +1239,7 @@ fn capture_base_snapshot(
                 ));
             }
             package::copy_package(&source_dir, &dest)?;
-            if package::digest_package(&dest).ok().as_deref()
-                != Some(rec.deployed_digest.as_str())
+            if package::digest_package(&dest).ok().as_deref() != Some(rec.deployed_digest.as_str())
             {
                 return Err(format!(
                     "{}: ANTIGRAVITY_DEPLOY_CONFLICT: base backup digest mismatch; preserved",
@@ -1261,9 +1261,7 @@ fn capture_base_snapshot(
         }
         Ok(())
     })();
-    let cleanup_with_errors = |err: String,
-                               verified: &[(PathBuf, String)]|
-     -> String {
+    let cleanup_with_errors = |err: String, verified: &[(PathBuf, String)]| -> String {
         let mut cleanup_errors = Vec::new();
         cleanup_capture_base_failed(home, verified, &base_dir, &mut cleanup_errors);
         if cleanup_errors.is_empty() {
@@ -1363,12 +1361,8 @@ fn prepare_base_mcp_if_needed(
     }
     #[cfg(test)]
     run_before_base_mcp_backup_hook(&backup);
-    let sha = ag_mcp::snapshot_to_backup_checked(
-        mcp_path,
-        &backup,
-        initial.exists,
-        &initial.sha256,
-    )?;
+    let sha =
+        ag_mcp::snapshot_to_backup_checked(mcp_path, &backup, initial.exists, &initial.sha256)?;
     let existed = sha.is_some();
     let original_sha = sha.clone().unwrap_or_default();
     let rec = dao::BaseMcpRecord {
@@ -1396,8 +1390,12 @@ fn restore_skill_prestate(
     let name = ext_id
         .strip_prefix("skill-")
         .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {ext_id}"))?;
-    let scope = scope_from_str(&before.scope)
-        .ok_or_else(|| format!("ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {}", before.scope))?;
+    let scope = scope_from_str(&before.scope).ok_or_else(|| {
+        format!(
+            "ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {}",
+            before.scope
+        )
+    })?;
     let current = dao::get_deployment_conn(conn, ext_id).map_err(|e| e.to_string())?;
     if let Some(cur) = &current {
         let cur_target_ok = target_digest(Path::new(&cur.target_key))?.as_deref()
@@ -1416,7 +1414,8 @@ fn restore_skill_prestate(
             let d = package::digest_package(b)?;
             if d != before.deployed_digest {
                 return Err(
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup digest mismatch; preserving".into(),
+                    "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup digest mismatch; preserving"
+                        .into(),
                 );
             }
             b.to_path_buf()
@@ -1505,16 +1504,19 @@ fn resolve_prestate_source(
     before: &dao::DeploymentRecord,
     backup: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let name = before
-        .extension_id
-        .strip_prefix("skill-")
-        .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", before.extension_id))?;
+    let name = before.extension_id.strip_prefix("skill-").ok_or_else(|| {
+        format!(
+            "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+            before.extension_id
+        )
+    })?;
     match backup {
         Some(b) if b.exists() && deploy::managed_work_path(home, b) => {
             let d = package::digest_package(b)?;
             if d != before.deployed_digest {
                 return Err(
-                    "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup digest mismatch; preserving".into(),
+                    "ANTIGRAVITY_DEPLOY_CONFLICT: rollback backup digest mismatch; preserving"
+                        .into(),
                 );
             }
             Ok(b.to_path_buf())
@@ -1564,8 +1566,10 @@ fn rollback_skill_step(
     detail: &mut StepDetail,
 ) -> Result<(), String> {
     let stage = detail.rollback_stage.as_deref();
-    let rollback_in_progress =
-        matches!(stage, Some("removing_current" | "restoring_previous" | "previous_restored"));
+    let rollback_in_progress = matches!(
+        stage,
+        Some("removing_current" | "restoring_previous" | "previous_restored")
+    );
     let current = dao::get_deployment_conn(conn, &step.ext_id).map_err(|e| e.to_string())?;
     let scope = scope_from_str(
         &detail
@@ -1578,43 +1582,45 @@ fn rollback_skill_step(
     if detail.before.is_none() {
         // 原本无部署：撤销本步骤新增的部署。
         return (|| -> Result<(), String> {
-        let target_path = detail
-            .skill_target
-            .clone()
-            .or_else(|| current.as_ref().map(|c| c.target_key.clone()))
-            .ok_or_else(|| "ANTIGRAVITY_DEPLOY_CONFLICT: missing rollback target".to_string())?;
-        let target_d = target_digest(Path::new(&target_path))?;
-        match current {
-            None => {
-                if target_d.is_some() {
-                    return Err(
+            let target_path = detail
+                .skill_target
+                .clone()
+                .or_else(|| current.as_ref().map(|c| c.target_key.clone()))
+                .ok_or_else(|| {
+                    "ANTIGRAVITY_DEPLOY_CONFLICT: missing rollback target".to_string()
+                })?;
+            let target_d = target_digest(Path::new(&target_path))?;
+            match current {
+                None => {
+                    if target_d.is_some() {
+                        return Err(
                         "ANTIGRAVITY_DEPLOY_CONFLICT: target exists without deployment record; preserved"
                             .into(),
                     );
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            Some(cur) => {
-                if let Some(actual) = &target_d {
-                    if actual != &cur.deployed_digest {
-                        return Err(
+                Some(cur) => {
+                    if let Some(actual) = &target_d {
+                        if actual != &cur.deployed_digest {
+                            return Err(
                             "ANTIGRAVITY_DEPLOY_CONFLICT: target externally modified; preserving"
                                 .into(),
                         );
+                        }
                     }
-                }
-                if !owned_after_or_expected(step, &cur) {
-                    return Err(
+                    if !owned_after_or_expected(step, &cur) {
+                        return Err(
                         "ANTIGRAVITY_DEPLOY_CONFLICT: new deployment not owned by unfinished step; preserved"
                             .into(),
                     );
+                    }
+                    persist_rollback_stage(conn, step, detail, "removing_current")?;
+                    deploy::undeploy_skill(home, conn, &step.ext_id)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
-                persist_rollback_stage(conn, step, detail, "removing_current")?;
-                deploy::undeploy_skill(home, conn, &step.ext_id)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
             }
-        }
         })();
     }
     let before = detail.before.clone().expect("checked before");
@@ -1655,8 +1661,7 @@ fn rollback_skill_step(
                     );
                 }
                 persist_rollback_stage(conn, step, detail, "removing_current")?;
-                deploy::undeploy_skill(home, conn, &step.ext_id)
-                    .map_err(|e| e.to_string())?;
+                deploy::undeploy_skill(home, conn, &step.ext_id).map_err(|e| e.to_string())?;
             } else if target_d.is_some() {
                 return Err(
                     "ANTIGRAVITY_DEPLOY_CONFLICT: target exists without deployment during missing-target rollback; preserved"
@@ -1705,18 +1710,12 @@ fn rollback_skill_step(
         {
             return Ok(());
         }
-        if before_record_exact
-            && target_d.is_none()
-            && detail.target_missing_before == Some(true)
-        {
+        if before_record_exact && target_d.is_none() && detail.target_missing_before == Some(true) {
             // 执行前目标本就缺失且账本仍为原记录：步骤尚未产生副作用，按原状态完成回滚。
             return Ok(());
         }
-        let source = resolve_prestate_source(
-            home,
-            &before,
-            detail.backup.as_deref().map(Path::new),
-        )?;
+        let source =
+            resolve_prestate_source(home, &before, detail.backup.as_deref().map(Path::new))?;
         if let Some(cur) = current {
             if let Some(actual) = &target_d {
                 if actual != &cur.deployed_digest {
@@ -1761,7 +1760,10 @@ fn rollback_skill_step(
         }
         persist_rollback_stage(conn, step, detail, "restoring_previous")?;
         let scope = scope.ok_or_else(|| {
-            format!("ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {}", before.scope)
+            format!(
+                "ANTIGRAVITY_BAD_DEPLOY_SCOPE: bad deploy scope: {}",
+                before.scope
+            )
         })?;
         let name = step
             .ext_id
@@ -1828,7 +1830,10 @@ fn mark_rollback_phase(
 ) {
     if let Err(e) = set_step_phase(conn, step.progress_id, phase, &step.detail) {
         *clean = false;
-        conflicts.push(format!("{}: progress phase update failed: {e}", step.ext_id));
+        conflicts.push(format!(
+            "{}: progress phase update failed: {e}",
+            step.ext_id
+        ));
     }
 }
 
@@ -1903,8 +1908,7 @@ fn rollback_applied_with_mode(
                 None
             }
         };
-        let original_state =
-            !current_read_error && mcp_original_matches(detail, &current_bytes);
+        let original_state = !current_read_error && mcp_original_matches(detail, &current_bytes);
         let res = if original_state {
             Ok(())
         } else if let Some(err) = validation_error {
@@ -1948,9 +1952,8 @@ fn rollback_applied_with_mode(
             if e.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:") {
                 match dao::record_manual_recovery_from_error_conn(conn, e, None) {
                     Ok(n) if n > 0 => {}
-                    Ok(_) => conflicts.push(
-                        "ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string(),
-                    ),
+                    Ok(_) => conflicts
+                        .push("ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string()),
                     Err(db_err) => conflicts.push(format!(
                         "ANTIGRAVITY_DATABASE_READ_FAIL: 持久化人工恢复记录失败: {db_err}"
                     )),
@@ -1984,7 +1987,10 @@ fn rollback_applied_with_mode(
                 if let Err(e) = set_step_phase(conn, step.progress_id, "rolled_back", &detail) {
                     clean = false;
                     failed_exts.insert(step.ext_id.clone());
-                    conflicts.push(format!("{}: progress phase update failed: {e}", step.ext_id));
+                    conflicts.push(format!(
+                        "{}: progress phase update failed: {e}",
+                        step.ext_id
+                    ));
                 }
             }
             Err(e) => {
@@ -1992,7 +1998,10 @@ fn rollback_applied_with_mode(
                 failed_exts.insert(step.ext_id.clone());
                 if let Err(pe) = set_step_phase(conn, step.progress_id, "rollback_failed", &detail)
                 {
-                    conflicts.push(format!("{}: progress phase update failed: {pe}", step.ext_id));
+                    conflicts.push(format!(
+                        "{}: progress phase update failed: {pe}",
+                        step.ext_id
+                    ));
                 }
                 conflicts.push(format!("{}: {e}", step.ext_id));
             }
@@ -2042,8 +2051,9 @@ fn finish_failed_preset_tx(
             })
             .map_err(|e| format!("ANTIGRAVITY_PRESET_READ_FAIL: progress inspect failed: {e}"))?;
         for row in mapped {
-            let (id, phase) = row
-                .map_err(|e| format!("ANTIGRAVITY_PRESET_READ_FAIL: progress inspect failed: {e}"))?;
+            let (id, phase) = row.map_err(|e| {
+                format!("ANTIGRAVITY_PRESET_READ_FAIL: progress inspect failed: {e}")
+            })?;
             if !header_ids.contains(&id)
                 && matches!(phase.as_str(), "prepared" | "applied" | "rollback_failed")
             {
@@ -2091,9 +2101,9 @@ fn action_is_mcp(action: &str) -> bool {
 /// 是否存在任意未收尾预设步骤（含批次头/MCP）；用于与工具启停批次统一互斥。
 pub(crate) fn has_unfinished_preset_step(conn: &Connection) -> Result<bool, String> {
     let rows = dao::list_all_preset_progress_conn(conn, TOOL).map_err(|e| e.to_string())?;
-    Ok(rows.iter().any(|r| {
-        matches!(r.phase.as_str(), "prepared" | "applied" | "rollback_failed")
-    }))
+    Ok(rows
+        .iter()
+        .any(|r| matches!(r.phase.as_str(), "prepared" | "applied" | "rollback_failed")))
 }
 
 pub(crate) fn has_active_mcp_base_conn(conn: &Connection) -> Result<bool, String> {
@@ -2112,7 +2122,10 @@ pub(crate) fn unfinished_preset_has_skill(conn: &Connection) -> Result<bool, Str
 }
 
 /// 恢复未完成预设批次：依据持久化进度与真实文件/账本逆序回滚；未完成时不覆盖新执行。
-pub(crate) fn recover_unfinished_preset_engine(home: &Path, conn: &Connection) -> Result<Vec<String>, String> {
+pub(crate) fn recover_unfinished_preset_engine(
+    home: &Path,
+    conn: &Connection,
+) -> Result<Vec<String>, String> {
     let rows = dao::list_all_preset_progress_conn(conn, TOOL).map_err(|e| e.to_string())?;
     let unfinished: Vec<dao::PresetProgressRecord> = rows
         .into_iter()
@@ -2121,9 +2134,8 @@ pub(crate) fn recover_unfinished_preset_engine(home: &Path, conn: &Connection) -
     if unfinished.is_empty() {
         return Ok(Vec::new());
     }
-    let groups: BTreeMap<String, Vec<dao::PresetProgressRecord>> = unfinished
-        .into_iter()
-        .fold(BTreeMap::new(), |mut acc, r| {
+    let groups: BTreeMap<String, Vec<dao::PresetProgressRecord>> =
+        unfinished.into_iter().fold(BTreeMap::new(), |mut acc, r| {
             acc.entry(r.preset_id.clone()).or_default().push(r);
             acc
         });
@@ -2157,12 +2169,15 @@ pub(crate) fn recover_unfinished_preset_engine(home: &Path, conn: &Connection) -
             detail,
         });
     }
-    let touches_mcp = header_touches_mcp || steps.iter().any(|s| matches!(s.kind, AppliedKind::Mcp));
+    let touches_mcp =
+        header_touches_mcp || steps.iter().any(|s| matches!(s.kind, AppliedKind::Mcp));
     if touches_mcp {
         let recoveries = dao::list_mcp_manual_recoveries_conn(conn).map_err(|e| {
             format!("ANTIGRAVITY_DATABASE_READ_FAIL: read mcp manual recoveries failed: {e}")
         })?;
-        let mcp_path_norm = ag_mcp::config_path(home).to_string_lossy().replace('\\', "/");
+        let mcp_path_norm = ag_mcp::config_path(home)
+            .to_string_lossy()
+            .replace('\\', "/");
         if recoveries
             .iter()
             .any(|rec| rec.target.replace('\\', "/") == mcp_path_norm)
@@ -2298,9 +2313,7 @@ fn cleanup_failed_apply(
     let unfinished = dao::list_preset_progress_conn(conn, preset_id, TOOL)
         .map(|rows| {
             rows.iter()
-                .filter(|r| {
-                    matches!(r.phase.as_str(), "prepared" | "applied" | "rollback_failed")
-                })
+                .filter(|r| matches!(r.phase.as_str(), "prepared" | "applied" | "rollback_failed"))
                 .count()
         })
         .unwrap_or(usize::MAX);
@@ -2344,7 +2357,8 @@ fn apply_preset_engine_inner(
                 .into(),
         );
     }
-    if enforce_platform_gate && !super::skill_write_enabled() && unfinished_preset_has_skill(conn)? {
+    if enforce_platform_gate && !super::skill_write_enabled() && unfinished_preset_has_skill(conn)?
+    {
         return Err(
             "ANTIGRAVITY_SKILL_WRITE_DISABLED: unfinished skill steps require recovery but skill write is closed; zero writes"
                 .into(),
@@ -2354,7 +2368,8 @@ fn apply_preset_engine_inner(
         let current = compute_apply_plan_revision(home, conn, preset_id)?;
         if current != expected {
             return Err(
-                "ANTIGRAVITY_PREVIEW_STALE: preset preview changed before apply; zero writes".into(),
+                "ANTIGRAVITY_PREVIEW_STALE: preset preview changed before apply; zero writes"
+                    .into(),
             );
         }
     }
@@ -2416,14 +2431,7 @@ fn apply_preset_engine_inner(
         run_dir: Some(run_dir.to_string_lossy().to_string()),
         ..Default::default()
     };
-    let header_id = log_step(
-        conn,
-        preset_id,
-        0,
-        "run_start",
-        "__run__",
-        &header_detail,
-    )?;
+    let header_id = log_step(conn, preset_id, 0, "run_start", "__run__", &header_detail)?;
     let setup_res: Result<(), String> = (|| {
         if !had_base {
             base_backups = capture_base_snapshot(home, conn)?;
@@ -2431,13 +2439,9 @@ fn apply_preset_engine_inner(
         }
         // MCP 基底独立捕获：纯 Skill 基底已存在时，首次涉及 MCP 也必须补建原文件备份；
         // 记录与批次头标记同一事务提交，保证失败清理只移除本次新增项。
-        if let Some(prepared) = prepare_base_mcp_if_needed(
-            home,
-            &conn,
-            &plan,
-            &mcp_path,
-            initial_mcp_rev.as_ref(),
-        )? {
+        if let Some(prepared) =
+            prepare_base_mcp_if_needed(home, &conn, &plan, &mcp_path, initial_mcp_rev.as_ref())?
+        {
             if let Some(bp) = &prepared.backup_path {
                 base_backups.push((bp.clone(), Some(prepared.record.original_sha.clone())));
             }
@@ -2446,9 +2450,9 @@ fn apply_preset_engine_inner(
                 .backup_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string());
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: base capture tx failed: {e}"))?;
+            let tx = conn.unchecked_transaction().map_err(|e| {
+                format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: base capture tx failed: {e}")
+            })?;
             dao::save_base_mcp_conn(&tx, &prepared.record).map_err(|e| e.to_string())?;
             let header_json = serde_json::to_string(&header_detail).map_err(|e| e.to_string())?;
             let updated = tx
@@ -2462,8 +2466,9 @@ fn apply_preset_engine_inner(
                     "ANTIGRAVITY_PRESET_COMMIT_FAIL: base capture header update affected {updated} rows"
                 ));
             }
-            tx.commit()
-                .map_err(|e| format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: base capture commit failed: {e}"))?;
+            tx.commit().map_err(|e| {
+                format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: base capture commit failed: {e}")
+            })?;
             created_mcp_base = true;
         }
         if plan.mcp.iter().any(|m| m.op.is_some()) {
@@ -2507,15 +2512,13 @@ fn apply_preset_engine_inner(
     })();
     if let Err(e) = setup_res {
         // 批次头与新建基底快照必须同事务处理；失败则保留日志与备份现场供恢复重试。
-        if let Err(cleanup_err) =
-            finish_failed_preset_tx(
-                conn,
-                Some(preset_id),
-                &[header_id],
-                captured_base,
-                created_mcp_base,
-            )
-        {
+        if let Err(cleanup_err) = finish_failed_preset_tx(
+            conn,
+            Some(preset_id),
+            &[header_id],
+            captured_base,
+            created_mcp_base,
+        ) {
             return Err(format!(
                 "{e}; ANTIGRAVITY_PRESET_COMMIT_FAIL: setup cleanup failed: {cleanup_err}; preserved"
             ));
@@ -2595,7 +2598,14 @@ fn apply_preset_engine_inner(
             target_missing_before: Some(before_missing),
             ..Default::default()
         };
-        let pid = match log_step(conn, preset_id, order, "disable", &rec.extension_id, &detail) {
+        let pid = match log_step(
+            conn,
+            preset_id,
+            order,
+            "disable",
+            &rec.extension_id,
+            &detail,
+        ) {
             Ok(pid) => pid,
             Err(e) => {
                 failure = Some(format!("{}: progress log failed: {e}", rec.extension_id));
@@ -2690,13 +2700,7 @@ fn apply_preset_engine_inner(
                     .to_string(),
             ),
             skill_digest: Some(skill.source_digest.clone()),
-            skill_revision: Some(
-                skill
-                    .current
-                    .as_ref()
-                    .map(|c| c.revision + 1)
-                    .unwrap_or(1),
-            ),
+            skill_revision: Some(skill.current.as_ref().map(|c| c.revision + 1).unwrap_or(1)),
             skill_expects_absent: Some(false),
             run_dir: Some(run_dir.to_string_lossy().to_string()),
             target_missing_before: Some(missing_target),
@@ -2710,10 +2714,7 @@ fn apply_preset_engine_inner(
         let pid = match log_step(conn, preset_id, order, action, &skill.extension_id, &detail) {
             Ok(pid) => pid,
             Err(e) => {
-                failure = Some(format!(
-                    "{}: progress log failed: {e}",
-                    skill.extension_id
-                ));
+                failure = Some(format!("{}: progress log failed: {e}", skill.extension_id));
                 break;
             }
         };
@@ -2854,10 +2855,7 @@ fn apply_preset_engine_inner(
             let pid = match log_step(conn, preset_id, order, action, &m.extension_id, &detail) {
                 Ok(pid) => pid,
                 Err(e) => {
-                    failure = Some(format!(
-                        "{}: progress log failed: {e}",
-                        m.extension_id
-                    ));
+                    failure = Some(format!("{}: progress log failed: {e}", m.extension_id));
                     break;
                 }
             };
@@ -2947,11 +2945,15 @@ fn apply_preset_engine_inner(
         let expected = mcp_rev.as_ref().or(initial_mcp_rev.as_ref());
         match (expected, ag_mcp::read_revision_result(&mcp_path)) {
             (Some(exp), Ok(cur)) if cur.exists == exp.exists && cur.sha256 == exp.sha256 => {}
-            (_, Ok(_)) => failure = Some(
-                "ANTIGRAVITY_MCP_STALE_REVISION: MCP changed before preset commit; preserving"
-                    .into(),
-            ),
-            (_, Err(e)) => failure = Some(format!("antigravity-mcp: commit precheck read failed: {e}")),
+            (_, Ok(_)) => {
+                failure = Some(
+                    "ANTIGRAVITY_MCP_STALE_REVISION: MCP changed before preset commit; preserving"
+                        .into(),
+                )
+            }
+            (_, Err(e)) => {
+                failure = Some(format!("antigravity-mcp: commit precheck read failed: {e}"))
+            }
         }
     }
 
@@ -2994,9 +2996,9 @@ fn apply_preset_engine_inner(
     let commit_res = (|| -> Result<(), String> {
         let base_mcp_now = dao::get_base_mcp_conn(conn, TOOL).map_err(|e| e.to_string())?;
         let owned_mcp = compute_preset_mcp_owned_names(home, &plan, base_mcp_now.as_ref())?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: preset commit transaction failed: {e}"))?;
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            format!("ANTIGRAVITY_PRESET_COMMIT_FAIL: preset commit transaction failed: {e}")
+        })?;
         tx.execute(
             "UPDATE tool_base_snapshots SET active_preset_id = ?2 WHERE tool_id = ?1",
             rusqlite::params![TOOL, preset_id],
@@ -3015,7 +3017,9 @@ fn apply_preset_engine_inner(
                 None => {
                     let base = dao::get_base_mcp_conn(&tx, TOOL)
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "ANTIGRAVITY_DEPLOY_CONFLICT: MCP base record missing".to_string())?;
+                        .ok_or_else(|| {
+                            "ANTIGRAVITY_DEPLOY_CONFLICT: MCP base record missing".to_string()
+                        })?;
                     base.original_sha
                 }
             };
@@ -3027,8 +3031,7 @@ fn apply_preset_engine_inner(
                 );
             }
         }
-        dao::set_preset_mcp_ownership_conn(&tx, TOOL, &owned_mcp)
-            .map_err(|e| e.to_string())?;
+        dao::set_preset_mcp_ownership_conn(&tx, TOOL, &owned_mcp).map_err(|e| e.to_string())?;
         tx.execute(
             "UPDATE antigravity_preset_progress SET phase = 'committed'
              WHERE preset_id = ?1 AND tool_id = ?2
@@ -3085,9 +3088,9 @@ fn apply_preset_engine_inner(
             reason,
             business_committed: true,
         });
-        result
-            .cleanup_warnings
-            .push(format!("ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"));
+        result.cleanup_warnings.push(format!(
+            "ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"
+        ));
     }
     Ok(result)
 }
@@ -3139,7 +3142,8 @@ pub(crate) fn apply_preset_engine_expected(
             if msg.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:") {
                 match dao::record_manual_recovery_from_error_conn(conn, msg, expected_revision) {
                     Ok(n) if n > 0 => {}
-                    Ok(_) => persist_errs.push("ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string()),
+                    Ok(_) => persist_errs
+                        .push("ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string()),
                     Err(db_err) => persist_errs.push(format!(
                         "ANTIGRAVITY_DATABASE_READ_FAIL: 持久化人工恢复记录失败: {db_err}"
                     )),
@@ -3223,10 +3227,8 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
     let base = dao::list_base_deployments_conn(conn).map_err(|e| e.to_string())?;
     let base_mcp = dao::get_base_mcp_conn(conn, TOOL).map_err(|e| e.to_string())?;
     let current = dao::list_deployments_conn(conn).map_err(|e| e.to_string())?;
-    let base_by_id: BTreeMap<&str, &dao::BaseDeploymentRecord> = base
-        .iter()
-        .map(|b| (b.extension_id.as_str(), b))
-        .collect();
+    let base_by_id: BTreeMap<&str, &dao::BaseDeploymentRecord> =
+        base.iter().map(|b| (b.extension_id.as_str(), b)).collect();
     let mut conflicts = Vec::new();
     let mut remove_ids: BTreeSet<String> = BTreeSet::new();
     let mut remove_missing: BTreeMap<String, bool> = BTreeMap::new();
@@ -3257,11 +3259,15 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
                 continue;
             }
             if actual.is_none() {
-                let name = cur
-                    .extension_id
-                    .strip_prefix("skill-")
-                    .ok_or_else(|| format!("ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}", cur.extension_id))?;
-                if package::digest_package(&repo_skill_path(home, name)).ok().as_deref()
+                let name = cur.extension_id.strip_prefix("skill-").ok_or_else(|| {
+                    format!(
+                        "ANTIGRAVITY_INVALID_REPO_ID: bad repo id: {}",
+                        cur.extension_id
+                    )
+                })?;
+                if package::digest_package(&repo_skill_path(home, name))
+                    .ok()
+                    .as_deref()
                     != Some(cur.deployed_digest.as_str())
                 {
                     conflicts.push(format!(
@@ -3275,7 +3281,12 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
             remove_missing.insert(cur.extension_id.clone(), actual.is_none());
             preview_items.push(RestorePreviewItem {
                 extension_id: cur.extension_id.clone(),
-                action: if base_hit.is_some() { "migrate" } else { "disable" }.into(),
+                action: if base_hit.is_some() {
+                    "migrate"
+                } else {
+                    "disable"
+                }
+                .into(),
                 current_scope: Some(cur.scope.clone()),
                 target_scope: base_hit.map(|b| b.scope.clone()),
             });
@@ -3308,9 +3319,9 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
         match target_digest(&target) {
             Ok(None) => {}
             Ok(Some(_)) => {
-                let removed_owns = current.iter().any(|c| {
-                    remove_ids.contains(&c.extension_id) && c.target_key == b.target_key
-                });
+                let removed_owns = current
+                    .iter()
+                    .any(|c| remove_ids.contains(&c.extension_id) && c.target_key == b.target_key);
                 if !removed_owns {
                     conflicts.push(format!(
                         "{}: restore target occupied externally; preserving",
@@ -3325,16 +3336,11 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
             }
         }
         // 恢复来源必须与基底原部署摘要严格一致：备份或仓库均可，但不得用更新后的不同版本替代。
-        let backup_ok = b
-            .backup_path
-            .as_deref()
-            .map(Path::new)
-            .is_some_and(|p| {
-                deploy::managed_work_path(home, p)
-                    && p.is_dir()
-                    && package::digest_package(p).ok().as_deref()
-                        == Some(b.deployed_digest.as_str())
-            });
+        let backup_ok = b.backup_path.as_deref().map(Path::new).is_some_and(|p| {
+            deploy::managed_work_path(home, p)
+                && p.is_dir()
+                && package::digest_package(p).ok().as_deref() == Some(b.deployed_digest.as_str())
+        });
         let repo_ok = b
             .extension_id
             .strip_prefix("skill-")
@@ -3407,8 +3413,8 @@ fn analyze_restore(home: &Path, conn: &Connection) -> Result<RestoreAnalysis, St
             } else {
                 mcp_needs_restore = true;
                 mcp_expected_current_existed = !m.applied_sha.is_empty();
-                mcp_expected_current_sha = (!m.applied_sha.is_empty())
-                    .then(|| m.applied_sha.clone());
+                mcp_expected_current_sha =
+                    (!m.applied_sha.is_empty()).then(|| m.applied_sha.clone());
                 mcp_action = Some("restore".into());
             }
         } else {
@@ -3586,10 +3592,7 @@ fn collect_detail_allowed(
     }
 }
 
-fn collect_steps_allowed(
-    steps: &[AppliedStep],
-    run_dir: &Path,
-) -> Vec<(PathBuf, Option<String>)> {
+fn collect_steps_allowed(steps: &[AppliedStep], run_dir: &Path) -> Vec<(PathBuf, Option<String>)> {
     let mut map = BTreeMap::new();
     for step in steps {
         collect_detail_allowed(&step.detail, run_dir, &mut map);
@@ -3616,7 +3619,10 @@ fn cleanup_empty_dir_chain(mut dir: &Path, stop: &Path) {
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) => break,
+                ) =>
+            {
+                break
+            }
             Err(_) => break,
         }
         let Some(parent) = dir.parent() else {
@@ -3665,10 +3671,7 @@ fn cleanup_recorded_path(
         return false;
     }
     let Some(expected) = expected_digest.filter(|d| !d.is_empty()) else {
-        errors.push(format!(
-            "{}: no recorded digest; preserved",
-            path.display()
-        ));
+        errors.push(format!("{}: no recorded digest; preserved", path.display()));
         return false;
     };
     let verified = if meta.is_dir() {
@@ -3723,7 +3726,10 @@ fn cleanup_batch_run_dir(
     match std::fs::symlink_metadata(run_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            errors.push(format!("{}: lstat failed: {e}; preserved", run_dir.display()));
+            errors.push(format!(
+                "{}: lstat failed: {e}; preserved",
+                run_dir.display()
+            ));
             return;
         }
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -3745,13 +3751,7 @@ fn cleanup_batch_run_dir(
             ));
             continue;
         }
-        let _ = cleanup_recorded_path(
-            home,
-            &path,
-            digest.as_deref(),
-            run_dir,
-            errors,
-        );
+        let _ = cleanup_recorded_path(home, &path, digest.as_deref(), run_dir, errors);
     }
     match std::fs::remove_dir(run_dir) {
         Ok(()) => {}
@@ -3842,7 +3842,9 @@ fn cleanup_restore_run_dir(
     let mut errors = Vec::new();
     cleanup_batch_run_dir(home, run_dir, allowed, &mut errors);
     for e in errors {
-        target.push(format!("ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"));
+        target.push(format!(
+            "ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"
+        ));
     }
 }
 
@@ -3892,7 +3894,8 @@ fn run_apply_before_commit_hook() {
 }
 
 fn restore_steps_unfinished(conn: &Connection) -> Result<usize, String> {
-    let rows = dao::list_preset_progress_conn(conn, "__restore__", TOOL).map_err(|e| e.to_string())?;
+    let rows =
+        dao::list_preset_progress_conn(conn, "__restore__", TOOL).map_err(|e| e.to_string())?;
     Ok(rows
         .iter()
         .filter(|r| matches!(r.phase.as_str(), "prepared" | "applied" | "rollback_failed"))
@@ -3937,7 +3940,8 @@ pub(crate) fn restore_preset_engine_expected(
             if msg.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:") {
                 match dao::record_manual_recovery_from_error_conn(conn, msg, expected_revision) {
                     Ok(n) if n > 0 => {}
-                    Ok(_) => persist_errs.push("ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string()),
+                    Ok(_) => persist_errs
+                        .push("ANTIGRAVITY_DATABASE_READ_FAIL: 未解析到人工恢复记录".to_string()),
                     Err(db_err) => persist_errs.push(format!(
                         "ANTIGRAVITY_DATABASE_READ_FAIL: 持久化人工恢复记录失败: {db_err}"
                     )),
@@ -4121,7 +4125,14 @@ fn restore_preset_engine_inner(
             target_missing_before: Some(before_missing),
             ..Default::default()
         };
-        let pid = match log_step(conn, "__restore__", order, "restore_disable", &cur.extension_id, &detail) {
+        let pid = match log_step(
+            conn,
+            "__restore__",
+            order,
+            "restore_disable",
+            &cur.extension_id,
+            &detail,
+        ) {
             Ok(pid) => pid,
             Err(e) => {
                 failure = Some(format!("{}: progress log failed: {e}", cur.extension_id));
@@ -4184,16 +4195,12 @@ fn restore_preset_engine_inner(
                     break;
                 }
             };
-            let backup_source = b
-                .backup_path
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|p| {
-                    deploy::managed_work_path(home, p)
-                        && p.is_dir()
-                        && package::digest_package(p).ok().as_deref()
-                            == Some(b.deployed_digest.as_str())
-                });
+            let backup_source = b.backup_path.as_deref().map(PathBuf::from).filter(|p| {
+                deploy::managed_work_path(home, p)
+                    && p.is_dir()
+                    && package::digest_package(p).ok().as_deref()
+                        == Some(b.deployed_digest.as_str())
+            });
             let source = match backup_source {
                 Some(p) => p,
                 None => {
@@ -4239,7 +4246,14 @@ fn restore_preset_engine_inner(
                 target_missing_before: Some(target_missing),
                 ..Default::default()
             };
-            let pid = match log_step(conn, "__restore__", order, "restore_deploy", &b.extension_id, &detail) {
+            let pid = match log_step(
+                conn,
+                "__restore__",
+                order,
+                "restore_deploy",
+                &b.extension_id,
+                &detail,
+            ) {
                 Ok(pid) => pid,
                 Err(e) => {
                     failure = Some(format!("{}: progress log failed: {e}", b.extension_id));
@@ -4386,8 +4400,9 @@ fn restore_preset_engine_inner(
                 match ag_mcp::snapshot_to_backup(&mcp_path, &before_backup) {
                     Ok(v) => v,
                     Err(e) => {
-                        failure =
-                            Some(format!("antigravity-mcp: snapshot before restore failed: {e}"));
+                        failure = Some(format!(
+                            "antigravity-mcp: snapshot before restore failed: {e}"
+                        ));
                         None
                     }
                 }
@@ -4414,14 +4429,22 @@ fn restore_preset_engine_inner(
                         .then(|| before_backup.to_string_lossy().to_string()),
                     mcp_original_existed: Some(before_existed),
                     mcp_original_sha: before_sha.clone(),
-                    mcp_after_sha: m.original_existed
+                    mcp_after_sha: m
+                        .original_existed
                         .then(|| m.original_sha.clone())
                         .filter(|s| !s.is_empty()),
                     mcp_after_existed: Some(m.original_existed),
                     run_dir: Some(run_dir.to_string_lossy().to_string()),
                     ..Default::default()
                 };
-                let pid = match log_step(conn, "__restore__", order, "restore_mcp", "antigravity-mcp", &detail) {
+                let pid = match log_step(
+                    conn,
+                    "__restore__",
+                    order,
+                    "restore_mcp",
+                    "antigravity-mcp",
+                    &detail,
+                ) {
                     Ok(pid) => pid,
                     Err(e) => {
                         failure = Some(format!("antigravity-mcp: progress log failed: {e}"));
@@ -4502,11 +4525,13 @@ fn restore_preset_engine_inner(
 
     if let Some(err) = failure {
         result.conflicts.push(err);
-        let skip_mcp = result
-            .conflicts
-            .iter()
-            .any(|c| c.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:") || c.contains("持久化人工恢复记录失败") || c.contains("未解析到人工恢复记录"));
-        let clean = rollback_applied_with_mode(home, conn, &applied, &mut result.conflicts, skip_mcp);
+        let skip_mcp = result.conflicts.iter().any(|c| {
+            c.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:")
+                || c.contains("持久化人工恢复记录失败")
+                || c.contains("未解析到人工恢复记录")
+        });
+        let clean =
+            rollback_applied_with_mode(home, conn, &applied, &mut result.conflicts, skip_mcp);
         for d in &mut result.cleanup_warning_details {
             d.business_committed = false;
         }
@@ -4535,7 +4560,9 @@ fn restore_preset_engine_inner(
         return Ok(result);
     }
 
-    let active_preset = match crate::database::dao::base_snapshot::try_get_base_snapshot_conn(conn, TOOL) {
+    let active_preset = match crate::database::dao::base_snapshot::try_get_base_snapshot_conn(
+        conn, TOOL,
+    ) {
         Ok(Some((active, _))) => active,
         Ok(None) => None,
         Err(e) => {
@@ -4602,9 +4629,9 @@ fn restore_preset_engine_inner(
         tx.commit().map_err(|e| e.to_string())
     })();
     if let Err(e) = destroy_res {
-        result
-            .conflicts
-            .push(format!("DB_SNAPSHOT_DESTROY_FAIL: snapshot destroy failed: {e}"));
+        result.conflicts.push(format!(
+            "DB_SNAPSHOT_DESTROY_FAIL: snapshot destroy failed: {e}"
+        ));
         let clean = rollback_applied(home, conn, &applied, &mut result.conflicts);
         for d in &mut result.cleanup_warning_details {
             d.business_committed = false;
@@ -4657,9 +4684,9 @@ fn restore_preset_engine_inner(
             reason,
             business_committed: true,
         });
-        result
-            .cleanup_warnings
-            .push(format!("ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"));
+        result.cleanup_warnings.push(format!(
+            "ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: leftover files preserved: {e}"
+        ));
     }
     Ok(result)
 }
@@ -4878,9 +4905,7 @@ mod tests {
         assert!(restored.conflicts.is_empty(), "{:?}", restored.conflicts);
         assert!(Scope::CliOnly.dir(home).join("a").is_dir());
         assert!(!Scope::Shared.dir(home).join("a").exists());
-        let rec = dao::get_deployment_conn(&conn, "skill-a")
-            .unwrap()
-            .unwrap();
+        let rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         assert_eq!(rec.scope, "cliOnly");
     }
 
@@ -4934,23 +4959,20 @@ mod tests {
         )
         .unwrap();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let res = apply_preset_engine_inner(
-            home,
-            &conn,
-            &p,
-            false,
-            None,
-            &|path, rev, op| {
-                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n == 1 {
-                    return Err("ANTIGRAVITY_MCP_WRITE_TMP: injected failure".into());
-                }
-                ag_mcp::write_config(path, rev, op)
-            },
-        )
+        let res = apply_preset_engine_inner(home, &conn, &p, false, None, &|path, rev, op| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                return Err("ANTIGRAVITY_MCP_WRITE_TMP: injected failure".into());
+            }
+            ag_mcp::write_config(path, rev, op)
+        })
         .unwrap();
         assert!(!res.failures.is_empty(), "应报告失败");
-        assert!(res.conflicts.is_empty(), "回滚不应冲突: {:?}", res.conflicts);
+        assert!(
+            res.conflicts.is_empty(),
+            "回滚不应冲突: {:?}",
+            res.conflicts
+        );
         let progress = dao::list_preset_progress_conn(&conn, &p, TOOL).unwrap();
         assert!(
             progress.iter().any(|r| r.phase == "rolled_back"),
@@ -5046,9 +5068,7 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         assert!(Scope::Shared.dir(home).join("a").is_dir());
         assert!(Scope::CliOnly.dir(home).join("b").is_dir());
-        let r = dao::get_deployment_conn(&conn, "skill-b")
-            .unwrap()
-            .unwrap();
+        let r = dao::get_deployment_conn(&conn, "skill-b").unwrap().unwrap();
         assert_eq!(r.scope, "cliOnly");
     }
 
@@ -5294,9 +5314,7 @@ mod tests {
         assert!(err.contains("SKILL_WRITE_DISABLED"), "{err}");
         assert!(Scope::Shared.dir(home).join("a").is_dir());
         assert_eq!(std::fs::read(&mcp_path).unwrap(), before);
-        assert!(
-            crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_none()
-        );
+        assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_none());
     }
 
     #[test]
@@ -5320,7 +5338,11 @@ mod tests {
             name: Some("b".into()),
             skill_scope: Some("shared".into()),
             skill_target: Some(
-                Scope::Shared.dir(home).join("b").to_string_lossy().to_string(),
+                Scope::Shared
+                    .dir(home)
+                    .join("b")
+                    .to_string_lossy()
+                    .to_string(),
             ),
             skill_digest: Some(digest),
             ..Default::default()
@@ -5445,9 +5467,7 @@ mod tests {
         let restored = restore_preset_engine(home, &conn, false).unwrap();
         assert!(!restored.conflicts.is_empty());
         assert!(!Scope::CliOnly.dir(home).join("a").exists());
-        assert!(
-            crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some()
-        );
+        assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some());
     }
 
     #[test]
@@ -5505,9 +5525,7 @@ mod tests {
         let restored = restore_preset_engine(home, &conn, false).unwrap();
         assert!(!restored.conflicts.is_empty());
         assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), user_edit);
-        assert!(
-            crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some()
-        );
+        assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some());
         let _ = make_skill;
         let _ = "b";
     }
@@ -5579,7 +5597,8 @@ mod tests {
             &[("skill-a", "shared")],
         );
         apply_preset_engine(home, &conn, &p, false).unwrap();
-        let external = br#"{"mcpServers":{"native":{"command":"keep"},"external":{"command":"x"}}}"#;
+        let external =
+            br#"{"mcpServers":{"native":{"command":"keep"},"external":{"command":"x"}}}"#;
         let hook_home = home.to_path_buf();
         let hook_bytes = external.to_vec();
         RESTORE_RACE_HOOK.with(|h| {
@@ -5589,12 +5608,16 @@ mod tests {
         });
         let res = restore_preset_engine(home, &conn, false).unwrap();
         assert!(
-            res.conflicts.iter().any(|c| c.contains("ANTIGRAVITY_MCP_STALE_REVISION")),
+            res.conflicts
+                .iter()
+                .any(|c| c.contains("ANTIGRAVITY_MCP_STALE_REVISION")),
             "{:?}",
             res.conflicts
         );
         assert_eq!(std::fs::read(&mcp_path).unwrap(), external.to_vec());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(!deploy::work_root(home).join("restore-runs").exists());
     }
 
@@ -5618,32 +5641,24 @@ mod tests {
         );
         let original_bytes = original.as_bytes().to_vec();
         let mcp_for_hook = mcp_path.clone();
-        let res = apply_preset_engine_inner(
-            home,
-            &conn,
-            &p,
-            false,
-            None,
-            &move |path, rev, op| {
-                ag_mcp::write_config(path, rev, op)?;
-                assert_ne!(
-                    std::fs::read(&mcp_for_hook).unwrap(),
-                    original_bytes,
-                    "真实写入必须先发生副作用再模拟回执丢失"
-                );
-                Err("ANTIGRAVITY_MCP_WRITE_FAIL: simulated ack lost after side effect".into())
-            },
-        )
+        let res = apply_preset_engine_inner(home, &conn, &p, false, None, &move |path, rev, op| {
+            ag_mcp::write_config(path, rev, op)?;
+            assert_ne!(
+                std::fs::read(&mcp_for_hook).unwrap(),
+                original_bytes,
+                "真实写入必须先发生副作用再模拟回执丢失"
+            );
+            Err("ANTIGRAVITY_MCP_WRITE_FAIL: simulated ack lost after side effect".into())
+        })
         .unwrap();
         assert!(!res.failures.is_empty());
         assert_eq!(std::fs::read(&mcp_path).unwrap(), original.as_bytes());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_none());
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
-        assert!(
-            rows.iter().all(|r| r.phase == "rolled_back"),
-            "{rows:?}"
-        );
+        assert!(rows.iter().all(|r| r.phase == "rolled_back"), "{rows:?}");
         assert!(!deploy::work_root(home).join("preset-runs").exists());
     }
 
@@ -5665,7 +5680,12 @@ mod tests {
         let work = deploy::work_root(home);
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("preset-base"), b"blocker").unwrap();
-        let p = make_preset(&conn, "setup-fail", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "setup-fail",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let err = apply_preset_engine(home, &conn, &p, false).unwrap_err();
         assert!(!err.is_empty());
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
@@ -5693,7 +5713,8 @@ mod tests {
         .unwrap();
         let current = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let mut before = current.clone();
-        before.deployed_digest = "0000000000000000000000000000000000000000000000000000000000000000".into();
+        before.deployed_digest =
+            "0000000000000000000000000000000000000000000000000000000000000000".into();
         let err = restore_skill_prestate(home, &conn, "skill-a", &before, None).unwrap_err();
         assert!(err.contains("rollback source"), "{err}");
         let still = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
@@ -5706,7 +5727,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let home = t.path();
         let conn = mem();
-        let run_dir = deploy::work_root(home).join("preset-runs").join("run-clean");
+        let run_dir = deploy::work_root(home)
+            .join("preset-runs")
+            .join("run-clean");
         std::fs::create_dir_all(&run_dir).unwrap();
         let backup = run_dir.join("mcp-original");
         std::fs::write(&backup, b"x").unwrap();
@@ -5747,7 +5770,10 @@ mod tests {
             "",
             "tool",
             Some(TOOL),
-            &[("skill-a".into(), "skill".into()), ("skill-b".into(), "skill".into())],
+            &[
+                ("skill-a".into(), "skill".into()),
+                ("skill-b".into(), "skill".into()),
+            ],
             Some(&scopes),
         )
         .unwrap();
@@ -5758,13 +5784,19 @@ mod tests {
             "",
             "tool",
             Some(TOOL),
-            &[("skill-a".into(), "skill".into()), ("skill-b".into(), "skill".into())],
+            &[
+                ("skill-a".into(), "skill".into()),
+                ("skill-b".into(), "skill".into()),
+            ],
             None,
         )
         .unwrap();
         assert_eq!(
             preset_dao::get_preset_antigravity_scopes(&conn, &id),
-            vec![("skill-a".into(), "shared".into()), ("skill-b".into(), "cliOnly".into())]
+            vec![
+                ("skill-a".into(), "shared".into()),
+                ("skill-b".into(), "cliOnly".into())
+            ]
         );
         preset_dao::update_preset_with_scopes_conn(
             &conn,
@@ -5802,7 +5834,12 @@ mod tests {
         let conn = mem();
         let run_dir = deploy::work_root(home).join("preset-runs").join("run-keep");
         std::fs::create_dir_all(&run_dir).unwrap();
-        let p = make_preset(&conn, "clean-block", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "clean-block",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let header_detail = StepDetail {
             run_dir: Some(run_dir.to_string_lossy().to_string()),
             ..Default::default()
@@ -5810,7 +5847,13 @@ mod tests {
         let header_id = log_step(&conn, &p, 0, "run_start", "__run__", &header_detail).unwrap();
         let detail = StepDetail {
             skill_scope: Some("shared".into()),
-            skill_target: Some(Scope::Shared.dir(home).join("a").to_string_lossy().to_string()),
+            skill_target: Some(
+                Scope::Shared
+                    .dir(home)
+                    .join("a")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
             skill_digest: Some("d".into()),
             skill_revision: Some(1),
             run_dir: Some(run_dir.to_string_lossy().to_string()),
@@ -5835,7 +5878,10 @@ mod tests {
         assert!(run_dir.exists(), "存在未收尾步骤时不得清理运行目录");
     }
 
-    fn prepare_rollback_step_fixture(home: &Path, conn: &Connection) -> (dao::DeploymentRecord, dao::DeploymentRecord, PathBuf) {
+    fn prepare_rollback_step_fixture(
+        home: &Path,
+        conn: &Connection,
+    ) -> (dao::DeploymentRecord, dao::DeploymentRecord, PathBuf) {
         make_skill(home, "a", "A1");
         let repo = repo_skill_path(home, "a");
         deploy::deploy_skill_engine(home, conn, "skill-a", "a", Scope::Shared, &repo).unwrap();
@@ -5884,13 +5930,16 @@ mod tests {
         .unwrap();
         // 模拟撤销当前部署后进程退出
         deploy::undeploy_skill(home, &conn, "skill-a").unwrap();
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         recover_unfinished_preset_engine(home, &conn).unwrap();
         let restored = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         assert_eq!(restored.scope, before.scope);
         assert_eq!(restored.deployed_digest, before.deployed_digest);
         assert_eq!(
-            std::fs::read_to_string(Scope::Shared.dir(home).join("a/references/probe.txt")).unwrap(),
+            std::fs::read_to_string(Scope::Shared.dir(home).join("a/references/probe.txt"))
+                .unwrap(),
             "A1"
         );
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
@@ -5903,7 +5952,15 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
         let current = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         let mut before = current.clone();
         before.revision += 50; // 模拟恢复后的 revision 与旧记录不一致
@@ -5928,7 +5985,8 @@ mod tests {
             &serde_json::to_string(&detail).unwrap(),
         )
         .unwrap();
-        let before_bytes = std::fs::read(Scope::Shared.dir(home).join("a/references/probe.txt")).unwrap();
+        let before_bytes =
+            std::fs::read(Scope::Shared.dir(home).join("a/references/probe.txt")).unwrap();
         recover_unfinished_preset_engine(home, &conn).unwrap();
         assert_eq!(
             std::fs::read(Scope::Shared.dir(home).join("a/references/probe.txt")).unwrap(),
@@ -5950,8 +6008,21 @@ mod tests {
         let mcp_path = ag_mcp::config_path(home);
         std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
         std::fs::write(&mcp_path, r#"{"mcpServers":{"native":{"command":"keep"}}}"#).unwrap();
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
-        let p_skill = make_preset(&conn, "skill-only", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
+        let p_skill = make_preset(
+            &conn,
+            "skill-only",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         apply_preset_engine(home, &conn, &p_skill, false).unwrap();
         assert!(dao::get_base_mcp_conn(&conn, TOOL).unwrap().is_none());
         let p_mixed = preset_dao::create_preset_with_scopes_conn(
@@ -5960,7 +6031,10 @@ mod tests {
             "",
             "tool",
             Some(TOOL),
-            &[("skill-b".into(), "skill".into()), ("mcp-m1".into(), "mcp".into())],
+            &[
+                ("skill-b".into(), "skill".into()),
+                ("mcp-m1".into(), "mcp".into()),
+            ],
             Some(&BTreeMap::from([("skill-b".into(), "shared".into())])),
         )
         .unwrap();
@@ -5977,7 +6051,9 @@ mod tests {
             crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some(),
             "此前有效的 Skill 基底必须保留"
         );
-        assert!(!deploy::work_root(home).join("preset-base/mcp-original").exists());
+        assert!(!deploy::work_root(home)
+            .join("preset-base/mcp-original")
+            .exists());
         assert_eq!(
             std::fs::read(&mcp_path).unwrap(),
             br#"{"mcpServers":{"native":{"command":"keep"}}}"#
@@ -6009,11 +6085,15 @@ mod tests {
         });
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         assert!(
-            res.failures.iter().any(|e| e.contains("ANTIGRAVITY_MCP_STALE_REVISION")),
+            res.failures
+                .iter()
+                .any(|e| e.contains("ANTIGRAVITY_MCP_STALE_REVISION")),
             "{:?}",
             res.failures
         );
-        assert!(std::fs::read_to_string(&mcp_path).unwrap().contains("external"));
+        assert!(std::fs::read_to_string(&mcp_path)
+            .unwrap()
+            .contains("external"));
         assert!(dao::get_base_mcp_conn(&conn, TOOL).unwrap().is_none());
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_none());
     }
@@ -6023,7 +6103,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let home = t.path();
         let conn = mem();
-        let run_dir = deploy::work_root(home).join("preset-runs").join("step-only");
+        let run_dir = deploy::work_root(home)
+            .join("preset-runs")
+            .join("step-only");
         std::fs::create_dir_all(&run_dir).unwrap();
         let backup = run_dir.join("mcp-original");
         std::fs::write(&backup, b"x").unwrap();
@@ -6066,7 +6148,13 @@ mod tests {
             before: None,
             after: None,
             skill_scope: Some("shared".into()),
-            skill_target: Some(Scope::Shared.dir(home).join("a").to_string_lossy().to_string()),
+            skill_target: Some(
+                Scope::Shared
+                    .dir(home)
+                    .join("a")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
             skill_digest: Some(current.deployed_digest.clone()),
             skill_revision: Some(1),
             rollback_stage: Some("removing_current".into()),
@@ -6123,7 +6211,12 @@ mod tests {
         )
         .unwrap();
         let run_dir_str = run_dir.to_string_lossy().to_string();
-        let p = make_preset(&conn, "b3-clean", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "b3-clean",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let header_detail = StepDetail {
             run_dir: Some(run_dir_str.clone()),
             mcp_base_created: Some(true),
@@ -6155,14 +6248,30 @@ mod tests {
             crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some(),
             "未收尾步骤存在时不得删除 Skill 基底"
         );
-        assert!(dao::get_base_mcp_conn(&conn, TOOL).unwrap().is_some(), "不得删除 MCP 基底");
+        assert!(
+            dao::get_base_mcp_conn(&conn, TOOL).unwrap().is_some(),
+            "不得删除 MCP 基底"
+        );
         let rows = dao::list_preset_progress_conn(&conn, &p, TOOL).unwrap();
         let header = rows.iter().find(|r| r.action == "run_start").unwrap();
         assert_eq!(header.phase, "prepared", "批次头不得先标记 rolled_back");
         assert!(run_dir.exists() && backup.exists() && mcp_backup.exists());
         // 既有 Skill 基底 + 本批次新增 MCP 基底场景：同样整事务回滚保留
-        let p2 = make_preset(&conn, "b3-clean2", &[("skill-b", "skill")], &[("skill-b", "shared")]);
-        let header_id2 = log_step(&conn, &p2, 0, "run_start", "__run__", &StepDetail::default()).unwrap();
+        let p2 = make_preset(
+            &conn,
+            "b3-clean2",
+            &[("skill-b", "skill")],
+            &[("skill-b", "shared")],
+        );
+        let header_id2 = log_step(
+            &conn,
+            &p2,
+            0,
+            "run_start",
+            "__run__",
+            &StepDetail::default(),
+        )
+        .unwrap();
         log_step(&conn, &p2, 1, "deploy", "skill-b", &StepDetail::default()).unwrap();
         let mut result2 = crate::services::preset::ApplyResult::default();
         let cleaned2 = cleanup_failed_apply(
@@ -6188,7 +6297,15 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
         let target = Scope::Shared.dir(home).join("a");
         std::fs::write(target.join("references/probe.txt"), "external").unwrap();
         let err = capture_base_snapshot(home, &conn).unwrap_err();
@@ -6222,7 +6339,9 @@ mod tests {
         let err = apply_preset_engine(home, &conn, &p, false).unwrap_err();
         assert!(err.contains("original version source unavailable"), "{err}");
         assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), original);
-        assert!(dao::list_all_preset_progress_conn(&conn, TOOL).unwrap().is_empty());
+        assert!(dao::list_all_preset_progress_conn(&conn, TOOL)
+            .unwrap()
+            .is_empty());
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_none());
         assert!(!Scope::Shared.dir(home).join("a").exists());
     }
@@ -6253,7 +6372,9 @@ mod tests {
         });
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         assert!(
-            res.failures.iter().any(|e| e.contains("skill final state mismatch")),
+            res.failures
+                .iter()
+                .any(|e| e.contains("skill final state mismatch")),
             "{:?}",
             res.failures
         );
@@ -6273,7 +6394,12 @@ mod tests {
         make_skill(home, "a", "A1");
         let repo = repo_skill_path(home, "a");
         deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo).unwrap();
-        let p = make_preset(&conn, "noop-final", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "noop-final",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let target = Scope::Shared.dir(home).join("a");
         let hook_target = target.clone();
         APPLY_BEFORE_COMMIT_HOOK.with(|h| {
@@ -6283,7 +6409,9 @@ mod tests {
         });
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         assert!(
-            res.failures.iter().any(|e| e.contains("NoOp skill changed before commit")),
+            res.failures
+                .iter()
+                .any(|e| e.contains("NoOp skill changed before commit")),
             "{:?}",
             res.failures
         );
@@ -6321,12 +6449,10 @@ mod tests {
         .unwrap();
         let err = recover_unfinished_preset_engine(home, &conn).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
-        assert!(
-            std::fs::symlink_metadata(&mcp_path)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(std::fs::symlink_metadata(&mcp_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
         assert_eq!(rows[0].phase, "rollback_failed");
     }
@@ -6338,25 +6464,48 @@ mod tests {
         let conn = mem();
         make_skill(home, "a", "A1");
         make_skill(home, "b", "B1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
-        let p_b = make_preset(&conn, "only-b", &[("skill-b", "skill")], &[("skill-b", "shared")]);
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
+        let p_b = make_preset(
+            &conn,
+            "only-b",
+            &[("skill-b", "skill")],
+            &[("skill-b", "shared")],
+        );
         let res = apply_preset_engine(home, &conn, &p_b, false).unwrap();
         assert!(res.failures.is_empty(), "{:?}", res.failures);
         // 当前预设在 B；删除 B 目标且仓库升级为 B2
         std::fs::remove_dir_all(Scope::Shared.dir(home).join("b")).unwrap();
-        std::fs::write(repo_skill_path(home, "b").join("references/probe.txt"), "B2").unwrap();
+        std::fs::write(
+            repo_skill_path(home, "b").join("references/probe.txt"),
+            "B2",
+        )
+        .unwrap();
         let restored = restore_preset_engine(home, &conn, false).unwrap();
         assert!(
             restored
                 .conflicts
                 .iter()
-                .any(|c| c.contains("current target missing and original version source unavailable")),
+                .any(|c| c
+                    .contains("current target missing and original version source unavailable")),
             "{:?}",
             restored.conflicts
         );
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some());
-        assert!(dao::get_deployment_conn(&conn, "skill-b").unwrap().is_some());
-        assert!(!Scope::Shared.dir(home).join("a").exists(), "冲突必须零写入");
+        assert!(dao::get_deployment_conn(&conn, "skill-b")
+            .unwrap()
+            .is_some());
+        assert!(
+            !Scope::Shared.dir(home).join("a").exists(),
+            "冲突必须零写入"
+        );
     }
 
     #[test]
@@ -6365,8 +6514,21 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
-        let p = make_preset(&conn, "migrate-check", &[("skill-a", "skill")], &[("skill-a", "cliOnly")]);
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
+        let p = make_preset(
+            &conn,
+            "migrate-check",
+            &[("skill-a", "skill")],
+            &[("skill-a", "cliOnly")],
+        );
         let old_target = Scope::Shared.dir(home).join("a");
         let hook_old = old_target.clone();
         APPLY_BEFORE_COMMIT_HOOK.with(|h| {
@@ -6433,7 +6595,9 @@ mod tests {
             crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some(),
             "MCP 外改时不得销毁基底快照"
         );
-        assert!(std::fs::read_to_string(&mcp_path).unwrap().contains("external"));
+        assert!(std::fs::read_to_string(&mcp_path)
+            .unwrap()
+            .contains("external"));
     }
 
     #[test]
@@ -6442,7 +6606,15 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
         let rec = dao::get_deployment_conn(&conn, "skill-a").unwrap().unwrap();
         std::fs::remove_dir_all(Scope::Shared.dir(home).join("a")).unwrap();
         let detail = StepDetail {
@@ -6469,7 +6641,9 @@ mod tests {
         recover_unfinished_preset_engine(home, &conn).unwrap();
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
         assert_eq!(rows[0].phase, "rolled_back");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(!Scope::Shared.dir(home).join("a").exists());
     }
 
@@ -6483,7 +6657,12 @@ mod tests {
         let repo_a = repo_skill_path(home, "a");
         deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_a).unwrap();
         std::fs::remove_dir_all(Scope::Shared.dir(home).join("a")).unwrap();
-        let p_b = make_preset(&conn, "only-b", &[("skill-b", "skill")], &[("skill-b", "shared")]);
+        let p_b = make_preset(
+            &conn,
+            "only-b",
+            &[("skill-b", "skill")],
+            &[("skill-b", "shared")],
+        );
         let res = apply_preset_engine(home, &conn, &p_b, false).unwrap();
         assert!(res.failures.is_empty(), "{:?}", res.failures);
         let base = dao::list_base_deployments_conn(&conn).unwrap();
@@ -6693,7 +6872,9 @@ mod tests {
             .find(|r| r.id == pid)
             .unwrap();
         assert_eq!(row.phase, "rolled_back");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(!target.exists());
     }
 
@@ -6723,7 +6904,9 @@ mod tests {
             res.conflicts
         );
         assert!(target.is_dir(), "外部同摘要目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -6758,7 +6941,9 @@ mod tests {
             res.conflicts
         );
         assert!(target.is_dir(), "外部同摘要目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some());
     }
 
@@ -6788,7 +6973,9 @@ mod tests {
         let before_mcp = std::fs::read(&mcp_path).unwrap();
         let err = apply_preset_engine_expected(home, &conn, &p, false, Some(&rev)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         assert_eq!(std::fs::read(&mcp_path).unwrap(), before_mcp);
         // 新修订后修改预设作用域 → 旧修订继续拒绝
         let rev2 = compute_apply_plan_revision(home, &conn, &p).unwrap();
@@ -6797,13 +6984,23 @@ mod tests {
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
         // 新修订后更新仓库源摘要 → 旧修订拒绝
         let rev3 = compute_apply_plan_revision(home, &conn, &p).unwrap();
-        std::fs::write(repo_skill_path(home, "a").join("references/probe.txt"), "A2").unwrap();
+        std::fs::write(
+            repo_skill_path(home, "a").join("references/probe.txt"),
+            "A2",
+        )
+        .unwrap();
         let err = apply_preset_engine_expected(home, &conn, &p, false, Some(&rev3)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         // 新修订后外部修改 MCP 文件 → 零写入拒绝
         let rev4 = compute_apply_plan_revision(home, &conn, &p).unwrap();
-        std::fs::write(&mcp_path, r#"{"mcpServers":{"native":{"command":"keep"},"x":{"command":"y"}}}"#).unwrap();
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"native":{"command":"keep"},"x":{"command":"y"}}}"#,
+        )
+        .unwrap();
         let before_mcp = std::fs::read(&mcp_path).unwrap();
         let err = apply_preset_engine_expected(home, &conn, &p, false, Some(&rev4)).unwrap_err();
         assert!(
@@ -6840,10 +7037,11 @@ mod tests {
             [TOOL],
         )
         .unwrap();
-        let err =
-            restore_preset_engine_expected(home, &conn, false, Some(&rev)).unwrap_err();
+        let err = restore_preset_engine_expected(home, &conn, false, Some(&rev)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(Scope::Shared.dir(home).join("a").is_dir());
         // 刷新预览修订后可恢复
         let fresh = preview_restore_engine(home, &conn)
@@ -6852,7 +7050,9 @@ mod tests {
             .unwrap();
         let res = restore_preset_engine_expected(home, &conn, false, Some(&fresh)).unwrap();
         assert!(res.conflicts.is_empty(), "{:?}", res.conflicts);
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -6869,7 +7069,12 @@ mod tests {
         let original = r#"{"mcpServers":{"native":{"command":"keep"}}}"#;
         std::fs::write(&mcp_path, original).unwrap();
         let p_a = make_preset(&conn, "a-mcp", &[("mcp-m1", "mcp")], &[]);
-        let p_b = make_preset(&conn, "b-skill", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p_b = make_preset(
+            &conn,
+            "b-skill",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         apply_preset_engine(home, &conn, &p_a, false).unwrap();
         let after_a = std::fs::read_to_string(&mcp_path).unwrap();
         assert!(after_a.contains("\"m1\""));
@@ -6878,8 +7083,13 @@ mod tests {
         let after_b_value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
         let original_value: serde_json::Value = serde_json::from_str(original).unwrap();
-        assert_eq!(after_b_value, original_value, "切换后旧预设创建的 MCP 必须退出");
-        assert!(dao::get_preset_mcp_ownership_conn(&conn, TOOL).unwrap().is_empty());
+        assert_eq!(
+            after_b_value, original_value,
+            "切换后旧预设创建的 MCP 必须退出"
+        );
+        assert!(dao::get_preset_mcp_ownership_conn(&conn, TOOL)
+            .unwrap()
+            .is_empty());
         // A 启用原禁用 m1 → B 使用 m2：退出恢复禁用，恢复默认回到原始字节
         let original2 = r#"{"mcpServers":{"native":{"command":"keep"},"m1":{"command":"demo","disabled":true}}}"#;
         let p_restore = restore_preset_engine(home, &conn, false).unwrap();
@@ -6895,7 +7105,10 @@ mod tests {
         assert!(res_b2.failures.is_empty(), "{:?}", res_b2.failures);
         let after_b2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
-        assert_eq!(after_b2["mcpServers"]["m1"]["disabled"], true, "旧预设启用的项切换后恢复原禁用");
+        assert_eq!(
+            after_b2["mcpServers"]["m1"]["disabled"], true,
+            "旧预设启用的项切换后恢复原禁用"
+        );
         assert!(after_b2["mcpServers"].get("m2").is_some());
         assert_eq!(after_b2["mcpServers"]["native"]["command"], "keep");
         // A/B 共同包含 m1 时所有权转移，后续切入 C 才退出
@@ -6904,10 +7117,19 @@ mod tests {
         std::fs::write(&mcp_path, original).unwrap();
         let p_a = make_preset(&conn, "a-m1", &[("mcp-m1", "mcp")], &[]);
         let p_b_both = make_preset(&conn, "b-both", &[("mcp-m1", "mcp")], &[]);
-        let p_c = make_preset(&conn, "c-none", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p_c = make_preset(
+            &conn,
+            "c-none",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let res_a: crate::services::preset::ApplyResult =
             apply_preset_engine(home, &conn, &p_a, false).unwrap();
-        assert!(res_a.cleanup_warnings.is_empty(), "{:?}", res_a.cleanup_warnings);
+        assert!(
+            res_a.cleanup_warnings.is_empty(),
+            "{:?}",
+            res_a.cleanup_warnings
+        );
         let res_b_both = apply_preset_engine(home, &conn, &p_b_both, false).unwrap();
         assert!(res_b_both.failures.is_empty(), "{:?}", res_b_both.failures);
         assert!(
@@ -6916,7 +7138,10 @@ mod tests {
             res_b_both.cleanup_warnings
         );
         assert!(!deploy::work_root(home).join("preset-runs").exists());
-        assert_eq!(dao::get_preset_mcp_ownership_conn(&conn, TOOL).unwrap(), vec!["m1".to_string()]);
+        assert_eq!(
+            dao::get_preset_mcp_ownership_conn(&conn, TOOL).unwrap(),
+            vec!["m1".to_string()]
+        );
         let res_c = apply_preset_engine(home, &conn, &p_c, false).unwrap();
         assert!(
             res_c.removed.iter().any(|id| id == "mcp-m1"),
@@ -6932,7 +7157,12 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
         assert_eq!(after_c_value, original_value);
         // 切换中途失败：回滚恢复切换前 MCP 且保留旧所有权
-        let p_fail = make_preset(&conn, "fail-switch", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p_fail = make_preset(
+            &conn,
+            "fail-switch",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         apply_preset_engine(home, &conn, &p_a, false).unwrap();
         let before_switch = std::fs::read_to_string(&mcp_path).unwrap();
         let res = apply_preset_engine_inner(home, &conn, &p_fail, false, None, &|path, rev, op| {
@@ -6942,7 +7172,10 @@ mod tests {
         .unwrap();
         assert!(!res.failures.is_empty());
         assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), before_switch);
-        assert_eq!(dao::get_preset_mcp_ownership_conn(&conn, TOOL).unwrap(), vec!["m1".to_string()]);
+        assert_eq!(
+            dao::get_preset_mcp_ownership_conn(&conn, TOOL).unwrap(),
+            vec!["m1".to_string()]
+        );
     }
 
     #[test]
@@ -6954,7 +7187,12 @@ mod tests {
         make_skill(home, "b", "B1");
         let repo_b = repo_skill_path(home, "b");
         deploy::deploy_skill_engine(home, &conn, "skill-b", "b", Scope::Shared, &repo_b).unwrap();
-        let p = make_preset(&conn, "restore-clean", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "restore-clean",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         apply_preset_engine(home, &conn, &p, false).unwrap();
         let base_root = deploy::work_root(home).join("preset-base");
         let foreign_base = base_root.join("other-batch");
@@ -6972,14 +7210,22 @@ mod tests {
         let res = restore_preset_engine(home, &conn, false).unwrap();
         assert!(res.conflicts.is_empty(), "{:?}", res.conflicts);
         assert!(
-            res.cleanup_warnings.iter().any(|w| w.contains("untracked content preserved")),
+            res.cleanup_warnings
+                .iter()
+                .any(|w| w.contains("untracked content preserved")),
             "{:?}",
             res.cleanup_warnings
         );
-        assert_eq!(std::fs::read(foreign_base.join("keep.txt")).unwrap(), b"foreign");
+        assert_eq!(
+            std::fs::read(foreign_base.join("keep.txt")).unwrap(),
+            b"foreign"
+        );
         let runs = work.join("restore-runs");
         let run_entry = std::fs::read_dir(&runs).unwrap().next().unwrap().unwrap();
-        assert_eq!(std::fs::read(run_entry.path().join("foreign.txt")).unwrap(), b"foreign");
+        assert_eq!(
+            std::fs::read(run_entry.path().join("foreign.txt")).unwrap(),
+            b"foreign"
+        );
         assert!(!run_entry.path().join("mcp-before-restore").exists());
         assert!(Scope::Shared.dir(home).join("b").is_dir());
     }
@@ -6989,7 +7235,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let home = t.path();
         let conn = mem();
-        let run_dir = deploy::work_root(home).join("preset-runs").join("run-foreign");
+        let run_dir = deploy::work_root(home)
+            .join("preset-runs")
+            .join("run-foreign");
         std::fs::create_dir_all(&run_dir).unwrap();
         let backup = run_dir.join("mcp-original");
         std::fs::write(&backup, b"tracked").unwrap();
@@ -7035,8 +7283,12 @@ mod tests {
             apply_preset_engine_expected(home, &conn, &p, false, Some(&rev_missing)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
         assert!(target.is_dir(), "预览后重现的外部同摘要目标必须保留");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
-        assert!(dao::list_all_preset_progress_conn(&conn, TOOL).unwrap().is_empty());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
+        assert!(dao::list_all_preset_progress_conn(&conn, TOOL)
+            .unwrap()
+            .is_empty());
         // 预览时存在 → 变缺失：反向亦判过期且零写入
         let rev_present = compute_apply_plan_revision(home, &conn, &p).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
@@ -7044,8 +7296,12 @@ mod tests {
             apply_preset_engine_expected(home, &conn, &p, false, Some(&rev_present)).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PREVIEW_STALE"), "{err}");
         assert!(!target.exists());
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
-        assert!(dao::list_all_preset_progress_conn(&conn, TOOL).unwrap().is_empty());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
+        assert!(dao::list_all_preset_progress_conn(&conn, TOOL)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -7055,8 +7311,24 @@ mod tests {
         let conn = mem();
         make_skill(home, "a", "A1");
         make_skill(home, "b", "B1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
-        deploy::deploy_skill_engine(home, &conn, "skill-b", "b", Scope::Shared, &repo_skill_path(home, "b")).unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-b",
+            "b",
+            Scope::Shared,
+            &repo_skill_path(home, "b"),
+        )
+        .unwrap();
         let target_b = Scope::Shared.dir(home).join("b");
         let hook_target_b = target_b.clone();
         let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
@@ -7068,7 +7340,8 @@ mod tests {
                 if *n == 1 {
                     let base_dir = dest.parent().unwrap();
                     std::fs::write(base_dir.join("foreign.txt"), b"keep").unwrap();
-                    std::fs::write(&hook_target_b.join("references/probe.txt"), "EXTERNAL").unwrap();
+                    std::fs::write(&hook_target_b.join("references/probe.txt"), "EXTERNAL")
+                        .unwrap();
                 }
             }));
         });
@@ -7090,7 +7363,10 @@ mod tests {
             }),
             "已验证的本批次备份应清理，未核实内容保留"
         );
-        assert_eq!(std::fs::read_to_string(target_b.join("references/probe.txt")).unwrap(), "EXTERNAL");
+        assert_eq!(
+            std::fs::read_to_string(target_b.join("references/probe.txt")).unwrap(),
+            "EXTERNAL"
+        );
     }
 
     #[test]
@@ -7099,7 +7375,15 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        deploy::deploy_skill_engine(home, &conn, "skill-a", "a", Scope::Shared, &repo_skill_path(home, "a")).unwrap();
+        deploy::deploy_skill_engine(
+            home,
+            &conn,
+            "skill-a",
+            "a",
+            Scope::Shared,
+            &repo_skill_path(home, "a"),
+        )
+        .unwrap();
         conn.execute(
             "CREATE TRIGGER fail_base_snap BEFORE INSERT ON tool_base_snapshots
              BEGIN SELECT RAISE(FAIL, 'simulated snapshot commit failure'); END;",
@@ -7124,7 +7408,10 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         assert_eq!(std::fs::read(dirs[0].join("foreign.txt")).unwrap(), b"keep");
         assert_eq!(
-            std::fs::read_dir(&dirs[0]).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(),
+            std::fs::read_dir(&dirs[0])
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().is_dir())
+                .count(),
             0,
             "已验证备份必须清理"
         );
@@ -7137,7 +7424,12 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        let p = make_preset(&conn, "pending-check", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "pending-check",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let detail = StepDetail::default();
         dao::add_preset_progress_conn(
             &conn,
@@ -7161,14 +7453,18 @@ mod tests {
         // 正式平台门开启时未完成批次仍统一返回待恢复，而不是 mac 写入关闭
         let err = apply_preset_engine_expected(home, &conn, &p, true, Some("stale")).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING"), "{err}");
-        let err =
-            restore_preset_engine_expected(home, &conn, true, Some("stale")).unwrap_err();
+        let err = restore_preset_engine_expected(home, &conn, true, Some("stale")).unwrap_err();
         assert!(err.contains("ANTIGRAVITY_PRESET_RECOVERY_PENDING"), "{err}");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_none());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_none());
         assert!(!Scope::Shared.dir(home).join("a").exists());
         let rows = dao::list_all_preset_progress_conn(&conn, TOOL).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].phase, "prepared", "被拒绝的预览/确认不得触发恢复写入");
+        assert_eq!(
+            rows[0].phase, "prepared",
+            "被拒绝的预览/确认不得触发恢复写入"
+        );
     }
 
     #[test]
@@ -7182,7 +7478,9 @@ mod tests {
         std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
         let original = r#"{"mcpServers":{"m1":{"command":"demo"}}}"#;
         std::fs::write(&mcp_path, original).unwrap();
-        let old_residue = deploy::work_root(home).join("preset-base").join("mcp-original");
+        let old_residue = deploy::work_root(home)
+            .join("preset-base")
+            .join("mcp-original");
         std::fs::create_dir_all(old_residue.parent().unwrap()).unwrap();
         std::fs::write(&old_residue, b"old-scene").unwrap();
         let p = make_preset(&conn, "same-mcp", &[("mcp-m1", "mcp")], &[]);
@@ -7195,7 +7493,11 @@ mod tests {
         assert!(backup.is_file());
         let restored = restore_preset_engine(home, &conn, false).unwrap();
         assert!(restored.conflicts.is_empty(), "{:?}", restored.conflicts);
-        assert_eq!(std::fs::read(&old_residue).unwrap(), b"old-scene", "旧现场不得被覆盖或清理");
+        assert_eq!(
+            std::fs::read(&old_residue).unwrap(),
+            b"old-scene",
+            "旧现场不得被覆盖或清理"
+        );
         assert!(!backup.exists(), "本批次唯一备份应清理");
         assert!(
             restored
@@ -7236,12 +7538,16 @@ mod tests {
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         PRESET_BEFORE_DISABLE_UNDEPLOY_HOOK.with(|h| *h.borrow_mut() = None);
         assert!(
-            res.failures.iter().any(|e| e.contains("planned target disappeared")),
+            res.failures
+                .iter()
+                .any(|e| e.contains("planned target disappeared")),
             "{:?}",
             res.failures
         );
         assert!(!target.exists(), "不得回滚重建用户已删除的目录");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -7269,12 +7575,16 @@ mod tests {
         let res = restore_preset_engine(home, &conn, false).unwrap();
         PRESET_BEFORE_DISABLE_UNDEPLOY_HOOK.with(|h| *h.borrow_mut() = None);
         assert!(
-            res.conflicts.iter().any(|e| e.contains("planned target disappeared")),
+            res.conflicts
+                .iter()
+                .any(|e| e.contains("planned target disappeared")),
             "{:?}",
             res.conflicts
         );
         assert!(!target.exists(), "不得凭备份重建用户已删除的目录");
-        assert!(dao::get_deployment_conn(&conn, "skill-a").unwrap().is_some());
+        assert!(dao::get_deployment_conn(&conn, "skill-a")
+            .unwrap()
+            .is_some());
         assert!(crate::database::dao::base_snapshot::get_base_snapshot_conn(&conn, TOOL).is_some());
     }
 
@@ -7300,8 +7610,7 @@ mod tests {
         let err = apply_preset_engine(home, &conn, &p, false).unwrap_err();
         BEFORE_BASE_MCP_BACKUP_HOOK.with(|h| *h.borrow_mut() = None);
         assert!(
-            err.contains("ANTIGRAVITY_MCP_STALE_REVISION")
-                || err.contains("exists or is unsafe"),
+            err.contains("ANTIGRAVITY_MCP_STALE_REVISION") || err.contains("exists or is unsafe"),
             "{err}"
         );
         let base_root = deploy::work_root(home).join("preset-base");
@@ -7325,19 +7634,31 @@ mod tests {
         let mcp_path = ag_mcp::config_path(home);
         std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
         std::fs::write(&mcp_path, r#"{"mcpServers":{}}"#).unwrap();
-        let p = make_preset(&conn, "mix-f3", &[("skill-a", "skill"), ("mcp-m1", "mcp")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "mix-f3",
+            &[("skill-a", "skill"), ("mcp-m1", "mcp")],
+            &[("skill-a", "shared")],
+        );
         let probe = home.join(".tuvis/skills/a/references/probe.txt");
         deploy::set_before_stage_copy_hook_for_test(move || {
             std::fs::write(&probe, "MUTATED").unwrap();
         });
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         assert!(!res.failures.is_empty(), "{res:?}");
-        assert!(res.conflicts.is_empty(), "不应产生未追踪残余冲突: {:?}", res.conflicts);
+        assert!(
+            res.conflicts.is_empty(),
+            "不应产生未追踪残余冲突: {:?}",
+            res.conflicts
+        );
         let runs_dir = deploy::work_root(home).join("preset-runs");
         let remaining: Vec<_> = std::fs::read_dir(&runs_dir)
             .map(|r| r.flatten().collect())
             .unwrap_or_default();
-        assert!(remaining.is_empty(), "mcp-original 备份应已核实清理: {remaining:?}");
+        assert!(
+            remaining.is_empty(),
+            "mcp-original 备份应已核实清理: {remaining:?}"
+        );
         assert!(!has_unfinished_preset_step(&conn).unwrap());
     }
 
@@ -7347,7 +7668,12 @@ mod tests {
         let home = t.path();
         let conn = mem();
         make_skill(home, "a", "A1");
-        let p = make_preset(&conn, "skill-only-f4", &[("skill-a", "skill")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "skill-only-f4",
+            &[("skill-a", "skill")],
+            &[("skill-a", "shared")],
+        );
         let res = apply_preset_engine(home, &conn, &p, false).unwrap();
         assert_eq!(res.success, 1);
 
@@ -7375,11 +7701,18 @@ mod tests {
         let mcp_path = ag_mcp::config_path(home);
         std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
         std::fs::write(&mcp_path, r#"{"mcpServers":{}}"#).unwrap();
-        let p = make_preset(&conn, "mix-f3-boot", &[("skill-a", "skill"), ("mcp-m1", "mcp")], &[("skill-a", "shared")]);
+        let p = make_preset(
+            &conn,
+            "mix-f3-boot",
+            &[("skill-a", "skill"), ("mcp-m1", "mcp")],
+            &[("skill-a", "shared")],
+        );
         let run_dir = deploy::work_root(home).join("preset-runs/boot-run");
         std::fs::create_dir_all(&run_dir).unwrap();
         let mcp_backup = run_dir.join("mcp-original");
-        let sha = ag_mcp::snapshot_to_backup(&mcp_path, &mcp_backup).unwrap().unwrap();
+        let sha = ag_mcp::snapshot_to_backup(&mcp_path, &mcp_backup)
+            .unwrap()
+            .unwrap();
         let detail = StepDetail {
             run_dir: Some(run_dir.to_string_lossy().to_string()),
             mcp_original_backup: Some(mcp_backup.to_string_lossy().to_string()),
@@ -7390,7 +7723,10 @@ mod tests {
         log_step(&conn, &p, 0, "run_start", "__run__", &detail).unwrap();
         let msgs = recover_unfinished_preset_engine(home, &conn).unwrap();
         assert!(!msgs.is_empty());
-        assert!(!mcp_backup.exists(), "启动恢复应清理已核实归属的 mcp-original");
+        assert!(
+            !mcp_backup.exists(),
+            "启动恢复应清理已核实归属的 mcp-original"
+        );
         assert!(!run_dir.exists(), "run_dir 应清理干净");
     }
 
@@ -7426,8 +7762,16 @@ mod tests {
         let p2 = make_preset(
             &conn,
             "p2-f7",
-            &[("skill-a", "skill"), ("skill-b", "skill"), ("skill-c", "skill")],
-            &[("skill-a", "cliOnly"), ("skill-b", "shared"), ("skill-c", "shared")],
+            &[
+                ("skill-a", "skill"),
+                ("skill-b", "skill"),
+                ("skill-c", "skill"),
+            ],
+            &[
+                ("skill-a", "cliOnly"),
+                ("skill-b", "shared"),
+                ("skill-c", "shared"),
+            ],
         );
         let prev2 = preview_apply_engine(home, &conn, &p2).unwrap();
         let ma = prev2
@@ -7541,7 +7885,11 @@ mod tests {
             BEFORE_RUN_MCP_BACKUP_HOOK.with(|h| *h.borrow_mut() = None);
             assert!(err.contains("ANTIGRAVITY_MCP_STALE_REVISION"), "{err}");
             assert_eq!(std::fs::read(&mcp_path).unwrap(), b_bytes);
-            assert!(work_runs(home).is_empty(), "leftover: {:?}", work_runs(home));
+            assert!(
+                work_runs(home).is_empty(),
+                "leftover: {:?}",
+                work_runs(home)
+            );
         }
 
         // 3) 有 -> 无（原本存在，备份读取前外部删除）
@@ -7564,7 +7912,11 @@ mod tests {
             BEFORE_RUN_MCP_BACKUP_HOOK.with(|h| *h.borrow_mut() = None);
             assert!(err.contains("ANTIGRAVITY_MCP_STALE_REVISION"), "{err}");
             assert!(!mcp_path.exists());
-            assert!(work_runs(home).is_empty(), "leftover: {:?}", work_runs(home));
+            assert!(
+                work_runs(home).is_empty(),
+                "leftover: {:?}",
+                work_runs(home)
+            );
         }
     }
 
@@ -7622,7 +7974,10 @@ mod tests {
             .iter()
             .find(|c| c.extension_id == "mcp-m-a")
             .unwrap();
-        assert_eq!(ca2.action, "remove", "A must preview as remove, not disable");
+        assert_eq!(
+            ca2.action, "remove",
+            "A must preview as remove, not disable"
+        );
         assert!(
             !prev2.to_disable.contains(&"mcp-m-a".to_string()),
             "removed MCP must not be listed in generic to_disable: {:?}",
@@ -7658,7 +8013,9 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
         assert_eq!(
-            raw["mcpServers"]["m-b"].get("custom").and_then(|v| v.as_i64()),
+            raw["mcpServers"]["m-b"]
+                .get("custom")
+                .and_then(|v| v.as_i64()),
             Some(42)
         );
         assert!(servers.contains_key("m-c"));
@@ -7711,7 +8068,12 @@ mod tests {
         )
         .unwrap();
 
-        let p_skill_only = make_preset(&conn, "skill-only", &[("skill-alpha", "skill")], &[("skill-alpha", "shared")]);
+        let p_skill_only = make_preset(
+            &conn,
+            "skill-only",
+            &[("skill-alpha", "skill")],
+            &[("skill-alpha", "shared")],
+        );
         let p_mixed = make_preset(
             &conn,
             "mixed",
@@ -7747,14 +8109,20 @@ mod tests {
         assert!(prev_back.touches_mcp);
         assert!(prev_back.mcp_manual_recovery_blocked);
         let err_apply = apply_preset_engine(home, &conn, &p_skill_only, false).unwrap_err();
-        assert!(err_apply.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"), "{err_apply}");
+        assert!(
+            err_apply.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
+            "{err_apply}"
+        );
 
         // 4) 存在人工恢复锁时恢复默认同样被预览标阻并被后端拒绝
         let prev_rest = preview_restore_engine(home, &conn).unwrap();
         assert!(prev_rest.touches_mcp);
         assert!(prev_rest.mcp_manual_recovery_blocked);
         let err_rest = restore_preset_engine(home, &conn, false).unwrap_err();
-        assert!(err_rest.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"), "{err_rest}");
+        assert!(
+            err_rest.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
+            "{err_rest}"
+        );
     }
 
     #[test]
@@ -7927,9 +8295,15 @@ mod tests {
                 run_dir: Some(run_dir.to_string_lossy().into()),
                 ..Default::default()
             };
-            let skill_pid =
-                log_step(conn, &preset_id, next_order, "skill_apply", "skill-alpha", &skill_detail)
-                    .unwrap();
+            let skill_pid = log_step(
+                conn,
+                &preset_id,
+                next_order,
+                "skill_apply",
+                "skill-alpha",
+                &skill_detail,
+            )
+            .unwrap();
             set_step_phase(conn, skill_pid, "applied", &skill_detail).unwrap();
             next_order += 1;
         }
@@ -7944,8 +8318,15 @@ mod tests {
             run_dir: Some(run_dir.to_string_lossy().into()),
             ..Default::default()
         };
-        let mcp_pid =
-            log_step(conn, &preset_id, next_order, "mcp_apply", "mcp-m1", &mcp_detail).unwrap();
+        let mcp_pid = log_step(
+            conn,
+            &preset_id,
+            next_order,
+            "mcp_apply",
+            "mcp-m1",
+            &mcp_detail,
+        )
+        .unwrap();
         set_step_phase(conn, mcp_pid, "applied", &mcp_detail).unwrap();
 
         if with_manual_lock {
@@ -7979,11 +8360,10 @@ mod tests {
             drop(conn);
 
             let conn = j05_open_file_db(&db_path);
-            let report =
-                crate::services::resource::antigravity::actions::scan_deployments_report(
-                    home, &conn, true,
-                )
-                .unwrap();
+            let report = crate::services::resource::antigravity::actions::scan_deployments_report(
+                home, &conn, true,
+            )
+            .unwrap();
             assert!(
                 report
                     .iter()
@@ -8033,18 +8413,12 @@ mod tests {
 
             // 2a) apply_preset_engine_inner（带写入计数）与 apply_preset_engine_expected
             let write_calls = std::sync::atomic::AtomicUsize::new(0);
-            let err_apply = apply_preset_engine_inner(
-                home,
-                &conn,
-                &p_next,
-                false,
-                None,
-                &|path, rev, op| {
+            let err_apply =
+                apply_preset_engine_inner(home, &conn, &p_next, false, None, &|path, rev, op| {
                     write_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     ag_mcp::write_config(path, rev, op)
-                },
-            )
-            .unwrap_err();
+                })
+                .unwrap_err();
             assert!(
                 err_apply.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
                 "{err_apply}"
@@ -8061,8 +8435,7 @@ mod tests {
             assert_preserved(&conn);
 
             // 2b) restore_preset_engine_expected
-            let err_restore =
-                restore_preset_engine_expected(home, &conn, false, None).unwrap_err();
+            let err_restore = restore_preset_engine_expected(home, &conn, false, None).unwrap_err();
             assert!(
                 err_restore.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
                 "{err_restore}"
@@ -8078,10 +8451,12 @@ mod tests {
                 .unwrap()
                 .is_none());
             assert!(!has_unfinished_preset_step(&conn).unwrap());
-            assert!(dao::list_preset_progress_conn(&conn, &batch.preset_id, TOOL)
-                .unwrap()
-                .iter()
-                .all(|r| r.phase == "rolled_back"));
+            assert!(
+                dao::list_preset_progress_conn(&conn, &batch.preset_id, TOOL)
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.phase == "rolled_back")
+            );
         }
 
         // 3b) 解除人工锁前/后期间若正式文件被外部修改，再次恢复继续保留冲突
@@ -8092,7 +8467,8 @@ mod tests {
             let conn = j05_open_file_db(&db_path);
             let batch = j05_setup_unfinished_batch(home, &conn, true, true);
             dao::clear_mcp_manual_recoveries_conn(&conn).unwrap();
-            let external_bytes = br#"{"mcpServers":{"external":{"command":"manual-edit"}}}"#.to_vec();
+            let external_bytes =
+                br#"{"mcpServers":{"external":{"command":"manual-edit"}}}"#.to_vec();
             std::fs::write(&batch.mcp_path, &external_bytes).unwrap();
             drop(conn);
 
@@ -8169,7 +8545,11 @@ mod tests {
                 &StepDetail {
                     skill_scope: Some("shared".into()),
                     skill_target: Some(
-                        Scope::Shared.dir(home).join("alpha").to_string_lossy().into(),
+                        Scope::Shared
+                            .dir(home)
+                            .join("alpha")
+                            .to_string_lossy()
+                            .into(),
                     ),
                     ..Default::default()
                 },
@@ -8182,7 +8562,11 @@ mod tests {
                 &StepDetail {
                     skill_scope: Some("shared".into()),
                     skill_target: Some(
-                        Scope::Shared.dir(home).join("alpha").to_string_lossy().into(),
+                        Scope::Shared
+                            .dir(home)
+                            .join("alpha")
+                            .to_string_lossy()
+                            .into(),
                     ),
                     ..Default::default()
                 },
@@ -8270,24 +8654,26 @@ mod tests {
                 &[("skill-alpha", "skill")],
                 &[("skill-alpha", "shared")],
             );
-            let p_b = make_preset(
-                &conn,
-                "j10-b",
-                &[],
-                &[],
-            );
+            let p_b = make_preset(&conn, "j10-b", &[], &[]);
 
             let res_a = apply_preset_engine(&home, &conn, &p_a, false).unwrap();
             assert!(res_a.cleanup_warnings.is_empty());
             assert!(res_a.cleanup_warning_details.is_empty());
 
             deploy::set_after_quarantine_move_hook_for_test(|_orig, trash| {
-                std::fs::write(trash.join("references/probe.txt"), "EXTERNAL_MODIFIED_J10_A")
-                    .unwrap();
+                std::fs::write(
+                    trash.join("references/probe.txt"),
+                    "EXTERNAL_MODIFIED_J10_A",
+                )
+                .unwrap();
             });
             let res_switch = apply_preset_engine(&home, &conn, &p_b, false).unwrap();
             assert!(res_switch.failures.is_empty(), "{:?}", res_switch.failures);
-            assert!(res_switch.conflicts.is_empty(), "{:?}", res_switch.conflicts);
+            assert!(
+                res_switch.conflicts.is_empty(),
+                "{:?}",
+                res_switch.conflicts
+            );
             assert!(res_switch.disabled.contains(&"skill-alpha".to_string()));
             assert!(
                 !res_switch.cleanup_warnings.is_empty(),
@@ -8358,11 +8744,18 @@ mod tests {
             // 再次应用并触发恢复默认清理失败（目标存在分支）
             apply_preset_engine(&home, &conn, &p_a, false).unwrap();
             deploy::set_after_quarantine_move_hook_for_test(|_orig, trash| {
-                std::fs::write(trash.join("references/probe.txt"), "EXTERNAL_MODIFIED_J10_B")
-                    .unwrap();
+                std::fs::write(
+                    trash.join("references/probe.txt"),
+                    "EXTERNAL_MODIFIED_J10_B",
+                )
+                .unwrap();
             });
             let dirty_restore = restore_preset_engine(&home, &conn, false).unwrap();
-            assert!(dirty_restore.conflicts.is_empty(), "{:?}", dirty_restore.conflicts);
+            assert!(
+                dirty_restore.conflicts.is_empty(),
+                "{:?}",
+                dirty_restore.conflicts
+            );
             assert!(
                 !dirty_restore.cleanup_warnings.is_empty(),
                 "恢复默认清理失败应返回 cleanup_warnings"
@@ -8398,7 +8791,11 @@ mod tests {
             // 删除已部署目录模拟“目标原本缺失”
             std::fs::remove_dir_all(Scope::Shared.dir(&home).join("alpha")).unwrap();
             let restore_missing = restore_preset_engine(&home, &conn, false).unwrap();
-            assert!(restore_missing.conflicts.is_empty(), "{:?}", restore_missing.conflicts);
+            assert!(
+                restore_missing.conflicts.is_empty(),
+                "{:?}",
+                restore_missing.conflicts
+            );
             assert!(restore_missing.cleanup_warning_details.is_empty());
         }
 
@@ -8431,8 +8828,11 @@ mod tests {
             std::fs::write(conflict_beta.join("SKILL.md"), "# External Conflict\n").unwrap();
 
             deploy::set_after_quarantine_move_hook_for_test(|_orig, trash| {
-                std::fs::write(trash.join("references/probe.txt"), "EXTERNAL_MODIFIED_J10_RB")
-                    .unwrap();
+                std::fs::write(
+                    trash.join("references/probe.txt"),
+                    "EXTERNAL_MODIFIED_J10_RB",
+                )
+                .unwrap();
             });
             let rb_res = apply_preset_engine(&home, &conn, &p_fail, false).unwrap();
             assert!(!rb_res.failures.is_empty(), "应触发预设整体回滚");
@@ -8501,8 +8901,8 @@ mod tests {
         });
         let rec_res = recover_unfinished_preset_engine(home, &conn);
 
-        let recs = crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn)
-            .unwrap();
+        let recs =
+            crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn).unwrap();
         assert!(
             !recs.is_empty(),
             "startup preset recovery encountering new MCP manual recovery conflict must persist recovery record; rec_res={rec_res:?}"
@@ -8531,13 +8931,8 @@ mod tests {
         let mut rollback_saw_overwrite = false;
         // 模拟：第一步 mcp-m1 写入成功，第二步 mcp-m2 触发手工恢复错误（但故意不带可解析 target 使落库返回 Ok(0)），
         // 此时 rollback_applied 绝不能继续对第一步 mcp-m1 执行 MCP 回滚写入！
-        let res = apply_preset_engine_inner(
-            home,
-            &conn,
-            &p_two_mcp,
-            false,
-            None,
-            &|path, rev, op| {
+        let res =
+            apply_preset_engine_inner(home, &conn, &p_two_mcp, false, None, &|path, rev, op| {
                 let idx = call_idx.get();
                 call_idx.set(idx + 1);
                 if idx == 0 {
@@ -8545,9 +8940,8 @@ mod tests {
                 } else {
                     Err("ANTIGRAVITY_MCP_MANUAL_RECOVERY: unparseable_missing_target".into())
                 }
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         // 第一步写入的 m1 必须仍保留在 mcp_path 中（未被 rollback_applied 回滚覆盖）
         let disk = std::fs::read_to_string(&mcp_path).unwrap();
         if !disk.contains("m1") {
