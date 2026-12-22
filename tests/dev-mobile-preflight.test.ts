@@ -4,11 +4,7 @@
 // 仍是旧构建，`/m` 继续伺服旧入口与旧 hash JS —— 浏览器看到的是旧代码，而开发者
 // 以为「源码改了就是新页面」。因此 `tauri:dev` 必须**先构建移动产物**再启动。
 //
-// 本文件锁三件事（纯静态契约，不启动 dev server）：
-//  ① `tauri:dev` 脚本链包含 `build:mobile`，且位置在 `tauri dev` **之前**；
-//  ② 链是 `&&` 串联（移动构建失败即中止，绝不带着旧产物启动）；
-//  ③ `build:mobile` 本身产出 `dist-mobile/mobile.html` 入口（输出目录与入口名契约）。
-// 真实 GET /m 与浏览器加载资源的验证在隔离联验中执行（见验收报告）。
+// 验证真实启动计划里的移动产物、监听器和失败短路；注入进程执行器，不启动桌面。
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,43 +16,45 @@ const pkg = JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8")) 
 };
 
 describe("tauri:dev 移动产物前置链", () => {
-  it("tauri:dev 在启动 tauri dev 之前构建移动产物", () => {
-    const dev = pkg.scripts["tauri:dev"];
-    expect(dev, "tauri:dev 脚本必须存在").toBeTruthy();
-    if (dev.includes("dev-preflight.mjs --launch")) {
-      const preflight = readFileSync(resolve(repoRoot, "scripts/dev-preflight.mjs"), "utf8");
-      const mobileAt = preflight.indexOf('spawnSync("pnpm", ["build:mobile"]');
-      const abortAt = preflight.indexOf("if (built.status !== 0)");
-      expect(
-        mobileAt,
-        "dev-preflight.mjs 必须调用 build:mobile（否则 /m 伺服旧产物）"
-      ).toBeGreaterThanOrEqual(0);
-      expect(abortAt, "build:mobile 失败必须中止，不带旧产物启动").toBeGreaterThan(mobileAt);
-      return;
-    }
-    const mobileAt = dev.indexOf("build:mobile");
-    const tauriAt = dev.indexOf("tauri dev");
+  it("普通入口按移动产物、监听器、桌面的顺序准备", async () => {
+    expect(pkg.scripts["tauri:dev"]).toBe("node scripts/dev-preflight.mjs --launch");
+    const { normalDevLaunchPlan, runNormalDevBuilds } =
+      await import("../scripts/dev-preflight.mjs");
+    const plan = normalDevLaunchPlan("darwin");
+    const calls: string[][] = [];
     expect(
-      mobileAt,
-      "tauri:dev 必须调用 build:mobile（否则 /m 伺服旧产物）"
-    ).toBeGreaterThanOrEqual(0);
-    expect(tauriAt).toBeGreaterThanOrEqual(0);
-    expect(mobileAt, "build:mobile 必须先于 tauri dev 执行").toBeLessThan(tauriAt);
+      runNormalDevBuilds(plan, (command: string, args: string[]) => {
+        calls.push([command, ...args]);
+        return { status: 0 };
+      })
+    ).toBe(0);
+    expect(calls).toEqual([
+      ["pnpm", "build:mobile"],
+      [
+        "cargo",
+        "build",
+        "--locked",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--bin",
+        "tuvis-hook-listener",
+        "--features",
+        "hook-listener",
+      ],
+    ]);
+    expect(plan.argv.slice(0, 3)).toEqual(["exec", "tauri", "dev"]);
   });
 
-  it("前置链用 && 串联：移动构建失败即中止，不带旧产物启动", () => {
-    const dev = pkg.scripts["tauri:dev"];
-    if (dev.includes("dev-preflight.mjs --launch")) {
-      const preflight = readFileSync(resolve(repoRoot, "scripts/dev-preflight.mjs"), "utf8");
-      expect(preflight).toContain('spawnSync("pnpm", ["build:mobile"]');
-      expect(preflight).toContain("if (built.status !== 0)");
-      return;
-    }
-    // 片段间必须是 &&（顺序执行且失败短路），不允许 ; 或 & 这类失败仍继续的分隔。
-    const chain = dev.split("&&").map((part) => part.trim());
-    expect(chain.length).toBeGreaterThanOrEqual(3);
-    expect(chain.some((part) => part.includes("build:mobile"))).toBe(true);
-    expect(dev).not.toMatch(/build:mobile[^&]*[;&](?!&)/);
+  it("移动构建失败即中止，不构建监听器或启动桌面", async () => {
+    const { normalDevLaunchPlan, runNormalDevBuilds } =
+      await import("../scripts/dev-preflight.mjs");
+    const calls: string[] = [];
+    const status = runNormalDevBuilds(normalDevLaunchPlan("darwin"), (command: string) => {
+      calls.push(command);
+      return { status: 9 };
+    });
+    expect(status).toBe(9);
+    expect(calls).toEqual(["pnpm"]);
   });
 
   it("build:mobile 产出 dist-mobile 入口 mobile.html（/m 的伺服目标）", () => {
