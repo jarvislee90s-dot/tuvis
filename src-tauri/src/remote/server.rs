@@ -4512,6 +4512,23 @@ pub(crate) mod tests {
     #[path = "antigravity_readonly.rs"]
     mod antigravity_readonly;
 
+    // Keep fixtures on the production router assembly; inject only their own
+    // inactive or synthetic runtime, never a production provider override.
+    fn router_with_runtime(
+        state: Arc<RemoteState>,
+        roots: crate::remote::files::ProtectedFileRoots,
+        runtime: Arc<crate::remote::antigravity_control::runtime::Runtime>,
+    ) -> Router {
+        router_with_candidate_scope_events(
+            state,
+            roots,
+            Arc::new(|| crate::remote::candidate_read_scope::policy().clone()),
+            Arc::new(|| None),
+            EventsMount::Production,
+            runtime,
+        )
+    }
+
     #[path = "t9_restart_gate_tests.rs"]
     mod t9_restart_gate;
 
