@@ -6821,6 +6821,7 @@ mod ordinary_nq_force_continue_tests {
         .expect("persist device");
         let conn = Arc::new(StdMutex::new(raw_conn));
         let device_store = DeviceStore::Owned(conn.clone());
+        seed_accepted_unbound_nq(&ActionStore::new(device_store.clone()));
         let (peer, hub) = {
             let adapter = Arc::new(DesktopIpcAdapter::new(
                 Arc::new(TestConnector::with_ios(ios)),
@@ -6834,7 +6835,6 @@ mod ordinary_nq_force_continue_tests {
             (ipc_capable.then_some(peer), hub)
         };
         let store = hub.router.store().clone();
-        seed_accepted_unbound_nq(&store);
         let session = Session {
             id: THREAD.into(),
             agent_type: AgentType::Codex,
@@ -8139,7 +8139,7 @@ pub async fn queue_force_continue(
         }
     }
     #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
-    let release = if is_ordinary_nq_accepted_unbound {
+    let (release, finalized_in_bg) = if is_ordinary_nq_accepted_unbound {
         let Some(expected) = nq_commit_expectation else {
             return error_body(
                 StatusCode::CONFLICT,
@@ -8149,23 +8149,41 @@ pub async fn queue_force_continue(
         };
         #[cfg(test)]
         run_test_before_nq_commit_hook().await;
-        // 将 `blocking_lock` 与 SQLite `tx.commit()` 移到阻塞线程池，不阻塞 IPC 异步工作线程。
+        // Task 2 (P2)：提交与收尾由同一个后台阻塞任务独占拥有——
+        // 即使 HTTP 等待被取消，只要事务提交返回 `Released`，就必须在退出
+        // DAO/DB 锁与 permit_gate 后完成一次且仅一次 `force_clear_turn_limit` +
+        // `notify_settled`；拒绝、回滚、`AlreadyReleased` 均不收尾。
         let store_bg = store.clone();
-        let adapter_bg = st.codex_control.adapter.clone();
+        let hub_bg = st.codex_control.clone();
         let gate_key = key.clone();
         let action_bg = action_id.clone();
         let device_bg = device_id.clone();
         let joined = tokio::task::spawn_blocking(move || {
-            store_bg.force_release_barrier_with_commit_gate_scoped(
+            let outcome = store_bg.force_release_barrier_with_commit_gate_scoped(
                 &action_bg,
                 &device_bg,
                 crate::database::dao::codex_actions::ForceReleaseScope::OrdinaryNqAcceptedUnbound,
-                |commit| adapter_bg.with_final_commit_gate(&gate_key, expected, commit),
-            )
+                |commit| {
+                    hub_bg
+                        .adapter
+                        .with_final_commit_gate(&gate_key, expected, commit)
+                },
+            );
+            if let Ok(Ok(BarrierRelease::Released { ref thread_id, .. })) = outcome {
+                let settled_key = local_key(thread_id);
+                hub_bg
+                    .router
+                    .force_clear_turn_limit(&settled_key, &action_bg);
+                hub_bg.notify_settled(&settled_key);
+                log::info!(
+                    "codex_ipc: 人工解除队列屏障（后台任务完成收尾）action={action_bg} thread={thread_id}"
+                );
+            }
+            outcome
         })
         .await;
         match joined {
-            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Ok(v))) => (v, true),
             Ok(Ok(Err(check))) => {
                 use crate::services::codex_desktop_ipc::adapter::LiveCommitCheck;
                 let reason = match check {
@@ -8198,7 +8216,7 @@ pub async fn queue_force_continue(
                 reject_ordinary_nq_accepted_unbound: ordinary_assembled,
             },
         ) {
-            Ok(v) => v,
+            Ok(v) => (v, false),
             Err(e) => {
                 log::error!("codex/queue/force-continue 解除失败: {e}");
                 return json_no_store(
@@ -8209,8 +8227,8 @@ pub async fn queue_force_continue(
         }
     };
     #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
-    let release = match store.force_release_barrier(&action_id, &device_id) {
-        Ok(v) => v,
+    let (release, finalized_in_bg) = match store.force_release_barrier(&action_id, &device_id) {
+        Ok(v) => (v, false),
         Err(e) => {
             log::error!("codex/queue/force-continue 解除失败: {e}");
             return json_no_store(
@@ -8222,16 +8240,18 @@ pub async fn queue_force_continue(
     match release {
         BarrierRelease::NotFound => error_body(StatusCode::NOT_FOUND, "no_action", None),
         BarrierRelease::Released { view, thread_id } => {
-            // 持久屏障已清：同步清内存 Turn 顺序限制并接力下一条（否则本进程内队列
-            // 仍被 is_turn_active / flush 让路逻辑挡住，人工解除只在重启后生效）
-            let key = local_key(&thread_id);
-            st.codex_control
-                .router
-                .force_clear_turn_limit(&key, &action_id);
-            st.codex_control.notify_settled(&key);
-            log::info!(
-                "codex_ipc: 人工解除队列屏障（桌面端核对后显式覆盖）action={action_id} thread={thread_id}"
-            );
+            if !finalized_in_bg {
+                // 持久屏障已清：同步清内存 Turn 顺序限制并接力下一条（否则本进程内队列
+                // 仍被 is_turn_active / flush 让路逻辑挡住，人工解除只在重启后生效）
+                let key = local_key(&thread_id);
+                st.codex_control
+                    .router
+                    .force_clear_turn_limit(&key, &action_id);
+                st.codex_control.notify_settled(&key);
+                log::info!(
+                    "codex_ipc: 人工解除队列屏障（桌面端核对后显式覆盖）action={action_id} thread={thread_id}"
+                );
+            }
             action_view_response(view)
         }
         // 幂等命中：直接返回当前状态（200），零新写入零审计
