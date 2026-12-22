@@ -342,8 +342,9 @@ describe("workspace-theme（Task 8：已定主题与轻玻璃契约）", () => {
         card("finished-claude", "finished", "claude"),
         card("idle-codex", "idle", "codex"),
         card("waiting-codex", "waiting", "codex"),
+        { ...card("unknown-agy", "idle", "antigravity"), form: "app", statusUncertain: true },
       ] as never,
-      totalCount: 4,
+      totalCount: 5,
       waitingCount: 1,
       loading: false,
     });

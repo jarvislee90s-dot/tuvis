@@ -1589,6 +1589,7 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
       "pricing_release_date",
       "price_override",
       "price_rule_kind",
+      "display_model_name",
     ];
 
     render(wrap(<UsageDashboardBody active />));
@@ -1619,7 +1620,7 @@ describe("Task 11 验收：供应商别名与自动定价（跨模块）", () =>
     for (const line of rows) {
       expect(line.split(",")).toHaveLength(header.length);
     }
-    expect(saved.content).toMatch(/,"true","fixed"$/m);
+    expect(saved.content).toMatch(/,"true","fixed",""$/m);
   });
 });
 
@@ -2387,8 +2388,8 @@ describe("Task 10 验收：配置两段式联动 · 明细计费 · D 卡单表"
     expect(saved.content).toContain('"0.000529"');
     expect(saved.content).not.toContain("¥");
     expect(saved.content).not.toContain("3.809");
-    // 23 列 + 2026-10-21 追加的 price_rule_kind
-    expect(saved.content.split("\n")[0].split(",")).toHaveLength(24);
+    // 原 24 列末尾追加 display_model_name
+    expect(saved.content.split("\n")[0].split(",")).toHaveLength(25);
 
     // 切回 USD：展示层恢复
     fireEvent.click(screen.getByTestId("usage-cost-table-currency-usd"));

@@ -222,6 +222,9 @@ fn dsh_session(id: &str) -> Session {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
     }
 }
 
@@ -884,6 +887,9 @@ fn inj_sess_dsh(id: &str, instance: &str, cwd: &str) -> multi_agents_manager_lib
 
         dsh_instance_id: Some(instance.into()),
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         id: id.into(),
         agent_type: AgentType::Dsh,
         project_name: "proj".into(),

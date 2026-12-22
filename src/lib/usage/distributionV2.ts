@@ -34,6 +34,7 @@ export interface GroupIdentity {
   observedProviders?: readonly string[];
   hasEmptyProvider?: boolean;
   modelId?: string | null;
+  modelIds?: readonly string[];
   /** 费用组后端给出的自定义模型显示名（模型维组头用） */
   displayModelName?: string | null;
 }
@@ -134,8 +135,7 @@ export function groupDisplayName(
 
   // model 维度
   const model = modelTextOf(identity, t);
-  const rawModel =
-    identity.modelId !== null && identity.modelId !== undefined ? identity.modelId : identity.label;
+  const rawModel = identity.modelIds?.join(", ") ?? identity.modelId ?? identity.label;
   const evidence = observedEvidenceOf(identity);
   let text: string;
   switch (identity.channelKind) {
@@ -167,7 +167,9 @@ export function groupDisplayName(
   const base =
     identity.channelKind !== null && identity.channelKind !== undefined && evidenceForTitle
       ? `${evidenceForTitle} / ${rawModel === "" ? t("usage.label.unknownModel") : rawModel}`
-      : text;
+      : identity.displayModelName
+        ? `${text} · ${rawModel}`
+        : text;
   const note = unlabeledNoteOf(identity, t);
   return { text, full: note ? `${base} · ${note}` : base };
 }
@@ -196,9 +198,12 @@ export interface DistributionV2Row {
   hasEmptyProvider: boolean;
   /** 原始模型 ID（空串 = 未知模型）；tool/project/渠道维度为 null。 */
   modelId: string | null;
+  modelIds?: readonly string[];
+  displayModelName?: string | null;
 }
 
 function hitRateOf(row: DistributionRow): number | null {
+  if (row.metrics?.cacheReadIncomplete) return null;
   const v = row.metrics?.cacheHitRate;
   if (typeof v !== "number" || !Number.isFinite(v)) return null;
   return Math.min(1, Math.max(0, v));
@@ -226,6 +231,8 @@ export function distributionV2Rows(
       observedProviders: row.observedProviders ?? [],
       hasEmptyProvider: row.hasEmptyProvider ?? false,
       modelId: row.modelId ?? null,
+      modelIds: row.modelIds,
+      displayModelName: row.displayModelName,
     }))
     .filter((row) => row.value > 0)
     .sort((a, b) => b.value - a.value);

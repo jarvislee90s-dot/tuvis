@@ -37,6 +37,16 @@ pub fn is_host_process(exe_lower: &str, tool_id: &str) -> bool {
             // zcode 分支：主进程 = 裸命令行，辅助进程带 --type=，会话运行时含 zcode.cjs）
             crate::monitor::zcode_parser::exe_basename_is_zcode(exe_lower)
         }
+        "antigravity" => {
+            // Antigravity（Electron APP）：匹配 antigravity / antigravity.exe 主进程，
+            // 排除 helper / renderer / gpu / updater 及 Contents/Frameworks/ 内嵌进程。
+            let is_excluded = file_name.contains("helper")
+                || file_name.contains("renderer")
+                || file_name.contains("gpu")
+                || file_name.contains("updater")
+                || normalized.contains("frameworks/");
+            !is_excluded && (file_name == "antigravity" || file_name == "antigravity.exe")
+        }
         _ => false,
     }
 }
@@ -322,6 +332,43 @@ mod tests {
         // Windows 全部可执行体都是 ZCode.exe——exe 判据命中（主/辅助进程同名，
         // 区分交给 tool_host_alive_in 的命令行门，见 zcode_parser 测试）
         assert!(is_host_process("d:\\programs\\zcode\\zcode.exe", "zcode"));
+    }
+
+    #[test]
+    fn antigravity_main_process_is_host_and_helpers_excluded() {
+        assert!(is_host_process(
+            "/applications/antigravity.app/contents/macos/antigravity",
+            "antigravity"
+        ));
+        assert!(is_host_process(
+            "c:\\users\\u\\appdata\\local\\programs\\antigravity\\antigravity.exe",
+            "antigravity"
+        ));
+        assert!(!is_host_process(
+            "/applications/antigravity.app/contents/frameworks/antigravity helper.app/contents/macos/antigravity helper",
+            "antigravity"
+        ));
+        assert!(!is_host_process(
+            "/applications/antigravity.app/contents/frameworks/antigravity helper (renderer).app/contents/macos/antigravity helper (renderer)",
+            "antigravity"
+        ));
+        assert!(!is_host_process(
+            "/applications/antigravity.app/contents/frameworks/antigravity helper (gpu).app/contents/macos/antigravity helper (gpu)",
+            "antigravity"
+        ));
+        assert!(!is_host_process(
+            "c:\\users\\u\\appdata\\local\\programs\\antigravity\\antigravity-updater.exe",
+            "antigravity"
+        ));
+        assert!(!is_host_process("/usr/local/bin/agy", "antigravity"));
+        assert!(!is_host_process(
+            "/applications/antigravity.app/contents/macos/antigravity",
+            "workbuddy"
+        ));
+        assert!(!is_host_process(
+            "/applications/zcode.app/contents/macos/zcode",
+            "antigravity"
+        ));
     }
 
     #[test]

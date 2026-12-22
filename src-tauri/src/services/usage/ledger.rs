@@ -15,7 +15,7 @@ use rusqlite::Connection;
 
 use crate::database::connection::DB;
 use crate::database::dao::usage as dao;
-use crate::services::usage::delta::{DailyDelta, DetailDelta, SourceDelta};
+use crate::services::usage::delta::{DailyDelta, DetailDelta, IdentifiedCall, SourceDelta};
 use crate::services::usage::error::UsageError;
 use crate::services::usage::model::UsageSourceId;
 
@@ -26,6 +26,8 @@ pub const LEDGER_YIELD_MS: u64 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LedgerWriteStats {
+    /// 有原始身份的调用仅计本轮真正完成入账的数量，重放不计。
+    pub inserted_calls: i64,
     pub rows: usize,
     pub batches: usize,
     pub max_batch_rows: usize,
@@ -103,7 +105,7 @@ pub fn apply_delta(
             let mut conn = DB.lock().map_err(|e| {
                 UsageError::new("usage-db-failed", format!("db poisoned lock: {e}"))
             })?;
-            write_one_batch(&mut conn, &b, sid)?;
+            stats.inserted_calls += write_one_batch(&mut conn, &b, sid)?;
         } // ← 锁在此释放，随后主动让出
         record_batch(&mut stats, rows, started);
         if LEDGER_YIELD_MS > 0 {
@@ -138,7 +140,7 @@ pub fn apply_delta_conn(
     for b in batches {
         let rows = b.rows();
         let started = Instant::now();
-        write_one_batch(conn, &b, sid)?;
+        stats.inserted_calls += write_one_batch(conn, &b, sid)?;
         record_batch(&mut stats, rows, started);
     }
     Ok(stats)
@@ -165,14 +167,66 @@ fn write_one_batch(
     conn: &mut Connection,
     b: &Batch<'_>,
     source_id: &str,
-) -> Result<(), UsageError> {
+) -> Result<i64, UsageError> {
     let tx = conn
         .transaction()
         .map_err(|e| UsageError::new("usage-db-failed", format!("begin tx: {e}")))?;
-    write_batch(&tx, b, source_id, crate::services::usage::now_ms())?;
+    let now = crate::services::usage::now_ms();
+    let accepted = write_identified_calls(&tx, b.identified_calls, now)?;
+    write_batch(&tx, b, source_id, now)?;
     tx.commit()
         .map_err(|e| UsageError::new("usage-db-failed", format!("commit tx: {e}")))?;
-    Ok(())
+    Ok(accepted)
+}
+
+/// 唯一键占位、两档账本和会话维度必须同事务成功。即使在游标批前崩溃，
+/// 重读时已提交的调用仍会命中原始身份，不能把一次模型调用再次累加。
+fn write_identified_calls(
+    tx: &Connection,
+    calls: &[IdentifiedCall],
+    now_ms: i64,
+) -> Result<i64, UsageError> {
+    if calls.is_empty() {
+        return Ok(0);
+    }
+    use crate::database::dao::antigravity_usage::{claim, remove_previous, Claim};
+    let mut accepted = 0;
+    for call in calls {
+        let (detail, keep_hour) = match claim(tx, call)? {
+            Claim::Replay => continue,
+            Claim::New => {
+                accepted += 1;
+                (call.detail.clone(), true)
+            }
+            Claim::Correct { old, replacement } => {
+                let keep_hour = remove_previous(tx, &old)?;
+                (*replacement, keep_hour)
+            }
+        };
+        let sid = detail.source_id.as_str();
+        let daily = daily_rows_of(
+            sid,
+            &SourceDelta {
+                details: vec![detail.clone()],
+                ..Default::default()
+            },
+        );
+        if (keep_hour && dao::upsert_detail_conn(tx, std::slice::from_ref(&detail), now_ms) != 1)
+            || dao::upsert_daily_conn(tx, &daily, now_ms) != 1
+            || dao::upsert_session_conn(
+                tx,
+                sid,
+                std::slice::from_ref(call.session.as_ref()),
+                now_ms,
+            ) != 1
+        {
+            return Err(UsageError::new(
+                "usage-db-failed",
+                "Antigravity call not fully recorded",
+            ));
+        }
+    }
+    Ok(accepted)
 }
 
 fn record_batch(stats: &mut LedgerWriteStats, rows: usize, started: Instant) {
@@ -184,6 +238,7 @@ fn record_batch(stats: &mut LedgerWriteStats, rows: usize, started: Instant) {
 
 #[derive(Default)]
 struct Batch<'a> {
+    identified_calls: &'a [IdentifiedCall],
     /// 明细批次承载**引用**而非切片：明细按 (source_id, session_id) 分组后不再是输入数组的
     /// 连续区间（W-03，见 `plan_batches`）；日聚合/会话/游标不分组，仍是连续切片。
     details: Vec<&'a DetailDelta>,
@@ -195,7 +250,11 @@ struct Batch<'a> {
 impl Batch<'_> {
     /// 本批行数（= 该事务会写的行数上限；空批跳过与超限校验都用它）
     fn rows(&self) -> usize {
-        self.details.len() + self.daily.len() + self.sessions.len() + self.cursors.len()
+        self.identified_calls.len() * 10
+            + self.details.len()
+            + self.daily.len()
+            + self.sessions.len()
+            + self.cursors.len()
     }
 }
 
@@ -218,6 +277,13 @@ type SessionRowKey<'a> = (&'a str, &'a str, &'a str, &'a str);
 /// 因此批次里的行数仍然 ≤ `LEDGER_BATCH_ROWS`，且**没有任何单元被拆开**。
 fn plan_batches<'a>(delta: &'a SourceDelta, daily: &'a [DailyDelta]) -> Vec<Batch<'a>> {
     let mut batches: Vec<Batch<'a>> = Vec::new();
+    // 每次调用预留 10 行（含原归属纠偏和已有速度事实）。所有调用提交后才推进文件游标。
+    for identified_calls in delta.identified_calls.chunks(LEDGER_BATCH_ROWS / 10) {
+        batches.push(Batch {
+            identified_calls,
+            ..Default::default()
+        });
+    }
 
     // ① 明细 → 第一层单元：按 (source_id, session_id) 分组（顺序 = 首次出现顺序，组内保序）
     let mut session_index: HashMap<(&str, &str), usize> = HashMap::new();

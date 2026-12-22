@@ -3,6 +3,7 @@
 // canonical 出处 = BrandIcons.tsx，本表定 label / 徽章 tint / 图标色 / 品牌裸色。
 import type { ComponentType } from "react";
 import {
+  AntigravityIcon,
   ClaudeIcon,
   DshIcon,
   KimiIcon,
@@ -37,6 +38,9 @@ export function getAgentLabel(agentType: string, form?: string): string {
   if (agentType === "workbuddy") return "WorkBuddy";
   if (agentType === "zcode") return "ZCode";
   if (agentType === "dsh") return "DSH";
+  if (agentType === "antigravity") {
+    return form === "app" ? "Antigravity APP" : form === "cli" ? "Antigravity CLI" : "Antigravity";
+  }
   return agentType;
 }
 
@@ -101,5 +105,13 @@ export const AGENT_BADGE: Record<string, AgentBadge> = {
     iconClass: "text-blue-500 dark:text-blue-400",
     brandHex: "#4D6BFE",
     Icon: DshIcon,
+  },
+  antigravity: {
+    label: "Antigravity",
+    // 工具族标识色：靛青，和 zcode 蓝紫/opencode 灰区分；图标沿用官方参考色
+    className: "border-cyan-500/30 bg-cyan-500/15 text-cyan-800 [.dark_&]:text-cyan-300",
+    iconClass: "text-cyan-500 dark:text-cyan-400",
+    brandHex: "#0891B2",
+    Icon: AntigravityIcon,
   },
 };

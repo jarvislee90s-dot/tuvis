@@ -116,6 +116,14 @@ function detailOf(row: CostRow): HTMLElement {
 }
 
 describe("UsageCostTable · 主表", () => {
+  it("Antigravity 费用明细说明缺失的用量，未测缓存写不出零金额", () => {
+    const row = costRow("agy", { sourceIds: ["antigravity-unknown"] });
+    renderTable([row]);
+    const detail = detailOf(row);
+    expect(detail).toHaveTextContent("未报告的缓存写入等用量未知");
+    expect(within(detail).queryByTestId("usage-cost-table-detail-row-cacheWrite")).toBeNull();
+  });
+
   it("1. 表头五列内容与顺序：名称 | 估价 | 总 Token | 缓存命中率 | 计费详情；实体字", () => {
     renderTable([costRow("r1")]);
     const header = screen.getByTestId("usage-cost-table-header");

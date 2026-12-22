@@ -113,6 +113,11 @@ impl UsageBuckets {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageMetrics {
+    /// 缺失部分不参与加总。只有不完整时才携带标志，区分“实测为零”和“未知”。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_read_incomplete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_write_incomplete: bool,
     pub request_total: i64,
     /// 0–1 分数（UI 负责百分号格式化；参考实现这里有 0-1 与 0-100 混用的历史坑）
     pub cache_hit_rate: f64,
@@ -124,6 +129,9 @@ pub struct UsageMetrics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageRow {
+    /// 仅改名分组携带成员，记录卡操作仍按原始身份定位。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_identities: Vec<super::v2::IdentityKey>,
     pub key: String,
     pub label: String,
     pub buckets: UsageBuckets,
@@ -347,7 +355,7 @@ pub struct UsageSettingsPatch {
 /// （`"claude" | "codex" | "kimi" | "opencode" | "workbuddy" | "zcode" | "dsh"`）——
 /// 用 `lowercase` 而非 `camelCase`：后者会把 `WorkBuddy`/`ZCode` 变成 `workBuddy`/`zCode`，
 /// 与契约逐字不符（且前端 `UsageSourceStatus.sourceId` 的类型联合会对不上）。
-/// 同时与 `adapter::TOOL_IDS` / `AgentType::tool_id()` 同一套字符串（附 D.1：不新造 id）。
+/// Antigravity 为同一适配器下的三个账本维度，工具管理仍只注册 antigravity。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsageSourceId {
@@ -358,11 +366,16 @@ pub enum UsageSourceId {
     WorkBuddy,
     ZCode,
     Dsh,
+    #[serde(rename = "antigravity-app")]
+    AntigravityApp,
+    #[serde(rename = "antigravity-cli")]
+    AntigravityCli,
+    #[serde(rename = "antigravity-unknown")]
+    AntigravityUnknown,
 }
 
 impl UsageSourceId {
-    /// 落库 / 采集器注册 / 分组键统一用 `TOOL_IDS` 形态（adapter/mod.rs:384），
-    /// 不新造 id 字符串（附 D.1）
+    /// 落库、采集器注册和分组键沿用同一组小写来源标识。
     pub fn db_id(&self) -> &'static str {
         match self {
             UsageSourceId::Claude => "claude",
@@ -372,9 +385,19 @@ impl UsageSourceId {
             UsageSourceId::WorkBuddy => "workbuddy",
             UsageSourceId::ZCode => "zcode",
             UsageSourceId::Dsh => "dsh",
+            Self::AntigravityApp => "antigravity-app",
+            Self::AntigravityCli => "antigravity-cli",
+            Self::AntigravityUnknown => "antigravity-unknown",
         }
     }
-    pub const ALL: [UsageSourceId; 7] = [
+    pub fn is_antigravity(self) -> bool {
+        matches!(
+            self,
+            Self::AntigravityApp | Self::AntigravityCli | Self::AntigravityUnknown
+        )
+    }
+    /// 未归属只是已确认调用的分账维度，不对应第三个扫描根。
+    pub const ALL: [UsageSourceId; 10] = [
         UsageSourceId::Claude,
         UsageSourceId::Codex,
         UsageSourceId::Kimi,
@@ -382,6 +405,9 @@ impl UsageSourceId {
         UsageSourceId::WorkBuddy,
         UsageSourceId::ZCode,
         UsageSourceId::Dsh,
+        Self::AntigravityApp,
+        Self::AntigravityCli,
+        Self::AntigravityUnknown,
     ];
 }
 

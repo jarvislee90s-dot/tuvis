@@ -34,7 +34,12 @@ pub struct PresetApplyResult {
     pub conflicts: Vec<String>,
     pub stashed: Vec<String>,
     pub disabled: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
     pub restored_native: Vec<String>,
+    pub cleanup_warnings: Vec<String>,
+    #[serde(default)]
+    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 #[tauri::command]
@@ -44,18 +49,20 @@ pub fn create_preset(
     description: Option<String>,
     scope: Option<String>,
     bound_tool: Option<String>,
+    antigravity_scopes: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<String, String> {
     let scope = scope.unwrap_or_else(|| "universal".to_string());
     if scope == "tool" && bound_tool.is_none() {
         return Err("PRESET_BINDING_REQUIRED: 工具私有预设必须指定绑定工具".into());
     }
     reject_native_items_in_universal(&scope, &items)?;
-    crate::database::create_preset_with_meta(
+    crate::database::dao::preset::create_preset_with_scopes(
         &name,
         &description.unwrap_or_default(),
         &scope,
         bound_tool.as_deref(),
         &items,
+        antigravity_scopes.as_ref(),
     )
 }
 
@@ -72,6 +79,7 @@ pub fn update_preset(
     scope: String,
     bound_tool: Option<String>,
     items: Vec<(String, String)>,
+    antigravity_scopes: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<(), String> {
     // Interfaces 契约：激活中的预设不可改（任一快照 active == id）——先恢复默认
     for tool in crate::adapter::TOOL_IDS {
@@ -88,13 +96,14 @@ pub fn update_preset(
         return Err("PRESET_BINDING_REQUIRED: 工具私有预设必须指定绑定工具".into());
     }
     reject_native_items_in_universal(&scope, &items)?;
-    crate::database::update_preset(
+    crate::database::dao::preset::update_preset_with_scopes(
         &id,
         &name,
         &description,
         &scope,
         bound_tool.as_deref(),
         &items,
+        antigravity_scopes.as_ref(),
     )
 }
 
@@ -115,8 +124,17 @@ pub fn delete_preset(preset_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn restore_preset(tool_id: String) -> Result<RestoreResult, String> {
+pub fn restore_preset(
+    tool_id: String,
+    preview_revision: Option<String>,
+) -> Result<RestoreResult, String> {
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
+    if tool_id == "antigravity" {
+        let revision = preview_revision.ok_or_else(|| {
+            "ANTIGRAVITY_PREVIEW_REQUIRED: preview revision required before restore".to_string()
+        })?;
+        return crate::services::preset::restore_tool_with_revision(&tool_id, Some(&revision));
+    }
     crate::services::preset::restore_tool(&tool_id)
 }
 
@@ -210,22 +228,41 @@ pub fn list_presets() -> Vec<PresetRecord> {
 }
 
 #[tauri::command]
-pub fn apply_preset(preset_id: String, tool_id: String) -> Result<PresetApplyResult, String> {
+pub fn apply_preset(
+    preset_id: String,
+    tool_id: String,
+    preview_revision: Option<String>,
+) -> Result<PresetApplyResult, String> {
     // review F4：停用工具的预设写操作一律拒绝（W5 生效范围）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
-    let result = crate::services::preset::apply_preset(&preset_id, &tool_id)?;
+    let result = if tool_id == "antigravity" {
+        let revision = preview_revision.ok_or_else(|| {
+            "ANTIGRAVITY_PREVIEW_REQUIRED: preview revision required before apply".to_string()
+        })?;
+        crate::services::preset::apply_preset_with_revision(&preset_id, &tool_id, Some(&revision))?
+    } else {
+        crate::services::preset::apply_preset(&preset_id, &tool_id)?
+    };
     Ok(PresetApplyResult {
         success_count: result.success,
         failures: result.failures,
         conflicts: result.conflicts,
         stashed: result.stashed,
         disabled: result.disabled,
+        removed: result.removed,
         restored_native: result.restored_native,
+        cleanup_warnings: result.cleanup_warnings,
+        cleanup_warning_details: result.cleanup_warning_details,
     })
 }
 
 #[tauri::command]
 pub fn deactivate_preset(preset_id: String, tool_id: String) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err(
+            "ANTIGRAVITY_PREVIEW_REQUIRED: old deactivate preset path cannot restore antigravity without preview confirmation".into(),
+        );
+    }
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     crate::services::preset::deactivate_preset(&preset_id, &tool_id)
 }
@@ -246,7 +283,10 @@ pub fn apply_preset_to_subagent(
         // 子 Agent 级应用不触发独占清扫/暂存（工具级专属语义），恒为空
         stashed: Vec::new(),
         disabled: Vec::new(),
+        removed: Vec::new(),
         restored_native: Vec::new(),
+        cleanup_warnings: Vec::new(),
+        cleanup_warning_details: Vec::new(),
     })
 }
 
@@ -277,4 +317,14 @@ pub fn restore_stash_entry(id: i64) -> Result<(), String> {
         .find(|e| e.id == id)
         .ok_or_else(|| format!("暂存账本无此未恢复条目: id={}", id))?;
     crate::services::preset::stash::restore_stashed_skill(&entry)
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn agy_old_deactivate_ipc_rejects_antigravity_without_preview() {
+        let err = super::deactivate_preset("p".into(), "antigravity".into()).unwrap_err();
+        assert!(err.contains("ANTIGRAVITY_PREVIEW_REQUIRED"), "{err}");
+    }
 }

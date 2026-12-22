@@ -52,7 +52,17 @@ const USAGE_METRICS: readonly UsageMetric[] = [
 ];
 
 /** 契约 §2 的 7 个采集源 id（与 ① 的 parity 断同集合） */
-const SOURCE_IDS = ["claude", "codex", "kimi", "opencode", "workbuddy", "zcode", "dsh"];
+const SOURCE_IDS = [
+  "claude",
+  "codex",
+  "kimi",
+  "opencode",
+  "workbuddy",
+  "zcode",
+  "dsh",
+  "antigravity-app",
+  "antigravity-cli",
+];
 
 /** 设置项 `miniBarRange` 的三档（Rust `MiniBarRange` 的 camelCase 序列化形态） */
 const MINI_BAR_RANGES = ["today", "last5h", "last7d"];
@@ -141,8 +151,10 @@ function assertBuckets(b: unknown, what: string): void {
 }
 
 function assertMetrics(m: unknown, what: string): void {
-  expectExactKeys(m, METRIC_KEYS, what);
   const x = m as Record<string, unknown>;
+  const flags = ["cacheReadIncomplete", "cacheWriteIncomplete"].filter((k) => Object.hasOwn(x, k));
+  expectExactKeys(m, [...METRIC_KEYS, ...flags], what);
+  for (const flag of flags) expect(x[flag]).toBe(true);
   expect(isInt(x.requestTotal), `${what}.requestTotal 必须是整数`).toBe(true);
   expect(typeof x.cacheHitRate, `${what}.cacheHitRate 是 0–1 分数（不是百分数）`).toBe("number");
   expect(x.cacheHitRate as number, `${what}.cacheHitRate 必须落在 [0,1]`).toBeGreaterThanOrEqual(0);
@@ -384,12 +396,12 @@ function assertCollect(c: UsageCollectResult, what: string): void {
   expect(Array.isArray(c.sources), `${what}.sources 必须是数组`).toBe(true);
   expect(
     c.sources.length,
-    `${what}.sources 不是 7 源：若是 0，先确认设置页「用量统计」总开关为开（关闭时后端在读游标前早退，返回空 sources——那是另一状态，不是契约违约）；抓取前请把开关打开`
-  ).toBe(7);
+    `${what}.sources 不是 9 源：若是 0，先确认设置页「用量统计」总开关为开（关闭时后端在读游标前早退，返回空 sources——那是另一状态，不是契约违约）；抓取前请把开关打开`
+  ).toBe(SOURCE_IDS.length);
   let sum = 0;
   for (const [i, st] of c.sources.entries()) {
     const at = `${what}.sources[${i}]`;
-    expect(SOURCE_IDS, `${at}.sourceId 必须是 7 个采集源之一`).toContain(st.sourceId);
+    expect(SOURCE_IDS, `${at}.sourceId 必须是 9 个采集源之一`).toContain(st.sourceId);
     expect(typeof st.ok, `${at}.ok 必须是布尔`).toBe("boolean");
     expect(isInt(st.parsedFiles), `${at}.parsedFiles 必须是整数`).toBe(true);
     expect(isInt(st.newRecords), `${at}.newRecords 必须是整数`).toBe(true);
@@ -482,7 +494,7 @@ describe.skipIf(!HAS_ALL_FIXTURES)("用量契约对账 · 真实返回（fixture
     assertSettings(readFixture<UsageSettings>("settings"), "settings");
   });
 
-  it("4. collect.json：4 个必需字段 + 7 源状态（成功源无 errorCode / 失败源必有码 / 总量 = 各源之和）", () => {
+  it("4. collect.json：4 个必需字段 + 9 源状态（成功源无 errorCode / 失败源必有码 / 总量 = 各源之和）", () => {
     assertCollect(readFixture<UsageCollectResult>("collect"), "collect");
   });
 

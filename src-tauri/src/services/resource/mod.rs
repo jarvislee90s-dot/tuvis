@@ -1,10 +1,9 @@
 // 资源管理服务 - 自动扫描导入 skills 和 plugins
 
+pub mod antigravity;
 pub mod frontmatter;
 pub mod migration;
 pub mod reconcile;
-
-use crate::linker;
 
 /// id/name 口径归一（spec §8.1）：extensions 表登记的 skill id/name **恒为斜杠相对路径**。
 /// Windows 下 `scan_skill_dirs`（以及任何从目录派生的相对路径）产出原生 `\`，所有
@@ -179,6 +178,10 @@ pub struct ImportStats {
     /// 其余命中项交由 list_frontmatter_suggestions 进体检卡片兜底；
     /// 启动自动导入（rescan_skills）恒 None（自动识别只建议不强制）
     pub suggestion: Option<crate::services::resource::frontmatter::FrontmatterSuggestion>,
+    /// 仓库更新触发的 Antigravity 同步结构化结果（无则省略/None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_sync:
+        Option<crate::services::resource::antigravity::actions::SyncReport>,
 }
 
 /// 单次导入决策：SSOT 有无 + 工具显式禁用状态决定复制/补链/跳过
@@ -262,6 +265,10 @@ pub fn sync_imported_skill_links_with(tool_enabled: &dyn Fn(&str) -> bool) {
         let Some(tool_id) = source_tool else {
             continue;
         };
+        // Antigravity 走专用受管部署/恢复引擎，通用补链与断链清扫不触碰其目录。
+        if tool_id == "antigravity" {
+            continue;
+        }
 
         // P0-1：工具已停用（W5 勾选门）→ 跳过该工具的全部补链与断链修复。
         // 停用还原出的真实目录被重建 = 用户数据丢失（见 ensure_skill_relink 注释）
@@ -312,35 +319,105 @@ pub fn sync_imported_skill_links_with(tool_enabled: &dyn Fn(&str) -> bool) {
     }
 
     // 兼容历史数据：assignment 表里可能已有 skill 记录，但 extensions 表没有对应行
-    let mut assignments: Vec<_> = crate::database::list_all_assignments();
-    // 排序为历史遗留（嵌套派发期需先顶层后嵌套、避免父目录被建成真实目录）；
-    // 拍平派发（2026-09-17）后嵌套名不再产生父目录，排序保留无害
+    let home = dirs::home_dir().unwrap_or_default();
+    relink_assignments_with_lock(&home, &crate::database::connection::DB, tool_enabled);
+}
+
+pub(crate) fn relink_assignments_with_lock(
+    home: &std::path::Path,
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    tool_enabled: &dyn Fn(&str) -> bool,
+) {
+    let tool_ids: std::collections::HashSet<String> = {
+        let Ok(conn) = db.lock() else {
+            return;
+        };
+        crate::database::list_all_assignments_on(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.agent_tool_id)
+            .collect()
+    };
+    // 必须在无锁状态下求值 `tool_enabled`，避免回调内部再次获取 `db.lock()` 导致同线程自锁。
+    let enabled_cache: std::collections::HashMap<String, bool> = tool_ids
+        .into_iter()
+        .map(|tool_id| {
+            let enabled = tool_enabled(&tool_id);
+            (tool_id, enabled)
+        })
+        .collect();
+    if let Ok(conn) = db.lock() {
+        let cached_tool_enabled =
+            |tool_id: &str| enabled_cache.get(tool_id).copied().unwrap_or(false);
+        relink_assignments_on(home, &conn, &cached_tool_enabled);
+    }
+}
+
+pub(crate) fn relink_assignments_on(
+    home: &std::path::Path,
+    conn: &rusqlite::Connection,
+    tool_enabled: &dyn Fn(&str) -> bool,
+) {
+    let extensions = crate::database::list_extensions_on(conn).unwrap_or_default();
+    let repo_skills_root = home.join(".tuvis").join("skills");
+    let repo_skills_prefix = format!("{}/", repo_skills_root.to_string_lossy().replace('\\', "/"));
+    let mut assignments: Vec<_> = crate::database::list_all_assignments_on(conn).unwrap_or_default();
     assignments.sort_by_key(|a| a.extension_id.matches('/').count());
     for assignment in assignments {
         if !assignment.enabled {
             continue;
         }
-        // P0-1：勾选门同样适用于历史 assignment 行（停用工具不得重建）
         if !tool_enabled(&assignment.agent_tool_id) {
             continue;
         }
-        let Some(skill_name) = assignment.extension_id.strip_prefix("skill-") else {
+        if assignment.agent_tool_id == "antigravity" {
+            continue;
+        }
+        let ext_opt = extensions.iter().find(|e| e.id == assignment.extension_id);
+        let skill_name_owned: Option<String> = match ext_opt {
+            Some(e) if e.kind == "skill" => {
+                let sp_norm = e.source_path.replace('\\', "/");
+                sp_norm
+                    .strip_prefix(&repo_skills_prefix)
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        e.id.strip_prefix("skill-")
+                            .map(|s| s.to_string())
+                            .or_else(|| Some(e.id.clone()))
+                    })
+            }
+            Some(_) => None,
+            None => assignment
+                .extension_id
+                .strip_prefix("skill-")
+                .map(|s| s.to_string()),
+        };
+        let Some(skill_name) = skill_name_owned else {
             continue;
         };
-        let repo_skill = crate::linker::ensure_repo_dir().join(skill_name);
+        let repo_skill = repo_skills_root.join(&skill_name);
         if !repo_skill.exists() {
             continue;
         }
 
-        // 工具目录目标按拍平名定位（派发拍平，2026-09-17 裁决）
         let already_linked = crate::adapter::primary_skill_dir(&assignment.agent_tool_id)
-            .map(|dir| crate::linker::dispatch_target(&dir, skill_name).is_symlink())
+            .map(|raw_dir| {
+                let dir = crate::services::mcp::rebase_home_path(&raw_dir, home);
+                crate::linker::dispatch_target(&dir, &skill_name).is_symlink()
+            })
             .unwrap_or(false);
         if let Err(e) = ensure_skill_relink(
             &assignment.agent_tool_id,
             &tool_enabled,
             &|| already_linked,
-            &|| crate::services::enable_skill_for_tool(skill_name, &assignment.agent_tool_id),
+            &|| {
+                crate::services::skill::enable_skill_for_tool_on(
+                    home,
+                    conn,
+                    &skill_name,
+                    &assignment.agent_tool_id,
+                )
+            },
         ) {
             log::warn!(
                 "补链 {} 到 {} 失败: {}",
@@ -388,6 +465,9 @@ pub(crate) struct SkillImportDeps<'a> {
     pub list_assignments: &'a dyn Fn(&str) -> Vec<crate::database::AssignmentRecord>,
     pub insert_extension: &'a dyn Fn(&crate::database::ExtensionRecord),
     pub install_to_repo: &'a dyn Fn(&std::path::Path, &str, bool) -> Result<(), String>,
+    pub install_to_repo_tx: Option<
+        &'a dyn Fn(&std::path::Path, &str, bool, crate::database::ExtensionRecord) -> Result<(), String>,
+    >,
     pub enable_skill: &'a dyn Fn(&str, &str) -> Result<(), String>,
 }
 
@@ -452,11 +532,6 @@ fn import_skills_from_sources(
                     let description = meta.as_ref().and_then(|m| m.description.clone());
                     let suite = detect_suite(skill_name, skill_path, source.dir());
 
-                    if let Err(e) = (deps.install_to_repo)(skill_path, skill_name, force) {
-                        log::warn!("导入 skill {} 失败: {}", skill_name, e);
-                        continue;
-                    }
-
                     let ext = crate::database::ExtensionRecord {
                         id: format!("skill-{}", skill_name),
                         kind: "skill".to_string(),
@@ -475,7 +550,18 @@ fn import_skills_from_sources(
                         },
                         is_native: false,
                     };
-                    (deps.insert_extension)(&ext);
+                    if let Some(tx_install) = deps.install_to_repo_tx {
+                        if let Err(e) = tx_install(skill_path, skill_name, force, ext) {
+                            log::warn!("导入 skill {} 失败: {}", skill_name, e);
+                            continue;
+                        }
+                    } else {
+                        if let Err(e) = (deps.install_to_repo)(skill_path, skill_name, force) {
+                            log::warn!("导入 skill {} 失败: {}", skill_name, e);
+                            continue;
+                        }
+                        (deps.insert_extension)(&ext);
+                    }
                     // 默认按来源工具自动创建工具目录链接，让 harness 立即可用
                     // （共享源「入库不归属」，跳过建链）
                     if !is_shared {
@@ -505,15 +591,8 @@ fn import_skills_from_sources(
 
 /// 扫描各工具的 skill 目录与 `~/.agents/skills` 共享目录，递归导入到全局仓库（含去重）
 pub fn auto_import_extensions(force: bool) -> ImportStats {
-    let _repo = linker::ensure_repo_dir();
-    // 指标用：全部 kind 的导入前 name 基线（与播种集分离，避免被 kind 过滤影响；
-    // 播种逻辑已随导入循环下沉到 import_skills_from_sources）
-    let all_names_before: std::collections::HashSet<String> = crate::database::list_extensions()
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
-
-    // 注册表源：各工具主 skill 目录（新工具登记 adapter 后自动纳入扫描）
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let home = dirs::home_dir().unwrap_or_default();
     let mut skill_sources: Vec<SkillScanSource> = crate::adapter::TOOL_IDS
         .iter()
         .copied()
@@ -524,42 +603,9 @@ pub fn auto_import_extensions(force: bool) -> ImportStats {
             })
         })
         .collect();
-    // 追加共享源（spec §4.2）：`~/.agents/skills` 是 Agent Skills 开放标准共享目录
-    // （codex/zcode 等工具同读），兔维斯 只读导入，「入库不归属」任何工具
     skill_sources.push(SkillScanSource::Shared {
-        dir: dirs::home_dir()
-            .unwrap_or_default()
-            .join(".agents")
-            .join("skills"),
+        dir: home.join(".agents").join("skills"),
     });
-
-    // 真实依赖：接全局 DB 与 enable 服务（测试用内存闭包替换）
-    let deps = SkillImportDeps {
-        list_extensions: &crate::database::list_extensions,
-        list_assignments: &crate::database::list_assignments,
-        insert_extension: &|ext| {
-            let _ = crate::database::insert_extension(ext);
-        },
-        install_to_repo: &linker::install_to_repo,
-        enable_skill: &crate::services::enable_skill_for_tool,
-    };
-    let (mut imported, mut skipped_dup, source_counts) =
-        import_skills_from_sources(&skill_sources, force, &deps);
-
-    // Plugin 扫描
-    // Plugin 去重使用独立集合，避免与 skill 同名互相吞掉
-    let mut plugin_seen: std::collections::HashSet<String> = if force {
-        std::collections::HashSet::new()
-    } else {
-        // 增量模式：只按 plugin 的 name 播种，已导入的插件不重导（避免每次启动覆写 SSOT）
-        crate::database::list_extensions()
-            .iter()
-            .filter(|e| e.kind == "plugin")
-            .map(|e| e.name.clone())
-            .collect()
-    };
-    // 各工具插件目录取 adapter.plugin_dirs() 首项（与既有硬编码路径逐工具一致），
-    // 新增工具登记 adapter 后自动纳入扫描
     let plugin_sources: Vec<(String, std::path::PathBuf)> = crate::adapter::all_adapters_with_ids()
         .into_iter()
         .filter_map(|(tool_id, adapter)| {
@@ -570,8 +616,101 @@ pub fn auto_import_extensions(force: bool) -> ImportStats {
                 .map(|dir| (tool_id.to_string(), dir))
         })
         .collect();
+    auto_import_extensions_with_ctx_locked(
+        &home,
+        &crate::database::connection::DB,
+        &skill_sources,
+        &plugin_sources,
+        force,
+        &_guard,
+    )
+}
 
-    for (tool_id, plugins_dir) in &plugin_sources {
+/// 已持有 `lock_skill_mutations()` 时的自动导入内部实现：禁止在闭包内再次获取 `lock_skill_mutations()`。
+pub(crate) fn auto_import_extensions_with_ctx_locked(
+    home: &std::path::Path,
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    skill_sources: &[SkillScanSource],
+    plugin_sources: &[(String, std::path::PathBuf)],
+    force: bool,
+    _mutation_guard: &std::sync::MutexGuard<'static, ()>,
+) -> ImportStats {
+    let _ = std::fs::create_dir_all(home.join(".tuvis").join("skills"));
+    let all_names_before: std::collections::HashSet<String> = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::database::list_extensions_on(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    };
+
+    let list_extensions_fn = || {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::database::list_extensions_on(&conn).unwrap_or_default()
+    };
+    let list_assignments_fn = |tool_id: &str| {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::database::list_all_assignments_on(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.agent_tool_id == tool_id)
+            .collect()
+    };
+    let insert_extension_fn = |_ext: &crate::database::ExtensionRecord| {};
+    let enable_skill_fn = |skill_name: &str, tool_id: &str| {
+        if std::ptr::eq(db, &*crate::database::connection::DB) {
+            crate::services::enable_skill_for_tool(skill_name, tool_id)
+        } else {
+            Ok(())
+        }
+    };
+    let install_to_repo_fn = |_path: &std::path::Path, _name: &str, _overwrite: bool| Ok(());
+    let install_to_repo_tx_fn = |path: &std::path::Path,
+                                 name: &str,
+                                 overwrite: bool,
+                                 ext: crate::database::ExtensionRecord| {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let normalized = name.replace('\\', "/");
+        crate::services::skill::repo_tx::install_skill_package(
+            home,
+            &conn,
+            crate::services::skill::repo_tx::RepoSkillInstallArgs {
+                source_dir: path,
+                rel_name: &normalized,
+                overwrite,
+                manifest: None,
+                ext,
+                sync_if_changed: false,
+            },
+        )
+        .map(|_| ())
+    };
+
+    let deps = SkillImportDeps {
+        list_extensions: &list_extensions_fn,
+        list_assignments: &list_assignments_fn,
+        insert_extension: &insert_extension_fn,
+        install_to_repo: &install_to_repo_fn,
+        install_to_repo_tx: Some(&install_to_repo_tx_fn),
+        enable_skill: &enable_skill_fn,
+    };
+    let (mut imported, mut skipped_dup, source_counts) =
+        import_skills_from_sources(skill_sources, force, &deps);
+
+    let mut plugin_seen: std::collections::HashSet<String> = if force {
+        std::collections::HashSet::new()
+    } else {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::database::list_extensions_on(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.kind == "plugin")
+            .map(|e| e.name)
+            .collect()
+    };
+
+    for (tool_id, plugins_dir) in plugin_sources {
         if !plugins_dir.exists() {
             continue;
         }
@@ -585,15 +724,11 @@ pub fn auto_import_extensions(force: bool) -> ImportStats {
                 plugin_seen.insert(name.clone());
 
                 let kind = if path.is_dir() { "file" } else { "config" };
-                let plugin_repo = dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(".tuvis")
-                    .join("plugins");
+                let plugin_repo = home.join(".tuvis").join("plugins");
                 let _ = std::fs::create_dir_all(&plugin_repo);
                 let dest = plugin_repo.join(&name);
                 if dest.exists() {
                     if !force {
-                        // 增量模式：SSOT 已有同名插件目录（孤儿/未纳管），不覆盖
                         skipped_dup += 1;
                         continue;
                     }
@@ -618,16 +753,21 @@ pub fn auto_import_extensions(force: bool) -> ImportStats {
                     source_tool: Some(tool_id.to_string()),
                     is_native: false,
                 };
-                let _ = crate::database::insert_extension(&ext);
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = crate::database::insert_extension_on(&conn, &ext);
                 imported += 1;
             }
         }
     }
 
-    let existing_after: std::collections::HashSet<String> = crate::database::list_extensions()
-        .iter()
-        .map(|e| e.name.clone())
-        .collect();
+    let existing_after: std::collections::HashSet<String> = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::database::list_extensions_on(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    };
     let newly_added = existing_after.difference(&all_names_before).count();
 
     if imported > 0 {
@@ -643,51 +783,24 @@ pub fn auto_import_extensions(force: bool) -> ImportStats {
         newly_added,
         skipped_dup,
         source_counts,
-        // 自动导入只建议不强制（spec §6 / 2026-09-15 裁决）：存量建议走体检卡片
         suggestion: None,
+        antigravity_sync: None,
     }
 }
 
-/// 注册表回填（spec §8.1 P2①）：SSOT 目录里有、extensions 表里无行的资源补登记。
-/// 启动时调用，幂等——预设创建列表（查表）与资源卡片（扫目录）从此同源
-pub fn backfill_registry() {
-    let home = dirs::home_dir().unwrap_or_default();
-
-    // skill：~/.tuvis/skills 递归扫描（与资源视图 list_ssot_resources 同一
-    // scan_skill_dirs 口径），嵌套套件技能（如 superpowers/brainstorming）按
-    // 相对路径登记（id/name 均带斜杠路径）；套件目录本身（无 SKILL.md）不入表。
-    // 旧实现只扫顶层，嵌套套件永远进不了 extensions 表，还会把套件目录误登记为技能
+pub(crate) fn backfill_skills_on(home: &std::path::Path, conn: &rusqlite::Connection) {
     let skills = home.join(".tuvis").join("skills");
-    // 存量迁移（2026-10-13 评审跟进 3，简化轮收编为唯一迁移通道）：按 DB 清单把所有
-    // 反斜杠 id 就地迁移为斜杠口径（new_id/new_name 同步取斜杠 rel），**与磁盘目录是否
-    // 存在无关**——skill 目录已删的存量行同样收敛（磁盘扫描永远触达不到它们）。
-    // 清单为空时零动作。曾并存过的逐目录迁移分支是其严格子集（磁盘在 ⊂ DB 清单），
-    // 迁移后恒为 no-op，已删。
-    // 与本函数尾部死行修剪（`source_path` 非空且不存在 → 删行 + 连带清三张引用表）
-    // 的分工：**目录已删**这一场景 prune 同样接管（同一次回填里晚于本步执行），所以本步
-    // 的持久价值不在那儿，而在两处——① `source_path` **为空**的行 prune 显式跳过
-    //（它只对非空路径判存在性），迁移是这些行的唯一出路；② `source_path` **仍有效**的
-    // 行（如原生行指向工具目录，磁盘扫描扫不到、prune 也不删）。以及必须先于下面的
-    // `ensure_extension`（INSERT OR IGNORE 斜杠 id）跑完：晚于它就会出现
-    // 「斜杠新行 + 反斜杠旧行」双登记，而 source_path 有效的旧行 prune 永远不会收拾
-    let moved = crate::database::migrate_backslash_skill_ids();
-    if moved > 0 {
-        log::info!(
-            "回填 skill：存量反斜杠 id 迁移 {} 行（含磁盘已删的存量行）",
-            moved
-        );
+    if !skills.is_dir() {
+        return;
     }
-    if skills.is_dir() {
-        for rel in scan_skill_dirs(&skills) {
-            let path = skills.join(&rel);
-            // 登记口径恒为**斜杠**相对路径（见上「id/name 均带斜杠路径」）：
-            // Windows 下 scan_skill_dirs 产出原生 `\`，统一过 `slash_rel` 转 `/`，
-            // 保证 id 跨平台一致（预设绑定/资源卡片按 id 匹配，反斜杠 id 在 macOS
-            // 导入的预设里永远对不上）；存量反斜杠行已由上面的清单迁移收敛
-            let slashed = slash_rel(&rel);
-            // no-swallowed-errors（评审裁决 3）：回填失败逐条报告，不再吞错
-            if let Err(err) = crate::database::ensure_extension(&crate::database::ExtensionRecord {
-                id: format!("skill-{}", slashed),
+    for rel in scan_skill_dirs(&skills) {
+        let path = skills.join(&rel);
+        let slashed = slash_rel(&rel);
+        let entity_id = crate::services::skill::resolve_skill_entity_id_on(home, conn, &slashed);
+        if let Err(err) = crate::database::ensure_extension_on(
+            conn,
+            &crate::database::ExtensionRecord {
+                id: entity_id,
                 kind: "skill".to_string(),
                 name: slashed.clone(),
                 description: None,
@@ -698,10 +811,26 @@ pub fn backfill_registry() {
                 suite: None,
                 source_tool: None,
                 is_native: false,
-            }) {
-                log::warn!("回填 skill {} 登记 extensions 失败: {}", rel, err);
-            }
+            },
+        ) {
+            log::warn!("回填 skill {} 登记 extensions 失败: {}", rel, err);
         }
+    }
+}
+
+/// 注册表回填（spec §8.1 P2①）：SSOT 目录里有、extensions 表里无行的资源补登记。
+/// 启动时调用，幂等——预设创建列表（查表）与资源卡片（扫目录）从此同源
+pub fn backfill_registry() {
+    let home = dirs::home_dir().unwrap_or_default();
+    let moved = crate::database::migrate_backslash_skill_ids();
+    if moved > 0 {
+        log::info!(
+            "回填 skill：存量反斜杠 id 迁移 {} 行（含磁盘已删的存量行）",
+            moved
+        );
+    }
+    if let Ok(conn) = crate::database::connection::DB.lock() {
+        backfill_skills_on(&home, &conn);
     }
 
     // mcp：~/.tuvis/mcp/<stem>.json
@@ -1001,6 +1130,7 @@ mod shared_source_import_tests {
                 },
                 insert_extension: &|ext| $mem.inserted.borrow_mut().push(ext.clone()),
                 install_to_repo: &|_source, _name, _overwrite| Ok(()),
+                install_to_repo_tx: None,
                 enable_skill: &|skill_name, tool_id| {
                     $mem.enable_calls
                         .borrow_mut()
@@ -1172,5 +1302,49 @@ mod slash_rel_tests {
         );
         assert_eq!(slash_rel("brainstorming"), "brainstorming");
         assert_eq!(slash_rel(""), "");
+    }
+}
+
+#[cfg(test)]
+mod relink_lock_tests {
+    use super::relink_assignments_with_lock;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn agy_r8_l05_relink_assignments_no_db_reentrant_deadlock() {
+        let t = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO agent_tools (id, name, enabled) VALUES ('claude', 'Claude Code', 1)",
+            [],
+        )
+        .unwrap();
+        crate::database::dao::extension::upsert_assignment_on(
+            &conn,
+            "skill-demo",
+            "claude",
+            true,
+            "linked",
+        )
+        .unwrap();
+
+        let db = Arc::new(Mutex::new(conn));
+        let db_for_thread = Arc::clone(&db);
+        let home = t.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let db_for_cb = Arc::clone(&db_for_thread);
+            let tool_enabled = move |tool_id: &str| {
+                let conn = db_for_cb.lock().expect("tool_enabled must not deadlock");
+                crate::database::dao::agent_tool::get_tool_enabled_conn(&conn, tool_id)
+            };
+            relink_assignments_with_lock(&home, &db_for_thread, &tool_enabled);
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("relink_assignments_with_lock deadlocked on re-entrant DB lock");
     }
 }

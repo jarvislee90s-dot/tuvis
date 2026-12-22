@@ -151,6 +151,28 @@ beforeEach(async () => {
   await i18n.changeLanguage("zh");
 });
 
+it("Antigravity 分端缺少请求时间时显示暂无可靠速度", () => {
+  const sources = ["antigravity-app", "antigravity-cli", "antigravity-unknown"];
+  renderPanel(
+    sources.map((source) =>
+      srcView({
+        source,
+        lastRecordAt: null,
+        capabilities: {
+          stream: true,
+          response: true,
+          streamReason: null,
+          responseReason: null,
+        },
+      })
+    )
+  );
+  for (const source of sources) {
+    expect(screen.getByTestId(`speed-cap-stream-${source}`)).toHaveTextContent("生成均速");
+    expect(screen.getByTestId(`speed-last-record-${source}`)).toHaveTextContent("暂无可靠速度");
+  }
+});
+
 // ==== 1. 状态矩阵 + Codex 仅响应（brief Step1 判据主体）====
 
 describe("source_actions_follow_install_fact · 状态矩阵", () => {

@@ -1029,6 +1029,9 @@ async fn e2e_http_full_chain() {
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
     };
     let sessions = vec![session];
     let total = sessions.len();

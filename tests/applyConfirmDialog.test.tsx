@@ -48,11 +48,90 @@ beforeEach(() => {
 });
 
 describe("ApplyConfirmDialog（dry-run 预览 + 白板裁决）", () => {
+  it("Antigravity 共享项作用域在确认前展示（影响 App 与 CLI）", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "preview_apply_preset")
+        return {
+          ...FULL_PREVIEW,
+          antigravityScopes: { "skill-ag": "shared", "skill-cli": "cliOnly" },
+        };
+      return [];
+    });
+    renderDialog();
+    expect(await screen.findByText("Antigravity 作用域确认")).toBeInTheDocument();
+    expect(screen.getByText("skill-ag")).toBeInTheDocument();
+    expect(screen.getAllByText("App 与 CLI 共享").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("仅 CLI").length).toBeGreaterThan(0);
+  });
+
+  it("Antigravity 完整展示新增、迁移（共享↔仅 CLI）及共享停用的范围变化与受影响宿主", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "preview_apply_preset")
+        return {
+          toEnable: ["skill-mig-cli", "skill-mig-shared", "skill-new"],
+          filtered: [],
+          toDisable: ["skill-removed-shared"],
+          toStash: [],
+          residentExempt: [],
+          antigravityScopeChanges: [
+            {
+              extensionId: "skill-mig-cli",
+              kind: "skill",
+              action: "migrate",
+              currentScope: "shared",
+              targetScope: "cliOnly",
+              affectedHosts: "app_and_cli",
+            },
+            {
+              extensionId: "skill-mig-shared",
+              kind: "skill",
+              action: "migrate",
+              currentScope: "cliOnly",
+              targetScope: "shared",
+              affectedHosts: "app_and_cli",
+            },
+            {
+              extensionId: "skill-new",
+              kind: "skill",
+              action: "deploy",
+              currentScope: null,
+              targetScope: "cliOnly",
+              affectedHosts: "cli_only",
+            },
+            {
+              extensionId: "skill-removed-shared",
+              kind: "skill",
+              action: "disable",
+              currentScope: "shared",
+              targetScope: null,
+              affectedHosts: "app_and_cli",
+            },
+          ],
+          previewRevision: "rev-f7",
+        };
+      return [];
+    });
+    const onConfirm = vi.fn();
+    renderDialog(onConfirm);
+    expect(await screen.findByText("Antigravity 作用域确认")).toBeInTheDocument();
+    expect(screen.getByText("[迁移] skill-mig-cli")).toBeInTheDocument();
+    expect(screen.getByText("App 与 CLI 共享 → 仅 CLI")).toBeInTheDocument();
+    expect(screen.getByText("[迁移] skill-mig-shared")).toBeInTheDocument();
+    expect(screen.getByText("仅 CLI → App 与 CLI 共享")).toBeInTheDocument();
+    expect(screen.getByText("[新增] skill-new")).toBeInTheDocument();
+    expect(screen.getByText("未分配 → 仅 CLI")).toBeInTheDocument();
+    expect(screen.getByText("[停用] skill-removed-shared")).toBeInTheDocument();
+    expect(screen.getByText("App 与 CLI 共享 → 停用")).toBeInTheDocument();
+    expect(screen.getAllByText("受影响宿主：App 与 CLI").length).toBe(3);
+    expect(screen.getAllByText("受影响宿主：仅 CLI").length).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "确认应用 (3 项)" }));
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledWith("rev-f7"));
+  });
   it("正常 preview 五段渲染：各段计数表头 + 点名条目；确认按钮非 destructive；确认委托 onConfirm", async () => {
     const { onConfirm } = renderDialog();
     // 标题（工具名插值）+ 五段表头（计数来自 preview 数组长度）
     expect(await screen.findByText("应用预设组到 Codex CLI")).toBeInTheDocument();
-    expect(screen.getByText("兼容的资源 (2)")).toBeInTheDocument();
+    expect(await screen.findByText("兼容的资源 (2)")).toBeInTheDocument();
     expect(screen.getByText("被过滤 (1)")).toBeInTheDocument();
     expect(screen.getByText("将停用 (1)")).toBeInTheDocument();
     expect(screen.getByText("将暂存 (1)")).toBeInTheDocument();
@@ -118,5 +197,44 @@ describe("ApplyConfirmDialog（dry-run 预览 + 白板裁决）", () => {
     // 停用/暂存点名照常渲染
     expect(screen.getByText("将停用 (2)")).toBeInTheDocument();
     expect(screen.getByText("将暂存 (1)")).toBeInTheDocument();
+  });
+
+  it("Antigravity 预览区分 MCP 移除与恢复禁用，不把移除展示为停用 (G09)", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "preview_apply_preset") {
+        return {
+          toEnable: [],
+          filtered: [],
+          toDisable: ["mcp-b"],
+          toStash: [],
+          residentExempt: [],
+          antigravityScopeChanges: [
+            {
+              extensionId: "mcp-a",
+              kind: "mcp",
+              action: "remove",
+              currentScope: "shared",
+              targetScope: null,
+              affectedHosts: "app_and_cli",
+            },
+            {
+              extensionId: "mcp-b",
+              kind: "mcp",
+              action: "disable",
+              currentScope: "shared",
+              targetScope: null,
+              affectedHosts: "app_and_cli",
+            },
+          ],
+          previewRevision: "rev-g09",
+        };
+      }
+      return [];
+    });
+    renderDialog();
+    expect(await screen.findByText("[移除] mcp-a")).toBeInTheDocument();
+    expect(screen.getByText("App 与 CLI 共享 → 移除配置")).toBeInTheDocument();
+    expect(screen.getByText("[停用] mcp-b")).toBeInTheDocument();
+    expect(screen.getByText("App 与 CLI 共享 → 停用")).toBeInTheDocument();
   });
 });

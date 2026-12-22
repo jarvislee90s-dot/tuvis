@@ -882,6 +882,7 @@ mod tests {
             cache_hit_rate: 0.5,
             user_est: None, // **不可得 = null 且必须出现**（GC 7）
             requests: 2,
+            ..Default::default()
         };
         let mv = obj(metrics);
         assert_eq!(
@@ -898,6 +899,7 @@ mod tests {
         );
 
         let row = UsageRow {
+            model_identities: Vec::new(),
             key: "codex".into(),
             label: "codex".into(),
             buckets,
@@ -932,6 +934,7 @@ mod tests {
         );
         // 反向对照（同一用例内）：`Some(true)` 在 wire 上是**真布尔**，不得被可空化牵连成 null
         let row_true = UsageRow {
+            model_identities: Vec::new(),
             key: "codex".into(),
             label: "codex".into(),
             buckets,

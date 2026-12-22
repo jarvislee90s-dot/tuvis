@@ -5,6 +5,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PresetList } from "@/components/presets/PresetList";
+import { resetAntigravityMcpRecoveriesForTest } from "@/lib/antigravityRecovery";
 import type { EnabledTool } from "@/lib/query/queries/tools";
 import type { ExtensionWithAssignments } from "@/types/extension";
 
@@ -107,9 +108,28 @@ function switchFor(presetName: string, toolLabel: string): HTMLElement {
 
 beforeEach(() => {
   invokeMock.mockReset();
+  resetAntigravityMcpRecoveriesForTest();
 });
 
 describe("PresetList（v2 双分区 + 预设×工具开关）", () => {
+  it("Antigravity 仅 Skill 专用写开关为真时可应用技能预设；未知/关闭时 gated", async () => {
+    const agOn = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      antigravitySkillWrite: true,
+    };
+    const agOff = { ...agOn, antigravitySkillWrite: false };
+    await renderPresetList({ enabledTools: [agOn as EnabledTool], presets: [UNIVERSAL_PRESET] });
+    const sw = screen.getByRole("switch");
+    expect(sw).not.toBeDisabled();
+    // 关闭时 gated（未激活则 disabled）
+    document.body.innerHTML = "";
+    await renderPresetList({ enabledTools: [agOff as EnabledTool], presets: [UNIVERSAL_PRESET] });
+    expect(screen.getByRole("switch")).toBeDisabled();
+  });
   it("双分区渲染：通用区 + 私有区按绑定工具分组（tool-scope 预设落在绑定工具组头下）", async () => {
     await renderPresetList({
       enabledTools: [
@@ -209,6 +229,156 @@ describe("PresetList（v2 双分区 + 预设×工具开关）", () => {
     expect(screen.getByText("DSH").parentElement).toHaveAttribute("title", "DSH: 暂不支持");
     // 支持该类型的 claude 开关不受影响
     expect(switchFor("MCP 组合", "Claude Code")).not.toBeDisabled();
+  });
+
+  it("Antigravity 纯 MCP 预设由独立 MCP 能力放行（Skill 写关闭也可）；混合预设仍门控", async () => {
+    const agMcp = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      antigravitySkillWrite: false,
+      antigravityMcpSupported: true,
+    };
+    const MCP_ONLY = {
+      ...UNIVERSAL_PRESET,
+      id: "p-ag-mcp",
+      name: "AG MCP",
+      scope: "tool",
+      boundTool: "antigravity",
+      items: [item("mcp-x", "mcp", "mcp-x")],
+    };
+    const MIXED = {
+      ...UNIVERSAL_PRESET,
+      id: "p-ag-mixed",
+      name: "AG Mixed",
+      scope: "tool",
+      boundTool: "antigravity",
+      items: [item("skill-a", "skill", "skill-a"), item("mcp-x", "mcp", "mcp-x")],
+    };
+    await renderPresetList({
+      enabledTools: [agMcp as EnabledTool],
+      presets: [MCP_ONLY, MIXED],
+      activePresets: [],
+    });
+    expect(switchFor("AG MCP", "Antigravity")).not.toBeDisabled();
+    expect(switchFor("AG Mixed", "Antigravity")).toBeDisabled();
+  });
+
+  it("Antigravity 恢复预览含冲突时禁用确认（不产生恢复 IPC）", async () => {
+    const agOn = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      antigravitySkillWrite: true,
+    };
+    const AG_PRESET = {
+      id: "p-ag",
+      name: "AG 组合",
+      description: "",
+      scope: "tool",
+      boundTool: "antigravity",
+      antigravityScopes: { "skill-a": "cliOnly" },
+      items: [item("skill-a", "skill", "skill-a")],
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [agOn];
+      if (cmd === "list_presets") return [AG_PRESET];
+      if (cmd === "list_active_presets") return [{ toolId: "antigravity", presetId: "p-ag" }];
+      if (cmd === "preview_antigravity_restore")
+        return {
+          items: [
+            {
+              extensionId: "skill-a",
+              action: "restore",
+              currentScope: null,
+              targetScope: "cliOnly",
+            },
+          ],
+          conflicts: ["skill-a: external modification preserved"],
+          mcpAction: null,
+        };
+      return [];
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PresetList extensions={[]} />
+      </QueryClientProvider>
+    );
+    await screen.findByText("AG 组合");
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    expect(await screen.findByText("恢复默认并撤销 Antigravity 预设")).toBeInTheDocument();
+    expect(screen.getByText(/external modification preserved/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确定" })).toBeDisabled();
+    expect(invokeMock).not.toHaveBeenCalledWith("restore_preset", expect.anything());
+  });
+
+  it("Antigravity 恢复默认先展示实际作用域，取消零 IPC，确认后恢复", async () => {
+    const agOn = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      antigravitySkillWrite: true,
+    };
+    const AG_PRESET = {
+      id: "p-ag",
+      name: "AG 组合",
+      description: "",
+      scope: "tool",
+      boundTool: "antigravity",
+      antigravityScopes: { "skill-a": "cliOnly" },
+      items: [item("skill-a", "skill", "skill-a")],
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [agOn];
+      if (cmd === "list_presets") return [AG_PRESET];
+      if (cmd === "list_active_presets") return [{ toolId: "antigravity", presetId: "p-ag" }];
+      if (cmd === "preview_antigravity_restore")
+        return {
+          items: [
+            {
+              extensionId: "skill-a",
+              action: "restore",
+              currentScope: null,
+              targetScope: "cliOnly",
+            },
+          ],
+          conflicts: [],
+          mcpAction: null,
+        };
+      if (cmd === "restore_preset") return { restoredMam: [], restoredNative: [], conflicts: [] };
+      return [];
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PresetList extensions={[]} />
+      </QueryClientProvider>
+    );
+    await screen.findByText("AG 组合");
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    expect(await screen.findByText("恢复默认并撤销 Antigravity 预设")).toBeInTheDocument();
+    expect(screen.getByText("skill-a")).toBeInTheDocument();
+    expect(screen.getAllByText(/仅 CLI/).length).toBeGreaterThan(0);
+    expect(invokeMock).not.toHaveBeenCalledWith("restore_preset", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await waitFor(() =>
+      expect(screen.queryByText("恢复默认并撤销 Antigravity 预设")).not.toBeInTheDocument()
+    );
+    expect(invokeMock).not.toHaveBeenCalledWith("restore_preset", expect.anything());
+    // 重新打开并确认恢复
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    expect(await screen.findByText("恢复默认并撤销 Antigravity 预设")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确定" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("restore_preset", { toolId: "antigravity" })
+    );
   });
 
   it("restore 失败文案（终审 Minor #1）：开关关 → restore_preset 拒绝 → toast 报「恢复默认失败」而非「应用失败」", async () => {
@@ -358,5 +528,163 @@ describe("SubAgentPresetActions 入口复活（#66）", () => {
     fireEvent.click(expandButton());
     await screen.findByText("未检测到子 Agent");
     expect(invokeMock).toHaveBeenCalledWith("detect_subagents", { toolId: "claude" });
+  });
+});
+
+describe("Antigravity 预览修订与已提交清理告警", () => {
+  const AG_TOOL = {
+    id: "antigravity",
+    label: "Antigravity",
+    skillToggleSupported: true,
+    mcpSupported: true,
+    pluginSupported: false,
+    antigravitySkillWrite: true,
+    antigravityMcpSupported: true,
+  };
+  const AG_PRESET = {
+    id: "p-ag",
+    name: "AG 组合",
+    description: "",
+    scope: "tool",
+    boundTool: "antigravity",
+    items: [item("skill-a", "skill", "skill-a")],
+  };
+
+  it("应用确认回传预览修订；已提交清理残留只告警不报失败并关闭弹窗", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [AG_TOOL];
+      if (cmd === "list_presets") return [AG_PRESET];
+      if (cmd === "list_active_presets") return [];
+      if (cmd === "preview_apply_preset")
+        return {
+          toEnable: ["skill-a"],
+          filtered: [],
+          toDisable: [],
+          toStash: [],
+          residentExempt: [],
+          antigravityScopes: { "skill-a": "cliOnly" },
+          previewRevision: "rev-1",
+        };
+      if (cmd === "apply_preset")
+        return {
+          successCount: 1,
+          failures: [],
+          conflicts: [],
+          stashed: [],
+          disabled: [],
+          restoredNative: [],
+          cleanupWarnings: ["ANTIGRAVITY_PRESET_CLEANUP_RESIDUE: residual"],
+        };
+      return [];
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PresetList extensions={[]} />
+      </QueryClientProvider>
+    );
+    await screen.findByText("AG 组合");
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    await screen.findByText("兼容的资源 (1)");
+    fireEvent.click(screen.getByRole("button", { name: "确认应用 (1 项)" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("apply_preset", {
+        presetId: "p-ag",
+        toolId: "antigravity",
+        previewRevision: "rev-1",
+      })
+    );
+    await waitFor(() => expect(toastMock.success).toHaveBeenCalled());
+    expect(toastMock.warning).toHaveBeenCalledWith(
+      "Antigravity 清理残留告警",
+      expect.objectContaining({ description: expect.stringContaining("residual") })
+    );
+    expect(toastMock.error).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByText("兼容的资源 (1)")).not.toBeInTheDocument());
+  });
+
+  it("恢复确认回传预览修订；预览过期后关闭确认，重新打开会刷新预览", async () => {
+    let previews = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [AG_TOOL];
+      if (cmd === "list_presets") return [AG_PRESET];
+      if (cmd === "list_active_presets") return [{ toolId: "antigravity", presetId: "p-ag" }];
+      if (cmd === "preview_antigravity_restore") {
+        previews += 1;
+        return { items: [], conflicts: [], mcpAction: null, previewRevision: "r-restore" };
+      }
+      if (cmd === "restore_preset")
+        throw "ANTIGRAVITY_PREVIEW_STALE: restore preview changed before restore; zero writes";
+      return [];
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PresetList extensions={[]} />
+      </QueryClientProvider>
+    );
+    await screen.findByText("AG 组合");
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    await screen.findByText("恢复默认并撤销 Antigravity 预设");
+    fireEvent.click(screen.getByRole("button", { name: "确定" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("restore_preset", {
+        toolId: "antigravity",
+        previewRevision: "r-restore",
+      })
+    );
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalled());
+    // 重新打开必须重新拉取预览（过期确认不自动重放）
+    const before = previews;
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    await screen.findByText("恢复默认并撤销 Antigravity 预设");
+    expect(previews).toBe(before + 1);
+  });
+
+  it("H09: apply_preset 返回 removed 时展示包含移除计数的新 toast 文案", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [AG_TOOL];
+      if (cmd === "list_presets") return [AG_PRESET];
+      if (cmd === "list_active_presets") return [];
+      if (cmd === "preview_apply_preset") {
+        return {
+          toEnable: ["s1"],
+          toDisable: [],
+          toStash: [],
+          filtered: [],
+          residentExempt: [],
+          conflicts: [],
+          antigravityScopeChanges: [],
+          previewRevision: "r-h09",
+        };
+      }
+      if (cmd === "apply_preset") {
+        return {
+          successCount: 1,
+          failures: [],
+          conflicts: [],
+          stashed: [],
+          disabled: ["mcp-m-b"],
+          removed: ["mcp-m-a"],
+          restoredNative: [],
+        };
+      }
+      return [];
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PresetList extensions={[]} />
+      </QueryClientProvider>
+    );
+    await screen.findByText("AG 组合");
+    fireEvent.click(switchFor("AG 组合", "Antigravity"));
+    fireEvent.click(await screen.findByRole("button", { name: /确认应用/ }));
+
+    await waitFor(() => {
+      expect(toastMock.success).toHaveBeenCalledWith(
+        "已应用 1 项，停用 1 项，移除 1 项，暂存 0 项"
+      );
+    });
   });
 });

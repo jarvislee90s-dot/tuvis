@@ -15,6 +15,8 @@ export interface PresetRecord {
   scope: "universal" | "tool";
   boundTool: string | null;
   items: PresetItem[];
+  /** Antigravity Skill 条目作用域（extensionId -> shared/cliOnly），无则该键缺席 */
+  antigravityScopes?: Record<string, "shared" | "cliOnly">;
 }
 
 /** 应用结果（含独占清扫产物：暂存 / 停用 / 原生回补） */
@@ -24,7 +26,10 @@ export interface PresetApplyResult {
   conflicts: string[];
   stashed: string[];
   disabled: string[];
+  removed?: string[];
   restoredNative: string[];
+  cleanupWarnings?: string[];
+  cleanupWarningDetails?: import("@/lib/invokeError").CleanupWarningInfo[];
 }
 
 /** 恢复默认结果（回补 兔维斯 链接 + 回移暂存的原生资源） */
@@ -32,6 +37,17 @@ export interface RestoreResult {
   restoredMam: string[];
   restoredNative: string[];
   conflicts: string[];
+  cleanupWarnings?: string[];
+  cleanupWarningDetails?: import("@/lib/invokeError").CleanupWarningInfo[];
+}
+
+export interface AntigravityScopeChange {
+  extensionId: string;
+  kind: "skill" | "mcp" | string;
+  action: "deploy" | "migrate" | "disable" | "enable" | "keep" | string;
+  currentScope?: "shared" | "cliOnly" | null;
+  targetScope?: "shared" | "cliOnly" | null;
+  affectedHosts: "app_and_cli" | "cli_only" | string;
 }
 
 /** 应用预览（确认弹窗 dry-run 数据源） */
@@ -41,6 +57,14 @@ export interface ApplyPreview {
   toDisable: string[];
   toStash: string[];
   residentExempt: string[];
+  /** Antigravity 预设条目的作用域（extensionId -> shared/cliOnly） */
+  antigravityScopes?: Record<string, "shared" | "cliOnly">;
+  /** Antigravity 完整作用域变更明细 */
+  antigravityScopeChanges?: AntigravityScopeChange[];
+  /** Antigravity 预览计划修订；确认时回传 */
+  previewRevision?: string;
+  touchesMcp?: boolean;
+  mcpManualRecoveryBlocked?: boolean;
 }
 
 // —— 一致性体检（spec §13，Task 14/15 检测+呈现侧，serde camelCase）——

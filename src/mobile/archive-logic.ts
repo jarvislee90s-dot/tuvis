@@ -9,9 +9,9 @@ export type ArchiveToolFilter = string; // "all" 或工具 id
 /** 工具 id → 显示名（toolLabel 以 string 索引安全读，未知回退原文；"all" →
  *  mobile.archive.toolAll）。ArchiveBoard chips 与 ArchiveDetail 信息行共用——信息行
  *  不再裸显 agentType 原文（评审 Minor）。M5 Task 7：全量经 i18n 渲染期现取。 */
-export function chipLabel(t: string): string {
+export function chipLabel(t: string, form?: "app" | "cli" | null): string {
   if (t === "all") return i18n.t("mobile.archive.toolAll");
-  return toolLabel(t);
+  return toolLabel(t, form ?? undefined);
 }
 
 export function filterArchivedByTool<T extends { agentType: string }>(

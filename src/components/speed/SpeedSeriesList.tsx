@@ -224,6 +224,14 @@ export function SpeedSeriesList({
                     {seriesRowLabel(s.seriesKey)}
                   </span>
                 </span>
+                {mode === "stream" && s.seriesKey.tool.startsWith("antigravity-") ? (
+                  <span
+                    className="text-muted-foreground shrink-0 text-[10px]"
+                    title={t("speed.generationAverageHint")}
+                  >
+                    {t("speed.generationAverage")}
+                  </span>
+                ) : null}
                 {s.seriesKey.method === "log-boundary-approx" ? (
                   <span className="border-border/60 text-muted-foreground shrink-0 rounded border px-1 text-[10px]">
                     {t("speed.tile.approxMark")}

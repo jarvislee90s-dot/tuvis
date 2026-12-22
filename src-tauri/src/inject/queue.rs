@@ -5312,6 +5312,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -5744,6 +5747,9 @@ mod tests {
             to: to.into(),
             project_name: "proj".into(),
             last_message: None,
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             ts,
             scan_epoch,
@@ -15814,11 +15820,7 @@ mod tests {
         let stop = HookEvent {
             event: "Stop".into(),
             ts: now - 1,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         let mut session = parsed.clone();
         let mut grace = std::collections::HashMap::new();
@@ -15864,11 +15866,7 @@ mod tests {
         let aged = HookEvent {
             event: "Stop".into(),
             ts: now - 10,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         let mut session2 = parsed.clone();
         crate::adapter::apply_hook_event_for_test(&mut session2, &aged, &mut grace, now);
@@ -16059,11 +16057,7 @@ mod tests {
         let stale = HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp() - 60,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         let now = chrono::Utc::now().timestamp();
         let mut session = parsed.clone();
@@ -16469,11 +16463,7 @@ mod tests {
         let stop = HookEvent {
             event: "Stop".into(),
             ts: now - 1,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         let mut session = parsed.clone();
         session.pid = pid;

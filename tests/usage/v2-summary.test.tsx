@@ -50,6 +50,34 @@ describe("summaryV2（纯函数）", () => {
 });
 
 describe("UsageSummary（A 固定展开卡）", () => {
+  it("缓存读不完整时只保留已知下界，既不算未命中也不做缓存环比", () => {
+    const dash = mockUsageDashboard({ preset: "last7d" }, "tool");
+    dash.totals = { ...dash.totals, cacheReadIncomplete: true, cacheHitRate: 0 };
+    dash.totalsBuckets = { ...dash.totalsBuckets, cacheRead: 0 };
+    const { rerender } = render(<UsageSummary dash={dash} t={tf} />);
+    for (const key of ["cacheRead", "cacheMiss", "hitRate"])
+      expect(
+        screen.getByTestId("usage-grid-" + key).querySelector(".font-medium")
+      ).toHaveTextContent(EM_DASH);
+    expect(screen.getByTestId("usage-hero")).toHaveTextContent("203.70万");
+    rerender(
+      <UsageSummary
+        dash={{ ...dash, totalsBuckets: { ...dash.totalsBuckets, cacheRead: 123 } }}
+        t={tf}
+      />
+    );
+    expect(screen.getByTestId("usage-grid-cacheRead")).toHaveTextContent("≥123");
+    const confirmed = {
+      ...dash,
+      totals: { ...dash.totals, cacheReadIncomplete: false },
+      compare: { prevMetrics: dash.totals, prevBuckets: dash.totalsBuckets },
+    };
+    rerender(<UsageSummary dash={confirmed} t={tf} />);
+    expect(screen.getByTestId("usage-grid-hitRate")).toHaveTextContent("0.0%");
+    for (const key of ["cacheRead", "cacheMiss", "hitRate"])
+      expect(screen.getByTestId("usage-grid-" + key).querySelector("[title]")).toBeNull();
+  });
+
   it("3. 七行固定顺序、删除 userEst、cacheMiss 行、缓存写入解释块不再存在", () => {
     const dash = mockUsageDashboard({ preset: "last7d" }, "tool");
     render(<UsageSummary dash={dash} t={tf} />);

@@ -5,6 +5,8 @@ description: Use when 新增终端型 CLI、把已接入 CLI 迁移到原生控�
 
 # CLI 原生接入探测
 
+整体接入由 [new-tool-integration-probe](../new-tool-integration-probe/SKILL.md) 编排。本专项独立执行，联合探测时将平台、构建、形态、操作和反例按功能 ID 返回矩阵；无需重复其他领域。
+
 ## 总则
 
 先证明连到原实例，再证明该操作确实生效。能读不等于能写，同 SID、同目录、同历史或同端口都不是同实例证明。SDK、ACP、app-server 或无头续接如果只控制自己启动的宿主，单列为托管或续接，不冒充接管用户已开的 TUI。

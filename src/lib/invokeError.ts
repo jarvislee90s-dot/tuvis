@@ -61,3 +61,56 @@ export function hasErrorCode(e: unknown, code: string): boolean {
   const raw = typeof e === "string" ? e : String(e);
   return raw.includes(code);
 }
+
+export interface AntigravityMcpManualRecoveryInfo {
+  recoveryKey?: string;
+  target: string;
+  preserved: string;
+  reason: string;
+  revisionTag?: string | null;
+  createdAt?: string;
+}
+
+export interface CleanupWarningInfo {
+  extensionId: string;
+  operation: string;
+  residuePath: string;
+  reason: string;
+  businessCommitted: boolean;
+}
+
+export function parseAntigravityMcpManualRecovery(
+  e: unknown
+): AntigravityMcpManualRecoveryInfo | null {
+  const list = extractAllAntigravityMcpManualRecoveries(e);
+  return list[0] ?? null;
+}
+
+export function extractAllAntigravityMcpManualRecoveries(
+  input: unknown
+): AntigravityMcpManualRecoveryInfo[] {
+  const texts = Array.isArray(input)
+    ? input.map((x) => String(x))
+    : [typeof input === "string" ? input : String(input)];
+  const results: AntigravityMcpManualRecoveryInfo[] = [];
+  const seen = new Set<string>();
+  const re =
+    /ANTIGRAVITY_MCP_MANUAL_RECOVERY:\s*target=(.*?)\s*\|\s*preserved=(.*?)\s*\|\s*reason=([^\s|;]+)/g;
+  for (const raw of texts) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw)) !== null) {
+      const item: AntigravityMcpManualRecoveryInfo = {
+        target: m[1].trim(),
+        preserved: m[2].trim(),
+        reason: m[3].trim(),
+      };
+      const key = `${item.target}|${item.preserved}|${item.reason}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push(item);
+      }
+    }
+  }
+  return results;
+}

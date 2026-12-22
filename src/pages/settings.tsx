@@ -186,6 +186,8 @@ type ToolRow = {
   } | null;
   programError?: string | null;
   explicitPath?: string | null;
+  appInstalled?: boolean;
+  cliInstalled?: boolean;
 };
 
 /** 支持程序定位的四家（与后端 LOCATOR_TOOLS 一致；手机不下发这份明细） */
@@ -493,10 +495,17 @@ export default function SettingsPage() {
         // issue #36-4：跳过项按现场分账——kept=链接保持不变，lost=现场缺失需重建
         skippedKept: string[];
         skippedLost: string[];
+        cleanupWarnings?: string[];
       }>("update_tool_settings", {
         changes: changedRows.map((r) => ({ toolId: r.toolId, enabled: r.enabled })),
       });
-      toast.success(t("settings.tools.applied"));
+      if (
+        !result.rebuildFailed.length &&
+        !result.skippedKept.length &&
+        !result.skippedLost.length
+      ) {
+        toast.success(t("settings.tools.applied"));
+      }
       if (result.rebuildFailed.length) {
         toast.warning(
           t("settings.tools.rebuildFailed", { items: result.rebuildFailed.join(", ") })
@@ -506,6 +515,13 @@ export default function SettingsPage() {
       if (result.skippedKept.length) {
         toast.warning(
           t("settings.tools.skippedKeptItems", { items: result.skippedKept.join(", ") })
+        );
+      }
+      if (result.cleanupWarnings?.length) {
+        toast.warning(
+          t("settings.tools.cleanupWarnings", {
+            items: result.cleanupWarnings.join(", "),
+          })
         );
       }
       // 现场已失（还原中断且链接恢复也失败）：更高级别提示，需重新勾选重建
@@ -1052,18 +1068,43 @@ export default function SettingsPage() {
                           {/* issue #36-6：行首补图标（spec §6「图标 + 名称 + badge + 开关」） */}
                           <ToolIcon toolId={r.toolId} size={16} />
                           <span className={SETTINGS_FIELD}>{r.name}</span>
-                          <span
-                            className={cn(
-                              `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
-                              r.installed
-                                ? "bg-emerald-500/10 text-emerald-500"
-                                : "bg-muted text-muted-foreground"
-                            )}
-                          >
-                            {r.installed
-                              ? t("settings.tools.installed")
-                              : t("settings.tools.notInstalled")}
-                          </span>
+                          {r.toolId === "antigravity" ? (
+                            <>
+                              <span
+                                className={cn(
+                                  `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
+                                  r.appInstalled
+                                    ? "bg-emerald-500/10 text-emerald-500"
+                                    : "bg-muted text-muted-foreground"
+                                )}
+                              >
+                                {`App ${r.appInstalled ? t("resources.antigravity.installed") : t("resources.antigravity.notInstalled")}`}
+                              </span>
+                              <span
+                                className={cn(
+                                  `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
+                                  r.cliInstalled
+                                    ? "bg-emerald-500/10 text-emerald-500"
+                                    : "bg-muted text-muted-foreground"
+                                )}
+                              >
+                                {`CLI ${r.cliInstalled ? t("resources.antigravity.installed") : t("resources.antigravity.notInstalled")}`}
+                              </span>
+                            </>
+                          ) : (
+                            <span
+                              className={cn(
+                                `rounded px-1.5 py-0.5 ${SETTINGS_BADGE}`,
+                                r.installed
+                                  ? "bg-emerald-500/10 text-emerald-500"
+                                  : "bg-muted text-muted-foreground"
+                              )}
+                            >
+                              {r.installed
+                                ? t("settings.tools.installed")
+                                : t("settings.tools.notInstalled")}
+                            </span>
+                          )}
                         </div>
                         <Switch
                           checked={r.enabled}

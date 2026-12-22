@@ -201,6 +201,7 @@ export function SpeedDashboard({ active }: { active: boolean }) {
   const selectedCapabilities = capabilitiesOf(displayKey, shown);
   const mode = effectiveMetric(preferredMode, selectedCapabilities);
   const fallbackActive = mode !== preferredMode;
+  const isAntigravity = (displayKey?.tool ?? toolFilter)?.startsWith("antigravity-");
 
   // 列表恒客户端排序（2026-10-27 实机反馈 #5，用户裁决；扩大自终审裁决 Important 1
   // 的「临时回退例外」）：列表按**显示口径** `sortSeries(rawSeries, listSort, mode, sortDir)`
@@ -286,14 +287,14 @@ export function SpeedDashboard({ active }: { active: boolean }) {
             disabled={!selectedCapabilities.stream}
             title={
               selectedCapabilities.stream
-                ? t("speed.modeHint.stream") // 口径定义 tooltip（实机反馈 #4c）
+                ? t(isAntigravity ? "speed.generationAverageHint" : "speed.modeHint.stream") // 口径定义 tooltip（实机反馈 #4c）
                 : selectedCapabilities.streamReason
                   ? translateSpeedReason(t, selectedCapabilities.streamReason)
                   : t("speed.codexFallback")
             }
             onClick={() => switchMode("stream")}
           >
-            {t("speed.mode.stream")}
+            {t(isAntigravity ? "speed.generationAverage" : "speed.mode.stream")}
           </Button>
           <Button
             size="sm"
@@ -303,7 +304,7 @@ export function SpeedDashboard({ active }: { active: boolean }) {
             title={t("speed.modeHint.response")} // 口径定义 tooltip（实机反馈 #4c）
             onClick={() => switchMode("response")}
           >
-            {t("speed.mode.response")}
+            {isAntigravity ? t("speed.requestThroughput") : t("speed.mode.response")}
           </Button>
           <Button
             size="sm"
@@ -316,13 +317,28 @@ export function SpeedDashboard({ active }: { active: boolean }) {
             {t("speed.mode.tokenizerEstimate")}
           </Button>
         </div>
+        {isAntigravity && mode === "stream" && selectedSummary?.metrics.stream.value === null ? (
+          <p className="text-muted-foreground text-xs" role="status">
+            {t(
+              selectedSummary.metrics.response.value === null
+                ? "speed.noReliableSpeed"
+                : "speed.nativeTimingMissing"
+            )}
+          </p>
+        ) : null}
         {fallbackActive ? (
           <p
             role="status"
             data-testid="speed-fallback-notice"
             className="border-border/60 bg-muted/40 text-foreground rounded-md border px-2 py-1 text-xs"
           >
-            {t("speed.codexFallback")} · {t("speed.tile.approxMark")}
+            {isAntigravity ? (
+              t("speed.requestThroughput")
+            ) : (
+              <>
+                {t("speed.codexFallback")} · {t("speed.tile.approxMark")}
+              </>
+            )}
           </p>
         ) : null}
       </div>
@@ -360,10 +376,19 @@ export function SpeedDashboard({ active }: { active: boolean }) {
           {t("speed.detail.empty")}
         </p>
         <div className="text-muted-foreground text-xs" data-testid="speed-empty-formulas">
-          <p>{t("speed.modeHint.line1")}</p>
-          <p>{t("speed.modeHint.line2")}</p>
-          <p>{t("speed.modeHint.line3")}</p>
-          <p>{t("speed.modeHint.line4")}</p>
+          {toolFilter?.startsWith("antigravity-") ? (
+            <>
+              <p>{t("speed.noReliableSpeed")}</p>
+              <p>{t("speed.nativeTimingHint")}</p>
+            </>
+          ) : (
+            <>
+              <p>{t("speed.modeHint.line1")}</p>
+              <p>{t("speed.modeHint.line2")}</p>
+              <p>{t("speed.modeHint.line3")}</p>
+              <p>{t("speed.modeHint.line4")}</p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -466,19 +491,21 @@ export function SpeedDashboard({ active }: { active: boolean }) {
               {t(`speed.range.${r}`)}
             </Button>
           ))}
-          <label className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
-            {t("speed.gapStyle.label")}
-            <select
-              value={gapStyle}
-              data-testid="speed-gap-style"
-              aria-label={t("speed.gapStyle.label")}
-              onChange={(e) => setGapStyle(e.target.value as "dash" | "band")}
-              className="border-border bg-background text-foreground rounded-md border px-2 py-1 text-xs"
-            >
-              <option value="dash">{t("speed.gapStyle.dash")}</option>
-              <option value="band">{t("speed.gapStyle.band")}</option>
-            </select>
-          </label>
+          {isAntigravity && mode === "stream" ? null : (
+            <label className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
+              {t("speed.gapStyle.label")}
+              <select
+                value={gapStyle}
+                data-testid="speed-gap-style"
+                aria-label={t("speed.gapStyle.label")}
+                onChange={(e) => setGapStyle(e.target.value as "dash" | "band")}
+                className="border-border bg-background text-foreground rounded-md border px-2 py-1 text-xs"
+              >
+                <option value="dash">{t("speed.gapStyle.dash")}</option>
+                <option value="band">{t("speed.gapStyle.band")}</option>
+              </select>
+            </label>
+          )}
         </div>
 
         {/* 区间汇总四格 / 悬停与固定的桶读数（同一 SpeedMetrics，上下文行区分读数来源） */}
@@ -511,14 +538,22 @@ export function SpeedDashboard({ active }: { active: boolean }) {
           pinned={pinned}
           gapStyle={gapStyle}
           clearSignalKey={clearSignalKey}
+          isAntigravity={isAntigravity}
           seriesKey={displayKey}
           footnote={
-            <>
-              <p>{t("speed.modeHint.line1")}</p>
-              <p>{t("speed.modeHint.line2")}</p>
-              <p>{t("speed.modeHint.line3")}</p>
-              <p>{t("speed.modeHint.line4")}</p>
-            </>
+            isAntigravity ? (
+              <>
+                <p>{t("speed.generationAverageHint")}</p>
+                <p>{t("speed.nativeTimingHint")}</p>
+              </>
+            ) : (
+              <>
+                <p>{t("speed.modeHint.line1")}</p>
+                <p>{t("speed.modeHint.line2")}</p>
+                <p>{t("speed.modeHint.line3")}</p>
+                <p>{t("speed.modeHint.line4")}</p>
+              </>
+            )
           }
         />
       </div>

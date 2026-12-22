@@ -61,6 +61,7 @@ export interface SpeedChartProps {
   clearSignalKey?: string;
   /** 固定对象携带的 series 身份（原样进 PinnedBucket.seriesKey；图表不解释） */
   seriesKey?: unknown;
+  isAntigravity?: boolean;
   /**
    * 口径脚注（可选，二轮实机反馈 ④，2026-10-27）：渲染在图例（`speed-chart-legend`）之后、
    * 卡底之前——口径说明从详情区的独立段落（speed-mode-hint）迁入图注，紧贴图例读。
@@ -95,6 +96,7 @@ export function SpeedChart({
   gapStyle = "dash",
   clearSignalKey,
   seriesKey,
+  isAntigravity,
   footnote,
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
@@ -174,7 +176,10 @@ export function SpeedChart({
     n <= 1 ? SPEED_CHART_PAD.l + innerW / 2 : SPEED_CHART_PAD.l + (innerW * i) / (n - 1);
 
   const unit = unitForMode(mode, t);
-  const metricName = t(`speed.metric.${mode}`);
+  const metricName =
+    isAntigravity && mode !== "tokenizer-estimate"
+      ? t(mode === "stream" ? "speed.generationAverage" : "speed.requestThroughput")
+      : t(`speed.metric.${mode}`);
   const values: number[] = [];
   for (const b of buckets) {
     const v = rateForMode(b.metrics, mode).value;
@@ -183,7 +188,9 @@ export function SpeedChart({
   const scale = niceScale(values.length > 0 ? Math.max(...values) : 0);
   const yOf = (v: number): number => SPEED_CHART_PAD.t + innerH * (1 - clamp(v / scale.max, 0, 1));
 
-  const segments = segmentSeries(buckets, mode);
+  // 原生完成调用的区间均速只画离散点，不能把相邻桶连接成实时流。
+  const completedAverage = isAntigravity && mode === "stream";
+  const segments = completedAverage ? [] : segmentSeries(buckets, mode);
   const segPaths = segments.map((seg) => {
     const pts: { x: number; y: number }[] = [];
     for (let i = seg.from; i <= seg.to; i++) {

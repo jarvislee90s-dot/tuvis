@@ -211,3 +211,17 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
         unsafe { RtlNtStatusToDosError(status) } as i32,
     ))
 }
+
+pub(super) fn read_named(parent: &File, name: &str) -> io::Result<File> {
+    let file = open_relative(
+        parent,
+        name,
+        false,
+        false,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    )?;
+    if information(&file)?.nNumberOfLinks != 1 {
+        return Err(io::Error::from(ErrorKind::PermissionDenied));
+    }
+    Ok(file)
+}

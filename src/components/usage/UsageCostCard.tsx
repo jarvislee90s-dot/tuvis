@@ -39,8 +39,13 @@ import type { TFn } from "@/lib/usage/range";
 import type { UsageRange } from "@/types/usage";
 import type { CostTrendView, DistributionGroup, UsageCostTrend } from "@/types/usageV2";
 
-/** 费用卡三档共用维度：渠道 → 模型 → 全部（全部恒最右，默认）。 */
-export const COST_VIEW_ORDER: readonly CostTrendView[] = ["billingProfile", "model", "total"];
+/** 费用卡四档共用维度：渠道 → 模型 → 工具 → 全部（全部恒最右，默认）。 */
+export const COST_VIEW_ORDER: readonly CostTrendView[] = [
+  "billingProfile",
+  "model",
+  "tool",
+  "total",
+];
 
 /** 无图时仍逐条保留区间级证据说明，不因空态丢掉 dailyFallback / 无可用小时 / 无法落桶。 */
 function emptyStateNotes(trend: UsageCostTrend, t: TFn): string[] {
@@ -61,7 +66,7 @@ export interface UsageCostCardProps {
   onOpenChange(open: boolean): void;
   t: TFn;
   /**
-   * 费用卡视图（页面顶层持有，与趋势/分布各自独立）；三档 billingProfile / model / total，
+   * 费用卡视图（页面顶层持有，与趋势/分布各自独立）；四档 billingProfile / model / tool / total，
    * 默认 total。全部的下表仍复用 model 维度原模型组投影与逐价明细。
    */
   view?: CostTrendView;
@@ -93,9 +98,7 @@ export function UsageCostCard({
   const [localView, setLocalView] = useState<CostTrendView>("total");
   // 旧受控入口（groupBy/tool/project）映射为图视图；全部仍由新 view 控制。
   const derivedView: CostTrendView =
-    groupByProp === "tool" || groupByProp === "project"
-      ? "billingProfile"
-      : (groupByProp ?? localView);
+    groupByProp === "project" ? "billingProfile" : (groupByProp ?? localView);
   const view = viewProp ?? derivedView;
   const setView = onViewChange ?? setLocalView;
   // 下表分组：全部视图沿用 model 原投影；旧受控 groupBy 仍优先（保持旧调用方行为）。

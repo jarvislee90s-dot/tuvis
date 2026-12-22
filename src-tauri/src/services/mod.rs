@@ -1,5 +1,8 @@
 // Services 统一入口 - 业务逻辑按功能域拆分到子目录
 
+pub(crate) mod antigravity_control;
+pub mod antigravity_quota;
+pub mod antigravity_remote;
 pub mod codex_control;
 pub mod codex_desktop_ipc;
 // DSH Desktop 远控控制面（T01：契约样本、领域 DTO 与错误边界）
@@ -40,11 +43,17 @@ pub fn toggle_plugin(
     enabled: bool,
     kind: &str,
 ) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string());
+    }
     plugin::toggle_plugin(plugin_name, tool_id, enabled, kind)
 }
 
 /// 为工具启用/禁用 MCP（委托到 mcp 子模块）
 pub fn toggle_mcp(mcp_name: &str, tool_id: &str, enabled: bool) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity MCP uses change_antigravity_mcp".to_string());
+    }
     let ext_id = format!("mcp-{}", mcp_name);
     if !enabled
         // 常驻=停用防护（用户裁决 2026-09-18）：常驻 on 时手动停用被拒，需先关闭

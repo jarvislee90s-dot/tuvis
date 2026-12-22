@@ -1,5 +1,5 @@
 // 用量记录页（计划② Task 9 步骤 3/4；spec P3 · D6/D7/D21）——每「工具 / 项目」一卡、卡内行**恒为**
-// 「供应商 / 模型」+ 三态来源徽标；筛选 = 工具（D1 的 7 源）+ 子代理模式。消费方：大看板窗口的
+// 「供应商 / 模型」+ 三态来源徽标；筛选 = 工具（账本来源）+ 子代理模式。消费方：大看板窗口的
 // 「记录」页签（`src/pages/usage-dashboard.tsx`）。
 //
 // 七条纪律：
@@ -166,8 +166,8 @@ function RecordCard({
   onAlias(card: UsageCard, row: UsageRow, explicitlyBound: boolean): void;
   /** 行显示名：供应商别名优先，原始「供应商 / 模型」留在 tooltip */
   displayLabelOf(card: UsageCard, row: UsageRow): string;
-  attributionOf(card: UsageCard, label: string): RowAttribution;
-  hasAlias(card: UsageCard, label: string): boolean;
+  attributionOf(card: UsageCard, row: UsageRow): RowAttribution;
+  hasAlias(card: UsageCard, row: UsageRow): boolean;
   t: TFn;
 }) {
   // 格式化语言（issue #160）：数值单位（万/亿 vs K/M/B）随界面语言走，组件体取一次。
@@ -186,6 +186,9 @@ function RecordCard({
     <Card data-testid={`usage-record-card-${card.toolId}`}>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
+        {cardDim === "tool" && card.toolId.startsWith("antigravity-") && (
+          <p className="text-muted-foreground text-xs">{t("usage.antigravity.coverage")}</p>
+        )}
         <CardAction>
           <span className="text-muted-foreground text-xs tabular-nums">
             {t("usage.records.cardTotal", { v: noTokens ? EM_DASH : fmtTokens(total, lang) })}
@@ -207,7 +210,7 @@ function RecordCard({
         ) : null}
         {rows.map((row, i) => {
           const rowNoTokens = cardTokenUnmeasured(row);
-          const attr = attributionOf(card, row.label);
+          const attr = attributionOf(card, row);
           const shownLabel = displayLabelOf(card, row);
           return (
             <div
@@ -217,7 +220,14 @@ function RecordCard({
             >
               <SourceBadge kind={row.sourceKind} t={t} />
               {/* 行名 = 供应商别名优先；原始「供应商 / 模型」留在 title 与行数据里，作为证据 */}
-              <span className="min-w-0 flex-1 truncate" title={row.label}>
+              <span
+                className="min-w-0 flex-1 truncate"
+                title={
+                  row.modelIdentities
+                    ?.map((id) => [id.observedProvider, id.modelId].filter(Boolean).join(" / "))
+                    .join(", ") ?? row.label
+                }
+              >
                 {shownLabel}
               </span>
               {attr.kind === "assigned" ? (
@@ -262,7 +272,7 @@ function RecordCard({
                 data-testid={`usage-record-alias-${card.toolId}:${i}`}
                 onClick={() => onAlias(card, row, attr.kind === "assigned")}
               >
-                {hasAlias(card, row.label) ? t("usage.alias.edit") : t("usage.records.aliasAction")}
+                {hasAlias(card, row) ? t("usage.alias.edit") : t("usage.records.aliasAction")}
               </Button>
 
               <span
@@ -356,9 +366,10 @@ function AssignmentLoader({
   // 必须放在下方早退分支之前（hooks 不能条件调用）；pending/error 时结果是空数组，不参与渲染。
   const candidates = useMemo(() => {
     const all = identities.data ?? [];
+    if (row.modelIdentities) return all.filter((id) => isRowMember(row, id));
     const matched = all.filter((id: IdentityUsage) => identityDisplayName(id) === row.label);
     return matched.length > 0 ? matched : all;
-  }, [identities.data, row.label]);
+  }, [identities.data, row]);
 
   if (identities.isPending) {
     return <p className="text-muted-foreground text-sm">{t("common.loading")}</p>;
@@ -489,17 +500,21 @@ export function UsageRecordsPanel({
   }, [identities.data]);
 
   /** 同一行在 tool / project 卡下的身份集合：tool 卡按工具隔离，project 卡按 label 聚合。 */
-  const identitiesOf = (card: UsageCard, label: string) =>
-    cardDim === "tool" ? byTool.get(`${card.toolId}|${label}`) : byLabel.get(label);
+  const identitiesOf = (card: UsageCard, row: UsageRow) =>
+    row.modelIdentities
+      ? (identities.data ?? []).filter((id) => isRowMember(row, id))
+      : cardDim === "tool"
+        ? byTool.get(`${card.toolId}|${row.label}`)
+        : byLabel.get(row.label);
 
-  const attributionOf = (card: UsageCard, label: string): RowAttribution =>
-    aggregateAttribution(identitiesOf(card, label));
+  const attributionOf = (card: UsageCard, row: UsageRow): RowAttribution =>
+    aggregateAttribution(identitiesOf(card, row));
 
   const aliases = useUsageProviderAliasesQuery({ enabled: active });
   const aliasRules = aliases.data?.aliases ?? [];
   /** 命中任一身份别名即视为可编辑（打开浮窗后由用户选择具体身份）。 */
-  const hasAlias = (card: UsageCard, label: string): boolean =>
-    (identitiesOf(card, label) ?? []).some((identity) =>
+  const hasAlias = (card: UsageCard, row: UsageRow): boolean =>
+    (identitiesOf(card, row) ?? []).some((identity) =>
       Boolean(findAliasForIdentity(aliasRules, identity))
     );
 
@@ -511,7 +526,8 @@ export function UsageRecordsPanel({
    * 行数据与 tooltip 始终保留原始「供应商 / 模型」。
    */
   const displayLabelOf = (card: UsageCard, row: UsageRow): string => {
-    const list = identitiesOf(card, row.label);
+    if (row.modelIdentities) return row.label;
+    const list = identitiesOf(card, row);
     if (!list || list.length === 0) return row.label;
     const labels = new Set(list.map((identity) => displayIdentityLabel(aliasRules, identity)));
     return labels.size === 1 ? [...labels][0] : row.label;
@@ -578,7 +594,7 @@ export function UsageRecordsPanel({
 
   return (
     <div className="space-y-4">
-      {/* 控制条：卡片维度 + 工具 chips（D1 七源）+ 子代理开关。三态分支之外 ⇒ 加载 / 空态下也在 */}
+      {/* 控制条：卡片维度 + 工具 chips（账本来源）+ 子代理开关。三态分支之外 ⇒ 加载 / 空态下也在 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="flex items-center gap-1.5">
           <span className="text-muted-foreground text-xs">{t("usage.records.cardDim")}</span>
@@ -685,5 +701,14 @@ export function UsageRecordsPanel({
         active={active}
       />
     </div>
+  );
+}
+
+function isRowMember(row: UsageRow, { identity }: IdentityUsage) {
+  return row.modelIdentities?.some(
+    (member) =>
+      member.sourceId === identity.sourceId &&
+      member.observedProvider === identity.observedProvider &&
+      member.modelId === identity.modelId
   );
 }

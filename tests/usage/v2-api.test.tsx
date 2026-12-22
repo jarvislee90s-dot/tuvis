@@ -269,7 +269,7 @@ describe("V2 IPC 包装（src/lib/api/usageV2.ts）", () => {
 
     const csv = await usageCostExportCsv(LAST7D);
     expect(csv.split("\n")[0]).toBe(
-      "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind"
+      "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name"
     );
     expect(csv.toLowerCase()).not.toContain("total");
 
@@ -972,9 +972,9 @@ describe("Task 4 费用时序 IPC 包装", () => {
     "unpricedTokens",
   ];
 
-  it("13. 命令名与 camelCase 参数键逐字对齐，三种 view 都可查询", async () => {
+  it("13. 命令名与 camelCase 参数键逐字对齐，四种 view 都可查询", async () => {
     tauriInvokeMock.mockClear();
-    for (const view of ["billingProfile", "model", "total"] as const) {
+    for (const view of ["billingProfile", "model", "tool", "total"] as const) {
       const trend: UsageCostTrend = await usageCostTrend(LAST7D, view, "7.2");
       expect(Object.keys(trend).sort()).toEqual(TOP_KEYS);
       expect(trend.view).toBe(view);
@@ -985,7 +985,7 @@ describe("Task 4 费用时序 IPC 包装", () => {
         expect(Object.keys(bucket.total.usd).sort()).toEqual(CURRENCY_KEYS);
         expect(Object.keys(bucket.total.cny).sort()).toEqual(CURRENCY_KEYS);
       }
-      // total 视图无系列；其余两维 series.values 与桶等长同序。
+      // total 视图无系列；其余三维 series.values 与桶等长同序。
       if (view === "total") expect(trend.series).toHaveLength(0);
       else expect(trend.series.length).toBeGreaterThan(0);
       for (const series of trend.series) {

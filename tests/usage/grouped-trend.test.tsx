@@ -10,6 +10,7 @@ import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import { groupDisplayName } from "@/lib/usage/distributionV2";
 import { GroupedUsageTrendCard } from "@/components/usage/UsageTrendCard";
 import {
   OTHER_COLOR_VAR,
@@ -1133,4 +1134,18 @@ describe("grouped-trend 卡片", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
     cleanup();
   });
+});
+
+it("模型趋势与分布采用显式名称，悬浮证据保留所有原始模型", () => {
+  const named = series("named", [90, 20], {
+    displayProvider: "OpenAI",
+    channelKind: "provider",
+    modelId: null,
+    modelIds: ["model-high", "model-low"],
+    displayModelName: "Family",
+  });
+  expect(groupedSeriesName(named, "model", tf)).toBe("OpenAI / Family");
+  const display = groupDisplayName(named, "model", tf);
+  expect(display.text).toBe("OpenAI / Family");
+  expect(display.full).toContain("model-high, model-low");
 });

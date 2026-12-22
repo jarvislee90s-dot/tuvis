@@ -1426,6 +1426,9 @@ mod live_tests {
 
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             id: session_id.clone(),
             agent_type: crate::session::AgentType::OpenCode,
             project_name: "bridge-live".into(),

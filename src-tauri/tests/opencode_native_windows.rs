@@ -347,6 +347,9 @@ fn session_with_pid(id: &str, agent_type: AgentType, dir: &Path, pid: u32) -> Se
 
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         id: id.to_string(),
         agent_type,
         project_name: "windows-fixture-project".to_string(),

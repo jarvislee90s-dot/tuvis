@@ -25,6 +25,8 @@ import { useSsotResourcesQuery, SSOT_RESOURCES_KEY } from "@/lib/query/queries/r
 import { ResourceKindDialog } from "./ResourceKindDialog";
 import { KIND_META, matchesResourceSearch, type ResourceKind } from "./kindMeta";
 import { ManifestInstallDialog } from "./ManifestInstallDialog";
+import { AntigravityResources } from "./AntigravityResources";
+import { useEnabledToolsQuery } from "@/lib/query/queries/tools";
 
 /** 废止的折叠态 localStorage 键（A1：段头折叠机制随大表入弹窗而废止，一次性清理防遗留） */
 const LEGACY_COLLAPSED_KEY = "mam.resourceView.collapsed";
@@ -32,6 +34,7 @@ const LEGACY_COLLAPSED_KEY = "mam.resourceView.collapsed";
 export function ResourceByKindView() {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const { data: enabledTools = [] } = useEnabledToolsQuery();
   const { data: resources } = useSsotResourcesQuery();
   const [search, setSearch] = useState("");
   // 资源大表弹窗（A2）：open + 点段头预选的类型
@@ -153,6 +156,11 @@ export function ResourceByKindView() {
           ))}
         </div>
       </div>
+
+      {/* Antigravity 仅在存在人工恢复或清理告警时于按类型视图展示横幅 */}
+      {enabledTools.some((tool) => tool.id === "antigravity") && (
+        <AntigravityResources mode="alerts-only" />
+      )}
 
       {/* 资源大表弹窗（A2）：大表 + 类型切换 + 行级子弹窗整体迁入；搜索词受控传入
           （F3：弹窗内改词 → 列表与 tab 计数实时联动） */}

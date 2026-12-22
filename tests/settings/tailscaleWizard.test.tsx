@@ -295,6 +295,8 @@ describe("TailscaleWizard 步骤渲染与三态（§C2）", () => {
     });
     render(<TailscaleWizard />);
     await screen.findByRole("list", { name: "Setup steps" });
+    // 列表外框在首帧就存在，步骤在探测响应返回后才挂载。
+    await waitFor(() => expect(stepRow("download")).toBeInTheDocument());
     const download = stepRow("download");
     expect(download.getAttribute("aria-current")).toBe("step");
     fireEvent.click(

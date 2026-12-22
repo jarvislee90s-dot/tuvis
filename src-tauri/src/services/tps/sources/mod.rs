@@ -54,6 +54,7 @@
 // `host_instance` = 工具数据根的稳定短摘要（sha2 前 12 hex，`host_instance_tag`）：
 // 同机多实例（不同 home/影子根）各成一段事实，主键 source+host+call_key 不互撞。
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod dsh;

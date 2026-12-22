@@ -72,6 +72,7 @@ const nativeDirectory = "/projects/alpha";
 const nativeSessionId = "ses_native_alpha";
 
 interface Routes {
+  hostTools?: string[];
   openCodePolicy?: () => Response | Promise<Response>;
   nativeCreate?: (url: string, init?: RequestInit) => Response | Promise<Response>;
   requestStatus?: (url: string, init?: RequestInit) => Response | Promise<Response>;
@@ -109,6 +110,7 @@ interface Routes {
   /** GET /host 回执里的 hostId（与面板 hostId 对齐；平台缓存按身份隔离） */
   hostId?: string;
   statusStatus?: number;
+  verifiedMissing?: boolean;
   /** status 端点网络层异常（单拍失败不终止轮询的回归锁） */
   statusReject?: boolean;
   /** POST /session-create 网络层异常（ApiError 分診测试用） */
@@ -147,6 +149,14 @@ function installFetch() {
     }
     if (url.includes("/session-create/status")) {
       if (routes.statusReject) throw new TypeError("network down");
+      if (routes.verifiedMissing)
+        return Response.json(
+          {
+            error: "no_task",
+            requestId: new URL(url, "http://localhost").searchParams.get("requestId"),
+          },
+          { status: 404 }
+        );
       if (routes.statusStatus) {
         return new Response(JSON.stringify({ error: "no_task" }), { status: routes.statusStatus });
       }
@@ -200,8 +210,8 @@ function installFetch() {
             version: "0.0.0-test",
             bootId: "boot-test",
           },
-          enabledTools: ["claude", "codex", "kimi", "opencode"],
-          installedTools: ["claude", "codex", "kimi", "opencode"],
+          enabledTools: routes.hostTools ?? ["claude", "codex", "kimi", "opencode"],
+          installedTools: routes.hostTools ?? ["claude", "codex", "kimi", "opencode"],
         }),
         { status: 200 }
       );
@@ -344,6 +354,52 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
         createRoute: "legacy",
       });
   }
+
+  it.each(["windows", "macos"])(
+    "%s 允许只新建 Antigravity CLI，核对首句后仅派发一次",
+    async (platform) => {
+      routes.hostPlatform = platform;
+      routes.hostId = "host-agy";
+      installFetch();
+      render(
+        <CreateSessionSheet
+          enabledTools={new Set(["antigravity"])}
+          installedTools={new Set(["antigravity"])}
+          hostId="host-agy"
+          boardSessions={[]}
+          onClose={vi.fn()}
+        />
+      );
+      await advance(0);
+      const button = screen.getByTestId("create-tool-antigravity");
+      expect(button).toHaveTextContent("Antigravity CLI");
+      fireEvent.click(button);
+      expect(screen.queryByTestId("create-platform-unsupported")).toBeNull();
+      const dir = platform === "windows" ? "C:\\work\\demo" : "/Users/test/work/demo";
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), { target: { value: dir } });
+      const text = "核对参数 & | 换行\n第二行";
+      fireEvent.change(screen.getByTestId("create-first-message"), { target: { value: text } });
+      fireEvent.click(screen.getByTestId("create-submit"));
+      expect(screen.getByTestId("create-review-tool")).toHaveTextContent("Antigravity CLI");
+      expect(createCalls()).toBe(0);
+      const confirm = screen.getByTestId("create-confirm");
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+      await advance(0);
+      expect(createCalls()).toBe(1);
+      const call = fetchMock.mock.calls.find(([url]) =>
+        String(url).endsWith("/session-create/guarded")
+      )!;
+      expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
+        tool: "antigravity",
+        expectedHostId: "host-agy",
+        firstMessage: text,
+        projectPath: dir,
+        requestId: expect.any(String),
+      });
+    }
+  );
 
   it("macOS 上终端工具不可提交，切换 OpenCode 三步核对后只走原生创建", async () => {
     routes.hostPlatform = "macos";
@@ -3860,5 +3916,134 @@ describe("C05 关闭后移到他处", () => {
       f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
     ).toHaveLength(postsBefore);
     expect(f.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
+  });
+});
+
+describe("Board 新建终态跟踪", () => {
+  it.each([
+    ["windows", "failed"],
+    ["macos", "done"],
+    ["windows", "missing"],
+  ] as const)("%s 隐藏后收到 %s，手动核对再新建其他工具", async (hostPlatform, phase) => {
+    vi.stubGlobal("EventSource", MockEventSource);
+    const onActivityChange = vi.fn();
+    const onOpenSession = vi.fn();
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal("confirm", confirm);
+    routes.hostPlatform = hostPlatform;
+    routes.hostTools = ["antigravity", "claude"];
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: 42 };
+    const missing = phase === "missing";
+    if (missing) {
+      routes.createReject = true;
+      routes.statusReject = true;
+    }
+    installFetch();
+    render(
+      <Board
+        onPaired={vi.fn()}
+        onUnpaired={vi.fn()}
+        onOpenSession={onOpenSession}
+        onCreateRequestActiveChange={onActivityChange}
+      />
+    );
+    await advance(0);
+    act(() =>
+      MockEventSource.latest().emit("snapshot", {
+        hostId: "host-test",
+        sessions: [],
+        totalCount: 0,
+        waitingCount: 0,
+      })
+    );
+    await advance(0);
+    async function open() {
+      fireEvent.click(screen.getByTestId("create-open"));
+      await advance(0);
+    }
+    const projectPath = hostPlatform === "windows" ? "C:\\demo" : "/tmp/demo";
+    await open();
+    fireEvent.click(screen.getByTestId("create-tool-antigravity"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), { target: { value: projectPath } });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "original draft" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    const original = createBody().requestId;
+    expect(onActivityChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByTestId("create-close"));
+    await open();
+    expect(screen.queryByTestId("create-finish-tracking")).toBeNull();
+    fireEvent.click(screen.getByTestId("create-close"));
+    routes.statusReject = false;
+    routes.verifiedMissing = true;
+    if (!missing) {
+      // 此前已观察到启动中的请求，后来 404 也不能按从未受理处理。
+      await advance(2000);
+      await open();
+      expect(screen.queryByTestId("create-finish-tracking")).toBeNull();
+      fireEvent.click(screen.getByTestId("create-close"));
+      routes.verifiedMissing = false;
+    }
+    routes.status = {
+      phase,
+      uncertain: phase === "failed",
+      tool: "antigravity",
+      projectPath,
+      sessionId: phase === "done" ? "agy:cli:100:42:a" : null,
+      launchAttribution: "observed",
+      detail: null,
+      spawnedPid: 42,
+    };
+    await advance(2000);
+    await open();
+    fireEvent.click(screen.getByTestId("create-check-board"));
+    await open();
+    expect(onActivityChange).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByTestId("create-retry")).toBeNull();
+    fireEvent.click(screen.getByTestId("create-finish-tracking"));
+    if (missing) {
+      expect(screen.getByTestId("create-acceptance-unknown")).toBeVisible();
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("是否受理本次创建未知"));
+      routes.verifiedMissing = false;
+      routes.statusStatus = 409;
+      await advance(2000);
+      expect(screen.queryByTestId("create-finish-tracking")).toBeNull();
+      routes.verifiedMissing = true;
+      await advance(2000);
+      routes.statusStatus = undefined;
+      expect(screen.queryByTestId("create-confirm")).toBeNull();
+    } else expect(screen.getByTestId("create-phase")).toBeVisible();
+    expect(onActivityChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByTestId("create-finish-tracking"));
+    expect(onActivityChange).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByTestId("create-sheet")).toBeNull();
+    expect(onOpenSession).not.toHaveBeenCalled();
+    await open();
+    expect(createCalls()).toBe(1);
+    expect(screen.getByTestId("create-first-message")).toHaveValue("");
+    expect(screen.queryByTestId("create-manual-input")).toBeNull();
+    expect(screen.getByTestId("create-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    expect(screen.getByTestId("create-tool-claude")).toHaveAttribute("aria-pressed", "true");
+    if (hostPlatform === "windows") {
+      routes.createReject = false;
+      routes.verifiedMissing = false;
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), {
+        target: { value: projectPath },
+      });
+      fireEvent.click(screen.getByTestId("create-submit"));
+      fireEvent.click(screen.getByTestId("create-confirm"));
+      await advance(0);
+      expect(createCalls()).toBe(2);
+      expect(createBody().requestId).not.toBe(original);
+      expect(createBody().tool).toBe("claude");
+      expect(createBody()).not.toHaveProperty("firstMessage");
+    }
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/session-send"))).toBe(false);
   });
 });

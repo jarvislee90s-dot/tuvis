@@ -29,7 +29,7 @@ English · [中文](README.zh-CN.md)
 
 ## Why Tuvis
 
-- **One board for every agent** — real-time 🔴🟡🟢 traffic-light status for eight AI coding tools (CLI and desktop apps alike), aggregate tray icon, tool filter chips
+- **One board for every agent** — real-time 🔴🟡🟢 traffic-light status for nine AI coding tools (CLI and desktop apps alike), aggregate tray icon, tool filter chips
 - **Leave the desk, stay in the loop** — the same board in your phone's browser over four channels (LAN / quick tunnel / own domain / domain-free Tailscale Funnel), PIN-protected; status changes push to your phone in ~2 seconds
 - **Act from your phone** (experimental) — browse the board, conversations and details in one workspace, then send or queue messages, answer questions and review requests where supported.
 - **Resources managed once** — Skills / MCP servers / Plugins live in one repository and are mapped into every tool automatically (symlinks + config-format conversion); preset groups switch a whole stack in one click
@@ -78,28 +78,28 @@ Step-by-step documentation lives in the **[user manual](docs/product/manual/en/0
 
 <!-- capabilities:start (generated; run pnpm sync:capabilities) -->
 
-14 capability rows × 8 tools (✅ supported / ◐ partial / 🧪 experimental / ❌ not supported).
+14 capability rows × 9 tools (✅ supported / ◐ partial / 🧪 experimental / ❌ not supported).
 
 Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), shared with the website.
 
-| Capability | Claude Code | Codex CLI / APP | OpenCode | Kimi Code | WorkBuddy | ZCode | dsh | OpenClaw |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Session monitoring (status lights) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Desktop notifications | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Skill management | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ read-only | ✅ |
-| MCP management | ✅ JSON | ✅ TOML | ✅ JSONC | ✅ JSON | ✅ JSON | ✅ JSON subtree | ❌ | ✅ JSON |
-| Plugin management | ✅ | ✅ | ✅ | ◐ file-based | ❌ | ❌ | ❌ | ✅ |
-| Status hooks | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Mobile · message viewing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · file preview | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / APP Desktop IPC | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
-| Mobile · session creation | 🧪 experimental | 🧪 experimental | ✅ native on macOS / managed launch on Windows | 🧪 experimental | ❌ | ❌ | ❌ | ❌ |
-| Token usage collection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · sub-agent observatory | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
-| Mobile · DSH console | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
-| Output speed (TPS sampling) | ◐ approximate | ◐ response only | ◐ plugin | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Capability | Claude Code | Codex CLI / APP | OpenCode | Kimi Code | WorkBuddy | ZCode | dsh | OpenClaw | Antigravity APP / CLI |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Session monitoring (status lights) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 status lights and preview |
+| Desktop notifications | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 |
+| Skill management | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ read-only | ✅ | ◐ CLI or shared |
+| MCP management | ✅ JSON | ✅ TOML | ✅ JSONC | ✅ JSON | ✅ JSON | ✅ JSON subtree | ❌ | ✅ JSON | ◐ global JSON |
+| Plugin management | ✅ | ✅ | ✅ | ◐ file-based | ❌ | ❌ | ❌ | ✅ | ❌ |
+| Status hooks | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ◐ observation only |
+| Mobile · message viewing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | 🧪 App, CLI and both histories |
+| Mobile · file preview | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | 🧪 App and CLI previews |
+| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / APP Desktop IPC | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ | ❌ |
+| Mobile · session creation | 🧪 experimental | 🧪 experimental | ✅ native on macOS / managed launch on Windows | 🧪 experimental | ❌ | ❌ | ❌ | ❌ | 🧪 CLI only |
+| Token usage collection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | 🧪 by form |
+| Mobile · sub-agent observatory | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ | ❌ |
+| Mobile · DSH console | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ | ❌ |
+| Output speed (TPS sampling) | ◐ approximate | ◐ response only | ◐ plugin | ✅ | ✅ | ✅ | ✅ | ❌ | 🧪 generation, throughput and TTFT |
 
-The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only.
+The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only. Existing Antigravity sessions are read-only. You can open the official App instance manually and configure CLI sharing on macOS. You can start a new CLI session with an initial message.
 
 Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App uses desktop IPC for command, file and permission approvals, asynchronous questions and queued messages where supported by the session.
 

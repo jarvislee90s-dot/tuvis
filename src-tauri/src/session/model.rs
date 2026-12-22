@@ -12,6 +12,7 @@ pub enum AgentType {
     WorkBuddy,
     ZCode,
     Dsh,
+    Antigravity,
 }
 
 impl AgentType {
@@ -30,6 +31,7 @@ impl AgentType {
             AgentType::WorkBuddy => "workbuddy",
             AgentType::ZCode => "zcode",
             AgentType::Dsh => "dsh",
+            AgentType::Antigravity => "antigravity",
         }
     }
 }
@@ -131,6 +133,15 @@ pub struct Session {
     /// DSH 会话头判定的子 Agent 状态；未知或非 DSH 时不提供。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_subagent: Option<bool>,
+    /// 未决交互对象 ID（如 Antigravity 的审批/确认对象）；同红灯下新对象必须重新提醒。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_object_id: Option<String>,
+    /// 状态不确定标记（如 Mac App 无法排除计划待审）；true 时前端禁止发完成声音/系统通知。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_uncertain: Option<bool>,
+    /// 判态原因短代码（诊断/日志用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
 }
 
 /// 全部会话的聚合响应
@@ -207,6 +218,9 @@ mod jump_tests {
             unread_turned_green_at_ms: Some(42),
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(
@@ -252,6 +266,9 @@ mod jump_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert!(
@@ -264,5 +281,51 @@ mod jump_tests {
             v["dshInstanceId"], "instance-abc",
             "Some 时按 camelCase 下发，前端缓存身份消费"
         );
+    }
+
+    /// P2 任务 6 wire 契约：Antigravity 三个可选状态字段在 None 时缺席（兼容老 8 工具），
+    /// 在 Some 时按 camelCase 序列化。
+    #[test]
+    fn agy_p2_session_fields_serialize_camel_case_only_when_present() {
+        let mut s = Session {
+            turn_termination: crate::session::TurnTermination::Unknown,
+            id: "agy:cli:1:c1".into(),
+            agent_type: AgentType::Antigravity,
+            project_name: "p".into(),
+            project_path: "/p".into(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: SessionStatus::Waiting,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: String::new(),
+            pid: 1,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: ProcessForm::Cli,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("pendingObjectId").is_none());
+        assert!(v.get("statusUncertain").is_none());
+        assert!(v.get("statusReason").is_none());
+
+        s.pending_object_id = Some("obj-1".into());
+        s.status_uncertain = Some(true);
+        s.status_reason = Some("app_stop_uncertain_plan_review".into());
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["pendingObjectId"], "obj-1");
+        assert_eq!(v["statusUncertain"], true);
+        assert_eq!(v["statusReason"], "app_stop_uncertain_plan_review");
     }
 }

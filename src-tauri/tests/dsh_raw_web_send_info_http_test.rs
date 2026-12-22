@@ -694,6 +694,9 @@ fn remote_state(
         unread_turned_green_at_ms: None,
         dsh_instance_id: Some(instance_id.into()),
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
     };
     let other_session = Session {
         id: A05_CLAUDE_SESSION.into(),

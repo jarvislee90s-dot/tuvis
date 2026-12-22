@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
@@ -22,6 +22,7 @@ import {
   listExtensionsWithAssignments,
 } from "@/lib/api/resource";
 import { getToolActiveResources } from "@/lib/api/preset";
+import { listAntigravityResources } from "@/lib/api/antigravity";
 import { useEnabledToolsQuery } from "@/lib/query/queries/tools";
 import type {
   ExtensionWithAssignments,
@@ -32,6 +33,8 @@ import type {
 } from "@/types/extension";
 import { ImportSuggestionDialog } from "@/components/resources/ImportSuggestionDialog";
 import { ResourceSourceBadge, type ResourceSource } from "./ResourceSourceBadge";
+import { AntigravityResources } from "./AntigravityResources";
+import { notifyAntigravityChanged } from "@/lib/api/antigravity";
 
 function formatSkillName(name: string): string {
   return name.includes("/") ? name.replace("/", ": ") : name;
@@ -46,6 +49,7 @@ export function ResourceByToolView() {
   const { t } = useTranslation();
   // 工具列由后端下发（勾选状态驱动，W5）
   const { data: tools = [] } = useEnabledToolsQuery();
+  const ordinaryTools = useMemo(() => tools.filter((tool) => tool.id !== "antigravity"), [tools]);
   const [toolResources, setToolResources] = useState<Record<string, ToolResources>>({});
   const [scanning, setScanning] = useState<Record<string, boolean>>({});
 
@@ -77,7 +81,34 @@ export function ResourceByToolView() {
         getToolActiveResources(toolId),
         listExtensionsWithAssignments(),
       ]);
-      setPresetExtensions(extensions as ExtensionWithAssignments[]);
+      const mapped = [...(extensions as ExtensionWithAssignments[])];
+      if (toolId === "antigravity") {
+        try {
+          const ag = await listAntigravityResources();
+          for (const src of ag?.sources ?? []) {
+            if (src.kind !== "skill" || src.origin !== "repo") continue;
+            const id = src.id;
+            if (!mapped.some((e) => e.id === id)) {
+              mapped.push({
+                id,
+                kind: "skill",
+                name: src.name,
+                description: src.description ?? null,
+                sourcePath: src.origins?.[0]?.path ?? "",
+                sourceTool: "antigravity",
+                suite: null,
+                tags: "antigravity",
+                isNative: false,
+                assignments: [],
+              });
+            }
+          }
+        } catch (e) {
+          // 专用面板加载失败不阻断既有预设预填
+          console.warn("Failed to load Antigravity resources for preset prefill:", e);
+        }
+      }
+      setPresetExtensions(mapped);
       setPresetPrefill({
         toolId,
         items: triples.map(([id, kind]) => [id, kind] as [string, string]),
@@ -101,10 +132,10 @@ export function ResourceByToolView() {
 
   // 挂载时（及工具勾选变化后）自动加载所有启用工具的已有全局资源
   useEffect(() => {
-    tools.forEach((tool) => {
+    ordinaryTools.forEach((tool) => {
       loadToolResources(tool.id);
     });
-  }, [tools, loadToolResources]);
+  }, [ordinaryTools, loadToolResources]);
 
   const handleScan = async (toolId: string) => {
     setScanning((prev) => ({ ...prev, [toolId]: true }));
@@ -134,10 +165,22 @@ export function ResourceByToolView() {
         items: [[item.sourcePath, item.name, toolId]],
       });
       if (result.imported > 0) {
-        toast.success(t("resources.importSuccess", { name: item.name }));
+        if (result.antigravitySync?.issues?.length) {
+          toast.warning(t("resources.antigravity.syncIssues"), {
+            description: result.antigravitySync.issues
+              .map(
+                (issue) =>
+                  `${issue.extensionId}: ${formatInvokeError(`${issue.code}: ${issue.message}`, t)}`
+              )
+              .join("\n"),
+          });
+        } else {
+          toast.success(t("resources.importSuccess", { name: item.name }));
+        }
         if (result.suggestion) setSuggestion(result.suggestion);
         await loadToolResources(toolId);
         await loadDuplicates(toolId);
+        notifyAntigravityChanged();
       } else {
         toast.info(t("resources.alreadyExists", { name: item.name }));
       }
@@ -168,10 +211,10 @@ export function ResourceByToolView() {
 
   // 挂载时（及工具勾选变化后）检测所有启用工具的重复
   useEffect(() => {
-    tools.forEach((tool) => {
+    ordinaryTools.forEach((tool) => {
       loadDuplicates(tool.id);
     });
-  }, [tools, loadDuplicates]);
+  }, [ordinaryTools, loadDuplicates]);
 
   const handleCleanupSingle = async (toolId: string, name: string) => {
     try {
@@ -236,7 +279,7 @@ export function ResourceByToolView() {
           {sortDir !== "none" && <span>{sortDir === "asc" ? "↑" : "↓"}</span>}
         </Button>
       </div>
-      {tools.map((tool) => (
+      {ordinaryTools.map((tool) => (
         <div key={tool.id} className="rounded border p-3">
           <div className="mb-2 flex items-center justify-between">
             <h3 className="flex items-center gap-2 text-sm font-semibold">
@@ -325,6 +368,11 @@ export function ResourceByToolView() {
           )}
         </div>
       ))}
+
+      {/* Antigravity 紧凑工具卡片（P1 方案 A）：App / CLI 安装态 + 全局 MCP / 项目外部来源弹窗 */}
+      {tools.some((tool) => tool.id === "antigravity") && (
+        <AntigravityResources mode="compact-card" />
+      )}
 
       {/* FR-24「存为预设」弹窗（复用 T7 编辑弹窗，新建模式 + 预填）：
           保存成功后弹窗自失效 PRESETS_KEY，此处无需额外刷新逻辑 */}

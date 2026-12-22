@@ -112,8 +112,10 @@ export interface IdentityUsage {
 }
 
 export interface DistributionRow {
+  modelIds?: string[];
+  displayModelName?: string | null;
   key: string;
-  /** 兼容字段：渠道维度为显示名或 i18n 键；模型维度放原始 `modelId`。 */
+  /** 兼容字段：渠道维度为显示名或 i18n 键；模型维度优先使用显式配置名。 */
   label: string;
   sourceIds: UsageSourceId[];
   billingProfileId: string | null;
@@ -431,6 +433,8 @@ export interface GroupedTrendBucket {
  * `values` 与 `buckets` 等长同序，空桶补 0；`key` 与同窗分布行完全一致。
  */
 export interface GroupedTrendSeries {
+  modelIds?: string[];
+  displayModelName?: string | null;
   key: string;
   label: string;
   sourceIds: UsageSourceId[];
@@ -471,6 +475,7 @@ export interface UsageGroupedTrend {
  * 不是全卡合计；无已计价 Token 时金额为 `null`（缺价 ≠ 0）。
  */
 export interface UsageCostGroup {
+  modelIds?: string[];
   key: string;
   label: string;
   sourceIds: UsageSourceId[];
@@ -516,7 +521,7 @@ export interface UsageGroupedCosts {
 // ── 增量 Task 4：费用时序投影（Rust v2/model.rs CostTrend* 的逐字镜像）────────
 
 /** 费用时序的展示视图。`total` 不是 DistributionGroup（前端独立按钮，无系列）。 */
-export type CostTrendView = "billingProfile" | "model" | "total";
+export type CostTrendView = "billingProfile" | "model" | "tool" | "total";
 
 /** 本次时序的实际取数来源（与费用查询的 Detail/Daily 覆盖判定一致）。 */
 export type CostTrendProvenance = "detail" | "daily";
@@ -551,6 +556,8 @@ export interface CostTrendBucket {
 
 /** 费用时序的分组系列：组身份复用 distribution_slot，values 与桶等长同序。 */
 export interface CostTrendSeries {
+  modelIds?: string[];
+  displayModelName?: string | null;
   key: string;
   label: string;
   sourceIds: UsageSourceId[];

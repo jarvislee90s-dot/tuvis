@@ -25,7 +25,8 @@
 //     （入参 `UsageDashboard` 里根本没有正文字段），有 `tests/pet/usage-export-text.test.ts` 的纯函数断言
 //     与 `tests/pet/usage-privacy.test.tsx` 的渲染级断言双重门禁。
 import { distributionRows, type DistRow } from "@/lib/usage/distribution";
-import { EM_DASH, fmtInt, fmtPct, usageAgentLabel } from "@/lib/usage/format";
+import { EM_DASH, fmtCacheBucket, fmtInt, fmtPct, usageAgentLabel } from "@/lib/usage/format";
+import { summaryNumbers } from "@/lib/usage/summaryV2";
 import { asOfText, rangeLabelOf, spanLabelOf, tokenUnmeasured, type TFn } from "@/lib/usage/range";
 import type { UsageDashboard, UsageGroupBy, UsageRange } from "@/types/usage";
 
@@ -55,16 +56,19 @@ export function buildTextSummary(dash: UsageDashboard, t: TFn): string {
   // ⚠️ **CSV 是例外**：那是数据文件（11 列原始整数、给 Excel / 脚本用），保留原始 0 与 userEst 列。
   // 本函数只管**给人看**的文本摘要。
   const unmeasured = tokenUnmeasured(dash);
-  const token = (v: number) => (unmeasured ? EM_DASH : fmtInt(v));
+  const summary = summaryNumbers(totals, totalsBuckets);
+  const token = (v: number | null) => (unmeasured || v === null ? EM_DASH : fmtInt(v));
   // 顺序与 A 总览一致：请求输入 → 缓存命中 → 未缓存命中 → 产出 → 命中率 → 请求次数。
   lines.push(`${t("usage.grid.requestInput")}: ${token(totals.requestTotal)}`);
-  lines.push(`${t("usage.grid.cacheRead")}: ${token(totalsBuckets.cacheRead)}`);
-  // cacheMiss 与 A 同公式（requestTotal - cacheRead），上期无需另算
   lines.push(
-    `${t("usage.grid.cacheMiss")}: ${token(totals.requestTotal - totalsBuckets.cacheRead)}`
+    `${t("usage.grid.cacheRead")}: ${fmtCacheBucket(summary.cacheRead, totals.cacheReadIncomplete, token)}`
   );
+  // cacheMiss 与 A 同公式（requestTotal - cacheRead），上期无需另算
+  lines.push(`${t("usage.grid.cacheMiss")}: ${token(summary.cacheMiss)}`);
   lines.push(`${t("usage.grid.output")}: ${token(totalsBuckets.output)}`);
-  lines.push(`${t("usage.grid.hitRate")}: ${unmeasured ? EM_DASH : fmtPct(totals.cacheHitRate)}`);
+  lines.push(
+    `${t("usage.grid.hitRate")}: ${unmeasured || summary.hitRate === null ? EM_DASH : fmtPct(summary.hitRate)}`
+  );
   // **计数类**（请求次数）与采集时刻**不受影响**：它们是真值，不是 token 量
   lines.push(`${t("usage.grid.requests")}: ${fmtInt(totals.requests)}`);
   // 采集时刻的唯一口径出处：`asOfText`（`collectedAt === 0` → `usage.notCollected`，见文件头 ④）

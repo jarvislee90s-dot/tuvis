@@ -58,7 +58,17 @@ const browserInvoke: Invoke = (cmd, args) => {
   return browserInternals.invoke(cmd, args);
 };
 
-const SOURCE_IDS = ["claude", "codex", "kimi", "opencode", "workbuddy", "zcode", "dsh"];
+const SOURCE_IDS = [
+  "claude",
+  "codex",
+  "kimi",
+  "opencode",
+  "workbuddy",
+  "zcode",
+  "dsh",
+  "antigravity-app",
+  "antigravity-cli",
+];
 
 /** 契约 §2 的 12 个可得性指标值（类型桥：漏一个值 → 编译错） */
 const USAGE_METRICS: readonly UsageMetric[] = [
@@ -149,7 +159,7 @@ async function assertUsageCollect(invoke: Invoke) {
   expect(actualKeys(c)).toEqual(
     keysOf<UsageCollectResult>(["collectedAt", "durationMs", "sources", "totalNewRecords"])
   );
-  expect(c.sources).toHaveLength(7);
+  expect(c.sources).toHaveLength(SOURCE_IDS.length);
   expect(c.durationMs).toBeGreaterThan(0);
   expect(c.collectedAt).toBeGreaterThan(0);
   const ids: string[] = [];
@@ -730,7 +740,7 @@ describe("usage 命令双端 mock 形状（同一份断言跑两端）", () => {
     ["src/tauri-mock", browserInvoke],
   ] as const) {
     describe(`端点 ${name}`, () => {
-      it("usage_collect：7 源含 1 失败源，ok 与 errorCode 配对", () => assertUsageCollect(invoke));
+      it("usage_collect：9 源含 1 失败源，ok 与 errorCode 配对", () => assertUsageCollect(invoke));
       it("usage_dashboard：契约 §2 的 12 字段 + 不可得为 null", () => assertUsageDashboard(invoke));
       it("usage_records：卡片维度 + 卡内行形状", () => assertUsageRecords(invoke));
       it("usage_export_csv：11 列表头", () => assertUsageExportCsv(invoke));
@@ -1095,7 +1105,7 @@ describe("Task 3 分组命令双端 mock 形状", () => {
   });
 });
 
-/** 2026-12-09 增量 Task 4：费用时序 wire 形状、三维、双币与守恒的跨端断言。 */
+/** 2026-12-09 增量 Task 4：费用时序 wire 形状、四视图、双币与守恒的跨端断言。 */
 async function assertV2CostTrendCommands(invoke: Invoke) {
   const trendKeys = keysOf<UsageCostTrend>([
     "view",
@@ -1124,7 +1134,7 @@ async function assertV2CostTrendCommands(invoke: Invoke) {
     "status",
     "converted",
   ]);
-  for (const view of ["billingProfile", "model", "total"] as const) {
+  for (const view of ["billingProfile", "model", "tool", "total"] as const) {
     const trend = (await invoke("usage_cost_trend", {
       range: { preset: "last7d" },
       view,
@@ -1150,7 +1160,7 @@ async function assertV2CostTrendCommands(invoke: Invoke) {
     for (const series of trend.series) {
       expect(series.values).toHaveLength(trend.buckets.length);
     }
-    // 三维语义：total 无系列；其余两维有组。
+    // total 无系列，其余三个视图有组。
     if (view === "total") expect(trend.series).toHaveLength(0);
     else expect(trend.series.length).toBeGreaterThan(0);
     // 守恒：每桶各组 token 之和 = 桶总量；各组全集之和 = 窗口总量（total 无系列，不参与）。

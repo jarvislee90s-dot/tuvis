@@ -30,6 +30,7 @@ import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { WorkspacePageHeader } from "@/components/common/WorkspacePageHeader";
+import { AntigravityQuota } from "@/components/usage/AntigravityQuota";
 import { UsageCostCard } from "@/components/usage/UsageCostCard";
 import { UsageDistributionBody } from "@/components/usage/UsageDistributionCard";
 import { UsageExportActions } from "@/components/usage/UsageExportActions";
@@ -264,6 +265,8 @@ export function UsageDashboardBody({ active = true }: { active?: boolean }) {
         view={costView}
         onViewChange={setCostView}
       />
+
+      {active && <AntigravityQuota />}
 
       {/* E 工作活动：默认折叠；卡头摘要常在，高级统计在展开后的第二个 details */}
       <UsageFold

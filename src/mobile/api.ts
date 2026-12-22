@@ -415,6 +415,31 @@ export interface SessionMessage {
 /** 会话消息页：truncated 表示存在更早未在本页的内容。DSH 按可见消息数判断，
  *  其他读取器可能按字节窗口判断；即使条数 < limit 也应显示「加载更早消息」。 */
 export interface SessionMessagesPage {
+  files?: SessionFileEntry[];
+  antigravity?: {
+    control?: import("./antigravity/api").ControlView;
+    archiveVersion?: string;
+    sessionId: string;
+    form: "app" | "cli";
+    reason:
+      | "recorded"
+      | "no_transcript"
+      | "no_completed_steps"
+      | "cli_unavailable"
+      | "ambiguous_instance";
+    officialUrl?: string;
+    cliOfficialUrl?: string;
+    pending: boolean;
+    capabilities: {
+      read: boolean;
+      send: false;
+      queue: false;
+      stop: false;
+      approval: false;
+      question: false;
+      plan: false;
+    };
+  };
   messages: SessionMessage[];
   truncated: boolean;
   /** N06：只读模型/思考强度摘要（DSH 专属可选键）。缺失 = 无证，不显示。 */
@@ -443,7 +468,15 @@ export async function fetchSessionMessages(
     expectedHostId,
     instanceId,
     history = false,
-  }: { expectedHostId: string | undefined; instanceId?: string; history?: boolean }
+    archive,
+    signal,
+  }: {
+    expectedHostId: string | undefined;
+    instanceId?: string;
+    history?: boolean;
+    archive?: ArchivedSession;
+    signal?: AbortSignal;
+  }
 ): Promise<SessionMessagesPage> {
   const q = new URLSearchParams({
     agent_type: agentType,
@@ -454,24 +487,69 @@ export async function fetchSessionMessages(
   q.set("expected_host_id", expectedHostId);
   if (instanceId !== undefined) q.set("instanceId", instanceId);
   if (history && agentType === "dsh") q.set("history", "1");
+  if (history && agentType === "antigravity") {
+    if (
+      !archive?.archiveVersion ||
+      !archive.form ||
+      archive.hiddenAlive ||
+      archive.sessionId !== sessionId ||
+      archive.agentType !== agentType ||
+      !archive.lastSeenAt
+    )
+      throw new ApiError(409, "archive_unverified");
+    q.set("history", "1");
+    q.set("form", archive.form);
+    q.set("archive_version", archive.archiveVersion);
+    q.set("last_seen_at", archive.lastSeenAt);
+    q.set("project_path", archive.projectPath);
+  }
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-messages/guarded?${q}`, { redirect: "error" });
+    r = await fetch(`/m/api/v1/session-messages/guarded?${q}`, {
+      redirect: "error",
+      ...(agentType === "antigravity" ? { cache: "no-store" as const, signal } : {}),
+    });
   } catch (e) {
     throw new ApiError(
       null,
       `MOBILE_NETWORK_FAIL:session-messages: session-messages 网络异常: ${String(e)}`
     );
   }
+  if (agentType === "antigravity" && !history && r.status === 403) {
+    // 只有原配对门的空响应能触发撤权清理，不把代理错误内容放进状态。
+    const empty = (await r.text().catch(() => undefined)) === "";
+    throw new ApiError(403, "session-messages 403", empty ? null : {});
+  }
   if (!r.ok) throw new ApiError(r.status, `session-messages ${r.status}`);
   const j = (await r.json()) as {
+    antigravity?: SessionMessagesPage["antigravity"];
+    files?: SessionFileEntry[];
     messages?: SessionMessage[];
     truncated?: boolean;
     dshModelSummary?: DshModelSummary;
     hostId?: string;
   };
   if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
+  if (agentType === "antigravity" && !history && j.antigravity?.sessionId !== sessionId)
+    throw new ApiError(409, "session_changed");
+  if (history && agentType === "antigravity") {
+    const meta = j.antigravity;
+    if (
+      !meta ||
+      meta.sessionId !== sessionId ||
+      meta.form !== archive?.form ||
+      meta.archiveVersion !== archive.archiveVersion ||
+      (meta.reason !== "recorded" &&
+        meta.reason !== "no_transcript" &&
+        meta.reason !== "no_completed_steps") ||
+      (meta.reason === "recorded") !== meta.capabilities?.read ||
+      (meta.reason === "recorded") !== Boolean(j.messages?.length)
+    )
+      throw new ApiError(409, "archive_changed");
+  }
   return {
+    ...(agentType === "antigravity" && Array.isArray(j.files) ? { files: j.files } : {}),
+    ...(agentType === "antigravity" && j.antigravity ? { antigravity: j.antigravity } : {}),
     messages: Array.isArray(j.messages) ? j.messages : [],
     truncated: j.truncated === true,
     ...(j.dshModelSummary ? { dshModelSummary: j.dshModelSummary } : {}),
@@ -1753,6 +1831,8 @@ function attachmentTooLargeError(): ApiError {
  *  框架兜底的通用 413 体），下面的 JSON 解析因此**总能**取到该错误码；
  *  其余非 2xx → ApiError(status) */
 export interface AttachmentUploadReceipt {
+  viewId?: string;
+  isImage?: boolean;
   /** 受控落盘绝对路径（legacy / 旧主机兼容；新原生路由仍随响应返回） */
   path: string;
   size: number;
@@ -1769,6 +1849,7 @@ export async function uploadAttachment(
     onProgress?: (loaded: number, total: number) => void;
     identity: SessionTargetIdentity;
     context?:
+      | { route: "antigravity_cli"; bindingToken: string }
       | { route: "opencode_native"; bindingToken: string; windowIdentity?: string }
       | { route: "legacy" }
       | { instanceId: string; route?: never };
@@ -1803,6 +1884,8 @@ export async function uploadAttachment(
     xhr.setRequestHeader("content-type", "application/octet-stream");
     if (context?.route === "opencode_native")
       xhr.setRequestHeader("x-opencode-expected-binding", context.bindingToken);
+    if (context?.route === "antigravity_cli")
+      xhr.setRequestHeader("x-antigravity-expected-binding", context.bindingToken);
     const onAbort = () => xhr.abort(); // 既有取消语义：上传中移除 chip = 中断上传
     signal?.addEventListener("abort", onAbort, { once: true });
     // 只限制无进展时间，慢速上传可以持续续期。字节传完不代表电脑已落盘。
@@ -3289,6 +3372,7 @@ export async function fetchSessionOpenStatus(
 
 // ==== 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）====
 export interface ArchivedSession {
+  archiveVersion?: string;
   form?: "app" | "cli" | null;
   sessionId: string;
   instanceId?: string;
@@ -3305,6 +3389,8 @@ export interface ArchivedSession {
 
 export interface ArchivedPayload {
   hostId?: string | null;
+  /** 全表范围，包含归档窗口外和被活板隐藏的只读行。 */
+  canClearAll?: boolean;
   archived: ArchivedSession[];
   projects: string[];
 }
@@ -3635,7 +3721,7 @@ export interface CreateStatusPayload {
 
 /** 任务失效（404 no_task）：兔维斯 重启丢内存任务簿，或 taskId 非法——C11 文案
  *  「任务已失效（主机可能重启），请重试」 */
-export type CreateStatusError = { kind: "no_task" };
+export type CreateStatusError = { kind: "no_task"; verifiedRequestId?: string };
 
 /** 轮询新建任务进度（2s 节奏由 C11 页面层驱动，本层无状态——
  *  fetchSessionMessages 同纪律）。404 → {kind:"no_task"}（类型化结果，不抛）；
@@ -3671,9 +3757,20 @@ export async function fetchCreateStatus(
       `MOBILE_NETWORK_FAIL:session-create/status: session-create/status 网络异常: ${String(e)}`
     );
   }
-  if (r.status === 404) return { kind: "no_task" };
+  if (r.status === 404) {
+    // 只有原主机按原请求号明确返回 no_task，才可供用户手动结束本地跟踪。
+    // 旧 taskId 路径、代理错误页及异请求均无此证据，不能推断主机没有执行。
+    if (typeof request === "string" && request && expectedHostId.trim() && !r.redirected) {
+      const body = await r.json().catch(() => null);
+      if (body?.error === "no_task" && body.requestId === request)
+        return { kind: "no_task", verifiedRequestId: request };
+    }
+    return { kind: "no_task" };
+  }
   if (!r.ok) throw new ApiError(r.status, `session-create/status ${r.status}`);
-  return (await r.json()) as CreateStatusPayload;
+  const status = await r.json();
+  if (status && "kind" in status) throw new ApiError(r.status, "invalid create status");
+  return status as CreateStatusPayload;
 }
 
 /** 图2 单次持久交付状态（GET /m/api/v1/session-create/request-status?requestId=，

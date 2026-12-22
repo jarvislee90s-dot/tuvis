@@ -1,3 +1,4 @@
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
 import {
   useCallback,
   useEffect,
@@ -49,7 +50,7 @@ import {
   STATUS_LABEL_KEYS,
   TOOL_BRAND_COLORS,
   TOOL_BRAND_COLORS_DARK,
-  TOOL_LABEL_KEYS,
+  toolLabel,
   applyTransition,
   filterBoardSessions,
   filterByAgent,
@@ -501,6 +502,7 @@ export default function Board({
     new Map<string, { event: TransitionEvent; expires: number; identity: string }>()
   );
   const consumedTransitionsRef = useRef(new Map<string, number>());
+  const antigravityVersions = useRef(new Map<string, number>());
   const targetVersionRef = useRef(new Map<string, number>());
   const saturatedVersionRef = useRef<number | null>(null);
   const reconcileTransitionsRef = useRef<(snapshot: SessionsResponse) => void>(() => {});
@@ -869,6 +871,7 @@ export default function Board({
     appliedVersionRef.current = null;
     pendingTransitionsRef.current.clear();
     consumedTransitionsRef.current.clear();
+    antigravityVersions.current.clear();
     targetVersionRef.current.clear();
     saturatedVersionRef.current = null;
     lastChimed.current.clear();
@@ -929,6 +932,10 @@ export default function Board({
       }
       if (full && source === "sse") streamFloorRef.current = version;
       if (full && version !== null) {
+        // 旧于全量的事件已由全局水位拦截，保留同版记录防止重复提醒。
+        for (const [id, seen] of antigravityVersions.current) {
+          if (seen < version) antigravityVersions.current.delete(id);
+        }
         fullSnapshotVersionRef.current = version;
         appliedVersionRef.current = Math.max(appliedVersionRef.current ?? version, version);
       }
@@ -972,7 +979,7 @@ export default function Board({
    *  「同 sessionId 覆盖」是**展示层防叠**，不是数据去重——数据去重的唯一来源是服务端
    *  watcher（铁律 4），事件来一条我们显一条、音也响一次；这里只是保证同一会话的
    *  连续跃迁不会堆出多条横幅（后到的替换先到的，各自计时独立重置） */
-  const pushBanner = useCallback((ev: TransitionEvent) => {
+  const pushBanner = useCallback((ev: TransitionEvent, form?: Session["form"]) => {
     // key 取 (工具, 会话 id)：与 watcher diff 同一唯一性口径——会话 id 只在工具内唯一，
     // 跨工具撞 id 不得互相顶掉横幅
     const generation = windowGeneration(ev);
@@ -980,7 +987,7 @@ export default function Board({
       ev.agentType === "opencode" && typeof generation === "string"
         ? JSON.stringify([ev.agentType, ev.sessionId, ev.pid ?? null, generation])
         : `${ev.agentType}-${ev.sessionId}`;
-    const text = formatTransition(ev);
+    const text = formatTransition(ev, form);
     setBanners((prev) =>
       [{ key, text }, ...prev.filter((b) => b.key !== key)].slice(0, MAX_BANNERS)
     );
@@ -1024,8 +1031,8 @@ export default function Board({
   );
 
   const notifyTransition = useCallback(
-    (ev: TransitionEvent) => {
-      if (ev.flapFromSubagentActivity) return;
+    (ev: TransitionEvent, form?: Session["form"]) => {
+      if (ev.flapFromSubagentActivity || ev.statusUncertain) return;
       const flapKey =
         ev.agentType === "opencode" && typeof windowGeneration(ev) === "string"
           ? `${ev.agentType}:${ev.sessionId}:${ev.pid ?? ""}:${windowGeneration(ev)}`
@@ -1040,7 +1047,7 @@ export default function Board({
       const dirMap = lastFlapNotified.current.get(flapKey) ?? new Map<string, number>();
       dirMap.set(directionKey(fromColor, toColor), nowMs);
       lastFlapNotified.current.set(flapKey, dirMap);
-      pushBanner(ev);
+      pushBanner(ev, form);
       maybeChime(ev);
       navigator.vibrate?.(200);
     },
@@ -1078,6 +1085,7 @@ export default function Board({
         pendingTransitionsRef.current.delete(key);
         consumedTransitionsRef.current.set(pending.identity, now + 35_000);
         if (
+          !rows[0].statusUncertain &&
           rows[0].windowIdentity === undefined &&
           rows[0].status === pending.event.to &&
           !pendingArchivesRef.current.has(boardSessionKey(rows[0]))
@@ -1207,6 +1215,9 @@ export default function Board({
                 windowGeneration(session) === undefined &&
                 (ev.pid === undefined || session.pid === ev.pid)))
         );
+      // watcher 只发布已确定的目标。旧快照的灰灯不能否决新版跃迁；
+      // 同版快照仍未知或旧协议缺版号时，不能据此解除灰灯。
+      if (currentEventKey?.statusUncertain && (sameFullVersion || version === null)) return;
       const resolvedEventKey = currentEventKey ? boardSessionKey(currentEventKey) : eventKey;
       if (identity && typeof eventGeneration === "string" && ev.pid !== undefined) {
         const pendingKey = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
@@ -1287,6 +1298,20 @@ export default function Board({
       }
       // 命中会话才换数组引用；未命中（新会话 / 已消失 / 坏状态串）返回原引用，
       // setData 走引用相等短路零重渲染
+      // 同一批扫描里多张卡可各有一条事件；只按当前会话拦截倒序和重放。
+      if (ev.agentType === "antigravity" && currentEventKey) {
+        if (ev.pid !== undefined && ev.pid !== currentEventKey.pid) return;
+        const seen = antigravityVersions.current.get(ev.sessionId);
+        if (seen !== undefined && (version === null || version <= seen)) return;
+        if (
+          sameFullVersion &&
+          ((ev.pendingObjectId !== undefined &&
+            ev.pendingObjectId !== currentEventKey.pendingObjectId) ||
+            (ev.statusReason !== undefined && ev.statusReason !== currentEventKey.statusReason))
+        )
+          return;
+        if (version !== null) antigravityVersions.current.set(ev.sessionId, version);
+      }
       if (current && !sameFullVersion) {
         const remote = remoteDataRef.current ?? current;
         const sessions = applyTransition(remote.sessions, ev);
@@ -1338,7 +1363,9 @@ export default function Board({
       )
         return;
       if (identity) consumedTransitionsRef.current.set(identity, now + 35_000);
-      notifyTransition(ev);
+      // Antigravity 跃迁帧不带形态，缺失对应快照时只补拉。
+      if (ev.agentType === "antigravity" && !currentEventKey) return;
+      notifyTransition(ev, currentEventKey?.form);
     },
     [acceptHostPayload, commitData, notifyTransition, invalidatePairing]
   );
@@ -1403,7 +1430,7 @@ export default function Board({
       const expectedHostId = currentConfirmedHostId();
       const epochAtStart = currentPairingEpoch();
       if (!hostLoadedRef.current || !expectedHostId || hostConflictRef.current) return;
-      if (s.windowIdentity !== undefined) return;
+      if (s.agentType === "antigravity" || s.windowIdentity !== undefined) return;
       const isCli = s.form === "cli";
       const msg = isCli
         ? i18n.t("mobile.board.confirmCloseCli")
@@ -2203,13 +2230,15 @@ export default function Board({
 
   // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
   const sessionTitle = (s: Session) => s.title ?? i18n.t("mobile.board.untitled");
-  const unknownWindow = (s: Session) =>
-    s.windowIdentity !== undefined &&
-    !(
-      (s as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ?? s.lastActivityAt !== ""
-    );
+  const statusUnknown = (s: Session) =>
+    s.statusUncertain ||
+    (s.windowIdentity !== undefined &&
+      !(
+        (s as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ??
+        s.lastActivityAt !== ""
+      ));
   const statusText = (s: Session) =>
-    `${i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+    `${i18n.t(statusUnknown(s) ? "mobile.status.windowUnknown" : (antigravityStatusKey(s) ?? STATUS_LABEL_KEYS[s.status]))}${!statusUnknown(s) && s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
   // 主按钮可达名：标题 + 状态（紧凑行不显示完整状态文字，靠这里与 title 提供）
   const openSessionLabel = (s: Session) =>
     i18n.t("mobile.board.openSessionAria", { title: sessionTitle(s), status: statusText(s) });
@@ -2218,18 +2247,22 @@ export default function Board({
   const renderStatusBadge = (s: Session) => (
     <span
       className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-        unknownWindow(s)
+        statusUnknown(s)
           ? "bg-[var(--cb)] text-[var(--mut)]"
           : BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
       }`}
     >
       <span
         className={`h-1.5 w-1.5 rounded-full bg-current ${
-          !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
+          !statusUnknown(s) && s.status === "waiting" ? "animate-pulse" : ""
         }`}
       />
-      {i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}
-      {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
+      {i18n.t(
+        statusUnknown(s)
+          ? "mobile.status.windowUnknown"
+          : (antigravityStatusKey(s) ?? STATUS_LABEL_KEYS[s.status])
+      )}
+      {!statusUnknown(s) && s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
     </span>
   );
 
@@ -2266,6 +2299,7 @@ export default function Board({
   // （任意状态可归档、不自动回归，可从历史页移回）。
   // 与主按钮是兄弟节点（不嵌套 button）；命中区 32px 起，触屏指针 44px。
   const renderCloseAction = (s: Session) => {
+    if (s.agentType === "antigravity") return null;
     const label = i18n.t(
       s.form === "cli" ? "mobile.board.closeTerminalAria" : "mobile.board.archiveAria"
     );
@@ -2358,9 +2392,7 @@ export default function Board({
               size={18}
               className="board-full-card-tool-icon shrink-0"
             />
-            <span className="shrink-0 text-sm font-semibold">
-              {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
-            </span>
+            <span className="shrink-0 text-sm font-semibold">{toolLabel(s.agentType, s.form)}</span>
             <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
             <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
               {s.windowIdentity && !s.lastActivityAt
@@ -2395,7 +2427,7 @@ export default function Board({
   // 行内状态只用彩点 + 未读小标（完整状态文字放进主按钮可达名与 title），
   // 避免 320px 下状态徽标吃掉会话标题宽度。
   const renderCompactRow = (s: Session, showProject: boolean) => {
-    const tool = i18n.t(TOOL_LABEL_KEYS[s.agentType]);
+    const tool = toolLabel(s.agentType, s.form);
     const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
     const title = sessionTitle(s);
     const openLabel = openSessionLabel(s);
@@ -2445,11 +2477,11 @@ export default function Board({
           </span>
           <span className="inline-flex shrink-0 items-center gap-1" title={statusText(s)}>
             <span
-              className={`h-2 w-2 rounded-full ${unknownWindow(s) ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[s.status]} ${
-                !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
+              className={`h-2 w-2 rounded-full ${statusUnknown(s) ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[s.status]} ${
+                !statusUnknown(s) && s.status === "waiting" ? "animate-pulse" : ""
               }`}
             />
-            {s.unread && (
+            {!statusUnknown(s) && s.unread && (
               <span className="rounded-full border border-[var(--stroke-subtle)] px-1 text-[10px] font-medium text-[var(--mut)]">
                 {i18n.t("mobile.board.unreadBadge")}
               </span>
@@ -2917,7 +2949,7 @@ export default function Board({
               onClick={() => setFilter(tool)}
               className={chipCls(filter === tool)}
             >
-              {i18n.t(TOOL_LABEL_KEYS[tool])}
+              {toolLabel(tool)}
             </button>
           ))}
         </div>

@@ -262,7 +262,9 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     // 设备有效性判定与 403 分诊完全不变。
     let read_only_create_request_status =
         req.method() == axum::http::Method::GET && path == "/session-create/request-status";
-    let read_only_status = read_only_restore_status || read_only_create_request_status;
+    let read_only_status = read_only_restore_status || read_only_create_request_status
+        || matches!(path.as_str(), "/antigravity/receipt" | "/antigravity/view")
+        || (matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) && path == "/antigravity/outbox");
     let Some(device) = extract_device(req.headers()) else {
         return unauthorized_for(&path);
     };
@@ -296,7 +298,7 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
             }
             let dsh_action = path.starts_with("/dsh/action/");
             let mut response = next.run(req).await;
-            if dsh_action {
+            if dsh_action || path.starts_with("/antigravity/") {
                 response.headers_mut().insert(
                     axum::http::header::CACHE_CONTROL,
                     axum::http::HeaderValue::from_static("no-store"),

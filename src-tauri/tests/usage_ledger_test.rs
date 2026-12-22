@@ -122,6 +122,7 @@ fn ledger_round_trip_through_real_db_file() {
         }],
         parsed_files: 1,
         new_records: 1,
+        ..Default::default()
     };
     let stats = ledger::apply_delta_conn(&mut conn, UsageSourceId::Claude, &delta).unwrap();
     assert!(stats.max_batch_rows <= ledger::LEDGER_BATCH_ROWS);

@@ -211,11 +211,17 @@ pub fn basis_trusted(source: UsageSourceId, granularity: RangeGranularity) -> bo
                 | UsageSourceId::OpenCode
                 | UsageSourceId::WorkBuddy
                 | UsageSourceId::ZCode
+                | UsageSourceId::AntigravityApp
+                | UsageSourceId::AntigravityCli
+                | UsageSourceId::AntigravityUnknown
                 | UsageSourceId::Dsh
         ),
         RangeGranularity::Day => matches!(
             source,
-            UsageSourceId::Claude
+            UsageSourceId::AntigravityApp
+                | UsageSourceId::AntigravityCli
+                | UsageSourceId::AntigravityUnknown
+                | UsageSourceId::Claude
                 | UsageSourceId::Codex
                 | UsageSourceId::Kimi
                 | UsageSourceId::OpenCode

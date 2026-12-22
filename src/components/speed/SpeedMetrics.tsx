@@ -97,12 +97,16 @@ export function SpeedMetrics({
   const unit = unitForMode(mode, t);
   const isLogApprox = series?.method === "log-boundary-approx";
   const isEstimate = mode === "tokenizer-estimate";
+  const nativeLabel =
+    series?.tool.startsWith("antigravity-") && !isEstimate
+      ? t(mode === "stream" ? "speed.generationAverage" : "speed.requestThroughput")
+      : null;
 
   // 上下文行（读数来源）：
   let contextText: string;
   if (context.kind === "range-summary") {
     contextText = t("speed.context.range", {
-      metric: t(`speed.metric.${mode}`),
+      metric: nativeLabel ?? t(`speed.metric.${mode}`),
       n: rate.sampleCount,
     });
   } else {
@@ -130,7 +134,7 @@ export function SpeedMetrics({
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <Tile
           testId="speed-tile-rate"
-          label={t("speed.tile.currentRate")}
+          label={nativeLabel ?? t("speed.tile.currentRate")}
           extraLabel={
             isEstimate ? (
               <span className="text-muted-foreground ml-1 text-[10px]">

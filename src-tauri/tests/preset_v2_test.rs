@@ -2648,6 +2648,7 @@ fn preset_commands_reject_native_items_in_universal() {
         None,
         Some("universal".into()),
         None,
+        None,
     )
     .expect_err("universal 预设含原生项必须被命令层拒绝");
     assert!(
@@ -2665,6 +2666,7 @@ fn preset_commands_reject_native_items_in_universal() {
         None,
         Some("universal".into()),
         None,
+        None,
     )
     .expect("universal + 普通项/未登记项不得误拦");
 
@@ -2675,6 +2677,7 @@ fn preset_commands_reject_native_items_in_universal() {
         None,
         Some("tool".into()),
         Some("claude".into()),
+        None,
     )
     .expect("工具私有预设含原生项是合法的");
 
@@ -2686,6 +2689,7 @@ fn preset_commands_reject_native_items_in_universal() {
         "universal".into(),
         None,
         vec![("skill-v2m3-native-x".into(), "skill".into())],
+        None,
     )
     .expect_err("update 口同样必须拒绝原生项入通用预设");
     assert!(err.contains("PRESET_NATIVE_IN_UNIVERSAL"));

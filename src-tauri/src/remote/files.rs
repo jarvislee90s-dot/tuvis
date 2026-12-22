@@ -425,7 +425,6 @@ fn artifact_ext_allowed(path: &str) -> bool {
 /// （firmlink 非 symlink）——不折叠会被误判为「主目录外」而整段跳过黑名单
 /// （2026-09-18 复核实锤：该别名可读 `~/.ssh/known_hosts`，194 字节泄露）。
 /// 纯函数、平台中立（非 macOS 上该前缀不出现，调用为恒等变换）。
-#[cfg(any(unix, test))]
 fn fold_data_volume_alias(p: &Path) -> PathBuf {
     const PREFIX: &str = "/System/Volumes/Data/";
     let s = p.to_string_lossy();
@@ -468,7 +467,6 @@ pub(crate) const SENSITIVE_DIRS: &[&str] = &[
 /// 接住任意前缀下的 `.dsh`、`.tuvis`，又不会因为路径绝对形态不同而漏。
 ///
 /// 仍然放行的是普通文件（桌面/下载/临时目录）：它们不含这些段序列。
-#[cfg(unix)]
 fn has_credential_root_segment(child: &Path, windows: bool) -> bool {
     const CREDENTIAL_ROOTS: &[&str] = &[
         ".dsh", ".tuvis", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
@@ -579,10 +577,9 @@ pub fn install_file_read_hook_for_test(hook: FileReadHook) -> Result<(), FileRea
     FILE_READ_HOOK.set(hook)
 }
 
-#[cfg(unix)]
 pub(super) fn protected_attachment_metadata_path(path: &Path, roots: &[PathBuf]) -> bool {
     let path = fold_data_volume_alias(path);
-    has_credential_root_segment(&path, false)
+    has_credential_root_segment(&path, cfg!(windows))
         || roots.iter().any(|root| {
             !root.is_absolute()
                 || path_within(&path, &fold_data_volume_alias(root))
@@ -776,7 +773,6 @@ fn open_verified_components(
 }
 
 /// 路径包含判定（canonicalize 之后的双方）：Windows 语义自动分派
-#[cfg(unix)]
 fn path_within(child: &Path, ancestor: &Path) -> bool {
     path_within_semantics(
         &child.to_string_lossy(),
@@ -790,7 +786,6 @@ fn path_within(child: &Path, ancestor: &Path) -> bool {
 ///   去尾部分隔符；Windows 语义整体转小写（文件系统大小写不敏感）；
 /// - 前缀命中后剩余必须为空或以 `/` 开头（`/ab` 不在 `/a` 之下——分隔符边界）；
 /// - 祖先为根（`/`）时任意绝对路径都包含（根即一切）。
-#[cfg(any(unix, test))]
 fn path_within_semantics(child: &str, ancestor: &str, windows: bool) -> bool {
     let norm = |s: &str| -> String {
         // 剥 verbatim 前缀（UNC 形态还原为 `\\server\share` 常规形态再统一分隔符）
@@ -1157,6 +1152,7 @@ pub struct FileEntry {
 const READ_ONLY_TOOLS: &[&str] = &[
     "read",
     "readfile",
+    "read_file",
     "readmediafile",
     "read_image",
     "view_image",
@@ -1393,6 +1389,42 @@ pub(crate) fn filter_artifacts_by_existence(
     });
 }
 
+fn is_local_inline_markup_path(p: &str) -> bool {
+    if p.starts_with(r"\\?\") {
+        let bytes = p.as_bytes();
+        // 仅放行 \\?\C:\... 盘符规范路径；排除 \\?\UNC\...、\\?\GLOBALROOT\... 等
+        return bytes.len() >= 7
+            && bytes[4].is_ascii_alphabetic()
+            && bytes[5] == b':'
+            && bytes[6] == b'\\';
+    }
+    let bytes = p.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+    {
+        // 排除 \\ / // / /\ / \/ 全部 UNC 与设备命名空间变体
+        return false;
+    }
+    if bytes.first() == Some(&b'\\') {
+        // 排除单个 \ 开头的 Windows 根相对路径
+        return false;
+    }
+    if p.starts_with('/') {
+        // POSIX 绝对路径：允许目录名含冒号（如 /tmp/project:1/a.txt）
+        return true;
+    }
+    // 其余形态：仅首个路径段前出现冒号时按 URI 判定，Windows 绝对盘符路径（如 C:\... / C:/...）除外
+    let first_sep = p.find(['/', '\\']).unwrap_or(p.len());
+    if let Some(colon) = p[..first_sep].find(':') {
+        return colon == 1
+            && first_sep == 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes.len() > 3;
+    }
+    true
+}
+
 /// kimi 实测内联附件标记（B1 调研）：`<image path="X">` / `<file path="X">` /
 /// `src="X"` 变体。双引号属性（实测唯一定界形态）；逐标记扫描、无正则依赖。
 /// 通用应用到全部工具的 user 正文——普通文本不含 `<image `/`<file ` 前缀，零误伤面
@@ -1411,15 +1443,8 @@ fn extract_inline_markup_paths(content: &str) -> Vec<String> {
                     let v = &inner[a + attr.len()..];
                     if let Some(q) = v.find('"') {
                         let p = v[..q].trim();
-                        // URI 判别跳过（blobref:/zcode-artifact: 等）：冒号前缀 >1 字符
-                        // 即协议名（Windows 盘符恒单字符，不受影响）——内容寻址引用
-                        // 不可按路径预览，不入池（B1 调研口径）
-                        let is_uri = match p.find(':') {
-                            Some(i) => i > 1,
-                            None => false,
-                        };
                         if !p.is_empty()
-                            && !is_uri
+                            && is_local_inline_markup_path(p)
                             && is_path_candidate(p)
                             && seen.insert(p.to_string())
                         {
@@ -1589,7 +1614,7 @@ pub(crate) fn collect_path_values(
 
 /// 路径候选判定（控制者裁决口径）：含路径分隔符**或**带 `.扩展名`；排除空串 /
 /// 超长 / 含换行与 NUL / URL（`://`，MCP 参数常见，非本地文件）。
-fn is_path_candidate(s: &str) -> bool {
+pub(crate) fn is_path_candidate(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() || s.len() > MAX_PATH_LEN {
         return false;
@@ -4314,5 +4339,41 @@ mod tests {
                 FileRejectReason::TooLarge
             );
         }
+    }
+}
+
+#[test]
+fn agy_p4_t20_f1_preview() {
+    for path in [
+        r"/tmp/project:1/a.txt",
+        r"\\?\C:\project\a.txt",
+        r"C:\project\a.txt",
+        r"C:/project/a.txt",
+    ] {
+        assert_eq!(
+            extract_inline_markup_paths(&format!(r#"<file path="{path}">"#)),
+            [path]
+        );
+    }
+    for path in [
+        r"blobref:abc.txt",
+        r"https://example.invalid/name",
+        r"\\?\UNC\name\file",
+        r"\\.\pipe\file",
+        r"\\server\share\p.txt",
+        r"//server/share/file",
+        r"/\server\share\p.txt",
+        r"\/server/share/p.txt",
+        r"\project\a.txt",
+        r"C:foo",
+        r"C:foo/a.txt",
+        r"C:foo\a.txt",
+        r"x:abc.txt",
+        r"\\?\GLOBALROOT\Device\a",
+    ] {
+        assert!(
+            extract_inline_markup_paths(&format!(r#"<file path="{path}">"#)).is_empty(),
+            "unexpectedly allowed: {path}"
+        );
     }
 }

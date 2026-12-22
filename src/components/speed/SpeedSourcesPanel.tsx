@@ -98,6 +98,7 @@ function SourceRow({
     }
   };
   const installable = TPS_INSTALLABLE.has(source.source);
+  const isAntigravity = source.source.startsWith("antigravity-");
   // Codex（Ready + 仅响应）：整体状态不降级，缺口只以「仅响应」+ 流短原因呈现（Spec §8.6）
   const responseOnly =
     source.status === "ready" &&
@@ -125,7 +126,7 @@ function SourceRow({
         </span>
         <CapChip
           testId={`speed-cap-stream-${source.source}`}
-          label={t("speed.sources.capStream")}
+          label={t(isAntigravity ? "speed.generationAverage" : "speed.sources.capStream")}
           ok={capabilities.stream}
           reason={
             capabilities.streamReason ? translateSpeedReason(t, capabilities.streamReason) : null
@@ -133,7 +134,7 @@ function SourceRow({
         />
         <CapChip
           testId={`speed-cap-response-${source.source}`}
-          label={t("speed.sources.capResponse")}
+          label={t(isAntigravity ? "speed.requestThroughput" : "speed.sources.capResponse")}
           ok={capabilities.response}
           reason={
             capabilities.responseReason
@@ -219,13 +220,20 @@ function SourceRow({
           ) : null}
         </div>
       ) : null}
+      {isAntigravity ? (
+        <div className="text-muted-foreground mt-1 text-[11px]">{t("speed.nativeTimingHint")}</div>
+      ) : null}
       {/* 最近记录：中性提示（无记录 = —），数据空态不是采集故障 */}
       <div
         className="text-muted-foreground mt-1 text-[11px]"
         data-testid={`speed-last-record-${source.source}`}
       >
         {t("speed.sources.lastRecord")}：
-        {source.lastRecordAt === null ? EM_DASH : new Date(source.lastRecordAt).toLocaleString()}
+        {source.lastRecordAt === null
+          ? source.source.startsWith("antigravity-")
+            ? t("speed.noReliableSpeed")
+            : EM_DASH
+          : new Date(source.lastRecordAt).toLocaleString()}
       </div>
       {expanded ? (
         <div
@@ -242,7 +250,8 @@ function SourceRow({
           ) : null}
           {capabilities.streamReason ? (
             <p className="text-muted-foreground text-[11px]">
-              {t("speed.sources.capStream")}：{translateSpeedReason(t, capabilities.streamReason)}
+              {t(isAntigravity ? "speed.generationAverage" : "speed.sources.capStream")}：
+              {translateSpeedReason(t, capabilities.streamReason)}
             </p>
           ) : null}
           {capabilities.responseReason ? (

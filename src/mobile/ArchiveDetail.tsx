@@ -106,6 +106,9 @@ export default function ArchiveDetail({
   // 加载更早消息（体验批二，活会话同款）：limit 翻倍整页重拉（200→400→…→1000）
   const [limit, setLimit] = useState(ARCHIVE_PAGE_LIMIT);
   const [contentError, setContentError] = useState(false);
+  const [archiveReason, setArchiveReason] = useState<
+    "no_transcript" | "no_completed_steps" | "expired"
+  >();
   const [resume, setResume] = useState<ResumePhase>({ kind: "idle" });
   // 主机回执发现的不可恢复原因（no_cwd/no_resume_command）：与前端预检同口径
   // 禁用入口，避免继续给假路径
@@ -148,7 +151,8 @@ export default function ArchiveDetail({
   // 相对时长基准时钟（react-hooks/purity 禁渲染期调 Date.now，同 Board 惯例）：
   // 挂载时取一次快照（归档详情为静态只读页，无需定时走动）
   const [now] = useState(() => Date.now());
-  const canResume = session.form === "cli";
+  const antigravity = session.agentType === "antigravity";
+  const canResume = !antigravity && session.form === "cli";
   const restoreAttempt = useRef<string | null>(null);
   const [legacyPending, setLegacyPending] = useState(false);
   const checking = useRef<AbortController | null>(null);
@@ -186,7 +190,7 @@ export default function ArchiveDetail({
   // 正文渲染与活会话同源（Markdown / 代码块 / 工具参数 / 计划卡）；只读模式把
   // 文件与文档目标降级为可见文本——归档没有授权预览端点，不冒充可点链接。
   const openArchiveFile = useCallback(() => undefined, []);
-  const { renderBody } = useMessageRenderers({
+  const { renderBody: renderStandardBody } = useMessageRenderers({
     openFile: openArchiveFile,
     files: EMPTY_FILES,
     // 相对文档链接以归档记录的会话目录为基准解析（只读展示仍保留完整候选路径，
@@ -195,34 +199,69 @@ export default function ArchiveDetail({
     readOnly: true,
   });
 
+  // 原始记录只展示文本，正文中的链接也不生成外跳或文件入口。
+  const renderBody = (message: SessionMessage) =>
+    antigravity ? (
+      <div className="[overflow-wrap:anywhere] whitespace-pre-wrap">{message.content}</div>
+    ) : (
+      renderStandardBody(message)
+    );
+  const archive = antigravity ? session : undefined;
+  const archiveVisible = !antigravity || active;
   useLayoutEffect(() => {
+    setArchiveReason(undefined);
     setMessages(null);
     setContentError(false);
     setTruncated(false);
     setExpandedOverride(new Map());
-  }, [hostId, session.sessionId, session.agentType, session.instanceId]);
+  }, [hostId, session.sessionId, session.agentType, session.instanceId, archive, archiveVisible]);
 
   useEffect(() => {
     let alive = true;
     const epoch = currentPairingEpoch();
-    if (!hostId || !hostId.trim()) return;
+    if (!archiveVisible || !hostId || !hostId.trim()) return;
+    const controller = new AbortController();
     fetchSessionMessages(session.agentType, session.sessionId, limit, {
       expectedHostId: hostId,
       instanceId: session.instanceId,
       history: true,
+      archive,
+      signal: controller.signal,
     })
       .then((p) => {
         if (!alive || !isPairingEpochCurrent(epoch)) return;
+        const reason = p.antigravity?.reason;
+        setArchiveReason(
+          reason === "no_transcript" || reason === "no_completed_steps" ? reason : undefined
+        );
         setMessages(p.messages);
         setTruncated(p.truncated);
       })
-      .catch(() => {
-        if (alive) setContentError(true);
+      .catch((error) => {
+        if (!alive || !isPairingEpochCurrent(epoch)) return;
+        if (archive) {
+          setMessages(null);
+          setTruncated(false);
+          if (error instanceof ApiError && [403, 409].includes(error.status ?? 0)) {
+            setArchiveReason("expired");
+            return;
+          }
+        }
+        setContentError(true);
       });
     return () => {
       alive = false;
+      controller.abort();
     };
-  }, [session.agentType, session.sessionId, session.instanceId, limit, hostId]);
+  }, [
+    session.agentType,
+    session.sessionId,
+    session.instanceId,
+    limit,
+    hostId,
+    archive,
+    archiveVisible,
+  ]);
 
   // 消息稳定身份（C09/UI-4）：seq 每页重编号，不能当身份；键 = 内容指纹 +
   // 从尾部数的同指纹序号（见 message-fold.stableMessageKeys）。
@@ -495,8 +534,8 @@ export default function ArchiveDetail({
     <div
       className={
         embedded
-          ? "mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col px-4"
-          : "mx-auto flex h-dvh max-w-3xl flex-col px-4"
+          ? "mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col px-4 text-[var(--tx)]"
+          : "mx-auto flex h-dvh max-w-3xl flex-col px-4 text-[var(--tx)]"
       }
     >
       <header className="flex shrink-0 items-center gap-2 pt-4">
@@ -508,11 +547,14 @@ export default function ArchiveDetail({
         >
           {i18n.t("mobile.archive.back")}
         </button>
-        <h1 className="text-lg font-semibold">{session.projectName}</h1>
+        <h1 className="min-w-0 truncate text-lg font-semibold">
+          {antigravity && session.title ? session.title : session.projectName}
+        </h1>
       </header>
-      <p className="mt-1 shrink-0 text-xs text-[var(--mut)]">
-        {chipLabel(session.agentType)} · {session.projectPath} · {lastStatusLabel} ·{" "}
+      <p className="mt-1 shrink-0 text-xs [overflow-wrap:anywhere] text-[var(--mut)]">
+        {chipLabel(session.agentType, session.form)} · {session.projectPath} · {lastStatusLabel} ·{" "}
         {formatRelativeTime(session.lastSeenAt, now)}
+        {i18n.language.startsWith("zh") ? "" : " · "}
         {i18n.t(session.hiddenAlive ? "mobile.archive.alive" : "mobile.archive.ended")}{" "}
         {session.hiddenAlive && (
           <span
@@ -530,7 +572,9 @@ export default function ArchiveDetail({
           data-testid="archive-truncated"
           className="mt-2 shrink-0 rounded-lg bg-amber-50 px-3 py-1.5 text-center text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-400"
         >
-          {i18n.t("mobile.archive.truncated", { count: ARCHIVE_PAGE_LIMIT })}
+          {i18n.t("mobile.archive.truncated", {
+            count: antigravity ? messages.length : ARCHIVE_PAGE_LIMIT,
+          })}
         </p>
       )}
 
@@ -573,12 +617,25 @@ export default function ArchiveDetail({
               {i18n.t("mobile.archive.contentUnreadable")}
             </p>
           )}
-          {messages === null && !contentError && (
+          {antigravity && (
+            <p
+              data-testid="archive-readonly"
+              className="mb-3 border-y border-[var(--stroke-subtle)] py-2 text-xs leading-relaxed text-[var(--mut)]"
+            >
+              {i18n.t("mobile.antigravity.archive")}
+            </p>
+          )}
+          {archiveReason && (
+            <p className="py-5 text-center text-sm text-[var(--mut)]">
+              {i18n.t(`mobile.antigravity.${archiveReason}`)}
+            </p>
+          )}
+          {!archiveReason && messages === null && !contentError && (
             <p className="py-6 text-center text-sm text-[var(--mut)]">
               {i18n.t("mobile.detail.loading")}
             </p>
           )}
-          {messages?.length === 0 && (
+          {!archiveReason && messages?.length === 0 && (
             <p className="py-6 text-center text-sm text-[var(--mut)]">
               {i18n.t("mobile.archive.noMessages")}
             </p>
@@ -614,6 +671,18 @@ export default function ArchiveDetail({
                       : "relative flex flex-col items-start"
                   }
                 >
+                  {antigravity && (
+                    <small className="text-[var(--mut)]">
+                      {i18n.t(
+                        m.kind === "tool-call"
+                          ? "mobile.antigravity.tool"
+                          : isUser
+                            ? "mobile.antigravity.user"
+                            : "mobile.antigravity.assistant"
+                      )}{" "}
+                      {m.ts != null && new Date(m.ts).toLocaleString()}
+                    </small>
+                  )}
                   {toggleable ? (
                     // A4（方案 A 极简文档风）：过程折叠只有透明单层行，无外框；
                     // 展开正文以左侧细竖线表示从属关系。
@@ -679,7 +748,7 @@ export default function ArchiveDetail({
           「在主机恢复原会话」（主，上）+「移除」（次，下）。恢复动作附近如实展示
           主机、工具、原目录和「不会发送首句」。 */}
       <div className="shrink-0 px-1 pt-3">
-        {session.hiddenAlive ? (
+        {!antigravity && session.hiddenAlive ? (
           <>
             <p
               data-testid="unhide-hint"
@@ -791,14 +860,14 @@ export default function ArchiveDetail({
               </p>
             )}
           </>
-        ) : (
+        ) : antigravity ? null : (
           <p data-testid="archive-readonly" className="text-sm text-[var(--mut)]">
             {i18n.t("mobile.archive.readOnly")}
           </p>
         )}
       </div>
 
-      {!session.hiddenAlive && (
+      {!antigravity && !session.hiddenAlive && (
         <div className="shrink-0 pt-2 pb-6">
           {confirmRemove ? (
             <span className="flex gap-2">

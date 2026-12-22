@@ -145,6 +145,13 @@ export default function ArchiveBoard({
           <button
             type="button"
             data-testid="archive-clear"
+            hidden={
+              tool === "antigravity" ||
+              (tool === "all" &&
+                (!data ||
+                  data.canClearAll === false ||
+                  data.archived.some((row) => row.agentType === "antigravity")))
+            }
             className="underline"
             onClick={() => {
               const epochAtStart = currentPairingEpoch();
@@ -280,11 +287,12 @@ export default function ArchiveBoard({
               </span>
               <span className="shrink-0 text-xs text-[var(--mut)]">
                 {formatRelativeTime(s.lastSeenAt, now)}
+                {i18n.language.startsWith("zh") ? "" : " · "}
                 {i18n.t(s.hiddenAlive ? "mobile.archive.alive" : "mobile.archive.ended")}
               </span>
             </div>
             <div className="mt-0.5 text-xs text-[var(--mut)]">
-              {chipLabel(s.agentType)} · {s.title ?? i18n.t("mobile.board.untitled")}
+              {chipLabel(s.agentType, s.form)} · {s.title ?? i18n.t("mobile.board.untitled")}
             </div>
           </button>
         ))}
@@ -354,7 +362,9 @@ export function ArchiveWorkspace({
     <div
       data-testid="archive-workspace"
       data-mode={wide ? "wide" : "narrow"}
-      className={wide ? "flex h-dvh" : "relative h-dvh overflow-hidden"}
+      className={
+        wide ? "flex h-dvh text-[var(--tx)]" : "relative h-dvh overflow-hidden text-[var(--tx)]"
+      }
     >
       <div
         ref={listPaneRef}
@@ -389,6 +399,7 @@ export function ArchiveWorkspace({
                 lastDetail.agentType,
                 lastDetail.sessionId,
                 lastDetail.instanceId,
+                lastDetail.archiveVersion,
               ])}
               session={lastDetail}
               onBack={closeDetail}

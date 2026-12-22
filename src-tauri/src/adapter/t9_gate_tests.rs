@@ -12,11 +12,8 @@ fn hook_event_with_sid(name: &str, sid: &str, ts: i64) -> crate::monitor::hooks:
     crate::monitor::hooks::HookEvent {
         event: name.into(),
         ts,
-        last_event_at: String::new(),
         session_id: sid.to_string(),
-        tool_name: String::new(),
-        tool_input: None,
-        message: None,
+        ..Default::default()
     }
 }
 

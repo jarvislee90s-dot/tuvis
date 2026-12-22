@@ -3,12 +3,37 @@
 // 开关契约（spec §5.5）：开 = 只开 T5 确认弹窗（apply 延迟到 onConfirm）；关 = 直接 restore + toast。
 // 创建 / 编辑弹窗（T7 PresetEditDialog）：创建按钮开空表单，卡片点击回填该预设；
 // 弹窗保存成功后自 invalidate PRESETS_KEY（本组件无需关心）。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { formatInvokeError, hasErrorCode } from "@/lib/invokeError";
+import {
+  extractAllAntigravityMcpManualRecoveries,
+  formatInvokeError,
+  hasErrorCode,
+  type AntigravityMcpManualRecoveryInfo,
+  type CleanupWarningInfo,
+} from "@/lib/invokeError";
+import {
+  ANTIGRAVITY_CHANGED_EVENT,
+  dismissAntigravityCleanupWarnings,
+  listAntigravityCleanupWarnings,
+  listAntigravityMcp,
+  notifyAntigravityChanged,
+} from "@/lib/api/antigravity";
+import {
+  addAntigravityMcpRecoveries,
+  cleanupWarningKey,
+  confirmAndClearAntigravityMcpRecoveries,
+  mergeCleanupWarnings,
+  refreshAntigravityMcpRecoveries,
+  setAntigravityMcpRecoveriesFromBackend,
+  useAntigravityMcpRecoveries,
+  useAntigravityMcpRecoveryReadFailed,
+} from "@/lib/antigravityRecovery";
+import { AntigravityManualRecoveryBanner } from "@/components/resources/AntigravityManualRecoveryBanner";
+import { AntigravityCleanupWarningsBanner } from "@/components/resources/AntigravityCleanupWarningsBanner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { ApplyConfirmDialog } from "@/components/presets/ApplyConfirmDialog";
@@ -40,6 +65,8 @@ import {
   deletePreset,
   restorePreset,
 } from "@/lib/api/preset";
+import { previewAntigravityRestore } from "@/lib/api/antigravity";
+import type { AntigravityRestorePreview } from "@/types/antigravity";
 import type { SubagentDetection } from "@/lib/api/settings";
 
 export function PresetList({
@@ -67,6 +94,14 @@ export function PresetList({
     toolId: string;
     toolName: string;
   } | null>(null);
+  // Antigravity 恢复默认确认：展示当前激活预设的实际作用域（App/CLI 影响面）
+  const [restoreTarget, setRestoreTarget] = useState<{
+    presetId: string;
+    toolId: string;
+    toolName: string;
+    preview: AntigravityRestorePreview;
+  } | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
 
   // 通用区：scope === "universal"
   const universalPresets = presets.filter((p) => p.scope === "universal");
@@ -101,6 +136,100 @@ export function PresetList({
   };
 
   // 编辑：卡片点击入口（T7）——回填该预设打开弹窗
+  const manualRecoveries = useAntigravityMcpRecoveries();
+  const recoveryReadFailed = useAntigravityMcpRecoveryReadFailed();
+  const hasManualRecovery = manualRecoveries.length > 0 || recoveryReadFailed;
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [antigravityMcpLockedByPreset, setAntigravityMcpLockedByPreset] = useState(false);
+  const [antigravityMcpRevision, setAntigravityMcpRevision] = useState<string | undefined>(
+    undefined
+  );
+  const [cleanupWarnings, setCleanupWarnings] = useState<CleanupWarningInfo[]>([]);
+  const mcpSyncSeqRef = useRef(0);
+
+  useEffect(() => {
+    let alive = true;
+    const syncMcpState = async () => {
+      const seq = ++mcpSyncSeqRef.current;
+      await refreshAntigravityMcpRecoveries();
+      try {
+        const persistedWarnings = await listAntigravityCleanupWarnings();
+        if (alive && Array.isArray(persistedWarnings)) {
+          setCleanupWarnings((prev) => mergeCleanupWarnings(prev, persistedWarnings));
+        }
+      } catch {
+        // 忽略可选清理告警读取异常
+      }
+      try {
+        const mcp = await listAntigravityMcp();
+        if (!alive || seq !== mcpSyncSeqRef.current) return;
+        setAntigravityMcpLockedByPreset(Boolean(mcp?.lockedByPreset));
+        setAntigravityMcpRevision(mcp?.revision?.sha256);
+        if (Array.isArray(mcp?.manualRecoveries)) {
+          setAntigravityMcpRecoveriesFromBackend(mcp.manualRecoveries, false);
+        }
+      } catch {
+        // 读取失败不得默认放行 MCP 切换
+        if (alive && seq === mcpSyncSeqRef.current) setAntigravityMcpLockedByPreset(true);
+      }
+    };
+    void syncMcpState();
+    const handler = () => void syncMcpState();
+    window.addEventListener(ANTIGRAVITY_CHANGED_EVENT, handler);
+    return () => {
+      alive = false;
+      window.removeEventListener(ANTIGRAVITY_CHANGED_EVENT, handler);
+    };
+  }, []);
+
+  const activeAntigravityPresetId = activePresets.find((a) => a.toolId === "antigravity")?.presetId;
+  const activeAntigravityHasMcp =
+    antigravityMcpLockedByPreset ||
+    (presets
+      .find((p) => p.id === activeAntigravityPresetId)
+      ?.items.some((item) => item.kind === "mcp") ??
+      false);
+
+  const isAntigravityMcpSwitchBlocked = (preset: PresetRecord, toolId: string) =>
+    hasManualRecovery &&
+    toolId === "antigravity" &&
+    (activeAntigravityHasMcp || preset.items.some((item) => item.kind === "mcp"));
+
+  const confirmManualRecoveryChecked = async (
+    reviewedRecoveries: AntigravityMcpManualRecoveryInfo[] = manualRecoveries
+  ) => {
+    setRecoveryBusy(true);
+    const seq = ++mcpSyncSeqRef.current;
+    try {
+      const latest = await confirmAndClearAntigravityMcpRecoveries(
+        antigravityMcpRevision,
+        reviewedRecoveries
+      );
+      setAntigravityMcpLockedByPreset(Boolean(latest?.lockedByPreset));
+      if (latest?.revision?.sha256) {
+        setAntigravityMcpRevision(latest.revision.sha256);
+      }
+    } catch (e) {
+      toast.error(formatInvokeError(e, t));
+      if (seq === mcpSyncSeqRef.current) {
+        await refreshAntigravityMcpRecoveries();
+        try {
+          const mcp = await listAntigravityMcp();
+          if (seq === mcpSyncSeqRef.current) {
+            setAntigravityMcpLockedByPreset(Boolean(mcp?.lockedByPreset));
+            if (mcp?.revision?.sha256) {
+              setAntigravityMcpRevision(mcp.revision.sha256);
+            }
+          }
+        } catch {
+          // 读取失败保持当前锁定
+        }
+      }
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
   const openEdit = (preset: PresetRecord) => {
     setEditPreset(preset);
     setEditOpen(true);
@@ -108,51 +237,152 @@ export function PresetList({
 
   // 开关契约（spec §5.5）：开 → 只开确认弹窗（apply 延迟到弹窗 onConfirm）；关 → 直接恢复默认。
   // 两个分支都自捕获错误（T5 carry-note：不得向外抛未捕获 rejection）
-  const onSwitch = async (presetId: string, toolId: string, next: boolean) => {
-    if (next) {
-      setConfirmTarget({
-        presetId,
-        toolId,
-        toolName: enabledTools.find((tool) => tool.id === toolId)?.label ?? toolId,
-      });
+  const doRestore = async (toolId: string, previewRevision?: string) => {
+    if (toolId === "antigravity" && activeAntigravityHasMcp && hasManualRecovery) {
+      toast.error(t("resources.antigravity.manualRecoveryBlockedHint"));
       return;
     }
     try {
-      const rr = await restorePreset(toolId);
+      const rr = await restorePreset(toolId, previewRevision);
+      await qc.invalidateQueries({ queryKey: ACTIVE_PRESETS_KEY });
+      if (toolId === "antigravity") {
+        notifyAntigravityChanged();
+      }
+      if (rr.cleanupWarningDetails?.length) {
+        setCleanupWarnings((prev) => mergeCleanupWarnings(prev, rr.cleanupWarningDetails ?? []));
+      }
+      if (rr.cleanupWarnings?.length) {
+        toast.warning(t("presets.cleanupWarnings"), {
+          description: rr.cleanupWarnings.join("\n"),
+        });
+      }
+      if (rr.conflicts.length) {
+        const recoveries = extractAllAntigravityMcpManualRecoveries(rr.conflicts);
+        if (recoveries.length > 0) {
+          addAntigravityMcpRecoveries(recoveries);
+        }
+        toast.error(t("presets.restoreIncomplete"), {
+          description: rr.conflicts.join("\n"),
+        });
+        return;
+      }
       toast.success(
         t("presets.restoreDone", { m: rr.restoredMam.length, n: rr.restoredNative.length })
       );
-      if (rr.conflicts.length)
-        toast.warning(t("presets.restoreConflicts"), {
-          description: rr.conflicts.join("\n"),
-        });
-      await qc.invalidateQueries({ queryKey: ACTIVE_PRESETS_KEY });
       // 托盘同步（Task 16）：选中态变化后重建托盘菜单；失败静默，不影响主流程
       invoke("refresh_tray", { presetsLabel: t("tray.presetsLabel") }).catch(() => {});
     } catch (e) {
       // 终审 Minor #1：restore（开关关）失败用专用文案，不与 apply 分支的「应用失败」混用
+      const raw = typeof e === "string" ? e : String(e);
+      if (hasErrorCode(raw, "ANTIGRAVITY_PREVIEW_STALE")) setRestoreTarget(null);
+      const recoveries = extractAllAntigravityMcpManualRecoveries(e);
+      if (recoveries.length > 0) {
+        addAntigravityMcpRecoveries(recoveries);
+      }
+      if (toolId === "antigravity") {
+        notifyAntigravityChanged();
+      }
       toast.error(t("presets.restoreFailed", { error: formatInvokeError(e, t) }));
     }
   };
 
+  const onSwitch = async (presetId: string, toolId: string, next: boolean) => {
+    const targetPreset = presets.find((p) => p.id === presetId);
+    if (targetPreset && isAntigravityMcpSwitchBlocked(targetPreset, toolId)) {
+      toast.error(t("resources.antigravity.manualRecoveryBlockedHint"));
+      return;
+    }
+    const toolName = enabledTools.find((tool) => tool.id === toolId)?.label ?? toolId;
+    if (next) {
+      setConfirmTarget({ presetId, toolId, toolName });
+      return;
+    }
+    if (toolId === "antigravity") {
+      // 恢复默认前由后端实际差异分析生成只读预览（当前/目标作用域、冲突、MCP 动作）。
+      try {
+        const preview = await previewAntigravityRestore();
+        if (preview.mcpManualRecoveryBlocked || (hasManualRecovery && preview.touchesMcp)) {
+          toast.error(t("resources.antigravity.manualRecoveryBlockedHint"));
+          return;
+        }
+        setRestoreTarget({ presetId, toolId, toolName, preview });
+      } catch (e) {
+        toast.error(t("presets.restoreFailed", { error: formatInvokeError(e, t) }));
+      }
+      return;
+    }
+    await doRestore(toolId);
+  };
+
   // 弹窗确认 → 真正 apply（三计数 toast）→ invalidate 后关弹窗；失败 toast 并留在弹窗可重试。
   // 必须自捕获（catch 而非 finally 抛出）：ApplyConfirmDialog 内部 await onConfirm，外抛即未处理 rejection
-  const confirmApply = async () => {
+  const confirmApply = async (previewRevision?: string) => {
     if (!confirmTarget) return;
+    const targetPreset = presets.find((p) => p.id === confirmTarget.presetId);
+    if (targetPreset && isAntigravityMcpSwitchBlocked(targetPreset, confirmTarget.toolId)) {
+      toast.error(t("resources.antigravity.manualRecoveryBlockedHint"));
+      return;
+    }
     try {
-      const r = await applyPreset(confirmTarget.presetId, confirmTarget.toolId);
+      const r = await applyPreset(confirmTarget.presetId, confirmTarget.toolId, previewRevision);
+      if (r.cleanupWarningDetails?.length) {
+        setCleanupWarnings((prev) => mergeCleanupWarnings(prev, r.cleanupWarningDetails ?? []));
+      }
+      if (r.failures.length > 0 || r.conflicts.length > 0) {
+        const recoveries = extractAllAntigravityMcpManualRecoveries([
+          ...r.failures,
+          ...r.conflicts,
+        ]);
+        if (recoveries.length > 0) {
+          addAntigravityMcpRecoveries(recoveries);
+        }
+        // 失败/回滚/冲突不得提示成功；保留确认弹窗可修正后重试。
+        toast.error(t("presets.applyResultIssues"), {
+          description: [...r.failures, ...r.conflicts].join("\n"),
+        });
+        await qc.invalidateQueries({ queryKey: ACTIVE_PRESETS_KEY });
+        if (confirmTarget.toolId === "antigravity") {
+          notifyAntigravityChanged();
+        }
+        return;
+      }
+      if (r.cleanupWarnings?.length) {
+        toast.warning(t("presets.cleanupWarnings"), {
+          description: r.cleanupWarnings.join("\n"),
+        });
+      }
+      const removedCount = r.removed?.length ?? 0;
       toast.success(
-        t("presets.applyResult", {
-          n: r.successCount,
-          d: r.disabled.length,
-          s: r.stashed.length,
-        })
+        removedCount > 0
+          ? t("presets.applyResultWithRemoved", {
+              n: r.successCount,
+              d: r.disabled.length,
+              r: removedCount,
+              s: r.stashed.length,
+            })
+          : t("presets.applyResult", {
+              n: r.successCount,
+              d: r.disabled.length,
+              s: r.stashed.length,
+            })
       );
       await qc.invalidateQueries({ queryKey: ACTIVE_PRESETS_KEY });
+      if (confirmTarget.toolId === "antigravity") {
+        notifyAntigravityChanged();
+      }
       // 托盘同步（Task 16）：同上，开（应用）成功后重建托盘选中态
       invoke("refresh_tray", { presetsLabel: t("tray.presetsLabel") }).catch(() => {});
       setConfirmTarget(null);
     } catch (e) {
+      const raw = typeof e === "string" ? e : String(e);
+      if (hasErrorCode(raw, "ANTIGRAVITY_PREVIEW_STALE")) setConfirmTarget(null);
+      const recoveries = extractAllAntigravityMcpManualRecoveries(e);
+      if (recoveries.length > 0) {
+        addAntigravityMcpRecoveries(recoveries);
+      }
+      if (confirmTarget.toolId === "antigravity") {
+        notifyAntigravityChanged();
+      }
       toast.error(t("presets.applyFailed", { error: formatInvokeError(e, t) }));
     }
   };
@@ -189,6 +419,20 @@ export function PresetList({
         </Button>
       </div>
 
+      <AntigravityCleanupWarningsBanner
+        warnings={cleanupWarnings}
+        onDismiss={() => {
+          const keys = cleanupWarnings.map(cleanupWarningKey);
+          setCleanupWarnings([]);
+          void dismissAntigravityCleanupWarnings(keys).catch(() => {});
+        }}
+      />
+      <AntigravityManualRecoveryBanner
+        recoveries={manualRecoveries}
+        busy={recoveryBusy}
+        onConfirmChecked={(reviewed) => void confirmManualRecoveryChecked(reviewed)}
+      />
+
       {presets.length === 0 ? (
         <p className="text-muted-foreground py-2 text-xs">{t("presets.empty")}</p>
       ) : (
@@ -206,6 +450,7 @@ export function PresetList({
                   enabledTools={enabledTools}
                   activePresets={activePresets}
                   onSwitch={onSwitch}
+                  isSwitchBlocked={(toolId) => isAntigravityMcpSwitchBlocked(preset, toolId)}
                   onRequestDelete={setDeleteTarget}
                   onEdit={openEdit}
                   onPreview={setPreviewTarget}
@@ -232,6 +477,7 @@ export function PresetList({
                       enabledTools={enabledTools}
                       activePresets={activePresets}
                       onSwitch={onSwitch}
+                      isSwitchBlocked={(toolId) => isAntigravityMcpSwitchBlocked(preset, toolId)}
                       onRequestDelete={setDeleteTarget}
                       onEdit={openEdit}
                       onPreview={setPreviewTarget}
@@ -260,6 +506,95 @@ export function PresetList({
               {t("common.cancel")}
             </Button>
             <Button size="sm" variant="destructive" onClick={confirmDelete}>
+              {t("common.confirm")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Antigravity 恢复默认确认：展示当前作用域与影响宿主，取消零写入 */}
+      <Dialog
+        open={restoreTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !restoreBusy) setRestoreTarget(null);
+        }}
+      >
+        <DialogContent aria-describedby={undefined} className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-sm">{t("presets.restoreConfirmTitle")}</DialogTitle>
+          </DialogHeader>
+          {restoreTarget && (
+            <div className="space-y-1 text-xs">
+              <p className="font-medium">{restoreTarget.toolName}</p>
+              <p className="text-muted-foreground">
+                {t("presets.restorePreviewSummary", {
+                  n: (restoreTarget.preview?.items ?? []).length,
+                })}
+              </p>
+              {(restoreTarget.preview?.items ?? []).map((item) => (
+                <div key={item.extensionId} className="flex justify-between gap-2">
+                  <span className="truncate">{item.extensionId}</span>
+                  <span className="text-muted-foreground shrink-0">
+                    {t(`presets.restoreAction.${item.action}`)}:{" "}
+                    {item.currentScope
+                      ? item.currentScope === "shared"
+                        ? t("resources.antigravity.sharedScope")
+                        : t("resources.antigravity.cliOnlyScope")
+                      : t("resources.antigravity.unscoped")}
+                    {item.action !== "keep" && item.targetScope
+                      ? ` → ${
+                          item.targetScope === "shared"
+                            ? t("resources.antigravity.sharedScope")
+                            : t("resources.antigravity.cliOnlyScope")
+                        }`
+                      : ""}
+                  </span>
+                </div>
+              ))}
+              {restoreTarget.preview?.mcpAction && (
+                <div className="flex justify-between gap-2">
+                  <span>MCP</span>
+                  <span className="text-muted-foreground">
+                    {t(`presets.restoreMcpAction.${restoreTarget.preview.mcpAction}`)}
+                  </span>
+                </div>
+              )}
+              {(restoreTarget.preview?.conflicts ?? []).map((c, i) => (
+                <p key={i} className="text-destructive text-[11px]">
+                  {c}
+                </p>
+              ))}
+              <p className="text-muted-foreground">{t("presets.restoreScopeHint")}</p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={restoreBusy}
+              onClick={() => setRestoreTarget(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                restoreBusy ||
+                (restoreTarget !== null && (restoreTarget.preview?.conflicts?.length ?? 0) > 0)
+              }
+              onClick={async () => {
+                if (!restoreTarget) return;
+                setRestoreBusy(true);
+                try {
+                  const toolId = restoreTarget.toolId;
+                  const previewRevision = restoreTarget.preview?.previewRevision;
+                  setRestoreTarget(null);
+                  await doRestore(toolId, previewRevision);
+                } finally {
+                  setRestoreBusy(false);
+                }
+              }}
+            >
               {t("common.confirm")}
             </Button>
           </DialogFooter>
@@ -303,6 +638,7 @@ function PresetCard({
   enabledTools,
   activePresets,
   onSwitch,
+  isSwitchBlocked,
   onRequestDelete,
   onEdit,
   onPreview,
@@ -311,6 +647,7 @@ function PresetCard({
   enabledTools: EnabledTool[];
   activePresets: ActivePreset[];
   onSwitch: (presetId: string, toolId: string, next: boolean) => void;
+  isSwitchBlocked?: (toolId: string) => boolean;
   onRequestDelete: (preset: PresetRecord) => void;
   onEdit: (preset: PresetRecord) => void;
   onPreview: (preset: PresetRecord) => void;
@@ -319,12 +656,18 @@ function PresetCard({
 
   // 资源能力门（照抄 ResourceByKindView 的 kindSupported 判定，评审裁决不抽公共模块）：
   // 工具 × 资源类型是否支持启停（后端 EnabledTool 标志下发）
-  const kindSupported = (tool: EnabledTool, kind: string): boolean =>
-    kind === "skill"
+  const kindSupported = (tool: EnabledTool, kind: string): boolean => {
+    if (tool.id === "antigravity") {
+      if (kind === "skill") return tool.antigravitySkillWrite === true;
+      if (kind === "mcp") return tool.antigravityMcpSupported === true;
+      return false;
+    }
+    return kind === "skill"
       ? tool.skillToggleSupported
       : kind === "mcp"
         ? tool.mcpSupported
         : tool.pluginSupported;
+  };
 
   // 开关目标工具（spec §7.1）：私有预设 = 绑定工具一枚（绑定工具未启用 → 不渲染开关）；
   // 通用预设 = 每个已启用工具一枚
@@ -398,14 +741,16 @@ function PresetCard({
           {switchTools.map((tool) => {
             const checked = activePresets.find((a) => a.toolId === tool.id)?.presetId === preset.id;
             const gated = preset.items.some((item) => !kindSupported(tool, item.kind));
-            // disabled 仅作用于「未激活 + 门控」组合；已激活开关恒可关（关 = 恢复默认，安全动作）
-            const disabled = gated && !checked;
+            const recoveryBlocked = isSwitchBlocked?.(tool.id) ?? false;
+            // disabled 仅作用于「未激活 + 门控」或「人工恢复阻断」组合；已激活开关恒可关（除人工恢复阻断外）
+            const disabled = (gated && !checked) || recoveryBlocked;
+            const title = recoveryBlocked
+              ? `${tool.label}: ${t("resources.antigravity.manualRecoveryBlockedHint")}`
+              : gated && !checked
+                ? `${tool.label}: ${t("resources.kindNotSupported")}`
+                : undefined;
             return (
-              <span
-                key={tool.id}
-                className="flex items-center gap-1 text-xs"
-                title={disabled ? `${tool.label}: ${t("resources.kindNotSupported")}` : undefined}
-              >
+              <span key={tool.id} className="flex items-center gap-1 text-xs" title={title}>
                 <ToolIcon toolId={tool.id} size={12} />
                 <span className="text-muted-foreground">{tool.label}</span>
                 <Switch

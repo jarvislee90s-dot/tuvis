@@ -20,6 +20,7 @@ fn bundle_matches_agent(bundle_lower: &str, agent_type: &str) -> bool {
         "workbuddy" => bundle_lower.ends_with("workbuddy.app"),
         // ZCode（Electron APP，bundle dev.zcode.app）：pid 失效兜底的枚举匹配
         "zcode" => bundle_lower.ends_with("zcode.app"),
+        "antigravity" => bundle_lower.ends_with("antigravity.app"),
         // 其他工具暂无 APP 形态；新增 APP 类工具时在此补一行
         _ => false,
     }
@@ -111,6 +112,22 @@ mod tests {
         assert!(!bundle_matches_agent(
             "/applications/workbuddy.app",
             "zcode"
+        ));
+    }
+
+    #[test]
+    fn bundle_matches_agent_antigravity_rules() {
+        assert!(bundle_matches_agent(
+            "/applications/antigravity.app",
+            "antigravity"
+        ));
+        assert!(!bundle_matches_agent(
+            "/applications/antigravity.app",
+            "codex"
+        ));
+        assert!(!bundle_matches_agent(
+            "/applications/zcode.app",
+            "antigravity"
         ));
     }
 

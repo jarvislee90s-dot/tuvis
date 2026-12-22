@@ -744,6 +744,7 @@ mod tests {
             cache_hit_rate: 0.5,
             user_est: None,
             requests: 1,
+            ..Default::default()
         };
         let attribution = Attribution {
             billing_profile_id: Some("p".to_string()),
@@ -820,6 +821,8 @@ mod tests {
         );
 
         let row = DistributionRow {
+            model_ids: Vec::new(),
+            display_model_name: None,
             key: "k".to_string(),
             label: "L".to_string(),
             source_ids: vec![UsageSourceId::WorkBuddy, UsageSourceId::ZCode],

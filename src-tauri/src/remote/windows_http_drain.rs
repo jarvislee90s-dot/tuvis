@@ -426,6 +426,12 @@ impl HttpServeControl {
         Arc::clone(&self.tracker)
     }
 
+    /// 与 request_shutdown 互斥。回调仅做短时本地接收，禁止等待 I/O 或重新获取 setup。
+    pub(super) fn while_running<T>(&self, accept: impl FnOnce() -> T) -> Option<T> {
+        let _setup = self.setup.lock().ok()?;
+        (!self.shutdown_requested()).then(accept)
+    }
+
     pub(super) fn request_shutdown(&self) {
         // 与 setup 的检查、spawn、登记共用同一短锁，关闭后不会再登记新装配。
         let _setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
@@ -1041,4 +1047,16 @@ impl HttpDrain {
         let state = work.state.lock().await;
         state.last_error.clone()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn agy_p4_t14_shutdown_guard() {
+    let control = HttpServeControl::new(1, ListenerTracker::new());
+    assert_eq!(control.while_running(|| {
+        assert!(control.setup.try_lock().is_err());
+        42
+    }), Some(42));
+    control.request_shutdown();
+    assert_eq!(control.while_running(|| unreachable!()), None::<()>);
 }

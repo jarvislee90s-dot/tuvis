@@ -31,10 +31,12 @@ pub use dao::base_snapshot::{
 };
 pub use dao::board_hidden::{board_hidden_hide, board_hidden_ids, board_hidden_unhide};
 pub use dao::extension::{
-    delete_assignments_for, delete_extension, disable_subagent_assignment, ensure_extension,
-    insert_extension, list_all_assignments, list_assignments, list_extensions,
-    list_registered_native_names, migrate_backslash_skill_ids, upsert_assignment,
-    upsert_assignment_with_subagent,
+    delete_assignments_for, delete_assignments_for_on, delete_extension, delete_extension_on,
+    disable_subagent_assignment, ensure_extension, ensure_extension_on, insert_extension,
+    insert_extension_on, list_all_assignments, list_all_assignments_on, list_assignments,
+    list_extensions, list_extensions_on, list_registered_native_names, migrate_backslash_skill_ids,
+    upsert_assignment, upsert_assignment_on, upsert_assignment_with_subagent,
+    upsert_assignment_with_subagent_on,
 };
 pub use dao::preset::{
     create_preset, create_preset_with_meta, delete_preset, get_preset, get_preset_items,
@@ -48,7 +50,8 @@ pub use dao::session::{cleanup_stale_sessions, find_status, update_session_statu
 pub use dao::settings::{get_setting, set_setting};
 pub use dao::stash::{mark_stash_restored, record_stash, unrestored_stash};
 pub use dao::tool_resident::{
-    delete_tool_residents_for, is_tool_resident, list_tool_residents, set_tool_resident,
+    delete_tool_residents_for, delete_tool_residents_for_on, is_tool_resident, is_tool_resident_on,
+    list_tool_residents, set_tool_resident, set_tool_resident_on,
 };
 pub use dao::unread::UnreadSessionRecord;
 pub use dao::unread::{

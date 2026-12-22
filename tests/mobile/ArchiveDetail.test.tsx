@@ -378,6 +378,99 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(calls[1]).not.toHaveProperty("restoreAttemptId");
   });
 
+  it.each(["app", "cli"] as const)("Antigravity %s 缺少真实归档版本时不调用会话接口", (form) => {
+    for (const hiddenAlive of [true, false]) {
+      const view = render(
+        <ArchiveDetail
+          session={{ ...card, agentType: "antigravity", form, hiddenAlive }}
+          hostId={HOST_ID}
+          onBack={() => {}}
+        />
+      );
+      expect(screen.queryByText("旧消息")).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(document.querySelector('input[type="file"]')).toBeNull();
+      expect(screen.queryByText(/打开官方实例|打开此对话/)).toBeNull();
+      for (const id of ["session-open", "unhide-session", "archive-remove"])
+        expect(screen.queryByTestId(id)).toBeNull();
+      view.unmount();
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["app", "cli"] as const)(
+    "Antigravity %s 只读历史按版本拉取，翻页后失效清正文",
+    async (form) => {
+      const session = {
+        ...card,
+        agentType: "antigravity",
+        form,
+        sessionId: "agy:" + form + ":100:a",
+        archiveVersion: "v1",
+      };
+      const meta = {
+        sessionId: session.sessionId,
+        form,
+        archiveVersion: "v1",
+        reason: "recorded",
+        capabilities: { read: true, send: true, upload: true, queue: true },
+        control: { binding: "stale", send: true },
+        officialUrl: "https://antigravity.google.com/r/A_b-12",
+      };
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            hostId: HOST_ID,
+            antigravity: meta,
+            truncated: true,
+            messages: [
+              {
+                seq: 1,
+                role: "assistant",
+                kind: "assistant",
+                content: "[记录](https://example.org)",
+                ts: 1000,
+              },
+            ],
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            hostId: HOST_ID,
+            antigravity: { ...meta, archiveVersion: "v2" },
+            messages: DEFAULT_PAGE.messages,
+          })
+        );
+      vi.stubGlobal("fetch", read);
+      render(<ArchiveDetail session={session} hostId={HOST_ID} onBack={() => {}} />);
+      await screen.findByText("[记录](https://example.org)");
+      const query = new URL(read.mock.calls[0][0], "https://localhost").searchParams;
+      expect(Object.fromEntries(query)).toMatchObject({
+        agent_type: "antigravity",
+        session_id: session.sessionId,
+        form,
+        history: "1",
+        expected_host_id: HOST_ID,
+        archive_version: "v1",
+        project_path: card.projectPath,
+        last_seen_at: card.lastSeenAt,
+      });
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(document.querySelector('input[type="file"]')).toBeNull();
+      expect(screen.queryByText(/打开官方实例|打开此对话/)).toBeNull();
+      expect(read).toHaveBeenCalledTimes(1);
+      for (const id of ["session-open", "unhide-session", "archive-remove"])
+        expect(screen.queryByTestId(id)).toBeNull();
+      fireEvent.click(screen.getByTestId("load-more"));
+      await screen.findByText(/身份已失效/);
+      expect(read.mock.calls[1][0]).toContain("limit=400");
+      expect(screen.queryByText("[记录](https://example.org)")).toBeNull();
+      expect(screen.queryByText("旧消息")).toBeNull();
+    }
+  );
+
   it.each(["app", null] as const)("归档形态 %s 仅查看，不提供恢复入口", async (form) => {
     installFetch({});
     render(<ArchiveDetail session={{ ...card, form }} hostId={HOST_ID} onBack={() => {}} />);

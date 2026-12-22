@@ -141,7 +141,7 @@ export async function usageGroupedCosts(
 
 /**
  * 费用时序投影（只读账本；按展示桶的双币定点金额与覆盖）。
- * `view` 只允许 billingProfile / model / total；fallbackRate 是设置项备用汇率，不是显示币种。
+ * `view` 只允许 billingProfile / model / tool / total；fallbackRate 是设置项备用汇率，不是显示币种。
  */
 export async function usageCostTrend(
   range: UsageRange,

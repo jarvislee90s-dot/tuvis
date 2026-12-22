@@ -1,3 +1,4 @@
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
 // 通知历史铃铛 — 未读角标 + 历史面板（点击条目跳转对应会话）
 import { useEffect, useRef, useState } from "react";
 import { Bell } from "lucide-react";
@@ -193,7 +194,8 @@ export function NotificationBell() {
                     </span>
                   )}
                   <span className="min-w-0 flex-1 truncate text-[11px]">
-                    {e.projectName} · {t(`sessions.statusLabels.${e.status}`, e.status)} —{" "}
+                    {e.projectName} ·{" "}
+                    {t(antigravityStatusKey(e) ?? `sessions.statusLabels.${e.status}`, e.status)} —{" "}
                     {e.lastMessage || t("sessions.noMessage")}
                   </span>
                   <span className="text-muted-foreground shrink-0 text-[10px]">

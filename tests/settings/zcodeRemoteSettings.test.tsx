@@ -183,13 +183,13 @@ afterEach(() => {
 });
 
 describe("ZcodeRemoteSettingsCard 默认收起（A5 zcode_card_starts_collapsed）", () => {
-  it("zcode_card_starts_collapsed：只有 ZCode 头部；点击／键盘展开；草稿与已存值分开；折叠不删配置", async () => {
+  it("zcode_card_starts_collapsed：ZCode 默认只显示头部；点击／键盘展开；草稿与已存值分开；折叠不删配置", async () => {
     mockBackend(saved);
     render(<ToolRemoteSettingsSection />);
 
-    // ① 本组件只渲染 ZCode 一张卡；Codex APP 卡由外层 ToolConfigCard 装配，不在本组件内
+    // ① 本组件渲染 ZCode 与 Antigravity 两张卡；Codex APP 卡由外层 ToolConfigCard 装配，不在本组件内
     await waitFor(() => expect(getCalls()).toHaveLength(1));
-    expect(document.querySelectorAll("[data-tool-card]")).toHaveLength(1);
+    expect(document.querySelectorAll("[data-tool-card]")).toHaveLength(2);
     expect(document.querySelector('[data-tool-card="zcode"]')).toBeTruthy();
     expect(screen.queryByText("Claude")).toBeNull();
     expect(screen.queryByText("Codex")).toBeNull();
@@ -401,11 +401,11 @@ describe("ZcodeRemoteSettingsCard 教程与外跳（A5 §4.2）", () => {
     expect(openUrlMock.mock.calls[0][0]).not.toBe(DRAFT_URL);
   });
 
-  it("装配段只挂 ZCode 一张卡（不预建多工具框架；分组锚与顺序由 remoteSection 的顺序锁守）", async () => {
+  it("装配段挂 ZCode 与 Antigravity 两张卡（不预建多工具框架；分组锚与顺序由 remoteSection 的顺序锁守）", async () => {
     mockBackend(saved);
     render(<ToolRemoteSettingsSection />);
     await waitFor(() => expect(getCalls()).toHaveLength(1));
-    expect(document.querySelectorAll("[data-tool-card]")).toHaveLength(1);
+    expect(document.querySelectorAll("[data-tool-card]")).toHaveLength(2);
     // 挂载/展开从不自动外跳、自动扫描登录态或注册设备
     expect(openUrlMock).not.toHaveBeenCalled();
     expect(screen.queryByText("Claude")).toBeNull();

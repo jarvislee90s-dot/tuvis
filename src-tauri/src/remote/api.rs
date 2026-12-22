@@ -19,6 +19,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;
 
+#[path = "antigravity.rs"]
+pub(super) mod antigravity;
+
+#[path = "antigravity_create.rs"]
+pub mod antigravity_create;
+
 #[path = "claude_stop.rs"]
 pub(super) mod claude_stop;
 
@@ -882,6 +888,9 @@ fn windows_observed_card(
         turn_termination: Default::default(),
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
     })
 }
 
@@ -1346,6 +1355,23 @@ pub async fn pair_pin(
     headers: axum::http::HeaderMap,
     Json(req): Json<PairPinBody>,
 ) -> Response {
+    // 配对提交全程归原请求持有。多线程执行器可交接其它任务，单线程直接在本次轮询完成。
+    let pair = move || pair_pin_blocking(st, addr, headers, req);
+    if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)
+    }) {
+        tokio::task::block_in_place(pair)
+    } else {
+        pair()
+    }
+}
+
+fn pair_pin_blocking(
+    st: Arc<RemoteState>,
+    addr: std::net::SocketAddr,
+    headers: axum::http::HeaderMap,
+    req: PairPinBody,
+) -> Response {
     use crate::remote::pin::RateDecision;
     // Host 取值**一次**：既供分桶键推导，也供下方 via 装饰标注消费
     // （评审 A-M2：原先函数内算了两遍，第二处遮蔽第一处）
@@ -1474,11 +1500,10 @@ pub async fn pair_pin(
         .unwrap_or("")
         .to_string();
     let paired_at = chrono::Utc::now().timestamp_millis();
-    super::events::audit("pair_pin_ok", &format!("via={via} bucket={key}"));
     // origin 只入设备指纹（ua|origin 的 upsert 去重键）与花名册展示：它是
     // `gate::display_origin` 的产物（真实来源地址，绝不含内部哨兵），不得用于任何安全
     // 判定（鉴权只认 cookie 设备 id，§G1）
-    persist_and_cookie(
+    let response = persist_and_cookie(
         &st,
         &name,
         &ua,
@@ -1486,13 +1511,16 @@ pub async fn pair_pin(
         &origin_fingerprint,
         via,
         paired_at,
-    )
+    );
+    if response.status().is_success() {
+        super::events::audit("pair_pin_ok", &format!("via={via} bucket={key}"));
+    }
+    response
 }
 
 /// 配对通过的公共落库 + 下发 cookie（M5 A3 起为 /pair/pin 专用；via 为配对时刻的分类结果）。
 /// cookie 下发生效 id（M5 A1 upsert 语义：命中旧行时必须下发旧行 id——若下发新生成 id，
-/// 该 cookie 指向不存在的行，重连浏览器永久 403）；持久化失败不阻断配对（下次 gate 校验
-/// 会失败）——回退本函数生成的 id。
+/// 该 cookie 指向不存在的行，重连浏览器永久 403）；只有持久化并核对有效设备行后才下发身份。
 /// 两个来源形参**必须分开**（评审 B 追加项）：`origin_display` 进 `origin_ip` 展示列
 /// （`gate::display_origin` 的产物，可证时是权威头里的真实公网客户端 IP），
 /// `origin_fingerprint` 是**归一化来源**（原始 TCP 对端 IP，稳定、不可伪造）只作指纹输入。
@@ -1508,7 +1536,7 @@ fn persist_and_cookie(
     now: i64,
 ) -> Response {
     // 新行 id 在本函数内生成（原在 pair_pin 内生成后透传——同一时刻、同一用途，
-    // 只用于 dao 新建路径与 persist 失败时的 cookie 回落；入参因此保持 7 个以内）
+    // 只用于 dao 新建路径；入参因此保持 7 个以内）
     let device_id = super::random_hex_16();
     let dev = crate::remote::pairing::NewDevice {
         id: device_id.to_string(),
@@ -1524,7 +1552,7 @@ fn persist_and_cookie(
     // ③ 同一存储临界区 persist + 读回真实行；④ 按读回提交。探测→persist 之间的
     // 并发（指纹行被吊销/他人新建）由 persist 权威裁决：effective ≠ 目标票 id 时，
     // 本票保守 Unknown（不覆盖他人事实）并对实际 id 补一轮「票→读→提交」。
-    // persist 失败/读失败 → 保守 Unknown（持久化失败不阻断配对，cookie 兜底既有）。
+    // persist 失败/读失败 → 保守 Unknown（不签发无法核实的 cookie）。
     let live = st.codex_control.question_skip_live();
     let fingerprint = crate::remote::pairing::fingerprint_for(ua, origin_fingerprint);
     // ① 探测实际目标（与 persist 同指纹判据）
@@ -1541,34 +1569,35 @@ fn persist_and_cookie(
         )
         .ok();
     // ③ persist + 读回（同一存储临界区；票已先行）
-    let (effective_id, revoked_read) = st
+    let persisted = st
         .store
         .with(|c| -> Result<(String, Option<i64>), String> {
             use rusqlite::OptionalExtension;
             // 显式传指纹输入（**不是** origin_ip）：两个职责在 DAO 入口处分离
-            let effective = crate::remote::pairing::persist_device_with_fingerprint(
+            let effective = crate::remote::pairing::persist_login(
                 c,
                 &dev,
                 origin_fingerprint,
-            )
-            .unwrap_or_else(|_| device_id.to_string());
-            // 三终端语言自适应（L2 / §6.4-3）：**配对完成即清零该设备的手动语言记录**——
-            // 重新配对 = 回到自动跟随。upsert 命中旧行时设备 id 不变（同一浏览器不吊销
-            // 直接重配复用同一身份），不清零旧记录会穿越重配幸存。只影响语言跟随，
-            // 配对身份/名额语义零改动（全局约束 12）；与 persist 同一 with 闭包
-            // （DeviceStore 锁不可重入，勿拆两段）
-            crate::remote::language::clear_manual_language(c, &effective);
+            )?;
             let revoked: Option<i64> = c
                 .query_row(
-                    "SELECT revoked FROM remote_devices WHERE id = ?1",
-                    [&effective],
+                    "SELECT revoked FROM remote_devices WHERE id=?1 AND last_seen_at=?2 AND fingerprint=?3",
+                    rusqlite::params![effective,now,fingerprint],
                     |r| r.get(0),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
             Ok((effective, revoked))
-        })
-        .unwrap_or_else(|_| (device_id.clone(), None));
+        });
+    let (effective_id,revoked_read)=match persisted {
+        Ok((id,Some(0)))=>(id,Some(0)),
+        _=>{
+            if let Some(update)=device_update {
+                let _=live.finish_gate_change(update,Err(crate::services::codex_question_skip::live::LiveRefusal::Unknown));
+            }
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     // ④ 提交：目标与实际身份一致 → 按读回提交；不一致（探测后并发改写）→ 本票
     // 保守 Unknown（不覆盖他人事实）并对实际 id 补一轮「票→读→提交」。
     let observed_for = |revoked: Option<i64>| {
@@ -1889,6 +1918,9 @@ pub async fn guarded_session_files(
         .unwrap_or("");
     if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
         return Err(StatusCode::CONFLICT);
+    }
+    if antigravity::targeted(&params) {
+        return antigravity::page(st, headers, params, true).await;
     }
     session_files(State(st), headers, Query(params)).await
 }
@@ -2331,6 +2363,12 @@ pub async fn read_file(
     // 逐窗（P3-4b）：「参数出现」即声明窗口身份——空白一律 400，不进入全局
     // `session_source` 猜 cwd。非空时走已核验逐窗分支（窗口失效/归属不符由该
     // 分支受控 404/409，不回退默认路径）。参数完全缺席保持旧行为。
+    if antigravity::target(&agent_type, &sid) {
+        if agent_type != "antigravity" || params.contains_key("instanceId") || params.contains_key("windowIdentity") {
+            return Err(StatusCode::CONFLICT);
+        }
+        return antigravity::preview(st, headers, roots, sid, expected_host_id, path).await;
+    }
     if let Some(raw_identity) = params.get("windowIdentity") {
         let identity = raw_identity.trim();
         if agent_type != "opencode" || identity.is_empty() {
@@ -2715,6 +2753,7 @@ pub(crate) fn read_session_messages_core(
 ///   不堵 tokio worker。
 pub async fn guarded_session_messages(
     State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
     let expected = params
@@ -2728,6 +2767,9 @@ pub async fn guarded_session_messages(
                 .unwrap_or("")
     {
         return Err(StatusCode::CONFLICT);
+    }
+    if antigravity::targeted(&params) {
+        return antigravity::page(st, headers, params, false).await;
     }
     session_messages(State(st), Query(params)).await
 }
@@ -2892,6 +2934,9 @@ async fn terminal_write_target(
     expected_host: &str,
     agent: &str,
 ) -> Result<crate::session::Session, Box<Response>> {
+    if antigravity::target(agent, sid) {
+        return Err(Box::new(antigravity::denied()));
+    }
     if let Some(response) = confirmed_host_guard(st, expected_host) {
         return Err(Box::new(response));
     }
@@ -3821,6 +3866,9 @@ pub async fn session_send(
     listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
     Json(mut req): Json<SessionSendReq>,
 ) -> Response {
+    if antigravity::target(req.agent_type.as_deref().unwrap_or_default(), &req.session_id) {
+        return antigravity::denied();
+    }
     // 直发/插队与后台 flush 共用「按原监听代登记」的退出凭据：停服先关门时
     // enter 返回 None，本条保持 pending，不得在停服后开始终端副作用。
     let dispatch_generation = super::server::listener_owner_of(listener_owner);
@@ -5230,6 +5278,9 @@ pub async fn session_send_info(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -5762,6 +5813,9 @@ pub async fn guarded_session_queue(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let expected = params
         .get("expected_host_id")
         .map(String::as_str)
@@ -5805,6 +5859,9 @@ pub async fn session_queue(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -5946,6 +6003,9 @@ pub async fn session_queue_jump(
     listener_owner: Option<axum::Extension<super::server::ListenerOwner>>,
     Json(req): Json<QueueItemReq>,
 ) -> Response {
+    if antigravity::target(&req.agent_type, &req.session_id) {
+        return antigravity::denied();
+    }
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
@@ -6209,6 +6269,9 @@ pub async fn session_queue_retract(
     headers: axum::http::HeaderMap,
     Json(req): Json<QueueItemReq>,
 ) -> Response {
+    if antigravity::target(&req.agent_type, &req.session_id) {
+        return antigravity::denied();
+    }
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
@@ -6368,7 +6431,8 @@ const NATIVE_UPLOAD_OBJECT_TTL_MS: i64 = 10 * 60 * 1000;
 /// H07 D1：容量上限在 handler 内以**限长读取**（`axum::body::to_bytes`）单点收口——
 /// 超限（含缺 Content-Length 的流式体）在读取过程中即拒绝，响应契约 JSON 413 体；
 /// 原始 Body 不经过默认提取器的容量限制，必须在此按路由选择上限。
-pub async fn session_attachment(
+pub(crate) async fn session_attachment(
+    axum::Extension(rt): axum::Extension<Arc<super::antigravity_control::runtime::Runtime>>,
     State(st): State<Arc<RemoteState>>,
     roots: Option<axum::Extension<crate::remote::files::ProtectedFileRoots>>,
     headers: axum::http::HeaderMap,
@@ -6376,6 +6440,13 @@ pub async fn session_attachment(
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Body,
 ) -> Response {
+    let raw = raw_query.as_deref().unwrap_or_default();
+    if super::antigravity_control::uploads::targeted(raw, &headers) {
+        return super::antigravity_control::uploads::handle(st, rt, roots, headers, raw, body).await;
+    }
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     // 保留重复键信息，防止授权路径或目标参数被最后一个值覆盖。
     let query_url = format!("http://localhost/?{}", raw_query.as_deref().unwrap_or(""));
     let Ok(query_url) = reqwest::Url::parse(&query_url) else {
@@ -6716,6 +6787,8 @@ pub async fn session_attachment(
             if !valid {
                 return Ok(None);
             }
+            #[cfg(test)]
+            rt.upload_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (path, exclude_warning) =
                 match crate::remote::attachments::write_attachment_with_exclude_warning(
                     &write_cwd,
@@ -9191,6 +9264,9 @@ pub async fn session_approve_options(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -10853,6 +10929,8 @@ pub struct ArchivedSessionDto {
     pub title: Option<String>,
     pub last_status: String,
     pub last_seen_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_version: Option<String>,
     /// 软归档活会话标记（体验批二）：true = 看板隐藏中的活会话（APP 形态），
     /// 详情页动作是「移回看板」而非「在桌面端打开」
     pub hidden_alive: bool,
@@ -10886,8 +10964,12 @@ pub async fn sessions_archived(
                 )
             })
             .collect();
+        // 清空全部覆盖整个归档表。活卡和窗口外记录虽不在列表，仍受只读保护。
+        let mut rows = (st2.archive_source)();
+        let can_clear_all = !rows.iter().any(|row| row.agent_type == "antigravity");
+        antigravity::retain_archived(&st2, &mut rows, &live.sessions);
         let mut items: Vec<(chrono::DateTime<chrono::Utc>, ArchivedSessionDto)> =
-            (st2.archive_source)()
+            rows
                 .into_iter()
                 .filter_map(|row| {
                     if live_ids.contains(&(
@@ -10906,6 +10988,7 @@ pub async fn sessions_archived(
                     Some((
                         seen,
                         ArchivedSessionDto {
+                            archive_version: (row.agent_type == "antigravity").then_some(row.updated_at),
                             form: row.form,
                             session_id: row.session_id,
                             instance_id: row.dsh_instance_id,
@@ -10926,7 +11009,7 @@ pub async fn sessions_archived(
         let hidden: std::collections::HashSet<String> =
             (st2.board_hidden_ids)().into_iter().collect();
         for s in &live.sessions {
-            if !hidden.contains(&s.id) {
+            if s.agent_type == crate::session::AgentType::Antigravity || !hidden.contains(&s.id) {
                 continue;
             }
             let seen = chrono::DateTime::parse_from_rfc3339(&s.last_activity_at)
@@ -10944,6 +11027,7 @@ pub async fn sessions_archived(
                     title: s.title.clone(),
                     last_status: format!("{:?}", s.status).to_lowercase(),
                     last_seen_at: s.last_activity_at.clone(),
+                    archive_version: None,
                     hidden_alive: true,
                 },
             ));
@@ -10966,13 +11050,19 @@ pub async fn sessions_archived(
         (
             items.into_iter().map(|(_, dto)| dto).collect::<Vec<_>>(),
             best.into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            can_clear_all,
         )
     })
     .await;
     match resp {
-        Ok((archived, projects)) => json_no_store(
+        Ok((archived, projects, can_clear_all)) => json_no_store(
             StatusCode::OK,
-            serde_json::json!({ "archived": archived, "projects": projects,"hostId":host_id_from_payload(&(st.host_source)()) }),
+            serde_json::json!({
+                "archived": archived,
+                "projects": projects,
+                "canClearAll": can_clear_all,
+                "hostId": host_id_from_payload(&(st.host_source)()),
+            }),
         ),
         Err(e) => {
             log::error!("sessions-archived 任务异常: {e}");
@@ -11029,6 +11119,9 @@ pub async fn sessions_archived_delete(
                 }),
             );
         }
+    }
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
     }
     let expected_host_id = params
         .get("expectedHostId")
@@ -11097,6 +11190,9 @@ pub async fn sessions_archived_delete(
         return bad_request();
     }
     let target = if all && tools[0] == "all" {
+        if (st.archive_source)().iter().any(|row| row.agent_type == "antigravity") {
+            return antigravity::denied();
+        }
         None
     } else {
         Some(crate::database::ArchiveDeleteTarget {
@@ -11145,6 +11241,9 @@ pub async fn session_close(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionActionReq>,
 ) -> Response {
+    if antigravity::target(&req.agent_type, &req.session_id) {
+        return antigravity::denied();
+    }
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() {
         return bad_request();
@@ -11275,6 +11374,9 @@ async fn set_session_hidden(
     req: SessionActionReq,
     hide: bool,
 ) -> Response {
+    if antigravity::target(&req.agent_type, &req.session_id) {
+        return antigravity::denied();
+    }
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() {
         return bad_request();
@@ -11908,6 +12010,9 @@ pub async fn session_question_submit_batch(
     headers: axum::http::HeaderMap,
     Json(write): Json<TerminalWrite<crate::inject::question::BatchSubmitRequest>>,
 ) -> Response {
+    if antigravity::target(&write.agent_type, &write.payload.session_id) {
+        return antigravity::denied();
+    }
     let req = write.payload;
     // 目标工具在原有扫描中复核，避免额外缓存读取改变强制扫描的时序。
     if let Some(response) = confirmed_host_guard(&st, &write.expected_host_id) {
@@ -12359,6 +12464,9 @@ pub async fn session_question(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -12899,6 +13007,9 @@ pub async fn session_question_answer(
     headers: axum::http::HeaderMap,
     Json(write): Json<TerminalWrite<SessionQuestionAnswerReq>>,
 ) -> Response {
+    if antigravity::target(&write.agent_type, &write.payload.session_id) {
+        return antigravity::denied();
+    }
     let req = write.payload;
     // 目标工具在原有扫描中复核，避免额外缓存读取改变强制扫描的时序。
     if let Some(response) = confirmed_host_guard(&st, &write.expected_host_id) {
@@ -16065,6 +16176,9 @@ pub async fn session_open(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionOpenReq>,
 ) -> Response {
+    if antigravity::target(req.agent_type.as_deref().unwrap_or_default(), &req.session_id) {
+        return antigravity::denied();
+    }
     // ① 参数校验（trim 判空——与 session-send 同口径）
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() {
@@ -16228,6 +16342,9 @@ pub async fn session_open(
                         turn_termination: Default::default(),
                         dsh_instance_id: None,
                         dsh_subagent: None,
+                        pending_object_id: None,
+                        status_uncertain: None,
+                        status_reason: None,
                     }
                 }
             };
@@ -16928,6 +17045,9 @@ pub async fn session_mode(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -18598,6 +18718,9 @@ pub async fn session_mode_menu_read(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if antigravity::targeted(&params) {
+        return antigravity::denied();
+    }
     let Some(sid) = params
         .get("session_id")
         .map(|s| s.trim().to_string())
@@ -18710,6 +18833,9 @@ pub async fn session_mode_switch(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionModeReq>,
 ) -> Response {
+    if antigravity::target(req.agent_type.as_ref().and_then(|s| s.as_deref()).unwrap_or_default(), &req.session_id) {
+        return antigravity::denied();
+    }
     let sid = req.session_id.trim().to_string();
     let target = req.target.trim().to_string();
     // 裁7：退役档在此**不可解析**（MamMode::parse 无对应 wire 词）→ 400
@@ -21113,6 +21239,9 @@ pub struct SessionCreateReq {
     pub expected_host_id: String,
     #[serde(default)]
     pub request_id: String,
+    // D21 的 agy 只接受固定的新建字段。已有会话身份、命令参数等一律拒绝。
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 /// R08 持久原请求账本：数字 taskId 仅是进程内游标，requestId + 原请求指纹才是身份。
@@ -21560,7 +21689,7 @@ pub(crate) fn bad_request_reason_detail(reason: &str, detail: &str) -> Response 
 
 /// 工具门第二道：enabledTools 同源判定（host_source 载荷的 enabledTools 数组——
 /// P8d 数据源，与 /host 端点/移动端 chips 同一份）
-fn tool_enabled(st: &Arc<RemoteState>, tool: &str) -> bool {
+pub(super) fn tool_enabled(st: &RemoteState, tool: &str) -> bool {
     (st.host_source)()
         .get("enabledTools")
         .and_then(|v| v.as_array())
@@ -21615,11 +21744,25 @@ fn revalidate_canonical_dir(dir: &str) -> Result<String, crate::inject::create_p
 /// - 黄字信号：响应附 hasActiveSession（同项目同工具已有活跃会话——**不拦截**）；
 /// - 200 {taskId, hasActiveSession}：任务占单飞后立即返回；管线在 detached
 ///   spawn_blocking 中逐段推进 phase（不依赖手机持续在线——spec §4.5）。
+pub async fn legacy_session_create(
+    state: State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    req: Json<SessionCreateReq>,
+) -> Response {
+    if antigravity::target(&req.tool, "") {
+        return antigravity::denied();
+    }
+    session_create(state, headers, req).await
+}
+
 pub async fn session_create(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionCreateReq>,
 ) -> Response {
+    if antigravity::target(&req.tool, "") && !req.extra.is_empty() {
+        return antigravity::denied();
+    }
     // ① 设备身份（防御 403 + 花名；管线全程持有——不依赖手机持续在线）
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
@@ -21704,28 +21847,45 @@ pub async fn session_create(
     // CLI_OVERRIDE_INVALID 必须原样回传（否则会被 tool_unavailable 抢先吃掉、
     // 用户看不到「手选路径无效」）；resolver 未命中 = tool_unavailable（执行器
     // 不再按裸名二次搜索）。不做任何手机侧路径输入。
-    let launch_entry = match (hub.program_resolver)(&tool) {
-        Ok(program) => {
-            // `program_resolver` 刚给出的冻结结论即唯一权威：生产不再调用
-            // `tool_probe` 二次解析同一 resolver 去否决它。仅测试夹具
-            //（`enforce_tool_probe_after_resolve`）保留既有 third-gate 语义。
-            if hub.enforce_tool_probe_after_resolve && !(hub.tool_probe)(&tool) {
+    let mut agy_program = None;
+    let launch_entry = if tool == "antigravity" {
+        if text.contains('\0') || text.chars().count() > MAX_SEND_CHARS {
+            return bad_request();
+        }
+        // 不复用四家 CLI 的 PATH/脚本解析。只认官方安装目录与发布者。
+        match crate::services::antigravity_quota::trusted_create_program().await {
+            Ok(program) => {
+                let path = program.path.to_string_lossy().into_owned();
+                agy_program = Some(program);
+                path
+            }
+            Err("unsupported") => return bad_request_reason("agy_version"),
+            Err(_) => return bad_request_reason("agy_unavailable"),
+        }
+    } else {
+        match (hub.program_resolver)(&tool) {
+            Ok(program) => {
+                // `program_resolver` 刚给出的冻结结论即唯一权威：生产不再调用
+                // `tool_probe` 二次解析同一 resolver 去否决它。仅测试夹具
+                //（`enforce_tool_probe_after_resolve`）保留既有 third-gate 语义。
+                if hub.enforce_tool_probe_after_resolve && !(hub.tool_probe)(&tool) {
+                    return bad_request_reason("tool_unavailable");
+                }
+                program.launch_entry.to_string_lossy().into_owned()
+            }
+            Err(error) if error.code == crate::linker::program_locator::CLI_OVERRIDE_INVALID => {
+                // 错误脱敏：手机端只收结构化机器码 + 通用提示，不回传 error.message
+                // （其中含本机绝对路径）；细节仅进服务端日志。
+                log::warn!("session-create 程序指认非法（{}）: {}", tool, error.message);
+                return bad_request_reason_detail(
+                    "cli_override_invalid",
+                    "CLI_OVERRIDE_INVALID: 主机上为本次工具配置的程序路径无效，请在桌面设置中重新选择",
+                );
+            }
+            Err(error) => {
+                log::warn!("session-create 程序定位失败（{}）: {}", tool, error.message);
                 return bad_request_reason("tool_unavailable");
             }
-            program.launch_entry.to_string_lossy().into_owned()
-        }
-        Err(error) if error.code == crate::linker::program_locator::CLI_OVERRIDE_INVALID => {
-            // 错误脱敏：手机端只收结构化机器码 + 通用提示，不回传 error.message
-            // （其中含本机绝对路径）；细节仅进服务端日志。
-            log::warn!("session-create 程序指认非法（{}）: {}", tool, error.message);
-            return bad_request_reason_detail(
-                "cli_override_invalid",
-                "CLI_OVERRIDE_INVALID: 主机上为本次工具配置的程序路径无效，请在桌面设置中重新选择",
-            );
-        }
-        Err(error) => {
-            log::warn!("session-create 程序定位失败（{}）: {}", tool, error.message);
-            return bad_request_reason("tool_unavailable");
         }
     };
     let dir = req.project_path.trim().to_string();
@@ -21743,6 +21903,21 @@ pub async fn session_create(
         // 修复批 I1：定位详情双通道（响应体 reason + 服务端日志），排障主张成立
         log::warn!("session-create 路径拒绝（{dir}）: {}", rej.message);
         return bad_request_reason_detail(rej.code, &rej.message);
+    }
+    // 签名检查和排队可能跨过撤权、换机或工具停用。首个目录副作用前重新检查。
+    if let Some(cli) = &agy_program {
+        if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+            return response;
+        }
+        if !tool_enabled(&st, &tool) {
+            return bad_request_reason("tool_unavailable");
+        }
+        if !cli.still_current() {
+            return bad_request_reason("agy_unavailable");
+        }
+        if !antigravity_create::valid_device(&st, &device_id) {
+            return forbidden_defense();
+        }
     }
     // F4：Windows 以父目录句柄逐段创建，不使用「字符串预检 + create_dir_all」。
     // 创建链中的重解析点、实际落点不合格或回滚不完整都拒绝后续起窗/注入。
@@ -21762,9 +21937,11 @@ pub async fn session_create(
         }
     };
     #[cfg(not(windows))]
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log::warn!("session-create mkdir 失败（{dir}）: {e}");
-        return bad_request_reason("mkdir_failed");
+    if tool != "antigravity" {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::warn!("session-create mkdir 失败（{dir}）: {e}");
+            return bad_request_reason("mkdir_failed");
+        }
     }
     // P1-2 安全复核（评审 2026-10-03）：文本段黑名单挡不住文件系统层变形——
     // 8.3 短名（C:\PROGRA~1）、尾点段、junction/符号链接都能以「无害段名」通过
@@ -21786,6 +21963,20 @@ pub async fn session_create(
             return bad_request_reason_detail(rej.code, &rej.message);
         }
     };
+    // 新建 agy 在两端都持有已核实的物理目录身份，macOS 也不先沿链接 mkdir。
+    let agy_directory = if tool == "antigravity" {
+        #[cfg(windows)]
+        let prepared = crate::inject::create_path::validate_existing(&dir);
+        #[cfg(not(windows))]
+        let prepared = crate::inject::create_path::prepare_native_create_directory(&dir);
+        match prepared {
+            Ok(actual) => Some(actual),
+            Err(rej) => return bad_request_reason_detail(rej.code, &rej.message),
+        }
+    } else {
+        None
+    };
+    let dir = agy_directory.as_ref().map(|value| value.path.clone()).unwrap_or(dir);
     // ④ 黄字信号（探测性扫描不占单飞判定——先取数，后原子占位）
     let probe_st = st.clone();
     let probe_dir = dir.clone();
@@ -21911,11 +22102,16 @@ pub async fn session_create(
     let signature_on = st
         .store
         .with(crate::inject::normalize::message_signature_enabled_conn);
-    let composed =
-        crate::inject::normalize::compose_injection_flagged(&device_name, &text, signature_on);
+    let composed = if tool == "antigravity" {
+        antigravity_create::compose_first(&device_name, &text, signature_on)
+    } else {
+        crate::inject::normalize::compose_injection_flagged(&device_name, &text, signature_on)
+    };
     let watch_request = request_record.clone();
     let run = CreateRun {
         task_id,
+        agy_program,
+        agy_directory,
         tool,
         dir,
         composed,
@@ -22058,6 +22254,8 @@ pub async fn session_create(
 /// 上下文，管线内审计/组装均取自此——spec §4.5）
 struct CreateRun {
     task_id: u64,
+    agy_directory: Option<crate::inject::create_path::CreateDirectory>,
+    agy_program: Option<crate::services::antigravity_quota::VerifiedCli>,
     launch_entry: String,
     tool: String,
     /// trim 后目标目录（validate / create_dir_all / 起窗 cwd 同一串）
@@ -22341,6 +22539,9 @@ fn write_create_evidence(
 ///    → discover 缝逐候选 → confirm_probe 戳命中 → done；
 /// 4. 超时 → failed（materialize_timeout）。失败一律不自动清场。
 fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
+    if run.tool == "antigravity" {
+        return antigravity_create::run(st, run);
+    }
     let hub = st.create_hub.clone();
     let task_id = run.task_id;
     // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
@@ -27642,6 +27843,9 @@ mod windows_board_tests {
             turn_termination: Default::default(),
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -28664,6 +28868,9 @@ mod windows_board_tests {
             to: "waiting".into(),
             project_name: "proj".into(),
             last_message: Some("new-terminal".into()),
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(new_pid),
@@ -28689,6 +28896,9 @@ mod windows_board_tests {
             to: "waiting".into(),
             project_name: "proj".into(),
             last_message: None,
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(pid),
@@ -28787,6 +28997,9 @@ mod windows_board_tests {
             to: "waiting".into(),
             project_name: "proj".into(),
             last_message: Some("new-generation".into()),
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             pid: Some(pid),
@@ -29407,6 +29620,9 @@ mod windows_board_tests {
             let event =
                 |agent: &str, creation: Option<u64>| crate::remote::watcher::TransitionEvent {
                     session_id: format!("wire-{agent}"),
+                    status_reason: None,
+                    pending_object_id: None,
+                    status_uncertain: None,
                     agent_type: agent.into(),
                     from: "idle".into(),
                     to: "working".into(),

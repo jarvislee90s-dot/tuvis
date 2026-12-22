@@ -10,7 +10,7 @@
 //  * 没量到 token 时：四项 token 派生行 + 命中率出 `—`，计数与 asOf 保留真值；
 //  * 数字恒 `tabular-nums` + `whitespace-nowrap`，不折行；Token 数值不再挂完整千分位 tooltip。
 import { Card, CardContent } from "@/components/ui/card";
-import { EM_DASH, fmtInt, fmtPct, fmtTokens } from "@/lib/usage/format";
+import { EM_DASH, fmtCacheBucket, fmtInt, fmtPct, fmtTokens } from "@/lib/usage/format";
 import { getLang } from "@/lib/usage/lang";
 import {
   asOfText,
@@ -50,8 +50,12 @@ export function UsageSummary({ dash, t }: { dash: UsageDashboard; t: TFn }) {
     compareTitle: "",
   });
 
-  const tokenRow = (key: GridKey, value: number, prevValue: number | null | undefined): GridRow =>
-    unmeasured
+  const tokenRow = (
+    key: GridKey,
+    value: number | null,
+    prevValue: number | null | undefined
+  ): GridRow =>
+    unmeasured || value === null
       ? blankRow(key)
       : {
           key,
@@ -65,20 +69,30 @@ export function UsageSummary({ dash, t }: { dash: UsageDashboard; t: TFn }) {
   const collected = asOfText(dash.collectedAt, t);
   const rows: GridRow[] = [
     tokenRow("requestInput", cur.requestInput, prevNumbers?.requestInput),
-    tokenRow("cacheRead", cur.cacheRead, prevNumbers?.cacheRead),
+    dash.totals.cacheReadIncomplete
+      ? {
+          ...blankRow("cacheRead"),
+          value: fmtCacheBucket(cur.cacheRead, true, (v) => fmtTokens(v, lang)),
+        }
+      : tokenRow(
+          "cacheRead",
+          cur.cacheRead,
+          prev?.metrics.cacheReadIncomplete ? null : prevNumbers?.cacheRead
+        ),
     // 上期 cacheMiss 与本期同公式（requestTotal - cacheRead）
     tokenRow("cacheMiss", cur.cacheMiss, prevNumbers?.cacheMiss),
     tokenRow("output", cur.output, prevNumbers?.output),
-    unmeasured
+    unmeasured || cur.hitRate === null
       ? blankRow("hitRate")
       : {
           key: "hitRate",
           value: fmtPct(cur.hitRate),
           exact: "",
           compare: hitCompareSuffix(cur.hitRate, dash.compare, t),
-          compareTitle: dash.compare
-            ? t("usage.compareHint", { prev: fmtPct(dash.compare.prevMetrics.cacheHitRate) })
-            : "",
+          compareTitle:
+            prevNumbers?.hitRate != null
+              ? t("usage.compareHint", { prev: fmtPct(prevNumbers.hitRate) })
+              : "",
         },
     {
       key: "requests",

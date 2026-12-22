@@ -30,6 +30,7 @@ import { Activity, FolderOpen, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAppTranslation } from "@/hooks/use-app-translation";
 import { usageErrMsg } from "@/components/usage/usageErrors";
+import { fmtCacheBucket, usageAgentLabel } from "@/lib/usage/format";
 import { usageCollectVisible } from "@/lib/api/usage";
 import type {
   UsageBuckets,
@@ -39,11 +40,11 @@ import type {
 } from "@/types/usage";
 
 /** 四桶等宽对齐展示（等宽字体 + tabular-nums；命中率一位小数） */
-function BucketRow({ label, value }: { label: string; value: number }) {
+function BucketRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-4 py-0.5">
       <span className="text-muted-foreground text-xs">{label}</span>
-      <span className="font-mono text-sm tabular-nums">{value.toLocaleString()}</span>
+      <span className="font-mono text-sm tabular-nums">{value}</span>
     </div>
   );
 }
@@ -247,6 +248,7 @@ export function UsageStatusSection() {
 
   // 空态判据：四桶全 0 且请求次数 0（**不是**「字段为 null」——四桶与 requests 是必填数字）。
   // 命中率的分母 0 与「真的 0% 命中」不可区分（W-08）→ 必须由 `requests === 0` 兜住空态判据。
+  const hasAntigravity = today?.rows.some((row) => row.label.startsWith("antigravity-"));
   const isEmpty =
     !!today &&
     today.totals.requests === 0 &&
@@ -328,7 +330,11 @@ export function UsageStatusSection() {
                   >
                     <div className="flex items-center gap-2">
                       <Activity className="text-muted-foreground h-3.5 w-3.5" />
-                      <span className="font-mono text-xs">{s.sourceId}</span>
+                      <span className="font-mono text-xs">
+                        {s.sourceId.startsWith("antigravity-")
+                          ? usageAgentLabel(s.sourceId)
+                          : s.sourceId}
+                      </span>
                       {s.ok ? (
                         <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-500">
                           {t("settings.usageStatus.sourceOk")}
@@ -391,8 +397,23 @@ export function UsageStatusSection() {
         ) : today ? (
           <div className="mt-2 grid gap-x-8 gap-y-1 sm:grid-cols-2">
             <div data-testid="usage-today-buckets">
+              {hasAntigravity && (
+                <p className="text-muted-foreground text-xs">{t("usage.antigravity.coverage")}</p>
+              )}
               {BUCKET_KEYS.map((b) => (
-                <BucketRow key={b.key} label={t(b.i18n)} value={today.totalsBuckets[b.key]} />
+                <BucketRow
+                  key={b.key}
+                  label={t(b.i18n)}
+                  value={fmtCacheBucket(
+                    today.totalsBuckets[b.key],
+                    b.key === "cacheRead"
+                      ? today.totals.cacheReadIncomplete
+                      : b.key === "cacheWrite"
+                        ? today.totals.cacheWriteIncomplete
+                        : false,
+                    (n) => n.toLocaleString()
+                  )}
+                />
               ))}
             </div>
             <div>
@@ -403,7 +424,7 @@ export function UsageStatusSection() {
                 {/* 契约：cacheHitRate 是 0–1 分数 → UI 乘 100 并保留 1 位小数。
                  **W-08**：分母（requests）为 0 时 0.0% 与「真的 0% 命中」不可区分 → 写「—」 */}
                 <span className="font-mono text-sm tabular-nums" data-testid="usage-today-hit-rate">
-                  {today.totals.requests === 0
+                  {today.totals.requests === 0 || today.totals.cacheReadIncomplete
                     ? t("settings.usageStatus.notAvailable")
                     : `${(today.totals.cacheHitRate * 100).toFixed(1)}%`}
                 </span>

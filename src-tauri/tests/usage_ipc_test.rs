@@ -104,8 +104,8 @@ fn prod_only(src: &str) -> String {
     }
 }
 
-/// 契约 §2 的 7 个源 id（**小写工具 id**；`workBuddy`/`zCode` 是 Task 1 抓过的坑）
-const SOURCE_IDS: [&str; 7] = [
+/// 九个物理采集源 id（**小写工具 id**；`workBuddy`/`zCode` 是 Task 1 抓过的坑）
+const SOURCE_IDS: [&str; 9] = [
     "claude",
     "codex",
     "kimi",
@@ -113,6 +113,8 @@ const SOURCE_IDS: [&str; 7] = [
     "workbuddy",
     "zcode",
     "dsh",
+    "antigravity-app",
+    "antigravity-cli",
 ];
 
 // **直接引用权威码表**（P2-1：原先此处另存一份**镜像** `KNOWN_USAGE_CODES`，已删除）。
@@ -124,12 +126,12 @@ const SOURCE_IDS: [&str; 7] = [
 // 判据：`errorCode` 必须落在权威表内，否则前端 `usageErrMsg` 会把它**静默收敛成通用错误**。
 // （改动前，本文件在旧 `:78-92` 处另存了那份 `[&str; 9]` 镜像——本说明取代它。）
 
-/// ① `usage_collect`：真跑一轮采集（7 源，空 home）。
+/// ① `usage_collect`：真跑一轮采集（9 源，空 home）。
 ///
 /// W-23：`new_records == 0` **必须与 `ok` / `errorCode` 配对**读——落库失败时 `new_records`
 /// 也报 0，只看 `new_records` 会把「落库失败」读成「增量正确」。
 #[test]
-fn usage_collect_runs_seven_sources_and_pairs_ok_with_error_code() {
+fn usage_collect_runs_all_sources_and_pairs_ok_with_error_code() {
     let _g = serial();
 
     // **裁决 C（评审 Important #3）**：空 temp home 下 7 源**全部** `ok=true` → 配对断言的
@@ -174,7 +176,7 @@ fn usage_collect_runs_seven_sources_and_pairs_ok_with_error_code() {
         "durationMs 必须是非空数字"
     );
 
-    assert_eq!(r.sources.len(), 7, "七源必须齐（GC 20 / Task 17）");
+    assert_eq!(r.sources.len(), SOURCE_IDS.len(), "所有物理采集源必须齐");
     let mut seen: Vec<String> = Vec::new();
     for s in &r.sources {
         let sv = serde_json::to_value(s).unwrap();
@@ -219,7 +221,7 @@ fn usage_collect_runs_seven_sources_and_pairs_ok_with_error_code() {
     seen.sort();
     let mut want = SOURCE_IDS.to_vec();
     want.sort();
-    assert_eq!(seen, want, "7 个源 id 必须各出现一次");
+    assert_eq!(seen, want, "每个采集源 id 必须各出现一次");
 
     // **裁决 C**：恰 1 个失败源（workbuddy）、码在权威表 `USAGE_CODES` 内、且该源 0 行——
     // 这条把上面的 `else` 分支从「纸面」变成真跑（此前 7/7 ok=true，白名单从不被查）。
@@ -249,8 +251,8 @@ fn usage_collect_runs_seven_sources_and_pairs_ok_with_error_code() {
     );
     assert_eq!(
         r.sources.iter().filter(|s| s.ok).count(),
-        6,
-        "其余 6 源必须照常 ok（W-06 单源故障隔离）"
+        SOURCE_IDS.len() - 1,
+        "其余来源必须照常 ok（W-06 单源故障隔离）"
     );
 
     // totalNewRecords = 各源 newRecords 之和（配对口径：失败源已被置 0，不虚报计划行数）
@@ -936,10 +938,13 @@ fn v2_price_override_and_channel_row_fields_are_frozen() {
         cache_hit_rate: 0.0,
         user_est: None,
         requests: 0,
+        ..Default::default()
     };
 
     // tool/project 维度：渠道字段全部显式 null（不得缺键）。
     let dist = DistributionRow {
+        model_ids: Vec::new(),
+        display_model_name: None,
         key: "tool:claude".to_string(),
         label: "claude".to_string(),
         source_ids: vec![UsageSourceId::Claude],
@@ -996,6 +1001,8 @@ fn v2_price_override_and_channel_row_fields_are_frozen() {
 
     // 渠道/模型维度：字段在场且有值。
     let dist = DistributionRow {
+        model_ids: Vec::new(),
+        display_model_name: None,
         key: "channel:provider:X".to_string(),
         label: "X".to_string(),
         source_ids: vec![UsageSourceId::Claude],
@@ -2163,8 +2170,13 @@ fn v2_commands_serialize_contract_shapes() {
     let csv = tauri::async_runtime::block_on(v2ipc::usage_cost_export_csv(today()))
         .expect("usage_cost_export_csv 必须成功");
     assert!(csv.starts_with(
-        "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind\n"
+        "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name\n"
     ));
+    assert_eq!(
+        csv.lines().next().unwrap().split(',').count(),
+        25,
+        "保留原始 24 列，末尾追加模型显示名"
+    );
     assert!(!csv.to_lowercase().contains("total"));
 }
 

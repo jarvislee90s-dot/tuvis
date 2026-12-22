@@ -1,7 +1,15 @@
 // 会话类型定义 — 与 Rust Session 结构（camelCase 序列化）对应
 
 export type AgentType =
-  "claude" | "codex" | "opencode" | "openclaw" | "kimi" | "workbuddy" | "zcode" | "dsh";
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "openclaw"
+  | "kimi"
+  | "workbuddy"
+  | "zcode"
+  | "dsh"
+  | "antigravity";
 
 export type SessionStatus =
   "waiting" | "processing" | "thinking" | "compacting" | "idle" | "finished";
@@ -42,6 +50,12 @@ export interface Session {
   dshInstanceId?: string;
   /** DSH 会话头确认的子 Agent 状态，未知时缺席。 */
   dshSubagent?: boolean;
+  /** 未决交互对象 ID（如 Antigravity 的审批/确认对象）；同红灯下新对象必须重新提醒 */
+  pendingObjectId?: string;
+  /** 状态不确定标记（如 Mac App 无法排除计划待审）；true 时禁止发完成声音/系统通知 */
+  statusUncertain?: boolean;
+  /** 判态原因短代码（诊断/日志用） */
+  statusReason?: string;
   /** Windows OpenCode 窗口代际标识，不是写授权。同 SID/同 PID 换代也会变化。 */
   windowIdentity?: string;
   /** Windows OpenCode 进程创建时刻（FILETIME，100ns）；裸扫描行也携带，用于 pid 复用分流。 */
@@ -70,6 +84,10 @@ export interface SessionsResponse {
  * 不得在客户端再做 diff/去重。key 口径同后端 diff：id 只在工具内唯一，
  * 跨工具可撞 id，故唯一键必须取 (agentType, sessionId) 二元组 */
 export interface TransitionEvent {
+  /** 目标快照中的判态信息；旧事件缺席时不得继承上个待办的原因或身份。 */
+  statusReason?: string;
+  pendingObjectId?: string;
+  statusUncertain?: boolean;
   sessionId: string;
   agentType: AgentType;
   /** 变化前的状态（wire 字符串，与 Session.status 同一联合） */

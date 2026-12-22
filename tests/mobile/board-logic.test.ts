@@ -124,7 +124,7 @@ describe("board-logic 工具过滤", () => {
     expect(filterByAgent(input, "all")).toHaveLength(3);
   });
 
-  it("chips 顺序 = AgentType 八值顺序 + 全部在前", () => {
+  it("chips 顺序 = AgentType 九值顺序 + 全部在前（Antigravity 工具族登记，不自动进入看板筛选清单）", () => {
     expect(AGENT_TYPES).toEqual([
       "claude",
       "codex",
@@ -134,12 +134,13 @@ describe("board-logic 工具过滤", () => {
       "workbuddy",
       "zcode",
       "dsh",
+      "antigravity",
     ]);
   });
 });
 
 describe("board-logic 工具显示名（P8c 卡片主行）", () => {
-  it("键集穷尽 AgentType 八值（Record 守卫，增删 AgentType 时此断言同步修正）", () => {
+  it("键集穷尽 AgentType 九值（Record 守卫，增删 AgentType 时此断言同步修正）", () => {
     expect(Object.keys(TOOL_LABEL_KEYS).sort()).toEqual([...AGENT_TYPES].sort());
   });
 
@@ -152,6 +153,9 @@ describe("board-logic 工具显示名（P8c 卡片主行）", () => {
     expect(toolLabel("workbuddy")).toBe("WorkBuddy");
     expect(toolLabel("zcode")).toBe("ZCode");
     expect(toolLabel("dsh")).toBe("DSH");
+    expect(toolLabel("antigravity")).toBe("Antigravity");
+    expect(toolLabel("antigravity", "cli")).toBe("Antigravity CLI");
+    expect(toolLabel("antigravity", "app")).toBe("Antigravity APP");
   });
 
   it("toolLabel：未知工具 id 回落原文（wire 防御，不渲染 undefined）", () => {
@@ -287,7 +291,7 @@ describe("board-logic 跃迁展示（M3 Task 6）", () => {
 
 // P8d/P8e（M3 Task 3）：受管过滤 + 品牌色 chips + 活跃排序
 describe("P8d/P8e board-logic", () => {
-  it("品牌色映射覆盖八工具", () => {
+  it("品牌色映射覆盖九工具", () => {
     for (const t of [
       "claude",
       "codex",
@@ -302,7 +306,7 @@ describe("P8d/P8e board-logic", () => {
     }
   });
 
-  it("品牌色键集穷尽 AgentType 八值（Record 守卫，增删 AgentType 时此断言同步修正）", () => {
+  it("品牌色键集穷尽 AgentType 九值（Record 守卫，增删 AgentType 时此断言同步修正）", () => {
     expect(Object.keys(TOOL_BRAND_COLORS).sort()).toEqual([...AGENT_TYPES].sort());
   });
 

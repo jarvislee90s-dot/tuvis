@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 // 不 import 桌面全量样式 src/index.css，仅引入 tailwind 入口
 import "./mobile.css";
 import App from "./App";
+import BundleUpdateNotice from "./BundleUpdateNotice";
 import { applyInitialTheme, applyInitialUiConfig, startRemoteSystemThemeSync } from "./theme";
 import { REMOTE_PREFERENCES_PENDING_SCOPE, setRemotePreferencesScope } from "./remote-preferences";
 import { startRemoteUiConfigSync } from "./ui-config-sync";
@@ -34,6 +35,7 @@ void resolveFirstLanguage().then(() => {
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
       <App />
+      <BundleUpdateNotice />
     </React.StrictMode>
   );
 });

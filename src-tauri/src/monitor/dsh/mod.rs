@@ -535,6 +535,9 @@ fn scan_sessions_with_path_cache_at(
                             // 未装配/多义/未核验 → None（不猜）。
                             dsh_instance_id: instance_id.map(str::to_owned),
                             dsh_subagent: Some(digest.is_subagent),
+                            pending_object_id: None,
+                            status_uncertain: None,
+                            status_reason: None,
                         },
                     ));
                     continue;
@@ -617,6 +620,9 @@ fn scan_sessions_with_path_cache_at(
                     // 卡片实例归属（I4①）：同上，只写已核验实例 ID。
                     dsh_instance_id: instance_id.map(str::to_owned),
                     dsh_subagent: Some(digest.is_subagent),
+                    pending_object_id: None,
+                    status_uncertain: None,
+                    status_reason: None,
                 },
             ));
         }
@@ -1762,6 +1768,9 @@ mod integration_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         };
         let cards = vec![(100, mk("old")), (300, mk("new")), (200, mk("mid"))];
         let out = take_recent(cards, 2);

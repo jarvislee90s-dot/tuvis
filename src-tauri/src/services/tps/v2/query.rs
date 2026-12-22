@@ -200,10 +200,19 @@ fn sort_series(
 const CODEX_STREAM_GAP_REASON: &str = "stream-gap:insufficient-generation-timing";
 
 /// 静态能力表（Spec §5.2「来源能力」逐行）：**结构性**计算路径，与安装/样本无关——
-/// 「支持」是计算路径不是数据保证（未安装的来源也照报）；Codex 是唯一 stream 缺失源
+/// 「支持」是计算路径不是数据保证（未安装的来源也照报）；Antigravity 以原生完成步骤的生成均速单列，Codex 缺少流式能力
 /// （无同调用流式生成窗，仅日志近似响应窗）。
 fn static_capabilities(source: &str) -> SpeedCapabilities {
-    if source == "codex" {
+    if source.starts_with("antigravity-") {
+        SpeedCapabilities {
+            stream: true,
+            response: true,
+            stream_reason: None,
+            response_reason: None,
+            tokenizer_estimate: false,
+            tokenizer_estimate_reason: Some("unsupported-source".into()),
+        }
+    } else if source == "codex" {
         SpeedCapabilities {
             stream: false,
             response: true,

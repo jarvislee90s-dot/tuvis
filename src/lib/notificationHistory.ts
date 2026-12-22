@@ -4,6 +4,7 @@ export interface HistoryEntry {
   form?: string;
   projectName: string;
   status: string;
+  statusReason?: string;
   lastMessage: string;
   // 会话标题：铃铛历史跳转走标题匹配层用（kimi/opencode）；可选以兼容旧 localStorage 数据
   title?: string;

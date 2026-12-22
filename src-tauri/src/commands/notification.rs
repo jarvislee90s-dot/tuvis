@@ -12,6 +12,8 @@ pub struct NotificationPayload {
     pub project_name: String,
     pub status_color: String,
     pub status: String, // 原始状态枚举，由通知页 i18n 翻译
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
     pub last_message: String,
     /// 会话标题：通知卡跳转走标题匹配层用（kimi/opencode）
     pub title: String,
@@ -166,6 +168,7 @@ pub(crate) fn codex_trust_hint_payload() -> NotificationPayload {
         project_name: String::new(),
         status_color: String::new(),
         status: String::new(),
+        status_reason: None,
         last_message: String::new(),
         title: String::new(),
         pid: 0,

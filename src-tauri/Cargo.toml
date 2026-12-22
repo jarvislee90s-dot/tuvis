@@ -15,6 +15,12 @@ license = "MIT"
 # 不指定 default-run 时 `cargo run` / `pnpm tauri:dev` 报
 # "could not determine which binary to run"（2026-09-11 Windows 实机验收发现 1）
 default-run = "tuvis"
+# 实机验证驱动按分支显式登记，避免 examples/ 下其他分支的本地探测脚本参与默认构建。
+autoexamples = false
+
+[[example]]
+name = "dsh-g1-driver"
+path = "examples/dsh-g1-driver.rs"
 
 [features]
 dsh-test-probes = []
@@ -188,7 +194,7 @@ junction = "2.1"
 # Win32_UI_Input_KeyboardAndMouse（M9R：VkKeyScanW/MapVirtualKeyW 真实键位布局）；
 # Win32_UI_WindowsAndMessaging：win32（窗口枚举）/ tuvis-marker（跳转 marker）/
 # deep_link（深链）
-windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_IO", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Security_Credentials", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Packaging_Appx"] }
+windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Security_Credentials", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Packaging_Appx"] }
 
 # windows::core::implement 宏展开引用 ::windows_core 绝对路径（事件 handler 实现
 # 必需）；与 windows 0.62.2 同链路，仅使 crate 名可直接寻址，不改版本。

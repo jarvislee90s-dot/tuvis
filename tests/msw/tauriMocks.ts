@@ -572,7 +572,8 @@ export const tauriInvokeMock = vi.fn((cmd: string, args?: unknown) => {
     case "usage_cost_trend": {
       const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
       const view =
-        (args as { view?: "billingProfile" | "model" | "total" } | undefined)?.view ?? "total";
+        (args as { view?: "billingProfile" | "model" | "tool" | "total" } | undefined)?.view ??
+        "total";
       return mockUsageMode() === "error"
         ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
         : Promise.resolve().then(() => mockUsageCostTrend(range, view));

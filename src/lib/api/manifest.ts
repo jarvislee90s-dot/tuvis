@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { SyncReport } from "@/types/antigravity";
 
 export interface ValidationError {
   field: string;
@@ -18,7 +19,7 @@ export interface UninstallOutcome {
 export async function validateManifestPath(path: string): Promise<ValidateResult> {
   return await invoke("validate_manifest", { path });
 }
-export async function installResource(path: string): Promise<void> {
+export async function installResource(path: string): Promise<SyncReport> {
   return await invoke("install_resource_from_manifest", { path });
 }
 export async function uninstallResource(

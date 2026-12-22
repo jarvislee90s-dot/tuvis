@@ -1,6 +1,6 @@
 # Session Dashboard
 
-The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one board, traffic-light states telling you at a glance who is waiting for you.
+The dashboard is Tuvis's main screen: sessions from nine AI coding tools on one board, traffic-light states telling you at a glance who is waiting for you.
 
 ![Session dashboard](../img/dashboard.png)
 
@@ -23,11 +23,17 @@ The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one
 
 > 💡 Cards sort by "waiting → running → idle" priority, so the sessions that need you most sit on top; the "Open on computer" button at a card's bottom-right resumes that session in the terminal with one click.
 
+### Antigravity sessions and status lights
+
+**Antigravity APP** and **Antigravity CLI** have separate cards even in the same project. Each card shows the title and a preview of the latest recorded user message or assistant reply. Hidden reasoning, tool arguments and results are excluded. A blocked subagent is identified on its parent card.
+
+Yellow means running. Green means the turn finished normally. Red indicates an approval, question, plan review, cancellation, interruption or failure. The card shows the reason. Incomplete evidence may leave the status unknown. Some App versions report only running or idle while waiting for input. Check the original window in that case. Silence or an old plan file alone does not trigger a warning. Cards stay until the host exits, 24 hours pass without confirmed activity, or you dismiss them on the desktop.
+
 ## Filter by tool
 
 ![Filter by tool](../img/dashboard-filter.png)
 
-A row of chips above the cards: "All" on the far left, then seven tools (Claude Code / Codex / OpenCode / Kimi Code / WorkBuddy / ZCode / dsh) — single-select, click to filter, auto-wrapping when they overflow. Your choice is remembered locally — the app reopens on the tool you last picked.
+A row of chips above the cards: "All" on the far left, then eight tools (Claude Code / Codex / OpenCode / Kimi Code / WorkBuddy / ZCode / dsh / Antigravity) — single-select, click to filter, auto-wrapping when they overflow. Your choice is remembered locally — the app reopens on the tool you last picked.
 
 > 💡 OpenClaw does not support message alerts, so it is not in the filter chips (its sessions still appear under "All").
 

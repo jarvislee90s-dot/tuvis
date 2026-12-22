@@ -125,8 +125,8 @@ export interface GroupedTrendLayout {
 const nonEmpty = (value: string | null | undefined): value is string =>
   typeof value === "string" && value.trim() !== "";
 
-function toolsOf(series: GroupedTrendSeries): string {
-  return [...new Set(series.sourceIds)].join(", ");
+function toolsOf(series: GroupedTrendSeries, toolLabel: (id: string) => string): string {
+  return [...new Set(series.sourceIds)].map(toolLabel).join(", ");
 }
 
 /**
@@ -165,15 +165,17 @@ export function groupedSeriesName(
     }
   }
   // model 维度
-  const model = nonEmpty(series.modelId) ? series.modelId : t("usage.label.unknownModel");
+  const model =
+    series.displayModelName ??
+    (nonEmpty(series.modelId) ? series.modelId : t("usage.label.unknownModel"));
   const evidence = [...new Set(series.observedProviders ?? [])].join(", ");
   switch (series.channelKind) {
     case "unassigned": {
-      const tools = toolsOf(series);
+      const tools = toolsOf(series, toolLabel);
       return `${tools ? `${t("usage.label.unassignedChannel")} · ${tools}` : t("usage.label.unassignedChannel")} / ${model}`;
     }
     case "ambiguous": {
-      const context = evidence || toolsOf(series);
+      const context = evidence || toolsOf(series, toolLabel);
       return `${context ? `${t("usage.label.ambiguousChannel")} · ${context}` : t("usage.label.ambiguousChannel")} / ${model}`;
     }
     case "billingProfile":

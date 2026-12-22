@@ -23,6 +23,12 @@ Everything lives on the "Settings → Notifications & Pet" card:
 
 > 💡 Want a preview first? Click "Preview float" on the card to pop a test toast on the spot, without disturbing any real session.
 
+## Antigravity signal health
+
+Check the observer and CLI status line under Signal Health in Settings. After installation, start a new test session and check that events arrive while it runs. Tuvis preserves any custom status line and explains the limitation. Uninstalling removes only Tuvis handlers. The default observer does not register `PreToolUse` or make permission decisions.
+
+A successful run must stay green for three seconds before the completion alert. Approvals, questions and interruptions turn red without playing the completion sound. Distinct pending requests can trigger separate alerts. Focusing the original window does not resolve them. Tuvis checks for idle after the CLI stops and suppresses completion alerts when evidence is incomplete.
+
 ## Sounds
 
 Sounds have two tiers: pick a **global completion sound** as the default, then set a **per-tool sound** to override it for an individual tool (follow global / mute / custom). Every picker carries a "Preview" button — one click after choosing tells you whether it sounds right.

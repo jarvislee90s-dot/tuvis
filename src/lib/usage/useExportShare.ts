@@ -38,7 +38,8 @@ import {
 } from "@/lib/usage/exportLayout";
 import { loadExportModules, type ExportModules } from "@/lib/usage/exportModules";
 import { labelOf, pngFilename } from "@/lib/usage/exportText";
-import { EM_DASH, fmtDur, fmtInt, fmtPct, fmtTokens } from "@/lib/usage/format";
+import { EM_DASH, fmtCacheBucket, fmtDur, fmtInt, fmtPct, fmtTokens } from "@/lib/usage/format";
+import { summaryNumbers } from "@/lib/usage/summaryV2";
 import { getLang } from "@/lib/usage/lang";
 import { pickQuote, type QuoteVars } from "@/lib/usage/quotes";
 import type { QuoteAgg } from "@/lib/usage/quotePool";
@@ -67,14 +68,19 @@ function metricRows(dash: UsageDashboard, t: TFn): [string, string][] {
   // **没量到 token** 的窗口：由 token 桶派生的行一律 `—`、**绝不印 0**；请求次数出真值。
   // token 位走 `fmtTokens`（二轮实机反馈 ②，2026-10-27 用户指示：导出图与看板同口径万/亿）
   const unmeasured = tokenUnmeasured(dash);
-  const token = (v: number) => (unmeasured ? EM_DASH : fmtTokens(v, getLang()));
+  const summary = summaryNumbers(dash.totals, dash.totalsBuckets);
+  const token = (v: number | null) =>
+    unmeasured || v === null ? EM_DASH : fmtTokens(v, getLang());
   return [
     [label("requestInput"), token(dash.totals.requestTotal)],
-    [label("cacheRead"), token(dash.totalsBuckets.cacheRead)],
+    [label("cacheRead"), fmtCacheBucket(summary.cacheRead, dash.totals.cacheReadIncomplete, token)],
     // 与 A 总览同公式
-    [label("cacheMiss"), token(dash.totals.requestTotal - dash.totalsBuckets.cacheRead)],
+    [label("cacheMiss"), token(summary.cacheMiss)],
     [label("output"), token(dash.totalsBuckets.output)],
-    [label("hitRate"), unmeasured ? EM_DASH : fmtPct(dash.totals.cacheHitRate)],
+    [
+      label("hitRate"),
+      unmeasured || dash.totals.cacheReadIncomplete ? EM_DASH : fmtPct(dash.totals.cacheHitRate),
+    ],
     [label("requests"), fmtInt(dash.totals.requests)],
   ];
 }
@@ -156,38 +162,53 @@ function sumDecimalStrings(values: readonly (string | null)[]): string | null {
  */
 export function buildCostSection(costs: UsageCosts, t: TFn): ExportCostSection {
   const { currency } = readDisplayCurrency();
-  const sorted = [...costs.rows].sort(
-    (a, b) => b.tokenUsage - a.tokenUsage || a.key.localeCompare(b.key)
-  );
+  // 分享使用已计价明细，先按渠道和显式模型名归组，再排 Top 6。未改名的明细沿用原键。
+  const groups = new Map<string, CostRow[]>();
+  for (const row of costs.rows) {
+    const isolated = row.channelKind === "unassigned" || row.channelKind === "ambiguous";
+    const key = row.displayModelName
+      ? JSON.stringify([
+          row.channelKey,
+          row.displayModelName,
+          isolated ? row.identity.sourceId : null,
+          row.channelKind === "ambiguous" ? row.identity.observedProvider : null,
+        ])
+      : row.key;
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  const sorted = [...groups]
+    .map(([key, members]) => ({
+      key,
+      members,
+      tokenUsage: members.reduce((sum, row) => sum + row.tokenUsage, 0),
+    }))
+    .sort((a, b) => b.tokenUsage - a.tokenUsage || a.key.localeCompare(b.key));
   const maxTokens = sorted[0]?.tokenUsage ?? 0;
-  const nativeAmountOf = (row: CostRow): string | null =>
-    formatNativeMoney(currency === "cny" ? row.estimatedCny : row.estimatedUsd, currency);
+  const nativeAmountOf = (row: CostRow) =>
+    currency === "cny" ? row.estimatedCny : row.estimatedUsd;
   const channelOf = (row: CostRow): string => {
     // unassigned / ambiguous 的 label 是 i18n 键（与费用卡 `i18nLabel` 同规则）；已知渠道取显示名
     if (row.channelKind === "unassigned") return t("usage.label.unassignedChannel");
     if (row.channelKind === "ambiguous") return t("usage.label.ambiguousChannel");
     return row.displayProvider ?? "";
   };
-  const rows = sorted.slice(0, GROUPS_MAX).map((row) => {
+  const rows = sorted.slice(0, GROUPS_MAX).map(({ members, tokenUsage }) => {
+    const row = members[0];
     const model =
       row.displayModelName ??
       (row.identity.modelId === "" ? t("usage.label.unknownModel") : row.identity.modelId);
     const channel = channelOf(row);
-    const amount = nativeAmountOf(row);
+    const amount = formatNativeMoney(sumDecimalStrings(members.map(nativeAmountOf)), currency);
     return {
       label: channel ? `${channel} / ${model}` : model,
       value: amount ?? t("usage.cost.unpriced"),
-      share: maxTokens > 0 ? row.tokenUsage / maxTokens : undefined,
+      share: maxTokens > 0 ? tokenUsage / maxTokens : undefined,
     };
   });
-  // 总额对**原始**十进制串求和（`nativeAmountOf` 的产物带 `$`/`¥` 符号与千分位，进不了求和正则）
   const total =
-    formatNativeMoney(
-      sumDecimalStrings(
-        costs.rows.map((row) => (currency === "cny" ? row.estimatedCny : row.estimatedUsd))
-      ),
-      currency
-    ) ?? EM_DASH;
+    formatNativeMoney(sumDecimalStrings(costs.rows.map(nativeAmountOf)), currency) ?? EM_DASH;
   // 只画 6 行 ≠ 只有 6 行：超出部分必须披露（`total` 覆盖全部行，见上）
   const more =
     sorted.length > GROUPS_MAX ? t("usage.moreN", { n: sorted.length - GROUPS_MAX }) : null;
@@ -277,7 +298,7 @@ async function buildShareInput(
 
   const agg: QuoteAgg = {
     total: dash.hero,
-    hitPct: dash.totals.cacheHitRate,
+    hitPct: unmeasured || dash.totals.cacheReadIncomplete ? null : dash.totals.cacheHitRate,
     trendUp: trendUpOf(points),
     // 多「线」= 当前分组维度下不止一组（维度是 model 时即多模型；其余维度下「多线作战」同样成立）。
     // 导出**不另发查询**（§3 第 17 条），故只能看当前看板已有的分组行。
@@ -290,7 +311,8 @@ async function buildShareInput(
     // 与 hero 同函数同 lang（Batch 5 补充，用户裁决「整张导出图 token 单位与看板一致」）：
     // `fmtTokens` 万/亿，不再保留完整千分位
     tokens: unmeasured ? EM_DASH : fmtTokens(dash.hero, getLang()),
-    hitPct: unmeasured ? EM_DASH : fmtPct(dash.totals.cacheHitRate),
+    hitPct:
+      unmeasured || dash.totals.cacheReadIncomplete ? EM_DASH : fmtPct(dash.totals.cacheHitRate),
     models: String(dist.rows.length),
   };
 

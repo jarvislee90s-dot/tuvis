@@ -8,6 +8,9 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { toast } from "sonner";
+import { formatInvokeError } from "@/lib/invokeError";
+import { notifyAntigravityChanged } from "@/lib/api/antigravity";
 import { PermissionBadge } from "./PermissionBadge";
 import { validateManifestPath, installResource, type ValidateResult } from "@/lib/api/manifest";
 
@@ -33,9 +36,22 @@ export function ManifestInstallDialog({ path, open, onOpenChange, onInstalled }:
     if (!path) return;
     setInstalling(true);
     try {
-      await installResource(path);
+      const report = await installResource(path);
+      if (report?.issues?.length) {
+        toast.warning(t("resources.antigravity.syncIssues"), {
+          description: report.issues
+            .map(
+              (issue) =>
+                `${issue.extensionId}: ${formatInvokeError(`${issue.code}: ${issue.message}`, t)}`
+            )
+            .join("\n"),
+        });
+      }
+      notifyAntigravityChanged();
       onInstalled?.();
       onOpenChange(false);
+    } catch (e) {
+      toast.error(t("common.operationFailed", { error: formatInvokeError(e, t) }));
     } finally {
       setInstalling(false);
     }

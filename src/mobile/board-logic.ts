@@ -2,6 +2,8 @@
 // （相对时长接收 now 参数，组件侧传 Date.now()，保证可测性）
 // M5 文案双语化（Task 7）：显示文案经 i18n 单例现取（渲染期求值，语言切换即时生效）；
 // 本文件仍保持零组件依赖——i18n 单例无 React，纯函数可测性不变
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
+import { getAgentLabel } from "@/lib/agentBadge";
 import i18n from "@/i18n";
 import type { AgentType, Session, SessionStatus, TransitionEvent } from "@/types/session";
 
@@ -18,9 +20,10 @@ const AGENT_TYPE_RECORD: Record<AgentType, AgentType> = {
   workbuddy: "workbuddy",
   zcode: "zcode",
   dsh: "dsh",
+  antigravity: "antigravity",
 };
 
-/** 八工具 chips 顺序（键集穷尽自 AgentType，顺序与其在 session.ts 的声明顺序一致） */
+/** 九工具 chips 顺序（键集穷尽自 AgentType，顺序与其在 session.ts 的声明顺序一致） */
 export const AGENT_TYPES: readonly AgentType[] = Object.values(AGENT_TYPE_RECORD);
 // 注：仅测试消费（board-logic.test 穷尽断言），生产代码用 host.enabledTools 驱动
 export type ToolFilter = AgentType | "all";
@@ -40,11 +43,13 @@ export const TOOL_LABEL_KEYS: Record<AgentType, string> = {
   workbuddy: "mobile.tool.workbuddy",
   zcode: "mobile.tool.zcode",
   dsh: "mobile.tool.dsh",
+  antigravity: "mobile.tool.antigravity",
 };
 
 /** 工具 id → 显示名（渲染期现取 i18n；string 入参宽容未知值——未知工具 id 原样回落，
  *  不渲染 undefined，formatTransition / archive-logic.chipLabel 同口径） */
-export function toolLabel(t: string): string {
+export function toolLabel(t: string, form?: Session["form"]): string {
+  if (t === "antigravity" && form) return getAgentLabel(t, form);
   const key = (TOOL_LABEL_KEYS as Record<string, string | undefined>)[t];
   return key ? i18n.t(key) : t;
 }
@@ -64,6 +69,7 @@ export const TOOL_BRAND_COLORS: Record<AgentType, string> = {
   workbuddy: "#4AD06A", // 台账：猫绿渐变首色（不变）
   zcode: "#141413", // 台账：纯黑底白 Z（蓝紫渐变退役）
   dsh: "#4D6BFE", // 台账：DeepSeek 蓝（不变）
+  antigravity: "#0891B2",
 };
 
 // Bug 4（M3 验收）：暗色态 chip 文字色。P8f 的对比度结论做在 P8e 改色之前无人
@@ -82,6 +88,7 @@ export const TOOL_BRAND_COLORS_DARK: Record<AgentType, string> = {
   workbuddy: "#4AD06A", // 原色达标
   zcode: "#A39C8C", // 台账：纯黑 → 暖灰
   dsh: "#4D6BFE", // 原色达标
+  antigravity: "#22B8D6",
 };
 
 // 排序优先级：等待(0) → 运行(1) → 空闲(2)，数字越小越靠前
@@ -238,10 +245,11 @@ export function statusLabel(s: string): string {
 }
 // 注：横幅文案回归锁（测试断言六值穷尽），防格式化时漏加状态
 
-export function formatTransition(ev: TransitionEvent): string {
-  const tool = toolLabel(ev.agentType);
+export function formatTransition(ev: TransitionEvent, form?: Session["form"]): string {
+  const tool = toolLabel(ev.agentType, form);
   const from = statusLabel(ev.from);
-  const to = statusLabel(ev.to);
+  const reason = antigravityStatusKey({ ...ev, status: ev.to });
+  const to = reason ? i18n.t(reason) : statusLabel(ev.to);
   const preview = ev.lastMessage ? ` · ${ev.lastMessage}` : "";
   return `${tool} · ${ev.projectName} · ${from} → ${to}${preview}`;
 }
@@ -343,7 +351,23 @@ export function applyTransition(sessions: Session[], ev: TransitionEvent): Sessi
   // lastMessage 空值保护（评审 Important 修复）：watcher 的跃迁事件可能不带消息
   // （lastMessage=null）——此时只更新 status，既有预览原样保留（null 抹掉摘要会让
   // 卡片副行凭空消失）；非 null 时正常覆盖
-  next[idx] = { ...next[idx], status: ev.to, lastMessage: ev.lastMessage ?? next[idx].lastMessage };
+  next[idx] = {
+    ...next[idx],
+    ...(next[idx].statusUncertain ? { statusUncertain: false, unread: false } : {}),
+    ...(ev.agentType === "antigravity"
+      ? {
+          statusReason: typeof ev.statusReason === "string" ? ev.statusReason : undefined,
+          pendingObjectId:
+            ev.to === "waiting" && typeof ev.pendingObjectId === "string"
+              ? ev.pendingObjectId
+              : undefined,
+          statusUncertain: ev.statusUncertain === true,
+          ...(ev.statusUncertain ? { unread: false } : {}),
+        }
+      : {}),
+    status: ev.to,
+    lastMessage: ev.lastMessage ?? next[idx].lastMessage,
+  };
   return next;
 }
 

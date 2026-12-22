@@ -424,7 +424,14 @@ export function GroupedUsageTrendCard({
                       }}
                     />
                   )}
-                  <span className="truncate" title={series.name}>
+                  <span
+                    className="truncate"
+                    title={
+                      series.modelIds?.length
+                        ? `${series.name} · ${series.modelIds.join(", ")}`
+                        : series.name
+                    }
+                  >
                     {series.name}
                   </span>
                 </span>

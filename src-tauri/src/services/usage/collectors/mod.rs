@@ -1,6 +1,7 @@
 //! 7 个采集器的登记处与共用工具。
 //! 每个采集器都遵守同一条纪律：**每个文件只读一遍**（经 CollectContext::read_incremental），
 //! 在同一遍里把四桶/turn/工具/报错/时长一起算出来，只上报原始字段（口径计算在 semantics 等模块）。
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod dsh;
@@ -35,6 +36,12 @@ pub fn all() -> Vec<Box<dyn UsageCollector>> {
         Box::new(workbuddy::WorkBuddyCollector),
         Box::new(zcode::ZCodeCollector),
         Box::new(dsh::DshCollector),
+        Box::new(antigravity::AntigravityCollector(
+            crate::session::ProcessForm::App,
+        )),
+        Box::new(antigravity::AntigravityCollector(
+            crate::session::ProcessForm::Cli,
+        )),
     ]
 }
 
@@ -296,6 +303,7 @@ impl DeltaBuilder {
 
     pub fn finish(self) -> SourceDelta {
         SourceDelta {
+            identified_calls: Vec::new(),
             details: self.details.into_values().collect(),
             sessions: self.sessions.into_values().collect(),
             cursors: self.cursors,

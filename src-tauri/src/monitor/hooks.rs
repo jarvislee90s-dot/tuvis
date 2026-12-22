@@ -96,7 +96,11 @@ fn install_marker_helper() -> Option<PathBuf> {
 
 /// tuvis-hook-listener helper 候选名（1A 单一事实源：install 分发与 probe 探测
 /// 共用，禁止两处各写一份——将来加候选（如新平台变体）只改这里，两侧自动同步）
-const HOOK_LISTENER_HELPER_NAMES: [&str; 2] = ["tuvis-hook-listener.exe", "tuvis-hook-listener"];
+const HOOK_LISTENER_HELPER_NAMES: [&str; 2] = if cfg!(windows) {
+    ["tuvis-hook-listener.exe", "tuvis-hook-listener"]
+} else {
+    ["tuvis-hook-listener", "tuvis-hook-listener.exe"]
+};
 
 /// 拷贝 tuvis-hook-listener helper 到 ~/.tuvis/bin/（批次甲 T1；返回目标路径）。
 /// 未构建/未随包分发 → None（注册回落 bash 形态，零回归）
@@ -134,7 +138,7 @@ fn installed_copy_path(dst_dir: &std::path::Path, names: &[&str]) -> Option<Path
 }
 
 /// helper 安装路径解析 + 拷贝核心（tempdir 可测缝）：`names` 依序探测 src_dir 下
-/// 候选（Windows 发行 .exe 在前、非 Windows 开发态裸名在后），首个存在者拷到
+/// 候选（监听器优先当前平台的文件名），首个存在者拷到
 /// dst_dir 同名（无条件覆盖；unix 补 0755）。存在性判定经 existing_src_names /
 /// installed_copy_path（与 probe_helper_from_to 同源，两侧永不漂移）
 fn install_helper_from_to(
@@ -535,7 +539,7 @@ fn hook_command_matches_spec(
 /// 22:16 实机：codex hooks.json 带 BOM → 每次启动注册失败）。四个用户配置
 /// 读取点（JSON 注册 / TOML 注册 / 核验 / 诊断）统一走本函数；自家事件文件
 /// 不经此（写入方无 BOM 面）。
-fn read_user_config_text(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) fn read_user_config_text(path: &std::path::Path) -> std::io::Result<String> {
     Ok(std::fs::read_to_string(path)?
         .trim_start_matches('\u{feff}')
         .to_string())
@@ -916,6 +920,337 @@ fn hooks_toml_verified(content: &str, spec_command: &str, events: &[&str]) -> bo
     })
 }
 
+/// Antigravity 独立命名处理器标识（用于 `~/.gemini/config/hooks.json` 合并/幂等去重/卸载）。
+pub const ANTIGRAVITY_HOOK_HANDLER_NAME: &str = "tuvis-antigravity-observer";
+
+/// Antigravity Hook 合并安装结果统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntigravityHookInstallResult {
+    pub added: usize,
+    pub updated: usize,
+}
+
+/// Antigravity hooks.json 路径：`<home>/.gemini/config/hooks.json`。
+pub(crate) fn antigravity_hooks_config_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("config").join("hooks.json")
+}
+
+/// 路径归一化比较（统一正斜杠，兼容 Windows 反斜杠和引号包裹形态）。
+pub(crate) fn normalize_hook_cmd_path(raw: &str) -> String {
+    raw.trim().trim_matches('"').replace('\\', "/")
+}
+
+/// 工具事件使用 `{ "matcher": ".*", "hooks": [ { "name": ..., "command": ... } ] }` 嵌套结构。
+fn is_antigravity_tool_event(event: &str) -> bool {
+    matches!(event, "PostToolUse" | "PreToolUse")
+}
+
+/// 默认工具事件 matcher。
+const ANTIGRAVITY_TOOL_MATCHER: &str = ".*";
+
+/// 校验命令字符串是否严格归属我方指定的 `tuvis-hook-listener` helper 路径。
+fn antigravity_command_matches_helper(cmd: &str, helper_path: &Path) -> bool {
+    let actual = normalize_hook_cmd_path(cmd);
+    let expected = normalize_hook_cmd_path(&helper_path.to_string_lossy());
+    !expected.is_empty() && actual == expected
+}
+
+fn is_our_antigravity_handler(item: &serde_json::Value, helper_path: &Path) -> bool {
+    let name_match =
+        item.get("name").and_then(|v| v.as_str()) == Some(ANTIGRAVITY_HOOK_HANDLER_NAME);
+    let cmd_match = item
+        .get("command")
+        .and_then(|v| v.as_str())
+        .is_some_and(|c| antigravity_command_matches_helper(c, helper_path));
+    name_match && cmd_match
+}
+
+/// 读取并解析 `hooks.json`；复用 `read_user_config_text` 剥离 UTF-8 BOM；
+/// 文件不存在返回空对象 `{}`，非法 JSON 严格返回 Err（拒绝覆盖）。
+fn load_antigravity_hooks_json(config_path: &Path) -> Result<serde_json::Value, String> {
+    if !config_path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let content = read_user_config_text(config_path)
+        .map_err(|e| format!("HOOKS_READ_FAIL: 读取 Antigravity hooks.json 失败: {e}"))?;
+    if content.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let doc: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("HOOKS_PARSE_JSON: Antigravity hooks.json 非法 JSON，拒绝覆盖: {e}"))?;
+    if !doc.is_object() {
+        return Err("HOOKS_PARSE_JSON: Antigravity hooks.json 根节点必须是对象，拒绝覆盖".into());
+    }
+    Ok(doc)
+}
+
+/// Antigravity Hook 幂等合并注册（隔离文件可测）：
+/// - 默认安全红线（H3）：拒绝注册 `PreToolUse`；
+/// - 非工具事件保持扁平 `{ "name", "command" }`；
+/// - 工具事件（`PostToolUse`）使用 `{ "matcher": ".*", "hooks": [ { "name", "command" } ] }` 嵌套结构；
+/// - 保留用户原有键、用户自定义及插件处理器；
+/// - 按独立命名 `ANTIGRAVITY_HOOK_HANDLER_NAME` 与命令路径归属去重，重复安装不产生重复条目；
+/// - 非法 JSON 原文件拒绝覆盖。
+pub(crate) fn register_antigravity_hooks_in_file(
+    config_path: &Path,
+    events: &[&str],
+    helper_path: &Path,
+) -> Result<AntigravityHookInstallResult, String> {
+    if events.iter().any(|e| *e == "PreToolUse") {
+        return Err("HOOKS_POLICY_REJECT: 默认禁止注册 Antigravity PreToolUse（H3 未放行）".into());
+    }
+    let mut doc = load_antigravity_hooks_json(config_path)?;
+    let cmd = helper_command_for(helper_path);
+
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| "HOOKS_PARSE_JSON: hooks.json 根节点不是对象".to_string())?;
+    if !root.contains_key("hooks") {
+        root.insert("hooks".into(), serde_json::json!({}));
+    }
+    let hooks_obj = root
+        .get_mut("hooks")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| "HOOKS_PARSE_JSON: hooks 字段不是对象，拒绝覆盖".to_string())?;
+
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    let desired = serde_json::json!({
+        "type": "command",
+        "name": ANTIGRAVITY_HOOK_HANDLER_NAME,
+        "command": cmd,
+    });
+
+    for &event in events {
+        let entry = hooks_obj
+            .entry(event.to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        let arr = entry
+            .as_array_mut()
+            .ok_or_else(|| format!("HOOKS_PARSE_JSON: hooks.{event} 不是数组，拒绝覆盖"))?;
+
+        if is_antigravity_tool_event(event) {
+            // 工具事件：先查找是否已存在于任一 matcher 组的 hooks 数组中
+            let mut found = false;
+            for group in arr.iter_mut() {
+                if let Some(sub_hooks) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                    if let Some(idx) = sub_hooks
+                        .iter()
+                        .position(|item| is_our_antigravity_handler(item, helper_path))
+                    {
+                        found = true;
+                        if sub_hooks[idx] != desired {
+                            sub_hooks[idx] = desired.clone();
+                            updated += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !found {
+                // 优先合并到已有 matcher == ".*" 的组；没有则新建组
+                if let Some(group) = arr.iter_mut().find(|g| {
+                    g.get("matcher").and_then(|m| m.as_str()) == Some(ANTIGRAVITY_TOOL_MATCHER)
+                        && g.get("hooks").and_then(|h| h.as_array()).is_some()
+                }) {
+                    group
+                        .get_mut("hooks")
+                        .and_then(|h| h.as_array_mut())
+                        .unwrap()
+                        .push(desired.clone());
+                } else {
+                    arr.push(serde_json::json!({
+                        "matcher": ANTIGRAVITY_TOOL_MATCHER,
+                        "hooks": [desired.clone()],
+                    }));
+                }
+                added += 1;
+            }
+        } else {
+            // 非工具事件：保持扁平 handler 列表
+            let existing_idx = arr
+                .iter()
+                .position(|item| is_our_antigravity_handler(item, helper_path));
+            if let Some(idx) = existing_idx {
+                if arr[idx] != desired {
+                    arr[idx] = desired.clone();
+                    updated += 1;
+                }
+            } else {
+                arr.push(desired.clone());
+                added += 1;
+            }
+        }
+    }
+
+    if added > 0 || updated > 0 {
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("HOOKS_MKDIR_FAIL: 创建 Antigravity 配置目录失败: {e}"))?;
+        }
+        let serialized = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}"))?;
+        crate::linker::write_config_locked(config_path, &serialized)
+            .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
+    }
+
+    Ok(AntigravityHookInstallResult { added, updated })
+}
+
+/// Antigravity Hook 安全卸载：
+/// 仅移除同时满足 `name == ANTIGRAVITY_HOOK_HANDLER_NAME` 且命令路径归属 `helper_path` 的条目；
+/// 工具事件若 matcher 组内 hooks 因此变空则移除整组，否则保留用户其他 hook；
+/// 非法 JSON 拒绝修改。
+pub(crate) fn unregister_antigravity_hooks_in_file(
+    config_path: &Path,
+    helper_path: &Path,
+) -> Result<usize, String> {
+    if !config_path.exists() {
+        return Ok(0);
+    }
+    let mut doc = load_antigravity_hooks_json(config_path)?;
+    let Some(hooks_obj) = doc.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
+        return Ok(0);
+    };
+
+    let mut removed = 0usize;
+    let mut empty_keys = Vec::new();
+    for (event, val) in hooks_obj.iter_mut() {
+        let Some(arr) = val.as_array_mut() else {
+            continue;
+        };
+        if is_antigravity_tool_event(event) {
+            let mut empty_group_indices = Vec::new();
+            for (g_idx, group) in arr.iter_mut().enumerate() {
+                if let Some(sub_hooks) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                    let before = sub_hooks.len();
+                    sub_hooks.retain(|item| !is_our_antigravity_handler(item, helper_path));
+                    let delta = before - sub_hooks.len();
+                    removed += delta;
+                    if delta > 0 && sub_hooks.is_empty() {
+                        empty_group_indices.push(g_idx);
+                    }
+                }
+            }
+            for g_idx in empty_group_indices.into_iter().rev() {
+                arr.remove(g_idx);
+            }
+        } else {
+            let before = arr.len();
+            arr.retain(|item| !is_our_antigravity_handler(item, helper_path));
+            removed += before - arr.len();
+        }
+        if arr.is_empty() {
+            empty_keys.push(event.clone());
+        }
+    }
+    for key in empty_keys {
+        hooks_obj.remove(&key);
+    }
+
+    if removed > 0 {
+        let serialized = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}"))?;
+        crate::linker::write_config_locked(config_path, &serialized)
+            .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
+    }
+
+    Ok(removed)
+}
+
+/// 核验 `hooks.json` 中是否对每个期望事件都存在恰好一条归属我方的独立命名处理器。
+pub(crate) fn antigravity_hooks_verified(
+    config_path: &Path,
+    events: &[&str],
+    helper_path: &Path,
+) -> bool {
+    let Ok(doc) = load_antigravity_hooks_json(config_path) else {
+        return false;
+    };
+    let Some(hooks_obj) = doc.get("hooks").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    events.iter().all(|event| {
+        let Some(arr) = hooks_obj.get(*event).and_then(|v| v.as_array()) else {
+            return false;
+        };
+        if is_antigravity_tool_event(event) {
+            arr.iter()
+                .filter_map(|group| {
+                    group
+                        .get("matcher")
+                        .and_then(|m| m.as_str())
+                        .is_some()
+                        .then(|| group.get("hooks").and_then(|h| h.as_array()))
+                        .flatten()
+                })
+                .flat_map(|sub| sub.iter())
+                .filter(|item| is_our_antigravity_handler(item, helper_path))
+                .count()
+                == 1
+        } else {
+            arr.iter()
+                .filter(|item| is_our_antigravity_handler(item, helper_path))
+                .count()
+                == 1
+        }
+    })
+}
+
+/// Antigravity `hooks.json` 配置健康状态（供设置页信号健康度分项展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AntigravityHooksConfigState {
+    Missing,
+    Managed,
+    Unmanaged,
+    InvalidJson,
+}
+
+impl AntigravityHooksConfigState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Managed => "managed",
+            Self::Unmanaged => "unmanaged",
+            Self::InvalidJson => "invalidJson",
+        }
+    }
+}
+
+/// 核验 `hooks.json` 配置健康状态（只读，不写文件，不掩盖损坏或非托管状态）。
+pub(crate) fn antigravity_hooks_config_state(
+    config_path: &Path,
+    events: &[&str],
+    helper_path: &Path,
+) -> AntigravityHooksConfigState {
+    if !config_path.exists() {
+        return AntigravityHooksConfigState::Missing;
+    }
+    let Ok(doc) = load_antigravity_hooks_json(config_path) else {
+        return AntigravityHooksConfigState::InvalidJson;
+    };
+    let has_any_hooks = doc
+        .get("hooks")
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| !obj.is_empty());
+    if !has_any_hooks {
+        return AntigravityHooksConfigState::Missing;
+    }
+    if antigravity_hooks_verified(config_path, events, helper_path) {
+        AntigravityHooksConfigState::Managed
+    } else {
+        AntigravityHooksConfigState::Unmanaged
+    }
+}
+
+/// 返回 `~/.tuvis/bin/<tuvis-hook-listener>` 的首选安装路径（用于归属判定）。
+pub(crate) fn antigravity_hook_listener_path(home: &Path) -> PathBuf {
+    let dir = helper_install_dir(home);
+    installed_copy_path(&dir, &HOOK_LISTENER_HELPER_NAMES)
+        .unwrap_or_else(|| dir.join(HOOK_LISTENER_HELPER_NAMES[0]))
+}
+
 /// 读取所有 Hook 事件文件，返回 session_id → 事件数据的映射（键由脚本侧
 /// 文件名承载；旧 PPID 形态文件 30s TTL 内短暂并存、键永不匹配任何会话，无害）。
 /// 目录定位与 helper 写侧同源（hook_listener::default_events_dir，TUVIS_HOME debug
@@ -938,6 +1273,11 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+                if filename.starts_with("ag-view-")
+                    || filename.starts_with(crate::monitor::antigravity::statusline::STATUSLINE_FILE_PREFIX)
+                {
+                    continue; // Antigravity CLI statusLine 快照非 HookEvent，跳过避免无谓反序列化
+                }
                 let Some(sid) = filename.strip_suffix(".json") else {
                     continue; // helper 原子写的 *.tmp 中间文件在此天然跳过
                 };
@@ -1784,7 +2124,7 @@ pub(crate) fn consume_clear_events_from(
 }
 
 /// Hook 事件数据
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct HookEvent {
     pub event: String,
     pub ts: i64,
@@ -1814,6 +2154,27 @@ pub struct HookEvent {
     /// tool_name，见 [`HookEvent::tool_name`]），仅作取证/日志依据
     #[serde(default)]
     pub message: Option<String>,
+    /// Antigravity P2 可选元数据（缺席 → None，向后兼容所有现有工具事件文件）
+    #[serde(default, rename = "conversationId", skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, rename = "rootConversationId", skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
+    #[serde(default, rename = "transcriptPath", skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, rename = "terminationReason", skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
+    #[serde(default, rename = "fullyIdle", skip_serializing_if = "Option::is_none")]
+    pub fully_idle: Option<bool>,
+    #[serde(default, rename = "continuationActive", skip_serializing_if = "Option::is_none")]
+    pub continuation_active: Option<bool>,
+    #[serde(default, rename = "invocationNum", skip_serializing_if = "Option::is_none")]
+    pub invocation_num: Option<u64>,
+    #[serde(default, rename = "toolCallId", skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, rename = "stepIdx", skip_serializing_if = "Option::is_none")]
+    pub step_idx: Option<u64>,
+    #[serde(default, rename = "executionNum", skip_serializing_if = "Option::is_none")]
+    pub execution_num: Option<u64>,
 }
 
 /// T5 信号健康度：per-tool hook 通道状态（设置页「信号健康度」分区下发结构）
@@ -1836,6 +2197,12 @@ pub struct ToolSignalHealth {
     /// registered=true 恒为 None（原因只解释未注册态）；由命令层后处理填充
     ///（hook_signal_health），compute 纯函数恒置 None
     pub unregistered_reason: Option<String>,
+    /// Antigravity P2 任务 7：Hook 配置分项健康状态（missing/managed/unmanaged/invalidJson）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_state: Option<String>,
+    /// Antigravity P2 任务 7：CLI `statusLine` 配置分项健康状态（missing/managed/userCustom/invalidJson）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_state: Option<String>,
 }
 
 /// 未注册原因值：helper 未随包分发且无历史副本（kimi 注册硬前置缺席，
@@ -1885,7 +2252,16 @@ pub fn compute_tool_signal_health(
             let has_active_sessions = tool_sessions.iter().any(|s| session_is_active(&s.status));
             let last_event_at = tool_sessions
                 .iter()
-                .filter_map(|s| events.get(&s.id))
+                .filter_map(|s| {
+                    if tool_id != "antigravity" {
+                        return events.get(&s.id);
+                    }
+                    let (form, generation, pid, root) =
+                        crate::monitor::antigravity::parse_session_id(&s.id)?;
+                    if form != s.form || pid != s.pid { return None; }
+                    let tag = if form == crate::session::ProcessForm::App { "app" } else { "cli" };
+                    events.get(&format!("ag-{tag}-{root}")).filter(|event| event.ts >= generation as i64)
+                })
                 .max_by_key(|e| e.ts)
                 .map(|e| e.last_event_at.clone());
             ToolSignalHealth {
@@ -1898,6 +2274,8 @@ pub fn compute_tool_signal_health(
                 // （current_exe/home），由命令层 hook_signal_health 后处理填充，
                 // 保持本函数 tempdir/内存可测的纯度（判定见 unregistered_reason_for）
                 unregistered_reason: None,
+                hook_state: None,
+                statusline_state: None,
             }
         })
         .collect()
@@ -2109,6 +2487,32 @@ pub fn register_all_hooks() {
                 e
             ),
         }
+    }
+
+    // M1：Antigravity 专属 Hook 自动注册（绝不走通用 schema、绝不注册 PreToolUse、仅 helper 在场时注册）
+    if let (Some(hp), Some(home)) = (helper_path.as_deref(), dirs::home_dir()) {
+        let agy_config_path = antigravity_hooks_config_path(&home);
+        let agy_events = crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS;
+        if antigravity_hooks_verified(&agy_config_path, agy_events, hp) {
+            crate::database::set_setting("hooks_registered_antigravity", "true");
+            debug!("Antigravity Hook 已确认: {:?}", agy_config_path);
+        } else {
+            match register_antigravity_hooks_in_file(&agy_config_path, agy_events, hp) {
+                Ok(res) => {
+                    info!(
+                        "Hook 注册成功: Antigravity (added={}, updated={}) → {:?}",
+                        res.added, res.updated, agy_config_path
+                    );
+                    crate::database::set_setting("hooks_registered_antigravity", "true");
+                }
+                Err(e) => log::warn!(
+                    "Hook 注册失败 Antigravity → {:?}: {}",
+                    agy_config_path, e
+                ),
+            }
+        }
+    } else {
+        debug!("Antigravity helper 未随包分发，跳过 hooks 注册");
     }
 }
 
@@ -4153,6 +4557,27 @@ mod helper_install_tests {
     }
 
     #[test]
+    fn listener_first_install_and_update_prefer_native_name() {
+        let home = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = super::helper_install_dir(home.path());
+        let native = format!("tuvis-hook-listener{}", std::env::consts::EXE_SUFFIX);
+        let expected = dst.join(&native);
+        assert_eq!(super::antigravity_hook_listener_path(home.path()), expected);
+        let names = &super::HOOK_LISTENER_HELPER_NAMES;
+        std::fs::write(src.path().join(names[1]), b"other").unwrap();
+        for version in [b"v1", b"v2"] {
+            std::fs::write(src.path().join(&native), version).unwrap();
+            assert_eq!(
+                install_helper_from_to(src.path(), &dst, names).unwrap(),
+                expected
+            );
+            assert_eq!(std::fs::read(&expected).unwrap(), version);
+            assert_eq!(super::antigravity_hook_listener_path(home.path()), expected);
+        }
+    }
+
+    #[test]
     fn copies_first_existing_candidate_with_dotted_names() {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
@@ -5223,6 +5648,9 @@ mod signal_health_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -5416,5 +5844,188 @@ mod signal_health_tests {
             None,
             "其余工具未注册不带原因（值域本批仅 kimi 分支）"
         );
+    }
+
+    /// P2 任务 2：Antigravity `~/.gemini/config/hooks.json` 幂等合并/卸载与安全红线。
+    #[test]
+    fn agy_p2_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let config_path = antigravity_hooks_config_path(home);
+        let helper_path = home
+            .join(".tuvis")
+            .join("bin")
+            .join("tuvis-hook-listener");
+        let events = crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS;
+
+        // 默认事件集绝不包含 PreToolUse（H3）
+        assert!(!events.contains(&"PreToolUse"));
+        assert!(
+            register_antigravity_hooks_in_file(
+                &config_path,
+                &["SessionStart", "PreToolUse"],
+                &helper_path
+            )
+            .is_err(),
+            "默认注册函数必须拒绝 PreToolUse（H3）"
+        );
+
+        // 预置用户原有与插件处理器（含 PostToolUse 同 matcher 组下的用户自有 hook）
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let seed = serde_json::json!({
+            "hooks": {
+                "Stop": [
+                    {
+                        "name": "user-custom-stop",
+                        "command": "/usr/local/bin/my-stop-hook"
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": ".*",
+                        "hooks": [
+                            {
+                                "name": "user-post-tool",
+                                "command": "/usr/local/bin/user-post-tool"
+                            }
+                        ]
+                    }
+                ],
+                "PreToolUse": [
+                    {
+                        "name": "plugin-guard",
+                        "command": "/opt/plugin/guard"
+                    }
+                ]
+            },
+            "otherUserKey": {"keep": true}
+        });
+        std::fs::write(
+            &config_path,
+            format!("\u{feff}{}", serde_json::to_string_pretty(&seed).unwrap()),
+        )
+        .unwrap();
+
+        // 首次合并写入（含 UTF-8 BOM 输入兼容）
+        let r1 = register_antigravity_hooks_in_file(&config_path, events, &helper_path)
+            .expect("首次合并安装（含 BOM 原文件）应成功");
+        assert_eq!(r1.added, events.len());
+        assert_eq!(r1.updated, 0);
+        assert!(antigravity_hooks_verified(&config_path, events, &helper_path));
+
+        // 检查合并后结构：无 BOM、保留用户条目和其它键，绝不新增 PreToolUse
+        let raw1 = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw1.starts_with('\u{feff}'), "写回后不应保留 UTF-8 BOM");
+        let v1: serde_json::Value = serde_json::from_str(&raw1).unwrap();
+        assert_eq!(v1["otherUserKey"]["keep"], true);
+        assert_eq!(v1["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(v1["hooks"]["PreToolUse"][0]["name"], "plugin-guard");
+        let stop_entries = v1["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_entries.len(), 2, "Stop 应保留用户条目 + 我方扁平独立条目");
+        assert_eq!(
+            stop_entries[1]["type"], "command",
+            "新写入的 Antigravity Hook 处理器必须包含 type=command"
+        );
+
+        // PostToolUse 必须使用 { matcher, hooks: [...] } 嵌套结构
+        let ptu_groups = v1["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(ptu_groups.len(), 1, "应合并到同 matcher 组");
+        assert_eq!(ptu_groups[0]["matcher"], ".*");
+        let ptu_hooks = ptu_groups[0]["hooks"].as_array().unwrap();
+        assert_eq!(ptu_hooks.len(), 2, "PostToolUse 同 matcher 组应含用户 hook + 我方 hook");
+        assert_eq!(
+            ptu_hooks[1]["type"], "command",
+            "嵌套工具事件处理器同样必须包含 type=command"
+        );
+
+        // 重复安装：幂等，绝不产生重复条目（防 8→16）
+        let r2 = register_antigravity_hooks_in_file(&config_path, events, &helper_path)
+            .expect("重复安装应幂等");
+        assert_eq!(r2.added, 0);
+        assert_eq!(r2.updated, 0);
+
+        // 兼容旧条目（缺少 type 字段）：核验通过，再次注册原地补齐 type=command
+        let mut legacy_doc = v1.clone();
+        legacy_doc["hooks"]["Stop"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        let legacy_path = home.join(".gemini").join("config").join("legacy-hooks.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            antigravity_hooks_verified(&legacy_path, events, &helper_path),
+            "缺少 type 的旧条目核验仍应兼容"
+        );
+        let r_upgrade = register_antigravity_hooks_in_file(&legacy_path, events, &helper_path)
+            .expect("旧条目原地补齐 type 应成功");
+        assert_eq!(r_upgrade.added, 0);
+        assert_eq!(r_upgrade.updated, 1);
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+        assert_eq!(upgraded["hooks"]["Stop"][1]["type"], "command");
+        let v2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(v2["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(v2["hooks"]["PostToolUse"][0]["hooks"].as_array().unwrap().len(), 2);
+
+        // 卸载仅移除我方独立命名且命令路径归属 <tuvis_home>/.tuvis/bin/tuvis-hook-listener 的条目
+        // 先插入一条同名但路径不归属我方的伪造/用户条目，验证不会被误删
+        let mut v_with_foreign = v2.clone();
+        v_with_foreign["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": ANTIGRAVITY_HOOK_HANDLER_NAME,
+                "command": "/somewhere/else/not-tuvis-helper"
+            }));
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&v_with_foreign).unwrap(),
+        )
+        .unwrap();
+
+        let removed = unregister_antigravity_hooks_in_file(&config_path, &helper_path)
+            .expect("卸载应成功");
+        assert_eq!(removed, events.len(), "应仅移除我方注册的条目数");
+        assert!(!antigravity_hooks_verified(&config_path, events, &helper_path));
+
+        let v3: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let stop_after = v3["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_after.len(), 2, "用户自定义与路径不匹配的条目都必须保留");
+        assert_eq!(v3["hooks"]["PreToolUse"][0]["name"], "plugin-guard");
+        // PostToolUse 卸载后同 matcher 组下的用户 hook 必须保留
+        let ptu_after = v3["hooks"]["PostToolUse"][0]["hooks"].as_array().unwrap();
+        assert_eq!(ptu_after.len(), 1);
+        assert_eq!(ptu_after[0]["name"], "user-post-tool");
+
+        // 若 PostToolUse 组仅含我方条目，卸载时应移除整个空 matcher 组
+        let solo_path = home.join(".gemini").join("config").join("solo-hooks.json");
+        register_antigravity_hooks_in_file(&solo_path, &["PostToolUse"], &helper_path).unwrap();
+        assert_eq!(
+            unregister_antigravity_hooks_in_file(&solo_path, &helper_path).unwrap(),
+            1
+        );
+        let v_solo: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&solo_path).unwrap()).unwrap();
+        assert!(
+            v_solo["hooks"].get("PostToolUse").is_none(),
+            "清空后应移除空 PostToolUse matcher 组"
+        );
+
+        // 非法 JSON 原文件拒绝覆盖
+        let bad_path = home.join(".gemini").join("config").join("bad-hooks.json");
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+        assert!(register_antigravity_hooks_in_file(&bad_path, events, &helper_path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&bad_path).unwrap(),
+            "{ not valid json",
+            "非法 JSON 原文件必须原样保留，禁止覆盖"
+        );
+        assert!(unregister_antigravity_hooks_in_file(&bad_path, &helper_path).is_err());
     }
 }

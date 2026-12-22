@@ -96,6 +96,28 @@ describe("SessionDetail 窗口元数据显示", () => {
     expect(dot.className).not.toContain("bg-[var(--mut)]");
   });
 
+  it("Antigravity APP 不确定时显示未知并隐藏完成和未读", () => {
+    installFetch();
+    const { container } = render(
+      <SessionDetail
+        session={makeSession({
+          agentType: "antigravity",
+          statusUncertain: true,
+          unread: true,
+          form: "app",
+          title: "已知标题",
+          lastActivityAt: "",
+          status: "idle",
+        })}
+        onBack={() => {}}
+      />
+    );
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText(/Antigravity APP/)).toBeInTheDocument();
+    expect(within(header).getByText(/回合状态未知/)).toBeInTheDocument();
+    expect(header.querySelector("span.rounded-full.h-2\\.5")).toHaveClass("bg-[var(--mut)]");
+  });
+
   it("有标题但没有活动时间的窗口仍显示未知提示和灰色状态点", () => {
     installFetch();
     const { container } = render(
@@ -685,6 +707,21 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     // Bug 5 修复锚点：渲染容器必须挂 .md-body 排版类（mobile.css 提供
     // 标题分级/列表符号/引用边框/表格边框，对抗 preflight 重置）
     expect(h2!.closest(".md-body")).toBeTruthy();
+  });
+
+  it("待确认空闲不进入总结模式，保留服务端展开的过程条目", async () => {
+    installFetch();
+    routes.messages = [
+      msg({ seq: 1, kind: "thinking", content: "尚在核对的过程", collapsed: false }),
+    ];
+    render(
+      <SessionDetail
+        session={makeSession({ status: "idle", statusUncertain: true })}
+        onBack={() => {}}
+      />
+    );
+    expect(await screen.findByText("尚在核对的过程")).toBeTruthy();
+    expect(screen.queryByTestId("summary-banner")).toBeNull();
   });
 
   it("W4：总结模式只有单一过程开关；全展开、混合、全收起都显示下一动作", async () => {

@@ -118,9 +118,20 @@ pub struct CursorDelta {
     pub state_json: String,
 }
 
+/// 每次调用与其计量桶和会话维度同行。保留可缺失的原始字段，不保存对话正文。
+#[derive(Debug, Clone)]
+pub struct IdentifiedCall {
+    pub strength: u8,
+    pub step: crate::monitor::antigravity::transcript::ModelStep,
+    pub detail: DetailDelta,
+    pub session: std::sync::Arc<SessionDimDelta>,
+}
+
 /// 一个源一轮采集的全部产物
 #[derive(Debug, Clone, Default)]
 pub struct SourceDelta {
+    /// 需要在去重后才可折叠的原始调用，与普通增量行互斥。
+    pub identified_calls: Vec<IdentifiedCall>,
     pub details: Vec<DetailDelta>,
     pub sessions: Vec<SessionDimDelta>,
     pub cursors: Vec<CursorDelta>,

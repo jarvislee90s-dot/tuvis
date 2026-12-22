@@ -836,8 +836,8 @@ describe("UsageCostCard · 四维分组与 Top5（2026-12-09 Task 5）", () => {
     await waitFor(() => expect(screen.getByTestId("usage-cost-body")).toBeTruthy());
     expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-    // 增量 Task 5 三档按钮固定顺序：渠道 → 模型 → 全部（本 Harness 受控为渠道）
-    const dims = ["billingProfile", "model", "total"] as const;
+    // 增量 Task 5 四档按钮固定顺序：渠道 → 模型 → 工具 → 全部（本 Harness 受控为渠道）
+    const dims = ["billingProfile", "model", "tool", "total"] as const;
     const buttons = dims.map((dim) => screen.getByTestId(`usage-cost-group-${dim}`));
     for (let i = 1; i < buttons.length; i += 1) {
       expect(buttons[i - 1].compareDocumentPosition(buttons[i])).toBe(
@@ -1205,11 +1205,11 @@ describe("UsageCostCard · 费用趋势图接线（增量 Task 5）", () => {
     await screen.findByTestId("usage-cost-body");
     await screen.findByTestId("usage-cost-trend-svg");
 
-    // 共用维度按钮三档，全部最右默认；含 total 不含 tool/project
-    const ids = screen.getAllByTestId(/^usage-cost-group-(billingProfile|model|total)$/);
-    expect(ids).toHaveLength(3);
+    // 共用维度按钮四档，全部最右默认
+    const ids = screen.getAllByTestId(/^usage-cost-group-(billingProfile|model|tool|total)$/);
+    expect(ids).toHaveLength(4);
     expect(screen.getByTestId("usage-cost-group-total")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.queryByTestId("usage-cost-group-tool")).toBeNull();
+    expect(screen.getByTestId("usage-cost-group-tool")).toHaveTextContent("按工具");
 
     // 全部图：单蓝柱，无分组图例/展开按钮
     expect(screen.getAllByTestId("usage-cost-trend-bar").length).toBeGreaterThan(0);
@@ -1226,6 +1226,16 @@ describe("UsageCostCard · 费用趋势图接线（增量 Task 5）", () => {
       view: "total",
       fallbackRate: "7.2",
     });
+    restore();
+  });
+
+  it("按工具同时切换费用图和明细的查询维度", async () => {
+    const { restore } = renderCardWithTrend("total");
+    await screen.findByTestId("usage-cost-trend-svg");
+    fireEvent.click(screen.getByTestId("usage-cost-group-tool"));
+    await screen.findByTestId("usage-cost-trend-legend");
+    expect(callsOf("usage_cost_trend").at(-1)?.[1]).toMatchObject({ view: "tool" });
+    expect(callsOf("usage_grouped_costs").at(-1)?.[1]).toMatchObject({ groupBy: "tool" });
     restore();
   });
 

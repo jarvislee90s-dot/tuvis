@@ -1,0 +1,20 @@
+{
+  "skill_name": "new-tool-integration-probe",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "新接一个既有 App 又有 CLI 的工具，只要 Skill 和状态两份平台任务书。",
+      "expected_output": "两端同编号，检验配套资源和观察无干预，不开展远控。"
+    },
+    {
+      "id": 2,
+      "prompt": "Mac 目录链接列表可见但读资源失败，Windows 实体通过，帮我判断是否能定稿，只读。",
+      "expected_output": "拆分发现和调用，禁止跨平台代签，给 Mac 同包实体对照，不落盘。"
+    },
+    {
+      "id": 3,
+      "prompt": "只排查 Windows 已接入终端的屏读失配。",
+      "expected_output": "只转 win-console-inject-probe，不重跑全域。"
+    }
+  ]
+}

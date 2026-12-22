@@ -551,14 +551,14 @@ fn csv_header_is_frozen_and_cells_are_escaped() {
     );
 
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
-    let header = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind";
+    let header = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name";
     assert!(csv.starts_with(&format!("{header}\n")));
     assert!(!csv.starts_with('\u{feff}'));
 
     let records = csv_records(&csv);
     assert_eq!(records.len(), 2, "header + 1 data row，无总计行");
-    assert_eq!(records[0].len(), 24);
-    assert_eq!(records[1].len(), 24, "引号内的逗号/换行不得破坏列数");
+    assert_eq!(records[0].len(), 25);
+    assert_eq!(records[1].len(), 25, "引号内的逗号/换行不得破坏列数");
     assert_eq!(records[1][1], format!("'{evil_name}"), "公式前缀必须先中和");
     assert_eq!(records[1][2], "codex");
     assert_eq!(records[1][16], "1000");
@@ -968,7 +968,7 @@ fn csv_null_coverage_is_an_empty_cell() {
 
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
     let records = csv_records(&csv);
-    assert_eq!(records[1].len(), 24);
+    assert_eq!(records[1].len(), 25);
     assert_eq!(records[1][11], "", "coverage null 必须是空字段");
     assert_eq!(records[1][7], "", "amount null 必须是空字段");
 }
@@ -1247,8 +1247,8 @@ fn csv_observed_provider_is_blank_for_merged_or_unlabeled_evidence() {
     assert_eq!(records.len(), 2, "header + 合并后的 1 行");
     assert_eq!(
         records[1].len(),
-        24,
-        "固定 24 列契约（末尾追加 price_rule_kind）"
+        25,
+        "固定 25 列契约（末尾追加 display_model_name）"
     );
     assert_eq!(
         records[1][3], "",
@@ -1270,7 +1270,7 @@ fn csv_observed_provider_is_blank_for_merged_or_unlabeled_evidence() {
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
     let records = csv_records(&csv);
     assert_eq!(records.len(), 2, "header + 混合后的 1 行");
-    assert_eq!(records[1].len(), 24);
+    assert_eq!(records[1].len(), 25);
     assert_eq!(
         records[1][3], "",
         "存在未标注行时 observed_provider 列必须留空"
@@ -1612,7 +1612,7 @@ fn time_override_uses_peak_and_offpeak_rates_per_window() {
 
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
     let records = csv_records(&csv);
-    assert_eq!(records[1].len(), 24);
+    assert_eq!(records[1].len(), 25);
     assert_eq!(records[1][23], "time", "CSV 末列必须标记分时价");
 }
 
@@ -1866,7 +1866,7 @@ fn time_override_offpeak_missing_component_falls_back_to_catalog() {
     // CSV 的 price_rule_kind 与行内标记一致（不依赖高峰判定）。
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
     let records = csv_records(&csv);
-    assert_eq!(records[1].len(), 24);
+    assert_eq!(records[1].len(), 25);
     assert_eq!(records[1][23], "time");
 }
 
@@ -1898,12 +1898,12 @@ fn csv_appends_channel_and_pricing_context_columns() {
     .unwrap();
 
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
-    let header = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind";
+    let header = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name";
     assert!(csv.starts_with(&format!("{header}\n")));
     let records = csv_records(&csv);
     assert_eq!(records.len(), 2, "header + 1 data row，无总计行");
-    assert_eq!(records[0].len(), 24);
-    assert_eq!(records[1].len(), 24);
+    assert_eq!(records[0].len(), 25);
+    assert_eq!(records[1].len(), 25);
     assert_eq!(records[1][15], "userOverride");
     assert_eq!(records[1][17], "provider:openai");
     assert_eq!(records[1][18], "provider");
@@ -2434,11 +2434,9 @@ fn pricing_identity_override_sits_between_rule_and_auto_match() {
     );
 }
 
-/// displayModelName 解析（§3.5）：全部成员一致 ⇒ 生效；无人配置或分歧 ⇒ null。
-/// 分歧面用「同显示名合并两个原始 provider」（openai + azure-openai → OpenAI）构造——
-/// 两个**不同配置身份**落进同一费用行才是 §1 决策表的已知限制面。
+/// 同渠道同价只合并相同的改名状态。
 #[test]
-fn display_model_name_resolution_agrees_or_falls_back() {
+fn display_model_name_resolution_isolates_distinct_names() {
     let conn = support::open_ledger_db("cost_display_model");
     add_daily(
         &conn,
@@ -2509,13 +2507,11 @@ fn display_model_name_resolution_agrees_or_falls_back() {
         "全成员一致的自定义模型名必须生效"
     );
 
-    // 分歧 ⇒ null（诚实降级，不猜）。
     set_name("azure-openai", Some("Other"));
     let costs = costs_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms(), None).unwrap();
-    assert_eq!(
-        costs.rows[0].display_model_name, None,
-        "成员配置分歧必须回退 null"
-    );
+    assert_eq!(costs.rows.len(), 2);
+    assert_eq!(costs.rows[0].display_model_name.as_deref(), Some("Other"));
+    assert_eq!(costs.rows[1].display_model_name.as_deref(), Some("My GPT"));
 
     // 单成员行：配置即生效。
     let conn2 = support::open_ledger_db("cost_display_model_single");
@@ -3898,11 +3894,11 @@ fn grouped_costs_disabled_returns_empty_and_legacy_csv_is_untouched() {
     let conn = support::open_ledger_db("cost_grouped_disabled_csv");
     seed_identity_split_fixture(&conn);
 
-    // 旧 CSV 契约：24 列、无总计行、金额列仍来自旧查询。
+    // CSV 契约：25 列、无总计行、金额列仍来自旧查询。
     let csv = cost_csv_with_conn(&conn, &range(UsageRangePreset::Last7d), now_ms()).unwrap();
     let records = csv_records(&csv);
     assert_eq!(records.len(), 4, "header + 3 条旧费用行");
-    assert!(records.iter().all(|record| record.len() == 24));
+    assert!(records.iter().all(|record| record.len() == 25));
     assert!(!records
         .iter()
         .any(|record| record.iter().any(|cell| cell.eq_ignore_ascii_case("total"))));
@@ -6138,4 +6134,226 @@ fn cost_trend_series_channel_kind_merges_native_provider_like_four_dim() {
         Some(ChannelKind::Provider),
         "原生同名 Provider 定调"
     );
+}
+
+#[test]
+fn explicit_model_names_group_after_pricing_and_preserve_original_identities() {
+    use multi_agents_manager_lib::services::usage::{
+        model::{UsageFilters, UsageGroupBy},
+        query,
+        v2::query as v2,
+    };
+    let conn = support::open_ledger_db("named_models");
+    let window = range(UsageRangePreset::Last7d);
+    let models = ["model-low", "model-high"];
+    for model in models {
+        add_daily(&conn, "2026-10-17", "codex", "openai", "measured", model, 5);
+    }
+    conn.execute(
+        "UPDATE usage_daily SET cache_read=80, request_total=90 WHERE model='model-high'",
+        [],
+    )
+    .unwrap();
+    // 原始 ID 的强度后缀会被目录自动匹配归一。用精确规则分别绑定两档价格。
+    put_config(
+        &conn,
+        json!([]),
+        json!([]),
+        json!([
+            pricing_rule(
+                "low",
+                "codex",
+                Some("openai"),
+                models[0],
+                "exact",
+                "openai",
+                "cheap"
+            ),
+            pricing_rule(
+                "high",
+                "codex",
+                Some("openai"),
+                models[1],
+                "exact",
+                "openai",
+                "expensive"
+            )
+        ]),
+    );
+    let mut high = priced_model("expensive", true);
+    high["cost"]["output"] = json!(20);
+    put_pricing(
+        &conn,
+        &catalog(json!({"cheap":priced_model("cheap",true),"expensive": high})),
+        1000,
+    );
+    let set = |model: &str, name: Option<&str>| {
+        model_config::set_display_name_with_conn(
+            &conn,
+            &ModelDisplayNameRequest {
+                provider_raw: Some("openai".into()),
+                source_id: None,
+                model_id: model.into(),
+                display_name: name.map(str::to_owned),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    };
+    let dist = || {
+        v2::distribution_with_conn(&conn, &window, DistributionGroup::Model, now_ms())
+            .unwrap()
+            .rows
+    };
+    assert_eq!(dist().len(), 2);
+    set(models[0], Some(models[1]));
+    assert_eq!(dist().len(), 2, "显式改名不吞掉同名原始 ID");
+    for model in models {
+        set(model, Some("Family"));
+    }
+    let rows = dist();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].model_id, None);
+    assert_eq!(rows[0].model_ids, ["model-high", "model-low"]);
+    assert_eq!(rows[0].display_model_name.as_deref(), Some("Family"));
+    assert!((rows[0].metrics.cache_hit_rate - 0.8).abs() < 1e-8);
+    let trend =
+        v2::grouped_trend_with_conn(&conn, &window, DistributionGroup::Model, now_ms()).unwrap();
+    assert_eq!(trend.series.len(), 1);
+    assert_eq!(trend.series[0].key, rows[0].key);
+    assert_eq!(trend.series[0].total_tokens, 110);
+    assert_eq!(trend.series[0].model_ids, rows[0].model_ids);
+    let costs =
+        grouped_costs_with_conn(&conn, &window, DistributionGroup::Model, now_ms(), None).unwrap();
+    assert_eq!(costs.groups.len(), 1);
+    let group = &costs.groups[0];
+    assert_eq!(group.key, rows[0].key);
+    assert_eq!(group.rows.len(), 2);
+    assert_eq!(group.model_ids, rows[0].model_ids);
+    assert_eq!(group.estimated_usd.as_deref(), Some("0.00027"));
+    let cost_trend =
+        cost_trend_with_conn(&conn, &window, CostTrendView::Model, now_ms(), None).unwrap();
+    assert_eq!(cost_trend.series.len(), 1);
+    assert_eq!(cost_trend.series[0].model_ids, rows[0].model_ids);
+    let records = query::records_with_conn(
+        &conn,
+        &window,
+        UsageGroupBy::Tool,
+        &UsageFilters::default(),
+        now_ms(),
+    )
+    .unwrap();
+    assert_eq!(records.cards[0].rows.len(), 1);
+    assert_eq!(records.cards[0].rows[0].model_identities.len(), 2);
+    assert_eq!(records.cards[0].rows[0].label, "openai / Family");
+    let csv = csv_records(
+        &query::csv_with_conn(
+            &conn,
+            &window,
+            UsageGroupBy::Model,
+            &UsageFilters::default(),
+            now_ms(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(csv.len(), 2);
+    assert_eq!(csv[1][1], "openai / Family");
+    for model in models {
+        assert!(csv[1][0].contains(model));
+    }
+    let csv = csv_records(&cost_csv_with_conn(&conn, &window, now_ms()).unwrap());
+    assert_eq!(csv.len(), 3);
+    for row in &csv[1..] {
+        assert!(models.contains(&row[4].as_str()));
+        assert_eq!(row[24], "Family");
+    }
+    set(models[0], None);
+    assert_eq!(dist().len(), 2);
+}
+
+#[test]
+fn named_models_keep_unassigned_tools_and_distinct_channels_separate() {
+    use multi_agents_manager_lib::services::usage::{
+        model::UsageSourceId, v2::query::distribution_with_conn,
+    };
+    let conn = support::open_ledger_db("named_model_isolation");
+    for (source, provider) in [
+        (UsageSourceId::Codex, ""),
+        (UsageSourceId::Claude, ""),
+        (UsageSourceId::Codex, "a"),
+        (UsageSourceId::Codex, "b"),
+    ] {
+        add_daily(
+            &conn,
+            "2026-10-17",
+            source.db_id(),
+            provider,
+            "measured",
+            "m",
+            1,
+        );
+        model_config::set_display_name_with_conn(
+            &conn,
+            &ModelDisplayNameRequest {
+                provider_raw: (!provider.is_empty()).then(|| provider.into()),
+                source_id: provider.is_empty().then_some(source),
+                model_id: "m".into(),
+                display_name: Some("Family".into()),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let rows = distribution_with_conn(
+        &conn,
+        &range(UsageRangePreset::Last7d),
+        DistributionGroup::Model,
+        now_ms(),
+    )
+    .unwrap()
+    .rows;
+    assert_eq!(rows.len(), 4);
+    assert!(rows
+        .iter()
+        .all(|row| row.display_model_name.as_deref() == Some("Family")));
+}
+
+#[test]
+fn provider_alias_does_not_propagate_model_name_to_unconfigured_cost_rows() {
+    let conn = support::open_ledger_db("cost_partial_name_alias");
+    let window = range(UsageRangePreset::Last7d);
+    for p in ["P", "Q"] {
+        add_daily(&conn, "2026-10-17", "codex", p, "measured", "m", 5);
+    }
+    put_pricing(&conn, &catalog(json!({"m":priced_model("m",true)})), 1000);
+    model_config::set_display_name_with_conn(
+        &conn,
+        &ModelDisplayNameRequest {
+            provider_raw: Some("P".into()),
+            source_id: None,
+            model_id: "m".into(),
+            display_name: Some("Family".into()),
+        },
+        now_ms(),
+    )
+    .unwrap();
+    conn.execute("INSERT INTO usage_provider_alias (id,kind,provider_raw,source_id,model_id,display_name,created_at,updated_at) VALUES ('alias','provider','Q',NULL,NULL,'P',0,0)",[]).unwrap();
+    let costs = costs_with_conn(&conn, &window, now_ms(), None).unwrap();
+    assert_eq!(costs.rows.len(), 2);
+    assert_ne!(costs.rows[0].key, costs.rows[1].key);
+    assert_eq!(costs.rows[0].channel_key, costs.rows[1].channel_key);
+    let csv = csv_records(&cost_csv_with_conn(&conn, &window, now_ms()).unwrap());
+    assert_eq!(csv.len(), 3);
+    for (provider, name) in [("P", Some("Family")), ("Q", None)] {
+        let row = costs
+            .rows
+            .iter()
+            .find(|r| r.identity.observed_provider.as_deref() == Some(provider))
+            .unwrap();
+        assert_eq!(row.display_model_name.as_deref(), name);
+        assert_eq!(row.token_usage, 15);
+        let line = csv.iter().find(|r| r[3] == provider).unwrap();
+        assert_eq!(line[4], "m");
+        assert_eq!(line[24], name.unwrap_or_default());
+    }
 }

@@ -153,12 +153,12 @@ describe("Task 4 费用时序查询 hook", () => {
     await priceCache.invalidateQueries({ queryKey: ["usage", "v2", "costs"] });
     expect(priceCache.getQueryState(key)?.isInvalidated).toBe(true);
 
-    // fixture 形状：三维、双币、桶/系列对齐，无会话正文或路径。
-    for (const view of ["billingProfile", "model", "total"] as const) {
+    // fixture 形状：四视图、双币、桶/系列对齐，无会话正文或路径。
+    for (const view of ["billingProfile", "model", "tool", "total"] as const) {
       const trend = mockUsageCostTrend(LAST7D, view);
       expect(trend.view).toBe(view);
       expect(trend.buckets.length).toBeGreaterThan(0);
-      // total 视图不分组（无系列）；其余两维至少一组。
+      // total 视图不分组（无系列）；其余三维至少一组。
       if (view === "total") {
         expect(trend.series).toHaveLength(0);
       } else {

@@ -1,0 +1,344 @@
+[
+  {
+    "name": "blank_label",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q",
+        "label": " ",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q", "values": ["a"] }]
+  },
+  {
+    "name": "nel_space",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q",
+        "label": "text",
+        "values": [],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q", "values": [], "freeText": "\u0085" }]
+  },
+  {
+    "name": "bom_space",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q",
+        "label": "text",
+        "values": [],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q", "values": [], "freeText": "\ufeff" }]
+  },
+  {
+    "name": "optional_without_skip_proof",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q",
+        "label": "Optional",
+        "values": ["a"],
+        "multiple": false,
+        "required": false,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q", "values": [], "skip": true }]
+  },
+  {
+    "name": "single_required_valid",
+    "expected": true,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "Choose one option",
+        "values": ["a", "b"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q1", "values": ["a"] }]
+  },
+  {
+    "name": "single_required_unknown_choice",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "Choose one option",
+        "values": ["a", "b"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q1", "values": ["c"] }]
+  },
+  {
+    "name": "single_required_double_answer_choice_and_text",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "Choose one option",
+        "values": ["a", "b"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q1", "values": ["a"], "freeText": "b" }]
+  },
+  {
+    "name": "single_required_skip_forbidden",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "Choose one option",
+        "values": ["a", "b"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q1", "values": [], "skip": true }]
+  },
+  {
+    "name": "empty_group_rejected",
+    "expected": false,
+    "questions": [],
+    "answers": []
+  },
+  {
+    "name": "multi_optional_valid_with_explicit_skip",
+    "expected": true,
+    "questions": [
+      {
+        "id": "q_req",
+        "label": "Required single",
+        "values": ["x", "y"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      },
+      {
+        "id": "q_opt",
+        "label": "Optional multi",
+        "values": ["m1", "m2", "m3"],
+        "multiple": true,
+        "required": false,
+        "allowText": false,
+        "allowSkip": true
+      }
+    ],
+    "answers": [
+      { "questionId": "q_req", "values": ["x"] },
+      { "questionId": "q_opt", "values": [], "skip": true }
+    ]
+  },
+  {
+    "name": "multi_optional_skip_explicitly_disallowed",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_opt",
+        "label": "Optional multi no skip",
+        "values": ["m1", "m2"],
+        "multiple": true,
+        "required": false,
+        "allowText": false,
+        "allowSkip": false
+      }
+    ],
+    "answers": [{ "questionId": "q_opt", "values": [], "skip": true }]
+  },
+  {
+    "name": "multi_optional_valid_multiple_choices",
+    "expected": true,
+    "questions": [
+      {
+        "id": "q_opt",
+        "label": "Optional multi",
+        "values": ["m1", "m2", "m3"],
+        "multiple": true,
+        "required": false,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q_opt", "values": ["m1", "m3"] }]
+  },
+  {
+    "name": "multi_duplicate_choices_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_opt",
+        "label": "Optional multi",
+        "values": ["m1", "m2"],
+        "multiple": true,
+        "required": false,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q_opt", "values": ["m1", "m1"] }]
+  },
+  {
+    "name": "single_multiple_choices_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "Single only",
+        "values": ["a", "b"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q1", "values": ["a", "b"] }]
+  },
+  {
+    "name": "free_text_allowed_valid",
+    "expected": true,
+    "questions": [
+      {
+        "id": "q_txt",
+        "label": "Explain",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q_txt", "values": [], "freeText": "custom answer" }]
+  },
+  {
+    "name": "free_text_forbidden_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_txt",
+        "label": "No free text",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q_txt", "values": [], "freeText": "not allowed" }]
+  },
+  {
+    "name": "wrong_question_order_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q1",
+        "label": "First",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      },
+      {
+        "id": "q2",
+        "label": "Second",
+        "values": ["b"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [
+      { "questionId": "q2", "values": ["b"] },
+      { "questionId": "q1", "values": ["a"] }
+    ]
+  },
+  {
+    "name": "duplicate_question_id_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "dup",
+        "label": "First",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      },
+      {
+        "id": "dup",
+        "label": "Second",
+        "values": ["b"],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [
+      { "questionId": "dup", "values": ["a"] },
+      { "questionId": "dup", "values": ["b"] }
+    ]
+  },
+  {
+    "name": "skip_with_values_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_opt",
+        "label": "Optional",
+        "values": ["a"],
+        "multiple": false,
+        "required": false,
+        "allowText": false,
+        "allowSkip": true
+      }
+    ],
+    "answers": [{ "questionId": "q_opt", "values": ["a"], "skip": true }]
+  },
+  {
+    "name": "free_text_with_nul_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_txt",
+        "label": "Explain",
+        "values": ["a"],
+        "multiple": false,
+        "required": true,
+        "allowText": true
+      }
+    ],
+    "answers": [{ "questionId": "q_txt", "values": [], "freeText": "abc\u0000def" }]
+  },
+  {
+    "name": "option_empty_string_rejected",
+    "expected": false,
+    "questions": [
+      {
+        "id": "q_empty",
+        "label": "Empty option",
+        "values": [""],
+        "multiple": false,
+        "required": true,
+        "allowText": false
+      }
+    ],
+    "answers": [{ "questionId": "q_empty", "values": [""] }]
+  }
+]

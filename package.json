@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "release:version": "node scripts/release-version.mjs",
     "tauri": "tauri",
-    "tauri:dev": "node scripts/dev-preflight.mjs && pnpm build:mobile && tauri dev --features hook-listener",
+    "tauri:dev": "node scripts/dev-preflight.mjs && pnpm build:mobile && cargo build --manifest-path src-tauri/Cargo.toml --bin tuvis-hook-listener --features hook-listener && tauri dev --features hook-listener",
     "tauri:build": "tauri build --bundles nsis --features marker-helper --config src-tauri/tauri.release.conf.json",
     "release": "bash scripts/release.sh",
     "release:macos": "bash scripts/release.sh",

@@ -9871,6 +9871,9 @@ mod tests {
 
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             id: SESSION_ID.to_string(),
             agent_type: AgentType::OpenCode,
             project_name: "project".to_string(),

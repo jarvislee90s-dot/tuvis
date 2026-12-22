@@ -364,6 +364,11 @@ pub struct IdentityUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DistributionRow {
+    /// 显式改名组保留全部原始 ID，多个 ID 时 model_id 为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_model_name: Option<String>,
     pub key: String,
     /// 兼容字段：渠道维度为显示名或 i18n 键；模型维度放原始 `model_id`。
     pub label: String,
@@ -439,6 +444,11 @@ pub struct GroupedTrendBucket {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupedTrendSeries {
+    /// 显式改名组保留全部原始 ID，多个 ID 时 model_id 为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_model_name: Option<String>,
     pub key: String,
     pub label: String,
     pub source_ids: Vec<UsageSourceId>,
@@ -484,6 +494,9 @@ pub struct UsageGroupedTrend {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageCostGroup {
+    /// 显式改名组保留全部原始 ID，多个 ID 时 model_id 为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_ids: Vec<String>,
     /// 稳定组 key（与趋势/分布共用 `distribution_slot`；标签不参与 key）。
     pub key: String,
     pub label: String,
@@ -545,6 +558,7 @@ pub struct UsageGroupedCosts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CostTrendView {
+    Tool,
     BillingProfile,
     Model,
     Total,
@@ -605,6 +619,11 @@ pub struct CostTrendBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostTrendSeries {
+    /// 显式改名组保留全部原始 ID，多个 ID 时 model_id 为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_model_name: Option<String>,
     pub key: String,
     pub label: String,
     pub source_ids: Vec<UsageSourceId>,

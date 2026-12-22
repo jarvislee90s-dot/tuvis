@@ -2180,6 +2180,7 @@ describe("RemoteSection Codex 自动适配（S5 换装）", () => {
       "codex",
       "dsh",
       "zcode",
+      "antigravity",
       "opencode",
     ]);
     const dshHeader = screen.getByTestId("tool-config-header-dsh");

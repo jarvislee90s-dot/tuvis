@@ -92,6 +92,7 @@ pub enum RouteOutcome {
 /// 它按形态分派。
 fn tool_gate(tool: &str) -> Option<(&'static str, String)> {
     match tool {
+        "antigravity" => Some(("antigravity_read_only", "Antigravity 仅支持远程只读".into())),
         "workbuddy" => Some(("blackbox", "WorkBuddy 黑盒，无外部写 API".into())),
         "dsh" => Some(("blackbox", "dsh 写通道另评（web API/插件生态）".into())),
         "openclaw" => Some(("blackbox", "OpenClaw 走 gateway，另评".into())),
@@ -214,6 +215,17 @@ pub fn has_terminal_candidate(outcome: &RouteOutcome) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_p4a_never_routes_to_terminal_or_headless() {
+        for form in [ProcessForm::App, ProcessForm::Cli] {
+            for platform in ["windows", "macos", "linux"] {
+                for pid in [0, 42] {
+                    assert!(matches!(route("antigravity", form, pid, platform), RouteOutcome::NotInjectable { .. }));
+                }
+            }
+        }
+    }
 
     fn cli() -> ProcessForm {
         ProcessForm::Cli

@@ -107,6 +107,9 @@ pub const fn scan_namespace(source: UsageSourceId) -> &'static str {
         UsageSourceId::WorkBuddy => "usage-workbuddy",
         UsageSourceId::ZCode => "usage-zcode",
         UsageSourceId::Dsh => "usage-dsh",
+        UsageSourceId::AntigravityApp => "usage-antigravity-app",
+        UsageSourceId::AntigravityCli => "usage-antigravity-cli",
+        UsageSourceId::AntigravityUnknown => "usage-antigravity-unknown",
     }
 }
 
@@ -169,6 +172,15 @@ impl<'a> CollectContext<'a> {
         path: &Path,
         file_key: &str,
     ) -> std::io::Result<super::stream::IncrementalRead> {
+        self.read_incremental_from(path, file_key, self.cursor_of(file_key))
+    }
+
+    pub(crate) fn read_incremental_from(
+        &self,
+        path: &Path,
+        file_key: &str,
+        previous: Option<&CursorDelta>,
+    ) -> std::io::Result<super::stream::IncrementalRead> {
         self.reads.set(self.reads.get() + 1);
         if !self.seen.borrow_mut().insert(path.to_path_buf()) {
             self.repeat.set(self.repeat.get() + 1);
@@ -177,8 +189,7 @@ impl<'a> CollectContext<'a> {
                 path.display()
             );
         }
-        let prev = self.cursors.get(file_key).cloned();
-        let r = super::stream::read_incremental(path, file_key, prev.as_ref())?;
+        let r = super::stream::read_incremental(path, file_key, previous)?;
         self.bytes.set(self.bytes.get() + r.bytes_read);
         // **W-17**：游标表的键（`file_key`）与行内 `session_id` 必须恒等。四条第 4 参路径里
         // 只有 L2 快速路返回 `next: p.clone()`（行键跟着 `prev.session_id` 走，不看入参），
@@ -284,7 +295,7 @@ fn collect_sources(
     home: &Path,
     collectors: Vec<Box<dyn UsageCollector>>,
     load_cursors: &dyn Fn(&str) -> HashMap<String, CursorDelta>,
-    apply: &dyn Fn(UsageSourceId, &SourceDelta) -> Result<(), UsageError>,
+    apply: &dyn Fn(UsageSourceId, &SourceDelta) -> Result<i64, UsageError>,
 ) -> (Vec<UsageSourceStatus>, i64) {
     // 总开关关闭（说明书 §P7）：**在读游标（全局 DB 入口）之前**返回——不采集、不落库。
     if !enabled {
@@ -293,10 +304,39 @@ fn collect_sources(
     }
     let mut statuses = Vec::new();
     let mut total = 0i64;
+    let mut agy = Vec::new();
+    let mut commit = |mut status: UsageSourceStatus, delta: SourceDelta| {
+        let sid = status.source_id;
+        if status.ok {
+            match apply(sid, &delta) {
+                Ok(count) => status.new_records = count,
+                Err(e) => {
+                    // W-06：单源落库失败 = 本源的 ok=false + errorCode，整轮继续（不中断、不上抛）
+                    status.ok = false;
+                    status.error_code = Some(e.code.clone());
+                    // **批级回滚**（评审 M-1 更正）：ledger 是「一批 = 一个短事务」的**批级**提交
+                    // （`ledger.rs` 的 `plan_batches` + `write_one_batch`），游标批排在最后 →
+                    // 失败时**前几批很可能已经落盘**。本字段按「本轮**确认完整落库**」口径报 0
+                    // （不能报 delta 里的「计划写入行数」：那会让调用方把没落盘的行也算进去）。
+                    // 残留的「已提交但游标未推进 → 下轮重扫该文件」是 D-16 已接受的代价
+                    // （宁可重扫，不可漏）；其对增量累加账的重复计入风险已登记上报（见 fix report 疑虑）。
+                    status.new_records = 0;
+                    log::warn!(
+                        "usage: 源 {} 落库失败 [{}]: {}",
+                        sid.db_id(),
+                        e.code,
+                        e.detail
+                    );
+                }
+            }
+        }
+        total += status.new_records;
+        statuses.push(status);
+    };
     for c in collectors {
         let sid = c.source_id();
         let cursors = load_cursors(sid.db_id());
-        let (mut status, delta, stats) = collect_source(c.as_ref(), home, now_ms, &cursors);
+        let (status, delta, stats) = collect_source(c.as_ref(), home, now_ms, &cursors);
         if stats.repeat_reads > 0 {
             log::warn!(
                 "usage: 源 {} 本轮存在重复文件读取 {} 次（违反「一遍扫描」纪律）",
@@ -304,28 +344,15 @@ fn collect_sources(
                 stats.repeat_reads
             );
         }
-        if status.ok {
-            if let Err(e) = apply(sid, &delta) {
-                // W-06：单源落库失败 = 本源的 ok=false + errorCode，整轮继续（不中断、不上抛）
-                status.ok = false;
-                status.error_code = Some(e.code.clone());
-                // **批级回滚**（评审 M-1 更正）：ledger 是「一批 = 一个短事务」的**批级**提交
-                // （`ledger.rs` 的 `plan_batches` + `write_one_batch`），游标批排在最后 →
-                // 失败时**前几批很可能已经落盘**。本字段按「本轮**确认完整落库**」口径报 0
-                // （不能报 delta 里的「计划写入行数」：那会让调用方把没落盘的行也算进去）。
-                // 残留的「已提交但游标未推进 → 下轮重扫该文件」是 D-16 已接受的代价
-                // （宁可重扫，不可漏）；其对增量累加账的重复计入风险已登记上报（见 fix report 疑虑）。
-                status.new_records = 0;
-                log::warn!(
-                    "usage: 源 {} 落库失败 [{}]: {}",
-                    sid.db_id(),
-                    e.code,
-                    e.detail
-                );
-            }
+        if sid.is_antigravity() {
+            agy.push((status, delta));
+        } else {
+            commit(status, delta);
         }
-        total += status.new_records;
-        statuses.push(status);
+    }
+    super::collectors::antigravity::reconcile(&mut agy);
+    for (status, delta) in agy {
+        commit(status, delta);
     }
     (statuses, total)
 }
@@ -374,8 +401,15 @@ pub fn run_collection(now_ms: i64) -> UsageCollectResult {
     let home = dirs::home_dir().unwrap_or_default();
     let load_cursors = |sid: &str| crate::database::dao::usage::load_cursors(sid);
     // 落库走 `ledger::apply_delta`（分批短事务 + 批间让出，GC 2）；返回值只用于成败判定
-    let apply =
-        |sid: UsageSourceId, delta: &SourceDelta| ledger::apply_delta(sid, delta).map(|_| ());
+    let apply = |sid: UsageSourceId, delta: &SourceDelta| {
+        ledger::apply_delta(sid, delta).map(|stats| {
+            if sid.is_antigravity() {
+                stats.inserted_calls
+            } else {
+                delta.new_records
+            }
+        })
+    };
     let (sources, total) = collect_sources(
         settings.enabled,
         now_ms,
@@ -1532,7 +1566,7 @@ mod tests {
             loads.fetch_add(1, Ordering::SeqCst);
             HashMap::new()
         };
-        let apply = |_: UsageSourceId, _: &SourceDelta| Ok(());
+        let apply = |_: UsageSourceId, delta: &SourceDelta| Ok(delta.new_records);
         let (sources, total) = collect_sources(
             false,
             1_700_000_000_000,
@@ -1927,14 +1961,14 @@ mod tests {
             Box::new(ApplyFails),
         ];
         let load_cursors = |_: &str| HashMap::new();
-        let apply = |sid: UsageSourceId, _: &SourceDelta| {
+        let apply = |sid: UsageSourceId, delta: &SourceDelta| {
             if sid == UsageSourceId::Kimi {
                 Err(UsageError::new(
                     "usage-db-failed",
                     "database or disk is full",
                 ))
             } else {
-                Ok(())
+                Ok(delta.new_records)
             }
         };
         let (sources, total) = collect_sources(
@@ -2236,11 +2270,15 @@ mod tests {
         );
     }
 
-    /// 自省锁的**扫描面**：`services/usage/**/*.rs` **全部 38 个文件**。
+    /// 自省锁的**扫描面**：`services/usage/**/*.rs` **全部 39 个文件**。
     /// 与磁盘**逐一对账**见 `usage_source_scan_covers_every_file_on_disk`（防第 39 个文件静默逃逸）。
-    const USAGE_SOURCES: [(&str, &str); 38] = [
+    const USAGE_SOURCES: [(&str, &str); 39] = [
         ("caps.rs", include_str!("caps.rs")),
         ("collect.rs", include_str!("collect.rs")),
+        (
+            "collectors/antigravity.rs",
+            include_str!("collectors/antigravity.rs"),
+        ),
         ("collectors/claude.rs", include_str!("collectors/claude.rs")),
         ("collectors/codex.rs", include_str!("collectors/codex.rs")),
         ("collectors/dsh.rs", include_str!("collectors/dsh.rs")),
@@ -2678,6 +2716,12 @@ mod tests {
     ///
     /// **Rust 1.100 格式化**：费用时序中一条声明合并成一行，判据面变为 16129/362972；
     /// 归一化字符数、扫描分类和排除区不变。
+    /// 2026-12-19 Antigravity 双根计量、逐调用去重、费用按工具分组。增加 collectors/antigravity.rs，
+    /// 39 个文件，34 个测试模块和 5 个空区。判据面由 16129/362972 更新至 16699/376656。
+    /// 2026-12-19 查询按显式模型名聚合、输出原始身份、费用 CSV 追加显示名。
+    /// 判据面由 16699/376656 更新至 16887/381998，文件数与排除区不变。
+    /// 小时桶补齐分秒并保留本地 DST 边界检查，旧费用行按显式改名隔离。
+    /// 判据面由 16887/381998 更新至 16896/382275，文件数与排除区不变。
     #[test]
     fn scan_face_size_is_pinned() {
         let (mut lines, mut chars) = (0usize, 0usize);
@@ -2688,7 +2732,7 @@ mod tests {
         }
         assert_eq!(
             (lines, chars),
-            (16129, 362972),
+            (16896, 382275),
             "判据面尺寸变了（实测 {lines} 行 / {chars} 字符）：本用例是**声明 = 实际**的钉子——\
              先弄清面为什么变（新增文件？改了排除区标记？动了生产代码？），再同步本常量、\
              本轮扫描面说明与相关的判据锁注释"
@@ -2742,8 +2786,8 @@ mod tests {
             .count();
         assert_eq!(
             (USAGE_SOURCES.len() - empty, empty),
-            (33, 5),
-            "排除区分类应为 **33 个测试模块区 / 5 个空区**（空区 = `caps.rs` / `delta.rs` / \
+            (34, 5),
+            "排除区分类应为 **34 个测试模块区 / 5 个空区**（空区 = `caps.rs` / `delta.rs` / \
              `model.rs` / `v2/model.rs` / `v2/mod.rs`）。改动某文件的\
              排除区形态（加测试模块 / 改成空区）时，必须**同步**本断言、`self_lock` 的文档与\
              两处锁的声明"

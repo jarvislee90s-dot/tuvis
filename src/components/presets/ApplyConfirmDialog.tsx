@@ -31,8 +31,8 @@ interface ApplyConfirmDialogProps {
   toolId: string;
   toolName: string;
   onClose: () => void;
-  /** 确认回调（进行中驱动按钮 loading 态）；支持 Promise，T6 传 async 函数 */
-  onConfirm: () => void | Promise<void>;
+  /** 确认回调（附带当前预览修订，供后端拒绝过期确认；进行中驱动 loading 态） */
+  onConfirm: (previewRevision?: string) => void | Promise<void>;
 }
 
 export function ApplyConfirmDialog({
@@ -82,7 +82,7 @@ export function ApplyConfirmDialog({
   const handleConfirm = async () => {
     try {
       setConfirming(true);
-      await onConfirm();
+      await onConfirm(preview?.previewRevision);
     } finally {
       setConfirming(false);
     }
@@ -110,6 +110,77 @@ export function ApplyConfirmDialog({
                 <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>{t("presets.whiteboardWarning")}</span>
               </div>
+            )}
+
+            {/* Antigravity 作用域：展示新增/迁移/停用的当前范围、目标范围与受影响宿主 */}
+            {preview.antigravityScopeChanges && preview.antigravityScopeChanges.length > 0 ? (
+              <div className="space-y-1.5 rounded border border-cyan-500/30 bg-cyan-500/5 p-2 text-xs">
+                <h4 className="font-medium">{t("resources.antigravity.scopeConfirmTitle")}</h4>
+                {preview.antigravityScopeChanges.map((c) => {
+                  const scopeLabel = (
+                    s: "shared" | "cliOnly" | null | undefined,
+                    emptyKey: string
+                  ) =>
+                    s === "shared"
+                      ? t("resources.antigravity.sharedScope")
+                      : s === "cliOnly"
+                        ? t("resources.antigravity.cliOnlyScope")
+                        : t(emptyKey);
+                  const actionLabel =
+                    c.action === "migrate"
+                      ? t("resources.antigravity.scopeActionMigrate")
+                      : c.action === "remove"
+                        ? t("resources.antigravity.scopeActionRemove")
+                        : c.action === "disable"
+                          ? t("resources.antigravity.scopeActionDisable")
+                          : c.action === "create"
+                            ? t("resources.antigravity.scopeActionAdd")
+                            : c.action === "enable"
+                              ? t("resources.antigravity.scopeActionEnable")
+                              : t("resources.antigravity.scopeActionDeploy");
+                  const emptyTargetKey =
+                    c.action === "remove"
+                      ? "resources.antigravity.scopeRemoved"
+                      : "resources.antigravity.scopeDisabled";
+                  const hostLabel =
+                    c.affectedHosts === "app_and_cli"
+                      ? t("resources.antigravity.affectedHostsAppAndCli")
+                      : t("resources.antigravity.affectedHostsCliOnly");
+                  return (
+                    <div key={`${c.kind}-${c.extensionId}-${c.action}`} className="space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">
+                          [{actionLabel}] {c.extensionId}
+                        </span>
+                        <span className="text-muted-foreground shrink-0">
+                          {scopeLabel(c.currentScope, "resources.antigravity.scopeUnassigned")} →{" "}
+                          {scopeLabel(c.targetScope, emptyTargetKey)}
+                        </span>
+                      </div>
+                      <div className="text-muted-foreground text-[11px]">{hostLabel}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              preview.antigravityScopes &&
+              Object.keys(preview.antigravityScopes).length > 0 && (
+                <div className="rounded border border-cyan-500/30 bg-cyan-500/5 p-2 text-xs">
+                  <h4 className="mb-1 font-medium">
+                    {t("resources.antigravity.scopeConfirmTitle")}
+                  </h4>
+                  {Object.entries(preview.antigravityScopes).map(([id, scope]) => (
+                    <div key={id} className="flex justify-between gap-2">
+                      <span className="truncate">{id}</span>
+                      <span className="text-muted-foreground">
+                        {scope === "shared"
+                          ? t("resources.antigravity.sharedScope")
+                          : t("resources.antigravity.cliOnlyScope")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )
             )}
 
             {/* 将启用（沿用旧弹窗 compatibleCount 表头——本任务禁新增 i18n key） */}

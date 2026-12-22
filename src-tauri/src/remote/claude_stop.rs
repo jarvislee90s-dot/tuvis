@@ -30,6 +30,9 @@ pub(crate) async fn stop(
 }
 
 async fn handle(st: Arc<RemoteState>, headers: HeaderMap, req: Request, write: bool) -> Response {
+    if antigravity::target(&req.agent_type, &req.session_id) {
+        return antigravity::denied();
+    }
     if let Some(error) = confirmed_host_guard(&st, &req.expected_host_id) {
         return error;
     }

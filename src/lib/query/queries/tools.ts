@@ -12,6 +12,10 @@ export interface EnabledTool {
   skillToggleSupported: boolean;
   mcpSupported: boolean;
   pluginSupported: boolean;
+  appInstalled?: boolean;
+  cliInstalled?: boolean;
+  antigravitySkillWrite?: boolean;
+  antigravityMcpSupported?: boolean;
 }
 
 export const ENABLED_TOOLS_KEY = ["enabled-tools"] as const;

@@ -1,3 +1,4 @@
+import i18n from "@/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Board from "@/mobile/Board";
@@ -95,14 +96,164 @@ afterEach(() => {
   delete (navigator as unknown as Record<string, unknown>).vibrate;
 });
 
-async function start(sessions: Session[] = []) {
-  render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+async function start(sessions: Session[] = [], onSessionsChanged?: (rows: Session[]) => void) {
+  render(<Board onPaired={() => {}} onUnpaired={() => {}} onSessionsChanged={onSessionsChanged} />);
   await advance(0);
   emit("snapshot", { ...snapshot(10, sessions), bootId: "boot-a" });
   await advance(0);
 }
 
 describe("版本跃迁与新代际待确认", () => {
+  it("审批→问题→运行→异常按事件替换原因与对象，重复或倒序事件不覆盖", async () => {
+    const row = {
+      ...card("agy", undefined, "waiting"),
+      agentType: "antigravity" as const,
+      windowCreationKey: undefined,
+      statusReason: "tool_confirmation_pending",
+      pendingObjectId: "A",
+    };
+    let current = row as Session;
+    await start([row], (rows) => {
+      current = rows[0];
+    });
+    const edge = (version: number, to: string, reason?: string, id?: string) => ({
+      ...event("agy", version, undefined, to),
+      agentType: "antigravity",
+      from: "waiting",
+      windowCreationKey: undefined,
+      statusReason: reason,
+      pendingObjectId: id,
+    });
+    const question = edge(11, "waiting", "subagent_question_pending", "B");
+    emit("transition", question);
+    expect(current.statusReason).toBe("subagent_question_pending");
+    expect(screen.getByTestId("transition-banners")).toHaveTextContent(
+      i18n.t("sessions.antigravitySubagent.question")
+    );
+    expect(current.pendingObjectId).toBe("B");
+    emit("transition", question);
+    expect(vibrate).toHaveBeenCalledTimes(1);
+    emit("transition", edge(12, "processing"));
+    expect(current.statusReason).toBeUndefined();
+    expect(current.pendingObjectId).toBeUndefined();
+    emit("transition", { ...edge(13, "waiting", "stop_error"), from: "processing" });
+    expect(current.statusReason).toBe("stop_error");
+    expect(current.pendingObjectId).toBeUndefined();
+    emit("transition", edge(12, "waiting", "tool_confirmation_pending", "old"));
+    expect(current.statusReason).toBe("stop_error");
+    expect(vibrate).toHaveBeenCalledTimes(3);
+    emit("transition", edge(14, "waiting"));
+    expect(current.statusReason).toBeUndefined();
+  });
+  it("可信度恢复且仍是红灯时更新原因和对象，只提醒一次", async () => {
+    const row = {
+      ...card("agy", undefined, "waiting"),
+      agentType: "antigravity" as const,
+      windowCreationKey: undefined,
+      statusUncertain: true,
+      unread: true,
+    };
+    let current = row as Session;
+    await start([row], (rows) => {
+      current = rows[0];
+    });
+    const edge = {
+      ...event("agy", 11),
+      agentType: "antigravity",
+      windowCreationKey: undefined,
+      from: "waiting",
+      statusReason: "question_pending",
+      pendingObjectId: "B",
+    };
+    emit("transition", edge);
+    expect(current).toMatchObject({
+      statusUncertain: false,
+      unread: false,
+      statusReason: "question_pending",
+      pendingObjectId: "B",
+    });
+    expect(vibrate).toHaveBeenCalledTimes(1);
+    emit("transition", { ...edge, snapshotVersion: 12, statusUncertain: true });
+    expect(current.statusUncertain).toBe(true);
+    expect(vibrate).toHaveBeenCalledTimes(1);
+  });
+  it.each(["waiting", "idle"] as const)("灰灯后先到的已确认 %s 跃迁即时提醒一次", async (to) => {
+    const row = {
+      ...card("agy"),
+      agentType: "antigravity" as const,
+      windowCreationKey: undefined,
+      statusUncertain: true,
+    };
+    await start([row]);
+    const edge = {
+      ...event("agy", 11, undefined, to),
+      agentType: "antigravity",
+      windowCreationKey: undefined,
+    };
+    emit("transition", edge);
+    expect(vibrate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("transition-banners")).toHaveTextContent("Antigravity CLI");
+    expect(screen.queryByText("回合状态未知")).toBeNull();
+    emit("snapshot", {
+      ...snapshot(11, [{ ...row, status: to, statusUncertain: false }]),
+      bootId: "boot-a",
+    });
+    expect(vibrate).toHaveBeenCalledTimes(1);
+  });
+
+  it("同版 GET 先到，只允许匹配当前待办的红灯事件提醒一次", async () => {
+    const row = {
+      ...card("agy", undefined, "waiting"),
+      agentType: "antigravity" as const,
+      windowCreationKey: undefined,
+      statusReason: "tool_confirmation_pending",
+      pendingObjectId: "A",
+    };
+    const get = deferred<Response>();
+    vi.mocked(fetch).mockImplementation((url) =>
+      String(url).includes("/m/api/v1/sessions") ? get.promise : hostResponse()
+    );
+    await start([row]);
+    await advance(30000);
+    await act(async () =>
+      get.resolve(
+        Response.json({
+          ...snapshot(11, [{ ...row, pendingObjectId: "B", statusReason: "question_pending" }]),
+          bootId: "boot-a",
+        })
+      )
+    );
+    const edge = {
+      ...event("agy", 11),
+      windowCreationKey: undefined,
+      agentType: "antigravity",
+      from: "waiting",
+      statusReason: "question_pending",
+      pendingObjectId: "B",
+    };
+    emit("transition", { ...edge, pendingObjectId: "A" });
+    expect(vibrate).not.toHaveBeenCalled();
+    emit("transition", edge);
+    emit("transition", edge);
+    expect(vibrate).toHaveBeenCalledTimes(1);
+  });
+
+  it("同版快照明确未知时不采信冲突的完成事件", async () => {
+    const row = { ...card("agy"), agentType: "antigravity" as const, windowCreationKey: undefined };
+    await start([row]);
+    emit("snapshot", {
+      ...snapshot(11, [{ ...row, status: "idle", statusUncertain: true }]),
+      bootId: "boot-a",
+    });
+    emit("transition", {
+      ...event("agy", 11, undefined, "idle"),
+      agentType: "antigravity",
+      windowCreationKey: undefined,
+    });
+    expect(vibrate).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("transition-banners")).toBeNull();
+  });
+
   it("换主机清除旧 boot 退休记录和水位，拒绝旧主机抢占新快照", async () => {
     await start([card("old")]);
     emit("snapshot", { ...snapshot(50, [card("old-restarted")]), bootId: "boot-b" });

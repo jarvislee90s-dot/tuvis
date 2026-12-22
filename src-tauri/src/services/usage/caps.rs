@@ -18,6 +18,19 @@ pub struct SourceCaps {
 /// §9.5 表 + §6 报错表的落码。逐项依据见注释（评审时可直接对照矩阵）。
 pub fn caps_of(source: UsageSourceId) -> SourceCaps {
     match source {
+        // 主 transcript 可观测请求和工具调用，但没有可靠的回合、耗时及用户输入估算。
+        UsageSourceId::AntigravityApp
+        | UsageSourceId::AntigravityCli
+        | UsageSourceId::AntigravityUnknown => SourceCaps {
+            turn: false,
+            error_model: false,
+            error_turn: false,
+            error_tool: false,
+            interrupted: false,
+            longest_turn: false,
+            tool_calls: true,
+            user_est: false,
+        },
         // claude：turn 需归一化（「已发起回合」）；**无回合级失败字段**（A 列只有 API 层 1 条 +
         // 工具层 29 条）；工具耗时要配对（toolUseResult 上无耗时字段）；用户输入可读
         UsageSourceId::Claude => SourceCaps {
@@ -112,6 +125,9 @@ pub fn caps_of(source: UsageSourceId) -> SourceCaps {
 /// 逐源 turn 口径说明（D16 要求「各源口径须逐源写明」，查询层填进 availability.reason 供 tooltip）
 pub fn turn_semantics(source: UsageSourceId) -> &'static str {
     match source {
+        UsageSourceId::AntigravityApp
+        | UsageSourceId::AntigravityCli
+        | UsageSourceId::AntigravityUnknown => "Antigravity: 模型步骤不等于会话回合（不可得）",
         UsageSourceId::Claude => "claude: 已发起回合（user ∧ toolUseResult==null ∧ isMeta!=true）",
         UsageSourceId::Codex => "codex: event_msg.task_started 计数（turn_context 不可用）",
         UsageSourceId::Kimi => {

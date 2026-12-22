@@ -74,29 +74,51 @@ pub fn list_layer3_skills(tool_id: &str, sub_agent_id: &str) -> Vec<String> {
 /// 当工具级禁用 skill 时，自动从所有子 Agent 中移除（目标按拍平名定位，
 /// 与 link_skill_to_layer3 同口径）
 pub fn cleanup_layer3_on_tool_disable(skill_name: &str, tool_id: &str) -> Result<(), String> {
-    let tool_dir = super::layer2::tool_active_dir(tool_id);
-    if !tool_dir.exists() {
-        return Ok(());
+    let home = dirs::home_dir().unwrap_or_default();
+    cleanup_layer3_on_tool_disable_at(&home, skill_name, tool_id)
+}
+
+pub fn cleanup_layer3_on_tool_disable_at(
+    home: &std::path::Path,
+    skill_name: &str,
+    tool_id: &str,
+) -> Result<(), String> {
+    let tool_dir = home.join(".tuvis").join("active").join(tool_id);
+    match std::fs::symlink_metadata(&tool_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "LINKER_LAYER3_STAT_FAIL: 读取 Layer 3 目录失败 {}: {}",
+                tool_dir.display(),
+                e
+            ))
+        }
+        Ok(_) => {}
     }
-    let subagents: Vec<String> = std::fs::read_dir(&tool_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            if path.is_dir() && !path.is_symlink() {
-                e.file_name().to_str().map(String::from)
-            } else {
-                None
+    let read_dir = std::fs::read_dir(&tool_dir).map_err(|e| {
+        format!(
+            "LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录失败 {}: {}",
+            tool_dir.display(),
+            e
+        )
+    })?;
+    let mut subagents = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("LINKER_LAYER3_READ_FAIL: 读取 Layer 3 子目录项失败: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() && !path.is_symlink() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name != "skills" {
+                    subagents.push(name.to_string());
+                }
             }
-        })
-        .collect();
+        }
+    }
 
     for sub in &subagents {
-        let target = super::dispatch_target(&subagent_active_dir(tool_id, sub), skill_name);
-        if target.exists() || target.is_symlink() {
-            let _ = super::remove_link(&target);
-        }
+        let sub_dir = tool_dir.join(sub);
+        let target = super::dispatch_target(&sub_dir, skill_name);
+        super::remove_link(&target)?;
     }
     Ok(())
 }

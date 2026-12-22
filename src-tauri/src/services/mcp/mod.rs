@@ -4,6 +4,7 @@
 // ZCode 为嵌套 mcp.servers）——读-改-写只动该子树，未知键与原键序保留
 // （serde_json preserve_order），解析失败只报错不落盘（绝不写坏用户主配置）
 
+pub mod antigravity;
 pub mod jsonc;
 
 use crate::adapter::{adapter_by_id, McpFormat};
@@ -39,15 +40,42 @@ pub fn write_mcp(tool_id: &str, mcp_name: &str, config: &McpConfig) -> Result<()
 }
 
 /// 移除 MCP 配置
+pub fn rebase_home_path(path: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    if let Some(real_home) = dirs::home_dir() {
+        if let Ok(rel) = path.strip_prefix(&real_home) {
+            return home.join(rel);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn remove_mcp(tool_id: &str, mcp_name: &str) -> Result<(), String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    remove_mcp_at(&home, tool_id, mcp_name)
+}
+
+pub(crate) fn remove_mcp_at(
+    home: &std::path::Path,
+    tool_id: &str,
+    mcp_name: &str,
+) -> Result<(), String> {
     let adapter = adapter_by_id(tool_id)
         .ok_or_else(|| format!("CONTENT_UNKNOWN_TOOL: 未知工具: {}", tool_id))?;
     let config_path = adapter.mcp_config_path().ok_or("工具不支持 MCP 配置")?;
+    let config_path = rebase_home_path(&config_path, home);
     match adapter.mcp_format() {
         McpFormat::Json => remove_mcp_json(&config_path, adapter.mcp_json_section(), mcp_name),
         McpFormat::Toml => remove_mcp_toml(&config_path, mcp_name),
         McpFormat::Jsonc => remove_mcp_jsonc(&config_path, adapter.mcp_json_section(), mcp_name),
     }
+}
+
+pub(crate) fn tool_mcp_config_path_at(
+    home: &std::path::Path,
+    tool_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let p = tool_mcp_config_path(tool_id)?;
+    Ok(rebase_home_path(&p, home))
 }
 
 /// 工具的 MCP 配置文件路径（供"打开配置文件"等入口使用）

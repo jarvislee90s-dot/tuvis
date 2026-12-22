@@ -105,8 +105,7 @@ export const MOCK_USAGE_COLLECTED_AT = Date.parse("2026-10-03T14:37:00+08:00");
  * 夹具的工具池（**4** 个）。契约 §2 的 `UsageGroupBy` 四值里只有这 4 个工具带数字：
  * Task 6 的 hero 期望 `2,036,981 = 1,954,268 + 82,713` 正是这 4 个工具求和
  * （ΣrequestTotal = 1,954,268、Σoutput = 82,713）。
- * **不要**当成 D1 的 7 个采集源：7 源只出现在 `mockUsageCollect` 的 sources 里
- * （记录页的工具 chips 是那 7 源，属 Task 9，与卡片池是不同维度）。
+ * 此工具池仅用于固定样例，采集状态和记录页筛选各自使用完整的来源清单。
  */
 export const MOCK_USAGE_TOOL_IDS = ["claude", "codex", "zcode", "workbuddy"] as const;
 
@@ -163,8 +162,8 @@ const GROUP_LABELS: Record<Exclude<UsageGroupBy, "tool">, readonly string[]> = {
   model: ["claude-sonnet-4-5", "gpt-5-codex", "glm-5.3-flash", "deepseek-v4.1-flash"],
 };
 
-/** D1 的 7 个采集源（`mockUsageCollect` 用；与 ① 的 parity 断言 `:97/:114` 同集合） */
-const SOURCES: UsageSourceId[] = [
+/** 实际采集源（不含未归属）（`mockUsageCollect` 用；与 ① 的 parity 断言 `:97/:114` 同集合） */
+const SOURCES: UsageSourceStatus["sourceId"][] = [
   "claude",
   "codex",
   "kimi",
@@ -172,6 +171,8 @@ const SOURCES: UsageSourceId[] = [
   "workbuddy",
   "zcode",
   "dsh",
+  "antigravity-app",
+  "antigravity-cli",
 ];
 
 export type MockUsageMode = "ok" | "empty" | "error" | "unmeasured";
@@ -583,11 +584,11 @@ export function mockUsageDashboard(range: UsageRange, groupBy: UsageGroupBy): Us
       // 指标级 available=false 表示「所有源都不可得」（本机实测无此情形，保留为防御分支，
       // 由 Task 8 的定向单测覆盖）；逐源不可得一律用 perSource 表达（D16/D19）。
       // ⚠️ **逐源缺口照 `src-tauri/src/services/usage/caps.rs` 的真值表**（修复轮 2，B-5）：
-      //   真机 `availability_table()` 的 `per` 闭包对 `UsageSourceId::ALL` **全量 7 源**建映射、
+      //   真机 `availability_table()` 的 `per` 闭包对 `UsageSourceId::ALL` **全量来源**建映射、
       //   且挂在**每一个**指标上（`query.rs:362-375`）⇒ **四层报错行都有缺口**：
       //     errorModel ← workbuddy.error_model=false；errorTurn ← claude + workbuddy.error_turn=false；
       //     errorTool ← opencode.error_tool=false；interrupted ← kimi.interrupted=false。
-      //   本夹具照仓内既有约定**只列值为 `false` 的源**（不铺 7 源全量映射）。
+      //   本夹具照仓内既有约定**只列值为 `false` 的源**（不铺全量映射）。
       { metric: "turn", available: true, perSource: { workbuddy: false } },
       { metric: "longestTurn", available: true, perSource: { workbuddy: false } },
       { metric: "userEst", available: true, perSource: { zcode: false, workbuddy: false } },
@@ -2103,13 +2104,13 @@ function trendAmountScaled(value: CostTrendValue): bigint {
 }
 
 /**
- * 费用时序投影：三维共用同一窗口行与组身份（与 groupedTrend/groupedCosts 对齐），
+ * 费用时序投影：四个视图共用同一窗口行与组身份（与 groupedTrend/groupedCosts 对齐），
  * 双币各自按独立覆盖与定点金额计价；`total` 视图无系列，仅桶/窗口全集。
  */
 export function mockUsageCostTrend(range: UsageRange, view: CostTrendView): UsageCostTrend {
   assertValidCustomRange(range);
   // 非法 view 与 Rust serde 枚举拒绝同义（结构化错误，不静默当 total）。
-  if (view !== "billingProfile" && view !== "model" && view !== "total") {
+  if (view !== "billingProfile" && view !== "model" && view !== "tool" && view !== "total") {
     throw { code: "usage-groupby-invalid", detail: `invalid cost trend view: ${String(view)}` };
   }
   const granularity = groupedGranularity(range);
@@ -2159,7 +2160,7 @@ export function mockUsageCostTrend(range: UsageRange, view: CostTrendView): Usag
 
   const series: CostTrendSeries[] = [];
   if (view !== "total") {
-    const groupBy = view === "billingProfile" ? "billingProfile" : "model";
+    const groupBy = view;
     const aggregates = groupedAggregates(rows, groupBy);
     for (const group of aggregates) {
       const groupRows = rows.filter(
@@ -2822,7 +2823,7 @@ export function mockUsageCosts(range: UsageRange): UsageCosts {
 }
 
 const COST_CSV_HEADER =
-  "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind";
+  "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name";
 
 function csvCell(value: string): string {
   const neutralized = /^[=+\-@\t\r\n]/.test(value) ? `'${value}` : value;
@@ -2862,6 +2863,7 @@ export function mockUsageCostCsv(range: UsageRange): string {
       row.pricingReleaseDate ?? "",
       row.priceOverride ? "true" : "false",
       row.priceRuleKind,
+      row.displayModelName ?? "",
     ];
     return cells.map(csvCell).join(",");
   });

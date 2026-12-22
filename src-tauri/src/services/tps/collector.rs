@@ -39,7 +39,15 @@ use crate::services::tps::store;
 use crate::services::usage::error::UsageError;
 
 /// 扫描类来源（`read_incremental(home,…)` 形态；claude 是接收器喂入，不在此列）
-pub const SCANNED_SOURCES: &[&str] = &["dsh", "zcode", "kimi", "workbuddy", "codex", "opencode"];
+pub const SCANNED_SOURCES: &[&str] = &[
+    "dsh",
+    "zcode",
+    "kimi",
+    "workbuddy",
+    "codex",
+    "opencode",
+    "antigravity",
+];
 /// 全部注册来源（查询面 sourceStates 的枚举口径；含接收器喂入的 claude）
 pub const REGISTERED_SOURCES: &[&str] = &[
     "dsh",
@@ -48,6 +56,9 @@ pub const REGISTERED_SOURCES: &[&str] = &[
     "workbuddy",
     "codex",
     "opencode",
+    "antigravity-app",
+    "antigravity-cli",
+    "antigravity-unknown",
     "claude",
 ];
 /// 保留清理慢节奏（Spec §2「按结束时间/采样时间清理」——不在每拍做）
@@ -123,6 +134,9 @@ pub fn read_sources(
         .into_iter()
         .map(|(source, cursor)| {
             let read = match source {
+                "antigravity" => {
+                    super::sources::antigravity::read_incremental(home, &cursor, now_ms)
+                }
                 "dsh" => {
                     crate::services::tps::sources::dsh::read_incremental(home, &cursor, now_ms)
                 }
@@ -204,10 +218,9 @@ pub fn commit_reads(
                 }
             }
             Ok(batch) => {
-                let committed = batch.observations.len();
                 let detail = batch.source_state.detail.clone();
-                match store::commit_batch(conn, &batch) {
-                    Ok(()) => SourceRunReport {
+                match store::commit_counted_batch(conn, &batch) {
+                    Ok(committed) => SourceRunReport {
                         source: source.to_string(),
                         ok: true,
                         committed,

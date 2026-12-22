@@ -115,6 +115,9 @@ fn session(id: &str, tool: AgentType, pid: u32, form: ProcessForm) -> Session {
     Session {
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
 
         id: id.into(),
         agent_type: tool,

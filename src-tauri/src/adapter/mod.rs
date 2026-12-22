@@ -1,6 +1,7 @@
 // AgentAdapter trait + 枚举 + 会话发现调度器
 // 移植自 agent-sessions agent/mod.rs，扩展支持 Codex CLI/APP 和 OpenCode
 
+pub mod antigravity;
 pub mod cadence;
 pub mod claude;
 pub mod codex;
@@ -1241,6 +1242,7 @@ pub const TOOL_IDS: &[&str] = &[
     "workbuddy",
     "zcode",
     "dsh",
+    "antigravity",
 ];
 
 /// 工具 id → adapter 的唯一登记处。新增工具只需在此加一行（+ 其 adapter 文件），
@@ -1255,6 +1257,7 @@ pub fn adapter_by_id(tool_id: &str) -> Option<Box<dyn AgentAdapter>> {
         "workbuddy" => Some(Box::new(workbuddy::WorkBuddyAdapter::new())),
         "zcode" => Some(Box::new(zcode::ZCodeAdapter)),
         "dsh" => Some(Box::new(dsh::DshAdapter)),
+        "antigravity" => Some(Box::new(antigravity::AntigravityAdapter)),
         _ => None,
     }
 }
@@ -1443,6 +1446,7 @@ pub(crate) const HOST_PROCESS_NAMES: &[(&str, &[&str])] = &[
     ("codex", &["chatgpt", "codex"]),
     ("zcode", &["zcode"]),
     ("dsh", &["deepseek harness"]),
+    ("antigravity", &["antigravity"]),
 ];
 
 /// 该工具的宿主进程名表（未登记工具返回空表）
@@ -3160,6 +3164,7 @@ const CLEAR_EVENT_TOOLS: &[&str] = &[
     "workbuddy",
     "zcode",
     "dsh",
+    "antigravity",
 ];
 
 /// 单批问答事件输入（生产扫描从 hook 事件快照构造；测试直调本缝）。
@@ -3923,11 +3928,8 @@ mod tests {
         let clear = crate::monitor::hooks::HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp(),
-            last_event_at: String::new(),
             session_id: sid.to_string(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let (tx_seen, rx_seen) = std::sync::mpsc::channel::<bool>();
@@ -3966,11 +3968,8 @@ mod tests {
         let mk = |sid: &str| crate::monitor::hooks::HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp(),
-            last_event_at: String::new(),
             session_id: sid.to_string(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         // 发键方：持有 A 的会话读锁（扫描线程取 A 写锁会被阻塞）。
         let lock_a = crate::monitor::hooks::gate_lock_for_test(sid_a);
@@ -4980,6 +4979,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -4993,11 +4995,7 @@ mod tests {
         crate::monitor::hooks::HookEvent {
             event: name.into(),
             ts,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         }
     }
 
@@ -5011,11 +5009,9 @@ mod tests {
         crate::monitor::hooks::HookEvent {
             event: name.into(),
             ts,
-            last_event_at: String::new(),
-            session_id: String::new(),
             tool_name: tool_name.into(),
             tool_input: tool_input.map(str::to_string),
-            message: None,
+            ..Default::default()
         }
     }
 
@@ -5028,11 +5024,8 @@ mod tests {
         crate::monitor::hooks::HookEvent {
             event: event.into(),
             ts,
-            last_event_at: String::new(),
-            session_id: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
             message: message.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -6341,6 +6334,12 @@ fn sync_unread_sessions(active: &mut Vec<Session>, deleted_workbuddy: &HashSet<S
         let tool = s.agent_type.tool_id().to_string();
         let idle = matches!(s.status, SessionStatus::Idle | SessionStatus::Finished);
         if idle {
+            // C5：status_uncertain == Some(true) 的会话（如 App Stop 后状态不确定）
+            // 绝不作为完成绿灯插入未读池，避免重启/退出后被 build_unread_cards 复活成普通绿卡；
+            // 同时不刷新既有行、不给数据驱动卡标 unread。
+            if s.status_uncertain == Some(true) {
+                continue;
+            }
             // review F1：迁移触发——状态缓存此刻存的是上一轮状态（回合末尾才统一更新），
             // 仅「上一轮非绿 → 本轮绿」才插入；持续绿色只刷新在场行展示字段，
             // 「跳转已读」删掉的行不再被电平 upsert 复活
@@ -6496,6 +6495,10 @@ fn mark_active_unread_cards(
         })
         .collect();
     for s in active.iter_mut() {
+        // C5：状态不确定的会话不得被池行标成 unread 完成卡。
+        if s.status_uncertain == Some(true) {
+            continue;
+        }
         let Some(green_at) = turned_green.get(&(
             s.agent_type.tool_id(),
             s.id.as_str(),
@@ -6578,6 +6581,9 @@ fn build_unread_cards(
             unread_turned_green_at_ms: Some(r.turned_green_at_ms),
             dsh_instance_id: r.dsh_instance_id.clone(),
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         });
     }
     cards
@@ -6636,13 +6642,18 @@ mod session_scan_contract_tests {
     /// 此测试直接红（编排层守卫之外的第二道环；第三道环见 AGENTS.md 契约清单）
     #[test]
     fn all_adapters_yield_no_sessions_without_processes() {
+        let mut saw_antigravity = false;
         for (id, adapter) in all_adapters_with_ids() {
+            if id == "antigravity" {
+                saw_antigravity = true;
+            }
             assert!(
                 adapter.find_sessions(&[]).is_empty(),
                 "{} 违反 L1 零进程零解析契约：空进程列表必须返回空会话列表",
                 id
             );
         }
+        assert!(saw_antigravity, "antigravity 必须纳入 L1 契约测试");
     }
 }
 
@@ -6679,6 +6690,9 @@ mod host_liveness_filter_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -6974,6 +6988,9 @@ mod dedup_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -7056,6 +7073,9 @@ mod sort_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -7149,6 +7169,9 @@ mod unread_card_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -7760,6 +7783,40 @@ mod unread_card_tests {
         assert_eq!(cards[0].agent_type, AgentType::Codex);
         assert!(cards[0].unread);
     }
+
+    #[test]
+    fn uncertain_idle_app_session_is_not_inserted_into_unread_pool() {
+        let sid = "agy-uncertain-stop-test";
+        let mut s = active_card(AgentType::Antigravity, sid);
+        s.form = ProcessForm::App;
+        s.status = SessionStatus::Idle;
+        s.status_uncertain = Some(true);
+        let cache_key = super::status_cache_key(&s);
+        crate::database::update_session_status(&cache_key, "antigravity", "Processing");
+
+        let mut active = vec![s];
+        super::sync_unread_sessions(&mut active, &std::collections::HashSet::new());
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let pool = crate::database::dao::unread::list(now_ms);
+        assert!(
+            !pool
+                .iter()
+                .any(|r| r.tool_id == "antigravity" && r.session_id == sid),
+            "status_uncertain == Some(true) 的 Idle App 会话不得进入未读池"
+        );
+        assert!(
+            !active.iter().any(|c| c.id == sid && c.unread),
+            "status_uncertain == Some(true) 的会话不得产生未读完成卡"
+        );
+        let rebuilt = build_unread_cards(&pool, &[], &|_| true);
+        assert!(
+            !rebuilt
+                .iter()
+                .any(|c| c.agent_type == AgentType::Antigravity && c.id == sid),
+            "未读池重建不得复活不确定状态的会话为绿卡"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7805,9 +7862,10 @@ mod dsh_registration_tests {
     fn dsh_adapter_registered() {
         assert!(adapter_by_id("dsh").is_some());
         assert_eq!(adapter_by_id("dsh").unwrap().name(), "dsh");
-        // 注册表完整：8 个工具
-        assert_eq!(all_adapters().len(), 8);
+        // 注册表完整：9 个工具（含 Antigravity 工具族）
+        assert_eq!(all_adapters().len(), 9);
         assert!(TOOL_IDS.contains(&"dsh"));
+        assert!(TOOL_IDS.contains(&"antigravity"));
     }
 }
 
@@ -7840,6 +7898,9 @@ mod stale_mark_expiry_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 

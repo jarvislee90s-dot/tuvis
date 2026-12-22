@@ -349,7 +349,9 @@ fn event_directory_snapshot_blocking(
             continue;
         };
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json")
+            && slot_key(&path).is_none()
+        {
             continue;
         }
         // T9 round 3：待消费 Clear spool 是「旧实例已失效」的唯一持久证据，
@@ -543,7 +545,81 @@ fn restore_quarantined_object_with(
     }
 }
 
+fn slot_key(path: &Path) -> Option<(u32, u64)> {
+    let ext = path.extension()?.to_str()?;
+    if !matches!(ext, "json" | "lock" | "blocked") {
+        return None;
+    }
+    let (pid, born) = path.file_stem()?.to_str()?.strip_prefix("ag-view-")?.split_once('-')?;
+    let key = (pid.parse().ok()?, born.parse().ok()?);
+    let name = crate::monitor::hook_listener::view::view_slot(key.0, key.1)?;
+    (path.with_extension("json").file_name()? == std::ffi::OsStr::new(&name)).then_some(key)
+}
+
+#[derive(Clone, Copy)]
+enum SlotOwner {
+    Born(u64),
+    Exited,
+    Unknown,
+}
+
+fn slot_owner(pid: u32) -> SlotOwner {
+    #[cfg(target_os = "macos")]
+    if let Ok(id) = i32::try_from(pid) {
+        // SAFETY: 正 PID，信号 0 仅检查在场性。权限不足等错误均不证明退出。
+        if unsafe { libc::kill(id, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return SlotOwner::Exited;
+        }
+        if let Some(p) = crate::monitor::hook_listener::view::process(pid) {
+            return SlotOwner::Born(p.born);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+            System::Threading::{WaitForSingleObject},
+        };
+        use crate::monitor::hook_listener::view::{try_pin_process, process_birth};
+        use std::os::windows::io::AsRawHandle;
+        match try_pin_process(pid) {
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return SlotOwner::Exited,
+            Ok(handle) => {
+                if let Some(born) = process_birth(&handle, pid) {
+                    return SlotOwner::Born(born);
+                }
+                // SAFETY: 查询期间持有本代句柄，只接受明确的退出信号。
+                let h = windows::Win32::Foundation::HANDLE(handle.as_raw_handle());
+                if unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
+                    return SlotOwner::Exited;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = pid;
+    SlotOwner::Unknown
+}
+
 fn cleanup_old_events_with(
+    dir: &Path,
+    since: SystemTime,
+    after_enumeration: impl FnMut(),
+    after_candidate_stat: impl FnMut(&Path),
+    after_quarantine_move: impl FnMut(&Path, &Path),
+    // 'static + Send：before/after 快照经预算线程遍历（发现②加固）；全部调用面
+    // 传的都是顶层 fn item（`&identity_from_file`），自动满足。
+    identity_of: &'static (dyn Fn(&std::fs::File, &std::fs::Metadata) -> Option<FileIdentity>
+                  + Send
+                  + Sync),
+) -> CleanupReport {
+    cleanup_with_owner(dir, since, after_enumeration, after_candidate_stat,
+        after_quarantine_move, identity_of, slot_owner)
+}
+
+fn cleanup_with_owner(
     dir: &Path,
     since: SystemTime,
     mut after_enumeration: impl FnMut(),
@@ -554,6 +630,7 @@ fn cleanup_old_events_with(
     identity_of: &'static (dyn Fn(&std::fs::File, &std::fs::Metadata) -> Option<FileIdentity>
                   + Send
                   + Sync),
+    owner: impl Fn(u32) -> SlotOwner,
 ) -> CleanupReport {
     let before = event_directory_snapshot(dir, identity_of);
     let mut report = CleanupReport {
@@ -563,12 +640,52 @@ fn cleanup_old_events_with(
     after_enumeration();
     let now = SystemTime::now();
 
+    // 每拍轮转至多 32 个窗代，避免大量历史槽拖住唤醒线程。
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let mut keys: Vec<_> = before.files.keys().filter_map(|p| slot_key(p)).collect();
+    keys.dedup();
+    let start = CURSOR.fetch_add(32, Ordering::Relaxed) as usize % keys.len().max(1);
+    keys.rotate_left(start);
+    keys.truncate(32);
+    let mut current = None;
+    let mut guard = None;
     for (path, initial) in &before.files {
         // since 可能与文件系统 mtime 落在同一时钟 tick；相等也保守按新事件处理。
         if initial.modified.is_some_and(|modified| modified >= since) {
             report.mark_fresh(path);
         }
-        let stale = initial
+        // 同一槽按 blocked、json、lock 顺序处理。持锁贯穿隔离复核，锁本身最后回收。
+        let slot = slot_key(path);
+        if let Some((pid, born)) = slot {
+            if !keys.contains(&(pid, born)) {
+                continue;
+            }
+            if current != slot {
+                current = slot;
+                guard = None;
+                match owner(pid) {
+                    SlotOwner::Exited => {}
+                    SlotOwner::Born(actual) if actual != 0 && actual != born => {}
+                    _ => continue,
+                }
+                let lock_path = path.with_extension("lock");
+                let Ok(lock) = crate::monitor::hook_listener::view::open_regular(&lock_path, true) else {
+                    continue;
+                };
+                if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+                    continue;
+                }
+                let id = lock.metadata().ok().and_then(|m| identity_of(&lock, &m));
+                if id.is_none() || event_file_stamp(&lock_path, identity_of).and_then(|s| s.identity) != id {
+                    continue;
+                }
+                guard = Some(lock);
+            }
+            if guard.is_none() {
+                continue;
+            }
+        }
+        let stale = slot.is_some() || initial
             .modified
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > Duration::from_secs(300));
@@ -599,7 +716,7 @@ fn cleanup_old_events_with(
         after_quarantine_move(path, &quarantine);
 
         let moved_stamp = event_file_stamp(&quarantine, identity_of);
-        let still_stale = moved_stamp
+        let still_stale = slot.is_some() || moved_stamp
             .as_ref()
             .and_then(|stamp| stamp.modified)
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
@@ -739,6 +856,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             pid: 1,
             cpu_usage: 0.0,
             active_subagent_count: 0,
@@ -1016,6 +1136,68 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "超时返回必须有界（实际 {elapsed:?}）"
         );
+    }
+
+    fn clean_slots(dir: &Path, owner: impl Fn(u32) -> SlotOwner) {
+        cleanup_with_owner(dir, SystemTime::now(), || {}, |_| {}, |_, _| {}, &identity_from_file, owner);
+    }
+
+    #[test]
+    fn agy_p4_slot_cleanup_requires_proof_and_exclusive_lock() {
+        use crate::monitor::hook_listener::view;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let path = |pid| dir.join(view::view_slot(pid, 20).unwrap());
+        for pid in 1..=5 {
+            view::publish(dir, pid, 20, 33, None, 1).unwrap();
+            age_slot(&path(pid));
+            std::fs::write(path(pid).with_extension("blocked"), []).unwrap();
+        }
+        let lock = view::open_regular(&path(4).with_extension("lock"), true).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let ordinary = ["event.json", "ag-view-01-20.json", "ag-view-0-20.json"];
+        for name in ordinary {
+            std::fs::write(dir.join(name), []).unwrap();
+            age_slot(&dir.join(name));
+        }
+        clean_slots(dir, |pid| match pid {
+            1 | 4 => SlotOwner::Exited,
+            2 => SlotOwner::Born(21),
+            3 => SlotOwner::Unknown,
+            5 => SlotOwner::Born(20),
+            _ => panic!(),
+        });
+        for pid in 1..=5 {
+            for ext in ["json", "blocked", "lock"] {
+                assert_eq!(path(pid).with_extension(ext).exists(), pid >= 3);
+            }
+        }
+        for name in ordinary {
+            assert!(!dir.join(name).exists());
+        }
+    }
+
+    fn age_slot(path: &Path) {
+        std::fs::File::options().write(true).open(path).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+    }
+
+    #[test]
+    fn agy_p4_slot_idle_and_watermark_survive_cleanup() {
+        use crate::monitor::hook_listener::{parse_statusline_stdin, view};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let sl = parse_statusline_stdin(r#"{"conversation_id":"root","agent_state":"idle"}"#).unwrap();
+        for (pid, frame) in [(17, Some(&sl)), (18, None)] {
+            view::publish(dir, pid, 20, 33, frame, 1).unwrap();
+            let path = dir.join(view::view_slot(pid, 20).unwrap());
+            age_slot(&path);
+            clean_slots(dir, |_| SlotOwner::Born(20));
+            view::publish(dir, pid, 20, 32, Some(&sl), 2).unwrap();
+            let value = view::read(&path).unwrap();
+            assert_eq!(value["order"], 33);
+            assert_eq!(value["frame"].is_null(), frame.is_none());
+        }
     }
 
     #[test]

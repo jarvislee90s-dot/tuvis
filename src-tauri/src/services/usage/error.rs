@@ -116,14 +116,21 @@ mod tests {
             (UsageSourceId::WorkBuddy, "\"workbuddy\""),
             (UsageSourceId::ZCode, "\"zcode\""),
             (UsageSourceId::Dsh, "\"dsh\""),
+            (UsageSourceId::AntigravityApp, "\"antigravity-app\""),
+            (UsageSourceId::AntigravityCli, "\"antigravity-cli\""),
+            (UsageSourceId::AntigravityUnknown, "\"antigravity-unknown\""),
         ] {
             assert_eq!(serde_json::to_string(&v).unwrap(), s);
             assert_eq!(v.db_id(), s.trim_matches('"'));
         }
-        // 与既有 TOOL_IDS 同一套字符串（不含 openclaw：用量只做 7 源）
+        // 分端统计属于同一个工具族，其他来源仍与工具 ID 一致。
         for s in UsageSourceId::ALL {
             assert!(
-                crate::adapter::TOOL_IDS.contains(&s.db_id()),
+                crate::adapter::TOOL_IDS.contains(&if s.is_antigravity() {
+                    "antigravity"
+                } else {
+                    s.db_id()
+                }),
                 "{} 必须在 TOOL_IDS 里",
                 s.db_id()
             );

@@ -393,6 +393,23 @@ describe("UsageExportActions（计划② Task 11：复制文本 + CSV 导出）"
     view.unmount();
   });
 
+  it("分享图隐藏缺测的命中、未命中及命中率，保留总量", async () => {
+    renderShareImageMock.mockResolvedValue(pngBlob);
+    const dash = mockUsageDashboard({ preset: "last7d" }, "tool");
+    dash.totals = { ...dash.totals, cacheReadIncomplete: true, cacheHitRate: 0 };
+    dash.totalsBuckets = { ...dash.totalsBuckets, cacheRead: 0 };
+    render(<UsageExportActions {...boardProps({ dash })} />);
+    fireEvent.click(screen.getByTestId("usage-export-image"));
+    await waitFor(() => expect(renderShareImageMock).toHaveBeenCalledTimes(1));
+    const input = renderShareImageMock.mock.calls[0][0] as {
+      metrics: [string, string][];
+      hero: string;
+    };
+    expect(input.hero).toBe("203.70万");
+    for (const label of ["缓存命中", "未缓存命中输入", "命中率"])
+      expect(input.metrics).toContainEqual([label, EM_DASH]);
+  });
+
   it("8. 分享图：没量到 token 的窗口 → 四桶派生的指标行出 `—`、请求次数与用户输入(估)出真值、不画零线（P8）", async () => {
     // 真机形状：四桶全零但 requests ≥ 1（真空回合）。分享图是**给外部看的静态图**，口径与看板一致：
     // 四桶派生的位出 `—`、计数类与 `用户输入(估)` 出真值；趋势**不画零线**（全零会被 layout 画成

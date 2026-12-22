@@ -541,7 +541,7 @@ pub fn reactivate_tool_app(
     // 判定，并排除会话进程（codebuddy）与内嵌框架进程，聚焦的是真正的宿主窗口
     let Some(tool_id) = agent_type
         .map(|a| a.to_lowercase())
-        .filter(|t| matches!(t.as_str(), "workbuddy" | "codex" | "zcode"))
+        .filter(|t| matches!(t.as_str(), "workbuddy" | "codex" | "zcode" | "antigravity"))
     else {
         return Err("FOCUS_UNKNOWN_TOOL: 未知工具，无法兜底激活".to_string());
     };

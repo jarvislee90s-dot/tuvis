@@ -178,4 +178,263 @@ describe("ResourceKindDialog（大表弹窗）", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
+
+  it("Skill 矩阵 Antigravity 列：点击弹出作用域选择并走专用受管复制 IPC，不混入全部启用", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") {
+        return [
+          ...TOOLS,
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            skillToggleSupported: false,
+            mcpSupported: false,
+            pluginSupported: false,
+            appInstalled: true,
+            cliInstalled: true,
+            antigravitySkillWrite: true,
+            antigravityMcpSupported: true,
+          },
+        ];
+      }
+      if (cmd === "list_ssot_resources") return RESOURCES;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      if (cmd === "list_antigravity_resources") {
+        return {
+          sources: [
+            {
+              id: "skill-alpha",
+              kind: "skill",
+              name: "alpha",
+              origin: "repo",
+              scope: null,
+              managed: false,
+              conflict: false,
+              revision: "rev-alpha",
+            },
+          ],
+          appInstalled: true,
+          cliInstalled: true,
+          skillWrite: true,
+          mcpWrite: true,
+        };
+      }
+      if (cmd === "change_antigravity_skill") {
+        return { synced: ["skill-alpha"], skipped: [], issues: [], cleanupWarnings: [] };
+      }
+      return [];
+    });
+
+    renderDialog();
+    const cell = await screen.findByTestId("ag-matrix-cell-alpha");
+    fireEvent.click(cell);
+
+    const dialog = await screen.findByTestId("antigravity-matrix-scope-dialog");
+    expect(within(dialog).getByText(/alpha/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "App 与 CLI 共享" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("change_antigravity_skill", {
+        action: {
+          op: "assign",
+          id: "skill-alpha",
+          revision: "rev-alpha",
+          scope: "shared",
+        },
+      })
+    );
+    // 确认未对 antigravity 调通用软链 IPC
+    expect(invokeMock).not.toHaveBeenCalledWith("enable_skill_for_tool_cmd", {
+      skillName: "alpha",
+      toolId: "antigravity",
+    });
+  });
+
+  it("MCP tab Antigravity 入口：点击打开全局 MCP 弹窗并加载 list_antigravity_mcp", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") {
+        return [
+          ...TOOLS,
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            skillToggleSupported: false,
+            mcpSupported: false,
+            pluginSupported: false,
+            appInstalled: true,
+            cliInstalled: true,
+            antigravitySkillWrite: true,
+            antigravityMcpSupported: true,
+          },
+        ];
+      }
+      if (cmd === "list_ssot_resources") return RESOURCES;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      if (cmd === "list_antigravity_resources") {
+        return {
+          sources: [],
+          appInstalled: true,
+          cliInstalled: true,
+          skillWrite: true,
+          mcpWrite: true,
+        };
+      }
+      if (cmd === "list_antigravity_mcp") {
+        return {
+          servers: {},
+          revision: { pathKind: "global", sha256: "", exists: true },
+          lockedByPreset: false,
+          manualRecoveries: [],
+        };
+      }
+      if (cmd === "list_antigravity_projects") return [];
+      if (cmd === "check_antigravity_deployments") return [];
+      if (cmd === "list_antigravity_mcp_manual_recoveries") return [];
+      if (cmd === "list_antigravity_cleanup_warnings") return [];
+      return [];
+    });
+
+    renderDialog({ initialKind: "mcp" });
+    const trigger = await screen.findByTestId("ag-mcp-dialog-trigger");
+    fireEvent.click(trigger);
+
+    const mcpDialog = await screen.findByTestId("antigravity-kind-mcp-dialog");
+    expect(within(mcpDialog).getByTestId("antigravity-mcp-panel")).toBeInTheDocument();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("list_antigravity_mcp"));
+  });
+
+  it("Antigravity 矩阵弹窗（Major 1）：源缺失或不可读时两个分配按钮禁用并显示提示", async () => {
+    const agTool = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      appInstalled: true,
+      cliInstalled: true,
+      antigravitySkillWrite: true,
+      antigravityMcpSupported: true,
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [...TOOLS, agTool];
+      if (cmd === "list_ssot_resources") return RESOURCES;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      if (cmd === "list_antigravity_resources") {
+        return {
+          sources: [
+            {
+              id: "skill-alpha",
+              kind: "skill",
+              name: "alpha",
+              origin: "repo",
+              scope: null,
+              managed: false,
+              conflict: false,
+              revision: "rev-alpha",
+              sourceMissing: true,
+            },
+          ],
+          appInstalled: true,
+          cliInstalled: true,
+          skillWrite: true,
+          mcpWrite: true,
+        };
+      }
+      return [];
+    });
+
+    renderDialog({ initialKind: "skill" });
+    fireEvent.click(await screen.findByTestId("ag-matrix-cell-alpha"));
+
+    const dialog = await screen.findByTestId("antigravity-matrix-scope-dialog");
+    expect(within(dialog).getByRole("button", { name: "App 与 CLI 共享" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "仅 CLI" })).toBeDisabled();
+    expect(within(dialog).getByText("源缺失，目标已保留")).toBeInTheDocument();
+  });
+
+  it("Antigravity 矩阵弹窗（Major 2）：deployMissing 时保留撤销分配按钮并可触发 disable", async () => {
+    const agTool = {
+      id: "antigravity",
+      label: "Antigravity",
+      skillToggleSupported: false,
+      mcpSupported: false,
+      pluginSupported: false,
+      appInstalled: true,
+      cliInstalled: true,
+      antigravitySkillWrite: true,
+      antigravityMcpSupported: true,
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return [...TOOLS, agTool];
+      if (cmd === "list_ssot_resources") return RESOURCES;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      if (cmd === "list_antigravity_resources") {
+        return {
+          sources: [
+            {
+              id: "skill-alpha",
+              kind: "skill",
+              name: "alpha",
+              origin: "repo",
+              scope: "shared",
+              managed: true,
+              conflict: false,
+              revision: "rev-alpha",
+              deployMissing: true,
+            },
+          ],
+          appInstalled: true,
+          cliInstalled: true,
+          skillWrite: true,
+          mcpWrite: true,
+        };
+      }
+      if (cmd === "change_antigravity_skill") return { synced: [], issues: [] };
+      return [];
+    });
+
+    renderDialog({ initialKind: "skill" });
+    fireEvent.click(await screen.findByTestId("ag-matrix-cell-alpha"));
+
+    const dialog = await screen.findByTestId("antigravity-matrix-scope-dialog");
+    const disableBtn = within(dialog).getByRole("button", { name: "撤销分配" });
+    expect(disableBtn).toBeEnabled();
+    fireEvent.click(disableBtn);
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("change_antigravity_skill", {
+        action: {
+          op: "disable",
+          id: "skill-alpha",
+          revision: "rev-alpha",
+        },
+      })
+    );
+  });
+
+  it("全部启用/禁用判定（Minor 5）：enabledTools 含 antigravity 时按 tools 交集计数", async () => {
+    const partialWithAg = {
+      ...RESOURCES,
+      skills: RESOURCES.skills.map((r) =>
+        r.name === "beta" ? { ...r, enabledTools: [TOOLS[0].id, "antigravity"] } : r
+      ),
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") return TOOLS;
+      if (cmd === "list_ssot_resources") return partialWithAg;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      return [];
+    });
+
+    renderDialog({ initialKind: "skill" });
+    await screen.findByText("beta");
+    const betaRow = rowOf("beta");
+    // tools 有 2 个，beta 仅启用了 TOOLS[0].id + antigravity（交集为 1 ≠ 2），仍应显示「全部启用」
+    expect(within(betaRow).getByRole("button", { name: "全部启用" })).toBeInTheDocument();
+  });
 });

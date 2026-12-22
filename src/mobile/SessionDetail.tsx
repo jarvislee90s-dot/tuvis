@@ -136,6 +136,7 @@ import ZcodeControlPanel from "./ZcodeControlPanel";
 import { useCodexTurnControl } from "./useCodexTurnControl";
 import DshInlineMedia from "./DshInlineMedia";
 import type { DshMediaReference, DshModelSummary } from "./api";
+import AntigravityDetail from "./AntigravityDetail";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
 import SplitHandle from "./SplitHandle";
 import {
@@ -150,7 +151,7 @@ import {
   type SubagentView,
   fetchConsoleEntry,
 } from "./api";
-import { STATUS_DOT_COLOR, TOOL_LABEL_KEYS } from "./board-logic";
+import { STATUS_DOT_COLOR, toolLabel } from "./board-logic";
 import {
   addBookmark,
   bookmarkPreview,
@@ -592,6 +593,15 @@ export default function SessionDetail(props: SessionDetailProps) {
     },
     [identity]
   );
+  if (session.agentType === "antigravity") {
+    return (
+      <AntigravityDetail
+        key={JSON.stringify([identity, session.form, session.pid, props.windowDetached])}
+        {...props}
+        inWorkspace={props.presentation !== undefined}
+      />
+    );
+  }
   return (
     <SessionDetailContent
       {...props}
@@ -985,12 +995,13 @@ function SessionDetailContent({
   const sessionRuntimeStateKnown = (session as Session & { runtimeStateKnown?: boolean })
     .runtimeStateKnown;
   const windowStatusUnknown =
-    windowScoped &&
-    (nativeHeaderRuntime !== undefined
-      ? nativeHeaderRuntime.trim() === "" || nativeHeaderRuntime === "unknown"
-      : sessionRuntimeStateKnown !== undefined
-        ? !sessionRuntimeStateKnown
-        : session.lastActivityAt === "");
+    session.statusUncertain ||
+    (windowScoped &&
+      (nativeHeaderRuntime !== undefined
+        ? nativeHeaderRuntime.trim() === "" || nativeHeaderRuntime === "unknown"
+        : sessionRuntimeStateKnown !== undefined
+          ? !sessionRuntimeStateKnown
+          : session.lastActivityAt === ""));
   // 只向当前工作区上报逐窗展示信息，不用原生投影改写看板真值。
   useEffect(() => {
     if (!windowScoped || !workspaceKeyProp || !onWindowHeaderChange) return;
@@ -1880,7 +1891,8 @@ function SessionDetailContent({
   const setFileRatio = preview?.mode === "split-h" ? setFileRatioH : setFileRatioV;
 
   // 总结模式（P9）：会话已结束/空闲 → 只显最后 assistant 总结，过程消息自动折叠
-  const isSummary = session.status === "idle" || session.status === "finished";
+  const isSummary =
+    !session.statusUncertain && (session.status === "idle" || session.status === "finished");
 
   // 丁T2：**计划待确认预期态**（详情页挂载门的数据源）——codex/kimi 的计划提案不落
   // Waiting，仅靠 `status === "waiting"` 门会让审批卡永不挂载（问题 4 的挂载面根因）。
@@ -4776,7 +4788,7 @@ function SessionDetailContent({
                       (windowScoped && i18n.t("mobile.status.windowLabel", { pid: session.pid }))}
                   </span>
                   <span className="block truncate text-xs text-[var(--mut)]">
-                    {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
+                    {toolLabel(session.agentType, session.form)}
                     {windowStatusUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
                     {session.title ? ` · ${session.title}` : ""}
                   </span>
@@ -4788,7 +4800,7 @@ function SessionDetailContent({
             {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画） */}
             <span
               className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${windowStatusUnknown ? "bg-[var(--mut)]" : STATUS_DOT_COLOR[headerStatus]} ${
-                headerStatus === "waiting" ? "animate-pulse" : ""
+                !windowStatusUnknown && headerStatus === "waiting" ? "animate-pulse" : ""
               }`}
             />
             {/* 独立渲染路径（无工作区顶栏）保留过程一键折叠；工作区外壳由 App 顶栏

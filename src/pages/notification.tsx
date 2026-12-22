@@ -1,3 +1,4 @@
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -16,6 +17,7 @@ interface NotificationPayload {
   projectName: string;
   statusColor: string;
   status: string;
+  statusReason?: string;
   lastMessage: string;
   title: string;
   pid: number;
@@ -163,7 +165,10 @@ export default function NotificationPage() {
                 );
               })()}{" "}
               · {payload.projectName} ·{" "}
-              {t(`sessions.statusLabels.${payload.status}`, payload.status)}
+              {t(
+                antigravityStatusKey(payload) ?? `sessions.statusLabels.${payload.status}`,
+                payload.status
+              )}
             </p>
             <p className="mt-1 line-clamp-2 text-[11px] opacity-70">{payload.lastMessage}</p>
           </div>

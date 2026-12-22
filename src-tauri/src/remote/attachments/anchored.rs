@@ -11,6 +11,11 @@ mod platform;
 #[path = "anchored_windows.rs"]
 mod platform;
 
+#[cfg(unix)]
+pub(super) fn open_exclude_append(info: &File) -> io::Result<File> {
+    platform::open_exclude_append(info)
+}
+
 pub(super) struct Directories {
     path: PathBuf,
     root: File,
@@ -29,6 +34,10 @@ impl Directories {
             ));
         }
         let root = platform::open_root(path)?;
+        Self::from_root(path, session, root)
+    }
+
+    pub(super) fn from_root(path: &Path, session: &str, root: File) -> io::Result<Self> {
         let parent = platform::open_dir(&root, ATTACHMENT_DIR_NAME, true)?;
         let staging = platform::open_dir(&parent, STAGING_DIR_NAME, true)?;
         #[cfg(unix)]
@@ -96,7 +105,27 @@ impl Directories {
         let git = platform::open_dir(&root, ".git", false)?;
         platform::verify_git_head(&git)?;
         let info = platform::open_dir(&git, "info", false)?;
-        platform::append_git_exclude(&info, line)
+        let validate = || {
+            self.verify()?;
+            let live_git = platform::open_dir(&self.root, ".git", false)?;
+            let live_info = platform::open_dir(&live_git, "info", false)?;
+            if !platform::same_file(&git, &live_git)? || !platform::same_file(&info, &live_info)? {
+                return Err(io::Error::other("Git directories changed"));
+            }
+            platform::verify_git_head(&live_git)
+        };
+        platform::append_git_exclude(&info, &self.path.join(".git/info/exclude"), line, validate)
+    }
+
+    pub(super) fn handles(&self) -> [&File; 3] {
+        [&self.root, &self.parent, &self.destination]
+    }
+
+    pub(super) fn rollback(&self, name: &str, file: &File) -> io::Result<()> {
+        #[cfg(unix)]
+        return platform::quarantine(&self.destination, name, file, &self.staging);
+        #[cfg(windows)]
+        platform::cleanup(&self.destination, name, file)
     }
 
     pub(super) fn stage(&self) -> io::Result<Staged<'_>> {
@@ -145,5 +174,29 @@ impl Drop for Staged<'_> {
         if let Err(error) = self.cleanup() {
             log::warn!("attachment staging cleanup failed: {error}");
         }
+    }
+}
+
+impl Directories {
+    pub(super) fn reopen(
+        path: &Path,
+        session: &str,
+        root: File,
+        name: &str,
+    ) -> io::Result<(Self, File)> {
+        let parent = platform::open_dir(&root, ATTACHMENT_DIR_NAME, false)?;
+        let staging = platform::open_dir(&parent, STAGING_DIR_NAME, false)?;
+        let destination = platform::open_dir(&parent, session, false)?;
+        let file = platform::read_named(&destination, name)?;
+        let dirs = Self {
+            path: path.into(),
+            root,
+            parent,
+            staging,
+            destination,
+            session: session.into(),
+        };
+        dirs.verify()?;
+        Ok((dirs, file))
     }
 }

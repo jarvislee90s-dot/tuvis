@@ -72,6 +72,7 @@ const APPENDED_COST_COLUMNS = [
   "pricing_release_date",
   "price_override",
   "price_rule_kind",
+  "display_model_name",
 ];
 const COST_COLUMNS = [...LEGACY_COST_COLUMNS, ...APPENDED_COST_COLUMNS];
 

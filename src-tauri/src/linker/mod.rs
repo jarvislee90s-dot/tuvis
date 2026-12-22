@@ -130,41 +130,45 @@ pub fn create_link(source: &Path, target: &Path) -> Result<(), String> {
 
 /// 移除链接
 pub fn remove_link(target: &Path) -> Result<(), String> {
-    if target.is_symlink() {
-        // 判断链接是否为目录型。关键点：不跟随链接的 symlink_metadata 在 Windows 上对
-        // 目录 Junction 的 FileType::is_dir() 恒为 false（reparse point 被视作 symlink），
-        // 须用 FileTypeExt::is_symlink_dir() 判定（对 dangling junction 同样返回 true）；
-        // 目录型链接用 remove_file 会报"拒绝访问"（os error 5），须改用 remove_dir_all ——
-        // 它对 reparse point 只删除链接本身，不会递归进目标目录。
-        #[cfg(windows)]
-        let link_is_dir = target
-            .symlink_metadata()
-            .map(|m| {
-                use std::os::windows::fs::FileTypeExt;
-                m.file_type().is_symlink_dir()
-            })
-            .unwrap_or(false);
-        // Unix 上 symlink_metadata 的 is_dir() 对 symlink 恒为 false，链接本体用 remove_file 即可
-        #[cfg(not(windows))]
-        let link_is_dir = target
-            .symlink_metadata()
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false);
-        if link_is_dir {
-            fs::remove_dir_all(target)
-                .map_err(|e| format!("LINKER_REMOVE_DIRLINK_FAIL: 移除目录链接失败: {}", e))?;
-        } else {
-            fs::remove_file(target)
-                .map_err(|e| format!("LINKER_REMOVE_SYMLINK_FAIL: 移除 symlink 失败: {}", e))?;
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "LINKER_STAT_FAIL: 读取链接状态失败 {}: {}",
+                target.display(),
+                e
+            ))
         }
-    } else if target.exists() {
-        // 普通文件用 remove_file，目录 / Junction 用 remove_dir_all
-        if target.is_dir() {
-            fs::remove_dir_all(target)
-                .map_err(|e| format!("LINKER_REMOVE_DIR_FAIL: 移除目录失败: {}", e))?;
-        } else {
-            fs::remove_file(target)
-                .map_err(|e| format!("LINKER_REMOVE_FILE_FAIL: 移除文件失败: {}", e))?;
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        let link_is_dir = {
+            use std::os::windows::fs::FileTypeExt;
+            meta.file_type().is_symlink_dir()
+        };
+        #[cfg(not(windows))]
+        let link_is_dir = meta.file_type().is_dir();
+        if link_is_dir {
+            if let Err(e) = fs::remove_dir_all(target) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("LINKER_REMOVE_DIRLINK_FAIL: 移除目录链接失败: {}", e));
+                }
+            }
+        } else if let Err(e) = fs::remove_file(target) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("LINKER_REMOVE_SYMLINK_FAIL: 移除 symlink 失败: {}", e));
+            }
+        }
+    } else if meta.is_dir() {
+        if let Err(e) = fs::remove_dir_all(target) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("LINKER_REMOVE_DIR_FAIL: 移除目录失败: {}", e));
+            }
+        }
+    } else if let Err(e) = fs::remove_file(target) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("LINKER_REMOVE_FILE_FAIL: 移除文件失败: {}", e));
         }
     }
     Ok(())

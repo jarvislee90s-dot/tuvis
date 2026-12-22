@@ -63,6 +63,7 @@ interface FilePreviewProps {
    *  SessionDetail 不再传本 prop（页头关闭钮不渲染）；直接用法/既有测试传值仍渲染，
    *  行为不变 */
   onClose?: () => void;
+  onAccessLost?: (status: 403 | 409, structured: boolean) => void;
   /** 显式打开计数（Task 6）：同一路径每次被用户显式打开时 +1，作为重新读取的
    *  刷新键——预览仍开着、磁盘内容已变，再点一次也显示当前内容。宽窄屏/布局切换
    *  不是新的打开，不进入本键；缺省 0（挂载即读，旧行为不变）。 */
@@ -156,6 +157,24 @@ function payloadCode(
 ): string | null {
   const value = data?.[key];
   return typeof value === "string" && value !== "" ? value : null;
+}
+
+// 只有明确的文件拒绝才能保留会话。空响应、未知码和混合身份错误仍须清页。
+const fileRejections = new Set([
+  "too_large",
+  "not_found",
+  "not_file",
+  "permission_denied",
+  "io",
+  "image_dimensions_unknown",
+  "image_pixel_budget",
+]);
+
+function isFileRejection(data: Record<string, unknown> | null): boolean {
+  const codes = [payloadCode(data, "error"), payloadCode(data, "reasonCode")].filter(
+    (code): code is string => code !== null
+  );
+  return codes.length > 0 && codes.every((code) => fileRejections.has(code));
 }
 
 /**
@@ -308,6 +327,7 @@ export default function FilePreview({
   onBack,
   fontScale = 1,
   onClose,
+  onAccessLost,
   refreshKey = 0,
   onLocate,
   address,
@@ -503,6 +523,12 @@ export default function FilePreview({
       })
       .catch((e: unknown) => {
         if (alive && !ctrl.signal.aborted) {
+          if (
+            e instanceof ApiError &&
+            (e.status === 409 || (e.status === 403 && !isFileRejection(e.data)))
+          ) {
+            onAccessLost?.(e.status, e.data !== null);
+          }
           setState({
             phase: "error",
             status: e instanceof ApiError ? e.status : null,
@@ -520,6 +546,7 @@ export default function FilePreview({
     session.agentType,
     filePath,
     retryTick,
+    onAccessLost,
     refreshKey,
     pairingEpoch,
     hostInvalidated,

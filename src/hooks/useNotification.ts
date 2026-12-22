@@ -1,3 +1,5 @@
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
+import i18n from "@/i18n";
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -84,16 +86,21 @@ export function isFreshFirstSeenUnread(
 
 export function useNotification() {
   const sessions = useSessionStore((s) => s.sessions);
-  const prevStatuses = useRef<Map<string, { status: string; color: string; at: number }>>(
+  const prevStatuses = useRef<
+    Map<string, { status: string; color: string; at: number; pendingObjectId?: string }>
+  >(new Map());
+  // 上次实际通知记录：同会话 5 秒内重复翻转到同一目标颜色只弹一次（兜底状态抖动）；
+  // 红灯若携带不同 pendingObjectId 则视为新待办对象，必须重新提醒
+  const lastNotified = useRef<Map<string, { color: string; at: number; pendingObjectId?: string }>>(
     new Map()
   );
-  // 上次实际通知记录：同会话 5 秒内重复翻转到同一目标颜色只弹一次（兜底状态抖动）
-  const lastNotified = useRef<Map<string, { color: string; at: number }>>(new Map());
   // F2a 同方向记账：会话 id → (from>to 方向键 → 上次实际通知时刻)。按方向分存——
   // 交替抖动（黄→绿↔绿→黄）的两个边各自压 60s，单条「上一跳方向」记账压不住交替
   const lastDirectionNotify = useRef<Map<string, Map<string, number>>>(new Map());
   // 绿灯稳定窗定时器：转绿后延迟 GREEN_STABLE_MS 播报，期间翻回非绿即取消
-  const greenTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const greenTimers = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; fromColor: string }>
+  >(new Map());
   const permissionGranted = useRef(false);
   const notificationsEnabled = useRef(true);
   // 子 Agent 回报提醒开关（观察台 §四）：与 notificationsEnabled 同模式，每拍刷新
@@ -106,7 +113,7 @@ export function useNotification() {
     // 卸载清理读的是快照（cleanup 执行时 ref 可能已被替换——react-hooks 警告正解）
     const timers = greenTimers.current;
     return () => {
-      timers.forEach((t) => clearTimeout(t));
+      timers.forEach(({ timer }) => clearTimeout(timer));
       timers.clear();
     };
   }, []);
@@ -190,6 +197,11 @@ export function useNotification() {
       // 统一通知流：开关刷新 → 历史记录 → 提示音 → 浮窗/系统降级
       // 供两处调用：常规颜色变化 + 首见未读绿卡补偿通知
       const notifyCompletion = async (session: Session, fromColor = "") => {
+        // 未知态提前抑制（Minor 5）：避免无效 get_setting IPC 与任何副作用
+        if (session.statusUncertain === true) {
+          console.debug("[notif] gate:statusUncertain", session.id, Date.now());
+          return;
+        }
         // [Bug A 取证插桩·临时] 入口对账行：notifyCompletion 每次被调必现（含被门拦下的）
         console.debug(
           "[notif] notifyCompletion",
@@ -250,6 +262,7 @@ export function useNotification() {
           form: session.form,
           projectName: session.projectName,
           status: session.status,
+          ...(session.statusReason ? { statusReason: session.statusReason } : {}),
           lastMessage: session.lastMessage ?? "",
           title: sessionTitleOrUndefined(session),
           pid: session.pid,
@@ -266,6 +279,7 @@ export function useNotification() {
           {
             color: currColor,
             at: Date.now(),
+            pendingObjectId: session.pendingObjectId,
           }
         );
         // F2a 方向记账（只在真实通知时落账）：同方向 60s 节流的判定依据。
@@ -286,7 +300,10 @@ export function useNotification() {
         // 宠物可见时全部静默：头顶气泡是唯一通知面（spec W1）
         if (!petSuppressPopup()) {
           const toolLabel = getAgentLabel(session.agentType, session.form);
-          const statusLabel = STATUS_LABELS[session.status] ?? session.status;
+          const reasonKey = antigravityStatusKey(session);
+          const statusLabel = reasonKey
+            ? i18n.t(reasonKey)
+            : (STATUS_LABELS[session.status] ?? session.status);
           // [Bug A 取证插桩·临时] 浮窗主路径发射点：与 Rust cmd 行、[notifwin] shown 对账
           console.debug("[notif] SHOW_WINDOW", session.id, session.status, Date.now());
           try {
@@ -297,6 +314,7 @@ export function useNotification() {
                 projectName: session.projectName,
                 statusColor: currColor,
                 status: session.status,
+                ...(session.statusReason ? { statusReason: session.statusReason } : {}),
                 lastMessage: session.lastMessage ?? "",
                 // Rust NotificationPayload.title: String 必填——与可选来源不同，
                 // `?? ""` 兜底是正确语义（issue #45：口径有意保留，非待收敛项）
@@ -335,7 +353,7 @@ export function useNotification() {
       const clearGreenTimer = (id: string) => {
         const timer = greenTimers.current.get(id);
         if (timer) {
-          clearTimeout(timer);
+          clearTimeout(timer.timer);
           greenTimers.current.delete(id);
         }
       };
@@ -346,6 +364,11 @@ export function useNotification() {
       const scheduleGreenNotify = (session: Session, fromColor = "") => {
         const key = sessionNotifyKey(session.agentType, session.id, session.dshInstanceId);
         clearGreenTimer(key);
+        // 未知态入口提前返回（Minor 5）：避免创建多余 3s 定时器
+        if (session.statusUncertain === true) {
+          console.debug("[notif] gate:statusUncertain:schedule", session.id, Date.now());
+          return;
+        }
         const timer = setTimeout(() => {
           greenTimers.current.delete(key);
           const latest = useSessionStore
@@ -359,6 +382,10 @@ export function useNotification() {
               latest?.status ?? "gone",
               Date.now()
             );
+            return;
+          }
+          if (latest.statusUncertain === true) {
+            console.debug("[notif] gate:statusUncertain:greenWin", session.id, Date.now());
             return;
           }
           const notified = lastNotified.current.get(
@@ -383,13 +410,24 @@ export function useNotification() {
           }
           void notifyCompletion(latest, fromColor);
         }, GREEN_STABLE_MS);
-        greenTimers.current.set(key, timer);
+        greenTimers.current.set(key, { timer, fromColor });
       };
 
       for (const session of sessions) {
-        const prev = prevStatuses.current.get(
-          sessionNotifyKey(session.agentType, session.id, session.dshInstanceId)
-        );
+        const key = sessionNotifyKey(session.agentType, session.id, session.dshInstanceId);
+        const prev = prevStatuses.current.get(key);
+        // 占位颜色不进入差分。稳定窗中途失去证据时，恢复到转绿前的基线，
+        // 等重新证实空闲后再完整等待一个稳定窗。
+        if (session.statusUncertain) {
+          const pending = greenTimers.current.get(key);
+          clearGreenTimer(key);
+          if (pending && prev) {
+            if (pending.fromColor)
+              prevStatuses.current.set(key, { ...prev, color: pending.fromColor });
+            else prevStatuses.current.delete(key);
+          }
+          continue;
+        }
         const currColor = statusToColor(session.status);
 
         // 首次加载不通知——除非是「未读绿卡」：补偿/重启场景下它从未被观测过转绿，
@@ -402,6 +440,7 @@ export function useNotification() {
               status: session.status,
               color: currColor,
               at: Date.now(),
+              pendingObjectId: session.pendingObjectId,
             }
           );
           // review F5：新鲜度门控——老未读卡（转绿 > 2 分钟）静默显示，不重放通知
@@ -417,12 +456,22 @@ export function useNotification() {
             status: session.status,
             color: currColor,
             at: Date.now(),
+            pendingObjectId: session.pendingObjectId,
           }
         );
 
-        // 颜色未变 → 不通知（即使状态变了，如 Processing → Thinking 都是黄色；
+        // 红灯对象变化判断（Antigravity P2.3）：先比较 pendingObjectId 再执行同色去重；
+        // 同红灯下出现不同 pendingObjectId（如 A 解决后立即出现 B）必须重新提醒一次；
+        // 同一 pendingObjectId 重复上报或仅聚焦桌面窗口不清除待办、不重复提醒。
+        const isNewPendingObject =
+          currColor === "red" &&
+          typeof session.pendingObjectId === "string" &&
+          session.pendingObjectId.length > 0 &&
+          session.pendingObjectId !== prev.pendingObjectId;
+
+        // 颜色未变且非新未决对象 → 不通知（即使状态变了，如 Processing → Thinking 都是黄色；
         // 绿→绿时稳定窗定时器维持原状，不重复调度）
-        if (prev.color === currColor) continue;
+        if (prev.color === currColor && !isNewPendingObject) continue;
 
         if (currColor === "green") {
           // 转绿统一过稳定窗：持续 GREEN_STABLE_MS 仍绿才播报（F2a 节流在窗后判定）
@@ -433,11 +482,17 @@ export function useNotification() {
         // 翻离绿/非绿互转：取消未到点的绿播报，其余转换维持即时播报
         clearGreenTimer(sessionNotifyKey(session.agentType, session.id, session.dshInstanceId));
 
-        // 时间去重：5 秒内同目标颜色不重复弹（兜底状态抖动）
+        // 时间去重：5 秒内同目标颜色不重复弹（兜底状态抖动）；
+        // 若携带了不同的 pendingObjectId，则视为新待办对象，不受同色 5s 去重抑制。
         const notified = lastNotified.current.get(
           sessionNotifyKey(session.agentType, session.id, session.dshInstanceId)
         );
-        if (notified && notified.color === currColor && Date.now() - notified.at < 5000) {
+        const sameObjectInDedupWindow =
+          notified &&
+          notified.color === currColor &&
+          (!session.pendingObjectId || notified.pendingObjectId === session.pendingObjectId) &&
+          Date.now() - notified.at < 5000;
+        if (sameObjectInDedupWindow) {
           console.debug("[notif] gate:dedup5s", session.id, currColor, Date.now());
           continue;
         }

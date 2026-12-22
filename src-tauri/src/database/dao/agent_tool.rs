@@ -71,6 +71,24 @@ pub fn get_tool_enabled_conn(conn: &rusqlite::Connection, tool_id: &str) -> bool
     .unwrap_or(true)
 }
 
+/// 写入路径用严格查询：缺失行仍视为默认启用，但真实读取/类型错误必须拒绝写入。
+pub fn get_tool_enabled_checked_conn(
+    conn: &rusqlite::Connection,
+    tool_id: &str,
+) -> Result<bool, String> {
+    match conn.query_row(
+        "SELECT enabled FROM agent_tools WHERE id = ?1",
+        [tool_id],
+        |row| row.get::<_, i64>(0),
+    ) {
+        Ok(v) => Ok(v != 0),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+        Err(e) => Err(format!(
+            "ANTIGRAVITY_TOOL_STATE_READ_FAIL: tool enabled read failed: {e}"
+        )),
+    }
+}
+
 /// 启用工具的 id 列表（按种子顺序）
 pub fn enabled_tool_ids_conn(conn: &rusqlite::Connection) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare("SELECT id FROM agent_tools WHERE enabled = 1 ORDER BY rowid")
@@ -86,6 +104,14 @@ pub fn enabled_tool_ids_conn(conn: &rusqlite::Connection) -> Vec<String> {
 pub fn set_tool_enabled_conn(conn: &rusqlite::Connection, tool_id: &str, enabled: bool) {
     // 运行时兜底路径照旧吞错（种子失败不改变本函数的容错语义）
     let _ = ensure_tool_rows_conn(conn);
+    if tool_id == "antigravity" && !enabled {
+        let Ok(tx) = conn.unchecked_transaction() else {return};
+        if super::antigravity_control::change_tool_epoch(&tx).is_ok()
+            && tx.execute("UPDATE agent_tools SET enabled=0 WHERE id=?1",[tool_id]).is_ok() {
+            let _ = tx.commit();
+        }
+        return;
+    }
     let _ = conn.execute(
         "UPDATE agent_tools SET enabled = ?2 WHERE id = ?1",
         rusqlite::params![tool_id, enabled as i64],
@@ -111,6 +137,9 @@ pub fn enabled_tool_ids() -> Vec<String> {
 }
 
 pub fn set_tool_enabled(tool_id: &str, enabled: bool) {
+    if tool_id=="antigravity" && !enabled {
+        crate::remote::antigravity_control::runtime::invalidate(None);
+    }
     let conn = DB.lock().unwrap();
     set_tool_enabled_conn(&conn, tool_id, enabled);
 }

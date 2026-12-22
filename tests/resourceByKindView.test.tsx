@@ -140,4 +140,35 @@ describe("ResourceByKindView 真视图（F3 搜索闭环：卡片 ↔ 弹窗同�
     expect(within(dialogRoot()).queryByText("alpha")).not.toBeInTheDocument();
     expect(within(dialogRoot()).getByRole("button", { name: "Skill (1)" })).toBeInTheDocument();
   });
+
+  it("方案 A：启用 Antigravity 且无告警时，按类型视图不内联渲染完整 Antigravity 面板", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools") {
+        return [
+          ...TOOLS,
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            skillToggleSupported: false,
+            mcpSupported: false,
+            pluginSupported: false,
+            appInstalled: true,
+            cliInstalled: true,
+            antigravitySkillWrite: true,
+            antigravityMcpSupported: true,
+          },
+        ];
+      }
+      if (cmd === "list_ssot_resources") return RESOURCES;
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "list_tool_residents") return [];
+      if (cmd === "list_antigravity_mcp_manual_recoveries") return [];
+      if (cmd === "list_antigravity_cleanup_warnings") return [];
+      return [];
+    });
+
+    await renderView();
+    expect(screen.queryByTestId("antigravity-resources")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("antigravity-alerts-only")).not.toBeInTheDocument();
+  });
 });

@@ -40,6 +40,37 @@ function zeroed(row: UsageRow): UsageRow {
 }
 
 describe("buildTextSummary（计划② Task 11：复制文本摘要）", () => {
+  it("按工具导出的 Antigravity 三种归属随语言区分", async () => {
+    const dash = mockUsageDashboard({ preset: "last7d" }, "tool");
+    dash.rows = ["antigravity-app", "antigravity-cli", "antigravity-unknown"].map((label, i) => ({
+      ...dash.rows[i],
+      key: label,
+      label,
+    }));
+    const text = buildTextSummary(dash, t);
+    expect(text).toContain("Antigravity APP");
+    expect(text).toContain("Antigravity CLI");
+    expect(text).toContain("Antigravity（未归属）");
+    try {
+      await i18n.changeLanguage("en");
+      expect(buildTextSummary(dash, t)).toContain("Antigravity (unassigned)");
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("复制摘要区分缺测和实测零，保留已知请求输入", () => {
+    const dash = mockUsageDashboard({ preset: "last7d" }, "tool");
+    dash.totals = { ...dash.totals, cacheReadIncomplete: true, cacheHitRate: 0 };
+    dash.totalsBuckets = { ...dash.totalsBuckets, cacheRead: 0 };
+    const text = buildTextSummary(dash, t);
+    expect(text).toContain("新增输入: 1,954,268");
+    for (const label of ["缓存命中", "未缓存命中输入", "命中率"])
+      expect(text).toContain(label + ": —");
+    dash.totals.cacheReadIncomplete = false;
+    expect(buildTextSummary(dash, t)).toContain("命中率: 0.0%");
+  });
+
   it("1. 首行 = 看板名 · 范围（+ 全角括号跨度）+ 6 行指标 + 分组行 + 分布行（精确千分位）", () => {
     const text = buildTextSummary(mockUsageDashboard({ preset: "last7d" }, "tool"), t);
     const lines = text.split("\n");

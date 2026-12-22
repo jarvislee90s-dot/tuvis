@@ -184,6 +184,54 @@ describe("APP 卡头部重排（Task 6）", () => {
     expect(screen.queryByLabelText("Unread")).toBeNull();
   });
 
+  it.each([
+    ["tool_confirmation_pending", "Approval needed"],
+    ["question_pending", "Answer needed"],
+    ["plan_reviewing", "Review plan"],
+    ["subagent_plan_reviewing", "Subagent · Review plan"],
+    ["stop_interrupted", "Interrupted"],
+    ["stop_cancelled", "Cancelled"],
+    ["stop_error", "Run failed"],
+  ])("Antigravity 红灯显示具体原因 %s 和最新正文", (statusReason, label) => {
+    const { container } = render(
+      <SessionCard
+        session={mk({
+          agentType: "antigravity",
+          form: "app",
+          title: "Task title",
+          status: "waiting",
+          statusUncertain: false,
+          statusReason,
+          lastMessage: "Most recent visible response",
+        })}
+      />
+    );
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByText("Most recent visible response")).toBeVisible();
+    expect(container.querySelector(".bg-red-500")).toBeInTheDocument();
+  });
+
+  it.each(["idle", "processing", "waiting"] as const)(
+    "statusUncertain=true 时 %s 只显示中性提示，不显示未读光环",
+    (status) => {
+      const { container } = render(
+        <SessionCard
+          session={mk({
+            agentType: "antigravity",
+            status,
+            form: status === "idle" ? "app" : "cli",
+            unread: true,
+            statusUncertain: true,
+          })}
+        />
+      );
+      expect(container.querySelector(".bg-green-500")).toBeNull();
+      expect(screen.queryByLabelText("Unread")).toBeNull();
+      const dot = screen.getByTestId("status-uncertain-dot");
+      expect(dot.getAttribute("aria-label")).toContain("Status uncertain");
+    }
+  );
+
   it("未读卡点 X：标记已读且不触发卡片跳转（stopPropagation）", async () => {
     render(<SessionCard session={mk({ status: "idle", form: "app", unread: true })} />);
     fireEvent.click(screen.getByRole("button", { name: /Mark read/i }));

@@ -64,6 +64,7 @@ fn entry_response() -> Response {
         Some(f) => (
             [
                 (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
                 // §C3（B-I6）：兔维斯 特征头——tailscale 可达性探针据此判定「是 兔维斯 答的」。
                 // 只在**真的伺服了看板入口**时写：产物缺失（404 分支）不带特征
                 (
@@ -2111,7 +2112,7 @@ fn api_router(
         // C6 远程新建会话（spec §3/§5）：起窗 + 弹窗处置 + 首句注入 + 物化确认的
         // 异步任务三端点（PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码；
         // 任务簿内存态 + 全局单飞 + 审计三类行 create|dialog|send）
-        .route("/session-create", post(api::session_create))
+        .route("/session-create", post(api::legacy_session_create))
         .route("/session-create/guarded", post(api::session_create))
         .route("/session-create/status", get(api::session_create_status))
         // 图2 单次持久交付状态：配对设备 + 原 requestId 只读核对（内存任务簿丢失后
@@ -2146,6 +2147,7 @@ fn api_router(
         // 端点同一 api_router、同一配对门内层 gate（结构性覆盖，无需各自鉴权代码）。
         // 生产门禁在 handler 内（macOS + 验证开关 + 唯一绑定 + 契约可读）。
         .merge(super::opencode_native::routes())
+        .merge(super::antigravity_control::routes())
         // 内层 fallback：nest 前缀下的未知/多余路径不得裸奔——没有它，
         // `/m/api/v1/nope` 会落到外层 fallback（Task 7 的静态兜底 → 200 静态内容），
         // 绕开"所有 /m/api/* 过 gate（403）"这条安全不变量（评审实测确认）
@@ -2167,8 +2169,13 @@ pub fn router_with_file_roots(
     state: Arc<RemoteState>,
     roots: super::files::ProtectedFileRoots,
 ) -> Router {
+    router_with_runtime(state, roots, Arc::new(super::antigravity_control::runtime::Runtime::new()))
+}
+
+fn router_with_runtime(state: Arc<RemoteState>, roots: super::files::ProtectedFileRoots,
+    runtime: Arc<super::antigravity_control::runtime::Runtime>) -> Router {
     Router::new()
-        .nest("/m/api/v1", api_router(state.clone(), roots))
+        .nest("/m/api/v1", api_router(state.clone(), roots).layer(axum::Extension(runtime)))
         // 裸前缀带尾斜杠 `/m/api/v1/` 实测**不**匹配 nest 的 catch-all（matchit 的 `{*rest}`
         // 要求至少一个非空段，也不做尾斜杠归一化），会落到外层静态 fallback → 200。
         // 与"所有 /m/api/* 过 gate（403）"冲突，故显式 403 收口（any：方法无关一律 403）。
@@ -2255,11 +2262,16 @@ fn production_file_roots() -> Result<Vec<std::path::PathBuf>, String> {
 /// fallback 命中，让未知 API 路径 200 裸奔
 /// （task7_static_routes_do_not_uncover_unknown_api_paths 复刻的正是本函数的追加动作）
 pub fn router_with_static(state: Arc<RemoteState>) -> Router {
+    static_with_runtime(state, Arc::new(super::antigravity_control::runtime::Runtime::new()))
+}
+
+pub(super) fn static_with_runtime(state: Arc<RemoteState>,
+    runtime: Arc<super::antigravity_control::runtime::Runtime>) -> Router {
     let mount = state
         .dsh_console_mount
         .clone()
         .unwrap_or_else(|| Arc::clone(super::console_mount::production()));
-    let router = router_with_file_roots(state, Arc::new(production_file_roots))
+    let router = router_with_runtime(state, Arc::new(production_file_roots), runtime)
         .route("/m", get(mobile_index))
         // H09：控制台同源挂载。**独立子树**，不经过 `/m/api/v1` 的 gate，也不认
         // `mam_device` cookie——授权只由 `/console/<capability>/` 的路径令牌承担，
@@ -2555,10 +2567,20 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
     drop(tokio::spawn(setup_future));
     #[cfg(not(windows))]
     let _ = bound_token;
+    let agy_listener = crate::remote::antigravity_control::runtime::Listener::new(
+        false,
+        #[cfg(windows)]
+        Arc::downgrade(&serve_control),
+    );
+    let _agy_worker = agy_listener.start_bound(state.clone()).await.unwrap_or_else(|_| {
+        log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
+        None
+    });
     #[cfg(windows)]
-    let result = serve_on(listener, router_with_static(state), serve_control).await;
+    let result = serve_on(listener, static_with_runtime(state, agy_listener.0.clone()), serve_control).await;
     #[cfg(not(windows))]
-    let result = serve_on(listener, router_with_static(state)).await;
+    let result = serve_on(listener, static_with_runtime(state, agy_listener.0.clone())).await;
+    drop(agy_listener);
     #[cfg(windows)]
     super::windows_http_drain::unregister_serve_control(bound_token);
     result
@@ -2668,6 +2690,10 @@ mod tests {
     use futures::StreamExt as _;
 
     // T9 round 4：重启后旧 DB 行的端点级只读闸回归（独立文件，零真实 ~/.tuvis）。
+    #[path = "antigravity_readonly.rs"]
+    mod antigravity_readonly;
+    mod antigravity_control;
+
     #[path = "t9_restart_gate_tests.rs"]
     mod t9_restart_gate;
 
@@ -2864,6 +2890,9 @@ mod tests {
             turn_termination: crate::session::TurnTermination::Unknown,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
             id: "ses-native".into(),
             agent_type: crate::session::AgentType::OpenCode,
             project_name: "project".into(),
@@ -3768,6 +3797,17 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mobile_entry_does_not_cache_the_bundle_reference() {
+        let app = router_with_static(test_state());
+        for path in ["/m", "/m/", "/m/not-a-real-page"] {
+            let r = app.clone().oneshot(req("GET", path, None, None)).await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(header(&r, "cache-control"), "no-store", "{path}");
+            assert_eq!(header(&r, MAM_REACH_HEADER), MAM_REACH_VALUE, "{path}");
+        }
+    }
+
     /// 静态伺服全矩阵（含安全不变量回归）：入口 / manifest / 真实产物 MIME /
     /// SPA 回落 / 非 /m 前缀 404 / 未知 API 路径仍 403 / 尾斜杠变体
     #[tokio::test]
@@ -4212,6 +4252,9 @@ mod tests {
                 to: "processing".into(),
                 project_name: "test".into(),
                 last_message: None,
+                status_reason: None,
+                pending_object_id: None,
+                status_uncertain: None,
                 flap_from_subagent_activity: false,
                 dsh_instance_id: None,
                 snapshot_version: None,
@@ -4331,6 +4374,9 @@ mod tests {
                 to: "processing".into(),
                 project_name: "proj".into(),
                 last_message: Some("hello".into()),
+                status_reason: None,
+                pending_object_id: None,
+                status_uncertain: None,
                 flap_from_subagent_activity: false,
                 dsh_instance_id: None,
                 snapshot_version: None,
@@ -4427,6 +4473,9 @@ mod tests {
             to: "processing".into(),
             project_name: "test".into(),
             last_message: None,
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             window_creation: None,
@@ -5870,6 +5919,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         };
         let state = Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -6242,6 +6294,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         };
         let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let h = hit.clone();
@@ -8277,6 +8332,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -21443,11 +21501,8 @@ mod tests {
         let clear = crate::monitor::hooks::HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp(),
-            last_event_at: String::new(),
             session_id: sid.into(),
-            tool_name: String::new(),
-            tool_input: None,
-            message: None,
+            ..Default::default()
         };
         crate::monitor::hooks::write_clear_spool_from_event(temp.path(), &clear).unwrap();
         assert!(
@@ -21527,11 +21582,8 @@ mod tests {
                     let clear = crate::monitor::hooks::HookEvent {
                         event: "Stop".into(),
                         ts: chrono::Utc::now().timestamp(),
-                        last_event_at: String::new(),
                         session_id: self.session_id.clone(),
-                        tool_name: String::new(),
-                        tool_input: None,
-                        message: None,
+                        ..Default::default()
                     };
                     crate::monitor::hooks::write_clear_spool_from_event(&self.events_dir, &clear)
                         .unwrap();

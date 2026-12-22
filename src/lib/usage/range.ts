@@ -173,7 +173,7 @@ export function compareSuffix(cur: number, prev: number | null, t: TFn): string 
  * （调用方拿 `compare.prevMetrics.cacheHitRate` 自己 `fmtPct`）。
  */
 export function hitCompareSuffix(cur: number, compare: CompareBlock | null, t: TFn): string {
-  if (!compare) return "";
+  if (!compare || compare.prevMetrics.cacheReadIncomplete) return "";
   const prev = compare.prevMetrics.cacheHitRate;
   if (!Number.isFinite(prev)) return "";
   const pt = Number(((cur - prev) * 100).toFixed(1)); // 先四舍五入，再取符号

@@ -645,6 +645,40 @@ describe("Codex 计时口径四格", () => {
     expect(screen.getByTestId("speed-rate-unit")).toHaveTextContent("Token/s");
   });
 
+  it("Antigravity 生成均速以离散点展示，不能补成连续流", () => {
+    render(
+      <SpeedChart buckets={makeBuckets([3])} mode="stream" from={FROM} to={TO} isAntigravity />
+    );
+    expect(screen.getAllByTestId("speed-chart-dot")).toHaveLength(11);
+    expect(screen.queryByTestId("speed-chart-line-segment")).toBeNull();
+    expect(screen.queryByTestId("speed-chart-gap-connector")).toBeNull();
+  });
+  it("Antigravity 分别显示生成均速、请求吞吐和独立首 Token 等待", () => {
+    const series = { tool: "antigravity-cli", model: "fixture", channel: null };
+    const { rerender } = render(
+      <SpeedMetrics
+        metrics={RANGE_SUMMARY}
+        mode="stream"
+        series={series}
+        context={{ kind: "range-summary" }}
+      />
+    );
+    expect(screen.getByTestId("speed-tile-rate")).toHaveTextContent("生成均速");
+    expect(screen.getByTestId("speed-rate-value")).toHaveTextContent("84.2");
+    const first = screen.getByTestId("speed-first-token").textContent;
+    expect(first).not.toBe("—");
+    rerender(
+      <SpeedMetrics
+        metrics={RANGE_SUMMARY}
+        mode="response"
+        series={series}
+        context={{ kind: "range-summary" }}
+      />
+    );
+    expect(screen.getByTestId("speed-tile-rate")).toHaveTextContent("请求吞吐");
+    expect(screen.getByTestId("speed-rate-value")).toHaveTextContent("61.7");
+    expect(screen.getByTestId("speed-first-token").textContent).toBe(first);
+  });
   it("原生六源（无近似方法）：标签保持「累计用时」，无日志近似标记", () => {
     render(
       <SpeedMetrics

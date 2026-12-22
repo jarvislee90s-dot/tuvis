@@ -1,6 +1,7 @@
 // 远程接入层（M2）：axum 内嵌服务器 + 访问密码配对（M5）+ 移动看板 API
 // 范围与红线见 docs/engineering/plans/2026-09-17-m5-access-pin-and-file-pool.md
 
+pub(crate) mod antigravity_control;
 pub mod api;
 pub mod appearance;
 #[cfg(test)]
@@ -1264,7 +1265,7 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // 锚定（30s）、真 PATH 安装探测、真步距睡眠；任务簿内存态
         create_hub: std::sync::Arc::new(server::CreateTaskHub::production()),
         archive_source: Box::new(crate::database::query_archive_all),
-        archive_delete: std::sync::Arc::new(crate::database::delete_archive),
+        archive_delete: std::sync::Arc::new(crate::database::dao::archive::delete_remote_archive),
         // A1 写入确认缝（M9R Task 5）：生产 = 会话消息读路径查 24 字符尾戳（与
         // /session-messages 数据同源；读失败 = 未命中，诚实口径）。生产装配无法
         // 捕获自身 Arc（与 injector 缝同构），故闭包内直调读路径——确认器「可插拔」
@@ -2899,15 +2900,25 @@ pub(crate) async fn run_server_task_with_revision(
     serve_control.spawn_setup(setup_future);
     #[cfg(not(windows))]
     drop(tokio::spawn(setup_future));
+    let agy_listener = crate::remote::antigravity_control::runtime::Listener::new(
+        true,
+        #[cfg(windows)]
+        Arc::downgrade(&serve_control),
+    );
+    let _agy_worker = agy_listener.start_bound(state.clone()).await.unwrap_or_else(|_| {
+        log::warn!("Antigravity 监听授权登记失败，已关闭该代控制入口");
+        None
+    });
     #[cfg(windows)]
     let result = server::serve_on(
         listener,
-        server::router_with_static(state),
+        server::static_with_runtime(state, agy_listener.0.clone()),
         Arc::clone(&serve_control),
     )
     .await;
     #[cfg(not(windows))]
-    let result = server::serve_on(listener, server::router_with_static(state)).await;
+    let result = server::serve_on(listener, server::static_with_runtime(state, agy_listener.0.clone())).await;
+    drop(agy_listener);
     #[cfg(windows)]
     let stopping = serve_control.shutdown_requested();
     // 控制面留在注册表中，直到同代 DrainWork 确认排空和清理完成。
@@ -3682,7 +3693,9 @@ pub(crate) async fn stop_server_with_async(
     revoke: bool,
     stop_channels: impl FnOnce(),
 ) -> Result<(), String> {
+    let agy_owner = handle.as_ref().and_then(|slot|slot.as_ref()).map(|h|h.task.inner().id());
     let (bridge_stop, stopped) = prepare_stop(state, handle, revoke, stop_channels);
+
     #[cfg(windows)]
     {
         let token = match &bridge_stop {
@@ -3745,10 +3758,13 @@ pub(crate) async fn stop_server_with_async(
             }),
             control,
         );
+        // 首个 await 之前必须已登记可续办的排空责任。
+        if let Some(owner)=agy_owner {antigravity_control::runtime::stop_owner(owner).await;}
         HTTP_DRAIN.stop().await
     }
     #[cfg(not(windows))]
     {
+        if let Some(owner)=agy_owner {antigravity_control::runtime::stop_owner(owner).await;}
         if let Some(task) = stopped.task {
             let _ = task.await;
         }
@@ -3807,7 +3823,7 @@ fn prepare_stop(
             }
         },
         move || {
-            let _ = st_store.with(pairing::revoke_all); // 吊销失败仅忽略，不阻断停机
+            let _ = st_store.with(|c| revoke_agy_devices(c,None)); // 吊销失败仅忽略，不阻断停机
         },
         stop_channels,
         // M4 T3：电源锁随远程关闭释放（caffeinate kill / 执行状态清除 + 磁盘代设还原）
@@ -5046,14 +5062,17 @@ fn host_info() -> serde_json::Value {
     )
 }
 
-/// 新建会话四家的安装探测结果（P1-9 补实现）。**手机端只下发 id 摘要**（不暴露
+/// 新建会话固定工具的安装探测结果（P1-9 补实现）。**手机端只下发 id 摘要**（不暴露
 /// 本机路径/版本）；探测单点 = 共用程序定位器的 `is_tool_launchable`（绝对入口
 /// 可解析，唯一权威），与 session-create 工具门同一函数——两道门不会漂移出
 /// 不同答案。
 fn installed_create_tools() -> Vec<String> {
     crate::inject::create::CREATE_TOOLS
         .iter()
-        .filter(|t| crate::linker::program_locator::is_tool_launchable(t))
+        .filter(|&&t| match t {
+            "antigravity" => crate::inject::create::tool_installed(t),
+            _ => crate::linker::program_locator::is_tool_launchable(t),
+        })
         .map(|t| t.to_string())
         .collect()
 }
@@ -5123,7 +5142,7 @@ pub fn remote_revoke_device(id: String) -> Result<(), String> {
             crate::services::codex_question_skip::live::LiveFactKey::Device(id.clone()),
         )
         .ok();
-    let result = STATE.store.with(|c| pairing::revoke_device(c, &id));
+    let result = STATE.store.with(|c| revoke_agy_devices(c, Some(&id)));
     if let Some(update) = update {
         let observed = match &result {
             Ok(_) => Ok(
@@ -5137,6 +5156,7 @@ pub fn remote_revoke_device(id: String) -> Result<(), String> {
         };
         let _ = live.finish_gate_change(update, observed);
     }
+    antigravity_control::runtime::invalidate(Some(&crate::database::dao::antigravity_control::device_key(&id)));
     result?;
     let n = STATE.sse_registry.disconnect_device(&id);
     // H09：撤设备必须同时作废该设备签发的控制台能力及其活连接——否则旧令牌
@@ -5178,8 +5198,9 @@ fn revoke_all_and_disconnect() -> Result<(usize, usize), String> {
         .collect();
     let result = STATE
         .store
-        .with(pairing::revoke_all)
+        .with(|c| revoke_agy_devices(c, None))
         .map_err(|e| e.to_string());
+    antigravity_control::runtime::invalidate(None);
     let revoked_ok = result.is_ok();
     for update in tickets {
         let observed = if revoked_ok {
@@ -9902,4 +9923,25 @@ mod zcode_wiring_tests {
             "关停/重连不得重新授权（JWT 保留）"
         );
     }
+}
+
+fn revoke_agy_devices(c: &rusqlite::Connection, id: Option<&str>) -> Result<usize,String> {
+    use crate::database::dao::antigravity_control as ledger;
+    let count = match id {
+        Some(id) => pairing::revoke_device(c,id)?,
+        None => pairing::revoke_all(c)?,
+    };
+    #[cfg(test)]
+    pairing::after_commit_probe(c,"revoke");
+    let device=id.map(ledger::device_key);
+    let cleanup=ledger::without_wait(c, || {
+        let tx=c.unchecked_transaction()?;
+        ledger::retire_tx(&tx,device.as_deref())?;
+        tx.commit()
+    });
+    if cleanup.is_err() {
+        // 已撤销身份由 device_valid_checked 拒绝；新身份不能沿用旧设备授权。
+        log::warn!("设备已撤销，Antigravity 附属清退未完成");
+    }
+    Ok(count)
 }

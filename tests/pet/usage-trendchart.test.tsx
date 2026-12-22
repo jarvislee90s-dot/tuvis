@@ -73,6 +73,13 @@ describe("usage-trendchart（计划② Task 4：纯 SVG 趋势图）", () => {
       expect(pts.map((p) => p.label)).toEqual(["09:00", "10:00"]);
     });
 
+    it("缓存读缺失保留趋势总量，不宣称零命中", () => {
+      const point = tp("agy", "09:00", 100, 20);
+      expect(trendPoints([point])[0].hitRate).toBe(0);
+      point.metrics.cacheReadIncomplete = true;
+      expect(trendPoints([point])[0]).toMatchObject({ value: 120, hitRate: null });
+    });
+
     it("2. 命中率分母为 0 → null（不是 0%）；>0 → 后端 cacheRead/requestTotal", () => {
       const pts = trendPoints([
         tp("a", "09:00", 1_400, 20, { inputFresh: 900, cacheRead: 500, cacheHitRate: 500 / 1_400 }),

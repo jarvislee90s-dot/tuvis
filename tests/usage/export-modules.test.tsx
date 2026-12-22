@@ -466,6 +466,33 @@ describe("buildCostSection 费用段披露（评审 Important）", () => {
     localStorage.clear();
   });
 
+  it("同渠道相同原始 ID 仅部分配置名称时，分享保留两行", () => {
+    const costs = costsOf(2);
+    costs.rows.forEach((row, index) => {
+      row.identity.modelId = "m";
+      row.identity.observedProvider = index === 0 ? "P" : "Q";
+      row.displayModelName = index === 0 ? "Family" : null;
+      row.channelKey = "provider:P";
+      row.displayProvider = "P";
+    });
+    const section = buildCostSection(costs, i18n.t.bind(i18n));
+    expect(section.rows.map((row) => row.label)).toEqual(["P / Family", "P / m"]);
+    expect(section.total).toBe("$0.02");
+  });
+
+  it("同渠道改名后合并已计价金额，其他渠道独立", () => {
+    const costs = costsOf(3);
+    costs.rows.forEach((row, index) => {
+      row.displayModelName = "Family";
+      row.channelKey = index < 2 ? "provider:a" : "provider:b";
+      row.displayProvider = index < 2 ? "A" : "B";
+    });
+    const section = buildCostSection(costs, i18n.t.bind(i18n));
+    expect(section.rows).toHaveLength(2);
+    expect(section.rows[0]).toMatchObject({ label: "A / Family", value: "$0.02", share: 1 });
+    expect(section.total).toBe("$0.03");
+  });
+
   it("1. >6 行 ⇒ more 非 null（超出行数，i18n 同 usage.moreN）；≤6 ⇒ null", () => {
     const t = i18n.t.bind(i18n);
     const eight = buildCostSection(costsOf(8), t);

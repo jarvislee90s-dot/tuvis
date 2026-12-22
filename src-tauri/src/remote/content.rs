@@ -21,6 +21,8 @@
 // 测试约束（宪法级）：一律 tempdir / tmp sqlite / 黄金夹具，绝不触真实 ~/.zcode ~/.dsh 等；
 // 生产薄壳只做 dirs::home_dir() → `*_with(home)` 注入核的转发（zcode_home_with 先例）。
 
+pub(crate) mod antigravity;
+
 use crate::monitor::app_status::EntryOrigin;
 use serde::Serialize;
 use std::path::Path;

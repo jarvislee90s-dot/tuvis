@@ -109,6 +109,9 @@ export function UsageCostDetailGrid({ row, t }: UsageCostDetailGridProps) {
         <span className="text-right">{t("usage.costTable.colUnitPrice")}</span>
       </div>
       {detailRowKeys(row).map(componentRow)}
+      {row.sourceIds.some((id) => id.startsWith("antigravity-")) && (
+        <p className="text-xs">{t("usage.antigravity.coverage")}</p>
+      )}
       {/* 合计行 = 本行 Token 与金额合计；单价留空；不是渠道小计 / 全局合计 */}
       <div
         data-testid="usage-cost-table-detail-row-total"

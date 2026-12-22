@@ -77,12 +77,21 @@ export interface ImportStats {
   sourceCounts: [string, number][];
   /** 仅手动导入路径（import_native_resources）取首个命中项；自动导入（rescan）恒 null */
   suggestion: FrontmatterSuggestion | null;
+  /** 仓库更新触发的 Antigravity 结构化同步结果（可选） */
+  antigravitySync?: {
+    synced: string[];
+    issues: { extensionId: string; code: string; message: string; state: string }[];
+  };
 }
 
 /** install_skill 返回（Rust commands::skill::ImportOutcome）：成功标记 + 预填建议 */
 export interface ImportOutcome {
   success: boolean;
   suggestion: FrontmatterSuggestion | null;
+  antigravitySync?: {
+    synced: string[];
+    issues: { extensionId: string; code: string; message: string; state: string }[];
+  };
 }
 
 export interface SsotResource {
@@ -116,3 +125,5 @@ export interface ActivePreset {
   toolId: string;
   presetId: string;
 }
+
+export type { AntigravityScope, AntigravitySource, AntigravityResources } from "./antigravity";

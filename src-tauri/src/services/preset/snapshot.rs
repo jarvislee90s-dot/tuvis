@@ -10,22 +10,32 @@ pub fn scan_tool_state(tool_id: &str) -> Vec<BaseSnapshotItemRecord> {
     //    工具级 + sub_agent 级，见 dao/extension.rs:71-91），不过滤会对快照
     //    PK (tool_id, extension_id) 二次插入报 UNIQUE 冲突；子 Agent 链接由
     //    工具级启停级联清理，恢复时单独重建（restore_tool 的子 Agent 重建段）
+    let extensions = database::list_extensions();
     for a in database::list_assignments(tool_id) {
         if !a.enabled || a.sub_agent_id.is_some() {
             continue;
         }
-        let kind = if a.extension_id.starts_with("skill-") {
-            "skill"
-        } else if a.extension_id.starts_with("mcp-") {
-            "mcp"
-        } else if a.extension_id.starts_with("plugin-") {
-            "plugin"
-        } else {
+        let kind_owned = extensions
+            .iter()
+            .find(|e| e.id == a.extension_id)
+            .map(|e| e.kind.clone())
+            .or_else(|| {
+                if a.extension_id.starts_with("skill-") {
+                    Some("skill".to_string())
+                } else if a.extension_id.starts_with("mcp-") {
+                    Some("mcp".to_string())
+                } else if a.extension_id.starts_with("plugin-") {
+                    Some("plugin".to_string())
+                } else {
+                    None
+                }
+            });
+        let Some(kind) = kind_owned else {
             continue;
         };
         items.push(BaseSnapshotItemRecord {
             extension_id: a.extension_id,
-            kind: kind.to_string(),
+            kind,
             origin: "mam".to_string(),
         });
     }

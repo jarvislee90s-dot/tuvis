@@ -50,6 +50,11 @@ pub(crate) const TOOL_WAKEUP_COVERAGE: &[ToolWakeupCoverage] = &[
         tool_id: "dsh",
         source: WakeupSource::Uncovered,
     },
+    // P2 已接入 Hook/状态行/摘要库通道；本表保持静态登记待运行时覆盖策略单独启用。
+    ToolWakeupCoverage {
+        tool_id: "antigravity",
+        source: WakeupSource::Uncovered,
+    },
 ];
 
 #[derive(Debug, Clone, Default)]

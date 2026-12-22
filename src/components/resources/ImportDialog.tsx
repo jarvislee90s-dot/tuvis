@@ -6,6 +6,7 @@ import { formatInvokeError } from "@/lib/invokeError";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
+import { notifyAntigravityChanged } from "@/lib/api/antigravity";
 import type { FrontmatterSuggestion, ImportStats, NativeExtension } from "@/types/extension";
 import { ToolIcon } from "@/components/common/ToolIcon";
 import { ImportSuggestionDialog } from "@/components/resources/ImportSuggestionDialog";
@@ -41,7 +42,7 @@ export function ImportDialog({ open, onClose, onImported }: Props) {
   const loadAllResources = async () => {
     setLoading(true);
     const all: Record<string, NativeExtension[]> = {};
-    for (const tool of enabledTools) {
+    for (const tool of enabledTools.filter((t) => t.id !== "antigravity")) {
       try {
         const data = await invoke<NativeExtension[]>("scan_native_resources", { toolId: tool.id });
         all[tool.id] = data;
@@ -89,11 +90,23 @@ export function ImportDialog({ open, onClose, onImported }: Props) {
 
     try {
       const stats = await invoke<ImportStats>("import_native_resources", { items });
-      toast.success(
-        stats.skippedDup > 0
-          ? t("resources.importedWithSkipped", { n: stats.imported, skipped: stats.skippedDup })
-          : t("resources.importedCount", { n: stats.imported })
-      );
+      if (stats.antigravitySync?.issues?.length) {
+        toast.warning(t("resources.antigravity.syncIssues"), {
+          description: stats.antigravitySync.issues
+            .map(
+              (issue) =>
+                `${issue.extensionId}: ${formatInvokeError(`${issue.code}: ${issue.message}`, t)}`
+            )
+            .join("\n"),
+        });
+      } else {
+        toast.success(
+          stats.skippedDup > 0
+            ? t("resources.importedWithSkipped", { n: stats.imported, skipped: stats.skippedDup })
+            : t("resources.importedCount", { n: stats.imported })
+        );
+      }
+      notifyAntigravityChanged();
       onImported();
       // 建议弹窗须在本弹窗关闭后仍可见：ImportDialog 常驻挂载（父级 open 控制），
       // state 置值后自身 onClose 不影响子 Dialog
@@ -133,35 +146,37 @@ export function ImportDialog({ open, onClose, onImported }: Props) {
           </div>
         ) : (
           <div className="space-y-3">
-            {enabledTools.map((tool) => {
-              const toolResources = resources[tool.id] || [];
-              if (toolResources.length === 0) return null;
-              return (
-                <div key={tool.id}>
-                  <h4 className="mb-1 flex items-center gap-1.5 text-xs font-medium">
-                    <ToolIcon toolId={tool.id} size={14} />
-                    {tool.label}
-                  </h4>
-                  <div className="space-y-1">
-                    {toolResources.map((res) => (
-                      <label
-                        key={res.id}
-                        className="flex cursor-pointer items-center gap-2 text-xs"
-                      >
-                        <Checkbox
-                          checked={selected.has(res.id)}
-                          onCheckedChange={() => toggleSelect(res.id)}
-                        />
-                        <span className="bg-muted rounded px-1.5 py-0.5 text-[10px]">
-                          {res.kind}
-                        </span>
-                        <span>{res.name}</span>
-                      </label>
-                    ))}
+            {enabledTools
+              .filter((tool) => tool.id !== "antigravity")
+              .map((tool) => {
+                const toolResources = resources[tool.id] || [];
+                if (toolResources.length === 0) return null;
+                return (
+                  <div key={tool.id}>
+                    <h4 className="mb-1 flex items-center gap-1.5 text-xs font-medium">
+                      <ToolIcon toolId={tool.id} size={14} />
+                      {tool.label}
+                    </h4>
+                    <div className="space-y-1">
+                      {toolResources.map((res) => (
+                        <label
+                          key={res.id}
+                          className="flex cursor-pointer items-center gap-2 text-xs"
+                        >
+                          <Checkbox
+                            checked={selected.has(res.id)}
+                            onCheckedChange={() => toggleSelect(res.id)}
+                          />
+                          <span className="bg-muted rounded px-1.5 py-0.5 text-[10px]">
+                            {res.kind}
+                          </span>
+                          <span>{res.name}</span>
+                        </label>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         )}
 

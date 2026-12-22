@@ -655,7 +655,7 @@ fn disabled_reports_empty_but_keeps_history_and_source_states() {
     assert_eq!(snap.selected_series, None);
     assert_eq!(
         snap.source_states.len(),
-        7,
+        10,
         "来源状态仍解析（安装事实不依赖样本）"
     );
 
@@ -700,7 +700,11 @@ fn source_state_matrix_and_last_record_at() {
     // dsh：结构性在册但从未读过 → Unconfigured（never-read）
 
     let snap = query::dashboard(&c, &default_query(SpeedRange::Last1h), to).unwrap();
-    assert_eq!(snap.source_states.len(), 7, "全部注册来源一一在列");
+    assert_eq!(snap.source_states.len(), 10, "全部注册来源一一在列");
+    for source in ["antigravity-app", "antigravity-cli", "antigravity-unknown"] {
+        let caps = &find_view(&snap, source).capabilities;
+        assert!(caps.stream && caps.response && !caps.tokenizer_estimate);
+    }
 
     let kimi = find_view(&snap, "kimi");
     assert_eq!(kimi.status, SpeedSourceStatus::Ready);
@@ -1226,4 +1230,96 @@ fn wire_forms_are_verbatim() {
         serde_json::to_string(&SpeedSourceStatus::Unsupported).unwrap(),
         "\"unsupported\""
     );
+}
+
+#[test]
+fn antigravity_replay_preserves_first_owner_and_weights_request_windows() {
+    let mut c = conn("speed-antigravity-replay");
+    set_usage_settings(&c, true);
+    let cursor = SourceCursor::empty("antigravity");
+    let mut batch = ReadBatch {
+        observations: vec![],
+        source_state: SourceState {
+            source: "antigravity".into(),
+            cursor: cursor.clone(),
+            ok: true,
+            detail: None,
+        },
+        diagnostics: vec![],
+        next_cursor: cursor,
+    };
+    for (key, elapsed, tokens) in [("a", 4000, 80), ("b", 2000, 20)] {
+        let mut row = obs(key, BASE_MS, elapsed, tokens);
+        row.source = "antigravity-app".into();
+        row.generation_ms = None;
+        row.first_token_at_ms = None;
+        row.response_elapsed_ms = Some(elapsed);
+        batch.observations.push(row);
+    }
+    store::commit_batch(&mut c, &batch).unwrap();
+    for row in &mut batch.observations {
+        row.source = "antigravity-cli".into();
+    }
+    store::commit_batch(&mut c, &batch).unwrap();
+    let snap = query::dashboard(&c, &default_query(SpeedRange::Last1h), BASE_MS).unwrap();
+    assert_eq!(snap.series.len(), 1);
+    assert_eq!(snap.series[0].series_key.tool, "antigravity-app");
+    let metrics = &snap.series[0].metrics;
+    assert_eq!(metrics.response.sample_count, 2);
+    assert!((metrics.response.value.unwrap() - 100.0 / 6.0).abs() < 1e-9);
+    assert_eq!(metrics.stream.value, None);
+    assert_eq!(metrics.avg_first_token_ms, None);
+}
+
+#[test]
+fn antigravity_ledger_and_late_explicit_ownership_move_one_fact() {
+    use multi_agents_manager_lib::services::tps::sources::antigravity::{read_incremental, SOURCE};
+    let mut c = conn("speed-agy-owner");
+    set_usage_settings(&c, true);
+    let home = TempDir::new().unwrap();
+    let path = home
+        .path()
+        .join(".gemini/antigravity/brain/session-1/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut record = json!({"type":"PLANNER_RESPONSE","status":"DONE","model":"fixture",
+        "step_index":1,"model_call_id":"first","input_tokens":10,"output_tokens":20,
+        "created_at":BASE_MS-1000,"finished_generating_at":BASE_MS});
+    let mut cursor = SourceCursor::empty(SOURCE);
+    let mut read = |path: &Path, value: &serde_json::Value| {
+        std::fs::write(path, format!("{value}\n")).unwrap();
+        let batch = read_incremental(home.path(), &cursor, BASE_MS).unwrap();
+        cursor = batch.next_cursor.clone();
+        assert_eq!(batch.observations.len(), 1);
+        batch
+    };
+    let first = read(&path, &record);
+    let key = &first.observations[0].stable_call_key;
+    c.execute("INSERT INTO usage_antigravity_calls(call_key,source_id,input_tokens,output_tokens,strength) VALUES (?1,'antigravity-cli',10,20,0)", [key]).unwrap();
+    let assert_owner = |c: &Connection, expected: &str| {
+        let snap = query::dashboard(c, &default_query(SpeedRange::Last1h), BASE_MS).unwrap();
+        assert_eq!(snap.series.len(), 1);
+        assert_eq!(snap.series[0].series_key.tool, expected);
+        assert_eq!(snap.series[0].metrics.response.sample_count, 1);
+    };
+    store::commit_batch(&mut c, &first).unwrap();
+    assert_owner(&c, "antigravity-cli");
+    record["execution_form"] = json!("app");
+    store::commit_batch(&mut c, &read(&path, &record)).unwrap();
+    assert_owner(&c, "antigravity-app");
+    // 单独运行 TPS：已提交的强归属不能被晚到的弱副本覆盖。
+    c.execute(
+        "DELETE FROM usage_antigravity_calls WHERE call_key=?1",
+        [key],
+    )
+    .unwrap();
+    record.as_object_mut().unwrap().remove("execution_form");
+    let cli = home
+        .path()
+        .join(".gemini/antigravity-cli/brain/session-1/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    store::commit_batch(&mut c, &read(&cli, &record)).unwrap();
+    assert_owner(&c, "antigravity-app");
+    record["execution_form"] = json!("cli");
+    store::commit_batch(&mut c, &read(&path, &record)).unwrap();
+    assert_owner(&c, "antigravity-unknown");
 }

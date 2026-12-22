@@ -4052,6 +4052,55 @@ describe("Board 窗口元数据显示", () => {
     expect(within(card).queryByText("回合状态未知")).not.toBeInTheDocument();
   });
 
+  it.each(["app", "cli"] as const)("Antigravity %s 不提供关闭或归档操作", async (form) => {
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "readonly-card",
+          agentType: "antigravity",
+          form,
+          title: "Readonly session",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["antigravity"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    expect(screen.getByText("Readonly session")).toBeInTheDocument();
+    expect(screen.queryByTestId("card-close-readonly-card")).toBeNull();
+  });
+
+  it("Antigravity APP 不确定时显示未知并隐藏完成和未读", async () => {
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "window-title-unknown",
+          agentType: "antigravity",
+          statusUncertain: true,
+          unread: true,
+          form: "app",
+          pid: 123,
+          title: "已知标题",
+          lastActivityAt: "",
+          status: "idle",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["antigravity"]))
+    );
+    render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
+    await advance(0);
+    const card = screen.getByText("已知标题").closest("li")!;
+    expect(within(card).getByText("回合状态未知")).toBeInTheDocument();
+    expect(within(card).getByText("Antigravity APP")).toBeInTheDocument();
+    expect(within(card).queryByText(/未读/)).not.toBeInTheDocument();
+  });
+
   it("有标题但没有活动时间时仍显示未知状态和窗口标签", async () => {
     installSse(
       sessionsWith([

@@ -1,7 +1,18 @@
 // MCP 管理命令
 
+fn reject_generic_antigravity(tool_id: &str) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: Antigravity MCP 请使用专用接口 change_antigravity_mcp"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn toggle_mcp_for_tool(mcp_name: String, tool_id: String, enabled: bool) -> Result<(), String> {
+    reject_generic_antigravity(&tool_id)?;
     // W5：未勾选工具的 toggle 操作直接拒绝（数据保留在 DB）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     crate::services::toggle_mcp(&mcp_name, &tool_id, enabled)
@@ -52,6 +63,7 @@ pub fn write_mcp_server(
     args: Vec<String>,
     env: std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
+    reject_generic_antigravity(&tool_id)?;
     // issue #36-1：与 toggle_mcp_for_tool 同守卫（纵深防御，当前 UI 未直达）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     let config = crate::services::mcp::McpConfig { command, args, env };
@@ -60,6 +72,7 @@ pub fn write_mcp_server(
 
 #[tauri::command]
 pub fn remove_mcp_server(tool_id: String, mcp_name: String) -> Result<(), String> {
+    reject_generic_antigravity(&tool_id)?;
     // issue #36-1：与 toggle_mcp_for_tool 同守卫（纵深防御，当前 UI 未直达）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     crate::services::mcp::remove_mcp(&tool_id, &mcp_name)

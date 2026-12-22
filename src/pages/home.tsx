@@ -86,7 +86,7 @@ export default function HomePage() {
   // 生命周期——普通未读卡只标已读（卡面保留）、数据驱动绿卡/已读卡整卡移除；
   // 命令结算走 `settleSessionMutation`（applied=false 由 epoch 门控，超时回滚）。
   const finishedCards = visibleSessions.filter(
-    (s) => s.status === "idle" || s.status === "finished"
+    (s) => !s.statusUncertain && (s.status === "idle" || s.status === "finished")
   );
   const clearFinishedCards = async () => {
     if (finishedCards.length === 0) return;

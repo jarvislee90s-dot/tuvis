@@ -110,6 +110,11 @@ pub fn preset_toggle_action(active: Option<&str>, preset_id: &str) -> &'static s
     }
 }
 
+/// Antigravity 必须经主窗口预览修订确认，托盘不得直接执行预设应用/恢复。
+fn tray_preset_direct_allowed(tool_id: &str) -> bool {
+    tool_id != "antigravity"
+}
+
 /// 通用预设子项 id（`preset-tool-{preset_id}|{tool_id}`）解析 → (preset_id, tool_id)。
 /// 工具 id 与预设 id（`preset-{ts}-{seq}`）均不含 `|`，split_once 划分无歧义
 fn parse_universal_child_id(id: &str) -> Option<(&str, &str)> {
@@ -136,11 +141,41 @@ fn active_preset_of(tool_id: &str) -> Option<String> {
 fn toggle_preset_for_tool<R: Runtime>(app: &AppHandle<R>, preset_id: &str, tool_id: &str) {
     let active = active_preset_of(tool_id);
     let action = preset_toggle_action(active.as_deref(), preset_id);
-    let outcome = match action {
-        "restore" => crate::services::tool_settings::ensure_tool_enabled(tool_id)
-            .and_then(|()| crate::services::preset::restore_tool(tool_id).map(|_| ())),
-        _ => crate::services::tool_settings::ensure_tool_enabled(tool_id)
-            .and_then(|()| crate::services::preset::apply_preset(preset_id, tool_id).map(|_| ())),
+    let outcome: Result<(), String> = if !tray_preset_direct_allowed(tool_id) {
+        Err(
+            "ANTIGRAVITY_PREVIEW_REQUIRED: tray direct preset execution is disabled for antigravity; confirm in the main window"
+                .to_string(),
+        )
+    } else {
+        match action {
+        "restore" => crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
+            let result = crate::services::preset::restore_tool(tool_id)?;
+            if !result.conflicts.is_empty() {
+                log::warn!(
+                    "托盘预设恢复存在冲突/未完成项: {preset_id} @ {tool_id}: {:?}",
+                    result.conflicts
+                );
+                return Err(format!("restore incomplete: {}", result.conflicts.join("; ")));
+            }
+            Ok(())
+        }),
+        _ => crate::services::tool_settings::ensure_tool_enabled(tool_id).and_then(|()| {
+            let result = crate::services::preset::apply_preset(preset_id, tool_id)?;
+            if !result.failures.is_empty() || !result.conflicts.is_empty() {
+                log::warn!(
+                    "托盘预设应用未完全成功: {preset_id} @ {tool_id}: failures={:?} conflicts={:?}",
+                    result.failures,
+                    result.conflicts
+                );
+                return Err(format!(
+                    "apply incomplete: failures={} conflicts={}",
+                    result.failures.join("; "),
+                    result.conflicts.join("; ")
+                ));
+            }
+            Ok(())
+        }),
+        }
     };
     match outcome {
         Ok(()) => log::info!("托盘预设翻转完成（{action}）: {preset_id} @ {tool_id}"),
@@ -508,6 +543,7 @@ pub fn update_tray_with_presets_labeled<R: Runtime>(
     // 已启用工具（通用预设子菜单的子项集；与 commands::settings::list_enabled_tools 同口径）
     let enabled_tools: Vec<(String, String)> = crate::adapter::TOOL_IDS
         .iter()
+        .filter(|id| tray_preset_direct_allowed(id))
         .filter(|id| crate::database::dao::agent_tool::get_tool_enabled(id))
         .filter_map(|id| {
             crate::adapter::adapter_by_id(id).map(|a| (id.to_string(), a.name().to_string()))
@@ -550,6 +586,10 @@ pub fn update_tray_with_presets_labeled<R: Runtime>(
                     // bound_tool 缺失的脏数据：无处作用的开关不渲染
                     continue;
                 };
+                if tool_id == "antigravity" {
+                    // Antigravity 必须经主窗口预览修订确认，托盘不提供直接执行入口
+                    continue;
+                }
                 let checked = active_preset_of(tool_id).as_deref() == Some(preset.id.as_str());
                 let item = CheckMenuItem::with_id(
                     app,
@@ -661,7 +701,7 @@ mod preset_toggle_tests {
 
 #[cfg(test)]
 mod startup_tray_labels_tests {
-    use super::{startup_tray_labels, TrayLabels};
+    use super::{startup_tray_labels, tray_preset_direct_allowed, TrayLabels};
 
     /// 终审 Minor #2：有持久化标签 → Some → init 走统一重建（首屏本地化 + 预设项）
     #[test]
@@ -705,5 +745,11 @@ mod startup_tray_labels_tests {
         assert_eq!(labels.quit, TrayLabels::default().quit);
         assert_eq!(labels.remote, TrayLabels::default().remote);
         assert_eq!(labels.autostart, TrayLabels::default().autostart);
+    }
+
+    #[test]
+    fn antigravity_tray_direct_execution_is_blocked() {
+        assert!(!tray_preset_direct_allowed("antigravity"));
+        assert!(tray_preset_direct_allowed("claude"));
     }
 }

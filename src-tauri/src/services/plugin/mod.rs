@@ -89,8 +89,12 @@ pub fn enable_file_plugin(plugin_name: &str, tool_id: &str) -> Result<(), String
     Ok(())
 }
 
-/// 为工具禁用文件型插件（移除 symlink）
-pub fn disable_file_plugin(plugin_name: &str, tool_id: &str) -> Result<(), String> {
+/// 为工具禁用文件型插件（仅文件系统移除 symlink，不触碰全局 DB）
+pub(crate) fn disable_file_plugin_fs_at(
+    home: &Path,
+    plugin_name: &str,
+    tool_id: &str,
+) -> Result<(), String> {
     let adapter = crate::adapter::adapter_by_id(tool_id)
         .ok_or_else(|| format!("CONTENT_UNKNOWN_TOOL: 未知工具: {}", tool_id))?;
 
@@ -102,8 +106,15 @@ pub fn disable_file_plugin(plugin_name: &str, tool_id: &str) -> Result<(), Strin
         ));
     }
 
-    let target = plugin_dirs[0].join(plugin_name);
-    linker::remove_link(&target)?;
+    let dir = crate::services::mcp::rebase_home_path(&plugin_dirs[0], home);
+    let target = dir.join(plugin_name);
+    linker::remove_link(&target)
+}
+
+/// 为工具禁用文件型插件（移除 symlink）
+pub fn disable_file_plugin(plugin_name: &str, tool_id: &str) -> Result<(), String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    disable_file_plugin_fs_at(&home, plugin_name, tool_id)?;
 
     let ext_id = format!("plugin-{}", plugin_name);
     crate::database::upsert_assignment(&ext_id, tool_id, false, "missing")?;
@@ -212,8 +223,12 @@ pub fn enable_config_plugin(
     Ok(())
 }
 
-/// 为工具禁用配置型插件（从配置文件中移除 plugins 段）
-pub fn disable_config_plugin(plugin_name: &str, tool_id: &str) -> Result<(), String> {
+/// 为工具禁用配置型插件（仅文件系统从配置文件移除 plugins 段，不触碰全局 DB）
+pub(crate) fn disable_config_plugin_fs_at(
+    home: &Path,
+    plugin_name: &str,
+    tool_id: &str,
+) -> Result<(), String> {
     let adapter = crate::adapter::adapter_by_id(tool_id)
         .ok_or_else(|| format!("CONTENT_UNKNOWN_TOOL: 未知工具: {}", tool_id))?;
 
@@ -225,26 +240,25 @@ pub fn disable_config_plugin(plugin_name: &str, tool_id: &str) -> Result<(), Str
         ));
     }
 
-    let config_path = &config_paths[0];
-
+    let config_path = crate::services::mcp::rebase_home_path(&config_paths[0], home);
     match adapter.mcp_format() {
         crate::adapter::McpFormat::Json => {
-            let content = std::fs::read_to_string(config_path).unwrap_or_else(|_| "{}".to_string());
+            let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
             let mut root: serde_json::Value = serde_json::from_str(&content)
                 .map_err(|e| format!("MCP_PARSE_JSON: 解析 JSON 配置失败: {}", e))?;
             if let Some(plugins) = root.get_mut("plugins").and_then(|p| p.as_object_mut()) {
                 plugins.remove(plugin_name);
             }
             let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            linker::write_config_locked(config_path, &pretty)?;
+            linker::write_config_locked(&config_path, &pretty)?;
         }
         crate::adapter::McpFormat::Jsonc => {
-            let content = std::fs::read_to_string(config_path).unwrap_or_else(|_| "{}".to_string());
+            let content = std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string());
             let next = crate::services::mcp::jsonc::remove_entry(&content, "plugins", plugin_name)?;
-            linker::write_config_locked(config_path, &next)?;
+            linker::write_config_locked(&config_path, &next)?;
         }
         crate::adapter::McpFormat::Toml => {
-            let content = std::fs::read_to_string(config_path).unwrap_or_default();
+            let content = std::fs::read_to_string(&config_path).unwrap_or_default();
             let mut doc: toml_edit::DocumentMut = content
                 .parse()
                 .map_err(|e| format!("MCP_PARSE_TOML: 解析 TOML 失败: {}", e))?;
@@ -252,9 +266,16 @@ pub fn disable_config_plugin(plugin_name: &str, tool_id: &str) -> Result<(), Str
                 plugins.remove(plugin_name);
             }
             let toml_str = doc.to_string();
-            linker::write_config_locked(config_path, &toml_str)?;
+            linker::write_config_locked(&config_path, &toml_str)?;
         }
     }
+    Ok(())
+}
+
+/// 为工具禁用配置型插件（从配置文件中移除 plugins 段）
+pub fn disable_config_plugin(plugin_name: &str, tool_id: &str) -> Result<(), String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    disable_config_plugin_fs_at(&home, plugin_name, tool_id)?;
 
     let ext_id = format!("plugin-{}", plugin_name);
     crate::database::upsert_assignment(&ext_id, tool_id, false, "missing")?;
@@ -269,6 +290,9 @@ pub fn toggle_plugin(
     enabled: bool,
     kind: &str,
 ) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err("ANTIGRAVITY_DEDICATED_IPC: Antigravity plugin uses dedicated resource API".to_string());
+    }
     // 常驻=停用防护（用户裁决 2026-09-18）：常驻 on 时手动停用被拒（file/config
     // 两型同护），需先关闭常驻；启用方向不受影响。守卫置于分派之前——命中即
     // 零副作用。W5 整工具停用的还原清理（disable_tool_cleanup）直接

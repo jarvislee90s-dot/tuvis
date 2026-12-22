@@ -67,6 +67,13 @@ fn run(input: &str, events_dir: &std::path::Path) {
     if let Some(parsed) = hook_listener::parse_hook_stdin(input) {
         let ts = hook_listener::now_unix();
         let _ = hook_listener::write_event_file(events_dir, &parsed, ts);
+    } else {
+        let sl = hook_listener::parse_statusline_stdin(input);
+        let ts = hook_listener::now_unix();
+        hook_listener::view::observe(events_dir, input, sl.as_ref(), ts);
+        if let Some(sl) = sl {
+            let _ = hook_listener::write_statusline_file(events_dir, &sl, ts);
+        }
     }
 }
 
@@ -253,5 +260,62 @@ mod tests {
             v2.get("tool_name").is_none(),
             "真实审批不得被承接成问答: {v2}"
         );
+    }
+
+    /// C2/C3 bin 面：P0-B Antigravity CLI statusLine 样本经 run() 原子写入
+    /// ag-statusline-<id>.json，且优先读 agent_state + subagents，缺失 task_count 不补零
+    #[test]
+    fn run_writes_antigravity_statusline_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        run(
+            r#"{
+                "conversation_id": "conv_p0b_1",
+                "agent_state": "reviewing",
+                "cycle_mode": "plan",
+                "tool_confirmation_pending": true,
+                "subagents": [{"status": "running"}]
+            }"#,
+            tmp.path(),
+        );
+        let dst = tmp.path().join("ag-statusline-conv_p0b_1.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+        assert_eq!(v["conversationId"], "conv_p0b_1");
+        assert_eq!(v["status"], "reviewing");
+        assert_eq!(v["cycleMode"], "plan");
+        assert_eq!(v["toolConfirmationPending"], true);
+        assert_eq!(v["hasRunningSubagent"], true);
+        assert!(v.get("taskCount").is_none(), "缺失 task_count 不得补零");
+        assert!(v["ts"].is_i64());
+
+        // 非法 conversation_id 零落盘
+        run(
+            r#"{"conversation_id":"../evil","agent_state":"reviewing"}"#,
+            tmp.path(),
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn agy_p2_official_hook_event_name_writes_both_forms_without_clear_or_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (root, form) in [("antigravity", "app"), ("antigravity-cli", "cli")] {
+            for event in ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"] {
+                let raw = serde_json::json!({
+                    "hookEventName": event, "conversationId": "same", "rootConversationId": "same",
+                    "transcriptPath": format!("/test/.gemini/{root}/brain/same/.system_generated/logs/transcript.jsonl"),
+                    "lastUserInput": "PRIVATE", "result": "PRIVATE", "error": "PRIVATE",
+                    "toolCall": { "name": "read_file", "args": {"path": "PRIVATE"} }
+                }).to_string();
+                assert!(hook_listener::parse_statusline_stdin(&raw).is_none());
+                run(&raw, tmp.path());
+                let body = std::fs::read_to_string(tmp.path().join(format!("ag-{form}-same.json"))).unwrap();
+                assert!(!body.contains("PRIVATE"));
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed["event"], event);
+                if event == "Stop" { assert_eq!(parsed["terminationReason"], "ERROR"); }
+            }
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }

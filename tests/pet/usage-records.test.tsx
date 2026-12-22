@@ -243,12 +243,11 @@ describe("usage-records（计划② Task 9：页签壳 + 用量记录页）", ()
     expect(within(projRow0).getByTitle("claude-sonnet-4-5")).toBeTruthy();
   });
 
-  it("6. 工具 chips = D1 的 7 源（展示名走 usageAgentLabel）；小时档下 chips 与子代理模式写进 filters", async () => {
+  it("6. 工具 chips 覆盖账本来源（展示名走 usageAgentLabel）；小时档下 chips 与子代理模式写进 filters", async () => {
     openRecords();
     await screen.findByTestId("usage-record-card-claude");
 
-    // 不是夹具那 4 个工具：恰为 7 个采集源，顺序 = D1。SUPPORTED_TOOLS 是看板
-    // 筛选清单（7 工具），与用量 7 源仅是巧合同成员（位次不同），语义不同源
+    // 账本来源还包含没有独立采集器的未归属项。
     expect(
       screen.getAllByTestId(/^usage-records-tool-/).map((el) => el.getAttribute("data-testid"))
     ).toEqual([
@@ -259,6 +258,9 @@ describe("usage-records（计划② Task 9：页签壳 + 用量记录页）", ()
       "usage-records-tool-workbuddy",
       "usage-records-tool-zcode",
       "usage-records-tool-dsh",
+      "usage-records-tool-antigravity-app",
+      "usage-records-tool-antigravity-cli",
+      "usage-records-tool-antigravity-unknown",
     ]);
     expect(screen.getByTestId("usage-records-tool-claude")).toHaveTextContent("Claude");
     expect(screen.getByTestId("usage-records-tool-kimi")).toHaveTextContent("Kimi Code");
@@ -298,6 +300,20 @@ describe("usage-records（计划② Task 9：页签壳 + 用量记录页）", ()
     );
     // 小时档 + parentsOnly 正常出数（不会被第 9 码打回）
     expect(await screen.findByTestId("usage-record-card-claude")).toBeTruthy();
+  });
+
+  it.each([
+    ["antigravity-app", "Antigravity APP"],
+    ["antigravity-cli", "Antigravity CLI"],
+    ["antigravity-unknown", "Antigravity（未归属）"],
+  ])("%s 可单独查询", async (id, label) => {
+    openRecords();
+    const chip = await screen.findByTestId("usage-records-tool-" + id);
+    expect(chip).toHaveTextContent(label);
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(callsOf("usage_records").at(-1)?.[1]?.filters).toEqual({ toolIds: [id] })
+    );
   });
 
   it("7. 切「仅父会话」→ 开关态文案与页脚口径同步切「不含子代理」", async () => {

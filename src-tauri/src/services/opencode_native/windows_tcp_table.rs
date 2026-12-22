@@ -1,23 +1,49 @@
-//! 只读取 Win32 本机已建立 TCP 连接及归属 PID。
+//! 读取 Win32 本机 TCP 归属，按调用方需要保留或排除监听行。
 
+#[cfg(windows)]
 use super::Connection;
+#[cfg(windows)]
 use std::mem::size_of;
+#[cfg(windows)]
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+#[cfg(windows)]
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+#[cfg(windows)]
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
     MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
 };
+#[cfg(windows)]
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
+#[cfg(windows)]
 const MAX_TABLE_BYTES: u32 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(super) enum Selection {
+    Established,
+    WithListeners,
+}
+impl Selection {
+    pub(super) fn accepts(self, established: bool, listen: bool) -> bool {
+        established || (matches!(self, Self::WithListeners) && listen)
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn established_connections() -> Option<Vec<Connection>> {
+    connections(Selection::WithListeners)
+}
+
+#[cfg(windows)]
+pub(super) fn connections(selection: Selection) -> Option<Vec<Connection>> {
+    // LISTEN 远端字段没有定义，必须在提取地址和端口之前按原始状态过滤。
     let mut rows = Vec::new();
     for row in tcp_rows::<MIB_TCPROW_OWNER_PID>(u32::from(AF_INET.0))? {
-        if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
-            || row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
-        {
+        if selection.accepts(
+            row.dwState == MIB_TCP_STATE_ESTAB.0 as u32,
+            row.dwState == MIB_TCP_STATE_LISTEN.0 as u32,
+        ) {
             let address = |ip: u32, port| {
                 SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::from(ip.to_ne_bytes()),
@@ -32,9 +58,10 @@ pub(super) fn established_connections() -> Option<Vec<Connection>> {
         }
     }
     for row in tcp_rows::<MIB_TCP6ROW_OWNER_PID>(u32::from(AF_INET6.0))? {
-        if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
-            || row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
-        {
+        if selection.accepts(
+            row.dwState == MIB_TCP_STATE_ESTAB.0 as u32,
+            row.dwState == MIB_TCP_STATE_LISTEN.0 as u32,
+        ) {
             let address = |ip, port, scope| {
                 SocketAddr::V6(SocketAddrV6::new(
                     Ipv6Addr::from(ip),
@@ -53,10 +80,12 @@ pub(super) fn established_connections() -> Option<Vec<Connection>> {
     Some(rows)
 }
 
+#[cfg(windows)]
 fn decode_port(port: u32) -> u16 {
     u16::from_be_bytes(port.to_ne_bytes()[..2].try_into().expect("TCP port width"))
 }
 
+#[cfg(windows)]
 fn tcp_rows<Row: Copy>(family: u32) -> Option<Vec<Row>> {
     // Win32 OWNER_PID 表以 DWORD 计数开头，两种行均由整数及字节数组组成。
     const HEADER: usize = size_of::<u32>();

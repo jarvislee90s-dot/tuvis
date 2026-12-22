@@ -27,7 +27,16 @@ pub fn ensure_tool_active_dir(tool_id: &str) -> PathBuf {
 /// 派发拍平（用户裁决 2026-09-17）：source 侧保持 SSOT 嵌套原路径（仓库层级
 /// 不动），target 侧一律用拍平名（套件-技能名，`/` → `-`）
 pub fn link_skill_to_layer2(skill_name: &str, tool_id: &str) -> Result<PathBuf, String> {
-    let repo = super::ensure_repo_dir();
+    let home = dirs::home_dir().unwrap_or_default();
+    link_skill_to_layer2_at(&home, skill_name, tool_id)
+}
+
+pub(crate) fn link_skill_to_layer2_at(
+    home: &std::path::Path,
+    skill_name: &str,
+    tool_id: &str,
+) -> Result<PathBuf, String> {
+    let repo = home.join(".tuvis").join("skills");
     let source = repo.join(skill_name);
     if !source.exists() {
         return Err(format!(
@@ -35,7 +44,9 @@ pub fn link_skill_to_layer2(skill_name: &str, tool_id: &str) -> Result<PathBuf, 
             skill_name
         ));
     }
-    let layer2_dir = ensure_tool_active_dir(tool_id);
+    let layer2_dir = home.join(".tuvis").join("active").join(tool_id);
+    std::fs::create_dir_all(&layer2_dir)
+        .map_err(|e| format!("LINKER_ACTIVE_DIR_FAIL: 创建工具激活目录失败: {e}"))?;
     let target = super::dispatch_target(&layer2_dir, skill_name);
     super::create_link(&source, &target)?;
     Ok(target)
@@ -44,6 +55,15 @@ pub fn link_skill_to_layer2(skill_name: &str, tool_id: &str) -> Result<PathBuf, 
 /// 从 Layer 2 移除 skill 链接（目标按拍平名定位，与建链同口径）
 pub fn unlink_skill_from_layer2(skill_name: &str, tool_id: &str) -> Result<(), String> {
     let target = super::dispatch_target(&tool_active_dir(tool_id), skill_name);
+    super::remove_link(&target)
+}
+
+pub fn unlink_skill_from_layer2_at(
+    home: &std::path::Path,
+    skill_name: &str,
+    tool_id: &str,
+) -> Result<(), String> {
+    let target = super::dispatch_target(&home.join(".tuvis").join("active").join(tool_id), skill_name);
     super::remove_link(&target)
 }
 

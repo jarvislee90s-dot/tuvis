@@ -33,6 +33,13 @@ pub struct TransitionEvent {
     pub to: String,
     pub project_name: String,
     pub last_message: Option<String>,
+    /// 与目标状态同一帧的判态信息。旧事件缺席时不能沿用上一对象的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_uncertain: Option<bool>,
     /// 「跃迁由子 agent 活动引发」打标（T4 F2b / 决策 4）：取 curr 会话的
     /// `flap_from_subagent_activity`——移动端 Board 横幅/提示音/振动入口按本字段
     /// 默认静默（桌面端经 /sessions 快照的同名字段消费，两路同一权威源）
@@ -258,7 +265,20 @@ pub fn diff_transitions_with_relay(
             {
                 return None;
             }
-            if p.status != c.status {
+            let status_changed = p.status != c.status;
+            let pending_object_changed = p.status == SessionStatus::Waiting
+                && c.status == SessionStatus::Waiting
+                && c.pending_object_id.is_some()
+                && p.pending_object_id != c.pending_object_id;
+            // 灰灯恢复时枚举可能不变。连续红灯也可能从审批变为无对象的中断。
+            let confirmed_change = c.agent_type == crate::session::AgentType::Antigravity
+                && (p.status_uncertain == Some(true)
+                    || (c.status == SessionStatus::Waiting && p.status_reason != c.status_reason));
+            if status_changed || pending_object_changed || confirmed_change {
+                // 灰灯只通过快照纠偏。不能把 CLI Stop 待核对的 Processing 当作已重新执行。
+                if c.status_uncertain == Some(true) {
+                    return None;
+                }
                 // 观察与卡片同属一份快照；矛盾时只发降级快照，不制造归属事件。
                 if relay_observations.iter().any(|observation| {
                     observation.session_id == c.id
@@ -275,6 +295,9 @@ pub fn diff_transitions_with_relay(
                     to: status_wire(&c.status),
                     project_name: c.project_name.clone(),
                     last_message: c.last_message.clone(),
+                    status_reason: c.status_reason.clone(),
+                    pending_object_id: c.pending_object_id.clone(),
+                    status_uncertain: c.status_uncertain,
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     dsh_instance_id: c.dsh_instance_id.clone(),
                     #[cfg(windows)]
@@ -374,6 +397,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -387,6 +413,9 @@ mod tests {
             to: "processing".into(),
             project_name: "p".into(),
             last_message: None,
+            status_reason: None,
+            pending_object_id: None,
+            status_uncertain: None,
             flap_from_subagent_activity: false,
             dsh_instance_id: None,
             snapshot_version: None,
@@ -878,6 +907,145 @@ mod tests {
             "重建后仍须复用同一通道（RemoteState 订阅端不断链）"
         );
         handle_slot.lock().unwrap().as_ref().unwrap().abort(); // 清理 pending 任务
+    }
+
+    #[test]
+    fn agy_p2_unknown_transition_does_not_claim_resume_or_drop_following_review() {
+        let waiting = session("s", SessionStatus::Waiting, "p");
+        let mut unknown = session("s", SessionStatus::Processing, "p");
+        unknown.status_uncertain = Some(true);
+        let edges = |a: Session, b: Session| {
+            diff_transitions(&[a], &[b], 10, &HashMap::new(), &HashMap::new(), 1)
+        };
+        assert!(edges(waiting.clone(), unknown.clone()).is_empty());
+        assert_eq!(edges(unknown, waiting).len(), 1);
+    }
+
+    #[test]
+    fn agy_p2_confirmed_edges_replace_reason_and_pending_identity() {
+        let mut first = session("agy", SessionStatus::Waiting, "project");
+        first.agent_type = AgentType::Antigravity;
+        first.status_reason = Some("tool_confirmation_pending".into());
+        first.pending_object_id = Some("A".into());
+        let mut next = first.clone();
+        next.status_reason = Some("subagent_question_pending".into());
+        next.pending_object_id = Some("B".into());
+        let edge = |a: &Session, b: &Session| {
+            diff_transitions(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b),
+                10,
+                &HashMap::new(),
+                &HashMap::new(),
+                1,
+            )
+        };
+        let wire = serde_json::to_value(&edge(&first, &next)[0]).unwrap();
+        assert_eq!(wire["statusReason"], "subagent_question_pending");
+        assert_eq!(wire["pendingObjectId"], "B");
+        let mut grey = next.clone();
+        grey.status_uncertain = Some(true);
+        assert!(edge(&next, &grey).is_empty());
+        assert_eq!(edge(&grey, &next).len(), 1);
+        assert!(edge(&next, &next).is_empty());
+        next.status_reason = Some("stop_error".into());
+        next.pending_object_id = None;
+        assert_eq!(edge(&first, &next)[0].pending_object_id, None);
+    }
+
+    #[test]
+    fn diff_suppresses_uncertain_idle_and_finished_transitions() {
+        let prev = session("s-uncertain", SessionStatus::Processing, "p");
+        let mut curr_idle = session("s-uncertain", SessionStatus::Idle, "p");
+        curr_idle.status_uncertain = Some(true);
+        let events = diff_transitions(
+            &[prev.clone()],
+            &[curr_idle],
+            10,
+            &HashMap::new(),
+            &HashMap::new(),
+            1,
+        );
+        assert!(
+            events.is_empty(),
+            "status_uncertain=Some(true) 转 Idle 不得发完成 TransitionEvent"
+        );
+
+        let mut curr_finished = session("s-uncertain", SessionStatus::Finished, "p");
+        curr_finished.status_uncertain = Some(true);
+        let events = diff_transitions(
+            &[prev.clone()],
+            &[curr_finished],
+            11,
+            &HashMap::new(),
+            &HashMap::new(),
+            2,
+        );
+        assert!(
+            events.is_empty(),
+            "status_uncertain=Some(true) 转 Finished 不得发完成 TransitionEvent"
+        );
+
+        // 对照：确定态转 Idle 仍正常发事件
+        let curr_certain = session("s-uncertain", SessionStatus::Idle, "p");
+        let events = diff_transitions(
+            &[prev],
+            &[curr_certain],
+            12,
+            &HashMap::new(),
+            &HashMap::new(),
+            3,
+        );
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn diff_emits_waiting_transition_when_pending_object_id_changes() {
+        let mut prev = session("s-wait", SessionStatus::Waiting, "p");
+        prev.pending_object_id = Some("obj-1".into());
+        let mut curr_same = session("s-wait", SessionStatus::Waiting, "p");
+        curr_same.pending_object_id = Some("obj-1".into());
+        assert!(
+            diff_transitions(
+                &[prev.clone()],
+                &[curr_same],
+                1,
+                &HashMap::new(),
+                &HashMap::new(),
+                1,
+            )
+            .is_empty(),
+            "同一 pending_object_id 不重复发射"
+        );
+
+        let mut curr_new = session("s-wait", SessionStatus::Waiting, "p");
+        curr_new.pending_object_id = Some("obj-2".into());
+        let events = diff_transitions(
+            &[prev.clone()],
+            &[curr_new],
+            2,
+            &HashMap::new(),
+            &HashMap::new(),
+            2,
+        );
+        assert_eq!(events.len(), 1, "Waiting 下新审批对象必须发射提醒事件");
+        assert_eq!(events[0].from, "waiting");
+        assert_eq!(events[0].to, "waiting");
+
+        let mut curr_none = session("s-wait", SessionStatus::Waiting, "p");
+        curr_none.pending_object_id = None;
+        assert!(
+            diff_transitions(
+                &[prev],
+                &[curr_none],
+                3,
+                &HashMap::new(),
+                &HashMap::new(),
+                3
+            )
+            .is_empty(),
+            "pending_object_id 变为 None 不发射新审批对象事件"
+        );
     }
 
     /// 源码锁（Task 5）：watcher 只消费扫描总线快照，不得再自行扫描——否则进程内

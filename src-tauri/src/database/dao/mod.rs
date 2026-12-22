@@ -1,4 +1,7 @@
 pub mod agent_tool;
+pub mod antigravity;
+pub(crate) mod antigravity_control;
+pub(crate) mod antigravity_usage;
 pub mod approval_wait;
 pub mod archive;
 pub mod base_snapshot;

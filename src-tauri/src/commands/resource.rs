@@ -8,6 +8,19 @@
 // （read_dir 的 file_name），无嵌套分隔符问题，不过它
 use crate::services::resource::{scan_skill_dirs, slash_rel};
 
+/// Antigravity 通用写入入口隔离（P1）：资源发现/分配/预设/MCP 由专用命令与
+/// services::resource::antigravity 解析作用域和所有权；旧通用补链、删除、导入、
+/// 打开目录等入口一律拒绝，防止绕过自有部署记录或误改用户原生目录。
+fn reject_generic_antigravity(tool_id: &str) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err(
+            "ANTIGRAVITY_DEDICATED_IPC: Antigravity 资源请使用专用资源接口（通用补链/删除入口已关闭）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// 原生（未纳管）资源的扫描结果 DTO
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +93,7 @@ pub fn list_extensions_with_assignments() -> Vec<ExtensionWithAssignments> {
 
 #[tauri::command]
 pub fn scan_native_resources(tool_id: String) -> Result<Vec<NativeExtensionRecord>, String> {
+    reject_generic_antigravity(&tool_id)?;
     // issue #36-1：与同文件 disable/enable_skill_for_tool 同守卫
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     let mut results = Vec::new();
@@ -118,15 +132,41 @@ pub fn scan_native_resources(tool_id: String) -> Result<Vec<NativeExtensionRecor
 pub fn import_native_resources(
     items: Vec<(String, String, String)>,
 ) -> Result<crate::services::ImportStats, String> {
+    let _guard =
+        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    {
+        let conn = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if crate::services::resource::antigravity::preset::unfinished_preset_has_skill(&conn)? {
+            return Err(
+                "ANTIGRAVITY_PRESET_RECOVERY_PENDING: unfinished preset rollback requires recovery first; zero writes"
+                    .into(),
+            );
+        }
+        if crate::database::dao::antigravity::get_toggle_job_conn(&conn)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(
+                "ANTIGRAVITY_TOOL_TOGGLE_PENDING: unfinished tool toggle requires recovery first; zero writes"
+                    .into(),
+            );
+        }
+        crate::services::skill::repo_tx::recover_repo_ops(&conn)?;
+    }
     // issue #36-1：按来源工具预检——任一禁用工具即整体拒绝，避免部分导入后状态混杂
     let mut seen = std::collections::HashSet::new();
     for (_, _, tool) in &items {
         if seen.insert(tool.clone()) {
+            reject_generic_antigravity(tool)?;
             crate::services::tool_settings::ensure_tool_enabled(tool)?;
         }
     }
     let mut imported = 0;
     let mut skipped = 0;
+    let mut ag_sync = crate::services::resource::antigravity::actions::SyncReport::default();
+    let mut changed_skill_ids = std::collections::BTreeSet::new();
     // frontmatter 专属预填建议（spec §6，2026-09-15 裁决：手动导入当场确认）：
     // 多项目导入只取首个命中项（brief 语义「弹一个提示」），其余命中项由
     // list_frontmatter_suggestions 进体检卡片兜底
@@ -150,11 +190,6 @@ pub fn import_native_resources(
         // ③ DB 的 id/name 同用斜杠，`list_registered_native_names` 一侧才与登记行同口径
         //    （顶层原生目录名不含分隔符，归一对其无影响）
         let slashed = slash_rel(&name);
-        if let Err(e) = crate::linker::install_to_repo(path, &slashed, false) {
-            log::warn!("导入 {} 失败: {}", name, e);
-            skipped += 1;
-            continue;
-        }
         let ext = crate::database::ExtensionRecord {
             id: format!("skill-{}", slashed),
             kind: "skill".to_string(),
@@ -168,14 +203,35 @@ pub fn import_native_resources(
             source_tool: Some(source_tool.clone()),
             is_native: true,
         };
-        if let Err(e) = crate::database::insert_extension(&ext) {
-            log::warn!("原生技能 {} 登记失败: {}", name, e);
+        let home = dirs::home_dir().unwrap_or_default();
+        let install_res = {
+            let conn = crate::database::connection::DB
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::services::skill::repo_tx::install_skill_package(
+                &home,
+                &conn,
+                crate::services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: path,
+                    rel_name: &slashed,
+                    overwrite: false,
+                    manifest: None,
+                    ext,
+                    sync_if_changed: false,
+                },
+            )
+        };
+        if let Err(e) = install_res {
+            log::warn!("导入 {} 失败: {}", name, e);
+            skipped += 1;
+            continue;
         }
         // 默认按来源工具自动创建工具目录链接，让 harness 立即读取 SSOT 中的 skill
         // 用户主动导入时，按来源工具自动把原生目录替换为 兔维斯 软链接
         if let Err(e) = crate::services::enable_skill_for_tool(&slashed, &source_tool) {
             log::warn!("导入 {} 后为 {} 创建链接失败: {}", name, source_tool, e);
         }
+        changed_skill_ids.insert(format!("skill-{}", slashed));
         imported += 1;
         // SSOT 内容已落位（install_to_repo 成功），读 SKILL.md 判定；
         // 判定失败（非技能/IO 错误）→ None，不阻断导入。
@@ -185,12 +241,32 @@ pub fn import_native_resources(
             suggestion = crate::services::resource::frontmatter::suggest_for_skill(&slashed);
         }
     }
+    if imported > 0 && !changed_skill_ids.is_empty() {
+        if let Some(home) = dirs::home_dir() {
+            let conn = crate::database::connection::DB
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let report =
+                crate::services::resource::antigravity::actions::sync_assigned_for_skill_ids(
+                    &home,
+                    &conn,
+                    &changed_skill_ids,
+                );
+            for e in &report.issues {
+                log::warn!("{}: {}", e.extension_id, e.message);
+            }
+            ag_sync.synced.extend(report.synced);
+            ag_sync.issues.extend(report.issues);
+        }
+    }
     Ok(crate::services::ImportStats {
         imported,
         newly_added: imported,
         skipped_dup: skipped,
         source_counts: vec![],
         suggestion,
+        antigravity_sync: (!ag_sync.synced.is_empty() || !ag_sync.issues.is_empty())
+            .then_some(ag_sync),
     })
 }
 
@@ -409,14 +485,23 @@ pub struct SsotResources {
 /// 扫描 SSOT 仓库目录，返回三类资源的完整清单
 #[tauri::command]
 pub fn list_ssot_resources() -> SsotResources {
-    let mam = dirs::home_dir().unwrap_or_default().join(".tuvis");
-    let assignments = crate::database::list_all_assignments();
-    let extensions = crate::database::list_extensions();
+    let home = dirs::home_dir().unwrap_or_default();
+    let conn = crate::database::connection::DB.lock().unwrap();
+    list_ssot_resources_on(&home, &conn)
+}
+
+pub(crate) fn list_ssot_resources_on(
+    home: &std::path::Path,
+    conn: &rusqlite::Connection,
+) -> SsotResources {
+    let mam = home.join(".tuvis");
+    let assignments = crate::database::list_all_assignments_on(conn).unwrap_or_default();
+    let extensions = crate::database::list_extensions_on(conn).unwrap_or_default();
 
     // W5：工具列与已勾选工具求交集 — 未勾选工具的「按资源分布」列不返回，
     // 分配数据本身保留在 DB（重新勾选后按原分配恢复显示）
     let enabled_ids: std::collections::HashSet<String> =
-        crate::database::dao::agent_tool::enabled_tool_ids()
+        crate::database::dao::agent_tool::enabled_tool_ids_conn(conn)
             .into_iter()
             .collect();
 
@@ -424,7 +509,12 @@ pub fn list_ssot_resources() -> SsotResources {
     let tool_skill_dirs: Vec<(&str, std::path::PathBuf)> = crate::adapter::all_adapters_with_ids()
         .into_iter()
         .filter(|(id, _)| enabled_ids.contains(*id))
-        .filter_map(|(id, a)| a.skill_dirs().into_iter().next().map(|d| (id, d)))
+        .filter_map(|(id, a)| {
+            a.skill_dirs()
+                .into_iter()
+                .next()
+                .map(|d| (id, crate::services::mcp::rebase_home_path(&d, home)))
+        })
         .collect();
 
     let scan_skills = |dir: &std::path::Path| -> Vec<SsotResource> {
@@ -432,16 +522,13 @@ pub fn list_ssot_resources() -> SsotResources {
         names
             .into_iter()
             .map(|name| {
-                // 口径归一（spec §8.1，2026-10-13 评审跟进二批）：Windows 下
-                // scan_skill_dirs 产出原生 `\`，不归一则 ext_id 对不上账本行
-                //（enabled/broken 工具列恒空）；下面的拍平探测（dispatch_target）
-                // 也只认 `/`——反斜杠名会拼出嵌套路径而非拍平链接，漏报「原生目录已生效」
                 let slashed = slash_rel(&name);
-                let ext_id = format!("skill-{}", slashed);
+                let ext_id =
+                    crate::services::skill::resolve_skill_entity_id_from_exts(home, &extensions, &slashed);
                 // 1) DB 中有 enabled=true 的记录（仅已勾选工具的列）
                 let mut enabled_tools: Vec<String> = assignments
                     .iter()
-                    .filter(|a| a.extension_id == ext_id && a.enabled)
+                    .filter(|a| a.extension_id == ext_id && a.enabled && a.sub_agent_id.is_none())
                     .filter(|a| enabled_ids.contains(&a.agent_tool_id))
                     .map(|a| a.agent_tool_id.clone())
                     .collect();
@@ -642,6 +729,9 @@ pub fn list_ssot_resources() -> SsotResources {
 /// 检测指定工具下所有在 SSOT 和原始目录中都存在的重复 skill
 #[tauri::command]
 pub fn detect_duplicate_skills(tool_id: String) -> Vec<String> {
+    if tool_id == "antigravity" {
+        return Vec::new();
+    }
     let repo = dirs::home_dir()
         .unwrap_or_default()
         .join(".tuvis")
@@ -675,6 +765,7 @@ pub fn detect_duplicate_skills(tool_id: String) -> Vec<String> {
 /// 清理指定工具下的重复 skill（delete 原始目录，替换为符号链接）
 #[tauri::command]
 pub fn cleanup_duplicate_skills(tool_id: String, names: Vec<String>) -> Result<(), String> {
+    reject_generic_antigravity(&tool_id)?;
     let repo = dirs::home_dir()
         .unwrap_or_default()
         .join(".tuvis")
@@ -698,7 +789,12 @@ pub fn cleanup_duplicate_skills(tool_id: String, names: Vec<String>) -> Result<(
 
         match crate::linker::replace_with_symlink(&ssot_path, &tool_path) {
             Ok(()) => {
-                let ext_id = format!("skill-{}", slashed);
+                let home = dirs::home_dir().unwrap_or_default();
+                let ext_id = if let Ok(conn) = crate::database::connection::DB.lock() {
+                    crate::services::skill::resolve_skill_entity_id_on(&home, &conn, &slashed)
+                } else {
+                    format!("skill-{}", slashed)
+                };
                 let _ = crate::database::upsert_assignment(&ext_id, &tool_id, true, "symlinked");
                 cleaned += 1;
             }
@@ -724,6 +820,9 @@ pub fn cleanup_duplicate_skills(tool_id: String, names: Vec<String>) -> Result<(
 /// 检查 skill 在工具目录中的类型：symlink | native | missing
 #[tauri::command]
 pub fn check_skill_target_type(tool_id: String, skill_name: String) -> String {
+    if tool_id == "antigravity" {
+        return "dedicated".to_string();
+    }
     let Some(tool_skill_dir) = crate::adapter::primary_skill_dir(&tool_id) else {
         return "missing".to_string();
     };
@@ -761,31 +860,43 @@ fn remove_skill_target(target: &std::path::Path) -> Result<String, String> {
 /// 取消 skill 的工具配置：回收站/移除链接 + 更新 DB
 #[tauri::command]
 pub fn disable_skill_for_tool(tool_id: String, skill_name: String) -> Result<String, String> {
+    reject_generic_antigravity(&tool_id)?;
     // W5：未勾选工具的资源管理操作直接拒绝（数据保留在 DB）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
-    let tool_skill_dir = crate::adapter::primary_skill_dir(&tool_id)
+    let home = dirs::home_dir().unwrap_or_default();
+    let conn = crate::database::connection::DB
+        .lock()
+        .map_err(|e| format!("DB_LOCK_FAIL: 获取数据库锁失败: {e}"))?;
+    disable_skill_for_tool_cmd_on(&home, &conn, &tool_id, &skill_name)
+}
+
+pub(crate) fn disable_skill_for_tool_cmd_on(
+    home: &std::path::Path,
+    conn: &rusqlite::Connection,
+    tool_id: &str,
+    skill_name: &str,
+) -> Result<String, String> {
+    let raw_dir = crate::adapter::primary_skill_dir(tool_id)
         .ok_or_else(|| format!("CONTENT_UNKNOWN_TOOL: 未知工具: {}", tool_id))?;
-    // skill_name 由前端从 list_*/detect 的展示名回传，可能是 Windows 原生 `\` → 入口
-    // 归一（spec §8.1，2026-10-13 评审跟进二批）：下面的拍平派发、Layer2/3 解链、账本 id
-    // 三处都要求斜杠口径，否则解错路径（嵌套路径 vs 拍平链接）并留下反斜杠无主账本行
-    let slashed = slash_rel(&skill_name);
-    // 工具目录目标按拍平名定位（派发拍平，2026-09-17 裁决）
+    let tool_skill_dir = crate::services::mcp::rebase_home_path(&raw_dir, home);
+    let slashed = slash_rel(skill_name);
     let target = crate::linker::dispatch_target(&tool_skill_dir, &slashed);
     if !target.exists() && !target.is_symlink() {
         return Err("RESOURCE_TARGET_MISSING: 目标路径不存在".to_string());
     }
 
     let target_type = remove_skill_target(&target)?;
-    let _ = crate::linker::layer3::cleanup_layer3_on_tool_disable(&slashed, &tool_id);
-    let _ = crate::linker::layer2::unlink_skill_from_layer2(&slashed, &tool_id);
-    let ext_id = format!("skill-{}", slashed);
-    let _ = crate::database::upsert_assignment(&ext_id, &tool_id, false, "missing");
+    let _ = crate::linker::layer3::cleanup_layer3_on_tool_disable_at(home, &slashed, tool_id);
+    let _ = crate::linker::layer2::unlink_skill_from_layer2_at(home, &slashed, tool_id);
+    let ext_id = crate::services::skill::resolve_skill_entity_id_on(home, conn, &slashed);
+    let _ = crate::database::upsert_assignment_on(conn, &ext_id, tool_id, false, "missing");
     Ok(target_type)
 }
 
 /// 为工具启用 skill（创建符号链接 + DB 记录）
 #[tauri::command]
 pub fn enable_skill_for_tool_cmd(skill_name: String, tool_id: String) -> Result<(), String> {
+    reject_generic_antigravity(&tool_id)?;
     // W5：未勾选工具的资源管理操作直接拒绝（数据保留在 DB）
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     // 入口归一（理由同 disable_skill_for_tool）：enable_skill_for_tool 内部既铸
@@ -1011,6 +1122,7 @@ fn open_file_in_system(path: &std::path::Path) -> Result<(), String> {
 /// 返回实际打开的路径供前端 toast 展示
 #[tauri::command]
 pub async fn open_tool_resource(tool_id: String, kind: String) -> Result<String, String> {
+    reject_generic_antigravity(&tool_id)?;
     // issue #36-1：未勾选工具的资源定位（含目录自动创建副作用）直接拒绝
     crate::services::tool_settings::ensure_tool_enabled(&tool_id)?;
     let (path, is_file) = resolve_tool_resource_path(&tool_id, &kind)?;

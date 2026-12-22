@@ -151,24 +151,6 @@ pub fn run() {
         default_hook(info);
     }));
     database::init();
-    // 后台增量导入（仅导入 DB 中不存在的 name）+ 补链，不阻塞启动
-    std::thread::spawn(|| {
-        // 清扫 .import-staging 崩溃残留（issue #32-3）：必须先于增量导入/补链执行，
-        // 二者可能耗时数秒，期间 IPC 已可用、用户可能已发起导入，晚清扫会误删活跃暂存区
-        services::pet::sweep_staging();
-        // 预设 v2：孤儿暂存回移 + 注册表回填（先于导入/补链，保证表口径就绪）
-        services::preset::stash::recover_orphans();
-        for msg in services::preset::check_snapshot_invariants() {
-            log::warn!("预设快照不变量违背: {}", msg);
-        }
-        services::resource::backfill_registry();
-        // 预设 v2（spec §13）：账本-磁盘漂移扫描，启动时 warn 收口
-        for d in services::resource::reconcile::scan_drift() {
-            log::warn!("[漂移{}] {} {}", d.kind, d.extension_id, d.path);
-        }
-        services::auto_import_extensions(false);
-        services::sync_imported_skill_links();
-    });
     monitor::hooks::register_all_hooks();
 
     let builder = tauri::Builder::default()
@@ -180,6 +162,18 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            // J01：仅在获得单实例主实例资格后（.setup() 内）才允许同步执行仓库事务恢复，
+            // 完成后再派发后台维护，防止次实例在准入前误回滚主实例正在提交的包。
+            match database::dao::antigravity_control::start_global(&database::connection::DB) {
+                Ok(true) => (),
+                Ok(false) => log::warn!("Antigravity 控制恢复失败，已隔离待恢复记录"),
+                Err(_) => log::warn!("Antigravity 控制恢复屏障未确认，本次启动保持关闭"),
+            }
+            dispatch_startup_if_primary(true, &database::connection::DB, |repo_recovery_ok| {
+                std::thread::spawn(move || {
+                    run_startup_background_maintenance(repo_recovery_ok);
+                });
+            });
             // 开机自启静默面（2026-10-11）：自启注册项带 --tuvis-autostart 识别参数，
             // 检测到 → 主窗口不弹（托盘常驻，需要时从托盘点开）。手动启动无此参数，
             // 永远正常显窗；桌宠不受影响（按其自身开关照常出现）。窗口虽以
@@ -393,6 +387,30 @@ pub fn run() {
         commands::pet::pet_add_voice_files,
         commands::pet::pet_remove_voice_file,
         commands::pet::pet_reveal_folder,
+        commands::antigravity::list_antigravity_resources,
+        commands::antigravity::change_antigravity_skill,
+        commands::antigravity::list_antigravity_mcp,
+        commands::antigravity::change_antigravity_mcp,
+        commands::antigravity::list_antigravity_mcp_manual_recoveries,
+        commands::antigravity::confirm_antigravity_mcp_manual_recovery,
+        commands::antigravity::migrate_legacy_antigravity_mcp_recoveries,
+        commands::antigravity::list_antigravity_cleanup_warnings,
+        commands::antigravity::dismiss_antigravity_cleanup_warnings,
+        commands::antigravity::check_antigravity_deployments,
+        commands::antigravity::read_agy_shared,
+        commands::antigravity::change_agy_shared,
+        commands::antigravity::list_antigravity_instances,
+        commands::antigravity::list_agy_cli_windows,
+        commands::antigravity::check_agy_cli_connection,
+        commands::antigravity::change_agy_cli_target,
+        commands::antigravity::change_antigravity_target,
+        commands::antigravity::refresh_antigravity_quota,
+        commands::antigravity::list_antigravity_projects,
+        commands::antigravity::select_antigravity_project,
+        commands::antigravity::preview_antigravity_restore,
+        commands::antigravity::list_antigravity_preset_scopes,
+        commands::settings::install_antigravity_signal_channels,
+        commands::settings::uninstall_antigravity_signal_channels,
         commands::resource::list_extensions_with_assignments,
         commands::resource::open_tool_resource,
         commands::resource::scan_native_resources,
@@ -648,11 +666,139 @@ pub fn run() {
     });
 }
 
+#[cfg(not(test))]
+static REPO_STARTUP_RECOVERY_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+// 单测为每个用例建立独立的仓库与数据库。恢复门也必须隔离，避免另一个夹具的
+// 预期冲突临时阻止正常安装。实际程序仍由进程内所有线程共用一把门。
+#[cfg(test)]
+thread_local! {
+    static REPO_STARTUP_RECOVERY_ERROR: std::sync::Mutex<Option<String>> = const { std::sync::Mutex::new(None) };
+}
+
+fn with_recovery_gate<R>(f: impl FnOnce(&std::sync::Mutex<Option<String>>) -> R) -> R {
+    #[cfg(test)]
+    { REPO_STARTUP_RECOVERY_ERROR.with(f) }
+    #[cfg(not(test))]
+    { f(&REPO_STARTUP_RECOVERY_ERROR) }
+}
+
+pub(crate) fn check_repo_startup_recovery_ready() -> Result<(), String> {
+    with_recovery_gate(|gate| {
+        if let Ok(slot) = gate.lock() {
+            if let Some(ref err) = *slot {
+                return Err(format!(
+                    "REPO_STARTUP_RECOVERY_FAILED: 仓库启动恢复尚未完成，已阻止资源变更: {err}"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn record_repo_recovery_error(err: Option<String>) {
+    with_recovery_gate(|gate| {
+        if let Ok(mut slot) = gate.lock() {
+            *slot = err;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_repo_startup_recovery_error_for_test(err: Option<String>) {
+    record_repo_recovery_error(err);
+}
+
+#[cfg(test)]
+#[test]
+fn agy_p1_independent_recovery_fixtures_do_not_block_each_other() {
+    set_repo_startup_recovery_error_for_test(Some("isolated conflict".into()));
+    assert!(check_repo_startup_recovery_ready().is_err());
+    std::thread::spawn(|| assert!(check_repo_startup_recovery_ready().is_ok())).join().unwrap();
+    assert!(check_repo_startup_recovery_ready().is_err());
+    set_repo_startup_recovery_error_for_test(None);
+}
+
+pub(crate) fn dispatch_startup_if_primary(
+    is_primary: bool,
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    spawn_maintenance: impl FnOnce(bool),
+) -> bool {
+    if !is_primary {
+        return false;
+    }
+    let repo_recovery_ok = run_startup_repo_recovery(db).is_ok();
+    spawn_maintenance(repo_recovery_ok);
+    true
+}
+
+pub(crate) fn run_startup_repo_recovery(
+    db: &std::sync::Mutex<rusqlite::Connection>,
+) -> Result<(), String> {
+    let _guard = services::resource::antigravity::actions::lock_skill_mutations();
+    let res = {
+        let conn = db
+            .lock()
+            .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL: startup repo recovery lock failed".to_string())?;
+        services::skill::repo_tx::recover_repo_ops(&conn)
+    };
+    record_repo_recovery_error(res.as_ref().err().cloned());
+    if let Err(ref err) = res {
+        log::error!("repo startup recovery failed; skipping repo scan/import: {err}");
+    }
+    res
+}
+
+fn run_startup_background_maintenance(repo_recovery_ok: bool) {
+    // 清扫 .import-staging 崩溃残留（issue #32-3）：必须先于增量导入/补链执行
+    services::pet::sweep_staging();
+    // 预设 v2：孤儿暂存回移 + 注册表回填（先于导入/补链，保证表口径就绪）
+    services::preset::stash::recover_orphans();
+    for msg in services::preset::check_snapshot_invariants() {
+        log::warn!("预设快照不变量违背: {}", msg);
+    }
+    if repo_recovery_ok {
+        {
+            let _guard = services::resource::antigravity::actions::lock_skill_mutations();
+            services::resource::backfill_registry();
+            for d in services::resource::reconcile::scan_drift() {
+                log::warn!("[漂移{}] {} {}", d.kind, d.extension_id, d.path);
+            }
+        }
+        services::auto_import_extensions(false);
+        {
+            let _guard = services::resource::antigravity::actions::lock_skill_mutations();
+            services::sync_imported_skill_links();
+        }
+    } else {
+        log::warn!("skipping backfill/auto_import/sync because repo startup recovery is pending/conflicted");
+    }
+    // Antigravity 原生部署事务恢复与部署差异检查（与仓库事务恢复分离）。
+    for msg in services::resource::antigravity::actions::startup_check() {
+        log::warn!("antigravity startup check: {}", msg);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn run_startup_sequence_with(
+    home: &std::path::Path,
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    post_repo_recovery: impl FnOnce(),
+) -> Result<Vec<String>, String> {
+    run_startup_repo_recovery(db)?;
+    post_repo_recovery();
+    let _guard = services::resource::antigravity::actions::lock_skill_mutations();
+    let conn = db.lock().map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
+    let enabled = crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")?;
+    services::resource::antigravity::actions::scan_deployments_report(home, &conn, enabled)
+}
+
 /// 退出清理四件套：停对外通道（隧道 + tailscale Funnel）、收 `tailscale login`
 /// 等待者与放电源锁。RunEvent::Exit 与 Windows 应用内升级共用——插件安装路径
 /// 内部直接 `process::exit(0)`，不经过事件循环，靠 commands::updater 安装链上
 /// 的 `on_before_exit` 钩子调用本函数，保证不留孤儿进程、不失电源锁。
 pub(crate) fn exit_cleanup() {
+    crate::remote::antigravity_control::runtime::shutdown();
     crate::remote::tunnel::stop_all();
     // T7.1 C2b：退出断开唯一 ZCode 控制 Hub（推进代际、关 relay/计时器）。
     // 退出专用**静默**入口：只释放并清位，绝不补唤醒自动连接——退出时 remote.enabled/
@@ -738,5 +884,568 @@ mod scan_bus_start_order_tests {
             attributor < resume && resume < auth_serve,
             "启动恢复必须先于授权域装配段（attributor 之后）：{attributor} < {resume} < {auth_serve}"
         );
+    }
+}
+
+#[cfg(test)]
+mod agy_r5_i02_tests {
+    use crate::{commands, run_startup_sequence_with, services};
+
+    fn init_file_db(path: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::dao::antigravity::ensure_tables_conn(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn agy_r5_i02_startup_recovers_old_moved_without_reinstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let src_v1 = tmp.path().join("v1");
+        let src_v2 = tmp.path().join("v2");
+        std::fs::create_dir_all(&src_v1).unwrap();
+        std::fs::write(src_v1.join("SKILL.md"), "# V1\n").unwrap();
+        std::fs::create_dir_all(&src_v2).unwrap();
+        std::fs::write(src_v2.join("SKILL.md"), "# V2\n").unwrap();
+
+        {
+            let conn = init_file_db(&db_path);
+            let ext1 = crate::database::ExtensionRecord {
+                id: "skill-demo".into(),
+                kind: "skill".into(),
+                name: "demo".into(),
+                description: None,
+                source_path: String::new(),
+                source_url: None,
+                version: None,
+                tags: None,
+                suite: None,
+                source_tool: None,
+                is_native: false,
+            };
+            services::skill::repo_tx::install_skill_package(
+                &home,
+                &conn,
+                services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: &src_v1,
+                    rel_name: "demo",
+                    overwrite: false,
+                    manifest: None,
+                    ext: ext1.clone(),
+                    sync_if_changed: false,
+                },
+            )
+            .unwrap();
+
+            services::skill::repo_tx::set_repo_tx_hook_for_test(Some(Box::new(|pt| {
+                if pt == services::skill::repo_tx::RepoTxHookPoint::AfterOldMoved {
+                    return Err("SIMULATED_CRASH_OLD_MOVED".into());
+                }
+                Ok(())
+            })));
+            // 模拟进程直接崩溃：直接写一个未回收的 old_moved 记录并跳过自动回滚
+            services::skill::repo_tx::set_repo_tx_hook_for_test(None);
+            let dest = home.join(".tuvis/skills/demo");
+            let bak = home.join(".tuvis/skills/.agm-bak-crash1");
+            let stg = home.join(".tuvis/skills/.agm-stage-crash1");
+            let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
+            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            std::fs::rename(&dest, &bak).unwrap();
+            std::fs::create_dir_all(&stg).unwrap();
+            std::fs::write(stg.join("SKILL.md"), "# V2\n").unwrap();
+            let new_d = services::resource::antigravity::package::digest_package(&stg).unwrap();
+            let new_id = services::resource::antigravity::deploy::target_fs_identity(&stg).unwrap();
+            crate::database::dao::antigravity::upsert_skill_repo_op_conn(
+                &conn,
+                &crate::database::dao::antigravity::SkillRepoOpRecord {
+                    op_id: "crash-old-moved".into(),
+                    dest_path: dest.to_string_lossy().into(),
+                    staging_path: stg.to_string_lossy().into(),
+                    backup_path: Some(bak.to_string_lossy().into()),
+                    old_digest: Some(old_d),
+                    old_identity: Some(old_id),
+                    new_digest: new_d,
+                    new_identity: new_id,
+                    phase: "old_moved".into(),
+                    home_path: home.to_string_lossy().into(),
+                    ext_id: Some("skill-demo".into()),
+                    store_entry_id: None,
+                    store_prev_existed: false,
+                    store_prev_entry_json: None,
+                    store_new_entry_json: None,
+                    committed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // 重启：重新打开 SQLite 文件并走真实启动编排
+        let db = std::sync::Mutex::new(init_file_db(&db_path));
+        let mut post_called = false;
+        run_startup_sequence_with(&home, &db, || post_called = true).unwrap();
+        assert!(post_called);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".tuvis/skills/demo/SKILL.md")).unwrap(),
+            "# V1\n"
+        );
+        let conn = db.lock().unwrap();
+        assert!(crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn agy_r5_i02_startup_recovers_new_placed_without_reinstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let src_v1 = tmp.path().join("v1");
+        std::fs::create_dir_all(&src_v1).unwrap();
+        std::fs::write(src_v1.join("SKILL.md"), "# V1\n").unwrap();
+
+        {
+            let conn = init_file_db(&db_path);
+            let ext1 = crate::database::ExtensionRecord {
+                id: "skill-demo".into(),
+                kind: "skill".into(),
+                name: "demo".into(),
+                description: None,
+                source_path: String::new(),
+                source_url: None,
+                version: None,
+                tags: None,
+                suite: None,
+                source_tool: None,
+                is_native: false,
+            };
+            services::skill::repo_tx::install_skill_package(
+                &home,
+                &conn,
+                services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: &src_v1,
+                    rel_name: "demo",
+                    overwrite: false,
+                    manifest: None,
+                    ext: ext1,
+                    sync_if_changed: false,
+                },
+            )
+            .unwrap();
+
+            let dest = home.join(".tuvis/skills/demo");
+            let bak = home.join(".tuvis/skills/.agm-bak-crash2");
+            let stg = home.join(".tuvis/skills/.agm-stage-crash2");
+            let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
+            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            std::fs::rename(&dest, &bak).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join("SKILL.md"), "# V2\n").unwrap();
+            let new_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
+            let new_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            crate::database::dao::antigravity::upsert_skill_repo_op_conn(
+                &conn,
+                &crate::database::dao::antigravity::SkillRepoOpRecord {
+                    op_id: "crash-new-placed".into(),
+                    dest_path: dest.to_string_lossy().into(),
+                    staging_path: stg.to_string_lossy().into(),
+                    backup_path: Some(bak.to_string_lossy().into()),
+                    old_digest: Some(old_d),
+                    old_identity: Some(old_id),
+                    new_digest: new_d,
+                    new_identity: new_id,
+                    phase: "new_placed".into(),
+                    home_path: home.to_string_lossy().into(),
+                    ext_id: Some("skill-demo".into()),
+                    store_entry_id: None,
+                    store_prev_existed: false,
+                    store_prev_entry_json: None,
+                    store_new_entry_json: None,
+                    committed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let db = std::sync::Mutex::new(init_file_db(&db_path));
+        run_startup_sequence_with(&home, &db, || {}).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".tuvis/skills/demo/SKILL.md")).unwrap(),
+            "# V1\n"
+        );
+    }
+
+    #[test]
+    fn agy_r5_i02_resource_ops_blocked_while_repo_recovery_pending_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let dest = home.join(".tuvis/skills/demo");
+        let bak = home.join(".tuvis/skills/.agm-bak-conflict");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "# EXT_MODIFIED\n").unwrap();
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("SKILL.md"), "# V1\n").unwrap();
+
+        let db = std::sync::Mutex::new(init_file_db(&db_path));
+        {
+            let conn = db.lock().unwrap();
+            crate::database::dao::antigravity::upsert_skill_repo_op_conn(
+                &conn,
+                &crate::database::dao::antigravity::SkillRepoOpRecord {
+                    op_id: "conflict-1".into(),
+                    dest_path: dest.to_string_lossy().into(),
+                    staging_path: home.join(".tuvis/skills/.agm-stg-none").to_string_lossy().into(),
+                    backup_path: Some(bak.to_string_lossy().into()),
+                    old_digest: Some("d-old".into()),
+                    old_identity: Some("id-old".into()),
+                    new_digest: "d-new".into(),
+                    new_identity: "id-new".into(),
+                    phase: "new_placed".into(),
+                    home_path: home.to_string_lossy().into(),
+                    ext_id: Some("skill-demo".into()),
+                    store_entry_id: None,
+                    store_prev_existed: false,
+                    store_prev_entry_json: None,
+                    store_new_entry_json: None,
+                    committed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // 启动恢复应失败并跳过后续维护
+        let mut post_called = false;
+        let err = run_startup_sequence_with(&home, &db, || post_called = true).unwrap_err();
+        assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
+        assert!(!post_called);
+
+        // 此时收到资源重扫请求也必须被拒绝且保留现场
+        let sources = vec![crate::services::resource::SkillScanSource::Tool {
+            id: "claude".into(),
+            dir: home.join(".claude/skills"),
+        }];
+        let rescan_err = commands::skill::rescan_skills_with(&home, &db, &sources, &[], false)
+            .unwrap_err();
+        assert!(rescan_err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{rescan_err}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# EXT_MODIFIED\n"
+        );
+    }
+
+    #[test]
+    fn agy_r5_i02_startup_recovery_idempotent_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let db = std::sync::Mutex::new(init_file_db(&db_path));
+        run_startup_sequence_with(&home, &db, || {}).unwrap();
+        run_startup_sequence_with(&home, &db, || {}).unwrap();
+    }
+
+    #[test]
+    fn agy_r5_i02_startup_recovery_preserves_state_on_external_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let dest = home.join(".tuvis/skills/demo");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "# USER_LOCAL\n").unwrap();
+
+        {
+            let conn = init_file_db(&db_path);
+            crate::database::dao::antigravity::upsert_skill_repo_op_conn(
+                &conn,
+                &crate::database::dao::antigravity::SkillRepoOpRecord {
+                    op_id: "ext-conflict".into(),
+                    dest_path: dest.to_string_lossy().into(),
+                    staging_path: home.join(".tuvis/skills/.agm-stg").to_string_lossy().into(),
+                    backup_path: None,
+                    old_digest: None,
+                    old_identity: None,
+                    new_digest: "expected-new-d".into(),
+                    new_identity: "expected-new-id".into(),
+                    phase: "new_placed".into(),
+                    home_path: home.to_string_lossy().into(),
+                    ext_id: Some("skill-demo".into()),
+                    store_entry_id: None,
+                    store_prev_existed: false,
+                    store_prev_entry_json: None,
+                    store_new_entry_json: None,
+                    committed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let db = std::sync::Mutex::new(init_file_db(&db_path));
+        let err = run_startup_sequence_with(&home, &db, || {}).unwrap_err();
+        assert!(err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# USER_LOCAL\n"
+        );
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap().len(),
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod agy_r6_j01_tests {
+    use crate::{run_startup_sequence_with, services};
+
+    fn init_file_db(path: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::dao::antigravity::ensure_tables_conn(&conn).unwrap();
+        conn
+    }
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            services::skill::repo_tx::set_repo_tx_hook_for_test(None);
+        }
+    }
+
+    struct ResumeGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl ResumeGuard {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl Drop for ResumeGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[test]
+    fn agy_r6_j01_startup_recovery_runs_only_inside_single_instance_setup_not_before_plugin() {
+        let lib_src = include_str!("lib.rs");
+        let run_start = lib_src.find("pub fn run()").expect("pub fn run() not found");
+        let run_end = lib_src[run_start..]
+            .find("static REPO_STARTUP_RECOVERY_ERROR")
+            .map(|offset| run_start + offset)
+            .expect("end of run() not found");
+        let run_body = &lib_src[run_start..run_end];
+
+        let db_init_pos = run_body
+            .find("database::init()")
+            .expect("database::init() not found in run()");
+        let single_instance_pos = run_body
+            .find("tauri_plugin_single_instance::init")
+            .expect("tauri_plugin_single_instance::init not found in run()");
+        let setup_pos = run_body
+            .find(".setup(")
+            .expect(".setup( not found in run()");
+        let recovery_pos = run_body
+            .find("dispatch_startup_if_primary(true,")
+            .expect("dispatch_startup_if_primary(true, not found in run()");
+        let maintenance_pos = run_body
+            .find("run_startup_background_maintenance(")
+            .expect("run_startup_background_maintenance( not found in run()");
+
+        assert!(db_init_pos < single_instance_pos);
+        assert!(single_instance_pos < setup_pos);
+        assert!(
+            recovery_pos > setup_pos,
+            "run_startup_repo_recovery must run inside .setup() after single_instance admission, not before plugin registration"
+        );
+        assert!(
+            maintenance_pos > setup_pos,
+            "run_startup_background_maintenance must run inside .setup() after single_instance admission, not before plugin registration"
+        );
+        assert!(recovery_pos <= maintenance_pos);
+    }
+
+    #[test]
+    fn agy_r6_j01_secondary_instance_denied_leaves_primary_in_progress_op_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let db_path = tmp.path().join("tuvis.db");
+        let src_v1 = tmp.path().join("v1");
+        let src_v2 = tmp.path().join("v2");
+        std::fs::create_dir_all(&src_v1).unwrap();
+        std::fs::write(src_v1.join("SKILL.md"), "# A1\n").unwrap();
+        std::fs::create_dir_all(&src_v2).unwrap();
+        std::fs::write(src_v2.join("SKILL.md"), "# A2\n").unwrap();
+
+        // 1) 主实例 A 先安装 A1
+        {
+            let conn = init_file_db(&db_path);
+            let ext1 = crate::database::ExtensionRecord {
+                id: "skill-j01".into(),
+                kind: "skill".into(),
+                name: "demo".into(),
+                description: None,
+                source_path: String::new(),
+                source_url: None,
+                version: Some("1.0.0".into()),
+                tags: None,
+                suite: None,
+                source_tool: None,
+                is_native: false,
+            };
+            services::skill::repo_tx::install_skill_package(
+                &home,
+                &conn,
+                services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: &src_v1,
+                    rel_name: "demo",
+                    overwrite: false,
+                    manifest: None,
+                    ext: ext1,
+                    sync_if_changed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // 2) 主实例 A 发起 A2 覆盖安装并暂停在 new_placed 状态
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let mut resume_guard = ResumeGuard(Some(resume_tx));
+        let home_a = home.clone();
+        let db_path_a = db_path.clone();
+        let src_v2_a = src_v2.clone();
+        let handle_a = std::thread::spawn(move || {
+            let _reset = HookReset;
+            services::skill::repo_tx::set_repo_tx_hook_for_test(Some(Box::new(move |pt| {
+                if pt == services::skill::repo_tx::RepoTxHookPoint::AfterNewPlaced {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                Ok(())
+            })));
+            let conn_a = init_file_db(&db_path_a);
+            let ext2 = crate::database::ExtensionRecord {
+                id: "skill-j01".into(),
+                kind: "skill".into(),
+                name: "demo".into(),
+                description: None,
+                source_path: String::new(),
+                source_url: None,
+                version: Some("2.0.0".into()),
+                tags: None,
+                suite: None,
+                source_tool: None,
+                is_native: false,
+            };
+            services::skill::repo_tx::install_skill_package(
+                &home_a,
+                &conn_a,
+                services::skill::repo_tx::RepoSkillInstallArgs {
+                    source_dir: &src_v2_a,
+                    rel_name: "demo",
+                    overwrite: true,
+                    manifest: None,
+                    ext: ext2,
+                    sync_if_changed: false,
+                },
+            )
+        });
+
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("primary A did not reach AfterNewPlaced");
+
+        // 确认 A 处于 new_placed 暂停态
+        let dest = home.join(".tuvis/skills/demo");
+        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        let new_placed_identity =
+            services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+
+        // 3) 模拟未获主实例准入资格的次实例 B：直接通过生产门禁函数 dispatch_startup_if_primary(false, ...) 验证零恢复/零维护副作用
+        let db_b = std::sync::Mutex::new(init_file_db(&db_path));
+        let mut b_maintenance_ran = false;
+        let dispatched = super::dispatch_startup_if_primary(false, &db_b, |_| {
+            b_maintenance_ran = true;
+        });
+        assert!(!dispatched, "secondary instance without primary admission must be rejected");
+        assert!(
+            !b_maintenance_ran,
+            "secondary instance B without primary admission must not run startup recovery or maintenance"
+        );
+
+        // 校验 A 的操作日志与 new_placed 目录身份完好
+        {
+            let conn_check = init_file_db(&db_path);
+            let ops = crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn_check).unwrap();
+            assert_eq!(ops.len(), 1, "primary A op log must remain intact");
+            assert_eq!(ops[0].phase, "new_placed");
+            assert!(!ops[0].committed);
+            assert_eq!(
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap(),
+                new_placed_identity
+            );
+            assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        }
+
+        // 4) 放行 A 继续提交，应正常落位 A2
+        resume_guard.release();
+        handle_a.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        {
+            let conn_check = init_file_db(&db_path);
+            assert!(
+                crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn_check)
+                    .unwrap()
+                    .is_empty()
+            );
+            let exts = crate::database::list_extensions_on(&conn_check).unwrap();
+            assert_eq!(exts.len(), 1);
+            assert_eq!(exts[0].version.as_deref(), Some("2.0.0"));
+        }
+
+        // 5) 另测 A 真正退出后，新主实例（获得准入资格）能正常恢复未提交现场
+        let src_v3 = tmp.path().join("v3");
+        std::fs::create_dir_all(&src_v3).unwrap();
+        std::fs::write(src_v3.join("SKILL.md"), "# A3\n").unwrap();
+        {
+            let conn_crash = init_file_db(&db_path);
+            let bak = home.join(".tuvis/skills/.agm-bak-crash-j01");
+            let stg = home.join(".tuvis/skills/.agm-stage-crash-j01");
+            let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
+            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            std::fs::rename(&dest, &bak).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join("SKILL.md"), "# A3\n").unwrap();
+            let new_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
+            let new_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            crate::database::dao::antigravity::upsert_skill_repo_op_conn(
+                &conn_crash,
+                &crate::database::dao::antigravity::SkillRepoOpRecord {
+                    op_id: "crash-j01-new-placed".into(),
+                    dest_path: dest.to_string_lossy().into(),
+                    staging_path: stg.to_string_lossy().into(),
+                    backup_path: Some(bak.to_string_lossy().into()),
+                    old_digest: Some(old_d),
+                    old_identity: Some(old_id),
+                    new_digest: new_d,
+                    new_identity: new_id,
+                    phase: "new_placed".into(),
+                    home_path: home.to_string_lossy().into(),
+                    ext_id: Some("skill-j01".into()),
+                    store_entry_id: None,
+                    store_prev_existed: false,
+                    store_prev_entry_json: None,
+                    store_new_entry_json: None,
+                    committed: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let db_new_primary = std::sync::Mutex::new(init_file_db(&db_path));
+        let mut new_primary_post_called = false;
+        run_startup_sequence_with(&home, &db_new_primary, || new_primary_post_called = true).unwrap();
+        assert!(new_primary_post_called);
+        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
     }
 }

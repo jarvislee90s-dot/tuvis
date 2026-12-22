@@ -24,7 +24,7 @@ import type { Lang } from "@/lib/usage/lang";
  */
 export interface QuoteAgg {
   total: number;
-  hitPct: number;
+  hitPct: number | null;
   trendUp: boolean | null;
   multiModel: boolean;
   topTool: string | null;
@@ -39,9 +39,12 @@ export interface QuoteEntry {
 /** 双语池：顺序即优先级（**不是**按匹配度打分） */
 export const QUOTE_POOL: Record<Lang, readonly QuoteEntry[]> = {
   zh: [
-    { when: (a) => a.hitPct >= 0.9, text: "缓存吃得干干净净（命中率 {hitPct}），省钱小能手！" },
     {
-      when: (a) => a.hitPct > 0 && a.hitPct < 0.5,
+      when: (a) => a.hitPct !== null && a.hitPct >= 0.9,
+      text: "缓存吃得干干净净（命中率 {hitPct}），省钱小能手！",
+    },
+    {
+      when: (a) => a.hitPct !== null && a.hitPct > 0 && a.hitPct < 0.5,
       text: "缓存有点冷（{hitPct}），上下文还在热身。",
     },
     {
@@ -57,8 +60,11 @@ export const QUOTE_POOL: Record<Lang, readonly QuoteEntry[]> = {
     { when: () => true, text: "又是好好干活的一天。" },
   ],
   en: [
-    { when: (a) => a.hitPct >= 0.9, text: "Cache hit like a pro — {hitPct}." },
-    { when: (a) => a.hitPct > 0 && a.hitPct < 0.5, text: "Cache still warming up ({hitPct})." },
+    { when: (a) => a.hitPct !== null && a.hitPct >= 0.9, text: "Cache hit like a pro — {hitPct}." },
+    {
+      when: (a) => a.hitPct !== null && a.hitPct > 0 && a.hitPct < 0.5,
+      text: "Cache still warming up ({hitPct}).",
+    },
     {
       when: (a) => a.total >= 10_000_000,
       text: "{range} joined the ten-million club: {tokens} tokens.",

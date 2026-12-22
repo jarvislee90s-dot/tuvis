@@ -20,6 +20,11 @@ pub struct ToolSetting {
     pub program_error: Option<String>,
     /// 桌面显式选择的绝对路径（未设置 = None，前端据此显示「自动」）
     pub explicit_path: Option<String>,
+    /// Antigravity 形态独立安装状态（其他工具恒 None，不改变既有 JSON 形状）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_installed: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -41,6 +46,9 @@ pub struct ApplyResult {
     /// 还原中断且现场已失（移除链接成功后落位失败、且重建链接恢复也失败，
     /// 工具目录空缺）——逐项报告并提示需重新勾选重建（issue #36-4）
     pub skipped_lost: Vec<String>,
+    /// 已提交生效但清理残留失败：单独反馈，不得冒充启停失败。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_warnings: Vec<String>,
 }
 
 pub fn get_tool_settings() -> Vec<ToolSetting> {
@@ -59,6 +67,23 @@ pub fn get_tool_settings() -> Vec<ToolSetting> {
                 } else {
                     (None, None)
                 };
+            // Antigravity：App 与 CLI 安装分别识别，不共用安装证据、不把数据目录
+            // 存在当成已安装；旧通用检测（任一目录/程序）不用于该工具族。
+            let (antigravity_installed, app_installed, cli_installed) = if *id == "antigravity" {
+                let install = crate::adapter::antigravity::detect_installations();
+                (
+                    install.app || install.cli,
+                    Some(install.app),
+                    Some(install.cli),
+                )
+            } else {
+                (
+                    crate::linker::detector::is_tool_installed(adapter.as_ref())
+                        || program.is_some(),
+                    None,
+                    None,
+                )
+            };
             Some(ToolSetting {
                 tool_id: id.to_string(),
                 name: adapter.name().to_string(),
@@ -67,9 +92,28 @@ pub fn get_tool_settings() -> Vec<ToolSetting> {
                 // 已解析（显式选择或已知安装位命中）——手选/已知目录可启动却显示
                 // 「未检测到」的误报由此消除；「已发现但不可启动」仍由 program
                 // 字段与 programError 分开申报。
-                installed: crate::linker::detector::is_tool_installed(adapter.as_ref())
-                    || program.is_some(),
-                managed: tool_has_managed_content(id),
+                installed: antigravity_installed,
+                managed: if *id == "antigravity" {
+                    match crate::database::connection::DB.lock() {
+                        Ok(conn) => {
+                            let live = crate::database::dao::antigravity::list_deployments_conn(&conn);
+                            let snap = crate::database::dao::antigravity::list_disabled_deployments_conn(&conn);
+                            match (live, snap) {
+                                (Ok(d), Ok(s)) => !d.is_empty() || !s.is_empty(),
+                                (Err(e), _) | (_, Err(e)) => {
+                                    log::warn!("antigravity managed read failed, reporting managed: {e}");
+                                    true
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("antigravity managed lock failed, reporting managed: {e}");
+                            true
+                        }
+                    }
+                } else {
+                    tool_has_managed_content(id)
+                },
                 program,
                 program_error,
                 explicit_path: crate::database::dao::settings::get_setting(
@@ -77,6 +121,8 @@ pub fn get_tool_settings() -> Vec<ToolSetting> {
                 )
                 .map(|path| path.trim().to_string())
                 .filter(|path| !path.is_empty()),
+                app_installed,
+                cli_installed,
             })
         })
         .collect()
@@ -94,7 +140,7 @@ fn tool_has_managed_content(tool_id: &str) -> bool {
 /// get_tool_settings / apply_tool_changes 本身不走此守卫，保证工具可重新开启）
 /// 连接参数变体（review F4：内存库可测）
 pub fn ensure_tool_enabled_conn(conn: &rusqlite::Connection, tool_id: &str) -> Result<(), String> {
-    if agent_tool::get_tool_enabled_conn(conn, tool_id) {
+    if agent_tool::get_tool_enabled_checked_conn(conn, tool_id)? {
         Ok(())
     } else {
         // issue #36-3：错误码 + 参数（前端 i18n 渲染），后端不再硬编码中文文案；
@@ -118,8 +164,69 @@ pub fn apply_tool_changes_with(
     changes: Vec<ToolSettingChange>,
     restore_preset: &dyn Fn(&str) -> Result<crate::services::preset::RestoreResult, String>,
 ) -> ApplyResult {
+    let _mutation_guard =
+        crate::services::resource::antigravity::actions::lock_skill_mutations();
     let mut result = ApplyResult::default();
     for c in &changes {
+        if c.tool_id == "antigravity" {
+            // Antigravity：不走通用补链/清理；先持锁/当前连接严格读取启用态，再执行引擎。
+            if !c.enabled {
+                crate::remote::antigravity_control::runtime::invalidate(None);
+            }
+            let home = dirs::home_dir().unwrap_or_default();
+            let conn = crate::database::connection::DB
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let was = match agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity") {
+                Ok(v) => v,
+                Err(e) => {
+                    if c.enabled {
+                        result.rebuild_failed.push(e);
+                    } else {
+                        result.skipped_kept.push(e);
+                    }
+                    continue;
+                }
+            };
+            if was == c.enabled {
+                continue;
+            }
+            let errs = if c.enabled {
+                crate::services::resource::antigravity::actions::rebuild_all_deployments(&home, &conn)
+            } else {
+                crate::services::resource::antigravity::actions::disable_all_deployments(&home, &conn)
+            };
+            if !errs.is_empty() {
+                let committed = match agent_tool::get_tool_enabled_checked_conn(
+                    &conn,
+                    "antigravity",
+                ) {
+                    Ok(v) => v == c.enabled,
+                    Err(e) => {
+                        log::warn!("antigravity toggle commit state read failed: {e}");
+                        false
+                    }
+                };
+                if committed
+                    && errs
+                        .iter()
+                        .all(|e| e.contains("ANTIGRAVITY_PRESET_CLEANUP_RESIDUE"))
+                {
+                    // 工具开关与批次已提交，仅残留清理失败；按真实状态反馈告警而非失败。
+                    result.cleanup_warnings.extend(errs);
+                } else if c.enabled {
+                    // 引擎按持久化批次回滚/保留现场，工具保持原禁用态可重试。
+                    result.rebuild_failed.extend(errs);
+                } else {
+                    // 失败保留工具启用状态与现场，可重试；不得假报已禁用。
+                    result.skipped_kept.extend(errs);
+                }
+                continue;
+            }
+            // 引擎已在同一 SQLite 事务内完成工具开关与批次收尾，无需二次更新。
+            drop(conn);
+            continue;
+        }
         let was = agent_tool::get_tool_enabled(&c.tool_id);
         // 状态未变跳过
         if was == c.enabled {

@@ -8,11 +8,11 @@
 
 **Waiting for public DNS**: when the local board and Funnel are ready but public records are absent, the wizard shows elapsed time and an estimate of several minutes, potentially around ten minutes, while checking read-only about once per minute. No repeated retry is needed; overdue waits provide troubleshooting. Refresh and ordinary checks never reset Funnel; the explicit “Re-enable” repair retains configuration ownership safeguards. An enabled macOS extension needs no further action; a stopped backend first calls for checking the Tailscale client.
 
-Step away from the desk and the dashboard comes with you — this chapter covers watching your eight-tool sessions in a phone browser and replying remotely.
+Step away from the desk and the dashboard comes with you — this chapter covers watching sessions from nine tools in a phone browser and replying remotely.
 
 ## What remote access is
 
-The mobile board is the desktop dashboard served as-is to your phone's browser: the same traffic-light cards for eight tools, session details, approvals, and Q&A. Same WiFi uses direct LAN connection; across networks use a tunnel — one-click guided setup for Tailscale (Funnel, permanent address) or a Cloudflare quick tunnel / your own domain.
+The mobile board is the desktop dashboard served as-is to your phone's browser: the same traffic-light cards for nine tools, session details, approvals, and Q&A. Same WiFi uses direct LAN connection; across networks use a tunnel — one-click guided setup for Tailscale (Funnel, permanent address) or a Cloudflare quick tunnel / your own domain.
 
 The board is served directly by the desktop process (local-first): data never leaves your machine and nothing is hosted on a third-party platform — the tunnel only forwards the connection.
 
@@ -67,8 +67,8 @@ The screenshot above shows the site's interactive demo.
 
 ## What your phone can do
 
-- **See the cards**: traffic-light session cards for all eight tools; state changes push in about 2 seconds (banner + sound + vibration), degrading to 3-second polling if the stream drops;
-- **See the files**: the file panel aggregates session files with preview (markdown / code / images) and split-screen layouts; four sources — beyond "uploaded by me", "tool reads", and "tool reads & writes", there is "**Session artifacts**": generated files that appeared in the conversation as a link or backtick path and still exist on disk (reports, charts, data produced by scripts/commands; only previewable types like md / images / html / json make the list). Files the tool actually rewrote still show as "tool reads & writes". Artifacts with relative paths need the session working directory — **currently Codex sessions only** (sessions inside the Codex app and the other seven tools list absolute-path artifacts only); paths inside triple-backtick code blocks do not count as artifacts (`~~~` fences and indented blocks are not recognized yet);
+- **See the cards**: traffic-light session cards for all nine tools; state changes push in about 2 seconds (banner + sound + vibration), degrading to 3-second polling if the stream drops;
+- **See the files**: the file panel aggregates session files with preview (markdown / code / images) and split-screen layouts; four sources — beyond "uploaded by me", "tool reads", and "tool reads & writes", there is "**Session artifacts**": generated files that appeared in the conversation as a link or backtick path and still exist on disk (reports, charts, data produced by scripts/commands; only previewable types like md / images / html / json make the list). Files the tool actually rewrote still show as "tool reads & writes". Artifacts with relative paths need the session working directory for Codex CLI and Antigravity App. Other sources list artifacts with absolute paths only; paths inside triple-backtick code blocks do not count as artifacts (`~~~` fences and indented blocks are not recognized yet);
 - **Codex APP message and file links**: recognized file paths in message bodies open the preview; uploaded/referenced images, generated images, and files changed or viewed also appear as structured artifacts with accurate source labels. A file entry can jump to its latest message reference by searching the current tail and at most four earlier pages (up to 50 messages per page); it does not keep loading beyond that range. If a path is overwritten, preview reads the current file on disk and does not retain historical versions.
 - **Codex APP queue**. Sending immediately delivers only the selected item and leaves the rest paused. Editing restores the message only after withdrawal succeeds. Replace or append to an existing draft.
 - **Combined sending when idle** (Codex APP only): after the current turn finishes naturally or you explicitly resume the queue, consecutive ordinary messages from the same device and conversation are sent together in their original order, separated by a blank line. “Send first” still sends only the selected message. Long content is split into batches; remaining messages stay queued, and drafts from different devices are not mixed. If delivery is unknown, check the entire batch instead of resending an individual member.
@@ -97,7 +97,7 @@ The screenshot above shows the site's interactive demo.
 
 ## Session detail page
 
-The session detail page (ZCode-style conversation view, unified across all eight tools):
+The session detail page (available controls depend on the tool and session):
 
 - Expand details while running (thinking / tool calls are collapsible), auto-collapse to the final summary once a turn completes
 - Markdown rendering (headings / lists / tables / code highlighting); project file paths in the text become clickable links
@@ -107,6 +107,30 @@ The session detail page (ZCode-style conversation view, unified across all eight
 - **Message bookmarks**: mark a spot to revisit with a colored dot (up to 10, one per color), jump back by tapping it, delete individually or clear all; stored in the browser — refresh-proof, cleared when Tuvis restarts or the tab is closed
 - **Font size**: 50% / 75% / 100% / 125% for message text, file content, and the question / options / free-input text of Codex async question cards; interface controls and buttons such as submit do not scale
 - **Archived history**: finished or unreachable sessions stop cluttering the board — registry-based archiving (history page lazy-loads 1/3/7 days), tap a card for a read-only detail view with one-tap reactivation; board cards can be closed/archived (CLI sessions stop their process, APP sessions get a true "close"). **Exception: an OpenCode card on macOS cannot end its process from the phone** (terminating by PID cannot be bound atomically to a process-generation check); the request is refused explicitly and never kills the shared service — end it on the desktop instead
+
+## Read Antigravity sessions and open the official instance
+
+On your phone, open **Antigravity APP** to read recorded user messages, replies, timestamps and tool summaries. Expand the file panel to preview files. Active **Antigravity CLI** cards also show local messages and file previews when Tuvis can verify their session. When no messages are available, the page shows the project and last activity.
+
+Open **History** and select Antigravity to read completed steps from either client after its process exits. Each page adds 200 messages, up to the most recent 1,000. A byte limit applies to large histories. If a new process resumes a conversation, its older archive is hidden. Return to the list and refresh if the source file is missing, the host changed or the session cannot be verified. History offers no sending, resuming, removal or external links.
+
+1. On the desktop, go to **Settings → Remote Access → Tool-specific settings → Antigravity official instance**. Refresh the list and select the live App by PID and start time.
+2. Enable [Google Remote Control](https://antigravity.google/docs/remote-control/) in the App, copy its official instance link and save it in Tuvis. Saving replaces the previous target. Tuvis strips account selection, email, conversation hints and other parameters. Bind the new instance again after the App restarts. Use **Remove link** to clear the saved target.
+3. On your phone, choose **Open official instance** and sign in to the browser with the same Google account as the App. Check the conversation on the official page. The link targets the instance only. Reading the Tuvis page leaves the desktop window and browser navigation unchanged.
+
+Tuvis does not receive Google sign-in information. Existing sessions have no controls for sending, queueing, stopping, approving, answering questions, reviewing plans, uploading, resuming or closing. If the archive contains Antigravity sessions, filter by another tool to clear its records. Revoking a device ends its Tuvis access. Sign out of any open Google sessions separately on the official site.
+
+On the same settings page, find **CLI shared server**. On macOS, if the CLI passes the checks, choose **Stay independent** (`off`), **Attach only to an existing server** (`attach`) or **Start automatically if needed** (`auto-start`), then select **Save CLI setting**. Windows shows the setting read-only. Changes apply to new `agy` windows. Existing independent windows stay independent. The server may keep using memory after the windows close. **Restore previous setting** is available only while Tuvis can verify its own saved change. If another program changed the setting, select **Refresh CLI setting** and review it first. Turning sharing off or restoring settings leaves running services and tasks alone.
+
+Select **List CLI windows**, choose the original window and select **Check connection**. The result only reports the local server connection at the last check. It cannot confirm control of a conversation. Tuvis has no direct official link for the CLI. If the original terminal already displays an official remote control URL, open it yourself in a browser. Shared windows may lack this option.
+
+### Start an Antigravity CLI session from your phone
+
+1. Enable Antigravity and install official `agy` 1.5.32 or later in its default location. Check the observer in **Signal Health** and sign in on the computer. Windows opens a dedicated console. macOS uses Terminal and may ask for Automation permission.
+2. Tap **+**, select **Antigravity CLI**, choose a local project directory and enter a first message. A blank message sends `hi`. The usual ASCII, local volume and system folder rules apply. The first message is passed as a launch argument and may appear in the local process list. Omit secrets.
+3. Review the host, tool, folder and first message before confirming. Handle any workspace trust prompt on the computer. Tuvis checks the new process, conversation and first recorded message. If delivery is uncertain, check the host and board before creating another session. **Finish tracking after checking** clears the local form and tracking without cancelling or resending the request.
+
+If an older tab shows a missing label or wrong icon, reload it once. Updated clients check for new builds when they return to the foreground or reconnect. Save any drafts before confirming a reload.
 
 ## Send, queue and approve
 

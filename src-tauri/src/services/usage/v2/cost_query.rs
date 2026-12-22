@@ -46,7 +46,7 @@ use crate::services::usage::v2::query::{
 use crate::services::usage::v2::time_price;
 use crate::services::usage::UsageError;
 
-const CSV_HEADER: &str = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind";
+const CSV_HEADER: &str = "billing_profile_id,billing_profile_name,source_ids,observed_provider,model_id,attribution_kind,token_usage,estimated_usd,status,priced_tokens,unpriced_tokens,coverage_rate,pricing_provider,pricing_model,pricing_snapshot_id,pricing_basis,price_updated_at,channel_key,channel_kind,display_provider,normalized_model_id,pricing_release_date,price_override,price_rule_kind,display_model_name";
 
 /// 费用查询取数来源（2026-10-20 计划 §3.4）。
 ///
@@ -149,6 +149,8 @@ fn load_detail_daily_rows(
             requests,
         ) = row.map_err(|e| internal(format!("cost query: detail row read failed: {e}")))?;
         out.push(LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: day_key,
             source_id,
             // 费用行不消费会话/项目/用户估算维度；置空是安全降维（聚合键里没有它们）。
@@ -226,6 +228,8 @@ fn load_detail_hourly_rows(
             requests,
         ) = row.map_err(|e| internal(format!("cost query: hourly detail row read failed: {e}")))?;
         out.push(LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: hour_key,
             source_id,
             session_id: String::new(),
@@ -319,6 +323,8 @@ fn load_detail_daily_rows_by_project(
             row.map_err(|e| internal(format!("cost query: project detail row read failed: {e}")))?;
         let project_label = labels.get(&project_key).cloned().unwrap_or_default();
         out.push(LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: day_key,
             source_id,
             session_id: String::new(),
@@ -408,6 +414,8 @@ fn load_detail_hourly_rows_by_project(
             row.map_err(|e| internal(format!("cost query: project hourly row read failed: {e}")))?;
         let project_label = labels.get(&project_key).cloned().unwrap_or_default();
         out.push(LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: hour_key,
             source_id,
             session_id: String::new(),
@@ -480,7 +488,7 @@ pub(crate) fn cost_snapshot_with_conn(
     } else {
         resolved.cur.granularity
     };
-    let rows = match provenance {
+    let mut rows = match provenance {
         CostBucketProvenance::Detail => {
             if effective_granularity == RangeGranularity::Hour
                 && resolved.cur.granularity == RangeGranularity::Day
@@ -496,6 +504,11 @@ pub(crate) fn cost_snapshot_with_conn(
             crate::services::usage::query::load_ledger_rows_with(conn, &resolved)
         }
     };
+    if provenance == CostBucketProvenance::Detail
+        && resolved.cur.granularity == RangeGranularity::Day
+    {
+        crate::services::usage::query::apply_cache_coverage(conn, &mut rows);
+    }
     let attributed = attribute_rows(rows, effective_granularity, &config)?;
     Ok((attributed, provenance, effective_granularity))
 }
@@ -543,7 +556,7 @@ pub(crate) fn cost_snapshot_by_project_with_conn(
     } else {
         resolved.cur.granularity
     };
-    let rows = match provenance {
+    let mut rows = match provenance {
         CostBucketProvenance::Detail => {
             if effective_granularity == RangeGranularity::Hour
                 && resolved.cur.granularity == RangeGranularity::Day
@@ -560,6 +573,11 @@ pub(crate) fn cost_snapshot_by_project_with_conn(
             crate::services::usage::query::load_ledger_rows_with(conn, &resolved)
         }
     };
+    if provenance == CostBucketProvenance::Detail
+        && resolved.cur.granularity == RangeGranularity::Day
+    {
+        crate::services::usage::query::apply_cache_coverage(conn, &mut rows);
+    }
     let attributed = attribute_rows(rows, effective_granularity, &config)?;
     Ok((attributed, provenance, effective_granularity))
 }
@@ -1126,13 +1144,20 @@ fn calculate_row(
     let dsh_day_output_only = !trusted
         && identity.source_id == UsageSourceId::Dsh
         && granularity == RangeGranularity::Day;
-    let safe = if trusted {
+    let mut safe = if trusted {
         safe_components(&row.buckets, row.request_total, true)
     } else if dsh_day_output_only {
         safe_components_output_only(&row.buckets)
     } else {
         [None; 4]
     };
+    // 缺字段与实测零不同。已知的正数部分仍可单独计价。
+    if row.cache_read_incomplete && row.buckets.cache_read == 0 {
+        safe[1] = None;
+    }
+    if row.cache_write_incomplete && row.buckets.cache_write == 0 {
+        safe[2] = None;
+    }
     let pricing = resolve_row_pricing(
         identity,
         config,
@@ -1250,6 +1275,7 @@ struct GroupAcc {
     token_usage: i64,
     request_total: i64,
     cache_read: i64,
+    cache_read_incomplete: bool,
     usd: CurrencyAcc,
     cny: CurrencyAcc,
     reasons: BTreeSet<String>,
@@ -1337,6 +1363,7 @@ fn new_group_acc(calculated: &RowCalc) -> GroupAcc {
         token_usage: 0,
         request_total: 0,
         cache_read: 0,
+        cache_read_incomplete: false,
         usd: CurrencyAcc::default(),
         cny: CurrencyAcc::default(),
         reasons: BTreeSet::new(),
@@ -1396,6 +1423,7 @@ fn accumulate_into_group(
         calculated.request_total,
         "request total",
     )?;
+    group.cache_read_incomplete |= calculated.attributed.row.cache_read_incomplete;
     group.cache_read = add_signed(group.cache_read, calculated.cache_read, "cache read")?;
     let time_priced = calculated.pricing.time_slot.is_some();
     accumulate_currency(
@@ -1529,7 +1557,7 @@ fn finish_cost_row(group: GroupAcc) -> Result<CostRow, UsageError> {
         billing_profile_id: group.billing_profile_id,
         attribution_kind: group.attribution_kind,
         token_usage: group.token_usage,
-        cache_hit_rate: (group.request_total > 0)
+        cache_hit_rate: (group.request_total > 0 && !group.cache_read_incomplete)
             .then(|| group.cache_read as f64 / group.request_total as f64),
         estimated_usd,
         estimated_cny,
@@ -1603,7 +1631,7 @@ pub fn costs_with_conn(
 
     let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
     for attributed_row in attributed {
-        let calculated = calculate_row(
+        let mut calculated = calculate_row(
             attributed_row,
             granularity,
             provenance,
@@ -1616,6 +1644,10 @@ pub fn costs_with_conn(
             &model_config,
             &mut auto_cache,
         )?;
+        // 旧费用导出与分享也必须先隔离改名状态，避免同渠道同价的未改名行继承别人的名称。
+        if let Some(name) = model_config.display_name(&calculated.attributed.identity) {
+            calculated.key = join_key(&["namedModel", &name, &calculated.key]);
+        }
         let group = groups
             .entry(calculated.key.clone())
             .or_insert_with(|| new_group_acc(&calculated));
@@ -1696,6 +1728,7 @@ pub fn grouped_costs_with_conn(
             &calculated.attributed,
             &resolver,
             Some(&calculated.channel),
+            &model_config,
         );
         // 明细隔离键 = 父组 + 原身份 + 实际生效费率/换算来源/分时上下文。
         // 旧 `row_key` 不区分峰谷（time_slot）与 USD/CNY 的实际费率来源，
@@ -1772,6 +1805,15 @@ pub fn grouped_costs_with_conn(
                         .then(|| summary.observed_providers[0].clone()),
                 )
             };
+            let model_ids = if slot.display_model_name.is_some() {
+                rows.iter()
+                    .map(|r| r.identity.model_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             Ok(UsageCostGroup {
                 key: summary.key,
                 label: slot.label,
@@ -1784,7 +1826,8 @@ pub fn grouped_costs_with_conn(
                 observed_provider,
                 observed_providers: summary.observed_providers,
                 has_empty_provider: summary.has_empty_provider,
-                model_id: slot.model_id,
+                model_id: slot.model_id.filter(|_| model_ids.len() <= 1),
+                model_ids,
                 token_usage: summary.token_usage,
                 cache_hit_rate: summary.cache_hit_rate,
                 estimated_usd: summary.estimated_usd,
@@ -1940,6 +1983,7 @@ fn cost_trend_of(
     let bucket_count = bucket_labels.len();
 
     let group_by = match view {
+        CostTrendView::Tool => DistributionGroup::Tool,
         CostTrendView::BillingProfile => DistributionGroup::BillingProfile,
         CostTrendView::Model => DistributionGroup::Model,
         // 全部不分组：无系列，只有一个汇总单元。
@@ -1949,6 +1993,7 @@ fn cost_trend_of(
 
     struct TrendSeriesAcc {
         slot: DistributionSlot,
+        model_ids: BTreeSet<String>,
         source_ids: BTreeSet<String>,
         observed_providers: BTreeSet<String>,
         has_empty_provider: bool,
@@ -2026,6 +2071,7 @@ fn cost_trend_of(
                 &calculated.attributed,
                 resolver,
                 Some(&calculated.channel),
+                model_config,
             );
             let index = if let Some(&index) = series_index.get(&slot.key) {
                 index
@@ -2034,6 +2080,7 @@ fn cost_trend_of(
                 series_index.insert(slot.key.clone(), index);
                 series_accs.push(TrendSeriesAcc {
                     slot,
+                    model_ids: BTreeSet::new(),
                     source_ids: BTreeSet::new(),
                     observed_providers: BTreeSet::new(),
                     has_empty_provider: false,
@@ -2049,6 +2096,10 @@ fn cost_trend_of(
 
         if let Some(index) = series_position {
             let acc = &mut series_accs[index];
+            if acc.slot.display_model_name.is_some() {
+                acc.model_ids
+                    .insert(calculated.attributed.identity.model_id.clone());
+            }
             // 与四维父组同规则：别名先到、原生同名 Provider 后到时，组的
             // channelKind 由 Provider 定调（不随首行证据漂移）。
             if acc.slot.channel_kind == Some(ChannelKind::Alias)
@@ -2123,7 +2174,9 @@ fn cost_trend_of(
                 observed_provider,
                 observed_providers,
                 has_empty_provider: acc.has_empty_provider,
-                model_id: slot.model_id,
+                model_id: slot.model_id.filter(|_| acc.model_ids.len() <= 1),
+                model_ids: acc.model_ids.into_iter().collect(),
+                display_model_name: slot.display_model_name,
                 total: acc.total.finish()?,
                 values: acc
                     .buckets
@@ -2443,7 +2496,7 @@ fn finish_parent_group(group: &GroupAcc) -> Result<ParentGroupSummary, UsageErro
         has_empty_provider: group.has_empty_provider,
         display_model_name,
         token_usage: group.token_usage,
-        cache_hit_rate: (group.request_total > 0)
+        cache_hit_rate: (group.request_total > 0 && !group.cache_read_incomplete)
             .then(|| group.cache_read as f64 / group.request_total as f64),
         estimated_usd: (usd.priced_tokens > 0).then(|| usd_string(usd.amount_scaled)),
         estimated_cny: (cny.priced_tokens > 0).then(|| cny_string(cny.amount_scaled)),
@@ -2495,6 +2548,7 @@ impl ParentCostAcc {
             token_usage: 0,
             request_total: 0,
             cache_read: 0,
+            cache_read_incomplete: false,
             usd: CurrencyAcc::default(),
             cny: CurrencyAcc::default(),
             reasons: BTreeSet::new(),
@@ -2605,6 +2659,7 @@ pub fn cost_csv_with_conn(
             row.pricing_release_date.clone().unwrap_or_default(),
             row.price_override.to_string(),
             row.price_rule_kind.as_str().to_string(),
+            row.display_model_name.clone().unwrap_or_default(),
         ];
         out.push_str(
             &cells

@@ -476,10 +476,8 @@ pub const IDLE_CONFIRM_ROUNDS: usize = 2;
 /// 承载（见 [`SCREEN_POLL_STEP_MS]` 消费契约），测试缝零真实时钟依赖（C6 报告登记）。
 pub const MATERIALIZE_MAX_ROUNDS: usize = 15;
 
-/// 新建会话工具白名单（spec §2：tool ∈ 四家）。工具门第一道与起窗裸命令共用
-/// 同一表——命令是固定白名单裸名、无参数拼接，resume.rs「注入面说明」的
-/// 「cmd /k 元字符解析面不接触远端输入」由此成立。
-pub const CREATE_TOOLS: &[&str] = &["claude", "codex", "kimi", "opencode"];
+/// D21 固定工具。Antigravity 只允许官方 agy 的独立交互新建入口，不能落入通用终端注入。
+pub const CREATE_TOOLS: &[&str] = &["claude", "codex", "kimi", "opencode", "antigravity"];
 
 /// PATH 安装探测（C6 工具门第三道）：Windows 用 `where <tool>`（spec §2 口径
 /// 「安装探测 = PATH 解析（`where <tool>`）」——cmd 按 PATHEXT 解析，npm 全局垫片
@@ -490,11 +488,15 @@ pub const CREATE_TOOLS: &[&str] = &["claude", "codex", "kimi", "opencode"];
 /// （`resume::windows_terminal_path` 先例：首调一次探测，四家一并缓存）。白名单外
 /// 工具防御性 false。
 pub fn tool_installed(tool: &str) -> bool {
+    if tool == "antigravity" {
+        return crate::services::antigravity_quota::installed_path().is_ok();
+    }
     static CACHE: std::sync::OnceLock<std::collections::HashMap<&'static str, bool>> =
         std::sync::OnceLock::new();
     let map = CACHE.get_or_init(|| {
         CREATE_TOOLS
             .iter()
+            .filter(|&&t| t != "antigravity")
             .map(|&t| (t, probe_cli_on_path(t)))
             .collect()
     });

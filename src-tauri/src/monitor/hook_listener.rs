@@ -87,6 +87,8 @@
 //! rename 原子完成，文件名 sid 白名单防注入，并发 helper（不同 pid）互不踩。
 
 use serde_json::json;
+#[path = "hook_listener/view.rs"]
+pub mod view;
 
 /// AskUserQuestion 工具名（T8 问答通道唯一识别名，claude 官方工具名原文）。
 /// 写侧（本模块问答分支）与读取侧（adapter 状态链 / 端点通道 B）共用同一常量，
@@ -119,8 +121,9 @@ fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-/// stdin 解析产物（薄管道三字段 + T8 问答通道两可选字段 + T1 通知语义一可选字段）
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// stdin 解析产物（薄管道三字段 + T8 问答通道两可选字段 + T1 通知语义一可选字段
+/// + Antigravity P2 元数据可选字段）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedHook {
     /// 会话 id（事件文件名键；白名单已校验）
     pub session_id: String,
@@ -144,6 +147,18 @@ pub struct ParsedHook {
     /// 只作诊断留痕，判据锚点是 `tool_name`（见 adapter::is_question_entry_event）。
     /// **空串照携带**（payload 带该键即为观测事实），读取侧与缺席同义
     pub notification_message: Option<String>,
+    /// Antigravity P2 可选元数据（缺席不落键，非 Antigravity 事件正文零变化；
+    /// 严禁记录提示词、工具参数或结果正文）。
+    pub conversation_id: Option<String>,
+    pub root_conversation_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub termination_reason: Option<String>,
+    pub fully_idle: Option<bool>,
+    pub continuation_active: Option<bool>,
+    pub invocation_num: Option<u64>,
+    pub tool_call_id: Option<String>,
+    pub step_idx: Option<u64>,
+    pub execution_num: Option<u64>,
 }
 
 /// session_id 白名单（HOOK_SCRIPT `^[A-Za-z0-9-]+$` 同源移植 + 128 字符防御上限，
@@ -168,8 +183,19 @@ pub fn session_id_allowed(s: &str) -> bool {
 /// bin 层 read_to_string 就已失败，到不了这里
 pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let session_id = value.get("session_id")?.as_str()?.to_string();
-    let event_name = value.get("hook_event_name")?.as_str()?.to_string();
+    let session_id = value
+        .get("session_id")
+        .or_else(|| value.get("conversationId"))
+        .or_else(|| value.get("rootConversationId"))?
+        .as_str()?
+        .to_string();
+    let event_name = value
+        .get("hook_event_name")
+        .or_else(|| value.get("hookEventName"))
+        .or_else(|| value.get("event"))
+        .or_else(|| value.get("eventName"))?
+        .as_str()?
+        .to_string();
     if !session_id_allowed(&session_id) || event_name.is_empty() {
         return None;
     }
@@ -183,13 +209,20 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     let tool_name = value
         .get("tool_name")
         .and_then(|t| t.as_str())
+        .or_else(|| {
+            value
+                .get("toolCall")
+                .and_then(|tc| tc.get("name"))
+                .and_then(|n| n.as_str())
+        })
         .unwrap_or("")
         .to_string();
     // T8 问答通道（通道 A 写侧）载荷捕获：AUQ 的 tool_input 在 **PreToolUse 与
     // PermissionRequest 两个事件上都到达**（T1 实机取证：PermissionRequest 携带
     // tool_name + 完整 tool_input，是问题卡的第二个载荷源——见
     // 2026-09-21-claude-notification-message-取证.md）
-    let tool_input = if matches!(event_name.as_str(), "PreToolUse" | "PermissionRequest")
+    let tool_input = if value.get("conversationId").is_none()
+        && matches!(event_name.as_str(), "PreToolUse" | "PermissionRequest")
         && tool_name == ASK_USER_QUESTION_TOOL
     {
         value.get("tool_input").and_then(|ti| {
@@ -210,7 +243,7 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     // 待答」发出的 message **逐字相同**（均为 `Claude needs your permission`），
     // 单凭该文本无法判别两者——故本字段在消费侧只作次级判据 + 诊断留痕，主判据是
     // PermissionRequest 的 tool_name（见 adapter::apply_hook_event_to_session）
-    let notification_message = if event_name == "Notification" {
+    let notification_message = if event_name == "Notification" && value.get("conversationId").is_none() {
         value
             .get("message")
             .and_then(|m| m.as_str())
@@ -218,6 +251,43 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
     } else {
         None
     };
+    // Antigravity P2 元数据抽取（仅标量/标识/路径，绝不记录提示词、参数或结果正文）
+    let conversation_id = value
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let root_conversation_id = value
+        .get("rootConversationId")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let transcript_path = value
+        .get("transcriptPath")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    // 只记录错误类别。原错误可能包含提示词、路径或上游响应。
+    let termination_reason = if event_name == "Stop"
+        && conversation_id.is_some()
+        && value.get("error").is_some_and(|v| {
+            !v.is_null() && v.as_bool() != Some(false) && v.as_str() != Some("")
+        })
+    {
+        Some("ERROR".into())
+    } else {
+        value
+            .get("terminationReason")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+    };
+    let fully_idle = value.get("fullyIdle").and_then(|v| v.as_bool());
+    let continuation_active = value.get("continuationActive").and_then(|v| v.as_bool());
+    let invocation_num = value.get("invocationNum").and_then(|v| v.as_u64());
+    let tool_call_id = value
+        .get("toolCall")
+        .and_then(|tc| tc.get("id"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let step_idx = value.get("stepIdx").and_then(|v| v.as_u64());
+    let execution_num = value.get("executionNum").and_then(|v| v.as_u64());
     Some(ParsedHook {
         session_id,
         event_name,
@@ -225,6 +295,16 @@ pub fn parse_hook_stdin(raw: &str) -> Option<ParsedHook> {
         tool_name,
         tool_input,
         notification_message,
+        conversation_id,
+        root_conversation_id,
+        transcript_path,
+        termination_reason,
+        fully_idle,
+        continuation_active,
+        invocation_num,
+        tool_call_id,
+        step_idx,
+        execution_num,
     })
 }
 
@@ -286,6 +366,44 @@ pub fn event_body(parsed: &ParsedHook, ts: i64) -> String {
     if let Some(msg) = &parsed.notification_message {
         obj.insert("message".into(), json!(msg));
     }
+    if let Some(v) = &parsed.conversation_id {
+        obj.insert("conversationId".into(), json!(v));
+    }
+    if let Some(v) = &parsed.root_conversation_id {
+        obj.insert("rootConversationId".into(), json!(v));
+    }
+    if let Some(v) = &parsed.transcript_path {
+        obj.insert("transcriptPath".into(), json!(v));
+        // D21 仅由新起的 CLI 进程继承。只观察一次性关联标识，不从输入正文推测归属。
+        if antigravity_form(v) == Some("cli") {
+            if let Ok(marker) = std::env::var("TUVIS_AGY_LAUNCH_ID") {
+                if marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    obj.insert("tuvisLaunchId".into(), json!(marker));
+                }
+            }
+        }
+    }
+    if let Some(v) = &parsed.termination_reason {
+        obj.insert("terminationReason".into(), json!(v));
+    }
+    if let Some(v) = parsed.fully_idle {
+        obj.insert("fullyIdle".into(), json!(v));
+    }
+    if let Some(v) = parsed.continuation_active {
+        obj.insert("continuationActive".into(), json!(v));
+    }
+    if let Some(v) = parsed.invocation_num {
+        obj.insert("invocationNum".into(), json!(v));
+    }
+    if let Some(v) = &parsed.tool_call_id {
+        obj.insert("toolCallId".into(), json!(v));
+    }
+    if let Some(v) = parsed.step_idx {
+        obj.insert("stepIdx".into(), json!(v));
+    }
+    if let Some(v) = parsed.execution_num {
+        obj.insert("executionNum".into(), json!(v));
+    }
     serde_json::Value::Object(obj).to_string()
 }
 
@@ -345,6 +463,19 @@ fn with_carried_question_fields(
     out
 }
 
+/// P0 两端可持有同一会话 ID，按实际数据根区分观察文件，不能相互覆盖。
+pub fn antigravity_form(path: &str) -> Option<&'static str> {
+    path.rsplit(['/', '\\']).find_map(|part| {
+        if part.eq_ignore_ascii_case("antigravity-cli") {
+            Some("cli")
+        } else if part.eq_ignore_ascii_case("antigravity") {
+            Some("app")
+        } else {
+            None
+        }
+    })
+}
+
 /// 写事件文件（瞬时 + 原子）：同目录临时文件 + rename 覆盖（Windows 上
 /// std::fs::rename = MoveFileExW(MOVEFILE_REPLACE_EXISTING)，替换语义成立）——
 /// 读取侧永不读到半截。临时名不带 .json 后缀 → 读取侧 strip_suffix(".json")
@@ -360,14 +491,19 @@ pub fn write_event_file(
     // B4 收口：清除族事件额外落独立 spool（不覆盖、消费后删）。这是「保留 Clear」
     // 的载体——主事件文件仍按原语义覆盖写（Mark 兼容不变）。spool 写失败不阻断
     // 主事件文件（红线 1：错误路径静默，且旧路径行为零回归）。
-    if is_clear_family(&parsed.event_name) {
+    let agy = parsed.conversation_id.is_some() || parsed.root_conversation_id.is_some();
+    if !agy && is_clear_family(&parsed.event_name) {
         let _ = write_clear_spool(events_dir, parsed, ts);
     }
-    let effective = with_carried_question_fields(events_dir, parsed, ts);
-    let body = event_body(&effective, ts);
-    // sid+pid 双唯一：同会话并发 helper（不同进程）互不踩临时文件
-    let tmp = events_dir.join(format!("{}.{}.tmp", parsed.session_id, std::process::id()));
-    let dst = events_dir.join(format!("{}.json", parsed.session_id));
+    let (name, body) = if agy {
+        let form = parsed.transcript_path.as_deref().and_then(antigravity_form).unwrap_or("unknown");
+        (format!("ag-{form}-{}", parsed.session_id), event_body(parsed, ts))
+    } else {
+        let effective = with_carried_question_fields(events_dir, parsed, ts);
+        (parsed.session_id.clone(), event_body(&effective, ts))
+    };
+    let tmp = events_dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let dst = events_dir.join(format!("{name}.json"));
     std::fs::write(&tmp, body.as_bytes())?;
     match std::fs::rename(&tmp, &dst) {
         Ok(()) => Ok(()),
@@ -448,6 +584,197 @@ pub fn write_clear_spool(
     std::fs::write(&tmp, body.as_bytes())?;
     match std::fs::rename(&tmp, &dst) {
         Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+// ===== Antigravity CLI statusLine 轻量观察通道（C2 / C3） =====
+
+/// Antigravity CLI `statusLine` 快照文件名前缀（与 `monitor::antigravity::statusline` 同源）。
+pub const STATUSLINE_FILE_PREFIX: &str = "ag-statusline-";
+
+/// 进程内 statusLine 临时文件单调序列（并发 helper 互不踩临时文件）。
+static STATUSLINE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `statusLine` stdin 解析产物（字段名与 `StatusLineFrame` camelCase 序列化 100% 对齐）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedStatusLine {
+    pub conversation_id: String,
+    pub status: Option<String>,
+    pub cycle_mode: Option<String>,
+    pub artifact_count: Option<u64>,
+    pub tool_confirmation_pending: Option<bool>,
+    /// 缺失保持 `None`，绝不补零。
+    pub task_count: Option<u64>,
+    /// 从 `subagents` 数组提取：若存在任一子任务 `status` 为 `running`/`working` 则为 `Some(true)`。
+    pub has_running_subagent: Option<bool>,
+    pub generation_ts: Option<i64>,
+}
+
+/// 解析 `subagents` 数组是否包含活跃子任务（`status` / `agent_state` / `state` 为 `running`/`working`）。
+pub fn parse_subagents_running(value: &serde_json::Value) -> Option<bool> {
+    let arr = value.get("subagents")?.as_array()?;
+    let running = arr.iter().any(|item| {
+        item.get("status")
+            .or_else(|| item.get("agent_state"))
+            .or_else(|| item.get("agentState"))
+            .or_else(|| item.get("state"))
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "running" | "working"))
+    });
+    Some(running)
+}
+
+/// 解析 Antigravity CLI `statusLine` stdin JSON（零日志、零 `crate::` 依赖）。
+///
+/// - 若包含 hook 事件键（`hook_event_name` / `event` / `eventName`）则拒绝，避免抢占 hook 载荷；
+/// - 校验 `conversation_id` 白名单（拒绝空值与路径穿越字符）；
+/// - 优先读取真实字段名 `agent_state`（回退 `agentState` / `status`）；
+/// - 解析 `subagents` 数组状态；缺失 `task_count` 保持 `None`，绝不补零。
+pub fn parse_statusline_stdin(raw: &str) -> Option<ParsedStatusLine> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    // 若是 hook 事件载荷，绝不当作 statusLine 处理
+    if v.get("hook_event_name").is_some()
+        || v.get("hookEventName").is_some()
+        || v.get("event").is_some()
+        || v.get("eventName").is_some()
+    {
+        return None;
+    }
+    let conversation_id = v
+        .get("conversation_id")
+        .or_else(|| v.get("conversationId"))
+        .and_then(|x| x.as_str())?
+        .trim()
+        .to_string();
+    if !session_id_allowed(&conversation_id) {
+        return None;
+    }
+    let status = v
+        .get("agent_state")
+        .or_else(|| v.get("agentState"))
+        .or_else(|| v.get("status"))
+        .and_then(|x| x.as_str())
+        .map(ToOwned::to_owned);
+    let cycle_mode = v
+        .get("cycle_mode")
+        .or_else(|| v.get("cycleMode"))
+        .and_then(|x| x.as_str())
+        .map(ToOwned::to_owned);
+    let artifact_count = v
+        .get("artifact_count")
+        .or_else(|| v.get("artifactCount"))
+        .and_then(|x| x.as_u64());
+    let tool_confirmation_pending = v
+        .get("tool_confirmation_pending")
+        .or_else(|| v.get("toolConfirmationPending"))
+        .and_then(|x| x.as_bool());
+    let task_count = v
+        .get("task_count")
+        .or_else(|| v.get("taskCount"))
+        .and_then(|x| x.as_u64());
+    let has_running_subagent = parse_subagents_running(&v);
+    let generation_ts = v
+        .get("generation_ts")
+        .or_else(|| v.get("generationTs"))
+        .and_then(|x| x.as_i64());
+
+    // 先过滤再判断是否存在有效信号，避免任意正文进入事件文件。
+    let status = status.filter(|v| {
+        matches!(
+            v.as_str(),
+            "idle" | "working" | "running" | "tool_use" | "reviewing" | "error"
+                | "authenticating" | "waiting" | "thinking" | "stopped" | "completed"
+        )
+    });
+    let cycle_mode = cycle_mode.filter(|v| {
+        matches!(
+            v.as_str(),
+            "auto" | "plan" | "normal" | "fast" | "execute" | "planning"
+        )
+    });
+    // 至少包含一个 statusLine 语义字段，避免把无关 JSON 误落盘为状态行帧
+    let has_signal = status.is_some()
+        || cycle_mode.is_some()
+        || artifact_count.is_some()
+        || tool_confirmation_pending.is_some()
+        || task_count.is_some()
+        || has_running_subagent.is_some();
+    if !has_signal {
+        return None;
+    }
+
+    Some(ParsedStatusLine {
+        conversation_id,
+        status,
+        cycle_mode,
+        artifact_count,
+        tool_confirmation_pending,
+        task_count,
+        has_running_subagent,
+        generation_ts,
+    })
+}
+
+/// 构造 `ag-statusline-<id>.json` 正文（与 `StatusLineFrame` camelCase 完全同构）。
+pub fn statusline_body(parsed: &ParsedStatusLine, ts: i64) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("conversationId".into(), json!(parsed.conversation_id));
+    if let Some(v) = &parsed.status {
+        obj.insert("status".into(), json!(v));
+    }
+    if let Some(v) = &parsed.cycle_mode {
+        obj.insert("cycleMode".into(), json!(v));
+    }
+    if let Some(v) = parsed.artifact_count {
+        obj.insert("artifactCount".into(), json!(v));
+    }
+    if let Some(v) = parsed.tool_confirmation_pending {
+        obj.insert("toolConfirmationPending".into(), json!(v));
+    }
+    if let Some(v) = parsed.task_count {
+        obj.insert("taskCount".into(), json!(v));
+    }
+    if let Some(v) = parsed.has_running_subagent {
+        obj.insert("hasRunningSubagent".into(), json!(v));
+    }
+    obj.insert("ts".into(), json!(ts));
+    if let Some(v) = parsed.generation_ts {
+        obj.insert("generationTs".into(), json!(v));
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+/// 原子写盘 `<events_dir>/ag-statusline-<conversation_id>.json`（临时文件 + rename，零日志）。
+pub fn write_statusline_file(
+    events_dir: &std::path::Path,
+    parsed: &ParsedStatusLine,
+    ts: i64,
+) -> std::io::Result<std::path::PathBuf> {
+    if !session_id_allowed(&parsed.conversation_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid conversation_id",
+        ));
+    }
+    std::fs::create_dir_all(events_dir)?;
+    let body = statusline_body(parsed, ts);
+    let seq = STATUSLINE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dst = events_dir.join(format!(
+        "{STATUSLINE_FILE_PREFIX}{}.json",
+        parsed.conversation_id
+    ));
+    let tmp = events_dir.join(format!(
+        "{STATUSLINE_FILE_PREFIX}{}.{pid}.{seq}.tmp",
+        parsed.conversation_id
+    ));
+    std::fs::write(&tmp, body.as_bytes())?;
+    match std::fs::rename(&tmp, &dst) {
+        Ok(()) => Ok(dst),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -665,9 +992,7 @@ mod tests {
             session_id: "sid-x".into(),
             event_name: "Stop".into(),
             cwd: "/tmp".into(),
-            tool_name: String::new(),
-            tool_input: None,
-            notification_message: None,
+            ..Default::default()
         };
         let v: serde_json::Value =
             serde_json::from_str(&event_body(&parsed, 1_789_171_200)).unwrap();
@@ -686,9 +1011,7 @@ mod tests {
             session_id: "01a08083-5ca0".into(),
             event_name: "Stop".into(),
             cwd: "/w".into(),
-            tool_name: String::new(),
-            tool_input: None,
-            notification_message: None,
+            ..Default::default()
         };
         write_event_file(&dir, &parsed, 1_789_171_200).unwrap();
         let dst = dir.join("01a08083-5ca0.json");
@@ -747,10 +1070,7 @@ mod tests {
         let parsed = ParsedHook {
             session_id: "sid".into(),
             event_name: "Stop".into(),
-            cwd: String::new(),
-            tool_name: String::new(),
-            tool_input: None,
-            notification_message: None,
+            ..Default::default()
         };
         assert!(write_event_file(&blocker.join("events"), &parsed, 0).is_err());
     }
@@ -859,9 +1179,7 @@ mod tests {
             session_id: "sid-x".into(),
             event_name: "Stop".into(),
             cwd: "/tmp".into(),
-            tool_name: String::new(),
-            tool_input: None,
-            notification_message: None,
+            ..Default::default()
         };
         let body = event_body(&parsed, 1_789_171_200);
         assert_eq!(
@@ -878,10 +1196,9 @@ mod tests {
         let auq = ParsedHook {
             session_id: "sid-q".into(),
             event_name: "PreToolUse".into(),
-            cwd: String::new(),
             tool_name: ASK_USER_QUESTION_TOOL.into(),
             tool_input: Some(r#"{"questions":[]}"#.into()),
-            notification_message: None,
+            ..Default::default()
         };
         let v: serde_json::Value = serde_json::from_str(&event_body(&auq, 1)).unwrap();
         assert_eq!(v["tool_name"], "AskUserQuestion");
@@ -893,10 +1210,8 @@ mod tests {
         let codex_like = ParsedHook {
             session_id: "sid-c".into(),
             event_name: "PermissionRequest".into(),
-            cwd: String::new(),
             tool_name: "shell".into(),
-            tool_input: None,
-            notification_message: None,
+            ..Default::default()
         };
         let v: serde_json::Value = serde_json::from_str(&event_body(&codex_like, 1)).unwrap();
         assert_eq!(v["tool_name"], "shell");
@@ -1357,5 +1672,81 @@ mod tests {
             5,
             "同 ts 连写 5 次 = 5 个独立 spool，互不覆盖"
         );
+    }
+
+    #[test]
+    fn agy_p2_stop_error_is_a_category_and_false_is_not_an_error() {
+        for (error, expected) in [
+            (serde_json::json!(false), "NO_TOOL_CALL"),
+            (serde_json::json!(null), "NO_TOOL_CALL"),
+            (serde_json::json!({"message":"PRIVATE"}), "ERROR"),
+        ] {
+            let input = serde_json::json!({
+                "conversationId": "conv-a",
+                "hookEventName":"Stop",
+                "terminationReason":"NO_TOOL_CALL",
+                "error":error
+            });
+            let parsed = parse_hook_stdin(&input.to_string()).unwrap();
+            assert_eq!(parsed.termination_reason.as_deref(), Some(expected));
+            assert!(!event_body(&parsed, 123).contains("PRIVATE"));
+        }
+    }
+
+    /// P2 任务 2：Antigravity payload 抽取元数据，严禁落盘提示词/参数/结果正文。
+    #[test]
+    fn agy_p2_hooks_listener_metadata_extraction() {
+        let raw = r#"{
+            "conversationId": "conv_root_123",
+            "rootConversationId": "root_001",
+            "transcriptPath": "/tmp/.gemini/antigravity/transcript.jsonl",
+            "hookEventName": "PostToolUse",
+            "terminationReason": "completed",
+            "fullyIdle": false,
+            "continuationActive": true,
+            "invocationNum": 3,
+            "toolCall": {
+                "id": "call_abc",
+                "name": "read_file",
+                "args": {"secret_arg": "DO_NOT_RECORD"}
+            },
+            "stepIdx": 7,
+            "executionNum": 2,
+            "prompt": "SECRET_PROMPT",
+            "result": "SECRET_RESULT"
+        }"#;
+        let parsed = parse_hook_stdin(raw).expect("Antigravity payload 必须解析成功");
+        assert_eq!(parsed.session_id, "conv_root_123");
+        assert_eq!(parsed.event_name, "PostToolUse");
+        assert_eq!(parsed.conversation_id.as_deref(), Some("conv_root_123"));
+        assert_eq!(parsed.root_conversation_id.as_deref(), Some("root_001"));
+        assert_eq!(
+            parsed.transcript_path.as_deref(),
+            Some("/tmp/.gemini/antigravity/transcript.jsonl")
+        );
+        assert_eq!(parsed.termination_reason.as_deref(), Some("completed"));
+        assert_eq!(parsed.fully_idle, Some(false));
+        assert_eq!(parsed.continuation_active, Some(true));
+        assert_eq!(parsed.invocation_num, Some(3));
+        assert_eq!(parsed.tool_call_id.as_deref(), Some("call_abc"));
+        assert_eq!(parsed.step_idx, Some(7));
+        assert_eq!(parsed.execution_num, Some(2));
+        assert_eq!(parsed.tool_name, "read_file");
+
+        let body = event_body(&parsed, 1_700_000_000);
+        assert!(!body.contains("SECRET_PROMPT"), "禁止记录提示词正文");
+        assert!(!body.contains("DO_NOT_RECORD"), "禁止记录工具参数正文");
+        assert!(!body.contains("SECRET_RESULT"), "禁止记录结果正文");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["conversationId"], "conv_root_123");
+        assert_eq!(v["rootConversationId"], "root_001");
+        assert_eq!(v["transcriptPath"], "/tmp/.gemini/antigravity/transcript.jsonl");
+        assert_eq!(v["terminationReason"], "completed");
+        assert_eq!(v["fullyIdle"], false);
+        assert_eq!(v["continuationActive"], true);
+        assert_eq!(v["invocationNum"], 3);
+        assert_eq!(v["toolCallId"], "call_abc");
+        assert_eq!(v["stepIdx"], 7);
+        assert_eq!(v["executionNum"], 2);
     }
 }

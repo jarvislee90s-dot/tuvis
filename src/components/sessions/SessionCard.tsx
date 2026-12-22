@@ -1,3 +1,4 @@
+import { antigravityStatusKey } from "@/lib/antigravityStatus";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -150,6 +151,9 @@ export function SessionCard({
     }
   };
 
+  const isUncertain = session.statusUncertain === true;
+  const reasonKey = antigravityStatusKey(session);
+
   return (
     <>
       <Card
@@ -158,7 +162,7 @@ export function SessionCard({
           // ——三行（标题/会话名/正文）之间的空行就是它垫出来的；改为 gap-2 统一 8px，
           // 行内 mb 全部移除，避免 margin 叠在 gap 上
           "group hover:bg-accent/50 @container relative flex cursor-pointer flex-col gap-2 border p-3 transition-colors",
-          session.status === "waiting" && "border-red-500/40",
+          !isUncertain && session.status === "waiting" && "border-red-500/40",
           !session.jumpSupported && "cursor-default opacity-80"
         )}
         onClick={handleClick}
@@ -206,11 +210,33 @@ export function SessionCard({
               </span>
             )}
           </div>
-          {/* 状态指示区：状态灯与未读合并为单一指示（未读时绿点加光环，不再渲染独立小绿点） */}
+          {/* 状态指示区：状态灯与未读合并为单一指示（未读时绿点加光环，不再渲染独立小绿点）；
+              待核对的运行与空闲都显示灰灯，不根据占位状态推断灯色 */}
           <div className="flex shrink-0 items-center gap-1.5">
-            <div className="relative" title={session.unread ? t("sessions.unread") : undefined}>
-              <StatusLight status={session.status} size="sm" />
-              {session.unread && (
+            <div
+              className="relative"
+              title={
+                isUncertain
+                  ? t("sessions.statusUncertain")
+                  : session.unread
+                    ? t("sessions.unread")
+                    : reasonKey
+                      ? t(reasonKey)
+                      : undefined
+              }
+            >
+              {isUncertain ? (
+                <div className="flex items-center gap-2">
+                  <span
+                    data-testid="status-uncertain-dot"
+                    className="inline-block h-2 w-2 rounded-full bg-slate-400 dark:bg-slate-500"
+                    aria-label={t("sessions.statusUncertain")}
+                  />
+                </div>
+              ) : (
+                <StatusLight status={session.status} size="sm" />
+              )}
+              {session.unread && !isUncertain && (
                 <span
                   className="pointer-events-none absolute -inset-1 rounded-full ring-2 ring-emerald-400/80"
                   aria-label={t("sessions.unread")}
@@ -275,6 +301,14 @@ export function SessionCard({
           >
             <ExternalLink className="h-3 w-3" />
           </button>
+          {reasonKey && (
+            <span
+              className="ml-auto min-w-0 truncate font-medium text-red-700 [.dark_&]:text-red-300"
+              title={t(reasonKey)}
+            >
+              {t(reasonKey)}
+            </span>
+          )}
           {session.jumpSupported && (
             <ChevronRight className="ml-auto h-3 w-3 opacity-0 transition-opacity group-hover:opacity-50" />
           )}

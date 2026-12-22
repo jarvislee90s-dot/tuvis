@@ -508,6 +508,9 @@ fn session_with_pid(id: &str, dir: &Path, pid: u32) -> Session {
 
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         id: id.to_string(),
         agent_type: AgentType::OpenCode,
         project_name: "windows-revoke-fixture-project".to_string(),

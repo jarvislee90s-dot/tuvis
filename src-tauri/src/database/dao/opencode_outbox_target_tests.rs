@@ -66,6 +66,9 @@ fn target_view_reads_only_the_selected_directory() {
 
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         id: "s".into(),
         agent_type: AgentType::OpenCode,
         project_name: String::new(),

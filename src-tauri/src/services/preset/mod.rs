@@ -18,8 +18,14 @@ pub struct ApplyResult {
     pub stashed: Vec<String>,
     /// 本次被停用的 兔维斯 资源 extension_id
     pub disabled: Vec<String>,
+    /// 本次被移除的配置（如预设新建的 MCP 配置退出）
+    pub removed: Vec<String>,
     /// 预设原生技能项从暂存区接回的名（ensure-present 语义）
     pub restored_native: Vec<String>,
+    /// 已提交但清理残留的告警（不表示操作失败）
+    pub cleanup_warnings: Vec<String>,
+    /// 结构化清理告警明细（含资源 ID、操作类型、残余位置、原因与业务提交状态）
+    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 /// 统一的 兔维斯 资源启停分派（DRY，缺口表 #28 / Minor#7）：apply_preset 与
@@ -29,30 +35,62 @@ pub struct ApplyResult {
 /// restore 路径旧闭包的 `_ => Ok(())` 致因 kind 由 extension_id 前缀推导、
 /// 必为 skill/mcp/plugin 三选一而不可达，合并后行为等价。
 fn toggle_ext(ext_id: &str, kind: &str, tool_id: &str, on: bool) -> Result<(), String> {
-    let name = ext_id.strip_prefix(&format!("{}-", kind)).unwrap_or(ext_id);
+    let name = ext_id.strip_prefix(&format!("{kind}-")).unwrap_or(ext_id);
     match kind {
         "skill" => {
-            if on {
-                services::enable_skill_for_tool(name, tool_id)
-            } else {
-                services::disable_skill_for_tool(name, tool_id)
-            }
+            let home = dirs::home_dir().unwrap_or_default();
+            let conn = crate::database::connection::DB
+                .lock()
+                .map_err(|e| format!("DB_LOCK_FAIL: 获取数据库锁失败: {e}"))?;
+            toggle_skill_on(&home, &conn, ext_id, tool_id, on)
         }
+        // 这两个入口会自己查常驻和写分配，调用时不能持有全局 DB 锁。
+        // MCP 名称来自资源 ID，不能把仓库文件名的 .json 后缀带入配置键。
         "mcp" => services::toggle_mcp(name, tool_id, on),
         "plugin" => {
             let plugin_kind = database::list_extensions()
                 .into_iter()
                 .find(|e| e.id == ext_id)
-                .and_then(|e| e.tags.clone())
+                .and_then(|e| e.tags)
                 .unwrap_or_else(|| "file".to_string());
-            crate::services::plugin::toggle_plugin(name, tool_id, on, &plugin_kind)
+            services::toggle_plugin(name, tool_id, on, &plugin_kind)
         }
-        _ => Err(format!("PRESET_KIND_UNKNOWN: 未知类型: {}", kind)),
+        _ => Err(format!("PRESET_KIND_UNKNOWN: 未知类型: {kind}")),
+    }
+}
+
+pub(crate) fn toggle_skill_on(
+    home: &std::path::Path,
+    conn: &rusqlite::Connection,
+    ext_id: &str,
+    tool_id: &str,
+    on: bool,
+) -> Result<(), String> {
+    let extensions = database::list_extensions_on(conn)?;
+    let repo_root = home.join(".tuvis").join("skills");
+    let prefix = format!("{}/", repo_root.to_string_lossy().replace('\\', "/"));
+    let relative = extensions
+        .iter()
+        .find(|e| e.id == ext_id && e.kind == "skill")
+        .and_then(|e| e.source_path.replace('\\', "/").strip_prefix(&prefix).map(str::to_owned));
+    let name = relative.as_deref().unwrap_or_else(|| ext_id.strip_prefix("skill-").unwrap_or(ext_id));
+    if on {
+        services::skill::enable_skill_for_tool_on(home, conn, name, tool_id)
+    } else {
+        services::skill::disable_skill_for_tool_on(home, conn, name, tool_id)
     }
 }
 
 /// 工具私有预设的跨工具应用属硬错误（spec §3.3）
 pub fn apply_preset(preset_id: &str, tool_id: &str) -> Result<ApplyResult, String> {
+    apply_preset_with_revision(preset_id, tool_id, None)
+}
+
+pub fn apply_preset_with_revision(
+    preset_id: &str,
+    tool_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<ApplyResult, String> {
     let preset =
         database::get_preset(preset_id).ok_or_else(|| format!("预设不存在: {}", preset_id))?;
     if preset.scope == "tool" && preset.bound_tool.as_deref() != Some(tool_id) {
@@ -62,6 +100,12 @@ pub fn apply_preset(preset_id: &str, tool_id: &str) -> Result<ApplyResult, Strin
             preset.bound_tool.as_deref().unwrap_or("?"),
             tool_id
         ));
+    }
+    if tool_id == "antigravity" {
+        return crate::services::resource::antigravity::preset::apply_antigravity_preset_with_revision(
+            preset_id,
+            expected_revision,
+        );
     }
     let mut result = ApplyResult::default();
 
@@ -159,6 +203,19 @@ fn ensure_native_present(
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityScopeChange {
+    pub extension_id: String,
+    pub kind: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<String>,
+    pub affected_hosts: String,
+}
+
 /// 应用预览（spec §7.3 差异确认弹窗数据源）：dry-run，不执行、不动现场
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,9 +230,29 @@ pub struct ApplyPreview {
     pub to_stash: Vec<String>,
     /// 常驻豁免（当前生效、不在预设、但受常驻保护）的 extension_id
     pub resident_exempt: Vec<String>,
+    /// Antigravity 预设条目的作用域（extensionId -> shared/cliOnly）；无则缺席
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub antigravity_scopes: std::collections::BTreeMap<String, String>,
+    /// Antigravity 完整作用域变更明细（含新增/迁移/停用的当前与目标作用域及受影响宿主）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antigravity_scope_changes: Vec<AntigravityScopeChange>,
+    /// Antigravity 预览计划修订；确认应用时必须回传，过期零写入
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_revision: Option<String>,
+    /// 本次预设应用是否涉及 MCP 读写（含基底、目标条目及旧预设接管退出）
+    #[serde(default)]
+    pub touches_mcp: bool,
+    /// 当前存在未解除的 MCP 人工恢复锁且本次涉及 MCP 写操作
+    #[serde(default)]
+    pub mcp_manual_recovery_blocked: bool,
 }
 
 pub fn preview_apply(preset_id: &str, tool_id: &str) -> Result<ApplyPreview, String> {
+    if tool_id == "antigravity" {
+        return crate::services::resource::antigravity::preset::preview_antigravity_preset(
+            preset_id,
+        );
+    }
     let preset =
         database::get_preset(preset_id).ok_or_else(|| format!("预设不存在: {}", preset_id))?;
     if preset.scope == "tool" && preset.bound_tool.as_deref() != Some(tool_id) {
@@ -222,9 +299,26 @@ pub struct RestoreResult {
     pub restored_mam: Vec<String>,
     pub restored_native: Vec<String>,
     pub conflicts: Vec<String>,
+    /// 已提交但清理残留的告警（不表示恢复失败）
+    pub cleanup_warnings: Vec<String>,
+    /// 结构化清理告警明细
+    #[serde(default)]
+    pub cleanup_warning_details: Vec<crate::services::resource::antigravity::deploy::CleanupWarning>,
 }
 
 pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
+    restore_tool_with_revision(tool_id, None)
+}
+
+pub fn restore_tool_with_revision(
+    tool_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<RestoreResult, String> {
+    if tool_id == "antigravity" {
+        return crate::services::resource::antigravity::preset::restore_antigravity_with_revision(
+            expected_revision,
+        );
+    }
     let mut out = RestoreResult::default();
     let Some((active_preset, base_items)) = database::get_base_snapshot(tool_id) else {
         return Ok(out); // 无激活预设：幂等空操作
@@ -242,19 +336,26 @@ pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
         .filter(|i| i.origin == "mam")
         .map(|i| (i.extension_id.clone(), i.kind.clone()))
         .collect();
+    let extensions = database::list_extensions();
     let current: Vec<(String, String)> = database::list_assignments(tool_id)
         .into_iter()
         // 只看工具级行：子 Agent 行由下面的重建段处理（与 scan_tool_state 同口径）
         .filter(|a| a.enabled && a.sub_agent_id.is_none())
         .map(|a| {
-            let kind = if a.extension_id.starts_with("skill-") {
-                "skill"
-            } else if a.extension_id.starts_with("mcp-") {
-                "mcp"
-            } else {
-                "plugin"
-            };
-            (a.extension_id, kind.to_string())
+            let kind = extensions
+                .iter()
+                .find(|e| e.id == a.extension_id)
+                .map(|e| e.kind.clone())
+                .unwrap_or_else(|| {
+                    if a.extension_id.starts_with("skill-") {
+                        "skill".to_string()
+                    } else if a.extension_id.starts_with("mcp-") {
+                        "mcp".to_string()
+                    } else {
+                        "plugin".to_string()
+                    }
+                });
+            (a.extension_id, kind)
         })
         .collect();
 
@@ -306,6 +407,15 @@ pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
     //      工具级恢复后对「基底内且仍 enabled」的子 Agent 分配行重建链接——与 W5
     //      rebuild_tool_links 同思路（先工具级后子 Agent）；幂等，链在则替换。
     //      基底外技能的子 Agent 行不重建（其工具级已被本流程停用）
+    let repo_skills_prefix = format!(
+        "{}/",
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".tuvis")
+            .join("skills")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
     for a in database::list_assignments(tool_id) {
         if !a.enabled || a.sub_agent_id.is_none() {
             continue;
@@ -313,9 +423,24 @@ pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
         if !target.iter().any(|(tid, _)| tid == &a.extension_id) {
             continue;
         }
-        if let Some(name) = a.extension_id.strip_prefix("skill-") {
+        let skill_name_opt = extensions
+            .iter()
+            .find(|e| e.id == a.extension_id && e.kind == "skill")
+            .map(|e| {
+                let sp_norm = e.source_path.replace('\\', "/");
+                sp_norm
+                    .strip_prefix(&repo_skills_prefix)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        e.id.strip_prefix("skill-")
+                            .unwrap_or(&e.id)
+                            .to_string()
+                    })
+            })
+            .or_else(|| a.extension_id.strip_prefix("skill-").map(|s| s.to_string()));
+        if let Some(name) = skill_name_opt {
             let sub = a.sub_agent_id.clone().unwrap_or_default();
-            if let Err(e) = services::assign_skill_to_subagent(name, tool_id, &sub) {
+            if let Err(e) = services::assign_skill_to_subagent(&name, tool_id, &sub) {
                 out.conflicts.push(format!(
                     "{}#{}: 子 Agent 链接重建失败 {}",
                     a.extension_id, sub, e
@@ -335,6 +460,11 @@ pub fn restore_tool(tool_id: &str) -> Result<RestoreResult, String> {
 
 /// 兼容委托（M2 移除）：旧命令入口校验激活中再走 restore_tool
 pub fn deactivate_preset(preset_id: &str, tool_id: &str) -> Result<(), String> {
+    if tool_id == "antigravity" {
+        return Err(
+            "ANTIGRAVITY_PREVIEW_REQUIRED: old deactivate preset path cannot restore antigravity without preview confirmation".into(),
+        );
+    }
     match database::get_base_snapshot(tool_id) {
         Some((Some(active), _)) if active != preset_id => {
             return Err(format!(

@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension};
 /// M4：撞锁（`DatabaseBusy`）不再内部 panic——让调用方的有界重试内核决定恢复或诚实失败。
 /// 全部语句 `IF NOT EXISTS` 幂等，整批重试安全。
 pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
+    super::dao::antigravity_control::init_control(conn)?;
+    super::dao::antigravity_control::init_outbox(conn)?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS session_status_cache (
@@ -17,6 +19,118 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        -- Antigravity P1：受管整包部署记录、恢复日志、预设作用域（幂等建表，旧库由 migrate 重放补齐）
+        CREATE TABLE IF NOT EXISTS antigravity_deployments (
+            extension_id    TEXT PRIMARY KEY,
+            scope           TEXT NOT NULL CHECK(scope IN ('shared','cliOnly')),
+            target_key      TEXT NOT NULL UNIQUE,
+            source_digest   TEXT NOT NULL,
+            deployed_digest TEXT NOT NULL,
+            revision        INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS antigravity_operations (
+            op_id           TEXT PRIMARY KEY,
+            extension_id    TEXT NOT NULL UNIQUE,
+            phase           TEXT NOT NULL,
+            recovery_json   TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS antigravity_preset_scopes (
+            preset_id       TEXT NOT NULL,
+            extension_id    TEXT NOT NULL,
+            scope           TEXT NOT NULL CHECK(scope IN ('shared','cliOnly')),
+            PRIMARY KEY (preset_id, extension_id)
+        );
+        -- R2：工具禁用前的独立部署快照；重新启用按原作用域恢复
+        CREATE TABLE IF NOT EXISTS antigravity_disabled_deployments (
+            extension_id            TEXT PRIMARY KEY,
+            scope                   TEXT NOT NULL CHECK(scope IN ('shared','cliOnly')),
+            target_key              TEXT NOT NULL,
+            source_digest           TEXT NOT NULL,
+            deployed_digest         TEXT NOT NULL,
+            revision                INTEGER NOT NULL,
+            assignment_enabled      INTEGER NOT NULL DEFAULT 1,
+            assignment_link_status  TEXT NOT NULL DEFAULT 'managed',
+            backup_path             TEXT,
+            target_missing_before   INTEGER NOT NULL DEFAULT 0
+        );
+        -- R2：预设基底完整部署信息（含原作用域、摘要与恢复依据）
+        CREATE TABLE IF NOT EXISTS antigravity_base_deployments (
+            extension_id    TEXT PRIMARY KEY,
+            scope           TEXT NOT NULL CHECK(scope IN ('shared','cliOnly')),
+            target_key      TEXT NOT NULL,
+            source_digest   TEXT NOT NULL,
+            deployed_digest TEXT NOT NULL,
+            revision        INTEGER NOT NULL,
+            backup_path     TEXT
+        );
+        -- R2：预设应用持久化进度（每步先记后做，失败逆序恢复）
+        CREATE TABLE IF NOT EXISTS antigravity_preset_progress (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            preset_id     TEXT NOT NULL,
+            tool_id       TEXT NOT NULL,
+            step_order    INTEGER NOT NULL,
+            action        TEXT NOT NULL,
+            extension_id  TEXT NOT NULL,
+            phase         TEXT NOT NULL,
+            detail_json   TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        -- R2：预设基底 MCP 原文件备份（只存备份路径与摘要，不存原始内容）
+        CREATE TABLE IF NOT EXISTS antigravity_base_mcp (
+            tool_id        TEXT PRIMARY KEY,
+            backup_path    TEXT,
+            original_sha   TEXT NOT NULL,
+            applied_sha    TEXT NOT NULL,
+            original_existed INTEGER NOT NULL
+        );
+        -- R2：当前预设接管且相对基底发生变化的 MCP 项（切换预设时按基底状态退出）
+        CREATE TABLE IF NOT EXISTS antigravity_preset_mcp_ownership (
+            tool_id     TEXT PRIMARY KEY,
+            names_json  TEXT NOT NULL
+        );
+        -- R3：用户明确登记的项目对象（只按 ID 解析，不接受前端任意目标路径）
+        -- 部署/迁移放置前的 staging 对象身份：恢复仅认领身份一致的新目标
+        CREATE TABLE IF NOT EXISTS antigravity_operation_identities (
+            extension_id     TEXT PRIMARY KEY,
+            staging_identity TEXT NOT NULL
+        );
+        -- 部署代际：撤销/删除部署记录后递增，避免旧页面 revision 令牌跨部署代际复用
+        CREATE TABLE IF NOT EXISTS antigravity_extension_generations (
+            extension_id TEXT PRIMARY KEY,
+            generation   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS antigravity_projects (
+            id          TEXT PRIMARY KEY,
+            path        TEXT NOT NULL UNIQUE,
+            name        TEXT NOT NULL,
+            selected_at TEXT NOT NULL
+        );
+        -- 工具启停批次：持久化当前未完成的禁用/启用过程，支持中断后续办且不覆盖完整快照
+        CREATE TABLE IF NOT EXISTS antigravity_toggle_jobs (
+            id             INTEGER PRIMARY KEY CHECK (id = 1),
+            target_enabled INTEGER NOT NULL,
+            phase          TEXT NOT NULL,
+            started_at     TEXT NOT NULL,
+            safety_dir     TEXT,
+            safety_conflict INTEGER NOT NULL DEFAULT 0,
+            safety_conflict_ext TEXT,
+            repair_json    TEXT
+        );
+        -- 启用批次动作身份：仅回滚可证明由本批次创建的目标
+        CREATE TABLE IF NOT EXISTS antigravity_enable_actions (
+            extension_id    TEXT PRIMARY KEY,
+            scope           TEXT NOT NULL,
+            target_key      TEXT NOT NULL,
+            deployed_digest TEXT NOT NULL,
+            revision        INTEGER NOT NULL,
+            target_identity TEXT NOT NULL,
+            phase           TEXT NOT NULL
+        );
+        -- 部署提交时持久化的真实目标身份：用于工具启用批次回滚归属证明
+        CREATE TABLE IF NOT EXISTS antigravity_deployment_identities (
+            extension_id    TEXT PRIMARY KEY,
+            target_identity TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS extensions (
             id          TEXT PRIMARY KEY,
@@ -679,6 +793,30 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         -- cache_semantics 记录该行主导语义（诊断用，不参与聚合）。
         -- 计数类（turns/error_*/interrupted/tool_calls/tool_ms）与时长样本（turn_ms 换行分隔、
         -- tool_stats JSON）用于「工作小结区」随区间取数（明细保留期内可得，超出即空态）。
+        -- 调用键跨 App / CLI 唯一，随日账保留。缺失计量项留 NULL，不存账号、正文或路径。
+        CREATE TABLE IF NOT EXISTS usage_antigravity_calls (
+            call_key TEXT PRIMARY KEY,
+            native_key TEXT,
+            replay_key TEXT,
+            source_id TEXT NOT NULL,
+            strength INTEGER NOT NULL DEFAULT 0,
+            session_id TEXT NOT NULL DEFAULT '',
+            hour_key TEXT NOT NULL DEFAULT '',
+            day_key TEXT NOT NULL DEFAULT '',
+            project_key TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
+            provider_kind TEXT NOT NULL DEFAULT 'unknown',
+            tool_stats TEXT NOT NULL DEFAULT '{}',
+            ts_ms INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            thinking_tokens INTEGER,
+            response_tokens INTEGER,
+            total_tokens INTEGER
+        );
         CREATE TABLE IF NOT EXISTS usage_detail (
             source_id       TEXT NOT NULL,
             session_id      TEXT NOT NULL,
@@ -1010,6 +1148,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             PRIMARY KEY (source, host_instance, stable_call_key)
         );
         -- spec「三表与 source/ended_at、sampled_at/series 索引」：保留清理与按 series 取数都走这两列
+        CREATE INDEX IF NOT EXISTS idx_tps_ag_call ON tps_observation(stable_call_key)
+            WHERE source IN ('antigravity-app','antigravity-cli','antigravity-unknown');
         CREATE INDEX IF NOT EXISTS idx_tps_observation_ended
             ON tps_observation(ended_at_ms);
         CREATE INDEX IF NOT EXISTS idx_tps_observation_series
@@ -1284,6 +1424,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             ON codex_question_skip_actions(state) WHERE state IN ('prepared','claimed');
         "#,
     )?;
+
+    super::dao::antigravity_usage::ensure_columns(conn)?;
 
     // OpenCode 专属表：主批不做 DDL。仅当所有同名对象都不存在或已是 table 时
     // 引导创建；任一被非表对象占用则整块跳过，交 migrate 的 OpenCode 专属域

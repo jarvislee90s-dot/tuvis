@@ -153,6 +153,7 @@ Claude Code、Codex CLI、OpenCode、Kimi Code 统一原生优先，按工具/�
 
 | 本次任务 | 必须读取并遵循 | 具体边界 |
 | --- | --- | --- |
+| 新工具整体可行性、跨域或双端探测、任务书、报告合并与设计准入 | [new-tool-integration-probe](.agents/skills/new-tool-integration-probe/SKILL.md) | 由总控选择领域并维护功能证据矩阵。涉及下列专项时仍按实际通道调用，不扩大权限。 |
 | 新增终端型 CLI、已有 CLI 转原生、原生接口升级后重新核对 | [`cli-native-capability-probe`](.agents/skills/cli-native-capability-probe/SKILL.md) | macOS 和 Windows 各自确认启动形态、实例归属、所用契约和正式回执。按工具、平台、启动形态、操作登记实际通道和证据等级。未知候选先只读取证，不先做键序或屏读矩阵。 |
 | 明确评估或复验 Windows 兼容路径、已批准的终端首句，或排查现有 Windows 注入／屏读故障 | [`win-console-inject-probe`](.agents/skills/win-console-inject-probe/SKILL.md) | 仅针对实际采用的 Windows 终端动作取证。验证注入时按族、宿主、事件形态定规格。诊断解析与实机不符时先用只读活体 dump 取证，不手抄档案充当夹具。 |
 

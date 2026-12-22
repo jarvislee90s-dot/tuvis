@@ -550,3 +550,33 @@ describe("Task 3 分组趋势 / 分组费用查询 hooks", () => {
     expect(mockUsageGroupedCosts(LAST7D, "model").groups.length).toBeGreaterThan(0);
   });
 });
+
+it("模型改名及清空后重取分布、趋势和分组费用，不触发采集", async () => {
+  const { wrapper } = createWrapper();
+  const { result } = renderHook(
+    () => ({
+      distribution: useUsageDistributionQuery(LAST7D, "model"),
+      trend: useUsageGroupedTrendQuery(LAST7D, "model"),
+      costs: useUsageGroupedCostsQuery(LAST7D, "model", "7.2"),
+      rename: useUsageModelDisplayNameSet(),
+    }),
+    { wrapper }
+  );
+  const counts = () =>
+    ["usage_distribution", "usage_grouped_trend", "usage_grouped_costs"].map(
+      (command) => invokedCommands().filter((cmd) => cmd === command).length
+    );
+  await waitFor(() => expect(counts()).toEqual([1, 1, 1]));
+  for (const [index, displayName] of ["Family", null].entries()) {
+    await act(async () => {
+      await result.current.rename.mutateAsync({
+        providerRaw: "openai",
+        sourceId: null,
+        modelId: "gpt-5",
+        displayName,
+      });
+    });
+    await waitFor(() => expect(counts()).toEqual(Array(3).fill(index + 2)));
+  }
+  expect(invokedCommands()).not.toContain("usage_collect");
+});

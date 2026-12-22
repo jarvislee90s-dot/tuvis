@@ -37,7 +37,7 @@ import { HEARTBEAT_INTERVAL_MS } from "@/lib/query/queries/scanBus";
 import { currentScanWindowLabel } from "@/lib/query/optimisticSessions";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { EM_DASH, fmtPct, fmtTokens, usageAgentLabel } from "@/lib/usage/format";
+import { EM_DASH, fmtCacheBucket, fmtPct, fmtTokens, usageAgentLabel } from "@/lib/usage/format";
 import {
   MINI_BAR_TOOL_LIMIT,
   MINI_LINE_H,
@@ -124,12 +124,18 @@ export function UsageMiniBarView({
       : status === "error"
         ? t("usage.mini.error")
         : `${t("usage.mini.requestInput")} ${requestInputValue} · ${t("usage.mini.hitRate")} ${
-            tokenShown ? fmtPct(dash.totals.cacheHitRate) : EM_DASH
+            tokenShown && !dash.totals.cacheReadIncomplete
+              ? fmtPct(dash.totals.cacheHitRate)
+              : EM_DASH
           }`;
 
   // 行②：缓存命中 + 产出（四桶口径，与 hero 同源）
   const row2 = `${t("usage.mini.cacheHit")} ${
-    tokenShown ? fmtTokens(dash.totalsBuckets.cacheRead, lang) : EM_DASH
+    tokenShown
+      ? fmtCacheBucket(dash.totalsBuckets.cacheRead, dash.totals.cacheReadIncomplete, (v) =>
+          fmtTokens(v, lang)
+        )
+      : EM_DASH
   } · ${t("usage.mini.output")} ${tokenShown ? fmtTokens(dash.totalsBuckets.output, lang) : EM_DASH}`;
 
   // 行③：分工具汇总**一**行（纯层过滤/排序/折叠 + 行首口径标签；全零 → 空串 → 空态）

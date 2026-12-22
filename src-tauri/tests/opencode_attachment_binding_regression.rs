@@ -562,6 +562,9 @@ fn opencode_session(id: &str, dir: &Path) -> Session {
 
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         id: id.to_string(),
         agent_type: AgentType::OpenCode,
         project_name: "proj".into(),

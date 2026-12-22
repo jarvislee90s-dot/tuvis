@@ -81,38 +81,121 @@ pub fn persist_device_with_fingerprint(
     d: &NewDevice,
     fingerprint_origin: &str,
 ) -> Result<String, String> {
+    persist_device_inner(conn, d, fingerprint_origin, false)
+}
+
+/// 仅配对端点清除手动语言。放到共享主体事务内，不能在附属换代之后再抢写锁。
+pub(super) fn persist_login(
+    conn: &rusqlite::Connection,
+    d: &NewDevice,
+    fingerprint_origin: &str,
+) -> Result<String, String> {
+    persist_device_inner(conn, d, fingerprint_origin, true)
+}
+
+fn persist_device_inner(
+    conn: &rusqlite::Connection,
+    d: &NewDevice,
+    fingerprint_origin: &str,
+    clear_language: bool,
+) -> Result<String, String> {
+    use crate::database::dao::antigravity_control as ledger;
+    use rusqlite::{params, Transaction, TransactionBehavior};
     let fp = fingerprint_for(&d.ua, fingerprint_origin);
-    // 只匹配未吊销行；LIMIT 1 + 按最近活跃排序保 determinism（不变量上每指纹至多一行未吊销）
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT id FROM remote_devices
-             WHERE fingerprint = ?1 AND revoked = 0
-             ORDER BY last_seen_at DESC LIMIT 1",
-            [&fp],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("PAIRING_FINGERPRINT_QUERY_FAIL: persist_device 查指纹失败: {e}"))?;
-    if let Some(id) = existing {
-        // 命中路径：ua/origin_ip 实际与指纹输入同源（防御式重写），last_seen 必刷新；
-        // via 刷新为本次接入通道；name / first_paired_at / revoked 不动
-        conn.execute(
-            "UPDATE remote_devices
-             SET ua = ?2, origin_ip = ?3, last_seen_at = ?4, via = ?5
-             WHERE id = ?1",
-            rusqlite::params![id, d.ua, d.origin_ip, d.paired_at, d.via],
-        )
-        .map_err(|e| format!("PAIRING_FINGERPRINT_UPDATE_FAIL: persist_device 更新失败: {e}"))?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let existing: Option<(String, String, i64)> = tx.query_row(
+        "SELECT id,name,first_paired_at FROM remote_devices WHERE fingerprint=?1 AND revoked=0
+         ORDER BY last_seen_at DESC LIMIT 1", [&fp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(|e| format!("PAIRING_FINGERPRINT_QUERY_FAIL: persist_device 查指纹失败: {e}"))?;
+    let renew = existing.is_some();
+    let (id, name, original) = existing.unwrap_or_else(|| (d.id.clone(), d.name.clone(), d.paired_at));
+    let matches_device = |c: &rusqlite::Connection| -> rusqlite::Result<()> {
+        c.query_row("SELECT 1 FROM remote_devices WHERE id=?1 AND name=?2 AND ua=?3 AND origin_ip=?4
+            AND fingerprint=?5 AND via=?6 AND first_paired_at=?7 AND last_seen_at=?8 AND revoked=0",
+            params![id,name,d.ua,d.origin_ip,fp,d.via,original,d.paired_at], |_| Ok(()))
+    };
+    let changed = if renew {
+        tx.execute("UPDATE remote_devices SET ua=?2, origin_ip=?3, last_seen_at=?4, via=?5
+            WHERE id=?1 AND revoked=0 AND fingerprint=?6",
+            params![id,d.ua,d.origin_ip,d.paired_at,d.via,fp])
+            .map_err(|e| format!("PAIRING_FINGERPRINT_UPDATE_FAIL: persist_device 更新失败: {e}"))?
+    } else {
+        tx.execute("INSERT INTO remote_devices
+            (id,name,ua,origin_ip,fingerprint,via,first_paired_at,last_seen_at,revoked)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?7,0)",
+            params![id,name,d.ua,d.origin_ip,fp,d.via,d.paired_at])
+            .map_err(|e| format!("PAIRING_INSERT_FAIL: persist_device 插入失败: {e}"))?
+    };
+    ledger::checked(changed).map_err(|e|e.to_string())?;
+    if clear_language {
+        crate::remote::language::clear_manual_language(&tx, &id);
+        // 单条 DELETE 失败仍可配对。若 SQLite 已回滚整个事务，后续屏障绝不能自动提交。
+        if tx.is_autocommit() {
+            return Err("pairing transaction rolled back".into());
+        }
+    }
+    if !renew {
+        matches_device(&tx).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
         return Ok(id);
     }
-    conn.execute(
-        "INSERT INTO remote_devices
-             (id, name, ua, origin_ip, fingerprint, via, first_paired_at, last_seen_at, revoked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 0)",
-        rusqlite::params![d.id, d.name, d.ua, d.origin_ip, fp, d.via, d.paired_at],
-    )
-    .map_err(|e| format!("PAIRING_INSERT_FAIL: persist_device 插入失败: {e}"))?;
-    Ok(d.id.clone())
+    // 同指纹重配先持久隔离旧授权。屏障缺失或设备未按预期刷新均回滚本次共享更新。
+    let device = ledger::device_key(&id);
+    let grant = loop {
+        let n = rand::random::<i64>() & i64::MAX;
+        if n != original { break n; }
+    };
+    let hold = |c: &rusqlite::Connection| -> rusqlite::Result<()> {
+        c.query_row("SELECT 1 FROM agy_pair_hold WHERE device=?1 AND transition=?2",
+            params![device,grant], |_| Ok(()))
+    };
+    tx.execute("INSERT OR REPLACE INTO agy_pair_hold(device,transition) VALUES(?1,?2)",
+        params![device,grant]).and_then(ledger::checked).map_err(|e|e.to_string())?;
+    matches_device(&tx).and_then(|_|hold(&tx)).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())?;
+
+    #[cfg(test)]
+    after_commit_probe(conn,"rotate");
+    let exact_grant = |c: &rusqlite::Connection| -> rusqlite::Result<()> {
+        c.query_row("SELECT 1 FROM agy_authorizations WHERE device=?1 AND original=?2 AND grant_id=?3",
+            params![device,original,grant], |_| Ok(()))
+    };
+    let released = |c: &rusqlite::Connection| -> rusqlite::Result<()> {
+        matches_device(c)?;
+        exact_grant(c)?;
+        if !ledger::granted(c,&id,grant)? { return Err(rusqlite::Error::InvalidQuery); }
+        Ok(())
+    };
+    let rotate = ledger::without_wait(conn, || {
+        let tx=Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        hold(&tx)?;
+        matches_device(&tx)?;
+        if exact_grant(&tx).is_ok() { return Err(rusqlite::Error::InvalidQuery); }
+        ledger::checked(tx.execute("INSERT OR REPLACE INTO agy_authorizations(device,original,grant_id)
+            VALUES(?1,?2,?3)", params![device,original,grant])?)?;
+        // 直接影响行数不能证明触发器处理后仍有该授权，解除屏障前后均核对。
+        exact_grant(&tx)?;
+        ledger::checked(tx.execute("DELETE FROM agy_pair_hold WHERE device=?1 AND transition=?2",
+            params![device,grant])?)?;
+        released(&tx)?;
+        tx.commit()
+    });
+    if rotate.is_err() {
+        log::warn!("重新配对已登记，Antigravity 授权保持关闭");
+    } else {
+        #[cfg(test)]
+        after_commit_probe(conn,"cleanup");
+        let cleanup = ledger::without_wait(conn, || {
+            let tx=conn.unchecked_transaction()?;
+            released(&tx)?;
+            ledger::retire_tx(&tx,Some(&device))?;
+            released(&tx)?;
+            tx.commit()
+        });
+        if cleanup.is_err(){log::warn!("重新配对已换代，Antigravity 附属清退尚未完成");}
+    }
+    Ok(id)
 }
 
 /// 按设备 id 重命名（M5 A1 DAO；供 Task A4 的 `remote_rename_device` 命令调用）。
@@ -301,12 +384,19 @@ impl DeviceStore {
     }
 
     pub(crate) fn try_with<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> Option<R> {
+        self.try_available(f).ok().flatten()
+    }
+
+    pub(crate) fn try_available<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> Result<Option<R>, ()> {
         let mutex = match self {
             Self::Global => &*crate::database::connection::DB,
             Self::Owned(arc) => &**arc,
         };
-        let guard = mutex.try_lock().ok()?;
-        Some(f(&guard))
+        match mutex.try_lock() {
+            Ok(guard) => Ok(Some(f(&guard))),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
+        }
     }
 
     fn with_core<R>(
@@ -691,4 +781,22 @@ mod tests {
         assert_eq!(device_name(&conn, "d1"), "自报名-d1");
         assert_eq!(device_name(&conn, "no-such"), "unknown");
     }
+}
+
+#[cfg(test)]
+type CommitHooks = std::collections::HashMap<(String,&'static str),Box<dyn FnOnce()+Send>>;
+#[cfg(test)]
+static COMMIT_HOOKS: std::sync::LazyLock<std::sync::Mutex<CommitHooks>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn arm_commit_probe(c:&rusqlite::Connection,stage:&'static str,hook:impl FnOnce()+Send+'static) {
+    let path=c.path().filter(|p|!p.is_empty()).unwrap();
+    assert!(COMMIT_HOOKS.lock().unwrap().insert((path.into(),stage),Box::new(hook)).is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn after_commit_probe(c:&rusqlite::Connection,stage:&'static str) {
+    let Some(path)=c.path().filter(|p|!p.is_empty()) else {return};
+    let hook=COMMIT_HOOKS.lock().unwrap().remove(&(path.into(),stage));
+    if let Some(hook)=hook {assert!(c.is_autocommit());hook();}
 }

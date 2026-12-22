@@ -1231,6 +1231,35 @@ fn redirected_profile_during_locked_wait_never_calls_cli_or_revoker() {
 #[cfg(unix)]
 #[tokio::test]
 async fn initial_receipt_failure_releases_lock_and_never_calls_cli_or_revoker() {
+    // 在独立测试进程中创建锁，避免并发邻例派生子进程时继承锁句柄。
+    const CHILD: &str = "TUVIS_TEST_DSH_INITIAL_RECEIPT_CHILD";
+    const DONE: &str = "DSH_INITIAL_RECEIPT_LOCK_RELEASE_VERIFIED";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        use std::io::{Read, Seek};
+
+        let mut output = tempfile::tempfile().unwrap();
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "initial_receipt_failure_releases_lock_and_never_calls_cli_or_revoker",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(output.try_clone().unwrap()))
+                .spawn()
+                .unwrap(),
+        );
+        child.wait_success();
+        output.rewind().unwrap();
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        assert_eq!(text.matches(DONE).count(), 1, "子测试必须完整执行一次");
+        return;
+    }
+
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fixture(root);
@@ -1259,6 +1288,7 @@ async fn initial_receipt_failure_releases_lock_and_never_calls_cli_or_revoker() 
         .unwrap();
     lock.try_lock_exclusive().expect("失败后应释放物理锁");
     FileExt::unlock(&lock).unwrap();
+    println!("{DONE}");
 }
 
 // 这组测试使用真实文件系统和生产实例装配入口，runner 只记录 CLI 请求。

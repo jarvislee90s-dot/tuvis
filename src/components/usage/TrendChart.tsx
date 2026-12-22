@@ -57,7 +57,10 @@ export function trendPoints(trend: TrendPoint[] | null | undefined): ChartPoint[
       key: typeof p.key === "string" ? p.key : "",
       label: typeof p.label === "string" ? p.label : "",
       value: requestTotal + countOf(p.buckets.output),
-      hitRate: requestTotal > 0 ? rateOf(p.metrics?.cacheHitRate) : null,
+      hitRate:
+        requestTotal > 0 && !p.metrics?.cacheReadIncomplete
+          ? rateOf(p.metrics?.cacheHitRate)
+          : null,
     });
   }
   return out;

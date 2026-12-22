@@ -204,6 +204,8 @@ if (!isTauri) {
   // —— 四页工作区导航队列（Task 7）：与 Rust NavigationQueue 同语义的 in-memory 版 ——
   // request 换新 revision 并替换 pending；ack 仅在 revision 命中 pending 时清队。
   let mockNavRevision = 0;
+  let sharedCli = { mode: "unset", revision: "0", owned: false, supported: true };
+  let antigravityOfficialUrl: string | null = null;
   let mockNavPending: { revision: number; tab: string } | null = null;
 
   // Mock __TAURI_INTERNALS__
@@ -213,7 +215,9 @@ if (!isTauri) {
       currentWebview: { label: "main" },
     },
     invoke: (cmd: string, args?: Record<string, unknown>) => {
-      console.log(`[tauri-mock] invoke("${cmd}", ${JSON.stringify(args)}) — returning mock data`);
+      if (cmd !== "change_antigravity_target") {
+        console.log(`[tauri-mock] invoke("${cmd}", ${JSON.stringify(args)}) — returning mock data`);
+      }
       return mockInvoke(cmd, args);
     },
     convertFileSrc: (path: string) => path,
@@ -233,6 +237,10 @@ if (!isTauri) {
     postMessage: () => {},
   };
 
+  // Antigravity 预设预览修订（mock 与真实后端的修订回传/过期拒绝契约一致）
+  const mockAgApplyPreviewRevision = "mock-ag-apply-preview-1";
+  const mockAgRestorePreviewRevision = "mock-ag-restore-preview-1";
+
   // Mock invoke responses for different commands
   function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
     switch (cmd) {
@@ -244,6 +252,112 @@ if (!isTauri) {
       //（本 mock 已提供），浏览器渲染下注册为 no-op 监听、永不触发，页面不崩溃——
       // 无需额外 mock 模块；真实关闭拦截仅在 Tauri WebView 内生效
       case "list_enabled_tools":
+        return Promise.resolve([]);
+
+      case "read_agy_shared":
+        return Promise.resolve(sharedCli);
+      case "change_agy_shared": {
+        const mode = String(args?.mode);
+        if (
+          args?.expected !== sharedCli.revision ||
+          !["off", "attach", "auto-start", "restore"].includes(mode) ||
+          (mode === "restore" && !sharedCli.owned)
+        )
+          return Promise.reject("stale");
+        sharedCli = {
+          mode: mode === "restore" ? "unset" : mode,
+          revision: String(Number(sharedCli.revision) + 1),
+          owned: mode !== "restore",
+          supported: true,
+        };
+        return Promise.resolve(sharedCli);
+      }
+      case "list_agy_cli_windows":
+        return Promise.resolve([
+          { sessionId: "agy:cli:1797000000:4321:example", pid: 4321, project: "Example" },
+        ]);
+      case "check_agy_cli_connection":
+        return Promise.resolve("unverified");
+      case "change_agy_cli_target":
+        return Promise.reject("unverified");
+      case "list_antigravity_instances":
+        return Promise.resolve([
+          { pid: 1234, generation: 1797000000, live: true, officialUrl: antigravityOfficialUrl },
+        ]);
+      case "change_antigravity_target": {
+        if (args?.url === null) {
+          antigravityOfficialUrl = null;
+          return Promise.resolve();
+        }
+        const target = String(args?.url).match(
+          /^(https:\/\/antigravity\.google\.com\/r\/[A-Za-z0-9_-]{1,128})(?:\?[^#\\]*)?$/
+        );
+        if (!target) return Promise.reject("invalid");
+        antigravityOfficialUrl = target[1];
+        return Promise.resolve();
+      }
+      case "refresh_antigravity_quota":
+        return Promise.resolve({
+          updatedAt: Date.now(),
+          groups: [
+            {
+              name: "Gemini Models",
+              models: ["Gemini 4 Neon", "Gemini 4 Carbon"],
+              buckets: [
+                { window: "weekly", remainingFraction: 0.8317, resetTime: Date.now() + 86400000 },
+                { window: "5h", remainingFraction: 0.9157, resetTime: null },
+              ],
+            },
+          ],
+        });
+      case "list_antigravity_resources":
+        return Promise.resolve({
+          sources: [],
+          appInstalled: false,
+          cliInstalled: false,
+          skillWrite: true,
+          mcpWrite: true,
+        });
+      case "list_antigravity_projects":
+        return Promise.resolve([]);
+      case "select_antigravity_project":
+        return Promise.resolve(null);
+      case "list_antigravity_mcp":
+        return Promise.resolve({
+          servers: {},
+          revision: { pathKind: "global", sha256: "", exists: false },
+          lockedByPreset: false,
+          manualRecoveries: [],
+        });
+      case "list_antigravity_mcp_manual_recoveries":
+        return Promise.resolve([]);
+      case "confirm_antigravity_mcp_manual_recovery":
+        return Promise.resolve({
+          servers: {},
+          revision: { pathKind: "global", sha256: "", exists: false },
+          lockedByPreset: false,
+          manualRecoveries: [],
+        });
+      case "migrate_legacy_antigravity_mcp_recoveries":
+        return Promise.resolve([]);
+      case "list_antigravity_cleanup_warnings":
+        return Promise.resolve([]);
+      case "dismiss_antigravity_cleanup_warnings":
+        return Promise.resolve(null);
+      case "preview_antigravity_restore":
+        return Promise.resolve({
+          items: [],
+          conflicts: [],
+          mcpAction: null,
+          previewRevision: mockAgRestorePreviewRevision,
+        });
+      case "change_antigravity_skill":
+        return Promise.resolve({ synced: [], issues: [] });
+      case "change_antigravity_mcp":
+        return Promise.resolve({ pathKind: "global", sha256: "mock", exists: true });
+      case "list_antigravity_preset_scopes":
+        return Promise.resolve({ scopes: {} });
+      case "check_antigravity_deployments":
         return Promise.resolve([]);
       case "get_all_sessions":
         return Promise.resolve({
@@ -629,7 +743,11 @@ if (!isTauri) {
           localStorage.getItem("mam-mock-fm") === "empty" ? [] : [mockFmSuggestion]
         );
       case "install_skill":
-        return Promise.resolve({ success: true, suggestion: fmSuggestionOrDefault() });
+        return Promise.resolve({
+          success: true,
+          suggestion: fmSuggestionOrDefault(),
+          antigravitySync: { synced: [], issues: [] },
+        });
       case "import_native_resources":
         return Promise.resolve({
           imported: 1,
@@ -637,6 +755,7 @@ if (!isTauri) {
           skippedDup: 0,
           sourceCounts: [],
           suggestion: fmSuggestionOrDefault(),
+          antigravitySync: { synced: [], issues: [] },
         });
 
       // —— 一致性体检读命令（T15，与 tests/msw/tauriMocks.ts 形状一致）——
@@ -659,10 +778,23 @@ if (!isTauri) {
           toDisable: [],
           toStash: [],
           residentExempt: [],
+          previewRevision: mockAgApplyPreviewRevision,
         });
 
       // T6 开关 fixture：写命令须返回与真实命令同形的对象（undefined 会让 r.successCount / rr.restoredMam.length 崩）
-      case "apply_preset":
+      case "apply_preset": {
+        if (args?.toolId === "antigravity") {
+          if (args?.previewRevision === undefined || args?.previewRevision === null) {
+            return Promise.reject(
+              "ANTIGRAVITY_PREVIEW_REQUIRED: mock preview revision required before apply"
+            );
+          }
+          if (args.previewRevision !== mockAgApplyPreviewRevision) {
+            return Promise.reject(
+              "ANTIGRAVITY_PREVIEW_STALE: mock preview revision mismatch; refresh preview"
+            );
+          }
+        }
         // PresetApplyResult（serde camelCase）：计数与上方 preview_apply_preset 的 toEnable 对齐
         return Promise.resolve({
           successCount: 2,
@@ -670,10 +802,31 @@ if (!isTauri) {
           conflicts: [],
           stashed: [],
           disabled: [],
+          removed: [],
           restoredNative: [],
+          cleanupWarnings: [],
         });
-      case "restore_preset":
-        return Promise.resolve({ restoredMam: [], restoredNative: [], conflicts: [] });
+      }
+      case "restore_preset": {
+        if (args?.toolId === "antigravity") {
+          if (args?.previewRevision === undefined || args?.previewRevision === null) {
+            return Promise.reject(
+              "ANTIGRAVITY_PREVIEW_REQUIRED: mock preview revision required before restore"
+            );
+          }
+          if (args.previewRevision !== mockAgRestorePreviewRevision) {
+            return Promise.reject(
+              "ANTIGRAVITY_PREVIEW_STALE: mock restore preview revision stale; refresh preview"
+            );
+          }
+        }
+        return Promise.resolve({
+          restoredMam: [],
+          restoredNative: [],
+          conflicts: [],
+          cleanupWarnings: [],
+        });
+      }
 
       // 预设组写命令（浏览器 mock 一律视为成功；与 tests/msw/tauriMocks.ts 写分组对齐）。
       // deactivate_preset 前端路径已退役（T8），case 移除；子 Agent 变体保留
@@ -1187,7 +1340,8 @@ if (!isTauri) {
       case "usage_cost_trend": {
         const range = (args as { range?: UsageRange } | undefined)?.range ?? { preset: "last7d" };
         const view =
-          (args as { view?: "billingProfile" | "model" | "total" } | undefined)?.view ?? "total";
+          (args as { view?: "billingProfile" | "model" | "tool" | "total" } | undefined)?.view ??
+          "total";
         return mockUsageMode() === "error"
           ? Promise.reject({ code: "usage-db-failed", detail: "mam-mock-usage=error" })
           : Promise.resolve().then(() => mockUsageCostTrend(range, view));

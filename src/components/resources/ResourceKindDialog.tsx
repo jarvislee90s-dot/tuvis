@@ -4,7 +4,14 @@
 // 及三段行渲染语义与迁移前一致；本文件与 ResourceByKindView 同享 SSOT_RESOURCES_KEY 查询缓存。
 // 弹窗内部带 Skill/MCP/插件 类型切换（点段头进来的类型预选，open 变化时以 initialKind 重置）；
 // 行级子弹窗（停用确认 / 添加 MCP / 卸载确认 / 专属绑定编辑）随表迁入，作为 Radix 同层弹窗叠加。
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient, useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -52,6 +59,13 @@ import {
   type PendingDisable,
   type PendingUninstall,
 } from "./ResourceDialogs";
+import { ANTIGRAVITY_CHANGED_EVENT, listAntigravityResources } from "@/lib/api/antigravity";
+import { AntigravityMatrixScopeDialog } from "./AntigravityMatrixScopeDialog";
+import { AntigravityResources } from "./AntigravityResources";
+import type {
+  AntigravityResources as AntigravityResourcesPayload,
+  AntigravitySource,
+} from "@/types/antigravity";
 import type { ResourceBinding, SsotResource } from "@/types/extension";
 import { KIND_META, matchesResourceSearch, type ResourceKind } from "./kindMeta";
 
@@ -88,11 +102,12 @@ const TOOL_COL_CLS = "w-[56px] shrink-0"; // 每工具一列（原 72px 瘦身�
 function SectionTableHeader(props: {
   kind: ResourceKind;
   tools: EnabledTool[];
+  antigravityTool?: EnabledTool;
   sortDir: SortDir;
   onToggleSort: () => void;
   onOpen: (toolId: string) => void;
 }) {
-  const { kind, tools, sortDir, onToggleSort, onOpen } = props;
+  const { kind, tools, antigravityTool, sortDir, onToggleSort, onOpen } = props;
   const { t } = useTranslation();
   const SortIco = sortDir === "asc" ? ArrowUp : sortDir === "desc" ? ArrowDown : ArrowUpDown;
   const isFile = kind === "mcp";
@@ -157,6 +172,16 @@ function SectionTableHeader(props: {
             </div>
           );
         })}
+        {kind === "skill" && antigravityTool && (
+          <div className={`flex flex-col items-center gap-0.5 ${TOOL_COL_CLS}`}>
+            <div className="text-muted-foreground flex h-5 w-full items-center justify-center">
+              <ToolIcon toolId="antigravity" size={12} />
+            </div>
+            <span className="text-muted-foreground w-full truncate text-center text-[9px] leading-3">
+              {antigravityTool.label}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -273,7 +298,50 @@ export function ResourceKindDialog({
   const { t } = useTranslation();
   const qc = useQueryClient();
   // 工具列由后端下发（勾选状态驱动，W5）
-  const { data: tools = [] } = useEnabledToolsQuery();
+  const { data: allEnabledTools = [] } = useEnabledToolsQuery();
+  // 通用行/全选/常驻锁/打开目录仍过滤掉 Antigravity，防止走旧软链路径；
+  // Skill 矩阵末尾通过专用 Antigravity 列与弹窗单独对接其受管复制 IPC。
+  const tools = allEnabledTools.filter((tool) => tool.id !== "antigravity");
+  const antigravityTool = allEnabledTools.find((tool) => tool.id === "antigravity");
+  const [agData, setAgData] = useState<AntigravityResourcesPayload | null>(null);
+  const [agLoading, setAgLoading] = useState(false);
+  const [agDialogSkillName, setAgDialogSkillName] = useState<string | null>(null);
+  const [agMcpDialogOpen, setAgMcpDialogOpen] = useState(false);
+
+  const loadAntigravity = useCallback(async () => {
+    if (!antigravityTool) {
+      setAgData(null);
+      return;
+    }
+    setAgLoading(true);
+    try {
+      const payload = await listAntigravityResources();
+      setAgData(payload);
+    } catch (e) {
+      // 矩阵弹窗内不阻断渲染，详细错误由独立 AntigravityResources 面板展示
+      console.warn("Failed to load Antigravity resources:", e);
+    } finally {
+      setAgLoading(false);
+    }
+  }, [antigravityTool]);
+
+  useEffect(() => {
+    if (!open || !antigravityTool) return;
+    void loadAntigravity();
+    const handler = () => void loadAntigravity();
+    window.addEventListener(ANTIGRAVITY_CHANGED_EVENT, handler);
+    return () => window.removeEventListener(ANTIGRAVITY_CHANGED_EVENT, handler);
+  }, [open, antigravityTool, loadAntigravity]);
+
+  const agRepoSkillByName = useMemo(() => {
+    const map = new Map<string, AntigravitySource>();
+    for (const s of agData?.sources ?? []) {
+      if (s.kind === "skill" && s.origin === "repo") {
+        map.set(s.name, s);
+      }
+    }
+    return map;
+  }, [agData]);
   const { data: resources } = useSsotResourcesQuery();
   const toggleMcp = useToggleMcpMutation();
   const [activeKind, setActiveKind] = useState<ResourceKind>(initialKind);
@@ -728,6 +796,7 @@ export function ResourceKindDialog({
         <SectionTableHeader
           kind={kind}
           tools={tools}
+          antigravityTool={antigravityTool}
           sortDir={sortDirs[kind]}
           onToggleSort={() => toggleSort(kind)}
           onOpen={(toolId) => handleOpenResource(kind, toolId)}
@@ -766,29 +835,34 @@ export function ResourceKindDialog({
                 {/* 全部启用竖排双行按钮（A4）：64px 列内两行 text-[11px]——
                     上行「全部」+ 下行「启用/禁用」（全启用态为「禁用」）；
                     title/aria 保留完整文案；点击语义与原单行按钮一致（handleToggleAll 原样随迁） */}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className={`flex h-9 flex-col items-center justify-center gap-0 px-0 leading-none ${ALL_COL_CLS}`}
-                  title={
-                    res.enabledTools.length === tools.length
-                      ? t("resources.allToolsOff")
-                      : t("resources.allToolsOn")
-                  }
-                  aria-label={
-                    res.enabledTools.length === tools.length
-                      ? t("resources.allToolsOff")
-                      : t("resources.allToolsOn")
-                  }
-                  onClick={() => handleToggleAll(res, res.enabledTools.length !== tools.length)}
-                >
-                  <span className="text-[11px] leading-tight">{t("resources.allPrefix")}</span>
-                  <span className="text-[11px] leading-tight">
-                    {res.enabledTools.length === tools.length
-                      ? t("resources.allOffAction")
-                      : t("resources.allOnAction")}
-                  </span>
-                </Button>
+                {(() => {
+                  const enabledCountInTools = tools.filter((tool) =>
+                    res.enabledTools.includes(tool.id)
+                  ).length;
+                  const allEnabledInTools =
+                    tools.length > 0 && enabledCountInTools === tools.length;
+                  return (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className={`flex h-9 flex-col items-center justify-center gap-0 px-0 leading-none ${ALL_COL_CLS}`}
+                      title={
+                        allEnabledInTools ? t("resources.allToolsOff") : t("resources.allToolsOn")
+                      }
+                      aria-label={
+                        allEnabledInTools ? t("resources.allToolsOff") : t("resources.allToolsOn")
+                      }
+                      onClick={() => handleToggleAll(res, !allEnabledInTools)}
+                    >
+                      <span className="text-[11px] leading-tight">{t("resources.allPrefix")}</span>
+                      <span className="text-[11px] leading-tight">
+                        {allEnabledInTools
+                          ? t("resources.allOffAction")
+                          : t("resources.allOnAction")}
+                      </span>
+                    </Button>
+                  );
+                })()}
                 {tools.map((tool) => {
                   // 能力门：工具不支持该类资源（如 dsh 无 MCP 配置/插件目录）→ 置灰占位
                   if (!kindSupported(tool, kind)) {
@@ -813,6 +887,66 @@ export function ResourceKindDialog({
                     />
                   );
                 })}
+                {kind === "skill" &&
+                  antigravityTool &&
+                  (toolExcludedByBinding(extensionId, "antigravity")
+                    ? gatedToolButton(
+                        antigravityTool,
+                        excludedTitle(extensionId, antigravityTool.label)
+                      )
+                    : (() => {
+                        const agSource = agRepoSkillByName.get(res.name);
+                        const isManaged = !!agSource?.managed && !!agSource?.scope;
+                        const hasIssue = !!(
+                          agSource?.externalModified ||
+                          agSource?.conflict ||
+                          agSource?.deployMissing ||
+                          agSource?.pendingSync
+                        );
+                        const shortLabel = hasIssue
+                          ? "!"
+                          : agSource?.scope === "shared"
+                            ? t("resources.antigravity.matrixCellScopeShared")
+                            : agSource?.scope === "cliOnly"
+                              ? t("resources.antigravity.matrixCellScopeCli")
+                              : "—";
+                        const title = agSource?.scope
+                          ? `${antigravityTool.label}: ${
+                              agSource.scope === "shared"
+                                ? t("resources.antigravity.sharedScope")
+                                : t("resources.antigravity.cliOnlyScope")
+                            }`
+                          : `${antigravityTool.label}: ${t("resources.antigravity.matrixCellUnassigned")}`;
+                        return (
+                          <span
+                            key="antigravity"
+                            className={`flex items-center justify-center gap-0.5 ${TOOL_COL_CLS}`}
+                          >
+                            <Button
+                              data-testid={`ag-matrix-cell-${res.name}`}
+                              variant={isManaged ? "default" : "ghost"}
+                              size="sm"
+                              className={`h-6 w-6 justify-center px-0 ${isManaged ? "" : "text-muted-foreground opacity-50"}`}
+                              title={title}
+                              aria-label={title}
+                              onClick={() => setAgDialogSkillName(res.name)}
+                            >
+                              <ToolIcon toolId="antigravity" size={14} />
+                            </Button>
+                            <span
+                              className={`max-w-[26px] truncate text-[9px] leading-none ${
+                                hasIssue
+                                  ? "font-semibold text-red-600"
+                                  : isManaged
+                                    ? "text-foreground"
+                                    : "text-muted-foreground"
+                              }`}
+                            >
+                              {shortLabel}
+                            </span>
+                          </span>
+                        );
+                      })())}
               </div>
             </div>
           );
@@ -882,7 +1016,28 @@ export function ResourceKindDialog({
           </p>
 
           {/* 大表区：纵向弹窗内滚 + 横向工具列滚动（sticky 表头/首列冻结随迁） */}
-          <div className="min-h-0 flex-1 overflow-auto">{renderKindTable(activeKind)}</div>
+          <div className="min-h-0 flex-1 overflow-auto">
+            {activeKind === "mcp" && antigravityTool && (
+              <div className="mb-2 flex items-center justify-between rounded border px-2.5 py-1.5 text-xs">
+                <div className="flex items-center gap-2">
+                  <ToolIcon toolId="antigravity" size={14} />
+                  <span className="font-medium">
+                    Antigravity · {t("resources.antigravity.manageGlobalMcp")}
+                  </span>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px]"
+                  data-testid="ag-mcp-dialog-trigger"
+                  onClick={() => setAgMcpDialogOpen(true)}
+                >
+                  {t("resources.antigravity.manageGlobalMcp")}
+                </Button>
+              </div>
+            )}
+            {renderKindTable(activeKind)}
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -983,6 +1138,31 @@ export function ResourceKindDialog({
               {t("resources.binding.save")}
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <AntigravityMatrixScopeDialog
+        open={agDialogSkillName !== null}
+        skillDisplayName={agDialogSkillName ? formatSkillName(agDialogSkillName) : ""}
+        source={agDialogSkillName ? (agRepoSkillByName.get(agDialogSkillName) ?? null) : null}
+        canSkillWrite={!!agData?.skillWrite}
+        loading={agLoading}
+        onClose={() => setAgDialogSkillName(null)}
+        onRefresh={loadAntigravity}
+      />
+
+      <Dialog open={agMcpDialogOpen} onOpenChange={setAgMcpDialogOpen}>
+        <DialogContent
+          aria-describedby={undefined}
+          className="max-h-[80vh] max-w-2xl overflow-y-auto"
+          data-testid="antigravity-kind-mcp-dialog"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-sm">
+              Antigravity · {t("resources.antigravity.manageGlobalMcp")}
+            </DialogTitle>
+          </DialogHeader>
+          <AntigravityResources mode="mcp-only" />
         </DialogContent>
       </Dialog>
     </>

@@ -2,6 +2,7 @@
 // 消费方：首屏汇总 / 趋势卡 / 工作小结 / 分布卡 / 浮窗 / 三种导出（Task 3/4/6/7/8/9/11/12/13）。
 // 纪律：零 DOM API、零新增依赖；数字口径逐字取自 spec P8「显示规范与状态」的格式化表；
 // 纯函数测试不进 jsdom 专属 API（计划 §3 第 33/34 条）。
+import i18n from "@/i18n";
 import { AGENT_BADGE } from "@/lib/agentBadge";
 import type { Lang } from "@/lib/usage/lang";
 
@@ -10,6 +11,16 @@ import type { Lang } from "@/lib/usage/lang";
  * ① 的 i18n 值 `settings.usageStatus.notAvailable` 是同一占位（`—`），但不属本计划，故此处另立常量。
  */
 export const EM_DASH = "—";
+
+/** 缺少部分调用时保留已知正数的下界，零值只能在完整上报时确认为零。 */
+export function fmtCacheBucket(
+  value: number,
+  incomplete: boolean | undefined,
+  format: (n: number) => string
+): string {
+  if (!incomplete) return format(value);
+  return value > 0 ? "≥" + format(value) : EM_DASH;
+}
 
 /**
  * 「对象名未知」占位（拿到的是个不认识的标识，如 `toolId` 不在 `AGENT_BADGE` 里）。
@@ -104,12 +115,15 @@ export function fmtDateTime(ts: number): string {
 }
 
 /**
- * 用量面工具显示名的**唯一口径**（计划 §3.13）= `AGENT_BADGE[toolId].label`。
+ * Antigravity 按账本执行端区分，其余用量面工具显示名（计划 §3.13）= `AGENT_BADGE[toolId].label`。
  * **不得**改用 `getAgentLabel`（§3.14）：它按 APP/CLI 分形，对 codex 返回 `"Codex CLI"`，
  * 而用量域 codex 是单一源，必须显示 `"Codex"`。
  * `AGENT_BADGE` 里没有的 `toolId` → `UNKNOWN_TOKEN`（对象名未知，见该常量注释）。
  */
 export function usageAgentLabel(toolId: string): string {
+  if (toolId === "antigravity-app") return "Antigravity APP";
+  if (toolId === "antigravity-cli") return "Antigravity CLI";
+  if (toolId === "antigravity-unknown") return i18n.t("usage.antigravity.unassigned");
   const badge = AGENT_BADGE[toolId];
   return badge ? badge.label : UNKNOWN_TOKEN;
 }

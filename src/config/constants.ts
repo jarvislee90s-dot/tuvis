@@ -19,4 +19,5 @@ export const SUPPORTED_TOOLS = [
   "workbuddy",
   "zcode",
   "dsh",
+  "antigravity",
 ] as const;

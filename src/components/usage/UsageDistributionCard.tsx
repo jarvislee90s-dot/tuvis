@@ -83,7 +83,11 @@ function DistributionRows({
             <Fragment key={row.key}>
               <span
                 data-testid={`usage-dist-${row.key}`}
-                className="min-w-0 truncate"
+                className={
+                  groupBy === "model" && row.displayModelName
+                    ? "min-w-0 leading-snug [overflow-wrap:anywhere]"
+                    : "min-w-0 truncate"
+                }
                 title={name.full ?? undefined}
               >
                 {name.text}

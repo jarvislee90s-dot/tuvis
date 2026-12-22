@@ -65,7 +65,16 @@ export function PresetPreviewDialog({
                       className="bg-accent/50 flex items-center justify-between gap-2 rounded px-2 py-1 text-xs"
                     >
                       <span className="truncate">{item.extensionName}</span>
-                      {ext && <ResourceSourceBadge source={ext.isNative ? "native" : "repo"} />}
+                      <span className="ml-auto flex shrink-0 items-center gap-1">
+                        {preset?.antigravityScopes?.[item.extensionId] && (
+                          <span className="rounded bg-cyan-500/10 px-1 text-[10px] text-cyan-700">
+                            {preset.antigravityScopes[item.extensionId] === "shared"
+                              ? t("resources.antigravity.sharedScope")
+                              : t("resources.antigravity.cliOnlyScope")}
+                          </span>
+                        )}
+                        {ext && <ResourceSourceBadge source={ext.isNative ? "native" : "repo"} />}
+                      </span>
                     </div>
                   );
                 })}

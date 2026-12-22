@@ -69,6 +69,13 @@ const BODY_PROPS = {
 };
 
 describe("distributionV2（纯函数）", () => {
+  it("缓存读缺失与实测零命中率分开", () => {
+    const row = distRow("agy", "antigravity-cli", 100, 20);
+    row.metrics.cacheHitRate = 0;
+    expect(distributionV2Rows([row])[0].hitRate).toBe(0);
+    row.metrics.cacheReadIncomplete = true;
+    expect(distributionV2Rows([row])[0].hitRate).toBeNull();
+  });
   it("1. 过滤正行、按 hero 降序、share 与旧口径一致、Top5 展开独立", () => {
     const zero = distRow("zero", "Zero", 0, 0);
     const sorted = distributionV2Rows([...ROWS, zero]);

@@ -14,7 +14,7 @@ No. Tuvis is a local-first desktop app: all data stays in the local `~/.tuvis/` 
 
 ### Which tools are supported?
 
-Eight: Claude Code, Codex CLI, OpenCode, OpenClaw, Kimi Code, WorkBuddy, ZCode, and dsh. Openness varies per tool — see the capability matrix in [Chapter 1](./01-overview.md).
+Tuvis supports nine tools including Claude Code, Codex, OpenCode, OpenClaw, Kimi Code, WorkBuddy, ZCode, dsh and Antigravity. Openness varies per tool — see the capability matrix in [Chapter 1](./01-overview.md).
 
 ### Why do some tools have fewer features (e.g. no message sending)?
 

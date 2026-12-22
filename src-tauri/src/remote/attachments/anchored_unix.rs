@@ -64,54 +64,15 @@ pub(super) fn verify_git_head(parent: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn append_git_exclude(parent: &File, line: &str) -> io::Result<()> {
-    use std::io::{Read, Write};
-    const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024;
-    static EXCLUDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    let _guard = EXCLUDE_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Git exclude lock poisoned"))?;
-    let mut file = open_relative(
-        parent,
-        &component("exclude")?,
-        libc::O_RDWR
-            | libc::O_APPEND
-            | libc::O_CREAT
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC,
-        0o600,
-    )?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_EXCLUDE_BYTES {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "unverified Git exclude file",
-        ));
-    }
-    let mut existing = String::new();
-    (&file)
-        .take(MAX_EXCLUDE_BYTES + 1)
-        .read_to_string(&mut existing)?;
-    if existing.len() as u64 > MAX_EXCLUDE_BYTES
-        || existing.lines().any(|entry| entry.trim() == line)
-    {
-        return Ok(());
-    }
-    let newline = if existing.is_empty() || existing.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    file.write_all(format!("{newline}{line}\n").as_bytes())
-}
+#[path = "anchored_unix_guard.rs"]
+mod guard;
+pub(super) use guard::{append_git_exclude, open_exclude_append, quarantine};
 
 pub(super) fn create_staged(parent: &File, name: &str) -> io::Result<File> {
     open_relative(
         parent,
         &component(name)?,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         0o600,
     )
 }
@@ -137,6 +98,15 @@ pub(super) fn publish(
             "staged file was replaced",
         ));
     }
+    move_exclusive(staging, &temporary, destination, &name)
+}
+
+fn move_exclusive(
+    staging: &File,
+    temporary: &CStr,
+    destination: &File,
+    name: &CStr,
+) -> io::Result<bool> {
     // SAFETY: both names are single NUL-terminated components relative to live directory fds.
     #[cfg(target_vendor = "apple")]
     let result = unsafe {
@@ -224,5 +194,22 @@ fn open_relative(
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn read_named(parent: &File, name: &str) -> io::Result<File> {
+    let name = component(name)?;
+    // SAFETY: 父目录描述符存活，名称已限制为单组件。
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat 成功产生独占的新描述符。
     Ok(unsafe { File::from_raw_fd(fd) })
 }

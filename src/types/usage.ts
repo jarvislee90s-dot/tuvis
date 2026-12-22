@@ -23,12 +23,16 @@ export interface UsageMetrics {
   requestTotal: number;
   /** 0–1 分数（UI 负责百分号格式化） */
   cacheHitRate: number;
+  /** 聚合含未报告的缓存桶。数值只代表已知部分，不能据此计算命中率。 */
+  cacheReadIncomplete?: boolean;
+  cacheWriteIncomplete?: boolean;
   /** 用户输入(估)；不可得源为 null */
   userEst: number | null;
   requests: number;
 }
 export type UsageSourceKind = "measured" | "inferred" | "unknown";
 export interface UsageRow {
+  modelIdentities?: import("./usageV2").IdentityKey[];
   key: string;
   /**
    * 展示名。**供应商维度且供应商不可得时，这里是 i18n 键** `usage.label.unknownProvider`
@@ -153,9 +157,19 @@ export interface UsageSettings {
 }
 export type UsageSettingsPatch = Partial<UsageSettings>;
 export type UsageSourceId =
-  "claude" | "codex" | "kimi" | "opencode" | "workbuddy" | "zcode" | "dsh";
+  | "claude"
+  | "codex"
+  | "kimi"
+  | "opencode"
+  | "workbuddy"
+  | "zcode"
+  | "dsh"
+  | "antigravity-app"
+  | "antigravity-cli"
+  | "antigravity-unknown";
 export interface UsageSourceStatus {
-  sourceId: UsageSourceId;
+  /** 未归属只参与账本查询，没有独立采集器。 */
+  sourceId: Exclude<UsageSourceId, "antigravity-unknown">;
   ok: boolean;
   parsedFiles: number;
   newRecords: number;

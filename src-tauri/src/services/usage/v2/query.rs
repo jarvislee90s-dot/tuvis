@@ -51,7 +51,7 @@ fn unknown_boundary() -> Attribution {
     }
 }
 
-fn parse_source_id(raw: &str) -> Option<UsageSourceId> {
+pub(crate) fn parse_source_id(raw: &str) -> Option<UsageSourceId> {
     UsageSourceId::ALL
         .into_iter()
         .find(|source| source.db_id() == raw)
@@ -90,7 +90,14 @@ fn local_midnight(date: NaiveDate) -> Option<i64> {
 fn bucket_bounds(bucket_key: &str, granularity: RangeGranularity) -> Option<(i64, i64)> {
     let (start, end) = match granularity {
         RangeGranularity::Hour => {
-            let start = NaiveDateTime::parse_from_str(bucket_key, "%Y-%m-%dT%H").ok()?;
+            // 账本小时键没有分钟，Chrono 的 NaiveDateTime 解析要求至少精确到分钟。
+            let (day, hour) = bucket_key.split_once('T')?;
+            if hour.len() != 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let start = NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(hour.parse().ok()?, 0, 0)?;
             let end = start.checked_add_signed(Duration::hours(1))?;
             (local_single(start)?, local_single(end)?)
         }
@@ -103,11 +110,28 @@ fn bucket_bounds(bucket_key: &str, granularity: RangeGranularity) -> Option<(i64
     (start < end).then_some((start, end))
 }
 
-fn identity_of(row: &LedgerRow, source_id: UsageSourceId) -> IdentityKey {
+pub(crate) fn identity_of(row: &LedgerRow, source_id: UsageSourceId) -> IdentityKey {
     IdentityKey {
         source_id,
         observed_provider: (!row.provider.is_empty()).then(|| row.provider.clone()),
         model_id: row.model.clone(),
+    }
+}
+
+pub(crate) fn attribute_row(
+    row: LedgerRow,
+    identity: IdentityKey,
+    granularity: RangeGranularity,
+    config: &BillingConfig,
+) -> AttributedRow {
+    let attribution = match bucket_bounds(&row.bucket_key, granularity) {
+        Some((start, end)) => resolve_bucket(&identity, start, end, &config.rules),
+        None => unknown_boundary(),
+    };
+    AttributedRow {
+        row,
+        identity,
+        attribution,
     }
 }
 
@@ -126,15 +150,7 @@ pub(crate) fn attribute_rows(
             continue;
         };
         let identity = identity_of(&row, source_id);
-        let attribution = match bucket_bounds(&row.bucket_key, granularity) {
-            Some((start, end)) => resolve_bucket(&identity, start, end, &config.rules),
-            None => unknown_boundary(),
-        };
-        out.push(AttributedRow {
-            row,
-            identity,
-            attribution,
-        });
+        out.push(attribute_row(row, identity, granularity, config));
     }
     Ok(out)
 }
@@ -532,6 +548,8 @@ struct GroupAcc {
     /// 该组是否包含空 provider 行（混合来源时不得伪装成唯一证据）。
     has_empty_provider: bool,
     model_id: Option<String>,
+    display_model_name: Option<String>,
+    model_ids: BTreeSet<String>,
 }
 
 fn fold_attributions(attributions: &[Attribution]) -> (Option<String>, AttributionKind) {
@@ -588,9 +606,10 @@ pub(crate) struct DistributionSlot {
     pub(crate) channel_kind: Option<ChannelKind>,
     pub(crate) display_provider: Option<String>,
     pub(crate) model_id: Option<String>,
+    pub(crate) display_model_name: Option<String>,
 }
 
-/// 渠道维度的标签：显示名或 i18n 键；模型维度的 `label` 只放原始 `modelId`。
+/// 渠道维度的标签：显示名或 i18n 键；模型维度的 `label` 优先使用显式配置名。
 ///
 /// `resolved_channel` 为费用域传入的已解析渠道；`None` 时按身份 + 归因现场解析。
 pub(crate) fn distribution_slot(
@@ -598,6 +617,7 @@ pub(crate) fn distribution_slot(
     attributed: &AttributedRow,
     resolver: &ChannelResolver<'_>,
     resolved_channel: Option<&channel::ResolvedChannel>,
+    names: &super::model_config::RowConfigIndex,
 ) -> DistributionSlot {
     match group_by {
         DistributionGroup::Tool => {
@@ -611,6 +631,7 @@ pub(crate) fn distribution_slot(
                 channel_kind: None,
                 display_provider: None,
                 model_id: None,
+                display_model_name: None,
             }
         }
         DistributionGroup::Project => {
@@ -629,6 +650,7 @@ pub(crate) fn distribution_slot(
                 channel_kind: None,
                 display_provider: None,
                 model_id: None,
+                display_model_name: None,
             }
         }
         DistributionGroup::BillingProfile => {
@@ -658,6 +680,7 @@ pub(crate) fn distribution_slot(
                 display_provider: channel.display_provider.clone(),
                 // 渠道行聚合多个模型，不存在单一 modelId。
                 model_id: None,
+                display_model_name: None,
             }
         }
         DistributionGroup::Model => {
@@ -672,30 +695,37 @@ pub(crate) fn distribution_slot(
             };
             let source = attributed.identity.source_id.db_id();
             let model_id = attributed.identity.model_id.clone();
+            // 独立键空间避免手工名称恰好等于另一未配置模型 ID 时误合并。
+            let display_model_name = names.display_name(&attributed.identity);
+            let (dimension, model) = match display_model_name.as_deref() {
+                Some(name) => ("namedModel", name),
+                None => ("model", model_id.as_str()),
+            };
             let key = match channel.kind {
                 // 未指派按工具拆行；可能混合额外保留原始 provider 作为证据上下文。
-                ChannelKind::Unassigned => join_key(&["model", &channel.key, source, &model_id]),
+                ChannelKind::Unassigned => join_key(&[dimension, &channel.key, source, model]),
                 ChannelKind::Ambiguous => join_key(&[
-                    "model",
+                    dimension,
                     &channel.key,
                     source,
                     &optional_key(attributed.identity.observed_provider.as_deref()),
-                    &model_id,
+                    model,
                 ]),
-                // 显示渠道 + 原始模型：同显示名跨工具合并。
+                // 同渠道按显式名称或原始 ID 跨工具合并。
                 ChannelKind::BillingProfile | ChannelKind::Alias | ChannelKind::Provider => {
-                    join_key(&["model", &channel.key, &model_id])
+                    join_key(&[dimension, &channel.key, model])
                 }
             };
             DistributionSlot {
                 key,
-                label: model_id.clone(),
+                label: model.to_string(),
                 profile: channel.billing_profile_id.clone(),
                 kind: channel_attribution_kind(channel.kind),
                 channel_key: Some(channel.key.clone()),
                 channel_kind: Some(channel.kind),
                 display_provider: channel.display_provider.clone(),
                 model_id: Some(model_id),
+                display_model_name,
             }
         }
     }
@@ -750,6 +780,7 @@ pub fn grouped_trend_with_conn(
         prev_keys,
         group_by,
         &resolver,
+        &super::model_config::RowConfigIndex::load_with_conn(conn)?,
     ))
 }
 
@@ -783,6 +814,7 @@ fn empty_grouped_trend(
 ///   但账本已把它合并成一个桶 ⇒ 只算一次、保留首次顺序，不试图还原两个小时；
 /// * 组 key/标签完全复用 [`distribution_slot`]，与同窗分布行可逐组对拍；
 /// * 空桶保留为 0；组行按窗口 Token 合计降序、key 升序。
+#[allow(clippy::too_many_arguments)]
 fn grouped_trend_of(
     cur: &crate::services::usage::range::TimeBuckets,
     attributed: Vec<AttributedRow>,
@@ -791,6 +823,7 @@ fn grouped_trend_of(
     prev_keys: &[String],
     group_by: DistributionGroup,
     resolver: &ChannelResolver<'_>,
+    names: &super::model_config::RowConfigIndex,
 ) -> UsageGroupedTrend {
     // 桶键去重（首次顺序）；DST 重复本地小时键不重复计账。
     let mut bucket_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -822,6 +855,8 @@ fn grouped_trend_of(
         observed_providers: BTreeSet<String>,
         has_empty_provider: bool,
         model_id: Option<String>,
+        display_model_name: Option<String>,
+        model_ids: BTreeSet<String>,
         attributions: Vec<Attribution>,
         total_tokens: i64,
         values: Vec<i64>,
@@ -848,7 +883,7 @@ fn grouped_trend_of(
             // 装载器已按窗口键过滤；此处早退是纵深防御（不把窗口外行算进任何桶）。
             continue;
         };
-        let slot = distribution_slot(group_by, &attributed_row, resolver, None);
+        let slot = distribution_slot(group_by, &attributed_row, resolver, None, names);
         let source = attributed_row.identity.source_id.db_id().to_string();
         let token_usage = hero_of(
             attributed_row.row.request_total,
@@ -865,10 +900,17 @@ fn grouped_trend_of(
             observed_providers: BTreeSet::new(),
             has_empty_provider: false,
             model_id: slot.model_id,
+            display_model_name: slot.display_model_name,
+            model_ids: BTreeSet::new(),
             attributions: Vec::new(),
             total_tokens: 0,
             values: vec![0; buckets.len()],
         });
+        if group.display_model_name.is_some() {
+            group
+                .model_ids
+                .insert(attributed_row.identity.model_id.clone());
+        }
         match attributed_row.identity.observed_provider.as_deref() {
             Some(observed) if !observed.is_empty() => {
                 group.observed_providers.insert(observed.to_string());
@@ -927,7 +969,9 @@ fn grouped_trend_of(
                 observed_provider,
                 observed_providers,
                 has_empty_provider: group.has_empty_provider,
-                model_id: group.model_id,
+                model_id: group.model_id.filter(|_| group.model_ids.len() <= 1),
+                display_model_name: group.display_model_name,
+                model_ids: group.model_ids.into_iter().collect(),
                 total_tokens: group.total_tokens,
                 values: group.values,
             }
@@ -1006,9 +1050,10 @@ pub fn distribution_with_conn(
         &config,
     )?;
 
+    let names = super::model_config::RowConfigIndex::load_with_conn(conn)?;
     let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
     for attributed_row in attributed {
-        let slot = distribution_slot(group_by, &attributed_row, &resolver, None);
+        let slot = distribution_slot(group_by, &attributed_row, &resolver, None, &names);
         let source = attributed_row.identity.source_id.db_id().to_string();
         let group = groups.entry(slot.key).or_insert_with(|| GroupAcc {
             label: slot.label,
@@ -1023,7 +1068,14 @@ pub fn distribution_with_conn(
             observed_providers: BTreeSet::new(),
             has_empty_provider: false,
             model_id: slot.model_id,
+            display_model_name: slot.display_model_name,
+            model_ids: BTreeSet::new(),
         });
+        if group.display_model_name.is_some() {
+            group
+                .model_ids
+                .insert(attributed_row.identity.model_id.clone());
+        }
         match attributed_row.identity.observed_provider.as_deref() {
             Some(observed) if !observed.is_empty() => {
                 group.observed_providers.insert(observed.to_string());
@@ -1081,7 +1133,9 @@ pub fn distribution_with_conn(
                 observed_provider,
                 observed_providers,
                 has_empty_provider: group.has_empty_provider,
-                model_id: group.model_id,
+                model_id: group.model_id.filter(|_| group.model_ids.len() <= 1),
+                display_model_name: group.display_model_name,
+                model_ids: group.model_ids.into_iter().collect(),
             }
         })
         .collect();
@@ -1966,8 +2020,82 @@ mod tests {
     }
 
     #[test]
+    fn same_display_name_keeps_explicit_channels_for_hour_and_day_buckets() {
+        use crate::services::usage::v2::{model_config, ModelDisplayNameRequest};
+        let conn = mem();
+        assert_eq!(
+            bucket_bounds("2026-10-17T10", RangeGranularity::Hour),
+            Some((local_ms(2026, 10, 17, 10, 0), local_ms(2026, 10, 17, 11, 0)))
+        );
+        for bad in ["2026-10-17T24", "2026-10-17T1", "2026-10-17T10:00"] {
+            assert!(bucket_bounds(bad, RangeGranularity::Hour).is_none());
+        }
+        for model in ["m-low", "m-high"] {
+            add_detail(
+                &conn,
+                "2026-10-17",
+                "2026-10-17T10",
+                "codex",
+                "",
+                "p",
+                model,
+                5,
+            );
+            add_daily(&conn, "2026-10-17", "codex", "", "p", model, 5);
+            model_config::set_display_name_with_conn(
+                &conn,
+                &ModelDisplayNameRequest {
+                    provider_raw: Some("p".into()),
+                    source_id: None,
+                    model_id: model.into(),
+                    display_name: Some("Family".into()),
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
+        put_config(
+            &conn,
+            &config(
+                json!([profile("a", "A", false), profile("b", "B", false)]),
+                json!([
+                    rule("r1", "codex", Some("p"), "m-low", "a", 0, None),
+                    rule("r2", "codex", Some("p"), "m-high", "b", 0, None)
+                ]),
+            ),
+        );
+        for preset in [
+            UsageRangePreset::Today,
+            UsageRangePreset::Last5h,
+            UsageRangePreset::Last7d,
+        ] {
+            let window = range(preset);
+            let dist =
+                distribution_with_conn(&conn, &window, DistributionGroup::Model, now_ms()).unwrap();
+            let trend = grouped_trend_with_conn(&conn, &window, DistributionGroup::Model, now_ms())
+                .unwrap();
+            assert_eq!(dist.rows.len(), 2);
+            assert_eq!(trend.series.len(), 2);
+            for id in ["a", "b"] {
+                let row = dist
+                    .rows
+                    .iter()
+                    .find(|r| r.billing_profile_id.as_deref() == Some(id))
+                    .unwrap();
+                assert_eq!(row.display_model_name.as_deref(), Some("Family"));
+                assert!(trend
+                    .series
+                    .iter()
+                    .any(|r| r.key == row.key && r.billing_profile_id.as_deref() == Some(id)));
+            }
+        }
+    }
+
+    #[test]
     fn overflowing_hour_bucket_key_is_boundary_not_panic() {
         let row = LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: "262143-12-31T23".to_string(),
             source_id: "codex".to_string(),
             session_id: String::new(),
@@ -2750,6 +2878,8 @@ mod tests {
             &[],
             DistributionGroup::Tool,
             &resolver,
+            &crate::services::usage::v2::model_config::RowConfigIndex::load_with_conn(&conn)
+                .unwrap(),
         );
         assert_eq!(
             grouped
@@ -2854,6 +2984,8 @@ mod tests {
             &prev_keys,
             DistributionGroup::Tool,
             &resolver,
+            &crate::services::usage::v2::model_config::RowConfigIndex::load_with_conn(&conn)
+                .unwrap(),
         );
         assert_eq!(grouped.total_tokens, 17, "当期必须完整保留");
         assert_eq!(grouped.buckets.len(), 5);
@@ -2896,6 +3028,8 @@ mod tests {
             &prev_only,
             DistributionGroup::Tool,
             &resolver,
+            &crate::services::usage::v2::model_config::RowConfigIndex::load_with_conn(&conn)
+                .unwrap(),
         );
         assert_eq!(
             grouped_normal.previous_total_tokens,

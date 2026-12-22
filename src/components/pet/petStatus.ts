@@ -19,6 +19,7 @@ export interface PetEntry {
   unread: boolean;
   title: string;
   lines: string[];
+  pendingObjectId?: string;
 }
 
 export type PetStatusState = Record<string, PetEntry>;
@@ -109,11 +110,23 @@ export function computePetStatus(
   for (const s of sessions) {
     const color = statusColor(s.status);
     const p = prev?.[s.id];
+    // 灰灯不投影为桌宠卡。保留上一次有依据的颜色，恢复确定状态时才做差分。
+    if (s.statusUncertain) {
+      state[s.id] = {
+        light: null,
+        prevColor: p?.prevColor ?? null,
+        unread: false,
+        title: cardTitle(s),
+        lines: [],
+        pendingObjectId: p?.pendingObjectId,
+      };
+      continue;
+    }
     const completion = !first && !!p?.prevColor && p.prevColor !== "green" && color === "green";
     // P2-6（issue #34）：首帧消费后端权威未读——宠物窗口重建/兔维斯 重启后既存未读卡
     // 没有本地转绿差分可回放，只能靠 payload 的 unread 点亮（此前 first 强制 false
     // → 通知静默盲区）；后续帧仍走本地差分：ack 置位不被 s.unread 闪回，已读的
-    // 最终事实由 session-read 广播/池删除收敛
+    // 最终事实由 session-read 广播/池删除收敛。
     const unread = first ? s.unread : completion || (!!p && p.light === "done" && p.unread);
     const light: PetLight | null =
       color === "red" ? "waiting" : color === "yellow" ? "running" : unread ? "done" : null;
@@ -124,9 +137,13 @@ export function computePetStatus(
       unread,
       title,
       lines: cardLines(color, s),
+      pendingObjectId: s.pendingObjectId,
     };
     if (completion) events.newCompletion.push(s.id);
-    if (!first && color === "red" && p?.prevColor !== "red") events.newWaiting.push(s.id);
+    const newWaitingObject = Boolean(s.pendingObjectId) && s.pendingObjectId !== p?.pendingObjectId;
+    if (!first && color === "red" && (p?.prevColor !== "red" || newWaitingObject)) {
+      events.newWaiting.push(s.id);
+    }
   }
 
   // 会话从 payload 消失（终端/APP 关闭）→ 立即清卡，与看板行为一致（T1 收敛）：

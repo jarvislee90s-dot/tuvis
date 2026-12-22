@@ -22,10 +22,10 @@ import { useEffect, useState } from "react";
 import type { UsageFilters, UsageRange, UsageRecordsGroupBy, UsageSourceId } from "@/types/usage";
 
 /**
- * 工具 chips = **D1 的 7 个采集源**。数组顺序即 chips 顺序（同时是选区的确定顺序：
+ * 工具 chips = 账本来源（含无法归属执行端的记录）。数组顺序即 chips 顺序（同时是选区的确定顺序：
  * `toggleTool` 按本表重排，同一次选择永远得到同一个查询键）。
  * ⚠️ 不是夹具那 4 个工具（`MOCK_USAGE_TOOL_IDS` 只是夹具数据、不是筛选清单），也不是
- * `SUPPORTED_TOOLS`（那是看板筛选清单，与用量 7 源口径不同）。
+ * `SUPPORTED_TOOLS`（那是看板筛选清单，与账本来源口径不同）。
  */
 export const FILTER_TOOL_IDS: readonly UsageSourceId[] = [
   "claude",
@@ -35,6 +35,9 @@ export const FILTER_TOOL_IDS: readonly UsageSourceId[] = [
   "workbuddy",
   "zcode",
   "dsh",
+  "antigravity-app",
+  "antigravity-cli",
+  "antigravity-unknown",
 ];
 
 /** 卡片分组两值（D7）：`provider` / `model` 只属看板的行维度，记录页不接受、不展示 */
@@ -44,7 +47,7 @@ export interface RecordsFiltersState {
   /** 卡片维度（D7）：只接受 `tool` | `project`，默认「按工具」 */
   cardDim: UsageRecordsGroupBy;
   setCardDim(v: UsageRecordsGroupBy): void;
-  /** 工具筛选（D1 七源，多选；空 = 不筛 ⇒ `filters` 里**不出现** `toolIds` 键） */
+  /** 工具筛选（账本来源多选；空 = 不筛 ⇒ `filters` 里**不出现** `toolIds` 键） */
   toolIds: readonly UsageSourceId[];
   toggleTool(id: UsageSourceId): void;
   /** 子代理模式（`true` = 仅父会话）；日档下恒为 `false`（见三层守卫 ②③） */

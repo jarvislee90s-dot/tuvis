@@ -9,9 +9,9 @@ export interface SummaryNumbers {
   total: number;
   requestInput: number;
   cacheRead: number;
-  cacheMiss: number;
+  cacheMiss: number | null;
   output: number;
-  hitRate: number;
+  hitRate: number | null;
   requests: number;
 }
 
@@ -21,9 +21,9 @@ export function summaryNumbers(m: UsageMetrics, b: UsageBuckets): SummaryNumbers
     total: m.requestTotal + b.output,
     requestInput: m.requestTotal,
     cacheRead: b.cacheRead,
-    cacheMiss: m.requestTotal - b.cacheRead,
+    cacheMiss: m.cacheReadIncomplete ? null : m.requestTotal - b.cacheRead,
     output: b.output,
-    hitRate: m.cacheHitRate,
+    hitRate: m.cacheReadIncomplete ? null : m.cacheHitRate,
     requests: m.requests,
   };
 }

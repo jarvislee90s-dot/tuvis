@@ -108,6 +108,26 @@ describe("ArchiveBoard：历史页", () => {
     expect(screen.queryByTestId("session-open")).toBeNull(); // 裁决 6：按钮不浮在卡片上
   });
 
+  it("窗口外有受保护的记录时隐藏全量清空，保留其他工具的清空入口", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ ...payload, canClearAll: false }))
+    );
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
+    await screen.findByText("proj-1", { selector: "span" });
+    const clear = screen.getByTestId("archive-clear");
+    expect(clear).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /^Codex$/i }));
+    expect(clear).toBeVisible();
+  });
+
   it("切 7 天 → 重新拉取（URL 带 days=7）", async () => {
     const calls: string[] = [];
     vi.stubGlobal(

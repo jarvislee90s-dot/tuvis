@@ -12,6 +12,7 @@ import {
   ApiError,
   createSession,
   currentHostPlatform,
+  currentConfirmedHostId,
   fetchCreateProjects,
   fetchCreateStatus,
   fetchSessionCreateRequestStatus,
@@ -34,8 +35,10 @@ import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { newActionId } from "./codexIpcApi";
 import type { AgentType, Session } from "@/types/session";
 
-/** 新建会话 v1 工具面（计划 §C11）：固定四选；其余工具不在本入口提供 */
-const CREATE_TOOLS = ["claude", "codex", "kimi", "opencode"] as const;
+/** D21 仅开放指定 CLI。Antigravity App 不属于新建目标。 */
+const CREATE_TOOLS = ["claude", "codex", "kimi", "opencode", "antigravity"] as const;
+const createToolLabel = (tool: string) =>
+  toolLabel(tool, tool === "antigravity" ? "cli" : undefined);
 
 /** 最近项目快捷 chips 上限：chips 是加速器非信息面（候选列表才是全量信息面），
  *  后端已按最近活跃降序，只取前 8 个铺顶部横滚行 */
@@ -101,6 +104,8 @@ export function phaseStepState(step: CreatePhaseStep, phase: string | null): Pha
  *  path_too_long / mkdir_failed），C10 注释登记；码不在表内 → 调用侧通用兜底文案） */
 const CREATE_REJECT_LABEL_KEYS: Record<string, string> = {
   tool_unavailable: "mobile.create.rejectToolUnavailable",
+  agy_unavailable: "mobile.create.antigravityUnavailable",
+  agy_version: "mobile.create.antigravityVersion",
   empty: "mobile.create.rejectEmpty",
   not_absolute: "mobile.create.rejectNotAbsolute",
   non_ascii_path: "mobile.create.rejectNonAscii",
@@ -335,6 +340,7 @@ export default function CreateSessionSheet({
   /** C05：宿主规范化实际目录（status 回传）；用于 done 后按真实路径上板。 */
   const [hostPath, setHostPath] = useState<string | null>(null);
   const [noTask, setNoTask] = useState(false);
+  const [missingEpoch, setMissingEpoch] = useState<number | null>(null);
   // 设备失效（评审修复④）：进度轮询/提交遇 403 = 设备 cookie 已判废——停拍并
   // 如实告知重新配对（此前只依赖 Board 通道判废，面板内无反馈）
   const [deviceInvalid, setDeviceInvalid] = useState(false);
@@ -430,14 +436,24 @@ export default function CreateSessionSheet({
     tool !== null &&
     ((enabledTools !== null && !enabledTools.has(tool)) ||
       (installedTools !== null && !installedTools.has(tool)));
-  // C-7：平台能力门——非 Windows 主机没有终端起窗通道（生产 spawn 会 fail），
-  // 必须在提交前如实呈现，不让用户走完流程才收到失败。
+  // 普通终端创建依赖 Windows。OpenCode 与 Antigravity 各自使用独立的创建通道。
   const platformUnsupported =
-    tool !== "opencode" && hostPlatform !== null && hostPlatform !== "windows";
+    tool !== "opencode" &&
+    hostPlatform !== null &&
+    hostPlatform !== "windows" &&
+    !(
+      tool === null &&
+      hostPlatform === "macos" &&
+      (enabledTools?.has("antigravity") || enabledTools?.has("opencode"))
+    ) &&
+    !(tool === "antigravity" && hostPlatform === "macos");
   const platformUnsupportedText = platformUnsupported
-    ? i18n.t("mobile.create.platformUnsupported", { platform: hostPlatform })
+    ? tool === "antigravity"
+      ? i18n.t("mobile.create.antigravityUnavailable")
+      : i18n.t("mobile.create.platformUnsupported", { platform: hostPlatform })
     : null;
-  const hostPending = tool === "opencode" && !hostId?.trim();
+  const FirstMessageField = tool === "antigravity" ? "textarea" : "input";
+  const hostPending = (tool === "opencode" || tool === "antigravity") && !hostId?.trim();
   const canSubmit =
     !hostPending &&
     tool !== null &&
@@ -595,6 +611,7 @@ export default function CreateSessionSheet({
     createInFlightRef.current = true;
     const pairingEpochAtStart = currentPairingEpoch();
     const originalRequestId = newActionId();
+    setMissingEpoch(null);
     setRequestId(originalRequestId);
     setResolvedRequestId(null);
     // 新请求 = 新跟踪生命周期：清掉上一轮的「跟踪中关闭过」标记
@@ -721,6 +738,9 @@ export default function CreateSessionSheet({
           projectPath: reviewPath,
         });
         if (!alive || !isPairingEpochCurrent(pairingEpochAtStart)) return;
+        setMissingEpoch(
+          "kind" in r && r.verifiedRequestId === requestId ? pairingEpochAtStart : null
+        );
         if ("kind" in r) {
           // 原请求可能尚在受理途中。404 只代表这一拍未查到，不是允许重建的
           // 明确失败；保留原上下文并继续按 host + requestId + tool 核对。
@@ -759,7 +779,8 @@ export default function CreateSessionSheet({
           if (r.phase === "done" || r.phase === "failed") scheduleNext = false;
         }
       } catch (e) {
-        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
+        if (!alive || !isPairingEpochCurrent(pairingEpochAtStart)) return;
+        setMissingEpoch(null);
         if (e instanceof ApiError && e.status === 403) {
           scheduleNext = false;
           setDeviceInvalid(true);
@@ -854,6 +875,7 @@ export default function CreateSessionSheet({
   const backToForm = useCallback(
     (msg?: string) => {
       setStep("form");
+      setMissingEpoch(null);
       setTaskId(null);
       setRequestId(null);
       setResolvedRequestId(null);
@@ -879,6 +901,53 @@ export default function CreateSessionSheet({
     },
     [onActivityChange]
   );
+
+  // 已知在途任务即使后续查不到也不走未知出口。缺失证据只允许手动离开，
+  // 原请求仍可能已在主机执行，继续按原 ID 轮询直到用户确认。
+  const missingUnconfirmed =
+    acceptanceUnknown &&
+    noTask &&
+    missingEpoch !== null &&
+    resolvedRequestId === null &&
+    taskId === null &&
+    phase === null &&
+    !!reviewHostId &&
+    currentConfirmedHostId() === reviewHostId &&
+    isPairingEpochCurrent(missingEpoch);
+  const settled =
+    resolvedRequestId === requestId &&
+    !acceptanceUnknown &&
+    !noTask &&
+    (phase === "done" || phase === "failed");
+  const canFinishTracking =
+    requestId !== null &&
+    !submitting &&
+    !deviceInvalid &&
+    reviewHostId === hostId &&
+    (settled || missingUnconfirmed);
+
+  function finishTracking() {
+    if (!canFinishTracking) return;
+    const warning = missingUnconfirmed ? i18n.t("mobile.create.acceptanceUnknown") + "\n\n" : "";
+    if (!window.confirm(warning + i18n.t("mobile.create.finishTrackingConfirm"))) return;
+    if (
+      missingUnconfirmed &&
+      (missingEpoch === null ||
+        !isPairingEpochCurrent(missingEpoch) ||
+        currentConfirmedHostId() !== reviewHostId)
+    )
+      return;
+    backToForm();
+    setTool(null);
+    setSelectedPath(null);
+    setManualMode(false);
+    setManualPath("");
+    setFirstMessage("");
+    setReviewHostId(null);
+    setFormError(null);
+    setNotice(null);
+    onClose();
+  }
 
   // ---- 页脚操作区（滚动区外：桌面聚焦面板/窄屏都不被内容遮挡） ----
   const secondaryBtnCls =
@@ -1138,7 +1207,7 @@ export default function CreateSessionSheet({
                           data-testid="create-review-tool"
                           className="mt-0.5 text-sm font-medium"
                         >
-                          {tool !== null ? toolLabel(tool) : ""}
+                          {tool !== null ? createToolLabel(tool) : ""}
                         </div>
                       </div>
                       <div>
@@ -1226,7 +1295,7 @@ export default function CreateSessionSheet({
                         {i18n.t("mobile.workspace.hostIdentityPending")}
                       </p>
                     )}
-                    {/* 工具四选：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
+                    {/* 固定工具：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
                     同源）；安装探测之外置灰标「未安装」（host.installedTools，P1-9）——
                     两名单分列，文案可辨（服务端 400 tool_unavailable 兜底统一覆盖） */}
                     <section className="mb-4">
@@ -1258,12 +1327,17 @@ export default function CreateSessionSheet({
                                     : "rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--mut)]"
                               }
                             >
-                              {toolLabel(t)}
+                              {createToolLabel(t)}
                               {disabled && <span className="ml-1">{disabledLabel}</span>}
                             </button>
                           );
                         })}
                       </div>
+                      {tool === "antigravity" && (
+                        <p className="mt-2 text-xs leading-relaxed text-[var(--mut)]">
+                          {i18n.t("mobile.create.antigravityHint")}
+                        </p>
+                      )}
                     </section>
 
                     {/* 目录：候选列表（path + 相对活跃时间 + 工具名）或手填切换。
@@ -1360,8 +1434,7 @@ export default function CreateSessionSheet({
                       <h3 className="mb-2 text-sm font-medium">
                         {i18n.t("mobile.create.sectionFirstMessage")}
                       </h3>
-                      <input
-                        type="text"
+                      <FirstMessageField
                         data-testid="create-first-message"
                         placeholder="hi"
                         value={firstMessage}
@@ -1536,6 +1609,16 @@ export default function CreateSessionSheet({
               className="flex-none border-t border-[var(--cb)] px-4 py-3"
             >
               {footer}
+              {canFinishTracking && (
+                <button
+                  type="button"
+                  data-testid="create-finish-tracking"
+                  onClick={finishTracking}
+                  className="mt-2 w-full rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
+                >
+                  {i18n.t("mobile.create.finishTracking")}
+                </button>
+              )}
             </footer>
           </>
         )}

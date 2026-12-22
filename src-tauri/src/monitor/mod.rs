@@ -1,5 +1,6 @@
 // 监控解析层：每个工具一个解析器模块（新增工具只需新增 *_parser.rs + 本处一行），
 // 跨工具公共设施下沉到 cwd/path_codec/git/project/jsonl 五个职责单一的模块
+pub mod antigravity;
 pub mod app_status;
 pub mod claude_config;
 pub mod claude_parser;
@@ -85,6 +86,9 @@ mod dismissed_filter_tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 

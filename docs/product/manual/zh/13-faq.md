@@ -14,7 +14,7 @@
 
 ### 支持哪些工具？
 
-Claude Code、Codex CLI、OpenCode、OpenClaw、Kimi Code、WorkBuddy、ZCode、dsh 八种。各工具开放程度不同，逐项能力见[第 01 章](./01-overview.md)的能力矩阵。
+Claude Code、Codex CLI、OpenCode、OpenClaw、Kimi Code、WorkBuddy、ZCode、dsh 和 Antigravity 九种。各工具开放程度不同，逐项能力见[第 01 章](./01-overview.md)的能力矩阵。
 
 ### 为什么有的工具功能少（比如发不了消息）？
 

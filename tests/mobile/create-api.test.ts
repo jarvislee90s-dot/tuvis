@@ -616,3 +616,26 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
     expect((err as ApiError).status).toBeNull();
   });
 });
+
+describe("新建请求未查到时的身份核对", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([
+    [404, "<html>proxy</html>", false],
+    [404, JSON.stringify({ error: "no_task", requestId: "other" }), false],
+    [404, JSON.stringify({ error: "other", requestId: "original" }), false],
+    [404, JSON.stringify({ error: "no_task", requestId: "original" }), true],
+  ] as const)("HTTP %i %s", async (status, body, verified) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status }))
+    );
+    const result = await fetchCreateStatus("original", {
+      expectedHostId: "host",
+      tool: "antigravity",
+      projectPath: "/tmp",
+    });
+    expect(result).toEqual(
+      verified ? { kind: "no_task", verifiedRequestId: "original" } : { kind: "no_task" }
+    );
+  });
+});

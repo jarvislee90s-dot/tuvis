@@ -27,6 +27,7 @@ vi.mock("@/mobile/Board", () => ({
       >
         paired
       </button>
+      <button onClick={() => onHostIdentity("other")}>switch host</button>
       <button onClick={() => onUnpaired(currentPairingEpoch())}>unpaired</button>
       <button onClick={() => onOpenSession({ id: "old", agentType: "claude" })}>open detail</button>
       <button onClick={onOpenHistory}>open history</button>
@@ -88,3 +89,19 @@ describe("配对生命周期", () => {
     expect(unpaired).not.toHaveBeenCalled();
   });
 });
+
+it.each(["unpair", "change host"])(
+  "agy_p4_t15 preserves normal reload until %s before opening detail",
+  (mode) => {
+    const key = 'tuvis.agy.check.["host-route","s","cli","send"]';
+    sessionStorage.setItem(key, "old");
+    render(<App />);
+    fireEvent.click(screen.getByText("paired"));
+    expect(sessionStorage.getItem(key)).toBe("old");
+    if (mode === "unpair") {
+      fireEvent.click(screen.getByText("unpaired"));
+      fireEvent.click(screen.getByText("pair again"));
+    } else fireEvent.click(screen.getByText("switch host"));
+    expect(sessionStorage.getItem(key)).toBeNull();
+  }
+);

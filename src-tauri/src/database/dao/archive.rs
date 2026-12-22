@@ -38,6 +38,7 @@ pub fn agent_type_from_tool_id(tool: &str) -> Option<AgentType> {
         "workbuddy" => Some(AgentType::WorkBuddy),
         "zcode" => Some(AgentType::ZCode),
         "dsh" => Some(AgentType::Dsh),
+        "antigravity" => Some(AgentType::Antigravity),
         _ => None,
     }
 }
@@ -303,6 +304,21 @@ pub fn delete_archive(target: Option<&ArchiveDeleteTarget>) -> usize {
     delete_archive_conn(&conn, target)
 }
 
+/// 手机的「全部移除」也不能越过 P4a 的只读范围。数据库执行时再次限定，
+/// 覆盖请求检查之后新出现的 Antigravity 归档。桌面管理继续沿用原语义。
+pub(crate) fn delete_remote_archive(target: Option<&ArchiveDeleteTarget>) -> usize {
+    let conn = DB.lock().unwrap();
+    delete_remote_archive_conn(&conn, target)
+}
+
+fn delete_remote_archive_conn(conn: &Connection, target: Option<&ArchiveDeleteTarget>) -> usize {
+    match target {
+        Some(t) if t.agent_type == "antigravity" => 0,
+        Some(t) => delete_archive_conn(conn, Some(t)),
+        None => conn.execute("DELETE FROM session_archive WHERE agent_type <> 'antigravity'", []).unwrap_or(0),
+    }
+}
+
 /// 同上（连接注入版）。单条删除是「身份 + 版本核验 + 删除」同一语句：
 /// `DELETE ... WHERE session_id = ? AND agent_type = ? AND last_seen = ?
 ///  AND instance_key = ? AND (? IS NULL OR project_path = ?)`。
@@ -385,6 +401,9 @@ mod tests {
             unread_turned_green_at_ms: None,
             dsh_instance_id: None,
             dsh_subagent: None,
+            pending_object_id: None,
+            status_uncertain: None,
+            status_reason: None,
         }
     }
 
@@ -446,6 +465,20 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title.as_deref(), Some("新标题"));
         assert_eq!(rows[0].first_seen, first); // first_seen 不随 upsert 重置
+    }
+
+    #[test]
+    fn agy_p4a_remote_bulk_delete_preserves_read_only_archives() {
+        let conn = mem_conn();
+        register_sessions_conn(&conn, &[
+            sess("codex-a", "/work", None),
+            sess_of("agy:app:1:2:root", "/work", None, AgentType::Antigravity),
+        ]);
+        assert_eq!(delete_remote_archive_conn(&conn, None), 1);
+        let archived = query_archive_all_conn(&conn);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].agent_type, "antigravity");
+        assert_eq!(delete_archive_conn(&conn, None), 1);
     }
 
     #[test]

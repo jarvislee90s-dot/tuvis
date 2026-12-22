@@ -3801,14 +3801,17 @@ mod tests {
     /// 少一个源在 `run_collection` 里不会报错，只会让 Task 24 的人工验收面少一行、
     /// Task 23B 的 `sources.len() == 7` 变红。
     #[test]
-    fn all_seven_collectors_are_registered_in_order() {
+    fn all_collectors_are_registered_in_order() {
         let _serial = serial();
         let cols = crate::services::usage::collectors::all();
         let ids: Vec<UsageSourceId> = cols.iter().map(|c| c.source_id()).collect();
         assert_eq!(
             ids,
-            UsageSourceId::ALL.to_vec(),
-            "登记表必须恰好是七个源且顺序与 UsageSourceId::ALL 一致"
+            UsageSourceId::ALL
+                .into_iter()
+                .filter(|s| *s != UsageSourceId::AntigravityUnknown)
+                .collect::<Vec<_>>(),
+            "每个物理采集根仅注册一次，未归属只是账本维度"
         );
         // W-27：`caps()` 是**可覆写点**，生产采集器一律不许自造第二张可得性表
         for c in &cols {

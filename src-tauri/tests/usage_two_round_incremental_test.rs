@@ -43,11 +43,11 @@ const T0: i64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z：本文件唯一的"
 /// 旧 fixture 里三套时间戳并存（opencode / zcode = 1970 的 1/10/100/1000、kimi = 2026-06、
 /// claude / codex / workbuddy = 2026-10）：1970 那批明细**每一轮都被静默删掉**，
 /// 于是"第二轮行数不增长"验的其实是"被删光了"，而不是"增量生效"——断言偶然成立。
-/// 统一到 T0 同日后，七个源的明细都真的留在库里，本用例才在验增量。
+/// 统一到 T0 同日后，九个源的明细都真的留在库里，本用例才在验增量。
 /// （dsh 投影缓存 / 原始日志侧的 ts 取 `ctx.now_ms`（= T0），本就不受 fixture 时间戳影响。）
 const T_FIXTURE: i64 = T0 - 3_600_000; // 2023-11-14T21:13:20Z
 
-/// 七个源的**最小真实形态** fixture（与各采集器任务里的单测 fixture 同构，这里是跨源版本）。
+/// 九个源的**最小真实形态** fixture（与各采集器任务里的单测 fixture 同构，这里是跨源版本）。
 /// 只求"每个源都能扫到至少一条记录"，不求覆盖全部字段组合。
 ///
 /// **时间戳纪律**：本函数里出现的每一个时间戳都在 `T_FIXTURE` 同代（见上面的说明），
@@ -57,6 +57,18 @@ const T_FIXTURE: i64 = T0 - 3_600_000; // 2023-11-14T21:13:20Z
 /// 这两个采集器的数据根优先读 env（DSH 宿主里 `DSH_HOME` 通常已存在），不重定向就会
 /// ① 扫不到 fixture（首轮 `new_records == 0`，用例失败）② 去读开发机的**真实** dsh/kimi 数据。
 fn fixture_home(home: &std::path::Path) {
+    for root in ["antigravity", "antigravity-cli"] {
+        let dir = home
+            .join(".gemini")
+            .join(root)
+            .join("brain")
+            .join(root)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = serde_json::json!({"type":"PLANNER_RESPONSE", "status":"DONE", "step_index":1,
+            "model":"fixture", "created_at":T_FIXTURE, "input_tokens":100, "cache_read_tokens":25, "output_tokens":50});
+        std::fs::write(dir.join("transcript.jsonl"), format!("{step}\n")).unwrap();
+    }
     std::env::set_var("KIMI_CODE_HOME", home.join(".kimi-code"));
     std::env::set_var("DSH_HOME", home.join(".dsh"));
 
@@ -380,8 +392,8 @@ fn counters_sum(conn: &Connection) -> i64 {
         .sum()
 }
 
-/// 七源的预期 id 集合（I-2，fix round 1）：`len() == 7` 挡不住「重复一个源 / 换掉一个源」。
-const SOURCE_IDS: [&str; 7] = [
+/// 九源的预期 id 集合（I-2，fix round 1）：`len() == 9` 挡不住「重复一个源 / 换掉一个源」。
+const SOURCE_IDS: [&str; 9] = [
     "claude",
     "codex",
     "kimi",
@@ -389,6 +401,8 @@ const SOURCE_IDS: [&str; 7] = [
     "workbuddy",
     "zcode",
     "dsh",
+    "antigravity-app",
+    "antigravity-cli",
 ];
 
 /// 一轮结果的源 id 集合（I-2 用；与 `SOURCE_IDS` 的集合直接比较）。
@@ -490,15 +504,15 @@ fn second_round_reports_zero_new_records_for_every_source() {
     let first = collect::run_collection(T0);
     assert_eq!(
         first.sources.len(),
-        7,
-        "七个源都必须跑（缺源 = 采集器没登记）"
+        SOURCE_IDS.len(),
+        "九个源都必须跑（缺源 = 采集器没登记）"
     );
-    // **I-2（fix round 1）**：`len() == 7` 挡不住「同一源出现两次 / 换掉一个源仍凑满 7」
-    // —— 断言 id **集合**等于契约 §2 的七源（第二轮同款断言见下）。
+    // **I-2（fix round 1）**：`len() == 9` 挡不住「同一源出现两次 / 换掉一个源仍凑满 9」
+    // —— 断言 id **集合**等于契约 §2 的九源（第二轮同款断言见下）。
     assert_eq!(
         source_id_set(&first.sources),
         SOURCE_IDS.iter().map(|s| s.to_string()).collect(),
-        "首轮七源 id 必须**恰好**是契约 §2 的这 7 个（重复/替换也算红）"
+        "首轮九源 id 必须**恰好**是契约 §2 的这 9 个（重复/替换也算红）"
     );
     for s in &first.sources {
         assert!(
@@ -586,7 +600,7 @@ fn second_round_reports_zero_new_records_for_every_source() {
     // 旧版那条 `day_key >= cutoff` 是**结构上打不响**的：`purge_expired` 在 `run_collection`
     // **末尾**跑、**晚于**明细写入 ⇒ 早于边界的行在测试查询前就已被删除，永远不会出现在
     // `detail_days` 里 ⇒ 「把 fixture 时间戳改回 1970」这种退化**照样全绿**（评审推演已证）。
-    // 正确的锁是这条：七源的明细必须**都还活着**（任一源被删光 = fixture 时间戳跨代 = 本用例
+    // 正确的锁是这条：九源的明细必须**都还活着**（任一源被删光 = fixture 时间戳跨代 = 本用例
     // 退化成「验删光」而不是「验增量」）。变异 M9（claude 的 fixture 时间戳改回 1970）真红。
     let detail = dao::query_detail_conn(&conn, "0000-00-00T00", "9999-99-99T99");
     let survived: std::collections::BTreeSet<String> =
@@ -620,19 +634,19 @@ fn second_round_reports_zero_new_records_for_every_source() {
     // ---- 第二轮：同一份数据，只把 now 往后推 60 秒 ----
     let second = collect::run_collection(T0 + 60_000);
     dump_round("次轮", &second);
-    // **I-2（fix round 1）**：第二轮**必须**再断一次「七源齐」。旧版只在首轮断 `len == 7`，
+    // **I-2（fix round 1）**：第二轮**必须**再断一次「九源齐」。旧版只在首轮断 `len == 9`，
     // 而第二轮只有一个 `for` 循环——`second.sources` 为空时循环体**一次都不执行**：
     // ② 全体空转、③ 因无写入必然「不增长」⇒ **整道门绿**（结构性空洞）。
-    // 同款 id 集合断言一并加：`len == 7` 挡不住「重复/替换一个源」。
+    // 同款 id 集合断言一并加：`len == 9` 挡不住「重复/替换一个源」。
     assert_eq!(
         second.sources.len(),
-        7,
-        "第二轮也必须七源齐（空/少源时下面的循环会空转，整道门退化成假绿）"
+        SOURCE_IDS.len(),
+        "第二轮也必须九源齐（空/少源时下面的循环会空转，整道门退化成假绿）"
     );
     assert_eq!(
         source_id_set(&second.sources),
         SOURCE_IDS.iter().map(|s| s.to_string()).collect(),
-        "第二轮七源 id 必须**恰好**是契约 §2 的这 7 个"
+        "第二轮九源 id 必须**恰好**是契约 §2 的这 9 个"
     );
     for s in &second.sources {
         // **W-23 配对断言（本任务硬要求）**：`new_records == 0` 必须与 `ok == true` 配对——

@@ -22,6 +22,9 @@ export type PendingAttachment = {
   status: "uploading" | "ready" | "failed";
   /** 上传成功后的服务端落盘绝对路径（ready 才有）。 */
   path?: string;
+  objectId?: string;
+  expiresAt?: number;
+  submitted?: { actionId: string; index: number };
   /** 失败原因（服务端错误码或本地化文案；failed 才有）。 */
   error?: string;
   loaded?: number;
@@ -55,3 +58,13 @@ export const attachmentMarkup = (attachments: PendingAttachment[], separator = "
     .filter((a) => a.status === "ready" && a.path)
     .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
     .join(separator);
+
+export function readyIds(items: PendingAttachment[]): string[] | null {
+  if (
+    items.length > 32 ||
+    items.some((f) => f.status !== "ready" || !f.objectId?.trim() || !f.path?.trim())
+  )
+    return null;
+  const ids = items.map((f) => f.objectId!);
+  return new Set(ids).size === ids.length ? ids : null;
+}

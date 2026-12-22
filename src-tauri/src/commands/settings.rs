@@ -10,6 +10,9 @@ pub fn get_setting(key: String) -> Option<String> {
 
 #[tauri::command]
 pub fn set_setting(key: String, value: String) -> Result<(), String> {
+    if key == crate::services::antigravity_control::config::KEY {
+        return Err("reserved".into());
+    }
     use crate::services::opencode_native::policy::{
         write_policy, OpenCodeInteractionPolicy, POLICY_KEY,
     };
@@ -234,6 +237,17 @@ pub struct EnabledTool {
     pub skill_toggle_supported: bool,
     pub mcp_supported: bool,
     pub plugin_supported: bool,
+    /// Antigravity App 与 CLI 安装态分别下发（其他工具缺席）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_installed: Option<bool>,
+    /// Antigravity 是否有专用 Skill 预设应用能力（macOS 与 Windows 均开放受管整包复制写入）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_skill_write: Option<bool>,
+    /// Antigravity 全局 MCP 预设/管理能力（独立于 Skill 写入开关）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_mcp_supported: Option<bool>,
 }
 
 /// 前端工具列的唯一下发源（W5：勾选状态驱动，替代三处硬编码 TOOLS）
@@ -243,12 +257,25 @@ pub fn list_enabled_tools() -> Vec<EnabledTool> {
         .iter()
         .filter(|id| crate::database::dao::agent_tool::get_tool_enabled(id))
         .filter_map(|id| {
-            crate::adapter::adapter_by_id(id).map(|a| EnabledTool {
-                id: id.to_string(),
-                label: a.name().to_string(),
-                skill_toggle_supported: crate::adapter::primary_skill_dir(id).is_some(),
-                mcp_supported: a.mcp_config_path().is_some(),
-                plugin_supported: !a.plugin_dirs().is_empty(),
+            crate::adapter::adapter_by_id(id).map(|a| {
+                let antigravity = (*id == "antigravity")
+                    .then(|| crate::adapter::antigravity::detect_installations());
+                EnabledTool {
+                    id: id.to_string(),
+                    label: a.name().to_string(),
+                    // Antigravity P1 专用资源面板不使用通用 skill/MCP/plugin 写入位；
+                    // 能力值如实为 false（由前端走独立 AntigravityResources 视图）。
+                    skill_toggle_supported: *id != "antigravity"
+                        && crate::adapter::primary_skill_dir(id).is_some(),
+                    mcp_supported: *id != "antigravity" && a.mcp_config_path().is_some(),
+                    plugin_supported: *id != "antigravity" && !a.plugin_dirs().is_empty(),
+                    app_installed: antigravity.map(|i| i.app),
+                    cli_installed: antigravity.map(|i| i.cli),
+                    antigravity_skill_write: antigravity
+                        .map(|_| crate::services::resource::antigravity::skill_write_enabled()),
+                    antigravity_mcp_supported: antigravity
+                        .map(|_| crate::services::resource::antigravity::mcp_write_enabled()),
+                }
             })
         })
         .collect()
@@ -297,7 +324,18 @@ pub async fn hook_signal_health() -> Vec<crate::monitor::hooks::ToolSignalHealth
         // 属环境敏感信息，不宜混进 tempdir/内存可测的纯函数——探测单独跑一次，
         // 结论经 unregistered_reason_for 纯函数（hooks.rs 侧可测）落到行上
         let helper_present = crate::monitor::hooks::probe_hook_listener_helper();
+        let agy_state = dirs::home_dir().map(|home| {
+            let helper = crate::monitor::hooks::antigravity_hook_listener_path(&home);
+            inspect_antigravity_signal_health(&home, &helper)
+        });
         for h in &mut health {
+            if h.tool_id == "antigravity" {
+                if let Some(state) = agy_state {
+                    h.hook_state = Some(state.hook_state.to_string());
+                    h.statusline_state = Some(state.statusline_state.to_string());
+                    h.registered = state.hook_state == "managed";
+                }
+            }
             h.unregistered_reason = crate::monitor::hooks::unregistered_reason_for(
                 &h.tool_id,
                 h.registered,
@@ -312,6 +350,192 @@ pub async fn hook_signal_health() -> Vec<crate::monitor::hooks::ToolSignalHealth
         ::log::error!("hook_signal_health 扫描任务异常: {e}");
         Vec::new()
     })
+}
+
+/// Antigravity 信号通道分项健康快照（供纯函数测试与 IPC 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AntigravitySignalState {
+    pub hook_state: &'static str,
+    pub statusline_state: &'static str,
+}
+
+/// Antigravity 信号通道安装结果（分项如实上报，不强行覆盖非托管第三方配置或损坏文件）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravitySignalInstallReport {
+    pub hook_state: String,
+    pub statusline_state: String,
+    pub hook_outcome: String,
+    pub statusline_outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statusline_error: Option<String>,
+}
+
+/// Antigravity 信号通道安全卸载结果（仅移除归属 Tuvis 的条目）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravitySignalUninstallReport {
+    pub hook_removed: usize,
+    pub statusline_removed: bool,
+    pub hook_state: String,
+    pub statusline_state: String,
+}
+
+/// 只读检查指定根目录下的 Antigravity Hook 与 CLI `statusLine` 健康状态。
+pub(crate) fn inspect_antigravity_signal_health(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+) -> AntigravitySignalState {
+    let hooks_cfg = crate::monitor::hooks::antigravity_hooks_config_path(home);
+    let hook_state = crate::monitor::hooks::antigravity_hooks_config_state(
+        &hooks_cfg,
+        crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS,
+        helper_path,
+    )
+    .as_str();
+    let statusline_cfg = crate::monitor::antigravity::statusline::statusline_config_path(home);
+    let statusline_state =
+        crate::monitor::antigravity::statusline::statusline_config_state_in_file(
+            &statusline_cfg,
+            helper_path,
+        )
+        .as_str();
+    AntigravitySignalState {
+        hook_state,
+        statusline_state,
+    }
+}
+
+/// 安全安装 Antigravity Hook（绝不注册 `PreToolUse`）与 CLI `statusLine`（绝不覆盖用户自定义栏）。
+#[cfg(test)]
+pub(crate) fn install_antigravity_signal_channels_in(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+    is_windows: bool,
+) -> AntigravitySignalInstallReport {
+    install_antigravity_signal_channels_with_writer(home, helper_path, is_windows, crate::monitor::antigravity::statusline::write_config_pretty)
+}
+
+fn install_antigravity_signal_channels_with_writer(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+    is_windows: bool,
+    write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
+) -> AntigravitySignalInstallReport {
+    let hooks_cfg = crate::monitor::hooks::antigravity_hooks_config_path(home);
+    let (hook_outcome, hook_error) =
+        match crate::monitor::hooks::register_antigravity_hooks_in_file(
+            &hooks_cfg,
+            crate::adapter::antigravity::ANTIGRAVITY_DEFAULT_HOOK_EVENTS,
+            helper_path,
+        ) {
+            Ok(res) if res.added > 0 || res.updated > 0 => ("installed".to_string(), None),
+            Ok(_) => ("alreadyManaged".to_string(), None),
+            Err(err) => ("failed".to_string(), Some(err)),
+        };
+
+    let statusline_cfg = crate::monitor::antigravity::statusline::statusline_config_path(home);
+    let (statusline_outcome, statusline_error) =
+        match crate::monitor::antigravity::statusline::install_statusline_with_writer(
+            &statusline_cfg,
+            helper_path,
+            is_windows,
+            write,
+        ) {
+            Ok(crate::monitor::antigravity::statusline::StatusLineInstallOutcome::Installed) => {
+                ("installed".to_string(), None)
+            }
+            Ok(
+                crate::monitor::antigravity::statusline::StatusLineInstallOutcome::AlreadyManaged {
+                    ..
+                },
+            ) => ("alreadyManaged".to_string(), None),
+            Ok(
+                crate::monitor::antigravity::statusline::StatusLineInstallOutcome::SkippedUserCustom,
+            ) => ("skippedUserCustom".to_string(), None),
+            Err(err) => ("failed".to_string(), Some(err)),
+        };
+
+    let after = inspect_antigravity_signal_health(home, helper_path);
+    AntigravitySignalInstallReport {
+        hook_state: after.hook_state.to_string(),
+        statusline_state: after.statusline_state.to_string(),
+        hook_outcome,
+        statusline_outcome,
+        hook_error,
+        statusline_error,
+    }
+}
+
+/// 安全卸载 Antigravity Hook 与 CLI `statusLine`（仅移除归属 Tuvis 且内容匹配的条目）。
+#[cfg(test)]
+pub(crate) fn uninstall_antigravity_signal_channels_in(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+) -> Result<AntigravitySignalUninstallReport, String> {
+    uninstall_antigravity_signal_channels_with_writer(home, helper_path, crate::monitor::antigravity::statusline::write_config_pretty)
+}
+
+fn uninstall_antigravity_signal_channels_with_writer(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+    write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
+) -> Result<AntigravitySignalUninstallReport, String> {
+    let hooks_cfg = crate::monitor::hooks::antigravity_hooks_config_path(home);
+    let hook_removed =
+        crate::monitor::hooks::unregister_antigravity_hooks_in_file(&hooks_cfg, helper_path)?;
+    let statusline_cfg = crate::monitor::antigravity::statusline::statusline_config_path(home);
+    let statusline_removed =
+        crate::monitor::antigravity::statusline::uninstall_statusline_with_writer(
+            &statusline_cfg,
+            helper_path,
+            write,
+        )?;
+    let after = inspect_antigravity_signal_health(home, helper_path);
+    Ok(AntigravitySignalUninstallReport {
+        hook_removed,
+        statusline_removed,
+        hook_state: after.hook_state.to_string(),
+        statusline_state: after.statusline_state.to_string(),
+    })
+}
+
+/// 安装/修复 Antigravity 信号通道（Hook + CLI `statusLine`）。
+/// 默认绝不注册 `PreToolUse`，绝不覆盖用户自定义 `statusLine` 或非法 JSON。
+#[tauri::command]
+pub async fn install_antigravity_signal_channels() -> Result<AntigravitySignalInstallReport, String>
+{
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let helper = crate::monitor::hooks::install_hook_listener_helper()
+            .unwrap_or_else(|| crate::monitor::hooks::antigravity_hook_listener_path(&home));
+        Ok(install_antigravity_signal_channels_with_writer(
+            &home,
+            &helper,
+            cfg!(windows),
+            crate::services::antigravity_control::config::write_statusline,
+        ))
+    })
+    .await
+    .map_err(|e| format!("AGY_SIGNAL_INSTALL_TASK_FAILED: 安装 Antigravity 信号通道任务异常: {e}"))?
+}
+
+/// 安全卸载 Antigravity 信号通道（仅移除归属 Tuvis 的条目）。
+#[tauri::command]
+pub async fn uninstall_antigravity_signal_channels(
+) -> Result<AntigravitySignalUninstallReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let helper = crate::monitor::hooks::antigravity_hook_listener_path(&home);
+        uninstall_antigravity_signal_channels_with_writer(
+            &home, &helper, crate::services::antigravity_control::config::write_statusline,
+        )
+    })
+    .await
+    .map_err(|e| format!("AGY_SIGNAL_UNINSTALL_TASK_FAILED: 卸载 Antigravity 信号通道任务异常: {e}"))?
 }
 
 #[cfg(test)]
@@ -381,6 +605,87 @@ mod action_path_snapshot_lock_tests {
             PathBuf::from("C:/Users/u/.config/opencode")
         );
         assert!(resolve_opencode_tui_config_dir(None, None, None, true).is_err());
+    }
+
+    /// P2 任务 7：Antigravity 信号健康度分项检测与安全安装/卸载（隔离 tempdir，不触真实 ~/.gemini）。
+    #[test]
+    fn agy_p2_signal_health() {
+        use super::{
+            inspect_antigravity_signal_health, install_antigravity_signal_channels_in,
+            uninstall_antigravity_signal_channels_in,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let safe_helper = home.join(".tuvis").join("bin").join("tuvis-hook-listener");
+
+        // 1) 未注册：两项均为 missing
+        let initial = inspect_antigravity_signal_health(home, &safe_helper);
+        assert_eq!(initial.hook_state, "missing");
+        assert_eq!(initial.statusline_state, "missing");
+
+        // 2) 安全安装：两项转为 managed，且绝不注册 PreToolUse
+        let installed = install_antigravity_signal_channels_in(home, &safe_helper, false);
+        assert_eq!(installed.hook_state, "managed");
+        assert_eq!(installed.statusline_state, "managed");
+        assert_eq!(installed.hook_outcome, "installed");
+        assert_eq!(installed.statusline_outcome, "installed");
+        let hooks_raw =
+            std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
+        assert!(!hooks_raw.contains("PreToolUse"), "默认绝不得注册 PreToolUse");
+
+        // 3) 安全卸载：仅移除我方条目，回到 missing
+        let uninstalled =
+            uninstall_antigravity_signal_channels_in(home, &safe_helper).unwrap();
+        assert!(uninstalled.hook_removed > 0);
+        assert!(uninstalled.statusline_removed);
+        assert_eq!(uninstalled.hook_state, "missing");
+        assert_eq!(uninstalled.statusline_state, "missing");
+
+        // 4) 存在用户自定义 statusLine：绝不覆盖，状态如实报告 userCustom
+        let sl_path = home.join(".gemini/antigravity-cli/settings.json");
+        std::fs::create_dir_all(sl_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &sl_path,
+            r#"{"statusLine":{"command":"/usr/local/bin/my-statusline","stack_with_default":false}}"#,
+        )
+        .unwrap();
+        let custom_report = install_antigravity_signal_channels_in(home, &safe_helper, false);
+        assert_eq!(custom_report.hook_state, "managed");
+        assert_eq!(custom_report.statusline_state, "userCustom");
+        assert_eq!(custom_report.statusline_outcome, "skippedUserCustom");
+        let sl_after = std::fs::read_to_string(&sl_path).unwrap();
+        assert!(
+            sl_after.contains("/usr/local/bin/my-statusline"),
+            "绝不得覆盖用户自定义 statusLine"
+        );
+
+        // 5) 非法 JSON 损坏：如实报 invalidJson 且拒绝覆盖
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        std::fs::write(&hooks_path, "{ not valid json").unwrap();
+        std::fs::write(&sl_path, "{ broken").unwrap();
+        let broken_state = inspect_antigravity_signal_health(home, &safe_helper);
+        assert_eq!(broken_state.hook_state, "invalidJson");
+        assert_eq!(broken_state.statusline_state, "invalidJson");
+        let broken_install = install_antigravity_signal_channels_in(home, &safe_helper, false);
+        assert_eq!(broken_install.hook_outcome, "failed");
+        assert_eq!(broken_install.statusline_outcome, "failed");
+        assert_eq!(
+            std::fs::read_to_string(&hooks_path).unwrap(),
+            "{ not valid json"
+        );
+        assert_eq!(std::fs::read_to_string(&sl_path).unwrap(), "{ broken");
+
+        // 6) Windows 不安全路径（含空格）自检拒绝 statusLine 安装
+        let tmp_win = tempfile::tempdir().unwrap();
+        let unsafe_win_helper =
+            std::path::PathBuf::from("C:/Users/My Name/.tuvis/bin/tuvis-hook-listener.exe");
+        let win_report =
+            install_antigravity_signal_channels_in(tmp_win.path(), &unsafe_win_helper, true);
+        assert_eq!(win_report.statusline_outcome, "failed");
+        assert!(win_report
+            .statusline_error
+            .as_deref()
+            .is_some_and(|e| e.contains("STATUSLINE_CMD_WIN_WHITESPACE")));
     }
 
     /// Windows 锁等待不得占用 Tauri 主线程：三个观察插件命令必须 async + spawn_blocking。

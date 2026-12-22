@@ -97,6 +97,12 @@ describe("usage-minibar（计划② Task 13 步骤 3：浮窗展示层）", () =
     expect(box.style.overflowY).toBe("auto"); // 放不下就截断/滚动，而不是把窗口撑爆
   });
 
+  it("缓存读不全时浮窗保留已知用量且隐藏命中率", () => {
+    renderView({ dash: { ...DASH, totals: { ...DASH.totals, cacheReadIncomplete: true } } });
+    expect(rowOf("request")).toHaveTextContent("新增输入 195.43万 · 命中率 —");
+    expect(rowOf("cache")).toHaveTextContent("缓存命中 ≥131.81万 · 输出 8.27万");
+  });
+
   it("2. 行①新增输入 + 命中率：fmtTokens 全文口径、命中率是 0–1 分数（无二次换算）；已采集哨兵走 notCollected", () => {
     renderView();
     // 夹具四工具求和：ΣrequestTotal 1,954,268 → 195.43万；命中率 1,318,123 / 1,954,268 = 0.6744…

@@ -129,6 +129,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("工作区按快照从未知灰灯切到运行黄灯、等待红灯和空闲绿灯", () => {
+  render(<App />);
+  act(() => {
+    controls.board.onPaired();
+    controls.board.onHostIdentity("fixture-host");
+  });
+  const row = {
+    id: "agy",
+    agentType: "antigravity",
+    form: "cli",
+    pid: 81,
+    status: "processing",
+    statusUncertain: true,
+  };
+  act(() => controls.board.onOpenSession(row));
+  const dot = screen.getByTestId("workspace-status-dot");
+  expect(dot.className).toContain("--mut");
+  for (const [status, color] of [
+    ["processing", "yellow"],
+    ["waiting", "red"],
+    ["idle", "green"],
+  ]) {
+    const updated = { ...row, status, statusUncertain: false };
+    act(() => controls.board.onSessionsChanged([updated]));
+    expect(dot.className).toContain(`bg-${color}-500`);
+    expect(dot.classList.contains("animate-pulse")).toBe(status === "waiting");
+  }
+});
+
 it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态", () => {
   render(<App />);
   act(() => {
@@ -299,4 +328,28 @@ it("保留脱离窗口的详情，仅在显式重选且精确窗口出现后切�
   expect(screen.getByTestId("detail")).toHaveTextContent("old:true");
   act(() => controls.board.onSessionsChanged([other, target]));
   expect(screen.getByTestId("detail")).toHaveTextContent("new:false");
+});
+it("窄屏从仅详情切到 Antigravity 时只显示对话栏，失联撤去等待态", () => {
+  vi.stubGlobal("innerWidth", 375);
+  render(<App />);
+  act(() => {
+    controls.board.onPaired();
+    controls.board.onHostIdentity("fixture-host");
+  });
+  act(() => controls.board.onOpenSession({ id: "other", agentType: "claude", pid: 42 }));
+  fireEvent.click(screen.getByTestId("layout-control"));
+  fireEvent.click(screen.getByTestId("layout-option-c"));
+  expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "c");
+  const row = { id: "agy", agentType: "antigravity", form: "cli", pid: 88, status: "waiting" };
+  act(() => controls.board.onOpenSession(row));
+  expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "b");
+  expect(screen.getByTestId("workspace-pane-session")).toBeVisible();
+  expect(screen.queryByTestId("process-toggle")).toBeNull();
+  expect(screen.queryByTestId("waiting-hint")).toBeNull();
+  fireEvent.click(screen.getByTestId("layout-control"));
+  expect(screen.queryByTestId("layout-option-c")).toBeNull();
+  act(() => controls.board.onSessionsChanged([]));
+  expect(screen.getByTestId("workspace-status-dot").className).toContain("--mut");
+  expect(screen.getByTestId("workspace-status-dot")).not.toHaveClass("animate-pulse");
+  expect(controls.detail.windowDetached).toBe(true);
 });

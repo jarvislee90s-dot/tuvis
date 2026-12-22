@@ -101,6 +101,8 @@ use crate::database::connection::DB;
 /// `project_key` / `project_label` 是**记录级**键与标签（R2）；`user_est` 可空（R1）。
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerRow {
+    pub cache_read_incomplete: bool,
+    pub cache_write_incomplete: bool,
     pub bucket_key: String,
     pub source_id: String,
     /// **日档恒为空串**：日聚合的粒度是「日 × 源 × 项目 × 供应商 × 模型」，**不带会话 id**
@@ -145,7 +147,7 @@ pub(crate) fn load_rows_for_keys(
     };
     let last = keys.last().cloned().unwrap_or_default();
     let labels = key_label_dict(conn);
-    match granularity {
+    let mut rows: Vec<_> = match granularity {
         RangeGranularity::Hour => {
             // 记录级项目键**就在明细行上**（不再按 session_id 反查会话维度表——那会丢记录级归属）
             crate::database::dao::usage::query_detail_conn(conn, first, &last)
@@ -155,6 +157,8 @@ pub(crate) fn load_rows_for_keys(
                     let pk = r.project_key;
                     let pl = labels.get(&pk).cloned().unwrap_or_default();
                     LedgerRow {
+                        cache_read_incomplete: false,
+                        cache_write_incomplete: false,
                         bucket_key: r.hour_key,
                         source_id: r.source_id,
                         session_id: r.session_id,
@@ -178,6 +182,8 @@ pub(crate) fn load_rows_for_keys(
                 let pk = r.project_key;
                 let pl = labels.get(&pk).cloned().unwrap_or_default();
                 LedgerRow {
+                    cache_read_incomplete: false,
+                    cache_write_incomplete: false,
                     bucket_key: r.day_key,
                     source_id: r.source_id,
                     session_id: String::new(), // 日聚合不带会话 id（会话数走明细表）
@@ -193,13 +199,86 @@ pub(crate) fn load_rows_for_keys(
                 }
             })
             .collect(),
-    }
+    };
+    apply_cache_coverage(conn, &mut rows);
+    rows
 }
 
 /// 项目键 → 显示名原文的**标签字典**（键 = 小写 projectName）。
 /// **只用于给记录级项目键配显示名，不是归属来源**（归属看明细/日聚合的 `project_key`）。
 /// 同一键可能对应多个原文（Windows 上 claude 已小写、zcode 保留原文）→
 /// 取最近活跃会话的原文（先按 `last_seen_at` 倒序，再 `or_insert` 即确定性首选）。
+/// 只投影当前查询范围内的缺失项。小时、日、带项目及已折叠项目的费用视图共享同一口径。
+pub(crate) fn apply_cache_coverage(conn: &rusqlite::Connection, rows: &mut [LedgerRow]) {
+    let mut agy = rows
+        .iter()
+        .filter(|r| r.source_id.starts_with("antigravity-"));
+    let Some(first) = agy.next() else { return };
+    let mut lo = &first.bucket_key;
+    let mut hi = lo;
+    for r in agy {
+        lo = lo.min(&r.bucket_key);
+        hi = hi.max(&r.bucket_key);
+    }
+    let time = if first.bucket_key.contains('T') {
+        "hour_key"
+    } else {
+        "day_key"
+    };
+    let project = if first.project_key.is_empty() {
+        "''"
+    } else {
+        "project_key"
+    };
+    let session = if first.session_id.is_empty() {
+        "''"
+    } else {
+        "session_id"
+    };
+    let coverage = (|| -> rusqlite::Result<std::collections::HashMap<_, _>> {
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT {time},source_id,{session},{project},provider,model,
+             MAX(cache_read_tokens IS NULL),MAX(cache_write_tokens IS NULL)
+             FROM usage_antigravity_calls WHERE {time} BETWEEN ?1 AND ?2
+             GROUP BY 1,2,3,4,5,6"
+        ))?;
+        let values = query.query_map([lo, hi], |row| {
+            let key: [String; 6] = [
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ];
+            Ok((key, (row.get::<_, bool>(6)?, row.get::<_, bool>(7)?)))
+        })?;
+        values.collect()
+    })();
+    if coverage.is_err() {
+        log::warn!("Antigravity: missing cache coverage index");
+    }
+    for r in rows
+        .iter_mut()
+        .filter(|r| r.source_id.starts_with("antigravity-"))
+    {
+        let key = [
+            r.bucket_key.clone(),
+            r.source_id.clone(),
+            r.session_id.clone(),
+            r.project_key.clone(),
+            r.provider.clone(),
+            r.model.clone(),
+        ];
+        (r.cache_read_incomplete, r.cache_write_incomplete) = coverage
+            .as_ref()
+            .ok()
+            .and_then(|c| c.get(&key))
+            .copied()
+            .unwrap_or((true, true));
+    }
+}
+
 pub(crate) fn key_label_dict(
     conn: &rusqlite::Connection,
 ) -> std::collections::HashMap<String, String> {
@@ -336,6 +415,87 @@ pub(crate) fn group_of(row: &LedgerRow, group_by: UsageGroupBy) -> (String, Stri
     }
 }
 
+/// 固定分享、记录与 CSV 共用显式改名规则。未配置时保留旧键和标签。
+struct RouteSettings {
+    names: super::v2::model_config::RowConfigIndex,
+    config: super::v2::BillingConfig,
+    aliases: super::v2::ProviderAliasConfig,
+}
+
+impl RouteSettings {
+    fn load(conn: &rusqlite::Connection) -> Result<Self, UsageError> {
+        Ok(Self {
+            names: super::v2::model_config::RowConfigIndex::load_with_conn(conn)?,
+            config: super::v2::billing::load_with_conn(conn)?,
+            aliases: super::v2::channel::load_with_conn(conn)?,
+        })
+    }
+    fn groups(&self, granularity: RangeGranularity) -> RouteGroups<'_> {
+        RouteGroups {
+            names: &self.names,
+            resolver: super::v2::channel::ChannelResolver::new(&self.config, &self.aliases),
+            config: &self.config,
+            granularity,
+        }
+    }
+}
+
+struct RouteGroups<'a> {
+    names: &'a super::v2::model_config::RowConfigIndex,
+    resolver: super::v2::channel::ChannelResolver<'a>,
+    config: &'a super::v2::BillingConfig,
+    granularity: RangeGranularity,
+}
+
+impl RouteGroups<'_> {
+    fn group(&self, row: &LedgerRow, by: UsageGroupBy) -> (String, String) {
+        let raw = || {
+            let (key, label, _) = group_of(row, by);
+            (key, label)
+        };
+        if by != UsageGroupBy::Model {
+            return raw();
+        }
+        let Some(source) = super::v2::query::parse_source_id(&row.source_id) else {
+            return raw();
+        };
+        let identity = super::v2::query::identity_of(row, source);
+        let Some(name) = self.names.display_name(&identity) else {
+            return raw();
+        };
+        let attributed =
+            super::v2::query::attribute_row(row.clone(), identity, self.granularity, self.config);
+        let slot = super::v2::query::distribution_slot(
+            super::v2::DistributionGroup::Model,
+            &attributed,
+            &self.resolver,
+            None,
+            self.names,
+        );
+        let provider = slot.display_provider.as_deref().unwrap_or(&row.provider);
+        let label = if provider.is_empty() {
+            name
+        } else {
+            format!("{provider} / {name}")
+        };
+        (slot.key, label)
+    }
+
+    fn members(&self, rows: &[LedgerRow]) -> Vec<super::v2::IdentityKey> {
+        let mut unique = BTreeMap::new();
+        for row in rows {
+            let Some(source) = super::v2::query::parse_source_id(&row.source_id) else {
+                continue;
+            };
+            let identity = super::v2::query::identity_of(row, source);
+            if self.names.display_name(&identity).is_some() {
+                unique.insert((&row.source_id, &row.provider, &row.model), identity);
+            }
+        }
+        unique.into_values().collect()
+    }
+}
+
 /// 汇总一组行为 (四桶, 派生口径)。`user_est`：**只要有任一行有值就汇总，全不可得才是 None**
 /// （R1：不可得的源不填 0；小时档与日档走同一个 `aggregate`，口径天然一致）
 pub(crate) fn aggregate(rows: &[LedgerRow]) -> (UsageBuckets, UsageMetrics) {
@@ -354,6 +514,8 @@ pub(crate) fn aggregate(rows: &[LedgerRow]) -> (UsageBuckets, UsageMetrics) {
     (
         b,
         UsageMetrics {
+            cache_read_incomplete: rows.iter().any(|r| r.cache_read_incomplete),
+            cache_write_incomplete: rows.iter().any(|r| r.cache_write_incomplete),
             request_total,
             cache_hit_rate: cache_hit_rate(b.cache_read, request_total),
             user_est,
@@ -481,9 +643,11 @@ pub fn dashboard_with_conn(
     let (totals_buckets, totals) = aggregate(&rows);
     let subs = session_subagent_flags(conn);
     // 分组行（全量返回；折叠交 UI）
+    let settings = RouteSettings::load(conn)?;
+    let routes = settings.groups(resolved.cur.granularity);
     let mut groups: BTreeMap<String, (String, Vec<LedgerRow>)> = BTreeMap::new();
     for r in &rows {
-        let (k, label, _kind) = group_of(r, group_by);
+        let (k, label) = routes.group(r, group_by);
         groups
             .entry(k)
             .or_insert_with(|| (label, Vec::new()))
@@ -515,6 +679,11 @@ pub fn dashboard_with_conn(
                 RangeGranularity::Day => None,
             };
             UsageRow {
+                model_identities: if group_by == UsageGroupBy::Model {
+                    routes.members(&rs)
+                } else {
+                    Vec::new()
+                },
                 key,
                 label,
                 buckets: b,
@@ -586,12 +755,7 @@ fn empty_dashboard(range: &UsageRange, group_by: UsageGroupBy) -> UsageDashboard
         range: range.clone(),
         group_by,
         rows: Vec::new(),
-        totals: UsageMetrics {
-            request_total: 0,
-            cache_hit_rate: 0.0,
-            user_est: None,
-            requests: 0,
-        },
+        totals: UsageMetrics::default(),
         totals_buckets: UsageBuckets::default(),
         hero: 0,
         trend: Vec::new(),
@@ -674,6 +838,8 @@ pub fn records_with_conn(
     let subs = session_subagent_flags(conn);
     let rows = apply_filters(load_ledger_rows_with(conn, &resolved), filters, &subs);
     // 卡片分组键/显示名：tool → 工具 id；project → 项目键 + 标签字典给出的原文
+    let settings = RouteSettings::load(conn)?;
+    let routes = settings.groups(resolved.cur.granularity);
     let mut cards: BTreeMap<String, (String, Vec<LedgerRow>)> = BTreeMap::new();
     for r in &rows {
         let (key, label) = match group_by {
@@ -707,7 +873,7 @@ pub fn records_with_conn(
             // → 本档位算不出（**小时档也一样**：档位判定不落在这一层），不得写真 `false`。
             let mut inner: BTreeMap<String, (String, Vec<LedgerRow>)> = BTreeMap::new();
             for r in &rs {
-                let (k, label) = (route_label(r), route_label(r));
+                let (k, label) = routes.group(r, UsageGroupBy::Model);
                 inner
                     .entry(k)
                     .or_insert_with(|| (label, Vec::new()))
@@ -720,6 +886,7 @@ pub fn records_with_conn(
                     let (b, m) = aggregate(&rs);
                     let kind = aggregate_source_kind(&rs);
                     UsageRow {
+                        model_identities: routes.members(&rs),
                         key,
                         label,
                         buckets: b,
@@ -804,9 +971,11 @@ pub fn csv_with_conn(
     let resolved = resolve_range(range, now_ms)?;
     let subs = session_subagent_flags(conn);
     let rows = apply_filters(load_ledger_rows_with(conn, &resolved), filters, &subs);
+    let settings = RouteSettings::load(conn)?;
+    let routes = settings.groups(resolved.cur.granularity);
     let mut groups: BTreeMap<String, (String, Vec<LedgerRow>)> = BTreeMap::new();
     for r in &rows {
-        let (k, label, _kind) = group_of(r, group_by);
+        let (k, label) = routes.group(r, group_by);
         // W5：CSV 是导出文件、不落 i18n 键——供应商不可得时该列留空（UI 侧才显示 t(label)）
         let label = if label == crate::services::usage::UNKNOWN_PROVIDER_LABEL_KEY {
             String::new()
@@ -824,21 +993,46 @@ pub fn csv_with_conn(
         .into_iter()
         .map(|(key, (label, rs))| {
             let (b, m) = aggregate(&rs);
+            let key = if group_by == UsageGroupBy::Model && !routes.members(&rs).is_empty() {
+                let raw = rs
+                    .iter()
+                    .map(route_label)
+                    .collect::<std::collections::BTreeSet<_>>();
+                format!(
+                    "{} [{}]",
+                    key,
+                    raw.into_iter().collect::<Vec<_>>().join(", ")
+                )
+            } else {
+                key
+            };
             // 组级三态 = 组内所有行的**最强**三态（与看板分组行 / 记录页卡内行同一折叠，
             // 评审 Minor #2；**不得**首行胜出——那会依赖 DAO 返回序）
             let kind = aggregate_source_kind(&rs);
             (
                 m.request_total,
                 format!(
-                    "{},{},{},{},{},{},{},{:.6},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{}",
                     csv_escape(&key),
                     csv_escape(&label),
                     b.input_fresh,
-                    b.cache_read,
-                    b.cache_write,
+                    if m.cache_read_incomplete {
+                        String::new()
+                    } else {
+                        b.cache_read.to_string()
+                    },
+                    if m.cache_write_incomplete {
+                        String::new()
+                    } else {
+                        b.cache_write.to_string()
+                    },
                     b.output,
                     m.request_total,
-                    m.cache_hit_rate,
+                    if m.cache_read_incomplete {
+                        String::new()
+                    } else {
+                        format!("{:.6}", m.cache_hit_rate)
+                    },
                     m.requests,
                     // GC 7：不可得 = **空单元格**（`unwrap_or_default()`），**不是 0**——
                     // 真的是 0 的 `Some(0)` 会照常出 `0`（两态在 CSV 里可区分）
@@ -991,8 +1185,13 @@ fn work_summary_with(conn: &rusqlite::Connection, resolved: &ResolvedRange) -> W
     let (mut em, mut et, mut e_tool, mut intr, mut calls, mut ms) =
         (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     let mut sessions = 0i64;
+    let mut timed_calls = 0;
+    let mut timed_tools = std::collections::HashSet::new();
     for s in UsageSourceId::ALL {
         let Some(rs) = per_source.get(s.db_id()) else {
+            if s.is_antigravity() {
+                continue;
+            }
             if !caps_of(s).turn {
                 turns_per_tool.insert(s.db_id().to_string(), None);
             }
@@ -1031,13 +1230,19 @@ fn work_summary_with(conn: &rusqlite::Connection, resolved: &ResolvedRange) -> W
         }
         if caps.tool_calls {
             calls += rs.iter().map(|r| r.tool_calls).sum::<i64>();
-            ms += rs.iter().map(|r| r.tool_ms).sum::<i64>();
+            if !s.is_antigravity() {
+                timed_calls += rs.iter().map(|r| r.tool_calls).sum::<i64>();
+                ms += rs.iter().map(|r| r.tool_ms).sum::<i64>();
+            }
         }
         // D17：会话数分层——只数父会话
         sessions += rs.iter().filter(|r| !r.is_subagent).count() as i64;
         // W-39：`(0, ms>0)` 的跨小时条目在此**原样合并**（不丢、不归零）
         for r in rs {
             for (name, (c, m)) in &r.tool_stats {
+                if !s.is_antigravity() {
+                    timed_tools.insert(name.as_str());
+                }
                 let e = tool_stats.entry(name.clone()).or_insert((0, 0));
                 e.0 += c;
                 e.1 += m;
@@ -1045,7 +1250,9 @@ fn work_summary_with(conn: &rusqlite::Connection, resolved: &ResolvedRange) -> W
         }
     }
     let any = |pick: fn(&super::caps::SourceCaps) -> bool| {
-        UsageSourceId::ALL.iter().any(|s| pick(&caps_of(*s)))
+        UsageSourceId::ALL
+            .iter()
+            .any(|s| per_source.contains_key(s.db_id()) && pick(&caps_of(*s)))
     };
     WorkSummary {
         // 「会话数」= 明细表里出现过的父会话数（D17 分层后的会话数）
@@ -1057,7 +1264,7 @@ fn work_summary_with(conn: &rusqlite::Connection, resolved: &ResolvedRange) -> W
         interrupted: any(|c| c.interrupted).then_some(intr),
         tool_calls: any(|c| c.tool_calls).then_some(calls),
         // calls == 0 时均值**不可得**（null），不得编造 0、不得除零
-        tool_avg_ms: (calls > 0).then(|| ms / calls),
+        tool_avg_ms: (timed_calls > 0).then(|| ms / timed_calls),
         top_tool: tool_stats
             .iter()
             .max_by_key(|(_, (c, _))| *c)
@@ -1067,6 +1274,7 @@ fn work_summary_with(conn: &rusqlite::Connection, resolved: &ResolvedRange) -> W
             }),
         top_tool_ms: tool_stats
             .iter()
+            .filter(|(name, _)| timed_tools.contains(name.as_str()))
             .max_by_key(|(_, (_, m))| *m)
             .map(|(n, (_, m))| TopToolMs {
                 name: n.clone(),
@@ -1258,6 +1466,8 @@ mod tests {
     /// 直接构造一行账（`apply_filters` 这类纯函数用例用；**不走库**，所以不受去重/累加影响）
     fn lrow(source: &str, session: &str, project: &str, provider: &str, model: &str) -> LedgerRow {
         LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: "2026-10-03T10".into(),
             source_id: source.into(),
             session_id: session.into(),
@@ -1543,7 +1753,12 @@ mod tests {
                 .per_source
                 .as_ref()
                 .expect("逐源可得性必须逐条给 per_source（D16/D19 的逐源口径）");
-            assert_eq!(per.len(), 7, "{:?} 的 per_source 必须覆盖七源", a.metric);
+            assert_eq!(
+                per.len(),
+                UsageSourceId::ALL.len(),
+                "{:?} 的 per_source 必须覆盖全部账本来源",
+                a.metric
+            );
             assert_eq!(
                 a.available,
                 per.values().any(|v| *v),
@@ -1783,6 +1998,8 @@ mod tests {
     #[test]
     fn unknown_provider_label_is_an_i18n_key_present_in_both_locales() {
         let row = LedgerRow {
+            cache_read_incomplete: false,
+            cache_write_incomplete: false,
             bucket_key: "2026-10-03T10".into(),
             source_id: "workbuddy".into(),
             session_id: "s1".into(),

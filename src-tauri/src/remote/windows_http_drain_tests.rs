@@ -1795,3 +1795,30 @@ async fn bridge_release_failure_can_be_retried() {
     drop(retry);
     assert!(fixture.drain.rebind_allowed());
 }
+
+#[tokio::test]
+async fn agy_p4_t29_r1_shutdown_first_poll_already_owns_drain() {
+    let _lock = LOOPBACK_LOCK.lock().await;
+    for hot in [false,true] {
+        let hold = Arc::new(super::super::AssemblyStartHold::new());
+        super::super::arm_assembly_start_hold_for_tests(Arc::clone(&hold));
+        let fixture=ProductionFixture::start().await;
+        tokio::time::timeout(PRODUCTION_TIMEOUT, hold.reached.notified()).await.unwrap();
+        let handle=fixture.globals.take_handle();
+        let channels=std::cell::Cell::new(false);
+        {
+            let mut stop=Box::pin(super::super::stop_server_with_async(
+                fixture.state.as_ref(),Some(handle),false,||{if !hot {channels.set(true);}}
+            ));
+            assert!(poll_once(stop.as_mut()).is_pending());
+            assert_eq!(super::super::HTTP_DRAIN.pending_len(),1);
+        }
+        assert_eq!(channels.get(),!hot);
+        assert!(!super::super::HTTP_DRAIN.rebind_allowed());
+        hold.release.notify_one();
+        tokio::time::timeout(PRODUCTION_TIMEOUT,super::super::HTTP_DRAIN.stop()).await.unwrap().unwrap();
+        assert!(super::super::HTTP_DRAIN.rebind_allowed());
+        assert!(fixture.control.accept_exited());
+        assert!(fixture.hub.bridge_runtime().is_none());
+    }
+}

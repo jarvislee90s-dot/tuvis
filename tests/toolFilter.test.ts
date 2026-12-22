@@ -50,10 +50,12 @@ describe("localStorage 记忆（重启保持上次选择）", () => {
     localStorage.clear();
   });
 
-  it("未存过 → 默认 all；存读往返成立", () => {
+  it("未存过 → 默认 all；存读往返成立（含 antigravity）", () => {
     expect(loadToolFilter()).toBe("all");
     saveToolFilter("kimi");
     expect(loadToolFilter()).toBe("kimi");
+    saveToolFilter("antigravity");
+    expect(loadToolFilter()).toBe("antigravity");
   });
 
   it("脏值防御：超出工具清单/损坏的残留值一律回落 all（AgentType 增删值后不卡死）", () => {

@@ -344,6 +344,9 @@ fn parse_claude_jsonl(
         unread_turned_green_at_ms: None,
         dsh_instance_id: None,
         dsh_subagent: None,
+        pending_object_id: None,
+        status_uncertain: None,
+        status_reason: None,
         title: Some(session_title),
     })
 }

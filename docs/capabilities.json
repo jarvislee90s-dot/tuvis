@@ -1,13 +1,13 @@
 {
   "$comment": "能力矩阵唯一维护源。中英 README 由 pnpm sync:capabilities 生成；官网按同名应用 tag 同步此文件。支持状态、名称、备注和单元格说明只在此修改。",
-  "updated": "2026-12-14",
+  "updated": "2026-12-21",
   "legend": {
     "yes": "✅ 支持",
     "partial": "◐ 部分",
     "experimental": "🧪 试验性",
     "no": "❌ 不支持"
   },
-  "tools": ["claude", "codex", "opencode", "kimi", "workbuddy", "zcode", "dsh", "openclaw"],
+  "tools": ["claude", "codex", "opencode", "kimi", "workbuddy", "zcode", "dsh", "openclaw", "antigravity"],
   "groups": [
     {
       "key": "desktop",
@@ -26,7 +26,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         },
         {
@@ -41,7 +42,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         }
       ]
@@ -63,7 +65,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "partial"
+            "dsh": "partial",
+            "antigravity": "partial"
           },
           "note": "dsh 为只读",
           "noteEn": "dsh is read-only"
@@ -80,7 +83,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "no"
+            "dsh": "no",
+            "antigravity": "partial"
           },
           "note": "ZCode 为 JSON 子树；dsh 暂不支持",
           "noteEn": "ZCode uses a JSON subtree; dsh is not supported yet"
@@ -97,7 +101,8 @@
             "kimi": "partial",
             "workbuddy": "no",
             "zcode": "no",
-            "dsh": "no"
+            "dsh": "no",
+            "antigravity": "no"
           },
           "note": "Kimi 为文件型",
           "noteEn": "Kimi uses file-based plugins"
@@ -114,7 +119,8 @@
             "kimi": "yes",
             "workbuddy": "no",
             "zcode": "no",
-            "dsh": "no"
+            "dsh": "no",
+            "antigravity": "partial"
           }
         }
       ]
@@ -136,7 +142,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         },
         {
@@ -151,7 +158,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         },
         {
@@ -166,7 +174,8 @@
             "workbuddy": "no",
             "zcode": "yes",
             "dsh": "yes",
-            "openclaw": "no"
+            "openclaw": "no",
+            "antigravity": "no"
           },
           "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex APP 走 Desktop IPC（按操作契约逐项开放），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 OpenCode v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
           "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex APP uses Desktop IPC, opened per operation against its contract; OpenCode uses the official native channel (complete on macOS; per-operation admission for the registered OpenCode v2.4.3 managed service on Windows, with explicit `--server` read-only); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
@@ -183,7 +192,8 @@
             "kimi": "experimental",
             "workbuddy": "no",
             "zcode": "no",
-            "dsh": "no"
+            "dsh": "no",
+            "antigravity": "experimental"
           },
           "note": "Claude Code / Codex CLI / Kimi Code 为试验性终端起窗；OpenCode 两平台均可（macOS 原生创建，Windows 受控直起 + 同代窗口核验，桌面程序入口由设置里的「程序定位」决定）。",
           "noteEn": "Claude Code / Codex CLI / Kimi Code use experimental terminal launches. OpenCode works on both platforms (native creation on macOS; managed launch with same-generation window verification on Windows), using the program entry resolved in desktop Settings."
@@ -200,7 +210,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         },
         {
@@ -215,7 +226,8 @@
             "kimi": "no",
             "workbuddy": "no",
             "zcode": "no",
-            "dsh": "partial"
+            "dsh": "partial",
+            "antigravity": "no"
           },
           "note": "dsh 的 Windows 实现已就位（句柄锚定 + 拒绝重解析点），但**无运行证据**，暂按部分支持申报",
           "noteEn": "the dsh Windows implementation is in place (handle-anchored, reparse points refused) but has no runtime evidence, so it is reported as partial"
@@ -232,7 +244,8 @@
             "kimi": "no",
             "workbuddy": "no",
             "zcode": "no",
-            "dsh": "partial"
+            "dsh": "partial",
+            "antigravity": "no"
           },
           "note": "隔离走 opaque sandbox（控制台脚本无同源权限）；LAN/quick/自有域名/Tailscale 共用同一入口，真实网络回程与 Windows 运行未验收",
           "noteEn": "Isolated via opaque sandbox (console scripts get no same-origin privileges); one entry shared by LAN/quick/named/Tailscale, with real network round-trips and Windows runtime not yet accepted"
@@ -249,7 +262,8 @@
             "kimi": "yes",
             "workbuddy": "yes",
             "zcode": "yes",
-            "dsh": "yes"
+            "dsh": "yes",
+            "antigravity": "experimental"
           }
         }
       ]
@@ -263,13 +277,18 @@
     "workbuddy": "WorkBuddy",
     "zcode": "ZCode",
     "dsh": "dsh",
-    "openclaw": "OpenClaw"
+    "openclaw": "OpenClaw",
+    "antigravity": "Antigravity APP / CLI"
   },
   "cellDetails": {
     "skill": {
       "dsh": {
         "zh": "只读",
         "en": "read-only"
+      },
+      "antigravity": {
+        "zh": "CLI 或共享",
+        "en": "CLI or shared"
       }
     },
     "mcp": {
@@ -300,6 +319,10 @@
       "zcode": {
         "zh": "JSON 子树",
         "en": "JSON subtree"
+      },
+      "antigravity": {
+        "zh": "全局 JSON",
+        "en": "global JSON"
       }
     },
     "plugin": {
@@ -320,6 +343,10 @@
       "opencode": {
         "zh": "插件",
         "en": "plugin"
+      },
+      "antigravity": {
+        "zh": "生成均速、吞吐与首 Token",
+        "en": "generation, throughput and TTFT"
       }
     },
     "send": {
@@ -364,6 +391,40 @@
       "kimi": {
         "zh": "试验性",
         "en": "experimental"
+      },
+      "antigravity": {
+        "zh": "仅 CLI",
+        "en": "CLI only"
+      }
+    },
+    "monitor": {
+      "antigravity": {
+        "zh": "三色灯与正文",
+        "en": "status lights and preview"
+      }
+    },
+    "hook": {
+      "antigravity": {
+        "zh": "仅观察",
+        "en": "observation only"
+      }
+    },
+    "messages": {
+      "antigravity": {
+        "zh": "App、CLI 与两端历史",
+        "en": "App, CLI and both histories"
+      }
+    },
+    "files": {
+      "antigravity": {
+        "zh": "App 与 CLI 预览",
+        "en": "App and CLI previews"
+      }
+    },
+    "usage": {
+      "antigravity": {
+        "zh": "分端",
+        "en": "by form"
       }
     }
   },
@@ -377,8 +438,8 @@
       "en": "DSH offers native questions and the official console. Verified official macOS builds allow one-time approval or denial only for Bash requests for `workspace-write` or `danger-full-access`. Handle plans and session-wide permissions in DSH. Windows native controls and macOS Web writes await verification. Windows Web lacks instance binding."
     },
     "access": {
-      "zh": "远程工作区统一发送、排队、问答和审批，具体操作取决于工具、平台和当前会话。Claude Code 支持终端问答和审批，Kimi Code 在 macOS 上只读显示模型与思考强度，ZCode 通过官方桥接提供会话设置和停止操作。WorkBuddy 会话只读，OpenClaw 仅支持看板监控。",
-      "en": "The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only."
+      "zh": "远程工作区统一发送、排队、问答和审批，具体操作取决于工具、平台和当前会话。Claude Code 支持终端问答和审批，Kimi Code 在 macOS 上只读显示模型与思考强度，ZCode 通过官方桥接提供会话设置和停止操作。WorkBuddy 会话只读，OpenClaw 仅支持看板监控。Antigravity 现有会话只读，App 可手动打开官方实例，macOS 可配置 CLI 共享服务。可单独新建 CLI 会话并传递首句。",
+      "en": "The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only. Existing Antigravity sessions are read-only. You can open the official App instance manually and configure CLI sharing on macOS. You can start a new CLI session with an initial message."
     },
     "opencodePlatform": {
       "zh": "OpenCode 原生通道支持排队、停止、问答和审批，模型只读。Windows 仅对已登记的 v2.4.3 托管服务（普通 `opencode` 启动）逐项开放写入，显式 `--server` 只读。Windows 历史恢复及部分操作待实机验证。",

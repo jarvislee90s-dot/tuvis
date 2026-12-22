@@ -183,6 +183,27 @@ describe("UsageStatusSection 验收面（Task 24）", () => {
     expect(screen.getByText(/128/)).toBeTruthy();
   });
 
+  it("Antigravity 没有缓存写证据时不显示测得的零", async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "usage_dashboard"
+        ? dashboard({
+            rows: [{ label: "antigravity-cli" }],
+            totals: {
+              ...dashboard().totals,
+              cacheReadIncomplete: true,
+              cacheWriteIncomplete: true,
+            },
+          })
+        : null
+    );
+    render(<UsageStatusSection />);
+    const buckets = await screen.findByTestId("usage-today-buckets");
+    expect(buckets).toHaveTextContent("Unreported usage");
+    expect(buckets).toHaveTextContent("≥880,000");
+    expect(screen.getByTestId("usage-today-hit-rate")).toHaveTextContent("—");
+    expect(buckets).toHaveTextContent("—");
+  });
+
   it("今日口径：四桶等宽对齐、命中率一位小数、请求次数可见", async () => {
     render(<UsageStatusSection />);
     const buckets = await screen.findByTestId("usage-today-buckets");

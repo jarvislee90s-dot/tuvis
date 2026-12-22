@@ -7,6 +7,8 @@ description: Use when 明确要验证 Windows 终端兼容路径或受控首句�
 
 本技能只为实际采用 Windows 终端输入或屏读的路径定规格、复验或诊断。方法论来自 M6R 全量实证与独立评审（2026-09-18，兔维斯项目）。
 
+整体接入由 [new-tool-integration-probe](../new-tool-integration-probe/SKILL.md) 编排。本专项独立执行，联合探测时将平台、构建、形态、操作和反例按功能 ID 返回矩阵；无需重复其他领域。
+
 ## 适用总则
 
 仅在任务明确评估 Windows 终端兼容路径、验证已批准的受控终端首句，或诊断与复验现有终端注入/屏读时使用。CLI 新接入、原生迁移和原生契约漂移先用 [`cli-native-capability-probe`](../cli-native-capability-probe/SKILL.md)。本技能不为原生路径补证，不把兼容候选当成已准入，不在原生专测期间充当自动降级。

@@ -28,6 +28,8 @@ import { useEnabledToolsQuery } from "@/lib/query/queries/tools";
 import { useResourceBindingsQuery } from "@/lib/query/queries/bindings";
 import { applyNameSort, cycleSortDir, type SortDir } from "@/lib/nameSort";
 import type { PresetRecord } from "@/types/preset";
+import type { AntigravityScope } from "@/types/antigravity";
+import { ScopePicker } from "@/components/resources/AntigravityResources";
 import type { ExtensionWithAssignments } from "@/types/extension";
 
 interface PresetEditDialogProps {
@@ -65,7 +67,7 @@ export function PresetEditDialog({
 }: PresetEditDialogProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
-  const { data: enabledTools = [] } = useEnabledToolsQuery();
+  const { data: enabledTools = [], isLoading: toolsLoading } = useEnabledToolsQuery();
   const { data: bindings = [] } = useResourceBindingsQuery();
 
   const [name, setName] = useState("");
@@ -78,6 +80,7 @@ export function PresetEditDialog({
   // 左列检索/排序（B6）：仅影响左列展示，不动选中集合
   const [leftSearch, setLeftSearch] = useState("");
   const [leftSortDir, setLeftSortDir] = useState<SortDir>("none");
+  const [antigravityScopes, setAntigravityScopes] = useState<Record<string, AntigravityScope>>({});
 
   // open 时按用途初始化表单：编辑回填 > FR-24 预填 > 新建空表单
   useEffect(() => {
@@ -88,18 +91,21 @@ export function PresetEditDialog({
       setScope(preset.scope);
       setBoundTool(preset.boundTool ?? "");
       setSelected(new Set(preset.items.map((i) => itemKey(i.extensionId, i.kind))));
+      setAntigravityScopes({ ...(preset.antigravityScopes ?? {}) });
     } else if (prefill) {
       setName("");
       setDescription("");
       setScope("tool");
       setBoundTool(prefill.toolId);
       setSelected(new Set(prefill.items.map(([id, kind]) => itemKey(id, kind))));
+      setAntigravityScopes({});
     } else {
       setName("");
       setDescription("");
       setScope("universal");
       setBoundTool("");
       setSelected(new Set());
+      setAntigravityScopes({});
     }
     setLeftSearch("");
     setLeftSortDir("none");
@@ -125,6 +131,21 @@ export function PresetEditDialog({
     () => new Set(presetExtensions.filter((e) => e.isNative).map((e) => e.id)),
     [presetExtensions]
   );
+
+  /** 需要 Antigravity 作用域的已选项：该预设会应用到 Antigravity 时，所有 Skill 项都需要作用域
+   *  （普通仓库 Skill 同样可分配给 Antigravity；绑定其他工具的私有预设不需要）。 */
+  const toolsPending = toolsLoading && scope === "universal";
+  const antigravityApplies =
+    scope === "tool"
+      ? boundTool === "antigravity"
+      : toolsPending || enabledTools.some((tool) => tool.id === "antigravity");
+  const antigravitySelected = !antigravityApplies
+    ? []
+    : [...selected]
+        .map(parseItemKey)
+        .filter(([, kind]) => kind === "skill")
+        .map(([id]) => id);
+  const missingAntigravityScope = antigravitySelected.some((id) => !antigravityScopes[id]);
 
   /** 专属资源判定：存在 binding 且 exclusiveTools 非空（通用模式徽标 + 转类型提示的数据源） */
   const isExclusive = (extensionId: string): boolean =>
@@ -202,7 +223,11 @@ export function PresetEditDialog({
   const lockBoundTool = preset !== null && preset.scope === "tool";
 
   const canSave =
-    !!name.trim() && selected.size > 0 && (scope !== "tool" || !!boundTool) && !saving;
+    !!name.trim() &&
+    selected.size > 0 &&
+    (scope !== "tool" || !!boundTool) &&
+    !missingAntigravityScope &&
+    !saving;
 
   const handleSave = async () => {
     // 校验兜底（保存按钮已 disabled，此处防程序化触发；T9 用例锁：空名不触发 create）
@@ -215,11 +240,20 @@ export function PresetEditDialog({
       return;
     }
     if (scope === "tool" && !boundTool) return;
+    if (missingAntigravityScope) {
+      toast.error(t("resources.antigravity.scopeRequired"));
+      return;
+    }
     // 兜底（双保险）：通用预设仅 兔维斯 资源——即使 selected 残留原生键（如未来新入口漏剪），
     // 保存前也按 scope 再次滤除（final review Finding 2）
     const items = [...selected]
       .map(parseItemKey)
       .filter(([id]) => scope !== "universal" || !nativeIds.has(id));
+    // 查询未就绪或预设不应用到 Antigravity 时提交 undefined（后端保留既有作用域）；
+    // 明确应用时提交完整映射（即使为空也显式覆盖/清空）。
+    const submittedScopes = antigravityApplies
+      ? Object.fromEntries(antigravitySelected.map((id) => [id, antigravityScopes[id]]))
+      : undefined;
     try {
       setSaving(true);
       if (preset) {
@@ -229,7 +263,8 @@ export function PresetEditDialog({
           description,
           scope,
           scope === "tool" ? boundTool : null,
-          items
+          items,
+          submittedScopes
         );
         toast.success(t("presets.saved"));
       } else {
@@ -238,7 +273,8 @@ export function PresetEditDialog({
           items,
           description || undefined,
           scope,
-          scope === "tool" ? boundTool : undefined
+          scope === "tool" ? boundTool : undefined,
+          submittedScopes
         );
         toast.success(t("presets.created", { name: name.trim() }));
       }
@@ -368,6 +404,32 @@ export function PresetEditDialog({
               >
                 {t("presets.typeTool")}
               </Button>
+            </div>
+          )}
+
+          {/* Antigravity Skill 作用域选择：每条 Antigravity 技能必须显式选择共享或仅 CLI */}
+          {antigravitySelected.length > 0 && (
+            <div className="space-y-1 rounded border border-cyan-500/30 bg-cyan-500/5 p-2">
+              <h4 className="text-xs font-medium">{t("resources.antigravity.scopeSection")}</h4>
+              {antigravitySelected.map((id) => {
+                const ext = presetExtensions.find((e) => e.id === id);
+                return (
+                  <div key={id} className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate">{ext?.name ?? id}</span>
+                    <span className="text-muted-foreground shrink-0">
+                      {antigravityScopes[id]
+                        ? antigravityScopes[id] === "shared"
+                          ? t("resources.antigravity.sharedScope")
+                          : t("resources.antigravity.cliOnlyScope")
+                        : t("resources.antigravity.scopeRequired")}
+                    </span>
+                    <ScopePicker
+                      canWrite={!saving}
+                      onChoose={(next) => setAntigravityScopes((prev) => ({ ...prev, [id]: next }))}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
 

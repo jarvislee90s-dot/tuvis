@@ -107,6 +107,65 @@ beforeEach(() => {
 });
 
 describe("PresetEditDialog（新建/编辑共用）", () => {
+  it("Antigravity 技能项缺作用域禁用保存；选择共享后 create 带 antigravityScopes 一次", async () => {
+    const at = ext({
+      id: "skill-ag",
+      kind: "skill",
+      name: "ag-skill",
+      sourceTool: "antigravity",
+      tags: "antigravity",
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_enabled_tools")
+        return [
+          {
+            id: "claude",
+            label: "Claude Code",
+            skillToggleSupported: true,
+            mcpSupported: true,
+            pluginSupported: false,
+          },
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            skillToggleSupported: false,
+            mcpSupported: false,
+            pluginSupported: false,
+          },
+        ];
+      if (cmd === "list_resource_bindings") return [];
+      if (cmd === "create_preset") return "p-ag";
+      return [];
+    });
+    renderDialog(vi.fn(), [ext({ id: "s1", kind: "skill", name: "skill-alpha" }), at]);
+    expect(await screen.findByText("skill-alpha")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("预设组名称（如：前端开发）"), {
+      target: { value: "AG 组合" },
+    });
+    checkItem("skill-alpha");
+    checkItem("ag-skill");
+    const save = screen.getByRole("button", { name: "保存" });
+    expect(save).toBeDisabled();
+    // 该通用预设会应用到 Antigravity，因此所有 Skill 项都需要显式作用域
+    for (const btn of screen.getAllByRole("button", { name: "App 与 CLI 共享" })) {
+      fireEvent.click(btn);
+    }
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("create_preset", {
+        name: "AG 组合",
+        items: [
+          ["s1", "skill"],
+          ["skill-ag", "skill"],
+        ],
+        description: undefined,
+        scope: "universal",
+        boundTool: undefined,
+        antigravityScopes: { s1: "shared", "skill-ag": "shared" },
+      })
+    );
+  });
   it("空名点保存 → create_preset 不被 invoke（保存按钮禁用兜底 + 校验守卫零调用）", async () => {
     renderDialog();
     // 等弹窗内容就绪（套件列表数据落地）

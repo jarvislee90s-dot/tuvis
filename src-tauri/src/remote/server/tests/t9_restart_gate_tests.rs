@@ -887,33 +887,34 @@ fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
 #[cfg(unix)]
 #[test]
 fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
-    const SID: &str = "t9-r10-claude-lock";
+    let sid = format!("t9-r10-claude-lock-{}", crate::remote::random_hex_16());
     let payload = r#"{"questions":[{"header":"Favorite fruits","multiSelect":true,"options":[{"description":"A sweet, crisp fruit.","label":"Apple"},{"description":"A soft, tropical fruit.","label":"Banana"},{"description":"A juicy summer fruit.","label":"Peach"}],"question":"Which fruits are your favorites? (Select all that apply)"}]}"#;
-    // 全局 DB 播种 Claude 标记（测试内落进程私有 temp 库）
+    // 全局 DB 播种 Claude 标记（同库跨进程运行时，每次以独立会话保留清退水位）
     {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::database::schema::init(&conn).unwrap();
-        crate::database::dao::question_wait::mark_with_ts(
+        assert!(crate::database::dao::question_wait::mark_with_ts(
             &conn,
             "claude",
-            SID,
+            &sid,
             1_000,
             "等待回答",
             Some(payload),
             false,
-        );
+        ));
     }
     let inst = {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::database::dao::question_wait::instance_payload_of(&conn, "claude", SID)
+        crate::database::dao::question_wait::instance_payload_of(&conn, "claude", &sid)
             .map(|(id, _)| id)
-            .unwrap_or_default()
+            .filter(|id| !id.is_empty())
+            .expect("seeded Claude question must have a nonempty instance")
     };
-    crate::monitor::hooks::seed_generation_proof("claude", SID, "mark", &inst);
+    crate::monitor::hooks::seed_generation_proof("claude", &sid, "mark", &inst);
 
     // state：DeviceStore::Global + Claude 会话（真实发送走 store.with → 全局 DB）
     let screens: Vec<Vec<String>> = vec![screen_fixtures::multi_option_focus()];
@@ -940,7 +941,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     let spool_dir = temp.path().to_path_buf();
     let questions = crate::inject::question::parse_questions(payload).unwrap();
     let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(
-        serde_json::json!({"sessionId": SID, "questionId": "test", "questionnaireAnchor": "test",
+        serde_json::json!({"sessionId": &sid, "questionId": "test", "questionnaireAnchor": "test",
             "answers": [{"questionIndex": 0, "selectedIndices": [0]}]}),
     )
     .unwrap();
@@ -989,7 +990,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         .expect("send must reach the DB recheck lock point");
     // 等待 DB 期间外部 hook 写入目标 spool。
     let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
-        r#"{{"session_id":"{SID}","hook_event_name":"Stop"}}"#
+        r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
     ))
     .unwrap();
     crate::monitor::hook_listener::write_event_file(
@@ -999,7 +1000,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     )
     .unwrap();
     assert!(
-        crate::monitor::hooks::has_pending_clear_for(&spool_dir, SID),
+        crate::monitor::hooks::has_pending_clear_for(&spool_dir, &sid),
         "前置：目标 spool 必须对发键闸可见"
     );
     // 只读目录：read_dir 可读、remove_file 失败 → 三态复查未知（清理失败）。
@@ -1018,10 +1019,11 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     let scan_dir = spool_dir.clone();
     let scan = std::thread::spawn({
         let block_tx = block_tx.clone();
+        let sid = sid.clone();
         move || {
             crate::monitor::hooks::set_block_lock_hook(
                 std::thread::current().id(),
-                SID,
+                &sid,
                 Some(block_tx),
             );
             let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
@@ -1057,14 +1059,14 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     std::fs::set_permissions(&spool_dir, original_perms).unwrap();
     assert!(scan_ok, "扫描必须成功提交（清理失败走阻断而非回滚）");
     assert!(
-        crate::monitor::hooks::has_pending_clear_block(SID),
+        crate::monitor::hooks::has_pending_clear_block(&sid),
         "清理失败后必须保留阻写"
     );
     // 收尾：清掉全局 DB 中本用例的标记，避免污染其他用例。
     let conn = crate::database::connection::DB
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _ = crate::database::dao::question_wait::clear_checked(&conn, "claude", SID);
+    assert!(crate::database::dao::question_wait::clear_checked(&conn, "claude", &sid));
 }
 
 /// **1.x 同消息终态 + 残留 pending（真实 SQLite）**：assistant 消息带 `finish=stop`

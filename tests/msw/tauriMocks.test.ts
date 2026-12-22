@@ -78,22 +78,22 @@ describe("Tauri mock", () => {
     expect(s.detailRetentionDays).toBe(30);
   });
 
-  // 采集结果样例固定为 7 源且含 1 个失败源：设置页「用量采集状态」（Task 24）的目验入口
-  it("mocks usage_collect with 7 sources including one failure", async () => {
+  // 采集结果样例固定为 9 源且含 1 个失败源：设置页「用量采集状态」（Task 24）的目验入口
+  it("mocks usage_collect with 9 sources including one failure", async () => {
     const c = (await invoke("usage_collect", { force: true })) as {
       sources: { sourceId: string; ok: boolean; errorCode?: string }[];
       totalNewRecords: number;
       durationMs: number;
     };
-    expect(c.sources).toHaveLength(7);
+    expect(c.sources).toHaveLength(9);
     expect(c.sources.filter((x) => !x.ok)).toHaveLength(1);
     expect(c.sources.find((x) => !x.ok)?.errorCode).toBe("usage-source-db-open");
     expect(c.totalNewRecords).toBeGreaterThan(0);
     expect(c.durationMs).toBeGreaterThan(0);
   });
 
-  // Task 4：费用时序 mock（双币、三维、桶/系列对齐、定点金额串）。
-  it("mocks usage_cost_trend with contract shape for three views", async () => {
+  // Task 4：费用时序 mock（双币、四视图、桶/系列对齐、定点金额串）。
+  it("mocks usage_cost_trend with contract shape for four views", async () => {
     const topKeys = [
       "buckets",
       "dailyFallback",
@@ -112,7 +112,7 @@ describe("Tauri mock", () => {
       "unplaceableTokens",
       "view",
     ].sort();
-    for (const view of ["billingProfile", "model", "total"]) {
+    for (const view of ["billingProfile", "model", "tool", "total"]) {
       const t = (await invoke("usage_cost_trend", {
         range: { preset: "last7d" },
         view,

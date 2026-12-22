@@ -158,4 +158,59 @@ describe("computePetStatus", () => {
     );
     expect(second.cards.find((x) => x.id === "c")).toBeUndefined();
   });
+
+  it("待核对期间不显示运行或等待卡，确认空闲后只提醒一次", () => {
+    const active = computePetStatus([mk("agy", "processing")], null, 0);
+    const pending = computePetStatus(
+      [mk("agy", "processing", { statusUncertain: true })],
+      active.state,
+      1000
+    );
+    expect(pending.cards).toEqual([]);
+    const ambiguous = computePetStatus(
+      [mk("agy", "idle", { statusUncertain: true })],
+      pending.state,
+      2000
+    );
+    expect(ambiguous.events).toEqual({ newCompletion: [], newWaiting: [] });
+    const confirmed = computePetStatus([mk("agy", "idle")], ambiguous.state, 3000);
+    expect(confirmed.events.newCompletion).toEqual(["agy"]);
+    expect(
+      computePetStatus([mk("agy", "idle")], confirmed.state, 4000).events.newCompletion
+    ).toEqual([]);
+  });
+
+  it("M4：statusUncertain=true 绿态不触发 completion / newCompletion / unread，也不渲染 done 卡", () => {
+    const first = computePetStatus(
+      [mk("u1", "idle", { unread: true, statusUncertain: true, form: "app" })],
+      null,
+      0
+    );
+    expect(first.cards.find((x) => x.id === "u1")).toBeUndefined();
+    expect(first.state.u1.unread).toBe(false);
+    expect(first.state.u1.light).toBeNull();
+
+    const s1 = computePetStatus([mk("u2", "thinking")], null, 0);
+    const s2 = computePetStatus([mk("u2", "idle", { statusUncertain: true })], s1.state, 1000);
+    expect(s2.events.newCompletion).toEqual([]);
+    expect(s2.cards.find((x) => x.id === "u2")).toBeUndefined();
+    expect(s2.state.u2.unread).toBe(false);
+    expect(s2.state.u2.light).toBeNull();
+  });
+
+  it("M4：红灯同色下 pendingObjectId 变化触发 newWaiting；相同 ID 不重复提醒", () => {
+    const s1 = computePetStatus([mk("a", "waiting", { pendingObjectId: "p1" })], null, 0);
+    expect(s1.state.a.pendingObjectId).toBe("p1");
+    expect(s1.events.newWaiting).toEqual([]);
+
+    const s2 = computePetStatus([mk("a", "waiting", { pendingObjectId: "p1" })], s1.state, 1000);
+    expect(s2.events.newWaiting).toEqual([]);
+
+    const s3 = computePetStatus([mk("a", "waiting", { pendingObjectId: "p2" })], s2.state, 2000);
+    expect(s3.events.newWaiting).toEqual(["a"]);
+    expect(s3.state.a.pendingObjectId).toBe("p2");
+
+    const s4 = computePetStatus([mk("a", "waiting", { pendingObjectId: "p2" })], s3.state, 3000);
+    expect(s4.events.newWaiting).toEqual([]);
+  });
 });
