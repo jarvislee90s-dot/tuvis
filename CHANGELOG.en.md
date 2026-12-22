@@ -13,6 +13,46 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.7.2] - 2026-12-20
+
+### Fixed
+
+- **Enabled Codex Desktop native queue sending in Release builds (macOS & Windows).** Fixed v0.7.1 official Release builds omitting `codex-ordinary-native` and the `--tuvis-nq-reader-v1` isolated reader, which caused macOS and Windows clients to fall back to the legacy Desktop IPC path and show `capability_unverified`. Added the release-capable `codex-ordinary-native` Cargo feature (`codex-ordinary-native-dev` remains as a compatible alias) and enabled it in `release.yml` and CI.
+- **Built-in verified contract fingerprint (Option A).** Official builds now embed the live-verified `codex queue` contract fingerprint (`60570621…`) without pinning Codex app versions or binary hashes, so users can send immediately without running an offline registration script. Every action still performs full runtime read-only verification of the officially signed host, bundled Mach-O/EXE, live `argv`, `queue_1.sqlite` schema, and `formal` contract; upstream contract drift still fails closed, and local `evidence-v1.json` revocations or corruption always override the built-in entry.
+
+### Upgrade notes
+
+- **macOS Accessibility re-authorization:** The official `Tuvis.app` binary uses a separate signature from dev builds. To use narrow AX stop/continue in the official app, re-enable Accessibility permission for `Tuvis.app` under System Settings → Privacy & Security → Accessibility.
+
+### Engineering
+
+- Hardened macOS `evidence-v1.json` reading with `file.take(EVIDENCE_MAX_BYTES + 1)` against TOCTOU growth, and added unit tests covering built-in contract hash parity and local-vs-builtin resolution precedence.
+
+## [0.7.1] - 2026-12-19
+
+### Added
+
+- **Native Codex Desktop queue sending on macOS and Windows (dev feature).** When Desktop IPC is unavailable, both platforms now share the official bundled `codex queue` route (macOS strictly selects the signed Mach-O `CodexCLI.app/Contents/MacOS/codex` and rejects shell wrappers; Windows accepts only the official packaged EXE), supporting plain text, workspace path-reference attachments, and a Tuvis local busy queue (edit, withdraw, pause/resume FIFO, idle auto-dispatch) with zero automatic fallback to legacy AX/UIA text injection.
+- **macOS narrow AX stop/continue and three-state auto-resume.** Added strict window-title matching for the single-window Codex Desktop app (preventing cross-thread mix-ups) and aligned three distinct control states: **normal idle** (`Send`, auto-releasing `nq_turn_aborted` barriers and clearing `interrupt_pending`), **running** (`Stop` when empty, `Add to queue` when drafting), and **paused after interrupt** (`Continue` when empty, compact `Continue` + `Add to queue` when drafting). Added the read-only `GET /codex/stop-escape` polling endpoint carrying `barrierBlocked`, `queuePaused`, and `localQueuedCount` summaries.
+- **Read-only pending cards.** The isolated reader and rollout reader now extract pending `plan`, `request_user_input`, and `require_escalated` approval notices, displayed read-only on mobile alongside the narrow stop escape entry.
+
+### Fixed
+
+- **Unblocked queues and composer after interrupts.** Isolated auto-release of `nq_turn_aborted` (confirmed delivered then interrupted) from genuinely unknown failures (corruption, host generation change, ambiguous user messages). Stop verification now recognizes Codex's closing reply (`task_complete` after interrupt) instead of reporting an uncertain stop, and interrupted turns no longer stay stuck in "Thinking" in the sidebar.
+- **Stale state, blocked pre-upload, and high latency.** Manual reconciliation and queue-panel polling now refresh `send-info`; `ordinary_native` sessions keep the `+` button enabled for `local_path` pre-upload while temporarily unsendable. macOS AX traversal moved from $O(N^2)$ to $O(N)$ hash-bucket deduplication with a merged single-pass Stop/Continue walk plus short caches (10s PID, 1.2s escape probe, 2s host scan), and the local queue keeps a 1s cadence while pending items exist.
+- **Merge regressions and UI polish.** Hid disallowed `none`-evidence chips in `CodexOperationToolbar`, hid unsupported prioritize buttons and Codex subagent chips, restored `desktop_ax` receipts, `queueOnlyBySession`, and staging drag-and-drop, and cleared `react-hooks` lint errors.
+
+### Upgrade notes
+
+- **Windows stays zero-UIA.** The unverified Windows UIA stop/continue path (`windows_uia.rs`) has been removed. Windows currently ships native `codex queue` sending and local queueing (still preferring Desktop IPC when available). macOS stop/continue requires Accessibility permission for Tuvis.
+- **Dev feature and evidence gates.** Ordinary native queue sending remains gated behind `codex-ordinary-native-dev` / `windows-codex-ordinary-native-dev` debug features and the local `evidence-v1.json` file; Release guards remain intact.
+- **Genuinely unknown actions still require verification.** Crashes, malformed rollouts, host generation changes, and ambiguous user messages keep conservative barriers until checked on the desktop.
+
+### Engineering
+
+- Extracted cross-platform `codex-native-queue-core` / `codex-ordinary-native-dev` Cargo features, `posix_process` / `posix_sqlite` isolated reader layers, and macOS `KernelPrimitives`; updated `dev-preflight.mjs` and `register-ordinary-queue-evidence.mjs`.
+- Simplified window lookup in `macos_ax.rs` and continue handlers in `MessageComposer.tsx`, and removed 382 unrelated historical evidence files from the branch.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

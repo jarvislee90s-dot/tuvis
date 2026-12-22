@@ -45,6 +45,7 @@ import {
   toggleChannel,
   toggleHeadless,
   toggleCodexAutoAdapt,
+  setWindowsCodexTextPreference,
   setHeadlessLimits,
   type RemoteDevice,
   type RemoteStatus,
@@ -670,6 +671,34 @@ export function RemoteSection() {
       toast.error(formatInvokeError(e, t));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // M2：Windows 文本路由的两个**正交**偏好落盘（原生线程发送 / Desktop IPC 文本
+  // 兼容）。与上面的自动适配开关**不是同一个键**——旧开关只管探测，这里只管新
+  // 文本动作的路由偏好；两者互不迁移、互不推断。
+  //
+  // 写失败（后端只在真正落库后才返回成功）→ 如实提示「未能保存设置」并**刷新
+  // status**（让开关回到后端真值），不假装成功、不本地回弹。
+  const [windowsTextBusy, setWindowsTextBusy] = useState(false);
+  const applyWindowsCodexText = async (kind: "native_thread" | "ipc_text_compat", v: boolean) => {
+    if (windowsTextBusy) return;
+    setWindowsTextBusy(true);
+    try {
+      await setWindowsCodexTextPreference(kind, v);
+      await refreshStatus();
+    } catch (e) {
+      // 后端错误串带 `CODE:` 前缀时按码取本地化文案；未知码原样回显。
+      // 另附一句固定的「未能保存设置」兜底（不把机器码当人话）。
+      const detail = formatInvokeError(e, t);
+      toast.error(
+        detail === String(e)
+          ? `${t("settings.remote.codexWindowsTextSettingFailed")}（${detail}）`
+          : detail
+      );
+      await refreshStatus();
+    } finally {
+      setWindowsTextBusy(false);
     }
   };
 
@@ -1342,6 +1371,12 @@ export function RemoteSection() {
               loaded={status !== null}
               busy={busy}
               onToggle={(v) => void applyCodexAdapt(v)}
+              // M2：Windows 文本路由两偏好（可选字段——缺席 = 该构建无此能力，
+              // 组件据此**不渲染**那两个开关）。
+              windowsText={status?.codexWindowsText ?? null}
+              windowsTextBusy={windowsTextBusy}
+              onToggleNativeThread={(v) => void applyWindowsCodexText("native_thread", v)}
+              onToggleIpcTextCompat={(v) => void applyWindowsCodexText("ipc_text_compat", v)}
             />
           </ToolConfigCard>
           {/* DSH 远控（T01）：与 Codex APP 同款工具卡——单开关推进安装/授权/卸载，

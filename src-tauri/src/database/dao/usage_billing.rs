@@ -4,19 +4,27 @@
 //! `usage_billing_state` 只保留当前版本（singleton=1），`usage_billing_revision` 保留
 //! 每次提交的历史快照——撤销也走「追加新版本」，绝不删除历史。
 //!
-//! 错误约定：所有 SQLite / JSON 读写失败统一收敛为 `usage-db-failed`，不得吞错；
+//! 错误约定：SQLite 或损坏 JSON 仍报 `usage-db-failed`；仅未知来源规则做保留式前向兼容；
 //! 版本冲突属于业务错误，返回 `usage-settings-invalid`（detail 逐字固定）。
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 
 use crate::services::usage::v2::model::{
-    BillingConfig, BillingRevision, PriceCurrency, PricingStatus, TimePriceTimezone,
-    TimePriceWindow,
+    BillingConfig, BillingProfile, BillingRevision, PriceCurrency, PricingStatus,
+    TimePriceTimezone, TimePriceWindow, UsageSourceId,
 };
 use crate::services::usage::UsageError;
 
+const DECODE_FAILED: &str = "billing config decode failed";
+
 fn db_failed(context: &str, err: impl std::fmt::Display) -> UsageError {
     UsageError::new("usage-db-failed", format!("{context}: {err}"))
+}
+
+fn invalid(detail: impl Into<String>) -> UsageError {
+    UsageError::new("usage-settings-invalid", detail)
 }
 
 fn empty_config() -> BillingConfig {
@@ -28,46 +36,182 @@ fn empty_config() -> BillingConfig {
     }
 }
 
-fn parse_config(json: &str) -> Result<BillingConfig, UsageError> {
-    serde_json::from_str(json).map_err(|e| db_failed("billing config decode failed", e))
+/// 保留旧版不能解释的规则的原始 JSON，不经 Value 重新序列化。
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfig {
+    revision: i64,
+    profiles: Vec<BillingProfile>,
+    rules: Vec<Box<RawValue>>,
+    pricing_rules: Vec<Box<RawValue>>,
 }
 
-/// 当前 revision；无 state 行 = 0。SQLite 错误必须上抛。
-fn current_revision(conn: &Connection) -> Result<i64, UsageError> {
-    conn.query_row(
-        "SELECT revision FROM usage_billing_state WHERE singleton = 1",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .map_err(|e| db_failed("billing state read failed", e))
-    .map(|revision| revision.unwrap_or(0))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleRefs {
+    id: String,
+    billing_profile_id: Option<String>,
 }
 
-/// 读取当前有效配置；无 state 行返回 revision=0 的空配置。
-pub fn load_config_conn(conn: &Connection) -> Result<BillingConfig, UsageError> {
-    let row: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT revision, config_json FROM usage_billing_state WHERE singleton = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| db_failed("billing state read failed", e))?;
-    match row {
-        None => Ok(empty_config()),
-        Some((revision, json)) => {
-            let mut config = parse_config(&json)?;
-            // 以列值为权威，防止 JSON 内部 revision 与 state 列漂移。
-            config.revision = revision;
-            Ok(config)
-        }
+struct OpaqueRule {
+    raw: Box<RawValue>,
+    refs: RuleRefs,
+}
+
+#[derive(Default)]
+struct OpaqueRules {
+    billing: Vec<OpaqueRule>,
+    pricing: Vec<OpaqueRule>,
+}
+
+impl OpaqueRules {
+    fn is_empty(&self) -> bool {
+        self.billing.is_empty() && self.pricing.is_empty()
     }
 }
 
-/// 在**短事务**内比较 expected revision、追加历史快照并更新当前 state。
-///
-/// `config.revision` 会被改写为 `current + 1` 后序列化；事务提交前任何失败都回滚。
+/// 只有唯一不兼容点是未知 sourceId 才能跳过；用已知枚举值对其余形状做严格复验。
+fn split_rules<T: DeserializeOwned>(
+    rows: Vec<Box<RawValue>>,
+) -> Result<(Vec<T>, Vec<OpaqueRule>), UsageError> {
+    let mut known = Vec::new();
+    let mut opaque = Vec::new();
+    for raw in rows {
+        match serde_json::from_str(raw.get()) {
+            Ok(rule) => known.push(rule),
+            Err(error) => {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(raw.get()).map_err(|e| db_failed(DECODE_FAILED, e))?;
+                let source = value
+                    .pointer_mut("/identity/sourceId")
+                    .ok_or_else(|| db_failed(DECODE_FAILED, &error))?;
+                if source.as_str().is_none_or(|s| s.trim().is_empty())
+                    || serde_json::from_value::<UsageSourceId>(source.clone()).is_ok()
+                {
+                    return Err(db_failed(DECODE_FAILED, error));
+                }
+                *source = serde_json::Value::String(UsageSourceId::Codex.db_id().to_string());
+                serde_json::from_value::<T>(value).map_err(|e| db_failed(DECODE_FAILED, e))?;
+                let refs =
+                    serde_json::from_str(raw.get()).map_err(|e| db_failed(DECODE_FAILED, e))?;
+                opaque.push(OpaqueRule { raw, refs });
+            }
+        }
+    }
+    Ok((known, opaque))
+}
+
+fn parse_config(json: &str) -> Result<(BillingConfig, OpaqueRules), UsageError> {
+    if let Ok(config) = serde_json::from_str(json) {
+        return Ok((config, OpaqueRules::default()));
+    }
+    let raw: StoredConfig = serde_json::from_str(json).map_err(|e| db_failed(DECODE_FAILED, e))?;
+    let (rules, billing) = split_rules(raw.rules)?;
+    let (pricing_rules, pricing) = split_rules(raw.pricing_rules)?;
+    // 不能通过重组数组掩盖其它错误（例如重复的外层字段）。
+    if billing.is_empty() && pricing.is_empty() {
+        return serde_json::from_str(json)
+            .map(|cfg| (cfg, OpaqueRules::default()))
+            .map_err(|e| db_failed(DECODE_FAILED, e));
+    }
+    Ok((
+        BillingConfig {
+            revision: raw.revision,
+            profiles: raw.profiles,
+            rules,
+            pricing_rules,
+        },
+        OpaqueRules { billing, pricing },
+    ))
+}
+
+fn current_config_row(conn: &Connection) -> Result<Option<(i64, String)>, UsageError> {
+    conn.query_row(
+        "SELECT revision, config_json FROM usage_billing_state WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| db_failed("billing state read failed", e))
+}
+
+/// 已知规则供旧版费用与设置页读取；未知规则留在库里。
+pub fn load_config_conn(conn: &Connection) -> Result<BillingConfig, UsageError> {
+    let Some((revision, json)) = current_config_row(conn)? else {
+        return Ok(empty_config());
+    };
+    let (mut config, opaque) = parse_config(&json)?;
+    if !opaque.is_empty() {
+        log::warn!(
+            "usage billing: skipping {} billing and {} pricing rule(s) with unknown sourceId",
+            opaque.billing.len(),
+            opaque.pricing.len()
+        );
+    }
+    // 以列值为权威，防止 JSON 内部 revision 与 state 列漂移。
+    config.revision = revision;
+    Ok(config)
+}
+
+fn encode_config(config: BillingConfig, opaque: OpaqueRules) -> Result<String, UsageError> {
+    let encode_error = |e| db_failed("billing config encode failed", e);
+    if opaque.is_empty() {
+        return serde_json::to_string(&config).map_err(encode_error);
+    }
+    for rule in &opaque.billing {
+        if config.rules.iter().any(|known| known.id == rule.refs.id) {
+            return Err(invalid(format!(
+                "billing rule ID reserved by a newer version: {}",
+                rule.refs.id
+            )));
+        }
+        if let Some(id) = rule
+            .refs
+            .billing_profile_id
+            .as_deref()
+            .filter(|id| !config.profiles.iter().any(|profile| profile.id == *id))
+        {
+            return Err(invalid(format!(
+                "billing profile still used by a newer rule: {id}"
+            )));
+        }
+    }
+    for rule in &opaque.pricing {
+        if config
+            .pricing_rules
+            .iter()
+            .any(|known| known.id == rule.refs.id)
+        {
+            return Err(invalid(format!(
+                "pricing rule ID reserved by a newer version: {}",
+                rule.refs.id
+            )));
+        }
+    }
+    let mut rules = config
+        .rules
+        .iter()
+        .map(to_raw_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(encode_error)?;
+    let mut pricing_rules = config
+        .pricing_rules
+        .iter()
+        .map(to_raw_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(encode_error)?;
+    rules.extend(opaque.billing.into_iter().map(|rule| rule.raw));
+    pricing_rules.extend(opaque.pricing.into_iter().map(|rule| rule.raw));
+    serde_json::to_string(&StoredConfig {
+        revision: config.revision,
+        profiles: config.profiles,
+        rules,
+        pricing_rules,
+    })
+    .map_err(encode_error)
+}
+
+/// 保存或撤销本版本可读的配置，同时原样带回事务内读到的未知规则。
 pub fn commit_config_conn(
     conn: &mut Connection,
     config: &BillingConfig,
@@ -78,22 +222,22 @@ pub fn commit_config_conn(
         .transaction()
         .map_err(|e| db_failed("billing transaction begin failed", e))?;
 
-    let current = current_revision(&tx)?;
+    let row = current_config_row(&tx)?;
+    let current = row.as_ref().map_or(0, |(revision, _)| *revision);
     if current != expected_revision {
-        return Err(UsageError::new(
-            "usage-settings-invalid",
-            "billing revision conflict",
-        ));
+        return Err(invalid("billing revision conflict"));
     }
-
+    let opaque = match row {
+        Some((_, json)) => parse_config(&json)?.1,
+        None => OpaqueRules::default(),
+    };
     let new_revision = current
         .checked_add(1)
         .ok_or_else(|| db_failed("billing revision overflow", current))?;
 
     let mut stored = config.clone();
     stored.revision = new_revision;
-    let json =
-        serde_json::to_string(&stored).map_err(|e| db_failed("billing config encode failed", e))?;
+    let json = encode_config(stored, opaque)?;
 
     // 先写历史快照，再换当前 state；同一事务内失败整体回滚。
     tx.execute(
@@ -120,8 +264,7 @@ pub fn commit_config_conn(
     })
 }
 
-/// 读取指定历史 revision 的快照；不存在返回 `None`。
-/// revision 0 表示「空配置」，没有历史行，因此也返回 `None`（调用方按空配置处理）。
+/// 读取指定历史快照。无法解释的版本不允许整份回滚，避免抹掉未知规则。
 pub fn load_revision_conn(
     conn: &Connection,
     revision: i64,
@@ -132,7 +275,7 @@ pub fn load_revision_conn(
     let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT revision, config_json FROM usage_billing_revision WHERE revision = ?1",
-            params![revision],
+            [revision],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -140,7 +283,12 @@ pub fn load_revision_conn(
     match row {
         None => Ok(None),
         Some((stored_revision, json)) => {
-            let mut config = parse_config(&json)?;
+            let (mut config, opaque) = parse_config(&json)?;
+            if !opaque.is_empty() {
+                return Err(invalid(
+                    "billing history with unknown rules requires a newer version",
+                ));
+            }
             config.revision = stored_revision;
             Ok(Some(config))
         }
@@ -757,3 +905,151 @@ pub fn load_latest_fx_conn(conn: &Connection) -> Result<Option<FxRecord>, UsageE
     .optional()
     .map_err(|e| db_failed("pricing fx latest read failed", e))
 }
+
+// ==== usage 自省锁：以下为排除区（测试代码），勿删勿复制 ====
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    const UNKNOWN_RULE: &str = r#"{ "id":"future", "identity":{"sourceId":"antigravity-app","observedProvider":null,"modelId":"gemini"}, "match":"exact", "billingProfileId":"p", "effectiveFrom":0, "effectiveTo":null, "mixed":false, "futureField":42 }"#;
+    const UNKNOWN_PRICE: &str = r#"{ "id":"future-price", "identity":{"sourceId":"antigravity-app","observedProvider":null,"modelId":"gemini"}, "match":"exact", "reference":{"providerId":"p","modelId":"m"}, "futureField":true }"#;
+
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE usage_billing_state (singleton INTEGER PRIMARY KEY, revision INTEGER, config_json TEXT);
+             CREATE TABLE usage_billing_revision (revision INTEGER PRIMARY KEY, committed_at INTEGER, config_json TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn seed(db: &Connection, rule: &str) {
+        let known = UNKNOWN_RULE
+            .replace("antigravity-app", "codex")
+            .replace("\"future\"", "\"known\"");
+        let json = format!(
+            r#"{{"revision":1,"profiles":[{{"id":"p","name":"P","kind":"officialSubscription","note":"","archived":false}}],"rules":[{known},{rule}],"pricingRules":[{UNKNOWN_PRICE}]}}"#
+        );
+        db.execute("INSERT INTO usage_billing_state VALUES (1,1,?1)", [json])
+            .unwrap();
+    }
+
+    fn state(db: &Connection) -> String {
+        db.query_row("SELECT config_json FROM usage_billing_state", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn reads_known_rules_and_preserves_exact_unknown_json_on_save() {
+        let mut db = db();
+        seed(&db, UNKNOWN_RULE);
+        let before = state(&db);
+        let mut config = load_config_conn(&db).unwrap();
+        assert_eq!(config.rules.len(), 1);
+        assert_eq!(config.rules[0].id, "known");
+        assert!(config.pricing_rules.is_empty());
+        assert_eq!(state(&db), before);
+        config.profiles[0].name = "Renamed".into();
+        assert_eq!(
+            commit_config_conn(&mut db, &config, 1, 42)
+                .unwrap()
+                .revision,
+            2
+        );
+        let saved = state(&db);
+        assert!(saved.contains(UNKNOWN_RULE));
+        assert!(saved.contains(UNKNOWN_PRICE));
+        assert_eq!(load_config_conn(&db).unwrap().profiles[0].name, "Renamed");
+        let history: String = db
+            .query_row(
+                "SELECT config_json FROM usage_billing_revision WHERE revision=2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, saved);
+    }
+
+    #[test]
+    fn malformed_unknown_source_rule_is_not_hidden() {
+        let db = db();
+        seed(
+            &db,
+            &UNKNOWN_RULE.replace("\"mixed\":false", "\"mixed\":42"),
+        );
+        assert_eq!(load_config_conn(&db).unwrap_err().code, "usage-db-failed");
+    }
+
+    #[test]
+    fn save_rejects_opaque_id_collision_and_dangling_profile() {
+        let mut db = db();
+        seed(&db, UNKNOWN_RULE);
+        let before = state(&db);
+        let mut candidate = load_config_conn(&db).unwrap();
+        candidate.rules[0].id = "future".into();
+        assert_eq!(
+            commit_config_conn(&mut db, &candidate, 1, 42)
+                .unwrap_err()
+                .code,
+            "usage-settings-invalid"
+        );
+        candidate.rules.clear();
+        candidate.profiles.clear();
+        assert_eq!(
+            commit_config_conn(&mut db, &candidate, 1, 42)
+                .unwrap_err()
+                .code,
+            "usage-settings-invalid"
+        );
+        assert_eq!(state(&db), before);
+        let revisions: i64 = db
+            .query_row("SELECT COUNT(*) FROM usage_billing_revision", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(revisions, 0);
+    }
+
+    #[test]
+    fn undo_can_restore_known_snapshot_but_never_replace_unknown_rules() {
+        let mut db = db();
+        seed(&db, UNKNOWN_RULE);
+        let before = state(&db);
+        db.execute(
+            "INSERT INTO usage_billing_revision VALUES (2,1,?1)",
+            [&before],
+        )
+        .unwrap();
+        assert_eq!(
+            load_revision_conn(&db, 2).unwrap_err().code,
+            "usage-settings-invalid"
+        );
+        let mut known = load_config_conn(&db).unwrap();
+        known.profiles[0].name = "Previous".into();
+        db.execute(
+            "INSERT INTO usage_billing_revision VALUES (1,0,?1)",
+            [serde_json::to_string(&known).unwrap()],
+        )
+        .unwrap();
+        let target = load_revision_conn(&db, 1).unwrap().unwrap();
+        db.execute("UPDATE usage_billing_state SET revision=2", [])
+            .unwrap();
+        let stale = commit_config_conn(&mut db, &target, 1, 42).unwrap_err();
+        assert_eq!(stale.detail, "billing revision conflict");
+        assert_eq!(state(&db), before);
+        assert_eq!(
+            commit_config_conn(&mut db, &target, 2, 42)
+                .unwrap()
+                .revision,
+            3
+        );
+        let saved = state(&db);
+        assert!(saved.contains(UNKNOWN_RULE));
+        assert!(saved.contains(UNKNOWN_PRICE));
+        assert_eq!(load_config_conn(&db).unwrap().profiles[0].name, "Previous");
+    }
+}
+// ==== usage 自省锁：排除区结束，勿删勿复制 ====

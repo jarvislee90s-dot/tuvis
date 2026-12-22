@@ -23,6 +23,17 @@ describe("tauri:dev 移动产物前置链", () => {
   it("tauri:dev 在启动 tauri dev 之前构建移动产物", () => {
     const dev = pkg.scripts["tauri:dev"];
     expect(dev, "tauri:dev 脚本必须存在").toBeTruthy();
+    if (dev.includes("dev-preflight.mjs --launch")) {
+      const preflight = readFileSync(resolve(repoRoot, "scripts/dev-preflight.mjs"), "utf8");
+      const mobileAt = preflight.indexOf('spawnSync("pnpm", ["build:mobile"]');
+      const abortAt = preflight.indexOf("if (built.status !== 0)");
+      expect(
+        mobileAt,
+        "dev-preflight.mjs 必须调用 build:mobile（否则 /m 伺服旧产物）"
+      ).toBeGreaterThanOrEqual(0);
+      expect(abortAt, "build:mobile 失败必须中止，不带旧产物启动").toBeGreaterThan(mobileAt);
+      return;
+    }
     const mobileAt = dev.indexOf("build:mobile");
     const tauriAt = dev.indexOf("tauri dev");
     expect(
@@ -35,6 +46,12 @@ describe("tauri:dev 移动产物前置链", () => {
 
   it("前置链用 && 串联：移动构建失败即中止，不带旧产物启动", () => {
     const dev = pkg.scripts["tauri:dev"];
+    if (dev.includes("dev-preflight.mjs --launch")) {
+      const preflight = readFileSync(resolve(repoRoot, "scripts/dev-preflight.mjs"), "utf8");
+      expect(preflight).toContain('spawnSync("pnpm", ["build:mobile"]');
+      expect(preflight).toContain("if (built.status !== 0)");
+      return;
+    }
     // 片段间必须是 &&（顺序执行且失败短路），不允许 ; 或 & 这类失败仍继续的分隔。
     const chain = dev.split("&&").map((part) => part.trim());
     expect(chain.length).toBeGreaterThanOrEqual(3);

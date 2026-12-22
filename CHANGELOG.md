@@ -8,6 +8,46 @@
      存在；新增版本时两份文件同批更新（发版文档纪律见 docs/operations/RELEASE.md）。
      网站（tuvis-website）构建时按双源同步：本文件 → 中文站，CHANGELOG.en.md → 英文站。 -->
 
+## [0.7.2] - 2026-12-20
+
+### 修复
+
+- **正式版启用 Codex Desktop 原生队列发送（macOS & Windows）**。修复 v0.7.1 正式版（Release）未编入 `codex-ordinary-native` 与 `--tuvis-nq-reader-v1` 隔离读者、导致自动退回旧 Desktop IPC 并误报「当前 Codex 桌面版本未验证远程发送能力（`capability_unverified`）」的问题。新增可进入正式版的 `codex-ordinary-native` Cargo 特性（`codex-ordinary-native-dev` 保留为兼容别名），并在 `release.yml` 与 CI 中正式启用。
+- **内置已实机验证的契约指纹（方案 A）**。随正式版内置经实机验证的 `codex queue` 契约指纹 `60570621…`（不锁 Codex 版本号或二进制哈希），用户安装正式版即可开箱使用，无需手工运行离线登记脚本。运行期仍对官方签名宿主、包内 Mach-O/EXE、实时 `argv` / `queue_1.sqlite` schema / `formal` 契约执行完整只读核验；一旦上游契约变更仍自动 fail-closed 停发，且本机 `evidence-v1.json` 的撤销或损坏记录始终优先覆盖内置项。
+
+### 升级须知
+
+- **macOS 辅助功能重新授权**：正式版 `Tuvis.app` 使用独立签名，首次在正式版中使用极窄 AX 停止/继续控制时，请在「系统设置 → 隐私与安全性 → 辅助功能」中为正式版 `Tuvis.app` 开启授权。
+
+### 工程
+
+- `evidence.rs` 为 macOS 证据读取补充 `file.take(EVIDENCE_MAX_BYTES + 1)` 上限保护（防 TOCTOU 文件增长），并新增内置契约哈希一致性与优先级单测。
+
+## [0.7.1] - 2026-12-19
+
+### 新增
+
+- **Codex Desktop 双端原生队列发送（开发特性）**。Desktop IPC 不可用时，macOS 与 Windows 统一走官方签名包内的 `codex queue` 原生通道（macOS 只认 Mach-O `CodexCLI.app/Contents/MacOS/codex`，拒绝 shell 包装脚本；Windows 仅认官方包内 EXE），支持纯文本、工作区路径型图片/文件附件与忙时 Tuvis 本地队列（编辑、撤回、暂停/恢复 FIFO、空闲自动派发），且不自动回落旧 AX / UIA 文本注入。
+- **macOS 极窄 AX 停止/继续与三态自动续发**。针对 Codex Desktop 单窗口应用新增严格窗口标题对位（防跨线程串台），独立识别并对齐三种控制态：**正常空闲**（`发送`、自动释放 `nq_turn_aborted` 遗留屏障并清理解除 `interrupt_pending`）、**运行中**（空稿主位 `停止`、有稿主位 `加入待发队列`）、**中断暂停**（空稿主位 `继续`、有稿紧凑位 `继续` + 主位 `加入待发队列`）。新增零写库、零签票的 `GET /codex/stop-escape` 只读轮询端点，同时附带 `barrierBlocked`、`queuePaused` 与 `localQueuedCount` 队列状态摘要。
+- **只读待决卡片透出**。隔离读者与普通 rollout 读取链路支持提取待决 `plan`、`request_user_input` 与 `require_escalated` 审批通知卡，前端以只读卡片提示用户回桌面处理并配合停止逃生入口。
+
+### 修复
+
+- **修复打断后锁死队列与输入框**。将 `nq_turn_aborted`（明确已送达后被打断）的自动释放与真实未知异常（损坏、换代、多消息歧义等）隔离；兼容 Codex 打断后补写「等待已中断。」+ `task_complete` 的收尾回复，不再误报「停止指令结果不确定」；修复被打断回合在侧边栏永久卡在「思考中」的问题。
+- **修复状态滞留、附件禁传与高延迟**。手动核对与队列面板轮询现在会同步刷新 `send-info`；`ordinary_native` 暂不可发期间允许继续预上传真实路径附件（保持 `+` 按钮可用）。macOS AX 探测从 $O(N^2)$ 优化为 $O(N)$ 分桶去重并合并 Stop/Continue 单趟遍历，增加 PID 10s、三态探测 1.2s 与宿主进程扫描 2s 短缓存；本地队列有待发任务时保持 1s 调度。
+- **修复合并回归与界面细节**。修复 `CodexOperationToolbar` 误显无证据操作芯片，隐藏原生队列不支持的插队按钮与 Codex 子 Agent chip；恢复 `desktop_ax` 回执、`queueOnlyBySession` 与仅暂存拖放，清理 `react-hooks` 规则告警。
+
+### 升级须知
+
+- **Windows 保持零 UIA**。已删除未经实机验证的 Windows UIA 停止/继续路径（`windows_uia.rs`）。Windows 侧当前仅提供原生 `codex queue` 发送与本地队列能力（Desktop IPC 可用时仍优先走 IPC）；macOS 停止/继续需在系统设置中向 Tuvis 授予辅助功能权限。
+- **开发模式与证据门控**。普通形态原生队列发送仍受 `codex-ordinary-native-dev` / `windows-codex-ordinary-native-dev` 调试特性及本机证据文件（`evidence-v1.json`）门控，Release 构建维持原有编译保护。
+- **真正未知的动作仍须核对**。遇到崩溃、rollout 损坏、宿主换代或多消息歧义等真实未知异常时，屏障仍保持保守锁止，请先到桌面端核对再手动继续队列。
+
+### 工程
+
+- 抽取跨平台 `codex-native-queue-core` / `codex-ordinary-native-dev` Cargo feature、`posix_process` / `posix_sqlite` 隔离读者层与 macOS `KernelPrimitives` 实机探测；适配 `dev-preflight.mjs` 与 `register-ordinary-queue-evidence.mjs`。
+- 简化 `macos_ax.rs` 窗口定位与 `MessageComposer.tsx` 继续回调样板，清理 382 个误入分支的历史证据文件。
+
 ## [0.7.0] - 2026-12-14
 
 ### 新增

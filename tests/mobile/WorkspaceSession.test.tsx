@@ -143,6 +143,12 @@ function installFetch(counters: Counters) {
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       const sessionId = url.searchParams.get("session_id") ?? "";
+      if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+        return new Response(
+          JSON.stringify({ paired: true, approved: true, hostId: "board-test-host" }),
+          { status: 200 }
+        );
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
@@ -442,6 +448,12 @@ function installDetailFetch(options: DetailFetchOptions = {}): string[] {
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       calls.push(url.pathname);
+      if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+        return new Response(
+          JSON.stringify({ paired: true, approved: true, hostId: "board-test-host" }),
+          { status: 200 }
+        );
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({

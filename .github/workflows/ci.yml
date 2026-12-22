@@ -194,7 +194,9 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       # --features marker-helper：让 tuvis-marker bin（Windows-only helper）进入门禁
       - run: cd src-tauri && cargo check --target x86_64-pc-windows-gnu --all-targets --features marker-helper
+      - run: cd src-tauri && cargo check --release --target x86_64-pc-windows-gnu --features marker-helper,codex-ordinary-native
       - run: cd src-tauri && cargo clippy --target x86_64-pc-windows-gnu --all-targets --features marker-helper -- -D warnings
+      - run: cd src-tauri && cargo clippy --target x86_64-pc-windows-gnu --all-targets --features marker-helper,codex-ordinary-native -- -D warnings
 
   opencode-macos:
     name: OpenCode macOS regression
@@ -223,6 +225,10 @@ jobs:
       - name: Run macOS DSH Web identity tests
         working-directory: src-tauri
         run: cargo test --locked --test dsh_web_home_r01_test -- --test-threads=1
+
+      - name: Check macOS Release with codex-ordinary-native
+        working-directory: src-tauri
+        run: cargo check --locked --release --features codex-ordinary-native
 
   build:
     name: Build verification

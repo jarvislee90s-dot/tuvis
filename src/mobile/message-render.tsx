@@ -943,25 +943,23 @@ export function useMessageRenderers({
               {m.content !== "" && (
                 <div
                   data-testid={`assistant-message-copy-${m.seq}`}
-                  className="mt-1 flex justify-end"
+                  className="mt-1.5 flex justify-start"
                 >
-                  <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copy")} />
+                  <CopyButton
+                    text={m.content}
+                    label={i18n.t("mobile.msgRender.copy")}
+                    variant="ghost"
+                  />
                 </div>
               )}
             </div>
           );
         case "user":
           // md-body：markdown 排版层（Bug 5——preflight 拍平标题/列表的修复锚点）
+          // 复制按钮由外层容器渲染在用户气泡外侧右下方。
           return (
-            <div>
-              <div className="md-body text-[length:var(--read-body,14px)]">
-                {renderMarkdown(m.content, messageId)}
-              </div>
-              {m.content !== "" && (
-                <div className="mt-1 flex justify-end">
-                  <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copy")} />
-                </div>
-              )}
+            <div className="md-body text-[length:var(--read-body,14px)]">
+              {renderMarkdown(m.content, messageId)}
             </div>
           );
         case "thinking":

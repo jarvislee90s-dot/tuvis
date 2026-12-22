@@ -400,3 +400,136 @@ it("only_capability_names_reasons_stay_in_details", () => {
   fireEvent.click(screen.getByTestId("codex-ops-details"));
   expect(open).toHaveBeenCalledTimes(1);
 });
+
+describe("P1-DIAG 操作资格与主行一致性", () => {
+  it("stale_without_reconnecting_hides_blocked_shipped_chips", () => {
+    render(
+      <CodexOperationToolbar
+        stale
+        operations={{
+          policyRevision: 12,
+          operations: {
+            send: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "none",
+              support: "identifying",
+              reasonCode: "capability_unverified",
+            },
+            command_approval: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "shipped",
+              support: "supported",
+              reasonCode: "operation_target_stale",
+            },
+          },
+        }}
+      />
+    );
+    expect(screen.queryByTestId("codex-ops-chip-command_approval")).toBeNull();
+    expect(screen.queryByTestId("codex-ops-chip-send")).toBeNull();
+    expect(screen.getByTestId("codex-ops-row").textContent).toContain(
+      i18n.t("mobile.codex.ops.noneAvailable")
+    );
+  });
+
+  it("capability_unverified_hides_chip_even_without_stale", () => {
+    render(
+      <CodexOperationToolbar
+        operations={{
+          policyRevision: 13,
+          operations: {
+            send: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "shipped",
+              support: "supported",
+              reasonCode: "capability_unverified",
+            },
+          },
+        }}
+      />
+    );
+    expect(screen.queryByTestId("codex-ops-chip-send")).toBeNull();
+  });
+
+  it("disallowed_none_evidence_hides_supported_chips_and_shows_none_available", () => {
+    render(
+      <CodexOperationToolbar
+        operations={{
+          policyRevision: 14,
+          operations: {
+            command_approval: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "none",
+              support: "supported",
+              reasonCode: "operation_no_evidence",
+            },
+            file_change_approval: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "none",
+              support: "supported",
+              reasonCode: null,
+            },
+          },
+        }}
+      />
+    );
+    expect(screen.queryByTestId("codex-ops-chip-command_approval")).toBeNull();
+    expect(screen.queryByTestId("codex-ops-chip-file_change_approval")).toBeNull();
+    const row = screen.getByTestId("codex-ops-row");
+    expect(row.textContent).toContain(i18n.t("mobile.codex.ops.noneAvailable"));
+    expect(row.textContent).not.toContain(i18n.t("mobile.codex.ops.labels.approve"));
+    expect(row.textContent).not.toContain(i18n.t("mobile.codex.ops.labels.fileApprove"));
+  });
+
+  it("disallowed_none_evidence_hides_unverified_while_keeping_verified_chips", () => {
+    render(
+      <CodexOperationToolbar
+        operations={{
+          policyRevision: 15,
+          operations: {
+            send: {
+              implemented: true,
+              allowed: true,
+              requiresAutoAdapt: false,
+              evidence: "contract_matched",
+              support: "supported",
+              reasonCode: null,
+            },
+            async_answer_idle: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: true,
+              evidence: "contract_matched",
+              support: "supported",
+              reasonCode: "operation_runtime_active",
+            },
+            command_approval: {
+              implemented: true,
+              allowed: false,
+              requiresAutoAdapt: false,
+              evidence: "none",
+              support: "supported",
+              reasonCode: "operation_no_evidence",
+            },
+          },
+        }}
+      />
+    );
+    expect(screen.getByTestId("codex-ops-chip-send")).toBeTruthy();
+    expect(screen.getByTestId("codex-ops-chip-async_answer_idle")).toBeTruthy();
+    expect(screen.queryByTestId("codex-ops-chip-command_approval")).toBeNull();
+    expect(screen.getByTestId("codex-ops-row").textContent).not.toContain(
+      i18n.t("mobile.codex.ops.noneAvailable")
+    );
+  });
+});

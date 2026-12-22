@@ -188,7 +188,7 @@ pub fn resolve_contract_target_with(
 ///
 /// 顺序：新布局优先（当前 build），旧布局兜底（≤26.1016）。两者都只做
 /// `is_file()` 判定，不执行、不读内容——身份绑定语义不变。
-fn cli_path_in_bundle(platform: &str, bundle: &Path) -> Option<PathBuf> {
+pub(crate) fn cli_path_in_bundle(platform: &str, bundle: &Path) -> Option<PathBuf> {
     match platform {
         "macos" => macos_cli_in_bundle(bundle),
         "windows" => {

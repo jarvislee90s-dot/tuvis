@@ -1919,6 +1919,8 @@ mod tests {
             cwd: None,
             older_before: None,
             dsh_model_summary: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
         }
     }
 
@@ -2250,6 +2252,8 @@ mod tests {
             cwd: None,
             older_before: None,
             dsh_model_summary: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
         };
         assert_eq!(
             confirm_evidence(&page, &baseline, "target"),
@@ -2453,6 +2457,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         assert!(stamp_hit_in_page(&pg, stamp));
@@ -2462,6 +2468,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         assert!(!stamp_hit_in_page(&pg2, stamp));
@@ -2474,6 +2482,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         assert!(stamp_hit_in_page(&pg3, stamp));
@@ -2509,6 +2519,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         assert!(!stamp_hit_in_page(&pg, stamp));
@@ -2521,6 +2533,8 @@ mod tests {
             truncated: false,
             cwd: None,
             older_before: None,
+            codex_saved_source: None,
+            pending_cards: Vec::new(),
             dsh_model_summary: None,
         };
         assert!(stamp_hit_in_page(&pg2, stamp));

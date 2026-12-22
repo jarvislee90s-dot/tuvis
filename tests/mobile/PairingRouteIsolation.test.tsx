@@ -57,13 +57,26 @@ afterEach(() => {
 });
 
 describe("配对生命周期", () => {
-  it.each(["detail", "history"])("重新配对后旧 %s 路由不重挂", (route) => {
+  it.each(["detail", "history"])("重新配对后旧 %s 路由不重挂", async (route) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "pairing_invalid" }), { status: 401 }))
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/m/api/v1/pair/status")) {
+          return new Response(null, { status: 404 });
+        }
+        return new Response(null, { status: 401 });
+      })
+    );
     render(<App />);
-    fireEvent.click(screen.getByText("paired"));
+    fireEvent.click(await screen.findByText("paired"));
     fireEvent.click(screen.getByText(route === "detail" ? "open detail" : "open history"));
     expect(screen.getByText(`old ${route}`)).toBeTruthy();
     fireEvent.click(screen.getByText("unpaired"));
-    fireEvent.click(screen.getByText("pair again"));
+    fireEvent.click(await screen.findByText("pair again"));
     expect(screen.queryByText(`old ${route}`)).toBeNull();
   });
 
@@ -92,15 +105,26 @@ describe("配对生命周期", () => {
 
 it.each(["unpair", "change host"])(
   "agy_p4_t15 preserves normal reload until %s before opening detail",
-  (mode) => {
+  async (mode) => {
     const key = 'tuvis.agy.check.["host-route","s","cli","send"]';
+    const pairStatus = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ paired: true, approved: true }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      if (String(input).includes("/m/api/v1/pair/status")) return pairStatus();
+      throw new Error("unexpected fetch: " + String(input));
+    });
     sessionStorage.setItem(key, "old");
     render(<App />);
-    fireEvent.click(screen.getByText("paired"));
+    fireEvent.click(await screen.findByText("paired"));
     expect(sessionStorage.getItem(key)).toBe("old");
     if (mode === "unpair") {
       fireEvent.click(screen.getByText("unpaired"));
-      fireEvent.click(screen.getByText("pair again"));
+      const pairAgain = await screen.findByText("pair again");
+      expect(pairStatus).toHaveBeenCalledTimes(2);
+      expect(sessionStorage.getItem(key)).toBeNull();
+      fireEvent.click(pairAgain);
     } else fireEvent.click(screen.getByText("switch host"));
     expect(sessionStorage.getItem(key)).toBeNull();
   }

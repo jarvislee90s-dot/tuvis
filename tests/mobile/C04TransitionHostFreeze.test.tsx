@@ -98,6 +98,11 @@ function installFetch(options: {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+        return new Response(JSON.stringify({ paired: true, approved: true, hostId: HOST_A }), {
+          status: 200,
+        });
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) {
         hostCalls += 1;
         return options.getHost(hostCalls);
@@ -173,6 +178,12 @@ function installMatchMedia() {
 async function settle(ms = 0) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
     await Promise.resolve();
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);

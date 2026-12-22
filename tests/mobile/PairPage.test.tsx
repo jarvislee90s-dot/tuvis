@@ -1,7 +1,7 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import PairPage from "@/mobile/PairPage";
-import { ApiError, pairWithPin } from "@/mobile/api";
+import { ApiError, fetchPairStatus, pairWithPin } from "@/mobile/api";
 
 // 文案走 mobile.pair.* 双语键后按 zh 断言（QuestionCard.test 同款：显式引入并固定中文）
 import i18n from "@/i18n";
@@ -13,17 +13,141 @@ beforeAll(async () => {
 // 只 mock pairWithPin（交互用例不依赖真实 fetch）；ApiError 保持真实现
 vi.mock("@/mobile/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/mobile/api")>();
-  return { ...actual, pairWithPin: vi.fn() };
+  return { ...actual, pairWithPin: vi.fn(), fetchPairStatus: vi.fn() };
 });
 
 afterEach(() => {
   vi.mocked(pairWithPin).mockReset();
+  vi.mocked(fetchPairStatus).mockReset();
+  vi.useRealTimers();
   // 清掉用例塞的 #pin= hash，防串用例
   window.history.replaceState(null, "", "/");
 });
 
 /** 冲刷一帧微任务（submit promise 链走完） */
 const flush = () => act(async () => {});
+
+describe("候选设备等待本机批准", () => {
+  it("PIN 成功后等待并按 2500ms 查询，批准只回调一次", async () => {
+    vi.useFakeTimers();
+    vi.mocked(pairWithPin).mockResolvedValue({ ok: true, approved: false, hostId: "local" });
+    vi.mocked(fetchPairStatus)
+      .mockResolvedValueOnce({ state: "paired", approved: false, hostId: "local" })
+      .mockResolvedValue({ state: "paired", approved: true, hostId: "local" });
+    const onPaired = vi.fn();
+    render(<PairPage onPaired={onPaired} />);
+    fireEvent.change(screen.getByPlaceholderText("0000"), { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+    expect(onPaired).not.toHaveBeenCalled();
+    expect(fetchPairStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2499);
+    });
+    expect(fetchPairStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(fetchPairStatus).toHaveBeenCalledTimes(2);
+    expect(onPaired).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(onPaired).toHaveBeenCalledTimes(1);
+    expect(pairWithPin).toHaveBeenCalledTimes(1);
+  });
+
+  it("原 Cookie 恢复批准（pending）只走恢复回调，不触发新 PIN 的清分区路径", async () => {
+    vi.mocked(fetchPairStatus).mockResolvedValue({
+      state: "paired",
+      approved: true,
+      hostId: "local",
+    });
+    const onPaired = vi.fn();
+    const onRestoredPaired = vi.fn();
+    render(<PairPage onPaired={onPaired} pending onRestoredPaired={onRestoredPaired} />);
+    await waitFor(() => expect(onRestoredPaired).toHaveBeenCalledTimes(1));
+    expect(fetchPairStatus).toHaveBeenCalledTimes(1);
+    expect(onPaired).not.toHaveBeenCalled();
+    expect(pairWithPin).not.toHaveBeenCalled();
+  });
+
+  it("新 PIN 后的等待批准仍走新 PIN 回调（恢复回调不得被调用）", async () => {
+    vi.useFakeTimers();
+    vi.mocked(pairWithPin).mockResolvedValue({ ok: true, approved: false, hostId: "local" });
+    vi.mocked(fetchPairStatus).mockResolvedValue({
+      state: "paired",
+      approved: true,
+      hostId: "local",
+    });
+    const onPaired = vi.fn();
+    const onRestoredPaired = vi.fn();
+    render(<PairPage onPaired={onPaired} onRestoredPaired={onRestoredPaired} />);
+    fireEvent.change(screen.getByPlaceholderText("0000"), { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    expect(pairWithPin).toHaveBeenCalledTimes(1);
+    expect(onPaired).toHaveBeenCalledTimes(1);
+    expect(onRestoredPaired).not.toHaveBeenCalled();
+  });
+
+  it("明确吊销后停止轮询并返回 PIN，提示吊销", async () => {
+    vi.useFakeTimers();
+    vi.mocked(pairWithPin).mockResolvedValue({ ok: true, approved: false });
+    vi.mocked(fetchPairStatus)
+      .mockResolvedValueOnce({ state: "paired", approved: false, hostId: "local" })
+      .mockResolvedValueOnce({ state: "unpaired" });
+    const revoked = vi.fn();
+    render(<PairPage onPaired={vi.fn()} onPairingRevoked={revoked} />);
+    fireEvent.change(screen.getByPlaceholderText("0000"), { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(screen.getByTestId("pin-input")).toBeTruthy();
+    expect(screen.getByTestId("pair-error").textContent).toMatch(/吊销|失效/);
+    expect(screen.queryByTestId("pair-pending")).toBeNull();
+    expect(revoked).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(fetchPairStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["网络错误", "5xx"])("%s 后保持等待并继续轮询", async (failure) => {
+    vi.useFakeTimers();
+    vi.mocked(pairWithPin).mockResolvedValue({ ok: true, approved: false });
+    vi.mocked(fetchPairStatus)
+      .mockRejectedValueOnce(new ApiError(failure === "5xx" ? 500 : null, failure))
+      .mockResolvedValue({ state: "paired", approved: false, hostId: "local" });
+    const revoked = vi.fn();
+    render(<PairPage onPaired={vi.fn()} onPairingRevoked={revoked} />);
+    fireEvent.change(screen.getByPlaceholderText("0000"), { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+    expect(revoked).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(fetchPairStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("pair-pending")).toBeTruthy();
+    expect(pairWithPin).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, true])("普通配对 approved=%s 直接回调且不查询状态", async (approved) => {
+    vi.mocked(pairWithPin).mockResolvedValue({ ok: true, approved });
+    const onPaired = vi.fn();
+    render(<PairPage onPaired={onPaired} />);
+    fireEvent.change(screen.getByPlaceholderText("0000"), { target: { value: "4827" } });
+    fireEvent.click(screen.getByRole("button", { name: "进入看板" }));
+    await flush();
+    expect(onPaired).toHaveBeenCalledTimes(1);
+    expect(fetchPairStatus).not.toHaveBeenCalled();
+  });
+});
 
 describe("PairPage 访问密码单入口（M5 A7）", () => {
   it("手输 4 位密码点进入 → pairWithPin 以输入值调用，成功回调 onPaired", async () => {

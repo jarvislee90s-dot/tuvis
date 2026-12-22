@@ -360,6 +360,8 @@ function installShellFetch(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.includes("/m/api/v1/pair/status"))
+        return Response.json({ paired: true, approved: true, hostId: "fixture-host" });
       if (url.includes("/session-messages"))
         return Response.json({ hostId: "fixture-host", messages: [], truncated: false });
       if (url.includes("/session-files"))

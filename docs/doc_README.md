@@ -12,6 +12,9 @@
 
 - [项目宪法](MASTER-PLAN.md)：最高设计依据；未经用户明确同意不得修改。
 - [规格与设计](engineering/specs/)：需求、设计、行为与验收口径。
+- [Codex Desktop App 原生操控路线图与分支核心规格](engineering/specs/2026-12-14-codex-desktop-native-control-roadmap.md)：Mac/Windows 双端统一 `codex queue` 主通道、路径型附件、Tuvis 忙时本地队列与两阶段收口路线（承继 PR #212，关联 Issue #223）。
+- [Codex Desktop 原会话远程操控总体设计](engineering/specs/2026-11-25-Codex-Desktop连接诊断与能力边界.md)：完整能力愿景、原窗口与原生通道的分阶段路线、默认安装证据边界和完成台账。
+- [Codex Desktop macOS 原会话纯文本热修](engineering/specs/codex-desktop-macos-text-hotfix.md)：逐通道的纯文本实现、保护边界及实测范围（PR #212 `desktop_ax` 应急备选留档）。
 - [远程 Web 整体 UI 改版设计与需求说明书](engineering/specs/2026-12-12-remote-web-ui-design.md)：工作区布局、看板、视觉、折叠、操控组件、会话选项、新建与恢复、外观归属；含需求条目与当前状态。
 - [Claude/macOS 远程交互设计](engineering/specs/2026-12-12-claude-macos-remote-interaction.md)：写前环境守卫、整卷答题串行状态机、三态回执、macOS 屏读底座、Hook 通道与 helper 分发。
 - [DSH Desktop 远程连接统一 Spec](engineering/specs/2026-10-29-dsh-desktop-remote-design.md)：八类功能、支撑证据、逐操作版本兼容与验收条件。
@@ -22,6 +25,8 @@
 - [DSH 代际路径缓存](engineering/specs/2026-11-01-f9-dsh-generation-path-cache.md) / [dsh 监控适配器计划](engineering/plans/2026-09-14-m1-dsh-monitoring-adapter.md)：dsh 会话扫描缓存预算与适配器实施口径。
 - [WorkBuddy 5.9.3 子代理与看板 Spec](engineering/specs/2026-10-30-workbuddy-5.9.3-subagents-and-board-spec.md) / [设计](engineering/specs/2026-10-30-workbuddy-5.9.3-subagents-and-board-design.md)：5.9.3 子代理漏采与心跳冻结掉线。
 - [实施计划](engineering/plans/)：当前/历史执行计划；executor prompt 不入库。
+- [Codex Desktop App 原生操控（2.1–2.3）实施计划](engineering/plans/2026-12-14-codex-desktop-native-control-plan.md)：阶段 A（Windows 普通 dev 纯文本收口 + 合并 `main`）与阶段 B（路径型附件 + 忙时 Tuvis 本地队列 + macOS 统一接入 `codex queue`）分步 TDD 执行手册。
+- [Codex Desktop Windows 联调交接](engineering/acceptance/codex-desktop-windows-hotfix-handoff.md)：从 Draft PR 构建，验证最新版 IPC 与旧版回归，并按证据回填。
 - [Codex 答题卡修复与升级兼容执行手册](engineering/plans/2026-11-05-codex-答题卡修复与升级兼容执行手册.md)：PR #202 三项缺陷的修法、回归与验收，以及后续持久化、历史核对和版本兼容工作单。
 - [WorkBuddy 5.9.3 TDD 执行计划](engineering/plans/2026-10-30-workbuddy-5.9.3-subagents-and-board-tdd.md)：R1/R2 任务、停止点与回滚。
 - [人工裁决台账](engineering/decisions/)：用户裁决、推翻与边界；只记决定，不记 agent 返工过程。

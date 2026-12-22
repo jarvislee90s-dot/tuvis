@@ -111,12 +111,14 @@ export function CopyButton({
   context,
   className,
   showOriginalOnFailure = false,
+  variant = "default",
 }: {
   text: string;
   label: string;
   context?: string;
   className?: string;
   showOriginalOnFailure?: boolean;
+  variant?: "default" | "ghost";
 }) {
   const [state, setState] = useState<CopyState>("idle");
   const timerRef = useRef<number | null>(null);
@@ -176,7 +178,11 @@ export function CopyButton({
         type="button"
         data-testid="copy-button"
         aria-label={accessibleName}
-        className="ui-button shrink-0"
+        className={
+          variant === "ghost"
+            ? "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-1 text-[var(--mut)] transition-colors hover:bg-[var(--cb)]/50 hover:text-[var(--tx)] focus-visible:ring-2 focus-visible:ring-[var(--btnp)] focus-visible:outline-none"
+            : "ui-button shrink-0"
+        }
         onClick={() => {
           void copy();
         }}
