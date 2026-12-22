@@ -6623,6 +6623,12 @@ mod ordinary_nq_force_continue_tests {
             let frame = encode_frame(value).expect("encode");
             self.io.write_all(&frame).await.expect("peer write");
         }
+
+        fn eof(&mut self) {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            drop(server);
+            self.io = client;
+        }
     }
 
     struct TestConnector {
@@ -6750,6 +6756,7 @@ mod ordinary_nq_force_continue_tests {
     struct HandlerFixture {
         app: axum::Router,
         conn: Arc<StdMutex<Connection>>,
+        hub: Arc<CodexControlHub>,
         store: Arc<ActionStore>,
         peer: Option<TestPeer>,
     }
@@ -6863,7 +6870,7 @@ mod ordinary_nq_force_continue_tests {
             confirm_probe: Arc::new(|_, _, _| true),
             dialog_probe: Arc::new(|_, _| None),
             screen_probe: Arc::new(|_, _| None),
-            codex_control: hub,
+            codex_control: hub.clone(),
             desktop_language: Default::default(),
             dsh_control: crate::services::dsh_control::disabled_arc(),
             dsh_auto_adapt_source: Arc::new(
@@ -6876,6 +6883,7 @@ mod ordinary_nq_force_continue_tests {
         HandlerFixture {
             app,
             conn,
+            hub,
             store,
             peer,
         }
@@ -6930,11 +6938,51 @@ mod ordinary_nq_force_continue_tests {
         );
     }
 
+    async fn send_snapshot_update(
+        peer: &mut TestPeer,
+        revision: u64,
+        requests: Vec<serde_json::Value>,
+        runtime: &str,
+    ) {
+        peer.send(&serde_json::json!({
+            "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+            "sourceClientId": "owner-1",
+            "params": {
+                "conversationId": THREAD, "hostId": "local",
+                "change": {
+                    "type": "snapshot", "revision": revision,
+                    "conversationState": {
+                        "turns": [], "requests": requests,
+                        "threadRuntimeStatus": { "type": runtime },
+                        "turnHistory": {
+                            "history": {
+                                "isComplete": true,
+                                "islands": [{ "entries": [{ "key": "turn:t1", "value": "turn:t1" }] }],
+                                "entitiesByKey": {
+                                    "turn:t1": {
+                                        "turnId": "t1",
+                                        "status": "completed",
+                                        "items": [{
+                                            "id": "u1",
+                                            "type": "userMessage",
+                                            "content": [{ "type": "text", "text": "seed" }]
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+    }
+
     #[tokio::test]
     async fn handler_rejects_idle_with_pending_ipc_request() {
         let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
         let _rt = install_test_runtime_guard();
-        let _hook = install_test_reconcile_busy_hook(|_| Ok(NqBusy::Idle));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
         let mut f = build_handler_fixture(true);
         let mut peer = f.peer.take().expect("peer");
         let before_audit = audit_count(&f.conn);
@@ -6972,7 +7020,7 @@ mod ordinary_nq_force_continue_tests {
     async fn handler_rejects_idle_when_pending_unprovable_without_ipc() {
         let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
         let _rt = install_test_runtime_guard();
-        let _hook = install_test_reconcile_busy_hook(|_| Ok(NqBusy::Idle));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
         let f = build_handler_fixture(false);
         let before_audit = audit_count(&f.conn);
         assert!(has_active_barrier(&f.store));
@@ -6993,31 +7041,171 @@ mod ordinary_nq_force_continue_tests {
     async fn handler_rejects_reader_busy_even_when_ipc_clear() {
         let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
         let _rt = install_test_runtime_guard();
-        let _hook = install_test_reconcile_busy_hook(|_| Ok(NqBusy::Busy));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Busy)));
         let mut f = build_handler_fixture(true);
         let mut peer = f.peer.take().expect("peer");
         let before_audit = audit_count(&f.conn);
         assert!(has_active_barrier(&f.store));
 
-        let driver = tokio::spawn(async move {
-            drive_snapshot(&mut peer, vec![], "idle").await;
-            let extra = peer.recv_optional(150).await;
-            assert!(
-                extra
-                    .as_ref()
-                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
-                "must not redispatch original message: {extra:?}"
-            );
-        });
         let resp = f
             .app
             .clone()
             .oneshot(force_continue_req())
             .await
             .expect("resp");
-        driver.await.expect("driver");
+        let extra = peer.recv_optional(100).await;
+        assert!(
+            extra.is_none(),
+            "reader busy must short-circuit before IPC roundtrip: {extra:?}"
+        );
 
         assert_target_not_inputtable(resp, "正忙或状态证据冲突").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_pending_arrives_while_reader_blocked() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(move |_| {
+            let _ = entered_tx.blocking_send(());
+            if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(NqBusy::Idle)
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear projection");
+        assert!(initial.pending.is_empty());
+        assert!(!initial.stale);
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("reader should enter sync point")
+            .expect("entered channel open");
+
+        let pending_req = serde_json::json!({
+            "id": "req-race-1",
+            "method": "item/commandExecution/requestApproval",
+            "params": { "itemId": "item-race-1", "command": "ls" }
+        });
+        send_snapshot_update(&mut peer, 8, vec![pending_req], "idle").await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.projection(&key).await.pending.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending update did not land in mirror"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release_tx.send(()).expect("release reader");
+        let resp = req_task.await.expect("req join").expect("resp");
+        let extra = peer.recv_optional(150).await;
+        assert!(
+            extra
+                .as_ref()
+                .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+            "must not redispatch original message: {extra:?}"
+        );
+
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_connection_rotates_while_reader_blocked() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(move |_| {
+            let _ = entered_tx.blocking_send(());
+            if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(NqBusy::Idle)
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear projection");
+        let initial_epoch = initial.owner_epoch;
+        assert!(initial_epoch > 0);
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("reader should enter sync point")
+            .expect("entered channel open");
+
+        peer.eof();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let proj = f.hub.adapter.projection(&key).await;
+            if proj.stale || f.hub.adapter.connection_epoch() != initial_epoch {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection EOF did not mark projection stale or rotate epoch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release_tx.send(()).expect("release reader");
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
         assert!(has_active_barrier(&f.store));
         assert_eq!(audit_count(&f.conn), before_audit);
     }
@@ -7026,7 +7214,7 @@ mod ordinary_nq_force_continue_tests {
     async fn handler_releases_once_on_ipc_clear_without_opposite_evidence() {
         let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
         let _rt = install_test_runtime_guard();
-        let _hook = install_test_reconcile_busy_hook(|_| Ok(NqBusy::Idle));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
         let mut f = build_handler_fixture(true);
         let mut peer = f.peer.take().expect("peer");
         let before_audit = audit_count(&f.conn);
@@ -7172,18 +7360,49 @@ pub async fn queue_force_continue(
             if is_ordinary_nq {
                 #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
                 {
-                    let ipc_gate = if st.codex_control.send_gate_static().is_ok()
-                        && !reject_restricted_target(&st, &key).await
-                    {
-                        Some(fresh_send_gate(&st.codex_control, &key).await)
-                    } else {
-                        None
-                    };
+                    let pre_conn_epoch = st.codex_control.adapter.connection_epoch();
                     let tid = action_thread_id(store, &action_id);
                     let busy_check = tokio::task::spawn_blocking(move || {
                         crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(&tid)
                     })
                     .await;
+                    if matches!(
+                        busy_check,
+                        Ok(Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy))
+                    ) {
+                        return error_body(
+                            StatusCode::CONFLICT,
+                            "target_not_inputtable",
+                            Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                        );
+                    }
+                    // 在阻塞 reader 返回后、解除屏障前，用最新连接代际与新鲜投影做最后一次判断；
+                    // 最后一次同步核验与 `force_release_barrier` 之间不得再插入异步 I/O。
+                    let ipc_gate = if st.codex_control.send_gate_static().is_err()
+                        || reject_restricted_target(&st, &key).await
+                    {
+                        None
+                    } else if pre_conn_epoch > 0
+                        && st.codex_control.adapter.connection_epoch() != pre_conn_epoch
+                    {
+                        Some(SendGate::StateUnknown)
+                    } else {
+                        let (ensured_gate, owner_epoch) =
+                            fresh_send_gate_with_epoch(&st.codex_control, &key).await;
+                        if pre_conn_epoch > 0 && owner_epoch != pre_conn_epoch {
+                            Some(SendGate::StateUnknown)
+                        } else if ensured_gate == SendGate::Clear {
+                            let final_gate = st
+                                .codex_control
+                                .adapter
+                                .live_projection_for_epoch(&key, owner_epoch)
+                                .map(|p| classify_send_gate(&p))
+                                .unwrap_or(SendGate::StateUnknown);
+                            Some(final_gate)
+                        } else {
+                            Some(ensured_gate)
+                        }
+                    };
                     match ordinary_nq_force_continue_gate(ipc_gate, busy_check, &action_id) {
                         OrdinaryNqForceContinueDecision::Clear => {}
                         OrdinaryNqForceContinueDecision::Busy => {
@@ -7519,6 +7738,10 @@ pub async fn queue_resume(
 /// AdapterDispatch::ensure_and_gate 同源分类，但失败不 unfollow——解除路径不改变
 /// 关注状态）。有界（ensure 10s 上限 + 核对预算），失败/超时 = StateUnknown（保守拒解）。
 async fn fresh_send_gate(hub: &CodexControlHub, key: &ThreadKey) -> SendGate {
+    fresh_send_gate_with_epoch(hub, key).await.0
+}
+
+async fn fresh_send_gate_with_epoch(hub: &CodexControlHub, key: &ThreadKey) -> (SendGate, u64) {
     let adapter = hub.adapter.clone();
     let k = key.clone();
     let fut = async move {
@@ -7531,8 +7754,8 @@ async fn fresh_send_gate(hub: &CodexControlHub, key: &ThreadKey) -> SendGate {
     let deadline =
         crate::services::codex_desktop_ipc::budget::Deadline::after_ms(hub.verify_budget_ms());
     match deadline.within(fut).await {
-        Ok(Ok(Ok(p))) => classify_send_gate(&p),
-        _ => SendGate::StateUnknown,
+        Ok(Ok(Ok(p))) => (classify_send_gate(&p), p.owner_epoch),
+        _ => (SendGate::StateUnknown, 0),
     }
 }
 

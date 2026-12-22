@@ -7027,6 +7027,41 @@ impl DesktopIpcAdapter {
         }
     }
 
+    /// 当前 IPC 连接代际（供写/解除屏障前做零 I/O 同代际复核）。
+    pub fn connection_epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::SeqCst)
+    }
+
+    /// 同步读取指定连接代际下、仍新鲜且未换代的线程投影（不触发连接、零 `.await`）。
+    ///
+    /// 任一条件不满足（epoch==0、连接换代、远程写代际失效、静态写门关闭、锁忙、
+    /// 无镜像、mirror stale 或投影 `owner_epoch` 不符）一律返回 `None`。
+    pub fn live_projection_for_epoch(
+        &self,
+        key: &ThreadKey,
+        expected_epoch: u64,
+    ) -> Option<ThreadProjection> {
+        if expected_epoch == 0 || self.inner.epoch.load(Ordering::SeqCst) != expected_epoch {
+            return None;
+        }
+        let write_gen = self.inner.remote_write_generation.capture();
+        if !self.inner.remote_write_generation.valid(write_gen) || self.send_gate_static().is_err()
+        {
+            return None;
+        }
+        let caps = self.current_caps();
+        let mirrors = self.inner.mirrors.try_lock().ok()?;
+        let mirror = mirrors.get(key)?;
+        if mirror.is_stale() {
+            return None;
+        }
+        let projection = mirror.project(caps);
+        if projection.stale || projection.owner_epoch != expected_epoch {
+            return None;
+        }
+        Some(projection)
+    }
+
     /// S2：同步**发送守卫三态快照** `(状态可确认, 忙, 有未处理原生请求)`（flush
     /// 接力的廉价判定；不触发连接）。无镜像 / 锁被占（镜像正在写）= 不可确认
     /// （调用方按 StateUnknown 冻结——不能借空缓存证明没有审批）；有镜像 →

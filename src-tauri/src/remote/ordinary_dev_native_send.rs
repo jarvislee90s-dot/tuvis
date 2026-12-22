@@ -2348,9 +2348,10 @@ pub(crate) fn reconcile_busy_for_thread(
     thread_id: &str,
 ) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
     #[cfg(test)]
-    if let Some(hook) = *test_reconcile_busy_hook()
+    if let Some(hook) = test_reconcile_busy_hook()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .clone()
     {
         return hook(thread_id);
     }
@@ -2370,8 +2371,11 @@ pub(crate) fn reconcile_busy_for_thread(
 }
 
 #[cfg(test)]
-type TestReconcileBusyHook =
-    fn(&str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String>;
+type TestReconcileBusyHook = Arc<
+    dyn Fn(&str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String>
+        + Send
+        + Sync,
+>;
 
 #[cfg(test)]
 fn test_reconcile_busy_hook() -> &'static std::sync::Mutex<Option<TestReconcileBusyHook>> {
