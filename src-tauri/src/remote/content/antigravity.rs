@@ -216,6 +216,8 @@ pub(crate) fn read_form(
         cwd: None,
         older_before: (begin > 0).then_some((before + end - begin) as i64),
         dsh_model_summary: None,
+        codex_saved_source: None,
+        pending_cards: Vec::new(),
     };
     let Some(cwd) = cwd else {
         return Ok(Recorded {
