@@ -7051,7 +7051,10 @@ describe("P1 固定服务绑定门", () => {
     };
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     expect(await screen.findByTestId("native-binding-gate")).toBeTruthy();
-    expect(screen.queryByTestId("native-stop")).not.toBeInTheDocument();
+    // R7（P1-4）：运行中且 stop_session 兼容但绑定门未解锁（临时受阻）时，渲染置灰停止按钮并给可见说明。
+    const blockedStop = screen.getByTestId("native-stop");
+    expect(blockedStop).toBeDisabled();
+    expect(blockedStop).toHaveAttribute("title", "当前无法停止，请刷新状态后重试");
     // 模式区走独立的 agents 拉取，可能与视图提交错拍：这里必须等它渲染完成再断言
     // （同步 getBy 曾在并行负载下偶发「还没渲染就查」，属时序竞态，非行为回归）。
     expect(await screen.findByTestId("native-mode-switch")).toBeDisabled();

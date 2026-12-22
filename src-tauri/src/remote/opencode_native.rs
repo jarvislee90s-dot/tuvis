@@ -370,6 +370,26 @@ fn enforce_action_revisions(
     Ok(())
 }
 
+/// R8（P1-5）：平台无关 helper——验证跨异步等待（如 macOS `bridge_status().await`）
+/// 前后的绑定令牌、服务 ID、PID 与路由版本是否仍然一致。
+#[allow(dead_code, clippy::too_many_arguments)]
+fn macos_view_consistent_after_await(
+    observed_binding_token: &str,
+    observed_service_id: Option<&str>,
+    observed_service_pid: Option<u32>,
+    observed_route_version: Option<i64>,
+    current_binding_token: &str,
+    current_service_id: Option<&str>,
+    current_service_pid: Option<u32>,
+    current_route_version: Option<i64>,
+) -> bool {
+    !observed_binding_token.is_empty()
+        && observed_binding_token == current_binding_token
+        && observed_service_id == current_service_id
+        && observed_service_pid == current_service_pid
+        && observed_route_version == current_route_version
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "HTTP 拒绝直接返回既有状态、响应头和 JSON 响应体"
@@ -3835,6 +3855,36 @@ pub async fn native_view_with(
             #[cfg(not(windows))]
             let macos_admission_evidence = {
                 let bridge = st.opencode_native.bridge_status().await;
+                // R8（P1-5）：`bridge_status().await` 之后必须重验原视图的绑定令牌、
+                // 服务代际、路由版本与预期目标，避免异步等待期间发生换代/切窗却继续按
+                // 旧视图计算能力与修订号并写入 `observed_revisions`。
+                let current_route = st
+                    .opencode_native
+                    .action_store()
+                    .route_for(&ctx.session.id)
+                    .ok()
+                    .flatten();
+                let current_target_ok = st
+                    .opencode_native
+                    .current_mac_view_binding(&ctx.session.id)
+                    .is_some_and(|(cur_token, cur_svc, cur_pid)| {
+                        macos_view_consistent_after_await(
+                            &view.binding_token,
+                            view.service_id.as_deref(),
+                            view.service_pid,
+                            claim.route_version,
+                            &cur_token,
+                            cur_svc.as_deref(),
+                            cur_pid,
+                            current_route.as_ref().and_then(|r| r.route_version),
+                        )
+                    });
+                if !current_target_ok {
+                    return native_error_response(&NativeError::new(
+                        codes::OC_BINDING_STALE,
+                        "macOS native view changed while awaiting bridge status; refresh required",
+                    ));
+                }
                 let evidence = st.opencode_native.apply_mac_admission_and_evidence(
                     &mut view,
                     claim.declined_reason,
@@ -5206,5 +5256,69 @@ mod revision_stream_tests {
 
         drop(h.body);
         assert!(!h.registry.has(DEVICE), "流结束后连接守卫必须反注册");
+    }
+
+    #[test]
+    fn r8_macos_view_consistent_after_await_detects_any_drift() {
+        assert!(macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-2",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-2"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(101),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(2),
+        ));
     }
 }

@@ -543,7 +543,7 @@ impl SendService {
             lose_next_permission_reply: AtomicBool::new(false),
             permission_history_enabled: AtomicBool::new(false),
             session_directory_override: StdMutex::new(None),
-            session_activity: StdMutex::new(None),
+            session_activity: StdMutex::new(Some(json!({"busy": 1, "idle": 2}))),
             writable_agents,
             selected_agent: StdMutex::new("agent-a".to_string()),
             interrupted_turns: StdMutex::new(Vec::new()),
@@ -11074,26 +11074,9 @@ async fn p2_attachment_only_send_delivers_uploaded_bytes() {
     assert_eq!(status, StatusCode::OK, "纯附件发送必须受理：{text}");
     assert_eq!(
         json(&text)["state"],
-        "queued",
-        "前序回合未自然结束时必须先入队等待：{text}"
-    );
-    assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
-    seed_f5_assistant_reply(
-        &f.service,
-        "reply_p2_attachment_only_bind",
-        "msg_act_p2_attachment_bind",
-        "stop",
-        Some(110),
-        false,
-    );
-    wait_action_state(
-        &f.app,
-        "act_p2_attachment_only",
         "confirmed",
-        Duration::from_secs(15),
-    )
-    .await;
+        "R9/G1/D24：前序无未决积压且空闲时纯附件直发应立即 confirmed：{text}"
+    );
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -11535,26 +11518,9 @@ async fn p2_attachment_same_name_distinct_bytes_and_text_are_delivered_once() {
     assert_eq!(status, StatusCode::OK, "混合发送必须受理：{text}");
     assert_eq!(
         json(&text)["state"],
-        "queued",
-        "前序回合未自然结束时必须先入队等待：{text}"
-    );
-    assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
-    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
-    seed_f5_assistant_reply(
-        &f.service,
-        "reply_p2_attachment_mixed_bind",
-        "msg_act_p2_attachment_bind",
-        "stop",
-        Some(110),
-        false,
-    );
-    wait_action_state(
-        &f.app,
-        "act_p2_attachment_mixed",
         "confirmed",
-        Duration::from_secs(15),
-    )
-    .await;
+        "R9/G1/D24：前序无未决积压且空闲时混合发送应立即 confirmed：{text}"
+    );
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -13618,11 +13584,7 @@ fn prioritize_outbox_body_with_state(
     .to_string()
 }
 
-async fn wait_view_runtime_state(
-    f: &FirstSendFixture,
-    sid: &str,
-    expected_prefix: &str,
-) -> Value {
+async fn wait_view_runtime_state(f: &FirstSendFixture, sid: &str, expected_prefix: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let view = wait_view(&f.app, &f.home, &f.sources, sid).await;
@@ -13771,7 +13733,10 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
             .expect("cap busy")
             .to_owned();
         let posts_before_idle = f.service.prompt_posts();
-        assert_eq!(posts_before_idle, 1, "only seed message should be sent so far");
+        assert_eq!(
+            posts_before_idle, 1,
+            "only seed message should be sent so far"
+        );
         let (b_st, b_tx) = call(
             &f.app,
             req_with_revisions(
@@ -13789,9 +13754,17 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
             ),
         )
         .await;
-        assert_eq!(b_st, StatusCode::CONFLICT, "expected idle when busy: {b_tx}");
+        assert_eq!(
+            b_st,
+            StatusCode::CONFLICT,
+            "expected idle when busy: {b_tx}"
+        );
         assert_eq!(json(&b_tx)["reasonCode"], "OC_ACTION_CONFLICT", "{b_tx}");
-        assert_eq!(f.service.prompt_posts(), posts_before_idle, "busy rejection must be zero write");
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_idle,
+            "busy rejection must be zero write"
+        );
 
         // 切到空闲：追加 idle 终态记录并更新 session_activity，等待权威视图观测到 idle。
         *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 120}));
@@ -13854,7 +13827,11 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
             json(&ok_tx)["reasonCode"].is_null(),
             "idle send must not stamp steered_interrupt: {ok_tx}"
         );
-        assert_eq!(f.service.prompt_posts(), posts_before_idle + 1, "idle send must deliver once");
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_idle + 1,
+            "idle send must deliver once"
+        );
         let last_body = f
             .service
             .prompt_bodies()
@@ -13951,7 +13928,10 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
         )
         .await;
         let posts_before_busy = f.service.prompt_posts();
-        assert_eq!(posts_before_busy, 1, "only seed message should be sent so far");
+        assert_eq!(
+            posts_before_busy, 1,
+            "only seed message should be sent so far"
+        );
         assert_eq!(r_bad, StatusCode::CONFLICT, "row stale: {r_tx}");
 
         // 仅回合变化反例（行正确，回合修订错）-> 409
@@ -13996,10 +13976,15 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
         assert_eq!(ok_st, StatusCode::OK, "busy prioritize ok: {ok_tx}");
         assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
         assert_eq!(
-            json(&ok_tx)["reasonCode"], "steered_interrupt",
+            json(&ok_tx)["reasonCode"],
+            "steered_interrupt",
             "busy steer must stamp steered_interrupt: {ok_tx}"
         );
-        assert_eq!(f.service.prompt_posts(), posts_before_busy + 1, "busy steer must deliver once");
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_busy + 1,
+            "busy steer must deliver once"
+        );
         let last_body = f
             .service
             .prompt_bodies()
@@ -15440,7 +15425,10 @@ async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
     .await;
     assert_eq!(status, StatusCode::OK, "s1 first send failed: {text}");
     let first = json(&text);
-    assert_eq!(first["state"], "confirmed", "s1 first send must confirm: {text}");
+    assert_eq!(
+        first["state"], "confirmed",
+        "s1 first send must confirm: {text}"
+    );
     assert_eq!(f.service.prompt_posts(), 1);
 
     // 模拟真实回合结束：无 parentID/parent_id/replyTo/turnID/turn_id 的 assistant + idle(succeeded)。
@@ -15455,8 +15443,7 @@ async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
     f.sources.collect(&f.home).await;
     let view_after_1 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
 
-    // 1b. 插入一次切 Plan 预检失败（模拟 S1：fail_agent_write），再重试成功（不创建发送队列项）。
-    f.service.state.fail_agent_write.store(true, Ordering::SeqCst);
+    // 1b. 插入一次切 Plan 预检失败（模拟 S1：非法智能体在预检阶段被拒并落 not_sent，不留 unconfirmed），再重试成功（不创建发送队列项）。
     let (agent_fail_status, agent_fail_text) = post_at_view(
         &f,
         &view_after_1,
@@ -15464,7 +15451,7 @@ async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
             "actionId": "act_queue_r2_s1_agent_fail",
             "sessionId": sid,
             "bindingToken": token,
-            "operation": {"kind": "set_agent", "agent": "agent-b"}
+            "operation": {"kind": "set_agent", "agent": "nonexistent-agent"}
         })
         .to_string(),
     )
@@ -15473,7 +15460,6 @@ async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
         "[queue_r2_s1] agent_fail status={agent_fail_status} body={agent_fail_text} diag={}",
         queue_r2_action_diag(&f, "act_queue_r2_s1_agent_fail")
     );
-    f.service.state.fail_agent_write.store(false, Ordering::SeqCst);
     f.service
         .state
         .emit_agent_switch_record
@@ -15544,7 +15530,8 @@ async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
     );
     assert_eq!(status3, StatusCode::OK, "s1 third send HTTP: {text3}");
     assert_eq!(
-        json(&text3)["state"], "confirmed",
+        json(&text3)["state"],
+        "confirmed",
         "s1 third send must confirm: {text3}; diag3={}",
         queue_r2_action_diag(&f, "act_queue_r2_s1_3"),
     );
@@ -15611,7 +15598,8 @@ async fn queue_r2_s2_stop_continue_answer_then_send() {
     );
     assert_eq!(s1_status, StatusCode::OK, "s2 new_1 HTTP: {s1_text}");
     assert_eq!(
-        json(&s1_text)["state"], "confirmed",
+        json(&s1_text)["state"],
+        "confirmed",
         "s2 new_1 must confirm: {s1_text}"
     );
     assert_eq!(f.service.prompt_posts(), 1);
@@ -15650,7 +15638,11 @@ async fn queue_r2_s2_stop_continue_answer_then_send() {
         queue_r2_action_diag(&f, "act_queue_r2_s2_answer")
     );
     assert_eq!(ans_status, StatusCode::OK, "s2 answer HTTP: {ans_text}");
-    assert_eq!(json(&ans_text)["state"], "confirmed", "s2 answer must confirm: {ans_text}");
+    assert_eq!(
+        json(&ans_text)["state"],
+        "confirmed",
+        "s2 answer must confirm: {ans_text}"
+    );
     f.service.state.form_mode.store(false, Ordering::SeqCst);
     *f.service.state.pending_owner.lock().unwrap() = None;
 
@@ -15696,7 +15688,8 @@ async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
     let token = f.binding_token.clone();
 
     // 同一忙碌原回合下暂停，排入甲、乙、丙。
-    f.service.seed_user_message("msg_r2_s3_origin", "原忙碌回合");
+    f.service
+        .seed_user_message("msg_r2_s3_origin", "原忙碌回合");
     *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 299}));
     let rev = product_outbox(&f).await["revision"]
         .as_u64()
@@ -15749,7 +15742,11 @@ async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
     *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 301}));
     f.sources.collect(&f.home).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
-    assert_eq!(f.service.prompt_posts(), 0, "仅 time.idle >= time.busy 不得派发");
+    assert_eq!(
+        f.service.prompt_posts(),
+        0,
+        "仅 time.idle >= time.busy 不得派发"
+    );
 
     // 缺页（非空 cursor）即使有终态也不得自动接力。
     *f.service.state.messages_cursor.lock().unwrap() = Some("cursor-page-gap".to_string());
@@ -15793,7 +15790,13 @@ async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
     );
 
     // 乙必须等待甲自然结束；甲中断/失败时不得释放乙。
-    let _a = wait_action_state(&f.app, "act_queue_r2_s3_a", "confirmed", Duration::from_secs(10)).await;
+    let _a = wait_action_state(
+        &f.app,
+        "act_queue_r2_s3_a",
+        "confirmed",
+        Duration::from_secs(10),
+    )
+    .await;
     f.sources.collect(&f.home).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(f.service.prompt_posts(), 1, "甲 confirmed 未结束不得放行乙");
@@ -15822,7 +15825,13 @@ async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
     assert_eq!(f.service.prompt_posts(), 2, "甲自然结束后应放行乙");
 
     // 乙无 parentID 自然结束 -> 期望放行丙。
-    let _b = wait_action_state(&f.app, "act_queue_r2_s3_b", "confirmed", Duration::from_secs(10)).await;
+    let _b = wait_action_state(
+        &f.app,
+        "act_queue_r2_s3_b",
+        "confirmed",
+        Duration::from_secs(10),
+    )
+    .await;
     queue_r2_append_terminal(
         &f.service,
         "msg_r2_s3_assistant_b",
@@ -15866,7 +15875,8 @@ async fn queue_r2_s3_negative_interrupt_and_failed_no_relay() {
         .await;
         assert_eq!(p_status, StatusCode::OK, "{outcome} pause: {p_text}");
         let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
-        let (enq_st, enq_tx) = post_at_view(&f, &view, send_body(&sid, &token, &a_id, "禁发项")).await;
+        let (enq_st, enq_tx) =
+            post_at_view(&f, &view, send_body(&sid, &token, &a_id, "禁发项")).await;
         assert_eq!(enq_st, StatusCode::OK, "{outcome} enqueue: {enq_tx}");
         assert_eq!(json(&enq_tx)["state"], "queued");
 
@@ -16057,7 +16067,7 @@ async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
             json!({
                 "actionId": "act_queue_r2_s4_rebind",
                 "sessionId": sid,
-                "bindingToken": token_a,
+                "bindingToken": "stale-wrong-binding-token",
                 "operation": {"kind": "rebind_outbox", "targetActionId": "act_queue_r2_s4_queued"}
             })
             .to_string(),
@@ -16068,15 +16078,48 @@ async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
     )
     .await;
     let outbox_after_rb = product_outbox(&f).await;
+    let rb_body = json(&rb_tx);
+    let rb_items = outbox_after_rb["items"]
+        .as_array()
+        .expect("s4 outbox items");
     eprintln!(
         "[queue_r2_s4] rebind status={rb_st} body={rb_tx} diag={} outbox={outbox_after_rb}",
         queue_r2_action_diag(&f, "act_queue_r2_s4_rebind"),
+    );
+    // R6 补强断言：
+    // 1. 重绑操作进入预期拒绝/未发状态，不产生幽灵队列项；
+    assert!(
+        rb_st != StatusCode::OK || rb_body["state"] == "not_sent",
+        "s4 rebind must be rejected or not_sent: status={rb_st} body={rb_tx}"
+    );
+    assert!(
+        rb_items
+            .iter()
+            .all(|item| item["actionId"] != "act_queue_r2_s4_rebind"),
+        "s4 failed rebind must not create a new sendable queue item: {outbox_after_rb}"
+    );
+    // 2. 原始待发项仍存在且内容未变；
+    let orig_queued = rb_items
+        .iter()
+        .find(|item| item["actionId"] == "act_queue_r2_s4_queued")
+        .expect("s4 original queued item must remain after failed rebind");
+    assert_eq!(
+        orig_queued["state"], "queued",
+        "original item stays queued: {orig_queued}"
+    );
+    // 3. 确定未发出的控制动作不得锁住队列；
+    assert!(
+        rb_items
+            .iter()
+            .all(|item| item["state"] != "unconfirmed" && item["state"] != "dispatching"),
+        "s4 rejected rebind must not leave queue locked: {outbox_after_rb}"
     );
 
     // 断言切回 A 的新消息必须 confirmed（不得卡在 queued 或 OC_ACTION_CONFLICT）。
     assert_eq!(s2_st, StatusCode::OK, "s4 back_to_a HTTP: {s2_tx}");
     assert_eq!(
-        json(&s2_tx)["state"], "confirmed",
+        json(&s2_tx)["state"],
+        "confirmed",
         "s4 back_to_a must confirm, not stall: {s2_tx}; a1={}; a2={}",
         queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
         queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
@@ -16205,11 +16248,13 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
     .await;
     assert_eq!(busy_st, StatusCode::CONFLICT, "g5 busy HTTP: {busy_tx}");
     assert_eq!(
-        json(&busy_tx)["reasonCode"], "OC_ACTION_CONFLICT",
+        json(&busy_tx)["reasonCode"],
+        "OC_ACTION_CONFLICT",
         "g5 busy reason: {busy_tx}"
     );
     assert!(
-        queue_r2_action_diag(&f, "act_g5_agent_busy").contains("state=not_sent reason=precheck_failed"),
+        queue_r2_action_diag(&f, "act_g5_agent_busy")
+            .contains("state=not_sent reason=precheck_failed"),
         "g5 busy ledger state: {}",
         queue_r2_action_diag(&f, "act_g5_agent_busy")
     );
@@ -16239,7 +16284,8 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
         "g5 unknown agent HTTP: {bad_st} {bad_tx}"
     );
     assert!(
-        queue_r2_action_diag(&f, "act_g5_agent_unknown").contains("state=not_sent reason=precheck_failed"),
+        queue_r2_action_diag(&f, "act_g5_agent_unknown")
+            .contains("state=not_sent reason=precheck_failed"),
         "g5 unknown ledger state: {}",
         queue_r2_action_diag(&f, "act_g5_agent_unknown")
     );
@@ -16268,7 +16314,14 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
     )
     .await;
     assert_eq!(ok_st, StatusCode::OK, "g5 ok HTTP: {ok_tx}");
-    assert_ne!(json(&ok_tx)["state"], "not_sent", "g5 ok: {ok_tx}");
+    let ok_state = json(&ok_tx)["state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        matches!(ok_state.as_str(), "confirmed" | "settled"),
+        "g5 ok must settle or confirm (not just != not_sent): {ok_tx}"
+    );
     assert_eq!(
         product_outbox(&f).await["items"].as_array().unwrap().len(),
         0,
@@ -16276,6 +16329,13 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
     );
 
     let view_send = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (agents_st, agents_tx) = call(&f.app, agents_request(&sid, &token)).await;
+    assert_eq!(agents_st, StatusCode::OK, "g5 agents HTTP: {agents_tx}");
+    assert_eq!(
+        json(&agents_tx)["current"].as_str(),
+        Some("agent-b"),
+        "g5 agents endpoint must reflect switched agent-b: {agents_tx}"
+    );
     let (send_st, send_tx) = post_at_view(
         &f,
         &view_send,
@@ -16284,5 +16344,9 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
     .await;
     assert_eq!(send_st, StatusCode::OK, "g5 send HTTP: {send_tx}");
     assert_eq!(json(&send_tx)["state"], "confirmed", "g5 send: {send_tx}");
-    assert_eq!(f.service.prompt_posts(), 1, "g5 send must post exactly once");
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "g5 send must post exactly once"
+    );
 }

@@ -2334,6 +2334,23 @@ impl NativeHub {
             );
     }
 
+    /// R8（P1-5）：读取当前 macOS/非 Windows 共享投影中的绑定三元组 `(binding_token, service_id, service_pid)`，
+    /// 供 `bridge_status().await` 之后做跨异步代次重验。
+    #[cfg(not(windows))]
+    pub(crate) fn current_mac_view_binding(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Option<String>, Option<u32>)> {
+        let state = self.inner.state.lock().ok()?;
+        let entry = state.entries.get(session_id)?;
+        let snapshot = entry.snapshot.as_ref()?;
+        Some((
+            snapshot.binding_token.clone(),
+            Some(snapshot.target.runtime.service_id.clone()),
+            Some(snapshot.target.runtime.pid),
+        ))
+    }
+
     /// T4/F4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源、已锁窗口身份、双构建摘要
     /// 与完整操作契约（含规范化 OpenAPI 契约摘要）计算 `capabilityRevision`。
     /// 任一关键锚点（TUI 构建摘要、服务构建摘要、规范化 OpenAPI 摘要）缺失时 fail closed 返回 `None`。

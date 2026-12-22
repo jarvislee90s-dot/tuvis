@@ -852,9 +852,13 @@ enum Plan {
         /// **插队** = 原队列行的 `msg_<targetActionId>`（Task C：派发的是既有那一行，
         /// 不新造 id）。写阶段与回读定性共用本字段，二者不可能漂移。
         client_message_id: String,
-        /// 插队的目标队列行（`Some` = 本次派发是插队）：写成功后终态落在**那一行**
-        /// 自己身上，本控制动作收敛为 `settled` + `steered_interrupt`。
+        /// 插队的目标队列行（`Some` = 本次派发是插队/空闲立即发送）：写成功后终态落在
+        /// **那一行**自己身上，本控制动作收敛为 `settled`（仅 `delivery == Steer` 时带
+        /// `steered_interrupt`）。
         prioritize_target: Option<String>,
+        /// 忙时插队（`PrioritizeOutbox(Busy)`）在 plan 阶段捕获的原回合 `time.busy` 戳，
+        /// 用于在 claim 后、POST 前做与 `Stop` 同级别的回合稳定性复查。
+        planned_busy: Option<i64>,
     },
     /// 插队（原生 PATCH）：把既有 inbox queue 项改成 steer，由上游在当前回合交付。
     Promote {
@@ -3714,6 +3718,40 @@ impl NativeHub {
                 paused_now,
                 claim_open,
             ) {
+                // R7（P1-3）：根据真实阻塞条件记录等待原因，供前端如实提示，
+                // 避免连接正常时的回合等待或暂停被误报为「无法核对原实例」。
+                let wait_reason = if paused_now {
+                    Some("paused")
+                } else if !live_pending_clear {
+                    Some("OC_ACTION_CONFLICT")
+                } else if !claim_open {
+                    Some("OC_BINDING_STALE")
+                } else {
+                    match previous_turn {
+                        super::outbox::PreviousTurn::Active => Some("waiting_previous_turn_end"),
+                        super::outbox::PreviousTurn::Interrupted => {
+                            Some("previous_turn_unconfirmed")
+                        }
+                        super::outbox::PreviousTurn::Unknown => Some("turn_end_unconfirmed"),
+                        super::outbox::PreviousTurn::NaturalEnd
+                        | super::outbox::PreviousTurn::NoPreviousProven => {
+                            if !live_idle {
+                                Some("waiting_previous_turn_end")
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(reason) = wait_reason {
+                    let _ = self.store().with(|conn| {
+                        conn.execute(
+                            "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 \
+                             WHERE action_id=?1 AND state='queued' AND (reason_code IS NULL OR reason_code IN ('waiting_previous_turn_end', 'previous_turn_unconfirmed', 'turn_end_unconfirmed', 'paused', 'OC_READ_BUSY'))",
+                            rusqlite::params![action_id, reason, now_ms()],
+                        )
+                    });
+                }
                 return Ok(());
             }
             let intent = intent_of(&command)?;
@@ -4200,6 +4238,22 @@ impl NativeHub {
                 inbox_cancelled_for(snapshot, item_id),
             ),
             ("promote_inbox", Some(item_id)) => verify_promote_inbox(snapshot, item_id, current),
+            // R6（P1-2）：Windows 逐窗核对补齐 `rebind_outbox` 与 `prioritize_outbox` 分支，
+            // 避免回执丢失后原消息已送达而控制动作永久卡在 `unconfirmed` 锁死队列。
+            ("rebind_outbox", _) => verify_send(snapshot, action_id, current),
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, is_steer) = prioritize_request_key(raw_key);
+                let native_id = client_message_id_of(target);
+                if records_contain(&snapshot.records, &native_id) {
+                    Some(Outcome::terminal(
+                        ActionState::Settled,
+                        None,
+                        is_steer.then_some(reason_words::STEERED_INTERRUPT),
+                    ))
+                } else {
+                    converge_if_dispatching(current, reason_words::ID_ABSENT)
+                }
+            }
             ("stop_session", _) => with_device_check(
                 &device_check,
                 verify_stop(source, &snapshot.target, current, Some(&device_check)),
@@ -4459,16 +4513,17 @@ impl NativeHub {
         let current = row.state;
         let outcome = match (row.operation.as_str(), row.request_key.as_deref()) {
             ("send" | "rebind_outbox", _) => verify_send(&snapshot, action_id, current),
-            // 插队控制动作自己没有消息记录：它的证据是**原队列行那条消息**是否已入
-            // 正式记录（`msg_<target>`）。命中 ⇒ 插队确实投出去了（`settled` +
-            // `steered_interrupt`）；尚未命中 ⇒ 与 send 一致的 `dispatching` 收敛。
-            ("prioritize_outbox", Some(target)) => {
+            // 插队/空闲立即发送控制动作自己没有消息记录：它的证据是**原队列行那条消息**
+            // 是否已入正式记录（`msg_<target>`）。仅忙时 steer 携带 `steered_interrupt`；
+            // 空闲立即发送绝不误报为发生了打断。
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, is_steer) = prioritize_request_key(raw_key);
                 let native_id = client_message_id_of(target);
                 if records_contain(&snapshot.records, &native_id) {
                     Some(Outcome::terminal(
                         ActionState::Settled,
                         None,
-                        Some(reason_words::STEERED_INTERRUPT),
+                        is_steer.then_some(reason_words::STEERED_INTERRUPT),
                     ))
                 } else {
                     converge_if_dispatching(current, reason_words::ID_ABSENT)
@@ -4737,7 +4792,8 @@ impl NativeHub {
         let session = session_card(&row.session_id, &row.directory);
         // 插队的关联 id 是**原行**的；send/rebind 是自己的。
         let native_id = match (row.operation.as_str(), row.request_key.as_deref()) {
-            ("prioritize_outbox", Some(target)) => {
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, _) = prioritize_request_key(raw_key);
                 let witness = self.read_back_original_message(&session, row).await;
                 // `read_back_original_message` 用 `msg_<本行 id>`，对插队不适用——
                 // 直接按原行 id 做同一三元组回读。
@@ -4755,7 +4811,15 @@ impl NativeHub {
             return Ok(view_of(row));
         };
         let (state, reason) = if row.operation == "prioritize_outbox" {
-            (ActionState::Settled, Some(reason_words::STEERED_INTERRUPT))
+            let is_steer = row
+                .request_key
+                .as_deref()
+                .map(|key| prioritize_request_key(key).1)
+                .unwrap_or(true);
+            (
+                ActionState::Settled,
+                is_steer.then_some(reason_words::STEERED_INTERRUPT),
+            )
         } else {
             (ActionState::Confirmed, None)
         };
@@ -5986,9 +6050,12 @@ impl NativeHub {
                                 .map_err(store_error)?
                             };
                             let (previous_turn_id, turn_terminal_evidence) = match &enqueue_turn {
+                                // R1（P0-1）：只要入队时观察到正在运行的回合（如桌面启动的回合乙），
+                                // 必须记录该回合的 `previous_turn_id` 与初始 `"active"` 状态，
+                                // 绝不得因为存在历史队列行而丢失本行实际等待的回合。
                                 SessionTurnObservation::Busy { turn_id, .. } => (
                                     Some(turn_id.clone()),
-                                    (!has_prior_row).then(|| "active".to_owned()),
+                                    Some("active".to_owned()),
                                 ),
                                 SessionTurnObservation::Idle { .. } => (
                                     None,
@@ -7187,20 +7254,78 @@ impl NativeHub {
                             live_outbox_turn,
                             Some(SessionTurnObservation::Idle { .. })
                         );
+                        let live_state_known = matches!(
+                            live_outbox_turn,
+                            Some(
+                                SessionTurnObservation::Idle { .. }
+                                    | SessionTurnObservation::Busy { .. }
+                            )
+                        );
                         let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst)
                             && self.outbox_runtime().epoch.load(Ordering::SeqCst) == delivery_epoch;
-                        // F5（A09 / D24）+ G1：本地队列接力项（后台 worker 派发 / 已有须保序积压行）
-                        // 必须严格通过 `auto_dispatchable`；未暂停的全新用户主动 `Send` 在同作用域无
-                        // 待派发/在途/未决本地积压、且同目标无其他设备已认领或未决动作屏障时，按 D24
-                        // 直发/交原生队列受理 1 次（仍受 paused/claim_open/pending_clear 约束）。
+                        // R4（P0-4）：独立硬门禁——同目标（含跨设备）存在任何未决写/控制动作
+                        // （dispatching/unconfirmed/acknowledged）时，一律拒绝，绝不落入
+                        // `direct_native_queue` 或 `auto_dispatchable` 分支被绕过。
+                        let has_unresolved_target_barrier: bool = {
+                            let dir = snapshot.target.directory.to_string_lossy();
+                            if let Some(scope) = outbox_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        JOIN opencode_windows_queue_actions x_other
+                                          ON x_other.action_id = a_other.action_id AND x_other.scope = ?4
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        scope,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a_other.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            }
+                        };
+                        if has_unresolved_target_barrier {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "another unresolved action is in flight for this target",
+                            ));
+                        }
+                        // F5（A09 / D24）+ G1 + R4：本地队列接力项必须严格通过 `auto_dispatchable`；
+                        // 未暂停的全新用户主动 `Send` 在实时状态已知（排除 Unknown/None）、无 pending
+                        // 审批/待答、同作用域无本地积压屏障时，按 D24 直发/交原生队列受理 1 次。
                         let direct_native_queue = current.state == ActionState::NotSent
                             && matches!(command.operation, NativeOperation::Send(_))
                             && !paused_now
                             && claim_open
-                            && live_pending_clear;
+                            && live_pending_clear
+                            && live_state_known;
                         let has_prior_row: bool = if direct_native_queue {
                             let dir = snapshot.target.directory.to_string_lossy();
-                            let has_outbox_barrier: bool = if let Some(scope) = outbox_scope.as_deref() {
+                            if let Some(scope) = outbox_scope.as_deref() {
                                 tx.query_row(
                                     "SELECT EXISTS(
                                         SELECT 1 FROM opencode_outbox o_cur
@@ -7250,53 +7375,7 @@ impl NativeHub {
                                     |r| r.get(0),
                                 )
                                 .map_err(claim_store_error)?
-                            };
-                            let has_other_device_barrier: bool = if has_outbox_barrier {
-                                true
-                            } else if let Some(scope) = outbox_scope.as_deref() {
-                                tx.query_row(
-                                    "SELECT EXISTS(
-                                        SELECT 1 FROM opencode_native_actions a_other
-                                        JOIN opencode_windows_queue_actions x_other
-                                          ON x_other.action_id = a_other.action_id AND x_other.scope = ?5
-                                        WHERE a_other.action_id <> ?1
-                                          AND a_other.session_id = ?2
-                                          AND a_other.directory = ?3
-                                          AND a_other.device_id <> ?4
-                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
-                                    )",
-                                    rusqlite::params![
-                                        command.action_id,
-                                        command.session_id,
-                                        dir.as_ref(),
-                                        actor.device_id,
-                                        scope,
-                                    ],
-                                    |r| r.get(0),
-                                )
-                                .map_err(claim_store_error)?
-                            } else {
-                                tx.query_row(
-                                    "SELECT EXISTS(
-                                        SELECT 1 FROM opencode_native_actions a_other
-                                        WHERE a_other.action_id <> ?1
-                                          AND a_other.session_id = ?2
-                                          AND a_other.directory = ?3
-                                          AND a_other.device_id <> ?4
-                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
-                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a_other.action_id)
-                                    )",
-                                    rusqlite::params![
-                                        command.action_id,
-                                        command.session_id,
-                                        dir.as_ref(),
-                                        actor.device_id,
-                                    ],
-                                    |r| r.get(0),
-                                )
-                                .map_err(claim_store_error)?
-                            };
-                            has_outbox_barrier || has_other_device_barrier
+                            }
                         } else {
                             true
                         };
@@ -7536,6 +7615,89 @@ impl NativeHub {
                     timing,
                 )
                 .await;
+        }
+        // **R3（P0-3）忙时插队 & 空闲直发**：claim 已提交，但发 POST 之前必须做与
+        // Stop 同级别的实时回合复查，防止「A 已结束/已切到 B」时误 steer 新回合。
+        if let Plan::Send {
+            delivery,
+            prioritize_target: Some(_),
+            planned_busy,
+            ..
+        } = &plan
+        {
+            match (delivery, *planned_busy) {
+                (DeliveryKind::Steer, expected_busy) => {
+                    match stop_round_state(&source.client, &snapshot.target, expected_busy).await {
+                        StopRound::Current => {}
+                        StopRound::Idle => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ALREADY_IDLE.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Changed => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ROUND_CHANGED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Unreadable => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::READBACK_FAILED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                (DeliveryKind::Queue, None) => {
+                    match stop_round_state(&source.client, &snapshot.target, None).await {
+                        StopRound::Idle => {}
+                        StopRound::Current | StopRound::Changed => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ROUND_CHANGED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Unreadable => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::READBACK_FAILED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         // **附件最终内容自证（Windows）**：最后一次 await 之后（本分支至此零 await）、
         // native POST 之前，对已持有句柄重读摘要与文件身份。句柄以 `FILE_SHARE_READ`
@@ -8065,6 +8227,27 @@ impl NativeHub {
                 if !session_activity_for_write(&state, &snapshot.target.session_id)? {
                     return Ok(Plan::StopAlreadyIdle);
                 }
+                // R3（P0-3）：核对用户在页面上观察并提交的 `object_revision` 与当前实时回合。
+                // 仅比对缓存 `observed_revisions_for` 无法防止「A 已结束、上游已进 B、旧页未刷新」。
+                let observed_obj = self
+                    .store()
+                    .with(|conn| dao::get_revisions_conn(conn, &command.action_id))
+                    .map_err(store_error)?
+                    .and_then(|(_, obj)| obj);
+                if let Some(expected_obj) = observed_obj.as_deref() {
+                    let live_turn_id = latest_message_turn_id(&snapshot.records);
+                    let live_obj = super::types::compute_busy_turn_object_revision(
+                        &snapshot.target.session_id,
+                        "running",
+                        live_turn_id,
+                    );
+                    if live_obj.as_deref() != Some(expected_obj) {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "the active turn changed before stop; refresh before retrying",
+                        ));
+                    }
+                }
                 // 记录原回合标识：写阶段必须在 claim/POST 前再确认它没有变化。
                 Ok(Plan::Stop {
                     busy: session_busy_stamp(&state),
@@ -8198,28 +8381,56 @@ impl NativeHub {
                     delivery: frozen.send.delivery,
                     client_message_id: client_message_id_of(&command.action_id),
                     prioritize_target: None,
+                    planned_busy: None,
                 })
             }
             NativeOperation::PrioritizeOutbox(payload) => {
-                // G3：分流空闲立即发送（Queue，无打断/无 steer）与运行中插队（Steer，需 contract_steer）。
+                // G3 + R3（P0-3）：分流空闲立即发送（Queue，无打断/无 steer）与运行中插队
+                // （Steer，需 contract_steer），两者均实时核对会话状态与用户观察的回合身份。
                 require_capability(snapshot, NativeOperationId::Send)?;
                 let idle_send = matches!(
                     payload.expected_state,
                     Some(super::types::OutboxPrioritizeState::Idle)
                 );
-                let delivery = if idle_send {
-                    let session_path =
-                        format!("/api/session/{}", segment(&snapshot.target.session_id)?);
-                    let state = source.client.read_json(&session_path, &[]).await?;
-                    if session_activity_for_write(&state, &snapshot.target.session_id)? {
+                let session_path =
+                    format!("/api/session/{}", segment(&snapshot.target.session_id)?);
+                let state = source.client.read_json(&session_path, &[]).await?;
+                let live_busy = session_activity_for_write(&state, &snapshot.target.session_id)?;
+                let (delivery, planned_busy) = if idle_send {
+                    if live_busy {
                         return Err(session_busy());
                     }
-                    DeliveryKind::Queue
+                    (DeliveryKind::Queue, None)
                 } else {
                     if !snapshot.contract_steer {
                         return Err(command_unsupported());
                     }
-                    DeliveryKind::Steer
+                    if !live_busy {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "the session is no longer busy; prioritize steer cancelled",
+                        ));
+                    }
+                    let observed_obj = self
+                        .store()
+                        .with(|conn| dao::get_revisions_conn(conn, &command.action_id))
+                        .map_err(store_error)?
+                        .and_then(|(_, obj)| obj);
+                    if let Some(expected_obj) = observed_obj.as_deref() {
+                        let live_turn_id = latest_message_turn_id(&snapshot.records);
+                        let live_obj = super::types::compute_busy_turn_object_revision(
+                            &snapshot.target.session_id,
+                            "running",
+                            live_turn_id,
+                        );
+                        if live_obj.as_deref() != Some(expected_obj) {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "the active turn changed before steer; refresh before retrying",
+                            ));
+                        }
+                    }
+                    (DeliveryKind::Steer, session_busy_stamp(&state))
                 };
                 let frozen = self.frozen_outbox_row(command)?;
                 if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
@@ -8233,6 +8444,7 @@ impl NativeHub {
                     // 关联 id 必须是原行的：这条消息就是原队列行本身，不是新消息。
                     client_message_id: client_message_id_of(&payload.target_action_id),
                     prioritize_target: Some(payload.target_action_id.clone()),
+                    planned_busy,
                 })
             }
             NativeOperation::Send(payload) => {
@@ -8256,6 +8468,7 @@ impl NativeHub {
                     delivery: payload.delivery,
                     client_message_id: client_message_id_of(&command.action_id),
                     prioritize_target: None,
+                    planned_busy: None,
                 })
             }
             NativeOperation::Answer(payload) => {
@@ -10519,6 +10732,22 @@ fn session_busy_stamp(value: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
+/// 与 `projection::busy_turn_id` 同口径：仅取最后一条**消息记录**（排除 `idle`、
+/// `agent-switched` 等非消息状态记录）的 `id`，确保实时复算的 `objectRevision`
+/// 与视图层发布的 `turn_object_revision` 完全一致。
+fn latest_message_turn_id(records: &[Value]) -> Option<&str> {
+    records.iter().rev().find_map(|item| {
+        if matches!(record_role(item), Some("user" | "assistant")) {
+            item.get("id")
+                .or_else(|| item.pointer("/info/id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        }
+    })
+}
+
 /// 停止前的有界重读：最多 2 次、间隔 40ms，只读会话 `time.*`。
 ///
 /// 只用于**保守地少写**：任一失败/变化都回到调用方走「零 interrupt」的本地收敛，
@@ -11639,10 +11868,33 @@ fn assistant_completed(item: &Value) -> bool {
         )
 }
 
+fn assistant_links_match_expected(
+    item: &Value,
+    expected_user_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+) -> bool {
+    let parent = explicit_parent_link(item);
+    let turn = explicit_turn_link(item);
+    if parent.is_none() && turn.is_none() {
+        return true;
+    }
+    let parent_ok = match parent {
+        Some(p) => expected_user_id == Some(p),
+        None => true,
+    };
+    let turn_ok = match turn {
+        Some(t) => expected_turn_id == Some(t) || expected_user_id == Some(t),
+        None => true,
+    };
+    parent_ok && turn_ok
+}
+
 fn evaluate_segment_terminal(
     segment: &[Value],
     session_turn: &SessionTurnObservation,
     min_idle_created: Option<i64>,
+    expected_user_id: Option<&str>,
+    expected_turn_id: Option<&str>,
 ) -> Option<&'static str> {
     // 任一记录显式携带中断/失败证据，绝不可被助手 completed 误判为 natural_end。
     if segment.iter().any(is_record_interrupted) {
@@ -11653,8 +11905,9 @@ fn evaluate_segment_terminal(
     for (idx, item) in segment.iter().enumerate() {
         match record_role(item) {
             Some("assistant") => {
-                // 段内助手若显式指向其它消息/回合，视为多归属歧义，保持 Unknown。
-                if explicit_parent_link(item).is_some() || explicit_turn_link(item).is_some() {
+                // 段内助手若显式指向其它消息/回合，视为多归属歧义，保持 Unknown；
+                // 若显式指向本段 user/turn（合法 parentID/turnID），允许正常归属。
+                if !assistant_links_match_expected(item, expected_user_id, expected_turn_id) {
                     return None;
                 }
                 if assistant_completed(item) {
@@ -11684,8 +11937,7 @@ fn evaluate_segment_terminal(
             _ => {}
         }
     }
-    if let (Some(ast_idx), Some(idle_idx)) =
-        (last_completed_assistant_idx, last_succeeded_idle_idx)
+    if let (Some(ast_idx), Some(idle_idx)) = (last_completed_assistant_idx, last_succeeded_idle_idx)
     {
         if idle_idx > ast_idx {
             return if matches!(session_turn, SessionTurnObservation::Idle { .. }) {
@@ -11704,7 +11956,7 @@ fn evaluate_segment_terminal(
     }
 }
 
-/// G2（A09）：针对 busy 入队时记录了 `previous_turn_id = "busy:<ts>"`、且尚未绑定
+/// G2（A09）+ R2：针对 busy 入队时记录了 `previous_turn_id = "busy:<ts>"`、且尚未绑定
 /// `started_turn_id` 的队首行，仅在同目标/代次、消息序列完整、且当前 `session_turn`
 /// 为同一 `<ts>` 对应的 `Idle` 时，核对最后一条正式用户消息之后的完整回合段。
 fn previous_turn_terminal_from_records(
@@ -11732,13 +11984,35 @@ fn previous_turn_terminal_from_records(
     let last_user_idx = records
         .iter()
         .rposition(|item| record_role(item) == Some("user"))?;
+    let user_record = &records[last_user_idx];
+    let expected_user_id = user_record
+        .get("id")
+        .or_else(|| user_record.pointer("/info/id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let expected_turn_id = user_record
+        .get("turn_id")
+        .or_else(|| user_record.get("turnId"))
+        .or_else(|| user_record.pointer("/info/turnID"))
+        .or_else(|| user_record.pointer("/info/turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(expected_user_id);
     let segment = &records[last_user_idx + 1..];
-    evaluate_segment_terminal(segment, session_turn, Some(expected_busy))
+    evaluate_segment_terminal(
+        segment,
+        session_turn,
+        Some(expected_busy),
+        expected_user_id,
+        expected_turn_id,
+    )
 }
 
-/// F5（A09）+ G2：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
-/// 仅看到用户消息记录（等价于 `confirmed`）或单独看到 `idle:succeeded` 绝不推导 `natural_end`。
-/// 缺少显式 parentID/turnID 时，仅在 `messages_complete == true` 且段内无歧义时按顺序归属。
+/// F5（A09）+ G2 + R2：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
+/// 统一带 `parentID`/`turnID` 与无 `parentID` 两种记录形态：
+/// - 显式失败/中断证据（含独立 `idle.failed`/`idle.interrupted`）始终优先阻止 `natural_end`；
+/// - 缺失 `messages_complete` 时绝不推导 `natural_end`；
+/// - 仅在记录完整、归属无冲突且当前 `SessionTurnObservation::Idle` 时判定 `natural_end`。
 fn turn_evidence_for_record(
     records: &[Value],
     native_id: &str,
@@ -11765,6 +12039,13 @@ fn turn_evidence_for_record(
     if matching_user_indices.next().is_some() {
         return Some((started_turn_id, None));
     }
+    let rest = &records[user_idx + 1..];
+    let seg_len = rest
+        .iter()
+        .position(|item| record_role(item) == Some("user"))
+        .unwrap_or(rest.len());
+    let segment = &rest[..seg_len];
+
     let linked_replies: Vec<&Value> = records
         .iter()
         .filter(|item| {
@@ -11776,10 +12057,38 @@ fn turn_evidence_for_record(
             parent == Some(native_id) || turn == Some(started_turn_id.as_str())
         })
         .collect();
+    // R2：无论是带 parentID 还是无 parentID，只要段内或显式关联回复出现中断/失败证据，
+    // 必须立即返回 interrupted。
+    if linked_replies
+        .iter()
+        .any(|reply| is_record_interrupted(reply))
+        || segment.iter().any(is_record_interrupted)
+    {
+        return Some((started_turn_id, Some("interrupted")));
+    }
+    if !messages_complete {
+        let terminal = if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+            Some("active")
+        } else {
+            None
+        };
+        return Some((started_turn_id, terminal));
+    }
+    let segment_has_idle = segment.iter().any(|item| record_role(item) == Some("idle"));
+    if segment_has_idle {
+        let terminal = evaluate_segment_terminal(
+            segment,
+            session_turn,
+            None,
+            Some(native_id),
+            Some(started_turn_id.as_str()),
+        );
+        return Some((started_turn_id, terminal));
+    }
+    // 兼容不发射独立 `idle` 记录但携带显式 `parentID`/`turnID` 的旧版结构：
+    // 仅当段内无冲突 `idle`/中断、列表完整、关联助手已完成且当前实时空闲时判定 natural_end。
     if !linked_replies.is_empty() {
-        let terminal = if linked_replies.iter().any(|reply| is_record_interrupted(reply)) {
-            Some("interrupted")
-        } else if let Some(reply) = linked_replies.last().copied() {
+        let terminal = if let Some(reply) = linked_replies.last().copied() {
             if assistant_completed(reply)
                 && matches!(session_turn, SessionTurnObservation::Idle { .. })
             {
@@ -11794,21 +12103,13 @@ fn turn_evidence_for_record(
         };
         return Some((started_turn_id, terminal));
     }
-    if messages_complete {
-        let rest = &records[user_idx + 1..];
-        let seg_len = rest
-            .iter()
-            .position(|item| record_role(item) == Some("user"))
-            .unwrap_or(rest.len());
-        let segment = &rest[..seg_len];
-        let terminal = evaluate_segment_terminal(segment, session_turn, None);
-        return Some((started_turn_id, terminal));
-    }
-    let terminal = if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
-        Some("active")
-    } else {
-        None
-    };
+    let terminal = evaluate_segment_terminal(
+        segment,
+        session_turn,
+        None,
+        Some(native_id),
+        Some(started_turn_id.as_str()),
+    );
     Some((started_turn_id, terminal))
 }
 
@@ -11937,7 +12238,12 @@ impl NativeHub {
                         .map_err(store_error)?;
                     }
                 }
-            } else if own_started_turn_id.is_none()
+            }
+            // R1（P0-1）：不再与 `if let Some(prev)` 互斥。即使存在更早的历史队列行，
+            // 只要当前待发项自己记录了等待的独立回合（`previous_turn_id`，如桌面回合乙），
+            // 也必须依据同目标正式记录把该回合的终态（`interrupted` / `natural_end`）
+            // 真实落库到当前行上，避免被更早历史消息的 `natural_end` 掩盖。
+            if own_started_turn_id.is_none()
                 && matches!(own_terminal.as_deref(), None | Some("active"))
             {
                 if let Some(expected_prev_turn_id) = own_prev_turn_id.as_deref() {
@@ -12099,10 +12405,15 @@ mod turn_evidence_g2_tests {
         );
         // 旧 idle 时间戳早于 busy_ts -> None
         assert_eq!(
-            previous_turn_terminal_from_records(&recs, true, "busy:400", &SessionTurnObservation::Idle {
-                busy: Some(400),
-                idle: Some(420),
-            }),
+            previous_turn_terminal_from_records(
+                &recs,
+                true,
+                "busy:400",
+                &SessionTurnObservation::Idle {
+                    busy: Some(400),
+                    idle: Some(420),
+                }
+            ),
             None
         );
         // G4 加固：idle 缺少 time.created 且存在 min_idle_created 时必须 fail-closed 返回 None。
@@ -12117,6 +12428,92 @@ mod turn_evidence_g2_tests {
         ];
         assert_eq!(
             previous_turn_terminal_from_records(&recs_no_idle_ts, true, "busy:300", &idle_300),
+            None
+        );
+    }
+
+    #[test]
+    fn r2_parent_id_respects_idle_failed_incomplete_pages_and_matching_previous_turn() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        // 用例 A：带 parentID + assistant.completed + 独立 idle:failed -> 必须返回 interrupted。
+        let recs_parent_failed = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a1",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+        // 用例 B：带 parentID + messages_complete == false -> 不得判定 natural_end（无中断时返回 None）。
+        let recs_parent_ok = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a1",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_ok, "u1", &idle_turn, false),
+            Some(("u1".to_owned(), None))
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_ok, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+        // 用例 C：previous_turn_terminal_from_records 遇到指向当前 last_user 的合法 parentID -> natural_end；
+        // 指向其它 user 的 parentID -> None。
+        let recs_prev_parent_match = vec![
+            user_rec("origin"),
+            json!({
+                "id": "a0",
+                "type": "assistant",
+                "parentID": "origin",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(
+                &recs_prev_parent_match,
+                true,
+                "busy:300",
+                &idle_turn
+            ),
+            Some("natural_end")
+        );
+        let recs_prev_parent_mismatch = vec![
+            user_rec("origin"),
+            json!({
+                "id": "a0",
+                "type": "assistant",
+                "parentID": "other_user",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(
+                &recs_prev_parent_mismatch,
+                true,
+                "busy:300",
+                &idle_turn
+            ),
             None
         );
     }
@@ -12774,7 +13171,15 @@ fn request_key_of(op: &NativeOperation) -> Option<String> {
         NativeOperation::RetractOutbox(p) | NativeOperation::RebindOutbox(p) => {
             p.target_action_id.clone()
         }
-        NativeOperation::PrioritizeOutbox(p) => p.target_action_id.clone(),
+        NativeOperation::PrioritizeOutbox(p) => {
+            // R6（P1-2）：持久化执行意图（idle=空闲普通直发 / busy=忙时插队 steer），
+            // 供丢回执核对区分是否携带 `steered_interrupt`；老格式无后缀行默认按 steer 兼容。
+            let mode = match p.expected_state {
+                Some(super::types::OutboxPrioritizeState::Idle) => "idle",
+                Some(super::types::OutboxPrioritizeState::Busy) | None => "busy",
+            };
+            format!("{}|{mode}", p.target_action_id)
+        }
         NativeOperation::Send(_) => return None,
         NativeOperation::PromoteInbox(p) => p.item_id.clone(),
         NativeOperation::Answer(p) => p.form_id.clone(),
@@ -12794,6 +13199,17 @@ fn decide_request_key(key: &str) -> (&str, Option<&str>) {
             (request_id, Some(decision))
         }
         _ => (key, None),
+    }
+}
+
+/// 队列提升/插队请求键 → `(target_action_id, is_steer)`。
+/// 无后缀老格式行默认 `is_steer = true`（向后兼容原 steer 语义）；
+/// `|idle` 明确表示空闲立即发送，核对收敛时绝不误报 `steered_interrupt`。
+fn prioritize_request_key(key: &str) -> (&str, bool) {
+    match key.rsplit_once('|') {
+        Some((target, "idle")) => (target, false),
+        Some((target, "busy")) => (target, true),
+        _ => (key, true),
     }
 }
 
@@ -28050,6 +28466,7 @@ mod tests {
             delivery: DeliveryKind::Queue,
             client_message_id: "msg_expected_1".to_string(),
             prioritize_target: None,
+            planned_busy: None,
         };
         let promote_plan = Plan::Promote {
             item_id: "item_expected_1".to_string(),

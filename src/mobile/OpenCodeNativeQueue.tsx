@@ -774,15 +774,24 @@ export default function OpenCodeNativeQueue({
                         operationDecisions?.send?.compatibility === "supported";
                       if (!anySupported) return null;
                       return (
-                        <button
-                          type="button"
-                          data-testid={`outbox-prioritize-${item.actionId}`}
-                          disabled
-                          title={t("prioritizeStateUnknown")}
-                          className="shrink-0 underline disabled:opacity-50"
-                        >
-                          {t("prioritize")}
-                        </button>
+                        <span className="inline-flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid={`outbox-prioritize-${item.actionId}`}
+                            disabled
+                            title={t("prioritizeStateUnknown")}
+                            aria-describedby={`outbox-prioritize-reason-${item.actionId}`}
+                            className="shrink-0 underline disabled:opacity-50"
+                          >
+                            {t("prioritize")}
+                          </button>
+                          <span
+                            id={`outbox-prioritize-reason-${item.actionId}`}
+                            className="text-[11px] text-[var(--mut)]"
+                          >
+                            {t("prioritizeStateUnknown")}
+                          </span>
+                        </span>
                       );
                     }
                     const decision = isIdleMode
@@ -806,85 +815,98 @@ export default function OpenCodeNativeQueue({
                             ? t("prioritizeMissingRevision")
                             : undefined;
                     return (
-                      <button
-                        type="button"
-                        data-testid={`outbox-prioritize-${item.actionId}`}
-                        disabled={prioritizeState !== "enabled"}
-                        title={disabledReason}
-                        onClick={() => {
-                          if (prioritizeState !== "enabled") return;
-                          const frozenEpoch = loadEpoch.current;
-                          const frozenSessionId = sessionId;
-                          const frozenWindowIdentity = windowIdentity;
-                          const frozenBindingToken = bindingToken;
-                          const frozenCapRev = capabilityRevision;
-                          const frozenObjRev = objectRevision;
-                          const frozenRowRev = rowRev;
-                          const frozenActionId = item.actionId;
-                          if (!frozenCapRev || !frozenRowRev) return;
-                          if (isIdleMode) {
+                      <span className="inline-flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          data-testid={`outbox-prioritize-${item.actionId}`}
+                          disabled={prioritizeState !== "enabled"}
+                          title={disabledReason}
+                          aria-describedby={
+                            disabledReason ? `outbox-prioritize-reason-${item.actionId}` : undefined
+                          }
+                          onClick={() => {
+                            if (prioritizeState !== "enabled") return;
+                            const frozenEpoch = loadEpoch.current;
+                            const frozenSessionId = sessionId;
+                            const frozenWindowIdentity = windowIdentity;
+                            const frozenBindingToken = bindingToken;
+                            const frozenCapRev = capabilityRevision;
+                            const frozenObjRev = objectRevision;
+                            const frozenRowRev = rowRev;
+                            const frozenActionId = item.actionId;
+                            if (!frozenCapRev || !frozenRowRev) return;
+                            if (isIdleMode) {
+                              void execute(
+                                {
+                                  kind: "prioritize_outbox",
+                                  targetActionId: frozenActionId,
+                                  expectedState: "idle",
+                                },
+                                undefined,
+                                frozenCapRev,
+                                undefined,
+                                frozenRowRev
+                              );
+                              return;
+                            }
+                            if (!frozenObjRev) return;
+                            if (
+                              !window.confirm(
+                                i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
+                                  summary: item.textSummary,
+                                })
+                              )
+                            ) {
+                              return;
+                            }
+                            // 确认弹窗期间若切窗、切绑定、原行更新、切回合或变为空闲：取消操作，不改投新对象。
+                            const latest = latestContextRef.current;
+                            if (
+                              loadEpoch.current !== frozenEpoch ||
+                              latest.sessionId !== frozenSessionId ||
+                              latest.windowIdentity !== frozenWindowIdentity ||
+                              latest.bindingToken !== frozenBindingToken ||
+                              latest.capabilityRevision !== frozenCapRev ||
+                              latest.objectRevision !== frozenObjRev ||
+                              isIdleState(latest.runtimeState)
+                            ) {
+                              return;
+                            }
+                            const latestItem = latest.items.find(
+                              (entry) => entry.actionId === frozenActionId
+                            );
+                            if (
+                              !latestItem ||
+                              latestItem.state !== "queued" ||
+                              (latestItem.rowRevision ?? undefined) !== frozenRowRev
+                            ) {
+                              return;
+                            }
                             void execute(
                               {
                                 kind: "prioritize_outbox",
                                 targetActionId: frozenActionId,
-                                expectedState: "idle",
+                                expectedState: "busy",
                               },
                               undefined,
                               frozenCapRev,
-                              undefined,
+                              frozenObjRev,
                               frozenRowRev
                             );
-                            return;
-                          }
-                          if (!frozenObjRev) return;
-                          if (
-                            !window.confirm(
-                              i18n.t("mobile.openCodeNative.outbox.confirmPrioritize", {
-                                summary: item.textSummary,
-                              })
-                            )
-                          ) {
-                            return;
-                          }
-                          // 确认弹窗期间若切窗、切绑定、原行更新、切回合或变为空闲：取消操作，不改投新对象。
-                          const latest = latestContextRef.current;
-                          if (
-                            loadEpoch.current !== frozenEpoch ||
-                            latest.sessionId !== frozenSessionId ||
-                            latest.windowIdentity !== frozenWindowIdentity ||
-                            latest.bindingToken !== frozenBindingToken ||
-                            latest.capabilityRevision !== frozenCapRev ||
-                            latest.objectRevision !== frozenObjRev ||
-                            isIdleState(latest.runtimeState)
-                          ) {
-                            return;
-                          }
-                          const latestItem = latest.items.find(
-                            (entry) => entry.actionId === frozenActionId
-                          );
-                          if (
-                            !latestItem ||
-                            latestItem.state !== "queued" ||
-                            (latestItem.rowRevision ?? undefined) !== frozenRowRev
-                          ) {
-                            return;
-                          }
-                          void execute(
-                            {
-                              kind: "prioritize_outbox",
-                              targetActionId: frozenActionId,
-                              expectedState: "busy",
-                            },
-                            undefined,
-                            frozenCapRev,
-                            frozenObjRev,
-                            frozenRowRev
-                          );
-                        }}
-                        className="shrink-0 underline disabled:opacity-50"
-                      >
-                        {isIdleMode ? t("prioritize") : t("prioritizeInterrupt")}
-                      </button>
+                          }}
+                          className="shrink-0 underline disabled:opacity-50"
+                        >
+                          {isIdleMode ? t("prioritize") : t("prioritizeInterrupt")}
+                        </button>
+                        {disabledReason && (
+                          <span
+                            id={`outbox-prioritize-reason-${item.actionId}`}
+                            className="text-[11px] text-[var(--mut)]"
+                          >
+                            {disabledReason}
+                          </span>
+                        )}
+                      </span>
                     );
                   })()}
                   {/* 重新编辑：面板先做草稿防覆盖确认（返回 null = 用户取消，不撤回），
@@ -1047,10 +1069,12 @@ export default function OpenCodeNativeQueue({
                                 item.reasonCode === "turn_end_unconfirmed" ||
                                 item.reasonCode === "waiting_previous_turn_end"
                               ? "waitingTurnEnd"
-                              : item.reasonCode === "paused" ||
-                                  item.reasonCode === "outbox_paused"
-                                ? "pausedInline"
-                                : "waitingConnection"
+                              : item.reasonCode === "OC_READ_BUSY"
+                                ? "readBusy"
+                                : item.reasonCode === "paused" ||
+                                    item.reasonCode === "outbox_paused"
+                                  ? "pausedInline"
+                                  : "waitingConnection"
                 )}
               </p>
             )}

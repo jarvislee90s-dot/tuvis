@@ -1483,8 +1483,6 @@ it.each([
   ]);
   expect(screen.getByText(i18n.t(expectedKey))).toBeInTheDocument();
   if (expectedKey !== "mobile.openCodeNative.outbox.waitingConnection") {
-    expect(
-      screen.queryByText(i18n.t("mobile.openCodeNative.outbox.waitingConnection"))
-    ).toBeNull();
+    expect(screen.queryByText(i18n.t("mobile.openCodeNative.outbox.waitingConnection"))).toBeNull();
   }
 });

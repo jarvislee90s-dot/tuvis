@@ -3453,7 +3453,8 @@ export default function OpenCodeNativePanel({
   const stopAvailable = stopState === "enabled";
   // 运行中有草稿仍可排队。上传中或失败的附件也占草稿位，避免误触停止。
   const hasDraft = draft.trim() !== "" || attachments.length > 0;
-  const stopInlineVisible = sending || stopping || (stopAvailable && !hasDraft);
+  // R7（P1-4）：仅不支持/未证/无运行回合时隐藏；已兼容且运行中但临时受阻时保留置灰按钮并给可见说明。
+  const stopInlineVisible = sending || stopping || (stopState !== "hidden" && !hasDraft);
 
   const stopCurrent = async () => {
     if (
@@ -4920,6 +4921,26 @@ export default function OpenCodeNativePanel({
                       )
                     : []
                 }
+                disabledDecisions={
+                  owned &&
+                  (!writeGateOpen ||
+                    view.permissionsUnavailable ||
+                    hasUnresolvedAction(
+                      sessionId,
+                      "decide",
+                      p.id,
+                      view.bindingToken,
+                      windowIdentity
+                    ))
+                    ? DECISION_WORDS.filter(
+                        (word) =>
+                          p.decisions.includes(word) &&
+                          (word !== "always" || view.permissionRulesKnown === true) &&
+                          view.operationDecisions?.[decisionCapability(word)]?.compatibility ===
+                            "supported"
+                      )
+                    : []
+                }
                 bindingBlocked={!bindingBound && !readOnlyNative}
                 readBlocked={
                   readFailed ||
@@ -5337,12 +5358,16 @@ export default function OpenCodeNativePanel({
                 ? "mobile.openCodeNative.composer.holdDraft"
                 : "mobile.openCodeNative.composer.send"
             )}
-            reasonText={i18n.t("mobile.openCodeNative.composer.stopInline")}
+            reasonText={
+              stopAvailable || sending || stopping
+                ? i18n.t("mobile.openCodeNative.composer.stopInline")
+                : i18n.t("mobile.openCodeNative.composer.stopBlocked")
+            }
             onSend={() => void handleSend("queue")}
             onStop={handleInlineStop}
           />
         ) : sendState === "hidden" ||
-          (view?.runtimeState === "running" && !hasDraft && stopState !== "enabled") ? null : (
+          (view?.runtimeState === "running" && !hasDraft && stopState === "hidden") ? null : (
           <ComposerPrimaryAction
             key="send"
             testId="native-send"
@@ -5622,6 +5647,7 @@ function PendingFormRow({
 function PendingPermissionRow({
   item,
   allowedDecisions,
+  disabledDecisions = [],
   bindingBlocked,
   readBlocked,
   deciding,
@@ -5632,6 +5658,8 @@ function PendingPermissionRow({
 }: {
   item: Extract<PendingView, { kind: "permission" }>;
   allowedDecisions: DecisionWord[];
+  /** R7（P1-4）：已兼容但当前临时受阻的审批决定词（渲染置灰按钮并给可见说明）。 */
+  disabledDecisions?: DecisionWord[];
   bindingBlocked: boolean;
   /** I2：服务读取失败期间决定按钮已被撤下（会话级原因在面板错误块，行内不冒认归因）。 */
   readBlocked: boolean;
@@ -5646,6 +5674,9 @@ function PendingPermissionRow({
     (note.kind === "submitted" || note.kind === "settled" || note.kind === "unknown");
   // 与 ApproveCard 同一红色 token（等待批准 = 红）
   const tone = toneTokens("approve");
+  const visibleDecisions = allowedDecisions.length > 0 ? allowedDecisions : disabledDecisions;
+  const decisionsTemporarilyDisabled =
+    allowedDecisions.length === 0 && disabledDecisions.length > 0;
 
   return (
     <InteractiveCard
@@ -5655,16 +5686,19 @@ function PendingPermissionRow({
       title={i18n.t("mobile.approve.waiting")}
       pulsing={!locked}
       actions={
-        allowedDecisions.length > 0 && !locked ? (
+        visibleDecisions.length > 0 && !locked ? (
           <div className="flex flex-wrap gap-1.5">
-            {allowedDecisions.map((word) => (
+            {visibleDecisions.map((word) => (
               <button
                 key={word}
                 type="button"
                 data-testid="native-decision"
                 data-decision={word}
-                disabled={deciding !== null}
-                onClick={() => onDecide(word)}
+                disabled={deciding !== null || decisionsTemporarilyDisabled}
+                onClick={() => {
+                  if (decisionsTemporarilyDisabled) return;
+                  onDecide(word);
+                }}
                 className={`approval-choice rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${tone.action}`}
               >
                 {deciding === word

@@ -3931,6 +3931,34 @@ impl NativeHub {
         if self.windows_send_binding(&snapshot, saved.route_version)? != frozen {
             return Err(source_changed());
         }
+        // R5（P1-1）：冷恢复必须核对入队时冻结的规范化契约摘要（`frozen_contract_sha256`）。
+        // 缺失证据或契约已变化（如上游程序升级）一律拒绝自动续派，零外部写。
+        let frozen_contract_sha256 = self
+            .inner
+            .store
+            .with(|conn| {
+                crate::database::dao::opencode_outbox::get_frozen_evidence_conn(
+                    conn,
+                    &row.action_id,
+                )
+            })
+            .ok()
+            .flatten()
+            .and_then(|ev| ev.contract_sha256);
+        let live_contract_sha256 = Some(snapshot.contract_sha256.trim()).filter(|s| !s.is_empty());
+        let saved_contract_sha256 = frozen_contract_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (saved_contract_sha256, live_contract_sha256) {
+            (Some(saved_sha), Some(live_sha)) if saved_sha == live_sha => {}
+            _ => {
+                return Err(NativeError::new(
+                    super::super::types::codes::OC_BINDING_STALE,
+                    "frozen contract digest missing or changed; automatic replay refused",
+                ));
+            }
+        }
         Ok(snapshot)
     }
 
@@ -4627,8 +4655,10 @@ impl NativeHub {
             .windows_read_permit(&binding.key)
             .lock_owned()
             .await;
-        if !self.windows_subscription_current(&binding) {
-            return Err(source_changed());
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
         }
         let raw = self
             .inner
@@ -4639,9 +4669,14 @@ impl NativeHub {
                 Some(&binding.evidence.scope),
             )
             .await?;
-        // 读取后校验：epoch/revision/source/绑定令牌任一漂移都拒绝交付。
-        if raw.binding_token != binding.binding || !self.windows_subscription_current(&binding) {
+        // 读取后校验：epoch/revision/source/绑定令牌任一漂移都拒绝交付；瞬态锁忙返回 read_busy。
+        if raw.binding_token != binding.binding {
             return Err(source_changed());
+        }
+        match self.windows_subscription_state(&binding) {
+            WindowsSubscriptionState::Current => {}
+            WindowsSubscriptionState::Busy => return Err(read_busy()),
+            WindowsSubscriptionState::Invalid => return Err(source_changed()),
         }
         // 仅测试：终验与构造返回证据之间的同步点（与冷读共用同一闸）。
         #[cfg(feature = "opencode-coordinator-tests")]

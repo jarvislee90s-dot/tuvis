@@ -877,7 +877,7 @@ pub(crate) fn previous_turn_state_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((current_seq, _previous_turn_id, own_terminal)) = current else {
+    let Some((current_seq, own_previous_turn_id, own_terminal)) = current else {
         return Ok(PreviousTurn::Unknown);
     };
     let prev: Option<(String, Option<String>, Option<String>)> = if let Some(scope) = scope {
@@ -912,7 +912,7 @@ pub(crate) fn previous_turn_state_in_transaction(
         .optional()?
     };
     if let Some((prev_state, prev_started_turn_id, prev_terminal)) = prev {
-        return Ok(match prev_state.as_str() {
+        let prev_turn = match prev_state.as_str() {
             "queued" | "dispatching" => PreviousTurn::Active,
             "acknowledged" | "unconfirmed" | "settled" | "confirmed" => {
                 if prev_started_turn_id.is_none() {
@@ -927,7 +927,22 @@ pub(crate) fn previous_turn_state_in_transaction(
                 }
             }
             _ => PreviousTurn::Unknown,
-        });
+        };
+        // 前序队列行尚未自然结束（active / interrupted / unknown）时优先阻塞，保持保序与防重。
+        if prev_turn != PreviousTurn::NaturalEnd {
+            return Ok(prev_turn);
+        }
+        // 前序队列行已自然结束，但当前行记录了自己正在等待的独立回合（如桌面启动的回合乙）时，
+        // 绝不得用更早历史消息的 natural_end 覆盖当前行的等待目标。
+        if own_previous_turn_id.is_some() {
+            return Ok(match own_terminal.as_deref() {
+                Some("natural_end") => PreviousTurn::NaturalEnd,
+                Some("active") => PreviousTurn::Active,
+                Some("interrupted") => PreviousTurn::Interrupted,
+                _ => PreviousTurn::Unknown,
+            });
+        }
+        return Ok(PreviousTurn::NaturalEnd);
     }
     if own_terminal.is_some() {
         Ok(PreviousTurn::from_evidence(own_terminal.as_deref()))
@@ -3228,5 +3243,125 @@ mod tests {
         let after = super::get_turn_evidence_conn(&conn, "a").unwrap().unwrap();
         assert_eq!(after.started_turn_id.as_deref(), Some("turn-1"));
         assert_eq!(after.turn_terminal_evidence.as_deref(), Some("interrupted"));
+    }
+
+    #[test]
+    fn r1_prior_natural_end_row_never_overrides_current_rows_own_previous_turn() {
+        use crate::services::opencode_native::outbox::PreviousTurn;
+        let conn = queued_fixture();
+        // 行 a（历史消息甲）已完成且 natural_end。
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='confirmed' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        super::set_turn_evidence_conn(
+            &conn,
+            "a",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: None,
+                started_turn_id: Some("turn-a".into()),
+                turn_terminal_evidence: Some("natural_end".into()),
+            },
+        )
+        .unwrap();
+        // 行 c（暂停期间入队，等待桌面新启动的独立回合 busy:2000）。
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'c',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,'queued',NULL,2,2 FROM opencode_native_actions WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('c','s','payload-c','summary-c',0)",
+            [],
+        )
+        .unwrap();
+        // 情形 1：own_terminal = active（回合乙仍在进行）→ 必须是 Active。
+        super::set_turn_evidence_conn(
+            &conn,
+            "c",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: Some("busy:2000".into()),
+                started_turn_id: None,
+                turn_terminal_evidence: Some("active".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "c", None).unwrap(),
+            PreviousTurn::Active
+        );
+        // 情形 2：own_terminal = interrupted（回合乙被打断）→ 必须是 Interrupted。
+        super::record_previous_turn_terminal_for_queued_row_conn(
+            &conn,
+            "c",
+            "s",
+            "/project",
+            "svc",
+            1,
+            1,
+            "busy:2000",
+            "interrupted",
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "c", None).unwrap(),
+            PreviousTurn::Interrupted
+        );
+        // 情形 3：若另有行 d 等待 busy:3000 且 own_terminal 为 NULL → 必须是 Unknown（不借用 a 的 natural_end）。
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'd',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,'queued',NULL,3,3 FROM opencode_native_actions WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('d','s','payload-d','summary-d',0)",
+            [],
+        )
+        .unwrap();
+        super::set_turn_evidence_conn(
+            &conn,
+            "d",
+            &super::OutboxTurnEvidence {
+                previous_turn_id: Some("busy:3000".into()),
+                started_turn_id: None,
+                turn_terminal_evidence: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "d", None).unwrap(),
+            PreviousTurn::Active,
+            "前面还有 queued 行 c，应优先受 c 阻塞"
+        );
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='not_sent', reason_code='outbox_retracted' WHERE action_id='c'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "d", None).unwrap(),
+            PreviousTurn::Unknown,
+            "撤回 c 后，d 等待的 busy:3000 无终态证据时必须保持 Unknown，不得借用历史 a 的 natural_end"
+        );
+        // 情形 4：own_terminal 明确记录为 natural_end → 允许返回 NaturalEnd。
+        super::record_previous_turn_terminal_for_queued_row_conn(
+            &conn,
+            "d",
+            "s",
+            "/project",
+            "svc",
+            1,
+            1,
+            "busy:3000",
+            "natural_end",
+        )
+        .unwrap();
+        assert_eq!(
+            super::previous_turn_state_in_transaction(&conn, "s", "/project", "d", None).unwrap(),
+            PreviousTurn::NaturalEnd
+        );
     }
 }

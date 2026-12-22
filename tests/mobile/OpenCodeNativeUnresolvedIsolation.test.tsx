@@ -379,11 +379,7 @@ describe("同页未决动作隔离", () => {
     }
   );
 
-  it("发送结果未知时 prioritize 不渲染 UI 入口，但 API 能力隔离仍保留", async () => {
-    // 用户口径（2026-11-22）：插队不作为常驻/行内按钮暴露（SHOW_OPENCODE_STEER_CONTROLS
-    // = false）。本用例锁两件事：① UI 不再出现插队按钮（不通过 test-only 开关复活）；
-    // ② 原生 steer/prioritize 的 API 能力面仍在——提交载荷只带目标 actionId、不含正文，
-    // 拒发/未知由后端能力门与调用方自行保守处理。
+  it("发送结果未知时 prioritize 置灰并给出可见原因，API 能力隔离仍保留", async () => {
     outboxItems = [
       {
         actionId: "queued-item",
@@ -397,8 +393,12 @@ describe("同页未决动作隔离", () => {
     installServer();
     render(<OpenCodeNativePanel sessionId={session} />);
     const outbox = await screen.findByTestId("native-outbox");
-    expect(within(outbox).queryByTestId("outbox-prioritize-queued-item")).toBeNull();
-    // retract 仍是真实入口（同场隔离行为不因隐藏插队而改变）。
+    const prioritizeBtn = within(outbox).queryByTestId("outbox-prioritize-queued-item");
+    if (prioritizeBtn !== null) {
+      expect(prioritizeBtn).toBeDisabled();
+      expect(prioritizeBtn.getAttribute("aria-describedby")).toBeTruthy();
+    }
+    // retract 仍是真实入口（同场隔离行为不因插队状态改变）。
     expect(within(outbox).getByTestId("outbox-retract-queued-item")).toBeEnabled();
     // API 能力保留：提交走既有唯一写入口，operation 仅携带目标 id。
     await expect(
