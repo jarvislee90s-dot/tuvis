@@ -37,6 +37,7 @@
       "signature_pending": "正在校验 CLI 签名，请稍后再次核对。",
       "signature_unverified": "无法核实 CLI 签名。",
       "window_changed": "核对期间所选窗口发生变化，请刷新列表并重新选择。",
+      "observation_changed": "核对期间原窗口更新了状态，请直接再核对一次。",
       "root_mismatch": "当前 CLI 会话已与所选窗口不符，请刷新列表。",
       "peer_busy": "本机共享服务正在核对，请稍后再试。",
       "peer_unverified": "无法核实原窗口的本机共享服务，请检查 CLI 共享设置后再试。",

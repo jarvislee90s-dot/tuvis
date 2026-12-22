@@ -441,6 +441,7 @@ enum CliDiagnosticStatus {
     SignaturePending,
     SignatureUnverified,
     WindowChanged,
+    ObservationChanged,
     RootMismatch,
     PeerBusy,
     PeerUnverified,
@@ -503,6 +504,7 @@ fn selected(sid: &str) -> Result<CheckedCli, CliDiagnosticStatus> {
         ViewRefusal::SignaturePending => SignaturePending,
         ViewRefusal::SignatureUnverified => SignatureUnverified,
         ViewRefusal::WindowChanged => WindowChanged,
+        ViewRefusal::ObservationChanged => ObservationChanged,
     })?;
     if view.pid != pid || view.frame.conversation_id != root {
         return Err(RootMismatch);
@@ -530,10 +532,8 @@ async fn diagnosis(sid: String) -> Result<(), CliDiagnosticStatus> {
     .await;
     // A failure to resolve the peer is only diagnostic evidence for this
     // same window; do not report earlier window proof after a replacement.
-    let after = observe_cli(sid).await.ok();
-    if !same_cli(&before, after.as_ref()) {
-        return Err(WindowChanged);
-    }
+    let after = observe_cli(sid).await?;
+    recheck_cli(&before, &after)?;
     match peer {
         Ok(_) => Ok(()),
         Err("peer_busy") => Err(PeerBusy),
@@ -554,13 +554,30 @@ pub(crate) async fn check_cli(sid: String) -> Option<&'static str> {
     diagnosis(sid).await.ok().map(|()| "shared")
 }
 
-fn same_cli(before: &CheckedCli, after: Option<&CheckedCli>) -> bool {
-    after == Some(before)
+fn recheck_cli(before: &CheckedCli, after: &CheckedCli) -> Result<(), CliDiagnosticStatus> {
+    use CliDiagnosticStatus::*;
+    if (
+        before.0.pid,
+        before.0.born,
+        &before.0.frame.conversation_id,
+        &before.1,
+    ) != (
+        after.0.pid,
+        after.0.born,
+        &after.0.frame.conversation_id,
+        &after.1,
+    ) {
+        return Err(WindowChanged);
+    }
+    if before != after {
+        return Err(ObservationChanged);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 fn checked_cli(before: &CheckedCli, after: Option<CheckedCli>) -> Option<&'static str> {
-    same_cli(before, after.as_ref()).then_some("shared")
+    recheck_cli(before, after.as_ref()?).ok().map(|()| "shared")
 }
 
 #[derive(Default)]
@@ -687,6 +704,14 @@ fn agy_p4_t29_cli_recheck() {
             2 => after.0.order += 1,
             _ => after.1 = "/b".into(),
         }
+        assert_eq!(
+            recheck_cli(&before, &after),
+            Err(if index == 2 {
+                CliDiagnosticStatus::ObservationChanged
+            } else {
+                CliDiagnosticStatus::WindowChanged
+            }),
+        );
         assert_eq!(checked_cli(&before, Some(after)), None);
     }
 }
@@ -738,6 +763,7 @@ fn agy_cli_diagnosis_serializes_only_the_classification() {
         (PeerBusy, "peer_busy"),
         (PeerUnverified, "peer_unverified"),
         (WindowChanged, "window_changed"),
+        (ObservationChanged, "observation_changed"),
         (Shared, "shared"),
     ] {
         let wire = serde_json::to_value(CliDiagnostic { status: state }).unwrap();

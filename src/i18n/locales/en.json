@@ -37,6 +37,7 @@
       "signature_pending": "CLI signature verification is still running. Check again when it has had time to finish.",
       "signature_unverified": "Could not verify the CLI signature.",
       "window_changed": "The selected window changed during verification. Refresh the list and choose it again.",
+      "observation_changed": "The same window published a new status while it was being checked. Check again.",
       "root_mismatch": "The current CLI session no longer matches the selected window. Refresh the list.",
       "peer_busy": "The local shared service check is already running. Check again shortly.",
       "peer_unverified": "Could not verify the local shared service for the original window. Check the CLI sharing setting, then retry.",

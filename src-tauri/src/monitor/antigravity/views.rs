@@ -69,6 +69,7 @@ pub(crate) enum ViewRefusal {
     SignaturePending,
     SignatureUnverified,
     WindowChanged,
+    ObservationChanged,
 }
 
 fn signed(exe: &Path) -> Result<(), ViewRefusal> {
@@ -203,8 +204,15 @@ fn checked_view_result(
     // Absent, blocked, unsafe, partial and invalid frames are not distinguishable as proof.
     let before = decode(&path).ok_or(ViewRefusal::FrameUnavailable)?;
     verify(&p.1)?;
-    if current().as_ref() != Some(&p) || decode(&path).as_ref() != Some(&before) {
+    if current().as_ref() != Some(&p) {
         return Err(ViewRefusal::WindowChanged);
+    }
+    let after = decode(&path).ok_or(ViewRefusal::FrameUnavailable)?;
+    if after.frame.conversation_id != before.frame.conversation_id {
+        return Err(ViewRefusal::WindowChanged);
+    }
+    if after != before {
+        return Err(ViewRefusal::ObservationChanged);
     }
     Ok(before)
 }
@@ -411,6 +419,6 @@ fn agy_cli_diagnosis_reports_signature_pending_without_admitting_the_window() {
             publish(dir, 12, born, born + 2, frame.as_ref(), 11).unwrap();
             Ok(())
         }),
-        Err(ViewRefusal::WindowChanged),
+        Err(ViewRefusal::ObservationChanged),
     );
 }

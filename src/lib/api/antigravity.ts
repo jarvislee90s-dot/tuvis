@@ -150,6 +150,7 @@ const CLI_CONNECTION_DIAGNOSTIC_STATUSES = [
   "signature_pending",
   "signature_unverified",
   "window_changed",
+  "observation_changed",
   "root_mismatch",
   "peer_busy",
   "peer_unverified",
