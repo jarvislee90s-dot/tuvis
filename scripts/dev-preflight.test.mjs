@@ -16,6 +16,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import * as preflight from "./dev-preflight.mjs";
 import {
   installFailDispatchForTest,
   installLaunchDispatchForTest,
@@ -285,6 +286,70 @@ describe("普通启动参数矩阵（P0-3）", () => {
       "普通入口不得读取专用 profile（无论平台/三态）"
     );
   }
+
+  it("普通 dev 顺序构建手机资源和当前 checkout 的监听器，不启动桌面", async () => {
+    for (const platform of ["win32", "darwin", "linux"]) {
+      forcePlatform(platform);
+      await runDefaultEntryForTest();
+      const plan = dispatch.pop();
+      const calls = [];
+      const exit = preflight.runNormalDevBuilds(plan, (command, args, options) => {
+        calls.push({ command, args, options });
+        return { status: 0 };
+      });
+      assert.equal(exit, 0);
+      assert.deepEqual(
+        calls.map(({ command, args }) => [command, args]),
+        [
+          ["pnpm", ["build:mobile"]],
+          [
+            "cargo",
+            [
+              "build",
+              "--locked",
+              "--manifest-path",
+              "src-tauri/Cargo.toml",
+              "--bin",
+              "tuvis-hook-listener",
+              "--features",
+              "hook-listener",
+            ],
+          ],
+        ]
+      );
+      assert.equal(calls[1].options.cwd, path.resolve(import.meta.dirname, ".."));
+      assert.equal(calls[1].options.shell, false);
+      assert.equal(calls[1].options.env.CARGO_BUILD_JOBS, "1");
+    }
+  });
+
+  it("普通 dev 的移动资源或监听器构建失败时返回退出码，不继续启动", async () => {
+    await runDefaultEntryForTest();
+    const plan = dispatch[0];
+    const mobileOnly = [];
+    assert.equal(
+      preflight.runNormalDevBuilds(plan, (cmd) => {
+        mobileOnly.push(cmd);
+        return { status: 7 };
+      }),
+      7
+    );
+    assert.deepEqual(mobileOnly, ["pnpm"]);
+    for (const [helperStatus, expected] of [
+      [11, 11],
+      [null, 1],
+    ]) {
+      const commands = [];
+      assert.equal(
+        preflight.runNormalDevBuilds(plan, (cmd) => {
+          commands.push(cmd);
+          return { status: cmd === "pnpm" ? 0 : helperStatus };
+        }),
+        expected
+      );
+      assert.deepEqual(commands, ["pnpm", "cargo"]);
+    }
+  });
 
   it("win32 无 profile：argv 以 exec/tauri/dev 开头，--features 后恰好一次为完整 Windows 特性串，无 -c/--config", async () => {
     forcePlatform("win32");

@@ -465,7 +465,45 @@ export function normalDevLaunchPlan(platform = process.platform) {
     features,
     argv,
     overlay,
+    builds: [
+      { command: "pnpm", args: ["build:mobile"], shell: PNPM_SHELL },
+      {
+        command: "cargo",
+        args: [
+          "build",
+          "--locked",
+          "--manifest-path",
+          "src-tauri/Cargo.toml",
+          "--bin",
+          "tuvis-hook-listener",
+          "--features",
+          "hook-listener",
+        ],
+        shell: false,
+      },
+    ],
   };
+}
+
+/**
+ * 在普通应用启动前构建移动资源与当前 checkout 的监听器。
+ * Cargo run 只启动主 bin；缺少同目录 helper 时桌面可能沿用旧安装副本。
+ */
+export function runNormalDevBuilds(plan, invoke = spawnSync) {
+  for (const { command, args, shell } of plan.builds) {
+    const result = invoke(command, args, {
+      cwd: ROOT,
+      stdio: "inherit",
+      shell,
+      env: { ...process.env, CARGO_BUILD_JOBS: "1" },
+    });
+    if (result.status !== 0) {
+      const step = command === "cargo" ? "hook-listener-build" : "mobile-build";
+      console.error(`[dev-preflight] FAILED step=${step}`);
+      return result.status ?? 1;
+    }
+  }
+  return 0;
 }
 
 /** 普通 dev 命令链（跨平台既有行为）。 */
@@ -476,16 +514,6 @@ function launchNormalDev() {
   if (launchDispatchForTest) {
     launchDispatchForTest(plan);
     return;
-  }
-  // 先构建 mobile 资产（既有顺序：preflight → build:mobile → tauri dev）。
-  const built = spawnSync("pnpm", ["build:mobile"], {
-    cwd: ROOT,
-    stdio: "inherit",
-    shell: PNPM_SHELL,
-  });
-  if (built.status !== 0) {
-    // 构建失败即失败：**不**继续启动 dev，也不降级成任何其它形态。
-    process.exit(built.status === null ? 1 : built.status);
   }
   // 2026-12-10：普通 Windows dev 编入真实 Codex 原生文本发送能力（计划 Task 5）。
   // 专用 profile 只由显式入口消费，普通命令**不再**读它选路。
@@ -523,6 +551,10 @@ function launchNormalDev() {
       cleanupOverlay();
       process.exit(143);
     });
+  }
+  const buildStatus = runNormalDevBuilds(plan);
+  if (buildStatus !== 0) {
+    process.exit(buildStatus);
   }
   // 串行构建：本机在默认并行度下会撞 rustc OOM（2026-12-12 实测 590/592 卡死）。
   // 用 `CARGO_BUILD_JOBS` 而非改 Cargo 配置：只影响本次派发的 cargo 子进程。
