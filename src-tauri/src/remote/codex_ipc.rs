@@ -8063,6 +8063,12 @@ mod ordinary_nq_force_continue_tests {
             "hub.stop_async() must wait until commit gate releases"
         );
         assert_eq!(f.hub.adapter.capture_write_generation(), write_gen_before);
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopping(
+                write_gen_before
+            )
+        );
         assert!(!f.hub.adapter.is_remote_admitting());
 
         release_tx.send(()).expect("release commit");
@@ -8077,7 +8083,13 @@ mod ordinary_nq_force_continue_tests {
             .await
             .expect("stop finishes after commit")
             .expect("stop join");
-        assert_ne!(f.hub.adapter.capture_write_generation(), write_gen_before);
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopped(
+                write_gen_before
+            )
+        );
+        assert!(f.hub.adapter.is_stopping());
     }
 
     #[tokio::test]
@@ -8472,6 +8484,188 @@ mod ordinary_nq_force_continue_tests {
 
         let resp = req_task.await.expect("req join").expect("resp");
         assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_lifecycle_four_phases_and_stale_stop_ticket_noop() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        use crate::services::codex_desktop_ipc::owners::FollowPurpose;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // Phase 1: 停机开始（Stopping(g1)）——未误报 Stopped，立即拒绝新 Remote 跟随。
+        let ticket_g1 = f.hub.begin_stop();
+        assert!(ticket_g1.is_some());
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+        assert!(!f.hub.adapter.is_remote_admitting());
+        assert!(f.hub.adapter.ensure_thread(&key).await.is_err());
+        assert!(f
+            .hub
+            .adapter
+            .acquire_following(&key, FollowPurpose::Remote)
+            .await
+            .is_err());
+
+        // 放行已持门的提交：仍能落账并完成唯一后台收尾。
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // Phase 2: 停机完成（Stopped(g1)）。
+        super::CodexControlHub::complete_stop(ticket_g1).await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopped(g1)
+        );
+        assert!(f.hub.adapter.is_stopping());
+
+        // Phase 3: 重启（Running(g1 + 1)）。
+        f.hub.adapter.resume();
+        let g2 = g1 + 1;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+
+        // Phase 4: 迟到的旧停机票据（target_gen = g1）必须是完整 no-op。
+        let stale_ticket = Some(super::CodexStopTicket {
+            target_gen: g1,
+            adapter: f.hub.adapter.clone(),
+        });
+        super::CodexControlHub::complete_stop(stale_ticket).await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn handler_static_gate_setting_toggle_serialized_with_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let gate_store = DeviceStore::Owned(f.conn.clone());
+        f.hub.adapter.set_auto_adapt_gate(Some(Arc::new(move || {
+            gate_store.with(crate::remote::auto_adapt_enabled_conn)
+        })));
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 真实设置写入路径（DeviceStore + notify_auto_adapt_changed_async）。
+        let version_before = f.hub.adapter.static_gate_version();
+        f.store
+            .with_settings(|conn| {
+                crate::database::dao::settings::set_setting_conn(
+                    conn,
+                    "remote.codex_auto_adapt",
+                    "false",
+                );
+                f.hub.adapter.notify_auto_adapt_changed_async(false);
+            })
+            .expect("write setting");
+        assert!(
+            f.hub.adapter.static_gate_version() > version_before,
+            "notify_auto_adapt_changed_async must bump static_gate_version immediately"
+        );
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
         assert!(has_active_barrier(&f.store));
         assert_eq!(audit_count(&f.conn), before_audit);
         assert!(f.hub.router.is_turn_active_public(&key));
