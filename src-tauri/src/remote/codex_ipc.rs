@@ -7932,6 +7932,550 @@ mod ordinary_nq_force_continue_tests {
             .expect("r3");
         assert_eq!(r3.status(), StatusCode::NOT_FOUND);
     }
+
+    fn drain_settled_count(
+        rx: &mut tokio::sync::broadcast::Receiver<super::HubEvent>,
+        key: &ThreadKey,
+    ) -> usize {
+        let mut count = 0;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, super::HubEvent::ThreadSettled(ref k) if k == key) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn handler_production_stop_before_commit_rejects_and_keeps_barrier() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 真实生产停机先完成，再放行提交。
+        f.hub.stop_async().await;
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_production_stop_waits_for_commit_gate_then_revokes() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        let write_gen_before = f.hub.adapter.capture_write_generation();
+        let hub_stop = f.hub.clone();
+        let mut stop_task = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+
+        // 等待停机确实进入阻塞等待，不能在提交持门期间提前撤销 write_generation。
+        let stop_finished_early = tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_ok();
+        assert!(
+            !stop_finished_early,
+            "hub.stop_async() must wait until commit gate releases"
+        );
+        assert_eq!(f.hub.adapter.capture_write_generation(), write_gen_before);
+        assert!(!f.hub.adapter.is_remote_admitting());
+
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        tokio::time::timeout(Duration::from_secs(5), stop_task)
+            .await
+            .expect("stop finishes after commit")
+            .expect("stop join");
+        assert_ne!(f.hub.adapter.capture_write_generation(), write_gen_before);
+    }
+
+    #[tokio::test]
+    async fn handler_same_epoch_owner_disconnect_before_commit_rejects() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let initial_epoch = initial.owner_epoch;
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        peer.send(&serde_json::json!({
+            "type": "broadcast",
+            "method": "client-status-changed",
+            "version": 0,
+            "params": { "clientId": "owner-1", "status": "disconnected" }
+        }))
+        .await;
+        // 等待同代 owner lease 真正失效。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f
+            .hub
+            .adapter
+            .current_owner_lease_for_test(&key)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner lease was not invalidated"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_same_epoch_owner_disconnect_waits_for_commit_gate() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let initial_epoch = initial.owner_epoch;
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        peer.send(&serde_json::json!({
+            "type": "broadcast",
+            "method": "client-status-changed",
+            "version": 0,
+            "params": { "clientId": "owner-1", "status": "disconnected" }
+        }))
+        .await;
+        // 门仍被提交持有：同代 owner 断连不得提前作废权威 lease。
+        let lease_before_release = f.hub.adapter.current_owner_lease_for_test(&key).await;
+        assert!(
+            lease_before_release.is_some(),
+            "owner lease must remain alive until commit gate releases"
+        );
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // 放行后断连照常作废 lease 与镜像，epoch 仍未变。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f
+            .hub
+            .adapter
+            .current_owner_lease_for_test(&key)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner disconnect did not finish after commit gate release"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+    }
+
+    #[tokio::test]
+    async fn handler_static_gate_version_change_rejects_stale_ticket() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 模拟静态写门源变更：即使不查 DB，提交门也必须凭 static_gate_version 拒绝旧票。
+        f.hub.adapter.set_auto_adapt_gate(Some(Arc::new(|| false)));
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_http_cancel_still_finalizes_once_and_retry_is_readonly() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // 取消 HTTP 请求等待，再放行已进入门内的后台任务。
+        req_task.abort();
+        let _ = req_task.await;
+        release_tx.send(()).expect("release commit");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while (has_active_barrier(&f.store) || f.hub.router.is_turn_active_public(&key))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!has_active_barrier(&f.store), "barrier must be cleared");
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(
+            !f.hub.router.is_turn_active_public(&key),
+            "turn limit must be cleared even when HTTP caller cancelled"
+        );
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // 同属主重试：200 只读重放，零新审计、零新 ThreadSettled。
+        let retry = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("retry resp");
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+
+        // 非属主重试：404。
+        {
+            let conn = f.conn.lock().expect("conn");
+            persist_device(
+                &conn,
+                &NewDevice {
+                    id: "other-dev-cancel".into(),
+                    name: "Other".into(),
+                    ua: "ua-other".into(),
+                    origin_ip: "127.0.0.4".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+                },
+            )
+            .expect("persist other");
+        }
+        let other_req = Request::builder()
+            .method("POST")
+            .uri("/m/api/v1/codex/queue/force-continue")
+            .header("content-type", "application/json")
+            .header("cookie", "mam_device=other-dev-cancel")
+            .body(Body::from(
+                serde_json::json!({ "actionId": ACTION_ID }).to_string(),
+            ))
+            .expect("other req");
+        let other_resp = f.app.oneshot(other_req).await.expect("other resp");
+        assert_eq!(other_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handler_gate_rejection_rolls_back_with_zero_finalization() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        send_snapshot_update(
+            &mut peer,
+            8,
+            vec![serde_json::json!({
+                "id": "req-rollback", "method": "item/commandExecution/requestApproval",
+                "params": { "itemId": "i-rb", "reason": "need approval", "command": "ls" }
+            })],
+            "idle",
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f.hub.adapter.projection(&key).await.pending.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending did not land"
+            );
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
 }
 
 // ============================================================
@@ -8610,7 +9154,6 @@ async fn fresh_send_gate_with_expectation(
         return (SendGate::StateUnknown, None);
     }
     let write_generation = adapter.capture_write_generation();
-    let static_gate_version = adapter.static_gate_version();
     let k = key.clone();
     let fut = async move {
         tokio::time::timeout(
@@ -8627,6 +9170,13 @@ async fn fresh_send_gate_with_expectation(
             if gate != SendGate::Clear {
                 return (gate, None);
             }
+            // 在 `ensure_thread` 完成冷启动 `set_profile` 后再捕获静态写门版本，
+            // 避免自身初次建连的 profile 安装误杀新票。
+            hub.adapter.refresh_adapt_fact();
+            if hub.send_gate_static().is_err() {
+                return (SendGate::StateUnknown, None);
+            }
+            let static_gate_version = hub.adapter.static_gate_version();
             let exp = hub
                 .adapter
                 .capture_live_clear_expectation(key, write_generation, static_gate_version)

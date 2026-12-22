@@ -7205,6 +7205,11 @@ impl DesktopIpcAdapter {
         TestInsideFinalCommitGateGuard
     }
 
+    #[cfg(all(test, feature = "codex-native-queue-core"))]
+    pub(crate) async fn current_owner_lease_for_test(&self, key: &ThreadKey) -> Option<OwnerLease> {
+        self.inner.owners.lock().await.current(key)
+    }
+
     /// 在与镜像变更、owner 失效/重绑/释放、连接关闭/换代及写权限撤销共享的串行化锁内，
     /// 核验完整实时身份并提交 SQLite 事务。
     ///

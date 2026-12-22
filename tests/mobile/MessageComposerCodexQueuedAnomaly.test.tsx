@@ -407,6 +407,7 @@ describe("MessageComposer：正常路径与共享绑定守卫对照", () => {
     expect(store.get(workspaceId).pendingSend).toBeNull();
     expect(screen.queryByTestId("send-receipt-codex-queued")).toBeNull();
     expect(sendCalls()).toHaveLength(1);
+    expect(sendBodies[0]!.actionId).toBeUndefined();
   });
 
   it("对照：共享绑定 + 已生成 actionId + 错配回执 → 转待核对，原稿/附件保留", async () => {
