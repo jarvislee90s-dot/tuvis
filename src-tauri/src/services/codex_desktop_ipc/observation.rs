@@ -57,10 +57,39 @@ impl RemoteLifecycleState {
     }
 }
 
+/// 单代停机协调结果：保证同代只派生**唯一**一个清理任务，重复停止共享同一个 `done_rx`。
+pub(crate) enum BeginStopResult {
+    Started {
+        gen: u64,
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+    AlreadyStopping {
+        gen: u64,
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+    AlreadyStopped(u64),
+}
+
+/// 重启请求结果：旧清理仍在飞时排队等待其完成后再原子转 `Running(g+1)`。
+pub(crate) enum ResumeDecision {
+    ResumedNow(u64),
+    WaitCleanup {
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+}
+
+struct LifecycleInner {
+    state: RemoteLifecycleState,
+    /// 当前代 `Stopping(g)` 唯一清理任务的完成广播（`false -> true`）。
+    active_cleanup: Option<(u64, tokio::sync::watch::Sender<bool>)>,
+    /// 若重启在 `Stopping(g)` 清理期间到达，登记在此；旧代清理完成后原子转 `Running(g + 1)`。
+    pending_restart_from: Option<u64>,
+}
+
 /// 远程写入权限与生命周期状态机；关闭/开始停机后已捕获的许可不得在重开时复活，
-/// 过期停机票据对新代是完整 no-op。
+/// 过期停机票据对新代是完整 no-op；`Stopped(g)` 仅在唯一清理任务实际完成后发布。
 pub(crate) struct RemoteWriteGeneration(
-    std::sync::Mutex<RemoteLifecycleState>,
+    std::sync::Mutex<LifecycleInner>,
     tokio::sync::watch::Sender<u64>,
 );
 
@@ -74,14 +103,18 @@ impl Drop for GenerationChangeOnDrop<'_> {
 impl Default for RemoteWriteGeneration {
     fn default() -> Self {
         Self(
-            std::sync::Mutex::new(RemoteLifecycleState::Running(1)),
+            std::sync::Mutex::new(LifecycleInner {
+                state: RemoteLifecycleState::Running(1),
+                active_cleanup: None,
+                pending_restart_from: None,
+            }),
             tokio::sync::watch::channel(0).0,
         )
     }
 }
 impl RemoteWriteGeneration {
     pub fn state(&self) -> RemoteLifecycleState {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).state
     }
     pub fn capture(&self) -> u64 {
         self.state().generation()
@@ -92,23 +125,49 @@ impl RemoteWriteGeneration {
             RemoteLifecycleState::Stopping(_) | RemoteLifecycleState::Stopped(_) => None,
         }
     }
+    pub fn is_stopping_gen(&self, gen: u64) -> bool {
+        self.state() == RemoteLifecycleState::Stopping(gen)
+    }
     pub fn is_stopped_gen(&self, gen: u64) -> bool {
         self.state() == RemoteLifecycleState::Stopped(gen)
     }
-    /// 原子进入停机中：`Running(g) -> Stopping(g)`，`Stopping(g)` 幂等返回 `Some(g)`，
-    /// 已 `Stopped(_)` 返回 `None`。
-    pub fn begin_stop(&self) -> Option<u64> {
+    /// 协调式开始停机：同代只启动一个清理任务，重复停止共享同一个 `done_rx`。
+    pub fn begin_stop_coordinated(&self) -> BeginStopResult {
         let mut notify = false;
         let result = {
-            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            match *state {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.state {
                 RemoteLifecycleState::Running(g) => {
-                    *state = RemoteLifecycleState::Stopping(g);
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    inner.state = RemoteLifecycleState::Stopping(g);
+                    inner.active_cleanup = Some((g, tx));
+                    inner.pending_restart_from = None;
                     notify = true;
-                    Some(g)
+                    BeginStopResult::Started {
+                        gen: g,
+                        done_rx: rx,
+                    }
                 }
-                RemoteLifecycleState::Stopping(g) => Some(g),
-                RemoteLifecycleState::Stopped(_) => None,
+                RemoteLifecycleState::Stopping(g) => {
+                    // 最新意图为停止：取消尚未生效的排队重启，复用同一清理广播。
+                    inner.pending_restart_from = None;
+                    let rx = match inner.active_cleanup.as_ref() {
+                        Some((cg, tx)) if *cg == g => tx.subscribe(),
+                        _ => {
+                            let (tx, rx) = tokio::sync::watch::channel(false);
+                            inner.active_cleanup = Some((g, tx));
+                            return BeginStopResult::Started {
+                                gen: g,
+                                done_rx: rx,
+                            };
+                        }
+                    };
+                    BeginStopResult::AlreadyStopping {
+                        gen: g,
+                        done_rx: rx,
+                    }
+                }
+                RemoteLifecycleState::Stopped(g) => BeginStopResult::AlreadyStopped(g),
             }
         };
         if notify {
@@ -117,35 +176,187 @@ impl RemoteWriteGeneration {
         }
         result
     }
+    /// 若当前 `active_cleanup` 恰好属于 `ticket_gen`，返回其完成广播订阅；
+    /// 过期票据或已完成时返回 `None`。
+    pub fn cleanup_done_rx_for(
+        &self,
+        ticket_gen: u64,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .active_cleanup
+            .as_ref()
+            .filter(|(g, _)| *g == ticket_gen)
+            .map(|(_, tx)| tx.subscribe())
+    }
+    /// 返回当前正在进行的停机清理的完成广播订阅（如有）。
+    pub fn active_cleanup_rx(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_cleanup.as_ref().map(|(_, tx)| tx.subscribe())
+    }
+    /// **仅在真实异步资源清理完成后调用**：
+    /// - 过期票据（非 `Stopping(ticket_gen)`）为完整 no-op；
+    /// - 若清理期间收到重启意图（`pending_restart_from == Some(ticket_gen)`），原子转 `Running(ticket_gen + 1)`；
+    /// - 否则原子发布 `Stopped(ticket_gen)`；
+    ///
+    /// 最后清空 `active_cleanup` 并广播 `done = true` 唤醒所有等待者。
+    pub fn publish_cleanup_finished<FStopped, FResumed>(
+        &self,
+        ticket_gen: u64,
+        on_stopped: FStopped,
+        on_resumed: FResumed,
+    ) -> RemoteLifecycleState
+    where
+        FStopped: FnOnce(),
+        FResumed: FnOnce(u64),
+    {
+        let _notify = GenerationChangeOnDrop(&self.1);
+        let (result, done_tx) = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.state != RemoteLifecycleState::Stopping(ticket_gen) {
+                return inner.state;
+            }
+            let restart = inner.pending_restart_from.take() == Some(ticket_gen);
+            let done_tx = inner
+                .active_cleanup
+                .take()
+                .filter(|(g, _)| *g == ticket_gen)
+                .map(|(_, tx)| tx);
+            if restart {
+                let next = ticket_gen.wrapping_add(1);
+                inner.state = RemoteLifecycleState::Running(next);
+                on_resumed(next);
+                (inner.state, done_tx)
+            } else {
+                inner.state = RemoteLifecycleState::Stopped(ticket_gen);
+                on_stopped();
+                (inner.state, done_tx)
+            }
+        };
+        if let Some(tx) = done_tx {
+            tx.send_replace(true);
+        }
+        result
+    }
+    /// 清理任务异常退出（如 panic）时的安全释放：唤醒等待者防永久悬挂，但**不**错误发布 `Stopped(ticket_gen)`。
+    pub fn abort_cleanup_without_stopped(&self, ticket_gen: u64) {
+        let done_tx = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if inner
+                .active_cleanup
+                .as_ref()
+                .is_some_and(|(g, _)| *g == ticket_gen)
+            {
+                inner.active_cleanup.take().map(|(_, tx)| tx)
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = done_tx {
+            tx.send_replace(true);
+        }
+    }
+    /// 请求重启：若旧代仍在清理中（`Stopping(g)` + 活动清理），登记排队意图并返回 `WaitCleanup`；
+    /// 否则立即原子转 `Running(g + 1)`。
+    pub fn request_resume<F: FnOnce(u64)>(&self, on_resumed_now: F) -> ResumeDecision {
+        let decision = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.state {
+                RemoteLifecycleState::Stopping(g) => {
+                    if let Some(done_rx) = inner
+                        .active_cleanup
+                        .as_ref()
+                        .filter(|(cg, _)| *cg == g)
+                        .map(|(_, tx)| tx.subscribe())
+                    {
+                        inner.pending_restart_from = Some(g);
+                        return ResumeDecision::WaitCleanup { done_rx };
+                    }
+                    let next = g.wrapping_add(1);
+                    inner.state = RemoteLifecycleState::Running(next);
+                    inner.pending_restart_from = None;
+                    on_resumed_now(next);
+                    ResumeDecision::ResumedNow(next)
+                }
+                RemoteLifecycleState::Stopped(g) | RemoteLifecycleState::Running(g) => {
+                    let next = g.wrapping_add(1);
+                    inner.state = RemoteLifecycleState::Running(next);
+                    inner.pending_restart_from = None;
+                    on_resumed_now(next);
+                    ResumeDecision::ResumedNow(next)
+                }
+            }
+        };
+        self.1
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        decision
+    }
+    /// 原子进入停机中：`Running(g) -> Stopping(g)`，`Stopping(g)` 幂等返回 `Some(g)`，
+    /// 已 `Stopped(_)` 返回 `None`。
+    pub fn begin_stop(&self) -> Option<u64> {
+        match self.begin_stop_coordinated() {
+            BeginStopResult::Started { gen, .. } | BeginStopResult::AlreadyStopping { gen, .. } => {
+                Some(gen)
+            }
+            BeginStopResult::AlreadyStopped(_) => None,
+        }
+    }
     /// 仅当当前仍为 `Stopping(ticket_gen)` 时原子转入 `Stopped(ticket_gen)` 并在同一把锁内执行 `on_stopped`；
     /// 任何其他状态（含重启后的 `Running(g2)`、新代 `Stopping(g2)`、已 `Stopped(_)`）均为完整 no-op。
     pub fn complete_stop_and<F: FnOnce()>(&self, ticket_gen: u64, on_stopped: F) -> bool {
         let _notify = GenerationChangeOnDrop(&self.1);
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *state != RemoteLifecycleState::Stopping(ticket_gen) {
-            return false;
+        let (done, done_tx) = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.state != RemoteLifecycleState::Stopping(ticket_gen) {
+                return false;
+            }
+            inner.state = RemoteLifecycleState::Stopped(ticket_gen);
+            inner.pending_restart_from = None;
+            let done_tx = inner
+                .active_cleanup
+                .take()
+                .filter(|(g, _)| *g == ticket_gen)
+                .map(|(_, tx)| tx);
+            on_stopped();
+            (true, done_tx)
+        };
+        if let Some(tx) = done_tx {
+            tx.send_replace(true);
         }
-        *state = RemoteLifecycleState::Stopped(ticket_gen);
-        on_stopped();
-        true
+        done
     }
     /// 直接停机（无票据；将 `Running(g) | Stopping(g)` 推进到 `Stopped(g)`）。
     pub fn stop(&self) {
         let _notify = GenerationChangeOnDrop(&self.1);
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let g = state.generation();
-        if !matches!(*state, RemoteLifecycleState::Stopped(_)) {
-            *state = RemoteLifecycleState::Stopped(g);
+        let done_tx = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let g = inner.state.generation();
+            let done_tx = inner.active_cleanup.take().map(|(_, tx)| tx);
+            inner.pending_restart_from = None;
+            if !matches!(inner.state, RemoteLifecycleState::Stopped(_)) {
+                inner.state = RemoteLifecycleState::Stopped(g);
+            }
+            done_tx
+        };
+        if let Some(tx) = done_tx {
+            tx.send_replace(true);
         }
     }
-    /// 推进到新的运行代际 `Running(g + 1)` 并在同一把锁内执行 `on_resumed`
-    /// （使任何在途旧 `Stopping(g)` 票据立即失效且无交错窗口）。
+    /// 推进到新的运行代际 `Running(g + 1)` 并在同一把锁内执行 `on_resumed`。
     pub fn resume_next_and<F: FnOnce(u64)>(&self, on_resumed: F) -> u64 {
         let _notify = GenerationChangeOnDrop(&self.1);
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let next = state.generation().wrapping_add(1);
-        *state = RemoteLifecycleState::Running(next);
-        on_resumed(next);
+        let (next, done_tx) = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let next = inner.state.generation().wrapping_add(1);
+            let done_tx = inner.active_cleanup.take().map(|(_, tx)| tx);
+            inner.pending_restart_from = None;
+            inner.state = RemoteLifecycleState::Running(next);
+            on_resumed(next);
+            (next, done_tx)
+        };
+        if let Some(tx) = done_tx {
+            tx.send_replace(true);
+        }
         next
     }
     #[cfg(test)]
@@ -162,14 +373,14 @@ impl RemoteWriteGeneration {
 
     /// 与停用/重开共用一次非阻塞首写的短许可；回调不得等待或异步挂起。
     pub(crate) fn with_first_write<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        (*state == RemoteLifecycleState::Running(generation)).then(f)
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.state == RemoteLifecycleState::Running(generation)).then(f)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteLifecycleState, RemoteWriteGeneration};
+    use super::{BeginStopResult, RemoteLifecycleState, RemoteWriteGeneration, ResumeDecision};
     #[test]
     fn stop_reopen_rejects_stale_write_generation() {
         let gate = RemoteWriteGeneration::default();
@@ -205,6 +416,63 @@ mod tests {
         assert!(!stale_ran);
         assert_eq!(gate.state(), RemoteLifecycleState::Running(g2));
         assert!(gate.valid(g2));
+    }
+
+    #[test]
+    fn duplicate_stop_shares_single_cleanup_and_defers_stopped_until_finished() {
+        let gate = RemoteWriteGeneration::default();
+        let (g1, rx1) = match gate.begin_stop_coordinated() {
+            BeginStopResult::Started { gen, done_rx } => (gen, done_rx),
+            _ => panic!("expected Started"),
+        };
+        let (g1_dup, rx2) = match gate.begin_stop_coordinated() {
+            BeginStopResult::AlreadyStopping { gen, done_rx } => (gen, done_rx),
+            _ => panic!("expected AlreadyStopping"),
+        };
+        assert_eq!(g1, g1_dup);
+        assert_eq!(gate.state(), RemoteLifecycleState::Stopping(g1));
+        assert!(!*rx1.borrow());
+        assert!(!*rx2.borrow());
+
+        let mut stopped = false;
+        let final_state =
+            gate.publish_cleanup_finished(g1, || stopped = true, |_| panic!("unexpected resume"));
+        assert!(stopped);
+        assert_eq!(final_state, RemoteLifecycleState::Stopped(g1));
+        assert!(*rx1.borrow());
+        assert!(*rx2.borrow());
+    }
+
+    #[test]
+    fn resume_during_cleanup_waits_and_transitions_atomically() {
+        let gate = RemoteWriteGeneration::default();
+        let (g1, _rx1) = match gate.begin_stop_coordinated() {
+            BeginStopResult::Started { gen, done_rx } => (gen, done_rx),
+            _ => panic!("expected Started"),
+        };
+        let resume_rx = match gate.request_resume(|_| panic!("must wait for cleanup")) {
+            ResumeDecision::WaitCleanup { done_rx } => done_rx,
+            ResumeDecision::ResumedNow(_) => panic!("must not resume before cleanup finishes"),
+        };
+        assert_eq!(gate.state(), RemoteLifecycleState::Stopping(g1));
+        assert!(!*resume_rx.borrow());
+
+        let mut resumed_gen = None;
+        let final_state = gate.publish_cleanup_finished(
+            g1,
+            || panic!("must transition to Running, not Stopped"),
+            |next| resumed_gen = Some(next),
+        );
+        assert_eq!(resumed_gen, Some(g1 + 1));
+        assert_eq!(final_state, RemoteLifecycleState::Running(g1 + 1));
+        assert!(*resume_rx.borrow());
+
+        let stale_state = gate.publish_cleanup_finished(
+            g1,
+            || panic!("stale ticket must not stop new gen"),
+            |_| panic!("stale ticket must not resume new gen"),
+        );
+        assert_eq!(stale_state, RemoteLifecycleState::Running(g1 + 1));
     }
 }
 

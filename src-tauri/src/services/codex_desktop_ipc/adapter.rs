@@ -348,6 +348,8 @@ struct AdapterInner {
     static_gate_version: AtomicU64,
     estimate_pins: std::sync::atomic::AtomicUsize,
     connection_lifecycle: tokio::sync::Mutex<()>,
+    #[cfg(all(test, feature = "codex-native-queue-core"))]
+    stop_cleanup_gate: std::sync::Mutex<Option<StopCleanupGate>>,
     release_follow_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     release_follow_reached: AtomicBool,
     body_events: std::sync::Mutex<Option<super::observation::BodyEventSender>>,
@@ -912,6 +914,11 @@ fn run_test_inside_final_commit_gate_hook() {
     }
 }
 
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+type StopCleanupGate = Arc<
+    dyn Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveClearExpectation {
     pub key: ThreadKey,
@@ -1315,6 +1322,8 @@ impl DesktopIpcAdapter {
                 static_gate_version: AtomicU64::new(1),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
+                #[cfg(all(test, feature = "codex-native-queue-core"))]
+                stop_cleanup_gate: std::sync::Mutex::new(None),
                 release_follow_gate: std::sync::Mutex::new(None),
                 release_follow_reached: AtomicBool::new(false),
                 body_events: std::sync::Mutex::new(None),
@@ -7875,7 +7884,7 @@ impl DesktopIpcAdapter {
         if !was_following && !had_lease && !had_mirror {
             return;
         }
-        if had_lease && !self.inner.stopping.load(Ordering::SeqCst) {
+        if had_lease && !self.is_stopping() {
             if let Some(conn) = current_conn(self).await {
                 if let Ok(version) = conn.version_of("thread-stream-following-changed") {
                     let _ = conn
@@ -8007,16 +8016,235 @@ impl DesktopIpcAdapter {
         self.inner.remote_write_generation.stop();
     }
 
-    /// 按票据代际完成停机：在确认代际前**不修改任何状态**；过期票据返回 `false` 且为完整 no-op。
-    pub async fn complete_remote_stop(&self, ticket_gen: u64) -> bool {
-        let _sync = self.inner.final_gate_sync.lock().await;
-        self.inner
-            .remote_write_generation
-            .complete_stop_and(ticket_gen, || {
+    /// 按票据代际启动/复用**唯一**后台清理任务，在资源实际清理完成后才发布 `Stopped(g)`。
+    pub fn begin_remote_stop_coordinated(
+        &self,
+    ) -> (u64, Option<tokio::sync::watch::Receiver<bool>>) {
+        use super::observation::BeginStopResult;
+        match self.inner.remote_write_generation.begin_stop_coordinated() {
+            BeginStopResult::Started { gen, done_rx } => {
+                self.spawn_stop_cleanup_once(gen);
+                (gen, Some(done_rx))
+            }
+            BeginStopResult::AlreadyStopping { gen, done_rx } => (gen, Some(done_rx)),
+            BeginStopResult::AlreadyStopped(gen) => (gen, None),
+        }
+    }
+
+    #[cfg(all(test, feature = "codex-native-queue-core"))]
+    pub(crate) fn set_stop_cleanup_gate(&self, gate: Option<StopCleanupGate>) {
+        *self
+            .inner
+            .stop_cleanup_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    fn spawn_stop_cleanup_once(&self, target_gen: u64) {
+        let adapter = self.clone();
+        let fut = async move {
+            adapter.run_stop_cleanup_task(target_gen).await;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            tauri::async_runtime::spawn(fut);
+        }
+    }
+
+    fn reopen_hint_writer_if_idle(&self) {
+        let worker_busy = self
+            .inner
+            .hint_write_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !worker_busy {
+            self.inner
+                .hint_write_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.inner
+                .hint_write_open
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    async fn run_stop_cleanup_task(&self, target_gen: u64) {
+        struct CleanupGuard {
+            adapter: DesktopIpcAdapter,
+            target_gen: u64,
+            finished: bool,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.adapter
+                        .inner
+                        .remote_write_generation
+                        .abort_cleanup_without_stopped(self.target_gen);
+                }
+            }
+        }
+        let mut guard = CleanupGuard {
+            adapter: self.clone(),
+            target_gen,
+            finished: false,
+        };
+        // 1. 先等待在途持门提交退出 `final_gate_sync`（此时已处于 `Stopping(target_gen)`，新提交均会被拒绝）。
+        {
+            let _sync = self.inner.final_gate_sync.lock().await;
+        }
+        // 2. 在 `connection_lifecycle` 保护下完成真实异步资源释放；不误删 `TokenizerEstimate` 租约。
+        {
+            let _lifecycle = self.inner.connection_lifecycle.lock().await;
+            if !self
+                .inner
+                .remote_write_generation
+                .is_stopping_gen(target_gen)
+            {
+                guard.finished = true;
+                self.inner
+                    .remote_write_generation
+                    .abort_cleanup_without_stopped(target_gen);
+                return;
+            }
+            let keys = self.inner.followings.lock().await.remote_keys();
+            for key in keys {
+                if !self
+                    .inner
+                    .remote_write_generation
+                    .is_stopping_gen(target_gen)
+                {
+                    guard.finished = true;
+                    self.inner
+                        .remote_write_generation
+                        .abort_cleanup_without_stopped(target_gen);
+                    return;
+                }
+                self.release_following_locked(&key, super::owners::FollowPurpose::Remote, None)
+                    .await;
+            }
+            #[cfg(all(test, feature = "codex-native-queue-core"))]
+            {
+                let hook = self
+                    .inner
+                    .stop_cleanup_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(target_gen).await;
+                }
+            }
+            if self.inner.estimate_pins.load(Ordering::SeqCst) == 0
+                && self
+                    .inner
+                    .remote_write_generation
+                    .is_stopping_gen(target_gen)
+            {
+                self.inner
+                    .hint_write_open
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.inner
+                    .hint_write_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let sender = self
+                    .inner
+                    .hint_write_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                drop(sender);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline
+                    && self
+                        .inner
+                        .hint_write_worker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if let Some(conn) = self.inner.conn.lock().await.clone() {
+                    conn.shutdown_after_queued().await;
+                }
+            }
+        }
+        // 3. 全部资源实际清理完成后才发布 `Stopped(target_gen)`（或若有排队重启则原子转 `Running(target_gen+1)`）。
+        self.inner.remote_write_generation.publish_cleanup_finished(
+            target_gen,
+            || {
                 if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
                     self.inner.stopping.store(true, Ordering::SeqCst);
                 }
-            })
+            },
+            |_next| {
+                self.inner.stopping.store(false, Ordering::SeqCst);
+                self.reopen_hint_writer_if_idle();
+            },
+        );
+        guard.finished = true;
+    }
+
+    /// 等待指定代际的唯一清理任务完成；过期票据立即返回且为完整 no-op。
+    pub async fn wait_remote_stop(
+        &self,
+        ticket_gen: u64,
+        done_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
+        let Some(mut rx) = done_rx.or_else(|| {
+            self.inner
+                .remote_write_generation
+                .cleanup_done_rx_for(ticket_gen)
+        }) else {
+            return;
+        };
+        let _ = rx.wait_for(|&done| done).await;
+    }
+
+    /// 若当前有停机清理正在进行，等待其完成。
+    pub async fn wait_running(&self) {
+        if let Some(mut rx) = self.inner.remote_write_generation.active_cleanup_rx() {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+    }
+
+    /// 异步重启：若旧代仍在清理中则等待其完成后再确保进入 `Running(g+1)`。
+    pub async fn resume_async(&self) -> u64 {
+        use super::observation::ResumeDecision;
+        self.refresh_adapt_fact();
+        match self.inner.remote_write_generation.request_resume(|_| {
+            self.inner.stopping.store(false, Ordering::SeqCst);
+            self.reopen_hint_writer_if_idle();
+        }) {
+            ResumeDecision::ResumedNow(g) => g,
+            ResumeDecision::WaitCleanup { mut done_rx } => {
+                let _ = done_rx.wait_for(|&done| done).await;
+                self.refresh_adapt_fact();
+                if let Some(g) = self.inner.remote_write_generation.running_generation() {
+                    g
+                } else {
+                    self.inner.remote_write_generation.resume_next_and(|_| {
+                        self.inner.stopping.store(false, Ordering::SeqCst);
+                        self.reopen_hint_writer_if_idle();
+                    })
+                }
+            }
+        }
+    }
+
+    /// 按票据代际完成停机（兼容入口）：直接等待唯一清理任务完成。
+    pub async fn complete_remote_stop(&self, ticket_gen: u64) -> bool {
+        let had_active = self
+            .inner
+            .remote_write_generation
+            .cleanup_done_rx_for(ticket_gen);
+        if had_active.is_some() {
+            self.wait_remote_stop(ticket_gen, had_active).await;
+            return true;
+        }
+        false
     }
 
     /// 关闭远程写权限；仍有测速租约时保留只读连接。
@@ -8092,33 +8320,14 @@ impl DesktopIpcAdapter {
         }
     }
 
-    /// C4：从停机恢复（hub.start 热重启路径）——重新允许连接。
-    /// A2/M4：恢复时同步刷新自动适配内存事实（停机期间的开关变化已由
-    /// notify 前置刷新兜底；此处再刷一次防热启沿用旧资格）。
+    /// C4：从停机恢复（hub.start 热重启路径）——若旧代仍在清理中则登记排队，
+    /// 等待旧代清理完成后原子转 `Running(g+1)`；否则立即转 `Running(g+1)`。
     pub fn resume(&self) {
-        // 终审 Blocker 2/M2：**先建立恢复态事实**（适配/暂停由后台 kick 迅速补齐，
-        // 写边界的活值门始终权威），再与 `complete_remote_stop` 在同一互斥锁内
-        // 原子推进到 `Running(g+1)` 并清 `stopping`——零交错窗口。
         self.refresh_adapt_fact();
-        self.inner.remote_write_generation.resume_next_and(|_| {
+        let _ = self.inner.remote_write_generation.request_resume(|_| {
             self.inner.stopping.store(false, Ordering::SeqCst);
+            self.reopen_hint_writer_if_idle();
         });
-        // 终审 Blocker 2：旧 worker 仍在飞 → **不重开**（替代运行须等旧排空；
-        // 旧回收者在代次不变时才会清槽，故此处不推进代次）。
-        let worker_busy = self
-            .inner
-            .hint_write_worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if !worker_busy {
-            self.inner
-                .hint_write_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.inner
-                .hint_write_open
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
     }
 
     /// C4 探针：是否处于停机或停机中态（有测速租约时保留只读连接，返回 `false`）。

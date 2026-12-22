@@ -444,10 +444,12 @@ fn default_discovery_factories(production: bool) -> Arc<dyn DiscoveryFactories> 
     })
 }
 
-/// 停机票据：同步前半段关闭新准入并捕获目标写代际，异步后半段等待提交门后撤销并释放。
+/// 停机票据：同步前半段关闭新准入并启动/复用**唯一**异步清理任务；
+/// 异步后半段仅等待同一完成结果，过期票据为完整 no-op。
 pub struct CodexStopTicket {
     target_gen: u64,
     adapter: Arc<DesktopIpcAdapter>,
+    done_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl CodexControlHub {
@@ -1411,7 +1413,6 @@ impl CodexControlHub {
         // 旧事实已清空）。读失败该范围保守 Unknown；绝不把「没读到」当「确证没有」。
         // C4：热重启统一入口——解除停机态（stop 后 ensure 拒连），装配前恢复可连
         self.adapter.resume();
-        let source_generation = self.adapter.remote_generation();
         let hub = self.clone();
         // 刻意保留裸 tokio::spawn、与 stop 的 tauri::async_runtime::spawn **不对称**：
         // start 只从服务器任务（runtime 内，server.rs）调，裸 spawn 本就安全；而调度
@@ -1435,12 +1436,14 @@ impl CodexControlHub {
                 }
             }
             load_initial_question_skip_facts(&hub, &st).await;
-            scheduler_loop(hub, st, source_generation).await
+            hub.adapter.wait_running().await;
+            let current_gen = hub.adapter.remote_generation();
+            scheduler_loop(hub, st, current_gen).await
         });
         *self.sched.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    /// 停机同步前半段：关闭 question-skip、调度循环与 adapter 新准入，返回待异步等待的票据。
+    /// 停机同步前半段：关闭 question-skip、调度循环与 adapter 新准入，启动/复用唯一清理任务。
     pub fn begin_stop(&self) -> Option<CodexStopTicket> {
         // Source/live（合同 §6）：hub stop 在其他收尾前 shutdown——所有旧票失效，
         // 之后 begin/finish/try_source 恒 Closed。
@@ -1453,55 +1456,39 @@ impl CodexControlHub {
         if !self.capable {
             return None;
         }
-        let target_gen = self.adapter.begin_remote_stop();
+        let (target_gen, done_rx) = self.adapter.begin_remote_stop_coordinated();
         self.running.store(false, Ordering::SeqCst);
         if let Some(h) = self.sched.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
-        target_gen.map(|target_gen| CodexStopTicket {
+        Some(CodexStopTicket {
             target_gen,
             adapter: self.adapter.clone(),
+            done_rx,
         })
     }
 
-    /// 停机异步后半段：等待 `final_gate_sync` 后按代际完成停机并收尾跟随/连接；
-    /// 过期票据返回 `false` 后直接退出，对新代是完整 no-op。
+    /// 停机异步后半段：等待同代唯一清理任务实际完成；过期票据直接退出，对新代是完整 no-op。
     pub async fn complete_stop(ticket: Option<CodexStopTicket>) {
         let Some(ticket) = ticket else {
             return;
         };
-        if ticket.adapter.complete_remote_stop(ticket.target_gen).await {
-            ticket
-                .adapter
-                .finish_remote_shutdown(ticket.target_gen)
-                .await;
-        }
+        ticket
+            .adapter
+            .wait_remote_stop(ticket.target_gen, ticket.done_rx)
+            .await;
     }
 
-    /// 异步完整停机（供 async 停服与测试直接 await，保证返回前已完成撤权与收尾）。
+    /// 异步完整停机（供 async 停服与测试直接 await，保证返回前资源清理已完成并发布 `Stopped(g)`）。
     pub async fn stop_async(&self) {
         let ticket = self.begin_stop();
         Self::complete_stop(ticket).await;
     }
 
-    /// 停止调度循环（remote 关闭/热重启；R7.5：调度器 + 启动恢复/周期对账 + 事件
-    /// 订阅一并关闭——它们同住本循环；已派发任务（IPC 在途 RPC、detached 派发任务）
-    /// 不取消——留至落账或 unknown（T 自结算单点收尾）。
-    /// 2026-10-17 复审 C4：adapter 一并进入停机（恢复循环/重拉/转发不再重启、
-    /// ensure 不再新建连接）并关闭连接（对端见 EOF）——stop 后推进退避时间也不
-    /// 再有新 connect/follow；重新 start（resume）后仅装配一套任务。
+    /// 停止调度循环（remote 关闭/热重启；R7.5）。
+    /// `begin_stop()` 内部已启动或复用唯一 detached 清理任务；同步 `stop()` 不派生第二个清理任务。
     pub fn stop(&self) {
-        let ticket = self.begin_stop();
-        if ticket.is_none() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(Self::complete_stop(ticket));
-        } else {
-            // 同步命令线程无当前 runtime：必须经 `tauri::async_runtime::spawn`
-            // 避免裸 tokio::spawn panic（v0.6.1 闪退根因）。
-            tauri::async_runtime::spawn(Self::complete_stop(ticket));
-        }
+        let _ = self.begin_stop();
     }
 }
 
@@ -8587,6 +8574,7 @@ mod ordinary_nq_force_continue_tests {
         let stale_ticket = Some(super::CodexStopTicket {
             target_gen: g1,
             adapter: f.hub.adapter.clone(),
+            done_rx: None,
         });
         super::CodexControlHub::complete_stop(stale_ticket).await;
         assert_eq!(
@@ -8670,6 +8658,208 @@ mod ordinary_nq_force_continue_tests {
         assert_eq!(audit_count(&f.conn), before_audit);
         assert!(f.hub.router.is_turn_active_public(&key));
         assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_cleanup_single_flight_and_defers_stopped_until_finished() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let count_c = count.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            let count_c = count_c.clone();
+            Box::pin(async move {
+                count_c.fetch_add(1, Ordering::SeqCst);
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub1 = f.hub.clone();
+        let mut stop1 = tokio::spawn(async move {
+            hub1.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        // 清理暂停时状态仍为 Stopping(g1)，并发第二个 stop_async 也等待同一清理而不提前返回。
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+        let hub2 = f.hub.clone();
+        let mut stop2 = tokio::spawn(async move {
+            hub2.stop_async().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stop1)
+                .await
+                .is_err(),
+            "stop1 must wait for cleanup"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stop2)
+                .await
+                .is_err(),
+            "stop2 must wait for cleanup"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1, "cleanup must run once");
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), stop1)
+            .await
+            .expect("stop1 finished")
+            .expect("stop1 join");
+        tokio::time::timeout(Duration::from_secs(5), stop2)
+            .await
+            .expect("stop2 finished")
+            .expect("stop2 join");
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopped(g1)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1, "cleanup must run once");
+    }
+
+    #[tokio::test]
+    async fn resume_during_cleanup_waits_for_old_cleanup_then_runs_new_gen() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub_stop = f.hub.clone();
+        let stop_task = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        let adapter_resume = f.hub.adapter.clone();
+        let mut resume_task = tokio::spawn(async move { adapter_resume.resume_async().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut resume_task)
+                .await
+                .is_err(),
+            "resume must wait for old cleanup to finish"
+        );
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+
+        release.notify_one();
+        let g2 = tokio::time::timeout(Duration::from_secs(5), resume_task)
+            .await
+            .expect("resume finished")
+            .expect("resume join");
+        tokio::time::timeout(Duration::from_secs(5), stop_task)
+            .await
+            .expect("stop finished")
+            .expect("stop join");
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+
+        // 重放旧代票据必须为完整 no-op。
+        super::CodexControlHub::complete_stop(Some(super::CodexStopTicket {
+            target_gen: g1,
+            adapter: f.hub.adapter.clone(),
+            done_rx: None,
+        }))
+        .await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_caller_does_not_interrupt_cleanup() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub_stop = f.hub.clone();
+        let stop_caller = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        // 取消发起停止的调用方，后台唯一清理任务仍须完成并发布 Stopped(g1)。
+        stop_caller.abort();
+        let _ = stop_caller.await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+
+        release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f.hub.adapter.lifecycle_state() != RemoteLifecycleState::Stopped(g1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached cleanup did not publish Stopped({g1})"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(f.hub.adapter.is_stopping());
     }
 }
 
