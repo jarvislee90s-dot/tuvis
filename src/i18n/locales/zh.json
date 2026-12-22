@@ -3802,6 +3802,7 @@
       },
       "windowsText": {
         "diagnosticTitle": "Windows Codex 文本发送",
+        "diagnosticTitleMacos": "macOS Codex 文本发送",
         "nativePreference": "原线程发送偏好",
         "ipcPreference": "Desktop IPC 文本兼容",
         "enabled": "已开启",

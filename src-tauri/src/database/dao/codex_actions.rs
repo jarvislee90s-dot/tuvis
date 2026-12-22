@@ -4210,47 +4210,134 @@ pub(crate) enum ForceReleaseRow {
     NotEligible(ActionRow),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForceReleaseScope {
+    Legacy {
+        reject_ordinary_nq_accepted_unbound: bool,
+    },
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    OrdinaryNqAcceptedUnbound,
+}
+
 /// 人工解除保守屏障（复审 Important：native 投递 unknown 的队列屏障无出口）：
 /// **原子 CAS UPDATE**——仅属主设备、仅「屏障在册且已终态」的行（state IN
 /// ('unknown','accepted')；queued 走既有撤回，reserved 在飞行有自动路径不在此列），
 /// 同事务写审计；重复调用幂等（已解除过的行返回 [`ForceReleaseRow::AlreadyReleased`]，
 /// 绝不重复写审计）。解除同时落 `barrier_force_released_at` 标记——全部置屏障写点
 /// 带同名单调性守卫，解除后任何路径不得把 `compat_outstanding` 置回 1。
+#[cfg(test)]
 pub(crate) fn force_release_barrier_conn(
     conn: &Connection,
     action_id: &str,
     device_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<ForceReleaseRow> {
+    force_release_barrier_checked_conn(
+        conn,
+        action_id,
+        device_id,
+        now_ms,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        },
+        |commit| Ok::<_, rusqlite::Error>(commit()),
+    )?
+}
+
+/// 原子 CAS 解除保守屏障，并在 `tx.commit()` 前通过调用方同步点回调完成最后核验与提交。
+///
+/// 若 `commit_gate` 未调用或返回 `Err(e)`，事务随 `drop(tx)` 自动回滚（零持久写入、零审计行）。
+pub(crate) fn force_release_barrier_checked_conn<E, F>(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    now_ms: i64,
+    scope: ForceReleaseScope,
+    commit_gate: F,
+) -> rusqlite::Result<Result<ForceReleaseRow, E>>
+where
+    F: FnOnce(Box<dyn FnOnce() -> rusqlite::Result<()> + '_>) -> Result<rusqlite::Result<()>, E>,
+{
     let Some(row) = get_row(conn, action_id)? else {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
     };
     if row.device_id != device_id {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
     }
     if row.route == ControlRoute::DesktopUia {
-        return Ok(ForceReleaseRow::NotEligible(row));
+        return Ok(Ok(ForceReleaseRow::NotEligible(row)));
     }
     if row.barrier_force_released_at.is_some() {
-        return Ok(ForceReleaseRow::AlreadyReleased(row));
+        return Ok(Ok(ForceReleaseRow::AlreadyReleased(row)));
+    }
+    let is_nq_accepted_unbound = row.route == ControlRoute::DesktopNativeQueue
+        && row.state == ActionState::Accepted
+        && row.compat_turn_id.is_none();
+    match scope {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        ForceReleaseScope::OrdinaryNqAcceptedUnbound => {
+            if !is_nq_accepted_unbound || !row.compat_outstanding {
+                return Ok(Ok(ForceReleaseRow::NotEligible(row)));
+            }
+        }
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: true,
+        } => {
+            if is_nq_accepted_unbound {
+                return Ok(Ok(ForceReleaseRow::NotEligible(row)));
+            }
+        }
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        } => {}
     }
     let tx = conn.unchecked_transaction()?;
-    let n = tx.execute(
-        "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+    let n = match scope {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        ForceReleaseScope::OrdinaryNqAcceptedUnbound => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+ compat_turn_id = NULL, compat_rollout_path = NULL, \
+ compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
+ barrier_force_released_at = ?3, updated_at = ?3 \
+ WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
+ AND route = 'desktop_native_queue' AND state = 'accepted' \
+ AND compat_turn_id IS NULL \
+ AND barrier_force_released_at IS NULL",
+            params![action_id, device_id, now_ms],
+        )?,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: true,
+        } => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+ compat_turn_id = NULL, compat_rollout_path = NULL, \
+ compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
+ barrier_force_released_at = ?3, updated_at = ?3 \
+ WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
+ AND state IN ('unknown', 'accepted') \
+ AND NOT (route = 'desktop_native_queue' AND state = 'accepted' \
+          AND compat_turn_id IS NULL) \
+ AND barrier_force_released_at IS NULL",
+            params![action_id, device_id, now_ms],
+        )?,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        } => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
  compat_turn_id = NULL, compat_rollout_path = NULL, \
  compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
  barrier_force_released_at = ?3, updated_at = ?3 \
  WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
  AND state IN ('unknown', 'accepted') \
  AND barrier_force_released_at IS NULL",
-        params![action_id, device_id, now_ms],
-    )?;
+            params![action_id, device_id, now_ms],
+        )?,
+    };
     if n == 0 {
         // CAS 未命中：屏障不在册（queued / reserved 在飞 / 已被自动路径解除）。
         // 事务零写入，直接丢弃；返回当前行供上层区分 409 文案。
         drop(tx);
         let cur = get_row(conn, action_id)?.unwrap_or(row);
-        return Ok(ForceReleaseRow::NotEligible(cur));
+        return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
     }
     super::write_audit::record_conn_checked(
         &tx,
@@ -4264,9 +4351,35 @@ pub(crate) fn force_release_barrier_conn(
         &audit_summary(&row),
         "barrier_force_released",
     )?;
-    tx.commit()?;
-    let released = get_row(conn, action_id)?.unwrap_or(row);
-    Ok(ForceReleaseRow::Released(released))
+    // 用 Option 持有未提交事务，仅当同步点回调真正放行并调用 commit 时才提交。
+    let tx_slot = std::cell::RefCell::new(Some(tx));
+    let commit_result = commit_gate(Box::new(|| {
+        if let Some(tx) = tx_slot.borrow_mut().take() {
+            tx.commit()
+        } else {
+            Ok(())
+        }
+    }));
+    match commit_result {
+        Ok(Ok(())) => {
+            // 若调用方返回 Ok 但漏调 commit 闭包，显式回滚并按未解除处理。
+            if let Some(uncommitted) = tx_slot.into_inner() {
+                drop(uncommitted);
+                let cur = get_row(conn, action_id)?.unwrap_or(row);
+                return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
+            }
+            let released = get_row(conn, action_id)?.unwrap_or(row);
+            Ok(Ok(ForceReleaseRow::Released(released)))
+        }
+        Ok(Err(db_err)) => {
+            drop(tx_slot.into_inner());
+            Err(db_err)
+        }
+        Err(gate_err) => {
+            drop(tx_slot.into_inner());
+            Ok(Err(gate_err))
+        }
+    }
 }
 
 /// D24（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在

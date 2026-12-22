@@ -44,8 +44,8 @@ pub const MAX_PATH_UTF8_BYTES: usize = 4096;
 pub const MAX_SOURCE_UTF8_BYTES: usize = 128;
 /// 回合 ID 上限。
 pub const MAX_TURN_ID_UTF8_BYTES: usize = 256;
-/// rollout 样本上限（128 MiB）。
-pub const MAX_ROLLOUT_SAMPLE_BYTES: u64 = 128 * 1024 * 1024;
+/// rollout 样本上限（1 GiB）。
+pub const MAX_ROLLOUT_SAMPLE_BYTES: u64 = 1024 * 1024 * 1024;
 /// `ReadMessagesA.limit` 上限（1–1000）。
 pub const READ_MESSAGES_LIMIT_MAX: u16 = 1000;
 /// 帧长度前缀宽度。

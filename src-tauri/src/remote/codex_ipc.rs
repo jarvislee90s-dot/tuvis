@@ -444,6 +444,14 @@ fn default_discovery_factories(production: bool) -> Arc<dyn DiscoveryFactories> 
     })
 }
 
+/// 停机票据：同步前半段关闭新准入并启动/复用**唯一**异步清理任务；
+/// 异步后半段仅等待同一完成结果，过期票据为完整 no-op。
+pub struct CodexStopTicket {
+    target_gen: u64,
+    adapter: Arc<DesktopIpcAdapter>,
+    done_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 impl CodexControlHub {
     /// T05：终止类动作（cancel／interrupt）的**共享前置暂停**。
     ///
@@ -1405,7 +1413,6 @@ impl CodexControlHub {
         // 旧事实已清空）。读失败该范围保守 Unknown；绝不把「没读到」当「确证没有」。
         // C4：热重启统一入口——解除停机态（stop 后 ensure 拒连），装配前恢复可连
         self.adapter.resume();
-        let source_generation = self.adapter.remote_generation();
         let hub = self.clone();
         // 刻意保留裸 tokio::spawn、与 stop 的 tauri::async_runtime::spawn **不对称**：
         // start 只从服务器任务（runtime 内，server.rs）调，裸 spawn 本就安全；而调度
@@ -1429,18 +1436,15 @@ impl CodexControlHub {
                 }
             }
             load_initial_question_skip_facts(&hub, &st).await;
-            scheduler_loop(hub, st, source_generation).await
+            hub.adapter.wait_running().await;
+            let current_gen = hub.adapter.remote_generation();
+            scheduler_loop(hub, st, current_gen).await
         });
         *self.sched.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    /// 停止调度循环（remote 关闭/热重启；R7.5：调度器 + 启动恢复/周期对账 + 事件
-    /// 订阅一并关闭——它们同住本循环；已派发任务（IPC 在途 RPC、detached 派发任务）
-    /// 不取消——留至落账或 unknown（T 自结算单点收尾）。
-    /// 2026-10-17 复审 C4：adapter 一并进入停机（恢复循环/重拉/转发不再重启、
-    /// ensure 不再新建连接）并关闭连接（对端见 EOF）——stop 后推进退避时间也不
-    /// 再有新 connect/follow；重新 start（resume）后仅装配一套任务。
-    pub fn stop(&self) {
+    /// 停机同步前半段：关闭 question-skip、调度循环与 adapter 新准入，启动/复用唯一清理任务。
+    pub fn begin_stop(&self) -> Option<CodexStopTicket> {
         // Source/live（合同 §6）：hub stop 在其他收尾前 shutdown——所有旧票失效，
         // 之后 begin/finish/try_source 恒 Closed。
         self.question_skip_live.shutdown();
@@ -1450,24 +1454,41 @@ impl CodexControlHub {
             .unwrap_or_else(|e| e.into_inner())
             .advance_and_clear();
         if !self.capable {
-            return;
+            return None;
         }
-        self.adapter.begin_remote_shutdown();
-        let generation = self.adapter.remote_generation();
+        let (target_gen, done_rx) = self.adapter.begin_remote_stop_coordinated();
         self.running.store(false, Ordering::SeqCst);
         if let Some(h) = self.sched.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
-        // 连接关闭是异步收尾（conn 锁）：后台执行，peer 侧看到 EOF。
-        // 必须 tauri::async_runtime::spawn：本函数经 stop_server_with 从**同步命令**
-        // （remote_toggle(false) / 通道热重启）的内联线程调——无 runtime 上下文，
-        // 裸 tokio::spawn 直接 panic「no reactor running」，且 panic 落在 WebView2
-        // IPC 回调边界不可 unwind → abort 整个进程（v0.6.1 三次切换开关闪退的根因，
-        // WER 0xc0000409/FAST_FAIL=7 + mam.log panic 记录实证）
-        let adapter = self.adapter.clone();
-        tauri::async_runtime::spawn(
-            async move { adapter.finish_remote_shutdown(generation).await },
-        );
+        Some(CodexStopTicket {
+            target_gen,
+            adapter: self.adapter.clone(),
+            done_rx,
+        })
+    }
+
+    /// 停机异步后半段：等待同代唯一清理任务实际完成；过期票据直接退出，对新代是完整 no-op。
+    pub async fn complete_stop(ticket: Option<CodexStopTicket>) {
+        let Some(ticket) = ticket else {
+            return;
+        };
+        ticket
+            .adapter
+            .wait_remote_stop(ticket.target_gen, ticket.done_rx)
+            .await;
+    }
+
+    /// 异步完整停机（供 async 停服与测试直接 await，保证返回前资源清理已完成并发布 `Stopped(g)`）。
+    pub async fn stop_async(&self) {
+        let ticket = self.begin_stop();
+        Self::complete_stop(ticket).await;
+    }
+
+    /// 停止调度循环（remote 关闭/热重启；R7.5）。
+    /// `begin_stop()` 内部已启动或复用唯一 detached 清理任务；同步 `stop()` 不派生第二个清理任务。
+    pub fn stop(&self) {
+        let _ = self.begin_stop();
     }
 }
 
@@ -6364,6 +6385,2485 @@ pub async fn queue_edit(
     }
 }
 
+/// 普通原生队列 `accepted && bound_turn_id.is_none()` 的人工 `force-continue` 门禁结论。
+/// 返回小枚举而非 `Result<(), Response>`，避免 `clippy::result_large_err`。
+#[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrdinaryNqForceContinueDecision {
+    Clear,
+    Busy,
+    Pending,
+    Unconfirmed,
+}
+
+/// 普通原生队列 `accepted && bound_turn_id.is_none()` 的人工 `force-continue` 闸门：
+///
+/// - 忙闲结论与「是否有待处理审批/问答」严格分开：`NqBusy::Idle` 只证明最近一轮已结束，
+///   不得当成 `NoPending`；
+/// - `NqBusy::Busy` 直接拒绝（即使 IPC 返回 `Clear`，两路证据冲突也拒绝）；
+/// - 仅在有已验证、属于同一目标的 Desktop IPC 返回 `SendGate::Clear` 且 reader 未报忙时
+///   返回 `Clear`；无 IPC 时当前 reader 无法给出「无 pending」证据，一律返回 `Unconfirmed`。
+#[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+fn ordinary_nq_force_continue_gate(
+    ipc_gate: Option<SendGate>,
+    busy_check: Result<
+        Result<crate::remote::codex_native_queue_identity::NqBusy, String>,
+        tokio::task::JoinError,
+    >,
+    action_id: &str,
+) -> OrdinaryNqForceContinueDecision {
+    use crate::remote::codex_native_queue_identity::NqBusy;
+    match busy_check {
+        Ok(Ok(NqBusy::Busy)) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ reader 报忙（含与 IPC 冲突），拒绝解除 action={action_id}"
+            );
+            return OrdinaryNqForceContinueDecision::Busy;
+        }
+        Ok(Ok(NqBusy::Idle)) => {}
+        Ok(Ok(NqBusy::NoEvidence)) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 无证据（NoEvidence） action={action_id}"
+            );
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 核对失败 action={action_id} err={err}"
+            );
+        }
+        Err(join_err) => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ busy 核对任务失败 action={action_id} err={join_err}"
+            );
+        }
+    }
+    match ipc_gate {
+        Some(SendGate::Clear) => OrdinaryNqForceContinueDecision::Clear,
+        Some(SendGate::Busy) => OrdinaryNqForceContinueDecision::Busy,
+        Some(SendGate::NativePending) => OrdinaryNqForceContinueDecision::Pending,
+        Some(SendGate::StateUnknown) => OrdinaryNqForceContinueDecision::Unconfirmed,
+        None => {
+            log::warn!(
+                "codex/queue/force-continue: ordinary NQ 无已验证同目标 IPC 证明无 pending，拒绝解除 action={action_id}"
+            );
+            OrdinaryNqForceContinueDecision::Unconfirmed
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+mod ordinary_nq_force_continue_tests {
+    use super::{ordinary_nq_force_continue_gate, OrdinaryNqForceContinueDecision};
+    use crate::remote::codex_native_queue_identity::NqBusy;
+    use crate::services::codex_control::SendGate;
+
+    #[test]
+    fn allows_only_ipc_clear_without_reader_busy() {
+        assert_eq!(
+            ordinary_nq_force_continue_gate(Some(SendGate::Clear), Ok(Ok(NqBusy::Idle)), "act-1"),
+            OrdinaryNqForceContinueDecision::Clear
+        );
+        assert_eq!(
+            ordinary_nq_force_continue_gate(
+                Some(SendGate::Clear),
+                Ok(Ok(NqBusy::NoEvidence)),
+                "act-1"
+            ),
+            OrdinaryNqForceContinueDecision::Clear
+        );
+    }
+
+    #[test]
+    fn rejects_idle_without_ipc_pending_proof() {
+        assert_eq!(
+            ordinary_nq_force_continue_gate(None, Ok(Ok(NqBusy::Idle)), "act-1"),
+            OrdinaryNqForceContinueDecision::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn rejects_idle_with_ipc_pending() {
+        assert_eq!(
+            ordinary_nq_force_continue_gate(
+                Some(SendGate::NativePending),
+                Ok(Ok(NqBusy::Idle)),
+                "act-1"
+            ),
+            OrdinaryNqForceContinueDecision::Pending
+        );
+    }
+
+    #[test]
+    fn rejects_reader_busy_even_if_ipc_clear() {
+        assert_eq!(
+            ordinary_nq_force_continue_gate(Some(SendGate::Clear), Ok(Ok(NqBusy::Busy)), "act-1"),
+            OrdinaryNqForceContinueDecision::Busy
+        );
+        assert_eq!(
+            ordinary_nq_force_continue_gate(None, Ok(Ok(NqBusy::Busy)), "act-1"),
+            OrdinaryNqForceContinueDecision::Busy
+        );
+    }
+
+    #[test]
+    fn rejects_ipc_busy_and_unknown() {
+        assert_eq!(
+            ordinary_nq_force_continue_gate(Some(SendGate::Busy), Ok(Ok(NqBusy::Idle)), "act-1"),
+            OrdinaryNqForceContinueDecision::Busy
+        );
+        assert_eq!(
+            ordinary_nq_force_continue_gate(
+                Some(SendGate::StateUnknown),
+                Ok(Ok(NqBusy::Idle)),
+                "act-1"
+            ),
+            OrdinaryNqForceContinueDecision::Unconfirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_join_err_without_ipc() {
+        let join_err = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+        assert_eq!(
+            ordinary_nq_force_continue_gate(None, Err(join_err), "act-1"),
+            OrdinaryNqForceContinueDecision::Unconfirmed
+        );
+    }
+
+    // --------------------------------------------------------
+    // 真实 HTTP handler 层集成测试（queue_force_continue）
+    // --------------------------------------------------------
+
+    use super::CodexControlHub;
+    use crate::database::{migration, schema};
+    use crate::remote::ordinary_dev_native_send::{
+        install_test_reconcile_busy_hook, install_test_runtime_guard,
+    };
+    use crate::remote::pairing::{persist_device, DeviceStore, NewDevice};
+    use crate::remote::server::{router, RemoteState};
+    use crate::services::codex_control::{
+        ActionContext, ActionKind, ActionReceipt, ActionStore, ControlRoute, Delivery, ThreadKey,
+    };
+    use crate::services::codex_desktop_ipc::adapter::{Connector, DesktopIpcAdapter};
+    use crate::services::codex_desktop_ipc::codec::{encode_frame, FrameDecoder};
+    use crate::services::codex_desktop_ipc::profile::profile_for;
+    use crate::services::codex_desktop_ipc::transport::{BoxIo, DesktopEndpoint};
+    use crate::services::codex_desktop_ipc::types::ProtocolError;
+    use crate::session::{AgentType, ProcessForm, Session, SessionStatus, SessionsResponse};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use rusqlite::Connection;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tower::ServiceExt as _;
+
+    const THREAD: &str = "01999999-aaaa-7bbb-8ccc-111111111111";
+    const ACTION_ID: &str = "act-nq-fc-1";
+    const DEVICE_ID: &str = "dev-fc-1";
+    const COOKIE: &str = "mam_device=dev-fc-1";
+    const TEST_BUILD: &str = "26.1013.3656.0";
+
+    static ORDINARY_NQ_HANDLER_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    struct TestPeer {
+        io: DuplexStream,
+        backlog: std::collections::VecDeque<serde_json::Value>,
+    }
+
+    impl TestPeer {
+        fn new() -> (BoxIo, Self) {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            (
+                Box::new(client),
+                Self {
+                    io: server,
+                    backlog: std::collections::VecDeque::new(),
+                },
+            )
+        }
+
+        async fn recv(&mut self) -> serde_json::Value {
+            if let Some(f) = self.backlog.pop_front() {
+                return f;
+            }
+            let mut decoder = FrameDecoder::new();
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), self.io.read(&mut buf))
+                    .await
+                    .expect("peer recv timeout")
+                    .expect("peer read");
+                assert!(n > 0, "peer EOF");
+                let mut frames = decoder.push(&buf[..n]).expect("decode");
+                if frames.is_empty() {
+                    continue;
+                }
+                let first = frames.remove(0);
+                for f in frames {
+                    self.backlog.push_back(f);
+                }
+                return first;
+            }
+        }
+
+        async fn recv_optional(&mut self, wait_ms: u64) -> Option<serde_json::Value> {
+            if let Some(f) = self.backlog.pop_front() {
+                return Some(f);
+            }
+            let mut decoder = FrameDecoder::new();
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match tokio::time::timeout(Duration::from_millis(wait_ms), self.io.read(&mut buf))
+                    .await
+                {
+                    Err(_) | Ok(Err(_)) | Ok(Ok(0)) => return None,
+                    Ok(Ok(n)) => {
+                        let mut frames = decoder.push(&buf[..n]).ok()?;
+                        if frames.is_empty() {
+                            continue;
+                        }
+                        let first = frames.remove(0);
+                        for f in frames {
+                            self.backlog.push_back(f);
+                        }
+                        return Some(first);
+                    }
+                }
+            }
+        }
+
+        async fn send(&mut self, value: &serde_json::Value) {
+            let frame = encode_frame(value).expect("encode");
+            self.io.write_all(&frame).await.expect("peer write");
+        }
+
+        fn eof(&mut self) {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            drop(server);
+            self.io = client;
+        }
+    }
+
+    struct TestConnector {
+        endpoint: DesktopEndpoint,
+        ios: StdMutex<std::collections::VecDeque<BoxIo>>,
+    }
+
+    impl TestConnector {
+        fn with_ios(ios: Vec<BoxIo>) -> Self {
+            Self {
+                endpoint: DesktopEndpoint {
+                    platform: "windows".into(),
+                    path: "\\\\.\\pipe\\codex-ipc-nq-fc-test".into(),
+                    build: Some(TEST_BUILD.into()),
+                },
+                ios: StdMutex::new(ios.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Connector for TestConnector {
+        fn connect_endpoint(
+            &self,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<(BoxIo, DesktopEndpoint), ProtocolError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let io = self
+                    .ios
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .ok_or_else(|| ProtocolError::Disconnected("no io".into()))?;
+                Ok((io, self.endpoint.clone()))
+            })
+        }
+    }
+
+    async fn drive_snapshot(peer: &mut TestPeer, requests: Vec<serde_json::Value>, runtime: &str) {
+        let init = peer.recv().await;
+        assert_eq!(init["method"], "initialize");
+        peer.send(&serde_json::json!({
+            "type": "response", "requestId": init["requestId"],
+            "resultType": "success", "method": "initialize",
+            "handledByClientId": "owner-1", "result": { "clientId": "owner-1" }
+        }))
+        .await;
+        let disc = peer.recv().await;
+        assert_eq!(disc["method"], "thread-owner-discovery");
+        peer.send(&serde_json::json!({
+            "type": "response", "requestId": disc["requestId"],
+            "resultType": "success", "method": "thread-owner-discovery",
+            "handledByClientId": "owner-1",
+            "result": { "ownerClientId": "owner-1", "hostId": "local" }
+        }))
+        .await;
+        let follow = peer.recv().await;
+        assert_eq!(follow["method"], "thread-stream-following-changed");
+        peer.send(&serde_json::json!({
+            "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+            "sourceClientId": "owner-1",
+            "params": {
+                "conversationId": THREAD, "hostId": "local",
+                "change": {
+                    "type": "snapshot", "revision": 7,
+                    "conversationState": {
+                        "turns": [], "requests": requests,
+                        "threadRuntimeStatus": { "type": runtime },
+                        "turnHistory": {
+                            "history": {
+                                "isComplete": true,
+                                "islands": [{ "entries": [{ "key": "turn:t1", "value": "turn:t1" }] }],
+                                "entitiesByKey": {
+                                    "turn:t1": {
+                                        "turnId": "t1",
+                                        "status": "completed",
+                                        "items": [{
+                                            "id": "u1",
+                                            "type": "userMessage",
+                                            "content": [{ "type": "text", "text": "seed" }]
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+    }
+
+    fn seed_accepted_unbound_nq(store: &ActionStore) {
+        let ctx = ActionContext {
+            action_id: ACTION_ID.to_string(),
+            device_id: DEVICE_ID.to_string(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: ThreadKey {
+                host_id: "local".into(),
+                thread_id: THREAD.into(),
+            },
+        };
+        store
+            .register(&ctx, ActionKind::Send, None, None, "h-nq", Some("原始消息"))
+            .expect("register");
+        assert!(store
+            .reserve(ACTION_ID, ControlRoute::DesktopNativeQueue)
+            .expect("reserve"));
+        store
+            .finish_with_turn_barrier(
+                &ActionReceipt {
+                    action_id: ACTION_ID.to_string(),
+                    delivery: Delivery::Accepted,
+                    route: ControlRoute::DesktopNativeQueue,
+                    turn_id: None,
+                    envelope_id: None,
+                    reason_code: None,
+                },
+                None,
+            )
+            .expect("finish accepted unbound");
+    }
+
+    struct HandlerFixture {
+        app: axum::Router,
+        conn: Arc<StdMutex<Connection>>,
+        hub: Arc<CodexControlHub>,
+        store: Arc<ActionStore>,
+        peer: Option<TestPeer>,
+    }
+
+    fn build_handler_fixture(ipc_capable: bool) -> HandlerFixture {
+        let (io, peer) = TestPeer::new();
+        build_handler_fixture_with_ios(ipc_capable, vec![io], peer)
+    }
+
+    fn build_handler_fixture_with_ios(
+        ipc_capable: bool,
+        ios: Vec<BoxIo>,
+        peer: TestPeer,
+    ) -> HandlerFixture {
+        let raw_conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let _ = schema::init(&raw_conn);
+        migration::migrate(&raw_conn).expect("migrate");
+        persist_device(
+            &raw_conn,
+            &NewDevice {
+                id: DEVICE_ID.into(),
+                name: "iPhone".into(),
+                ua: "ua-fc-1".into(),
+                origin_ip: "127.0.0.1".into(),
+                via: "lan".into(),
+                paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+            },
+        )
+        .expect("persist device");
+        let conn = Arc::new(StdMutex::new(raw_conn));
+        let device_store = DeviceStore::Owned(conn.clone());
+        seed_accepted_unbound_nq(&ActionStore::new(device_store.clone()));
+        let (peer, hub) = {
+            let adapter = Arc::new(DesktopIpcAdapter::new(
+                Arc::new(TestConnector::with_ios(ios)),
+                profile_for("windows", TEST_BUILD).expect("profile"),
+            ));
+            let hub = Arc::new(CodexControlHub::with_adapter(
+                device_store.clone(),
+                adapter,
+                ipc_capable,
+            ));
+            (ipc_capable.then_some(peer), hub)
+        };
+        let store = hub.router.store().clone();
+        let session = Session {
+            id: THREAD.into(),
+            agent_type: AgentType::Codex,
+            project_name: "p".into(),
+            project_path: "/tmp/p".into(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: SessionStatus::Waiting,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: "2026-11-17T00:00:00Z".into(),
+            pid: 42,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: ProcessForm::App,
+            jump_supported: false,
+            unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+        };
+        let sessions_resp = SessionsResponse {
+            sessions: vec![session],
+            total_count: 1,
+            waiting_count: 1,
+        };
+        let sessions_for_source = sessions_resp.clone();
+        let sessions_for_fresh = sessions_resp;
+        let st = Arc::new(RemoteState {
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+            session_source: Box::new(move || sessions_for_source.clone()),
+            board_snapshot_source: None,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(sessions_for_fresh.clone())
+            }),
+            pairing_counter: Box::new(Vec::new),
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: Arc::new(|_| 0usize),
+            board_hidden_unhide: Arc::new(|_| 0usize),
+            unread_mark_read: Arc::new(|_, _, _| ()),
+            session_close: Arc::new(|_| Ok(())),
+            store: device_store,
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId": "local" } }),
+            ),
+            confirm_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            message_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(16).0,
+            sse_registry: Arc::new(crate::remote::server::SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            injector: Arc::new(crate::inject::engine::RealInjector),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                DeviceStore::global(),
+            )),
+            resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            create_hub: Arc::new(crate::remote::server::CreateTaskHub::stub()),
+            archive_source: Box::new(Vec::new),
+            archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
+            confirm_probe: Arc::new(|_, _, _| true),
+            dialog_probe: Arc::new(|_, _| None),
+            screen_probe: Arc::new(|_, _| None),
+            codex_control: hub.clone(),
+            desktop_language: Default::default(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+        });
+        let app = router(st);
+        HandlerFixture {
+            app,
+            conn,
+            hub,
+            store,
+            peer,
+        }
+    }
+
+    fn force_continue_req() -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/m/api/v1/codex/queue/force-continue")
+            .header("content-type", "application/json")
+            .header("cookie", COOKIE)
+            .body(Body::from(
+                serde_json::json!({ "actionId": ACTION_ID }).to_string(),
+            ))
+            .expect("req")
+    }
+
+    fn audit_count(conn: &Arc<StdMutex<Connection>>) -> usize {
+        let guard = conn.lock().expect("conn lock");
+        crate::database::dao::write_audit::recent_conn(&guard, 100)
+            .iter()
+            .filter(|a| a.action == "force_continue")
+            .count()
+    }
+
+    fn has_active_barrier(store: &ActionStore) -> bool {
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        store
+            .barrier_action_ids(&key)
+            .unwrap_or_default()
+            .iter()
+            .any(|id| id == ACTION_ID)
+    }
+
+    async fn assert_target_not_inputtable(
+        resp: axum::response::Response,
+        expected_reason_part: &str,
+    ) {
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("body bytes");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v["error"], "target_not_inputtable", "unexpected body: {v}");
+        let reason = v["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(expected_reason_part),
+            "expected reason containing {expected_reason_part:?}, got body: {v}"
+        );
+    }
+
+    async fn send_snapshot_update(
+        peer: &mut TestPeer,
+        revision: u64,
+        requests: Vec<serde_json::Value>,
+        runtime: &str,
+    ) {
+        peer.send(&serde_json::json!({
+            "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+            "sourceClientId": "owner-1",
+            "params": {
+                "conversationId": THREAD, "hostId": "local",
+                "change": {
+                    "type": "snapshot", "revision": revision,
+                    "conversationState": {
+                        "turns": [], "requests": requests,
+                        "threadRuntimeStatus": { "type": runtime },
+                        "turnHistory": {
+                            "history": {
+                                "isComplete": true,
+                                "islands": [{ "entries": [{ "key": "turn:t1", "value": "turn:t1" }] }],
+                                "entitiesByKey": {
+                                    "turn:t1": {
+                                        "turnId": "t1",
+                                        "status": "completed",
+                                        "items": [{
+                                            "id": "u1",
+                                            "type": "userMessage",
+                                            "content": [{ "type": "text", "text": "seed" }]
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_idle_with_pending_ipc_request() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let pending_req = serde_json::json!({
+            "id": "req-1",
+            "method": "item/commandExecution/requestApproval",
+            "params": { "itemId": "item-1", "command": "ls" }
+        });
+        let driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![pending_req], "idle").await;
+            let extra = peer.recv_optional(150).await;
+            assert!(
+                extra
+                    .as_ref()
+                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+                "must not redispatch original message: {extra:?}"
+            );
+        });
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
+        driver.await.expect("driver");
+
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_idle_when_pending_unprovable_without_ipc() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let f = build_handler_fixture(false);
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_reader_busy_even_when_ipc_clear() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Busy)));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
+        let extra = peer.recv_optional(100).await;
+        assert!(
+            extra.is_none(),
+            "reader busy must short-circuit before IPC roundtrip: {extra:?}"
+        );
+
+        assert_target_not_inputtable(resp, "正忙或状态证据冲突").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_pending_arrives_while_reader_blocked() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(move |_| {
+            let _ = entered_tx.blocking_send(());
+            if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(NqBusy::Idle)
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear projection");
+        assert!(initial.pending.is_empty());
+        assert!(!initial.stale);
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("reader should enter sync point")
+            .expect("entered channel open");
+
+        let pending_req = serde_json::json!({
+            "id": "req-race-1",
+            "method": "item/commandExecution/requestApproval",
+            "params": { "itemId": "item-race-1", "command": "ls" }
+        });
+        send_snapshot_update(&mut peer, 8, vec![pending_req], "idle").await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.projection(&key).await.pending.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending update did not land in mirror"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release_tx.send(()).expect("release reader");
+        let resp = req_task.await.expect("req join").expect("resp");
+        let extra = peer.recv_optional(150).await;
+        assert!(
+            extra
+                .as_ref()
+                .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+            "must not redispatch original message: {extra:?}"
+        );
+
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_connection_rotates_while_reader_blocked() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _hook = install_test_reconcile_busy_hook(Arc::new(move |_| {
+            let _ = entered_tx.blocking_send(());
+            if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(NqBusy::Idle)
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear projection");
+        let initial_epoch = initial.owner_epoch;
+        assert!(initial_epoch > 0);
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("reader should enter sync point")
+            .expect("entered channel open");
+
+        peer.eof();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let proj = f.hub.adapter.projection(&key).await;
+            if proj.stale || f.hub.adapter.connection_epoch() != initial_epoch {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection EOF did not mark projection stale or rotate epoch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release_tx.send(()).expect("release reader");
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_releases_once_on_ipc_clear_without_opposite_evidence() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            let extra = peer.recv_optional(200).await;
+            assert!(
+                extra
+                    .as_ref()
+                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+                "must not redispatch original message: {extra:?}"
+            );
+        });
+        let resp1 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp1");
+        let status1 = resp1.status();
+        let body1 = axum::body::to_bytes(resp1.into_body(), 16 * 1024)
+            .await
+            .expect("body1");
+        assert_eq!(
+            status1,
+            StatusCode::OK,
+            "expected 200 OK, got {status1}: {}",
+            String::from_utf8_lossy(&body1)
+        );
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        let resp2 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp2");
+        driver.await.expect("driver");
+
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_pending_arrives_after_final_clear_before_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        assert!(initial.pending.is_empty());
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        let pending_req = serde_json::json!({
+            "id": "req-commit-race-1",
+            "method": "item/commandExecution/requestApproval",
+            "params": { "itemId": "item-commit-race-1", "command": "ls" }
+        });
+        send_snapshot_update(&mut peer, 8, vec![pending_req], "idle").await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.projection(&key).await.pending.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending update did not land in mirror"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+        let extra = peer.recv_optional(100).await;
+        assert!(
+            extra
+                .as_ref()
+                .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+            "must not redispatch: {extra:?}"
+        );
+
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_same_epoch_eof_before_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let initial_epoch = initial.owner_epoch;
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        peer.eof();
+        // 等待底层连接关闭/stale 生效后放行，确保 commit gate 拦截 EOF。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let proj = f.hub.adapter.projection(&key).await;
+            if proj.stale || f.hub.adapter.connection_epoch() != initial_epoch {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "EOF did not propagate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_real_reconnect_epoch_change_before_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let (io1, mut peer1) = TestPeer::new();
+        let (io2, mut peer2) = TestPeer::new();
+        let f = build_handler_fixture_with_ios(true, vec![io1, io2], {
+            let (_, dummy) = TestPeer::new();
+            dummy
+        });
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer1, vec![], "idle").await;
+            peer1
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let epoch1 = initial.owner_epoch;
+        let mut peer1 = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        assert!(has_active_barrier(&f.store));
+
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        peer1.eof();
+        let reconn_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer2, vec![], "idle").await;
+            peer2
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.connection_epoch() > epoch1
+                || f.hub.adapter.projection(&key).await.stale
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "peer1 EOF did not stale or rotate epoch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reconnected = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("reconnect ensure");
+        let _peer2 = reconn_driver.await.expect("reconnect driver");
+        assert!(
+            reconnected.owner_epoch > epoch1,
+            "expected epoch advance: {epoch1} -> {}",
+            reconnected.owner_epoch
+        );
+
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_retry_after_release_returns_200_even_with_pending_or_disconnect() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let mut peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        let resp1 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp1");
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 1. 解除后新增 pending，同属主重试仍应 200 且零新增审计
+        let pending_req = serde_json::json!({
+            "id": "req-after-release",
+            "method": "item/commandExecution/requestApproval",
+            "params": { "itemId": "item-after", "command": "ls" }
+        });
+        send_snapshot_update(&mut peer, 8, vec![pending_req], "idle").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.projection(&key).await.pending.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending update landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let resp2 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp2");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 2. 解除后断连，同属主重试仍应 200 且零新增审计
+        peer.eof();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if f.hub.adapter.projection(&key).await.stale {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "disconnect stale");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let resp3 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp3");
+        assert_eq!(resp3.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 3. 非属主设备重试仍应 404
+        {
+            let conn = f.conn.lock().expect("conn");
+            persist_device(
+                &conn,
+                &NewDevice {
+                    id: "other-dev".into(),
+                    name: "Other".into(),
+                    ua: "ua-other".into(),
+                    origin_ip: "127.0.0.2".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+                },
+            )
+            .expect("persist other dev");
+        }
+        let other_req = Request::builder()
+            .method("POST")
+            .uri("/m/api/v1/codex/queue/force-continue")
+            .header("content-type", "application/json")
+            .header("cookie", "mam_device=other-dev")
+            .body(Body::from(
+                serde_json::json!({ "actionId": ACTION_ID }).to_string(),
+            ))
+            .expect("other req");
+        let resp4 = f.app.clone().oneshot(other_req).await.expect("resp4");
+        assert_eq!(resp4.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_when_write_revoked_before_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        f.hub.adapter.revoke_remote_writes_synced().await;
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_commit_gate_blocks_concurrent_write_revoke_until_committed() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        // 等待解除线程真正通过核验并持有 `final_gate_sync`（提交尚未落盘）。
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // 发起并发写权限撤销：它必须被同一把 `final_gate_sync` 挡住，不能在提交前生效。
+        let adapter_revoke = f.hub.adapter.clone();
+        let mut revoke_task = tokio::spawn(async move {
+            adapter_revoke.revoke_remote_writes_synced().await;
+        });
+        let write_gen_before = f.hub.adapter.capture_write_generation();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut revoke_task)
+                .await
+                .is_err(),
+            "revoke_remote_writes_synced must block until commit gate releases"
+        );
+        // 核验释放前 write_generation 未被撤销（仍与初始代际一致）。
+        assert_eq!(f.hub.adapter.capture_write_generation(), write_gen_before);
+
+        // 放行提交：解除必须成功（200 OK，审计 +1），随后并发撤销才完成。
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        tokio::time::timeout(Duration::from_secs(5), revoke_task)
+            .await
+            .expect("revoke finishes after commit")
+            .expect("revoke join");
+    }
+
+    #[tokio::test]
+    async fn legacy_route_retry_after_release_returns_200_even_with_static_gate_closed() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        // 写入一条旧路由 DesktopIpc 的 unknown + 保守屏障动作。
+        let legacy_id = "act-legacy-fc-1";
+        let legacy_thread = "01999999-aaaa-7bbb-8ccc-222222222222";
+        let ctx = ActionContext {
+            action_id: legacy_id.into(),
+            device_id: DEVICE_ID.into(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: ThreadKey {
+                host_id: "local".into(),
+                thread_id: legacy_thread.into(),
+            },
+        };
+        f.store
+            .register(&ctx, ActionKind::Send, None, None, "h-legacy", Some("old"))
+            .expect("register legacy");
+        assert!(f
+            .store
+            .reserve(legacy_id, ControlRoute::DesktopIpc)
+            .expect("reserve legacy"));
+        f.store
+            .finish_with_turn_barrier(
+                &ActionReceipt {
+                    action_id: legacy_id.into(),
+                    delivery: Delivery::UnknownDelivery,
+                    route: ControlRoute::DesktopIpc,
+                    turn_id: None,
+                    envelope_id: None,
+                    reason_code: Some("rpc_timeout".into()),
+                },
+                None,
+            )
+            .expect("finish legacy unknown");
+
+        let before_audit = audit_count(&f.conn);
+        let mk_req = |cookie: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/m/api/v1/codex/queue/force-continue")
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(Body::from(
+                    serde_json::json!({ "actionId": legacy_id }).to_string(),
+                ))
+                .expect("legacy req")
+        };
+
+        // 1. 静态门开启 → 首次解除 200 OK，审计 +1
+        let r1 = f.app.clone().oneshot(mk_req(COOKIE)).await.expect("r1");
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 2. 切到静态门关闭的 hub（同 SQLite 库）→ 同属主重试仍应 200 OK 且审计不增加
+        let device_store = DeviceStore::Owned(f.conn.clone());
+        let (io, _peer) = TestPeer::new();
+        let closed_adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(TestConnector::with_ios(vec![io])),
+            profile_for("windows", TEST_BUILD).expect("profile"),
+        ));
+        let closed_hub = Arc::new(CodexControlHub::with_adapter(
+            device_store.clone(),
+            closed_adapter,
+            false,
+        ));
+        let sessions_resp = SessionsResponse {
+            sessions: vec![],
+            total_count: 0,
+            waiting_count: 0,
+        };
+        let sessions_for_fresh = sessions_resp.clone();
+        let closed_st = Arc::new(RemoteState {
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+            session_source: Box::new(move || sessions_resp.clone()),
+            board_snapshot_source: None,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(sessions_for_fresh.clone())
+            }),
+            pairing_counter: Box::new(Vec::new),
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: Arc::new(|_| 0usize),
+            board_hidden_unhide: Arc::new(|_| 0usize),
+            unread_mark_read: Arc::new(|_, _, _| ()),
+            session_close: Arc::new(|_| Ok(())),
+            store: device_store,
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId": "local" } }),
+            ),
+            confirm_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            message_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(16).0,
+            sse_registry: Arc::new(crate::remote::server::SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            injector: Arc::new(crate::inject::engine::RealInjector),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                DeviceStore::global(),
+            )),
+            resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            create_hub: Arc::new(crate::remote::server::CreateTaskHub::stub()),
+            archive_source: Box::new(Vec::new),
+            archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
+            confirm_probe: Arc::new(|_, _, _| true),
+            dialog_probe: Arc::new(|_, _| None),
+            screen_probe: Arc::new(|_, _| None),
+            codex_control: closed_hub,
+            desktop_language: Default::default(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+        });
+        let closed_app = router(closed_st);
+        let r2 = closed_app
+            .clone()
+            .oneshot(mk_req(COOKIE))
+            .await
+            .expect("r2");
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 3. 非属主设备重试仍应 404
+        {
+            let conn = f.conn.lock().expect("conn");
+            persist_device(
+                &conn,
+                &NewDevice {
+                    id: "other-dev-legacy".into(),
+                    name: "Other".into(),
+                    ua: "ua-other".into(),
+                    origin_ip: "127.0.0.3".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+                },
+            )
+            .expect("persist other");
+        }
+        let r3 = closed_app
+            .oneshot(mk_req("mam_device=other-dev-legacy"))
+            .await
+            .expect("r3");
+        assert_eq!(r3.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn drain_settled_count(
+        rx: &mut tokio::sync::broadcast::Receiver<super::HubEvent>,
+        key: &ThreadKey,
+    ) -> usize {
+        let mut count = 0;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, super::HubEvent::ThreadSettled(ref k) if k == key) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn handler_production_stop_before_commit_rejects_and_keeps_barrier() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 真实生产停机先完成，再放行提交。
+        f.hub.stop_async().await;
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_production_stop_waits_for_commit_gate_then_revokes() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        let lifecycle_gen_before = f.hub.adapter.lifecycle_state().generation();
+        let write_gen_before = f.hub.adapter.capture_write_generation();
+        let hub_stop = f.hub.clone();
+        let mut stop_task = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+
+        // 等待停机确实进入阻塞等待，不能在提交持门期间提前发布 Stopped。
+        let stop_finished_early = tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_ok();
+        assert!(
+            !stop_finished_early,
+            "hub.stop_async() must wait until commit gate releases"
+        );
+        assert_ne!(f.hub.adapter.capture_write_generation(), write_gen_before);
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopping(
+                lifecycle_gen_before
+            )
+        );
+        assert!(!f.hub.adapter.is_remote_admitting());
+
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        tokio::time::timeout(Duration::from_secs(5), stop_task)
+            .await
+            .expect("stop finishes after commit")
+            .expect("stop join");
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopped(
+                lifecycle_gen_before
+            )
+        );
+        assert!(f.hub.adapter.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn handler_same_epoch_owner_disconnect_before_commit_rejects() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let initial_epoch = initial.owner_epoch;
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        peer.send(&serde_json::json!({
+            "type": "broadcast",
+            "method": "client-status-changed",
+            "version": 0,
+            "params": { "clientId": "owner-1", "status": "disconnected" }
+        }))
+        .await;
+        // 等待同代 owner lease 真正失效。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f
+            .hub
+            .adapter
+            .current_owner_lease_for_test(&key)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner lease was not invalidated"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_same_epoch_owner_disconnect_waits_for_commit_gate() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let initial = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let initial_epoch = initial.owner_epoch;
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        peer.send(&serde_json::json!({
+            "type": "broadcast",
+            "method": "client-status-changed",
+            "version": 0,
+            "params": { "clientId": "owner-1", "status": "disconnected" }
+        }))
+        .await;
+        // 门仍被提交持有：同代 owner 断连不得提前作废权威 lease。
+        let lease_before_release = f.hub.adapter.current_owner_lease_for_test(&key).await;
+        assert!(
+            lease_before_release.is_some(),
+            "owner lease must remain alive until commit gate releases"
+        );
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // 放行后断连照常作废 lease 与镜像，epoch 仍未变。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f
+            .hub
+            .adapter
+            .current_owner_lease_for_test(&key)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner disconnect did not finish after commit gate release"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.hub.adapter.connection_epoch(), initial_epoch);
+    }
+
+    #[tokio::test]
+    async fn handler_static_gate_version_change_rejects_stale_ticket() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 模拟静态写门源变更：即使不查 DB，提交门也必须凭 static_gate_version 拒绝旧票。
+        f.hub.adapter.set_auto_adapt_gate(Some(Arc::new(|| false)));
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_http_cancel_still_finalizes_once_and_retry_is_readonly() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // 取消 HTTP 请求等待，再放行已进入门内的后台任务。
+        req_task.abort();
+        let _ = req_task.await;
+        release_tx.send(()).expect("release commit");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while (has_active_barrier(&f.store) || f.hub.router.is_turn_active_public(&key))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!has_active_barrier(&f.store), "barrier must be cleared");
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(
+            !f.hub.router.is_turn_active_public(&key),
+            "turn limit must be cleared even when HTTP caller cancelled"
+        );
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // 同属主重试：200 只读重放，零新审计、零新 ThreadSettled。
+        let retry = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("retry resp");
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+
+        // 非属主重试：404。
+        {
+            let conn = f.conn.lock().expect("conn");
+            persist_device(
+                &conn,
+                &NewDevice {
+                    id: "other-dev-cancel".into(),
+                    name: "Other".into(),
+                    ua: "ua-other".into(),
+                    origin_ip: "127.0.0.4".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+                },
+            )
+            .expect("persist other");
+        }
+        let other_req = Request::builder()
+            .method("POST")
+            .uri("/m/api/v1/codex/queue/force-continue")
+            .header("content-type", "application/json")
+            .header("cookie", "mam_device=other-dev-cancel")
+            .body(Body::from(
+                serde_json::json!({ "actionId": ACTION_ID }).to_string(),
+            ))
+            .expect("other req");
+        let other_resp = f.app.oneshot(other_req).await.expect("other resp");
+        assert_eq!(other_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handler_gate_rejection_rolls_back_with_zero_finalization() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let mut peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        send_snapshot_update(
+            &mut peer,
+            8,
+            vec![serde_json::json!({
+                "id": "req-rollback", "method": "item/commandExecution/requestApproval",
+                "params": { "itemId": "i-rb", "reason": "need approval", "command": "ls" }
+            })],
+            "idle",
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f.hub.adapter.projection(&key).await.pending.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending did not land"
+            );
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "有未处理原生请求").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn handler_lifecycle_four_phases_and_stale_stop_ticket_noop() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        use crate::services::codex_desktop_ipc::owners::FollowPurpose;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // Phase 1: 停机开始（Stopping(g1)）——未误报 Stopped，立即拒绝新 Remote 跟随。
+        let ticket_g1 = f.hub.begin_stop();
+        assert!(ticket_g1.is_some());
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+        assert!(!f.hub.adapter.is_remote_admitting());
+        assert!(f.hub.adapter.ensure_thread(&key).await.is_err());
+        assert!(f
+            .hub
+            .adapter
+            .acquire_following(&key, FollowPurpose::Remote)
+            .await
+            .is_err());
+
+        // 放行已持门的提交：仍能落账并完成唯一后台收尾。
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+        assert!(!f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 1);
+
+        // Phase 2: 停机完成（Stopped(g1)）。
+        super::CodexControlHub::complete_stop(ticket_g1).await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopped(g1)
+        );
+        assert!(f.hub.adapter.is_stopping());
+
+        // Phase 3: 重启（Running(g1 + 1)）。
+        f.hub.adapter.resume();
+        let g2 = g1 + 1;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+
+        // Phase 4: 迟到的旧停机票据（target_gen = g1）必须是完整 no-op。
+        let stale_ticket = Some(super::CodexStopTicket {
+            target_gen: g1,
+            adapter: f.hub.adapter.clone(),
+            done_rx: None,
+        });
+        super::CodexControlHub::complete_stop(stale_ticket).await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn handler_static_gate_setting_toggle_serialized_with_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let gate_store = DeviceStore::Owned(f.conn.clone());
+        f.hub.adapter.set_auto_adapt_gate(Some(Arc::new(move || {
+            gate_store.with(crate::remote::auto_adapt_enabled_conn)
+        })));
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        f.hub.router.seed_active_turn_for_test(&key, ACTION_ID);
+        let mut events_rx = f.hub.events.subscribe();
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        // 真实设置写入路径（DeviceStore + notify_auto_adapt_changed_async）。
+        let version_before = f.hub.adapter.static_gate_version();
+        f.store
+            .with_settings(|conn| {
+                crate::database::dao::settings::set_setting_conn(
+                    conn,
+                    "remote.codex_auto_adapt",
+                    "false",
+                );
+                f.hub.adapter.notify_auto_adapt_changed_async(false);
+            })
+            .expect("write setting");
+        assert!(
+            f.hub.adapter.static_gate_version() > version_before,
+            "notify_auto_adapt_changed_async must bump static_gate_version immediately"
+        );
+        release.notify_one();
+
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+        assert!(f.hub.router.is_turn_active_public(&key));
+        assert_eq!(drain_settled_count(&mut events_rx, &key), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_cleanup_single_flight_and_defers_stopped_until_finished() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let count_c = count.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            let count_c = count_c.clone();
+            Box::pin(async move {
+                count_c.fetch_add(1, Ordering::SeqCst);
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub1 = f.hub.clone();
+        let mut stop1 = tokio::spawn(async move {
+            hub1.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        // 清理暂停时状态仍为 Stopping(g1)，并发第二个 stop_async 也等待同一清理而不提前返回。
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+        let hub2 = f.hub.clone();
+        let mut stop2 = tokio::spawn(async move {
+            hub2.stop_async().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stop1)
+                .await
+                .is_err(),
+            "stop1 must wait for cleanup"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stop2)
+                .await
+                .is_err(),
+            "stop2 must wait for cleanup"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1, "cleanup must run once");
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), stop1)
+            .await
+            .expect("stop1 finished")
+            .expect("stop1 join");
+        tokio::time::timeout(Duration::from_secs(5), stop2)
+            .await
+            .expect("stop2 finished")
+            .expect("stop2 join");
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopped(g1)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1, "cleanup must run once");
+    }
+
+    #[tokio::test]
+    async fn resume_during_cleanup_waits_for_old_cleanup_then_runs_new_gen() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub_stop = f.hub.clone();
+        let stop_task = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        let adapter_resume = f.hub.adapter.clone();
+        let mut resume_task = tokio::spawn(async move { adapter_resume.resume_async().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut resume_task)
+                .await
+                .is_err(),
+            "resume must wait for old cleanup to finish"
+        );
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+
+        release.notify_one();
+        let g2 = tokio::time::timeout(Duration::from_secs(5), resume_task)
+            .await
+            .expect("resume finished")
+            .expect("resume join");
+        tokio::time::timeout(Duration::from_secs(5), stop_task)
+            .await
+            .expect("stop finished")
+            .expect("stop join");
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+
+        // 重放旧代票据必须为完整 no-op。
+        super::CodexControlHub::complete_stop(Some(super::CodexStopTicket {
+            target_gen: g1,
+            adapter: f.hub.adapter.clone(),
+            done_rx: None,
+        }))
+        .await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Running(g2)
+        );
+        assert!(f.hub.adapter.is_remote_admitting());
+        assert!(!f.hub.adapter.is_stopping());
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_caller_does_not_interrupt_cleanup() {
+        use crate::services::codex_desktop_ipc::observation::RemoteLifecycleState;
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        f.hub.adapter.set_stop_cleanup_gate(Some(Arc::new(move |_| {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        })));
+
+        let g1 = match f.hub.adapter.lifecycle_state() {
+            RemoteLifecycleState::Running(g) => g,
+            other => panic!("expected Running, got {other:?}"),
+        };
+        let hub_stop = f.hub.clone();
+        let stop_caller = tokio::spawn(async move {
+            hub_stop.stop_async().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("cleanup entered");
+
+        // 取消发起停止的调用方，后台唯一清理任务仍须完成并发布 Stopped(g1)。
+        stop_caller.abort();
+        let _ = stop_caller.await;
+        assert_eq!(
+            f.hub.adapter.lifecycle_state(),
+            RemoteLifecycleState::Stopping(g1)
+        );
+
+        release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while f.hub.adapter.lifecycle_state() != RemoteLifecycleState::Stopped(g1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached cleanup did not publish Stopped({g1})"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(f.hub.adapter.is_stopping());
+    }
+}
+
 // ============================================================
 // 端点：POST /codex/queue/force-continue（2026-10-19 无出口屏障修复）
 // ============================================================
@@ -6417,16 +8917,45 @@ pub async fn queue_force_continue(
         Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     };
+    // 成员共享同一实际发送的屏障；属主核对在重定向之前完成。
+    let action_id = match store.canonical_batch_action_id(&action_id) {
+        Ok(id) => id,
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    };
+    // Task 2 (P2)：已人工解除过屏障的属主重试（无论旧路由还是 ordinary NQ）在任何
+    // 静态/在线门禁之前直接回 200（零在线检查、零审计、零接力）。
+    match store.already_force_released_view(&action_id, &device_id) {
+        Ok(Some(view)) => return action_view_response(view),
+        Ok(None) => {}
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    }
+    // 单次权威读取动作行：读失败直接 500，缺失回 404，绝不掉进无门禁 fallback。
+    let action_row = match st
+        .store
+        .with(|conn| crate::database::dao::codex_actions::get_row(conn, &action_id))
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    };
+    if action_row.device_id != device_id {
+        return error_body(StatusCode::NOT_FOUND, "no_action", None);
+    }
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let ordinary_assembled = crate::remote::ordinary_dev_native_send::assembled();
     #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     let is_ordinary_nq = {
         use crate::services::codex_desktop_ipc::types::ControlRoute;
-        matches!(
-            st.store.with(|conn| crate::database::dao::codex_actions::get_row(conn, &action_id)),
-            Ok(Some(ref row)) if row.route == ControlRoute::DesktopNativeQueue
-        ) && crate::remote::ordinary_dev_native_send::assembled()
+        action_row.route == ControlRoute::DesktopNativeQueue && ordinary_assembled
     };
     #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
     let is_ordinary_nq = false;
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let is_ordinary_nq_accepted_unbound = is_ordinary_nq
+        && action_row.state == ActionState::Accepted
+        && action_row.compat_turn_id.is_none();
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
+    let is_ordinary_nq_accepted_unbound = false;
     if !is_ordinary_nq {
         if let Err(code) = st.codex_control.send_gate_static() {
             let (status, reason) = static_gate_refusal(code);
@@ -6436,12 +8965,7 @@ pub async fn queue_force_continue(
             );
         }
     }
-    // 成员共享同一实际发送的屏障；属主核对在重定向之前完成。
-    let action_id = match store.canonical_batch_action_id(&action_id) {
-        Ok(id) => id,
-        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
-    };
-    let key = local_key(&action_thread_id(store, &action_id));
+    let key = local_key(&action_row.thread_id);
     // Task2：受限目标（静态门关闭 / 候选授权范围内）在**任何持久变更前**拒绝；
     // 过期/无镜像投影不是放行证据。已获明确证据的旧原生通道（静态门开、非候选
     // 范围）继续按既有账本资格处理，不因本项被误禁。
@@ -6456,22 +8980,185 @@ pub async fn queue_force_continue(
     // 无 pending」）：accepted 且**未绑 Turn** 的行（本出口的主体）解除前必须经
     // 新鲜判定——pending 在场或状态不可确认 → 409 不解除（屏障保留）。unknown 行
     // 与 accepted-with-turn 行不在此列（2026-10-19 契约与自动路径语义不变）。
-    if let Ok(Some(view)) = store.get_for_device(&action_id, &device_id) {
-        if view.state == ActionState::Accepted && store.bound_turn_id(&action_id).is_none() {
-            let hub = &st.codex_control;
-            let key = local_key(&action_thread_id(store, &action_id));
-            let gate = fresh_send_gate(hub, &key).await;
-            if gate != SendGate::Clear {
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let mut nq_commit_expectation: Option<
+        crate::services::codex_desktop_ipc::adapter::LiveClearExpectation,
+    > = None;
+    if is_ordinary_nq_accepted_unbound {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        {
+            let pre_conn_epoch = st.codex_control.adapter.connection_epoch();
+            let tid = action_row.thread_id.clone();
+            let busy_check = tokio::task::spawn_blocking(move || {
+                crate::remote::ordinary_dev_native_send::reconcile_busy_for_thread(&tid)
+            })
+            .await;
+            if matches!(
+                busy_check,
+                Ok(Ok(crate::remote::codex_native_queue_identity::NqBusy::Busy))
+            ) {
                 return error_body(
                     StatusCode::CONFLICT,
                     "target_not_inputtable",
-                    Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
+                    Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                );
+            }
+            // 所有可能等待的设置库读取在最终同步点之前完成。
+            let (ipc_gate, expectation) = if !st.codex_control.adapter.is_remote_admitting()
+                || st.codex_control.send_gate_static().is_err()
+                || reject_restricted_target(&st, &key).await
+            {
+                (None, None)
+            } else if pre_conn_epoch > 0
+                && st.codex_control.adapter.connection_epoch() != pre_conn_epoch
+            {
+                (Some(SendGate::StateUnknown), None)
+            } else {
+                let (ensured_gate, exp) =
+                    fresh_send_gate_with_expectation(&st.codex_control, &key).await;
+                if pre_conn_epoch > 0 && exp.as_ref().is_some_and(|e| e.epoch != pre_conn_epoch) {
+                    (Some(SendGate::StateUnknown), None)
+                } else {
+                    (Some(ensured_gate), exp)
+                }
+            };
+            match ordinary_nq_force_continue_gate(ipc_gate, busy_check, &action_id) {
+                OrdinaryNqForceContinueDecision::Clear => {
+                    let Some(exp) = expectation else {
+                        return error_body(
+                            StatusCode::CONFLICT,
+                            "target_not_inputtable",
+                            Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+                        );
+                    };
+                    nq_commit_expectation = Some(exp);
+                }
+                OrdinaryNqForceContinueDecision::Busy => {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除"),
+                    );
+                }
+                OrdinaryNqForceContinueDecision::Pending => {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求），请先处理后再解除"),
+                    );
+                }
+                OrdinaryNqForceContinueDecision::Unconfirmed => {
+                    return error_body(
+                        StatusCode::CONFLICT,
+                        "target_not_inputtable",
+                        Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+                    );
+                }
+            }
+        }
+    } else if action_row.state == ActionState::Accepted && store.bound_turn_id(&action_id).is_none()
+    {
+        let hub = &st.codex_control;
+        let gate = fresh_send_gate(hub, &key).await;
+        if gate != SendGate::Clear {
+            return error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求或状态无法确认），请先处理后再解除"),
+            );
+        }
+    }
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    let (release, finalized_in_bg) = if is_ordinary_nq_accepted_unbound {
+        let Some(expected) = nq_commit_expectation else {
+            return error_body(
+                StatusCode::CONFLICT,
+                "target_not_inputtable",
+                Some("CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除"),
+            );
+        };
+        #[cfg(test)]
+        run_test_before_nq_commit_hook().await;
+        // Task 2 (P2)：提交与收尾由同一个后台阻塞任务独占拥有——
+        // 即使 HTTP 等待被取消，只要事务提交返回 `Released`，就必须在退出
+        // DAO/DB 锁与 permit_gate 后完成一次且仅一次 `force_clear_turn_limit` +
+        // `notify_settled`；拒绝、回滚、`AlreadyReleased` 均不收尾。
+        let store_bg = store.clone();
+        let hub_bg = st.codex_control.clone();
+        let gate_key = key.clone();
+        let action_bg = action_id.clone();
+        let device_bg = device_id.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let outcome = store_bg.force_release_barrier_with_commit_gate_scoped(
+                &action_bg,
+                &device_bg,
+                crate::database::dao::codex_actions::ForceReleaseScope::OrdinaryNqAcceptedUnbound,
+                |commit| {
+                    hub_bg
+                        .adapter
+                        .with_final_commit_gate(&gate_key, expected, commit)
+                },
+            );
+            if let Ok(Ok(BarrierRelease::Released { ref thread_id, .. })) = outcome {
+                let settled_key = local_key(thread_id);
+                hub_bg
+                    .router
+                    .force_clear_turn_limit(&settled_key, &action_bg);
+                hub_bg.notify_settled(&settled_key);
+                log::info!(
+                    "codex_ipc: 人工解除队列屏障（后台任务完成收尾）action={action_bg} thread={thread_id}"
+                );
+            }
+            outcome
+        })
+        .await;
+        match joined {
+            Ok(Ok(Ok(v))) => (v, true),
+            Ok(Ok(Err(check))) => {
+                use crate::services::codex_desktop_ipc::adapter::LiveCommitCheck;
+                let reason = match check {
+                    LiveCommitCheck::Busy => "CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除",
+                    LiveCommitCheck::Pending => "CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（有未处理原生请求），请先处理后再解除",
+                    LiveCommitCheck::Unconfirmed | LiveCommitCheck::Clear => "CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（状态无法确认），请先处理后再解除",
+                };
+                return error_body(StatusCode::CONFLICT, "target_not_inputtable", Some(reason));
+            }
+            Ok(Err(e)) => {
+                log::error!("codex/queue/force-continue 解除失败: {e}");
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
+                );
+            }
+            Err(join_err) => {
+                log::error!("codex/queue/force-continue 提交任务异常: {join_err}");
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
                 );
             }
         }
-    }
-    let release = match store.force_release_barrier(&action_id, &device_id) {
-        Ok(v) => v,
+    } else {
+        match store.force_release_barrier_scoped(
+            &action_id,
+            &device_id,
+            crate::database::dao::codex_actions::ForceReleaseScope::Legacy {
+                reject_ordinary_nq_accepted_unbound: ordinary_assembled,
+            },
+        ) {
+            Ok(v) => (v, false),
+            Err(e) => {
+                log::error!("codex/queue/force-continue 解除失败: {e}");
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
+                );
+            }
+        }
+    };
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core")))]
+    let (release, finalized_in_bg) = match store.force_release_barrier(&action_id, &device_id) {
+        Ok(v) => (v, false),
         Err(e) => {
             log::error!("codex/queue/force-continue 解除失败: {e}");
             return json_no_store(
@@ -6483,16 +9170,18 @@ pub async fn queue_force_continue(
     match release {
         BarrierRelease::NotFound => error_body(StatusCode::NOT_FOUND, "no_action", None),
         BarrierRelease::Released { view, thread_id } => {
-            // 持久屏障已清：同步清内存 Turn 顺序限制并接力下一条（否则本进程内队列
-            // 仍被 is_turn_active / flush 让路逻辑挡住，人工解除只在重启后生效）
-            let key = local_key(&thread_id);
-            st.codex_control
-                .router
-                .force_clear_turn_limit(&key, &action_id);
-            st.codex_control.notify_settled(&key);
-            log::info!(
-                "codex_ipc: 人工解除队列屏障（桌面端核对后显式覆盖）action={action_id} thread={thread_id}"
-            );
+            if !finalized_in_bg {
+                // 持久屏障已清：同步清内存 Turn 顺序限制并接力下一条（否则本进程内队列
+                // 仍被 is_turn_active / flush 让路逻辑挡住，人工解除只在重启后生效）
+                let key = local_key(&thread_id);
+                st.codex_control
+                    .router
+                    .force_clear_turn_limit(&key, &action_id);
+                st.codex_control.notify_settled(&key);
+                log::info!(
+                    "codex_ipc: 人工解除队列屏障（桌面端核对后显式覆盖）action={action_id} thread={thread_id}"
+                );
+            }
             action_view_response(view)
         }
         // 幂等命中：直接返回当前状态（200），零新写入零审计
@@ -6765,8 +9454,92 @@ pub async fn queue_resume(
 /// S4：新鲜发送门判定（force-continue 的 accepted-unbound 前置；与
 /// AdapterDispatch::ensure_and_gate 同源分类，但失败不 unfollow——解除路径不改变
 /// 关注状态）。有界（ensure 10s 上限 + 核对预算），失败/超时 = StateUnknown（保守拒解）。
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+type TestBeforeNqCommitHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+fn test_before_nq_commit_hook() -> &'static Mutex<Option<TestBeforeNqCommitHook>> {
+    static HOOK: std::sync::OnceLock<Mutex<Option<TestBeforeNqCommitHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+struct TestBeforeNqCommitGuard;
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+impl Drop for TestBeforeNqCommitGuard {
+    fn drop(&mut self) {
+        *test_before_nq_commit_hook()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+fn install_test_before_nq_commit_hook(hook: TestBeforeNqCommitHook) -> TestBeforeNqCommitGuard {
+    *test_before_nq_commit_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    TestBeforeNqCommitGuard
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "macos"),
+    feature = "codex-native-queue-core"
+))]
+async fn run_test_before_nq_commit_hook() {
+    let hook = test_before_nq_commit_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
 async fn fresh_send_gate(hub: &CodexControlHub, key: &ThreadKey) -> SendGate {
+    fresh_send_gate_with_expectation(hub, key).await.0
+}
+
+async fn fresh_send_gate_with_expectation(
+    hub: &CodexControlHub,
+    key: &ThreadKey,
+) -> (
+    SendGate,
+    Option<crate::services::codex_desktop_ipc::adapter::LiveClearExpectation>,
+) {
     let adapter = hub.adapter.clone();
+    if !adapter.is_remote_admitting() {
+        return (SendGate::StateUnknown, None);
+    }
+    adapter.refresh_adapt_fact();
+    if hub.send_gate_static().is_err() {
+        return (SendGate::StateUnknown, None);
+    }
+    let write_generation = adapter.capture_write_generation();
     let k = key.clone();
     let fut = async move {
         tokio::time::timeout(
@@ -6778,8 +9551,29 @@ async fn fresh_send_gate(hub: &CodexControlHub, key: &ThreadKey) -> SendGate {
     let deadline =
         crate::services::codex_desktop_ipc::budget::Deadline::after_ms(hub.verify_budget_ms());
     match deadline.within(fut).await {
-        Ok(Ok(Ok(p))) => classify_send_gate(&p),
-        _ => SendGate::StateUnknown,
+        Ok(Ok(Ok(p))) => {
+            let gate = classify_send_gate(&p);
+            if gate != SendGate::Clear {
+                return (gate, None);
+            }
+            // 在 `ensure_thread` 完成冷启动 `set_profile` 后再捕获静态写门版本，
+            // 避免自身初次建连的 profile 安装误杀新票。
+            hub.adapter.refresh_adapt_fact();
+            if hub.send_gate_static().is_err() {
+                return (SendGate::StateUnknown, None);
+            }
+            let static_gate_version = hub.adapter.static_gate_version();
+            let exp = hub
+                .adapter
+                .capture_live_clear_expectation(key, write_generation, static_gate_version)
+                .await;
+            if exp.is_some() {
+                (SendGate::Clear, exp)
+            } else {
+                (SendGate::StateUnknown, None)
+            }
+        }
+        _ => (SendGate::StateUnknown, None),
     }
 }
 

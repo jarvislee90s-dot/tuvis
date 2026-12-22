@@ -1,6 +1,107 @@
 //! Codex rollout 正式历史与回合状态只读原语（供原生队列对账、身份绑定与持久化水位使用）。
 #![allow(dead_code)]
 
+/// 单个 rollout 文件读取上限（1 GiB）。
+pub(crate) const MAX_ROLLOUT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// 捕获阶段单条历史记录原始字节上限（32 MiB，与追加段 2 MiB 预算分开）。
+pub(crate) const MAX_CAPTURE_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
+fn sha256_hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 以恒定 64 KiB 缓冲流式读取恰好 `len` 字节并计算 SHA-256。
+fn stream_sha256_exact<R: std::io::Read>(reader: &mut R, len: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut remaining = len;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..want])?;
+        hasher.update(&buffer[..want]);
+        remaining -= want as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// 流式有界读行结果。
+struct BoundedLine {
+    /// 本行总字节数（含可能的结尾 `\n`）；0 表示 EOF。
+    len: u64,
+    /// 本行是否以 `\n` 结尾。
+    has_newline: bool,
+    /// 本行是否全部为 ASCII 空白字符。
+    all_ws: bool,
+    /// 本行长度超过 `max_buf_bytes`（`buf` 已清空，不保留超长字节）。
+    overflowed: bool,
+}
+
+/// 基于 `BufRead::fill_buf` / `consume` 的有界流式读行：
+/// - `reject_on_overflow == true`：一旦本行累计字节数超过 `max_buf_bytes` 立即返回 `overflowed = true`，不再继续读入或分配；
+/// - `reject_on_overflow == false`：超过 `max_buf_bytes` 后清空 `buf`，流式排空本行剩余字节直到 `\n` 或 EOF，并继续回调 `on_chunk`。
+fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_buf_bytes: Option<usize>,
+    reject_on_overflow: bool,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut len = 0u64;
+    let mut has_newline = false;
+    let mut all_ws = true;
+    let mut overflowed = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let chunk = &available[..take];
+        let next_len = len + take as u64;
+
+        if !overflowed && max_buf_bytes.is_some_and(|limit| next_len > limit as u64) {
+            overflowed = true;
+            buf.clear();
+            if reject_on_overflow {
+                reader.consume(take);
+                return Ok(BoundedLine {
+                    len: next_len,
+                    has_newline: found_nl,
+                    all_ws: false,
+                    overflowed: true,
+                });
+            }
+        }
+
+        on_chunk(chunk);
+        if all_ws && !chunk.iter().all(u8::is_ascii_whitespace) {
+            all_ws = false;
+        }
+        if !overflowed {
+            buf.extend_from_slice(chunk);
+        }
+        len = next_len;
+        reader.consume(take);
+        if found_nl {
+            has_newline = true;
+            break;
+        }
+    }
+
+    Ok(BoundedLine {
+        len,
+        has_newline,
+        all_ws,
+        overflowed,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentRole {
     User,
@@ -657,8 +758,26 @@ fn capture_rollout_handle(
     baseline: Option<&FormalWatermark>,
     policy: StampPolicy,
 ) -> Result<ExactFormalSnapshot, ()> {
+    capture_rollout_handle_with_limit(
+        file,
+        stamp,
+        baseline,
+        policy,
+        MAX_CAPTURE_RECORD_BYTES,
+        true,
+    )
+}
+
+fn capture_rollout_handle_with_limit(
+    file: &mut std::fs::File,
+    stamp: &FileStamp,
+    baseline: Option<&FormalWatermark>,
+    policy: StampPolicy,
+    max_record_bytes: usize,
+    collect_exact_users: bool,
+) -> Result<ExactFormalSnapshot, ()> {
     use sha2::{Digest, Sha256};
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{BufReader, Read, Seek, SeekFrom};
     let mut file_form = None;
     if policy == StampPolicy::UiaShortStamp {
         // 短凭据资格：必须同时具备可信变更信号与受支持文件形态。
@@ -666,25 +785,112 @@ fn capture_rollout_handle(
         file_form = Some(history_file_form(file, stamp).map_err(|_| ())?);
     }
     file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
-    let mut bytes = Vec::new();
-    (&mut *file)
-        .take(stamp.len)
-        .read_to_end(&mut bytes)
+    let mut reader = BufReader::with_capacity(64 * 1024, (&mut *file).take(stamp.len));
+    let mut pass1_full_hasher = Sha256::new();
+    let mut complete_hasher = Sha256::new();
+    let mut total_read = 0u64;
+    let mut exact_users = Vec::new();
+    let mut session_meta_id: Option<String> = None;
+    let mut file_len = 0u64;
+    let mut record_count = 0u64;
+    let mut checked_baseline = baseline.is_none();
+    let mut line_buf = Vec::new();
+    loop {
+        let line = read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            Some(max_record_bytes),
+            true,
+            |chunk| {
+                pass1_full_hasher.update(chunk);
+            },
+        )
         .map_err(|_| ())?;
-    if bytes.len() as u64 != stamp.len {
-        return Err(());
-    }
-    file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
-    let mut buffer = [0u8; 32 * 1024];
-    for chunk in bytes.chunks(buffer.len()) {
-        file.read_exact(&mut buffer[..chunk.len()])
-            .map_err(|_| ())?;
-        if buffer[..chunk.len()] != *chunk {
+        if line.len == 0 {
+            break;
+        }
+        if line.overflowed {
+            // 单条记录（含无换行的超长半行）在缓冲扩容前立即拒绝，绝不跳过 JSON 验证。
             return Err(());
         }
+        total_read += line.len;
+        if !line.has_newline {
+            // 未写完的尾行不当完整记录，也不计入水位。
+            break;
+        }
+        complete_hasher.update(&line_buf);
+        file_len += line.len;
+        if !line.all_ws {
+            let value: serde_json::Value = serde_json::from_slice(&line_buf).map_err(|_| ())?;
+            record_count += 1;
+            let kind = value.get("type").and_then(|v| v.as_str()).ok_or(())?;
+            let payload = value.get("payload");
+            if kind == "response_item" && !payload.is_some_and(serde_json::Value::is_object) {
+                return Err(());
+            }
+            if record_count == 1 {
+                if kind != "session_meta" {
+                    return Err(());
+                }
+                session_meta_id = Some(
+                    payload
+                        .and_then(|v| v.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or(())?
+                        .into(),
+                );
+            } else if kind == "session_meta" {
+                return Err(());
+            } else if let Some(payload) = payload {
+                let role = record_role(kind, payload)?;
+                let text = role.and_then(|_| message_text_of(payload));
+                let tombstone = role == Some(ContentRole::User)
+                    && text.as_deref().is_some_and(|s| {
+                        s.starts_with(crate::monitor::codex_parser::CODEX_TURN_ABORTED_MARKER)
+                    });
+                // 既有墓碑切断可见段、不是正式用户消息。若出现在追加段，纯文本前缀
+                // 不能区分系统墓碑与同文用户消息。拒绝核对，不把它删掉来凑唯一增量。
+                if tombstone && baseline.is_some() && checked_baseline {
+                    return Err(());
+                }
+                if collect_exact_users
+                    && role == Some(ContentRole::User)
+                    && !tombstone
+                    && checked_baseline
+                {
+                    let plain = exact_user_text(payload);
+                    exact_users.push(ExactUserRecord {
+                        record_end: file_len,
+                        digest: plain.as_deref().map(exact_text_hash),
+                    });
+                }
+            }
+        }
+        if let Some(b) = baseline.filter(|b| b.file_len == file_len) {
+            let hash: [u8; 32] = complete_hasher.clone().finalize().into();
+            if record_count != b.record_count
+                || hash != b.prefix_sha256
+                || session_meta_id.as_deref() != Some(b.session_meta_id.as_str())
+            {
+                return Err(());
+            }
+            checked_baseline = true;
+        }
     }
-    let (session_meta_id, exact_users, file_len, record_count) =
-        parse_complete_records(&bytes, baseline)?;
+    if total_read != stamp.len {
+        return Err(());
+    }
+    let pass1_digest: [u8; 32] = pass1_full_hasher.finalize().into();
+    file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+    let pass2_digest = stream_sha256_exact(file, stamp.len).map_err(|_| ())?;
+    if pass2_digest != pass1_digest {
+        return Err(());
+    }
+    if !checked_baseline {
+        return Err(());
+    }
+    let session_meta_id = session_meta_id.ok_or(())?;
     let after = file_stamp(file)?;
     if after != *stamp {
         return Err(());
@@ -698,9 +904,9 @@ fn capture_rollout_handle(
         file_identity: stamp.identity,
         file_created: stamp.created,
         session_meta_id,
-        file_len: file_len as u64,
+        file_len,
         record_count,
-        prefix_sha256: Sha256::digest(&bytes[..file_len]).into(),
+        prefix_sha256: complete_hasher.finalize().into(),
     };
     Ok(ExactFormalSnapshot {
         stamp: VerifiedHistoryStamp::from_capture(
@@ -711,9 +917,9 @@ fn capture_rollout_handle(
         ),
         watermark,
         exact_users,
-        complete: file_len as u64 == stamp.len,
+        complete: file_len == stamp.len,
         file_identity: stamp.identity,
-        file_len: file_len as u64,
+        file_len,
     })
 }
 
@@ -734,7 +940,7 @@ fn capture_rollout_with(
     let mut file = std::fs::File::open(path).map_err(|_| ())?;
     let stamp = file_stamp(&file)?;
     // 过大的记录也不是排除证据；保留该索引项为不可读，不无界分配内存。
-    if stamp.len > 128 * 1024 * 1024
+    if stamp.len > MAX_ROLLOUT_FILE_BYTES
         || baseline.is_some_and(|b| {
             b.file_identity != stamp.identity
                 || b.file_created != stamp.created
@@ -763,83 +969,6 @@ fn capture_rollout(
     baseline: Option<&FormalWatermark>,
 ) -> Result<ExactFormalSnapshot, ()> {
     capture_rollout_with(path, baseline, StampPolicy::FormalContentOnly)
-}
-
-type ParsedRecords = (String, Vec<ExactUserRecord>, usize, u64);
-
-fn parse_complete_records(
-    bytes: &[u8],
-    baseline: Option<&FormalWatermark>,
-) -> Result<ParsedRecords, ()> {
-    use sha2::{Digest, Sha256};
-    let mut exact_users = Vec::new();
-    let mut session_meta_id: Option<String> = None;
-    let mut end = 0;
-    let mut count = 0;
-    let mut checked_baseline = baseline.is_none();
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if line.last() != Some(&b'\n') {
-            break;
-        }
-        end += line.len();
-        if !line.iter().all(u8::is_ascii_whitespace) {
-            let value: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
-            count += 1;
-            let kind = value.get("type").and_then(|v| v.as_str()).ok_or(())?;
-            let payload = value.get("payload");
-            if kind == "response_item" && !payload.is_some_and(serde_json::Value::is_object) {
-                return Err(());
-            }
-            if count == 1 {
-                if kind != "session_meta" {
-                    return Err(());
-                }
-                session_meta_id = Some(
-                    payload
-                        .and_then(|v| v.get("id"))
-                        .and_then(|v| v.as_str())
-                        .filter(|id| !id.trim().is_empty())
-                        .ok_or(())?
-                        .into(),
-                );
-            } else if kind == "session_meta" {
-                return Err(());
-            } else if let Some(payload) = payload {
-                let role = record_role(kind, payload)?;
-                let text = role.and_then(|_| message_text_of(payload));
-                let tombstone = role == Some(ContentRole::User)
-                    && text.as_deref().is_some_and(|s| {
-                        s.starts_with(crate::monitor::codex_parser::CODEX_TURN_ABORTED_MARKER)
-                    });
-                // 既有墓碑切断可见段、不是正式用户消息。若出现在追加段，纯文本前缀
-                // 不能区分系统墓碑与同文用户消息。拒绝核对，不把它删掉来凑唯一增量。
-                if tombstone && baseline.is_some() && checked_baseline {
-                    return Err(());
-                }
-                if role == Some(ContentRole::User) && !tombstone && checked_baseline {
-                    let plain = exact_user_text(payload);
-                    exact_users.push(ExactUserRecord {
-                        record_end: end as u64,
-                        digest: plain.as_deref().map(exact_text_hash),
-                    });
-                }
-            }
-        }
-        if let Some(b) = baseline.filter(|b| b.file_len == end as u64) {
-            let hash: [u8; 32] = Sha256::digest(&bytes[..end]).into();
-            if count != b.record_count
-                || hash != b.prefix_sha256
-                || session_meta_id.as_deref() != Some(b.session_meta_id.as_str())
-            {
-                return Err(());
-            }
-            checked_baseline = true;
-        }
-    }
-    if !checked_baseline {
-        return Err(());
-    }
-    Ok((session_meta_id.ok_or(())?, exact_users, end, count))
 }
 
 fn record_role(kind: &str, payload: &serde_json::Value) -> Result<Option<ContentRole>, ()> {
@@ -1049,12 +1178,19 @@ pub(crate) fn read_exact_formal_snapshot_from_file(
         return Err(());
     }
     // 过大的记录也不是排除证据；不无界分配内存。
-    if stamp.len > 128 * 1024 * 1024 {
+    if stamp.len > MAX_ROLLOUT_FILE_BYTES {
         return Err(());
     }
     // NQ 正式水位：沿用 P1-4 之前的契约（代际 + 双读 + 冻结前缀），
-    // 不引入 UIA 短凭据的卷/形态门。
-    let captured = capture_rollout_handle(file, &stamp, None, StampPolicy::FormalContentOnly)?;
+    // 不引入 UIA 短凭据的卷/形态门；且调用方只消费 watermark，不积累 `exact_users`。
+    let captured = capture_rollout_handle_with_limit(
+        file,
+        &stamp,
+        None,
+        StampPolicy::FormalContentOnly,
+        MAX_CAPTURE_RECORD_BYTES,
+        false,
+    )?;
     // 半行可能是提交前已开始的记录，不能用于建立基线或声称追加已结束。
     if !captured.complete || captured.watermark.session_meta_id != thread_id {
         return Err(());
@@ -1215,16 +1351,26 @@ pub(crate) enum FormalTurnEvent {
 /// 一次只读正式历史追加段的归类结果（只含冻结水位之后的新增记录）。
 ///
 /// 事件、记录末尾偏移、前缀摘要与可证回合 ID 全部来自**同一次**已验证读取：
-/// `bytes` 是本次通过文件身份/创建代际/双次内容复读与冻结前缀复核的完整字节，
+/// 历史冻结前缀 `[0, baseline_len)` 与追加段均按原始字节流式增量计算 SHA-256；
+/// **不**把整文件或整段追加字节常驻内存，仅在已验证的完整记录边界保存：
+/// 1. 调用方请求的原持久锚点摘要（`stored_user_digest`）；
+/// 2. 整段恰有一条 `UserMessage` 时的唯一候选锚点与摘要（`unique_user_candidate`）。
+///
 /// 调用方不得再按路径二次打开文件重算摘要。
 #[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FormalTurnAppend {
     pub events: Vec<FormalTurnEvent>,
-    /// 同一次已验证读取的完整字节（已通过冻结前缀与双句柄复核）。
-    bytes: Vec<u8>,
+    /// 本次已验证读取的字节总数（含末尾半行，若存在）。
+    sample_len: u64,
+    /// 最后一条完整记录（含换行）之后的字节位置；末尾半行不计入。
+    last_complete_end: u64,
     /// 末尾存在未以换行结束的半行（正在写入）。
     incomplete_tail: bool,
+    /// 调用方传入的 `stored_user_end` 恰好落在已验证完整边界上时的 `[0, end)` SHA-256 hex。
+    stored_user_digest: Option<String>,
+    /// 追加段恰有一条 `UserMessage` 时的 `(record_end, prefix_sha256_hex)`；0 条或 ≥2 条为 `None`。
+    unique_user_candidate: Option<(u64, String)>,
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -1237,40 +1383,32 @@ impl FormalTurnAppend {
 
     /// 本次已验证读取的字节总数（NQ 追加证据 DTO 的 `sample_len`）。
     pub(crate) fn sample_len(&self) -> u64 {
-        self.bytes.len() as u64
+        self.sample_len
     }
 
     /// 最后一条完整记录（含换行）之后的字节位置；末尾半行不计入。
     pub(crate) fn last_complete_end(&self) -> u64 {
-        if !self.incomplete_tail {
-            return self.bytes.len() as u64;
-        }
-        // 半行形态：取最后一个换行之后的位置；没有换行说明前缀本身不可信
-        // （基线要求以换行结束），保守返回 0。
-        self.bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map(|index| index as u64 + 1)
-            .unwrap_or(0)
+        self.last_complete_end
     }
 
-    /// 本次已验证读取内 `[0, end)` 的字节 SHA-256 hex。
-    ///
-    /// `end` 超出已读长度、不是完整记录边界（末字节非换行）或为 0 → `None`
-    /// （位置不可证；调用方保守处理）。
-    pub(crate) fn prefix_digest_through(&self, end: u64) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let end = usize::try_from(end).ok()?;
-        if end == 0 || end > self.bytes.len() || self.bytes[end - 1] != b'\n' {
-            return None;
-        }
-        Some(
-            Sha256::digest(&self.bytes[..end])
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
+    /// 调用方传入的 `stored_user_end` 恰好落在本次已验证完整记录边界时的 `[0, end)` SHA-256 hex。
+    pub(crate) fn stored_user_digest(&self) -> Option<String> {
+        self.stored_user_digest.clone()
     }
+
+    /// 追加段恰有一条 `UserMessage` 时的 `(record_end, prefix_sha256_hex)`；0 条或 ≥2 条为 `None`。
+    pub(crate) fn unique_user_candidate(&self) -> Option<(u64, &str)> {
+        self.unique_user_candidate
+            .as_ref()
+            .map(|(end, digest)| (*end, digest.as_str()))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+enum UniqueUserCandidateState {
+    None,
+    One { record_end: u64, digest: String },
+    Multiple,
 }
 
 /// 读取批准线程 A 的正式 rollout 追加段并归类（生产路径；只读，零越界）。
@@ -1318,10 +1456,20 @@ pub(crate) fn read_formal_turn_append_at(
     path: &std::path::Path,
     baseline: &FormalWatermark,
 ) -> Result<FormalTurnAppend, FormalAppendError> {
+    read_formal_turn_append_at_with_anchor(path, baseline, None)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn read_formal_turn_append_at_with_anchor(
+    path: &std::path::Path,
+    baseline: &FormalWatermark,
+    stored_user_end: Option<u64>,
+) -> Result<FormalTurnAppend, FormalAppendError> {
     #[cfg(all(windows, test))]
     crate::remote::codex_native_queue_identity::note_opened_file(path);
     let mut file = std::fs::File::open(path).map_err(|_| FormalAppendError::GenerationChanged)?;
-    let (append, stamp) = read_formal_turn_append_handle(&mut file, baseline)?;
+    let (append, stamp) =
+        read_formal_turn_append_handle_with_anchor(&mut file, baseline, stored_user_end)?;
     // 兼容旧的显式路径入口：再按路径开第二句柄确认未被替换/截短。
     let path_file = std::fs::File::open(path).map_err(|_| FormalAppendError::GenerationChanged)?;
     let latest = file_stamp(&path_file).map_err(|_| FormalAppendError::GenerationChanged)?;
@@ -1383,6 +1531,7 @@ pub(crate) fn read_formal_turn_append_from_file_limited(
     file: &mut std::fs::File,
     baseline: &FormalWatermark,
     max_events: usize,
+    stored_user_end: Option<u64>,
 ) -> Result<FormalTurnAppend, FormalTurnAppendLimitError> {
     read_formal_turn_append_handle_impl(
         file,
@@ -1392,6 +1541,7 @@ pub(crate) fn read_formal_turn_append_from_file_limited(
             max_record_bytes: MAX_APPEND_RECORD_BYTES,
             max_records: MAX_APPEND_RECORD_COUNT,
         }),
+        stored_user_end,
     )
     .map(|(append, _)| append)
 }
@@ -1402,10 +1552,21 @@ fn read_formal_turn_append_handle(
     file: &mut std::fs::File,
     baseline: &FormalWatermark,
 ) -> Result<(FormalTurnAppend, FileStamp), FormalAppendError> {
-    read_formal_turn_append_handle_impl(file, baseline, None).map_err(|error| match error {
-        FormalTurnAppendLimitError::Append(error) => error,
-        // 无预算入口不会触发该分支；保守归前缀不可证。
-        FormalTurnAppendLimitError::LimitExceeded => FormalAppendError::PrefixMismatch,
+    read_formal_turn_append_handle_with_anchor(file, baseline, None)
+}
+
+#[cfg(any(windows, test))]
+fn read_formal_turn_append_handle_with_anchor(
+    file: &mut std::fs::File,
+    baseline: &FormalWatermark,
+    stored_user_end: Option<u64>,
+) -> Result<(FormalTurnAppend, FileStamp), FormalAppendError> {
+    read_formal_turn_append_handle_impl(file, baseline, None, stored_user_end).map_err(|error| {
+        match error {
+            FormalTurnAppendLimitError::Append(error) => error,
+            // 无预算入口不会触发该分支；保守归前缀不可证。
+            FormalTurnAppendLimitError::LimitExceeded => FormalAppendError::PrefixMismatch,
+        }
     })
 }
 
@@ -1414,8 +1575,10 @@ fn read_formal_turn_append_handle_impl(
     file: &mut std::fs::File,
     baseline: &FormalWatermark,
     budgets: Option<AppendBudgets>,
+    stored_user_end: Option<u64>,
 ) -> Result<(FormalTurnAppend, FileStamp), FormalTurnAppendLimitError> {
-    use std::io::{Read, Seek, SeekFrom};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufReader, Read, Seek, SeekFrom};
 
     file.seek(SeekFrom::Start(0))
         .map_err(|_| FormalAppendError::GenerationChanged)?;
@@ -1423,28 +1586,223 @@ fn read_formal_turn_append_handle_impl(
     if stamp.identity != baseline.file_identity || stamp.created != baseline.file_created {
         return Err(FormalAppendError::GenerationChanged.into());
     }
-    if stamp.len < baseline.file_len || stamp.len > 128 * 1024 * 1024 {
+    if stamp.len < baseline.file_len || stamp.len > MAX_ROLLOUT_FILE_BYTES {
         return Err(FormalAppendError::GenerationChanged.into());
     }
-    let mut bytes = Vec::new();
-    (&mut *file)
-        .take(stamp.len)
-        .read_to_end(&mut bytes)
+
+    let mut reader = BufReader::with_capacity(64 * 1024, (&mut *file).take(stamp.len));
+    let mut pass1_full_hasher = Sha256::new();
+    let mut prefix_hasher = Sha256::new();
+    let mut running_hasher = Sha256::new();
+    let mut stored_user_digest: Option<String> = None;
+    let mut user_candidate = UniqueUserCandidateState::None;
+    let mut events = Vec::new();
+    let mut end = 0u64;
+    let mut total_read = 0u64;
+    let mut count = 0u64;
+    let mut session_meta_id: Option<String> = None;
+    let mut checked_baseline = false;
+    let mut incomplete_tail = false;
+    let mut prefix_mismatch = false;
+    let mut line_buf = Vec::new();
+
+    loop {
+        let (max_buf_bytes, reject_on_overflow) = match budgets {
+            Some(budgets) if checked_baseline => (Some(budgets.max_record_bytes), true),
+            Some(budgets) if count >= 1 => (Some(budgets.max_record_bytes), false),
+            Some(_) => (Some(MAX_CAPTURE_RECORD_BYTES), true),
+            None if count >= 1 && !checked_baseline => (Some(MAX_CAPTURE_RECORD_BYTES), false),
+            None => (Some(MAX_CAPTURE_RECORD_BYTES), true),
+        };
+        let line = read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            max_buf_bytes,
+            reject_on_overflow,
+            |chunk| {
+                pass1_full_hasher.update(chunk);
+                running_hasher.update(chunk);
+                if !checked_baseline {
+                    prefix_hasher.update(chunk);
+                }
+            },
+        )
         .map_err(|_| FormalAppendError::GenerationChanged)?;
-    if bytes.len() as u64 != stamp.len {
-        return Err(FormalAppendError::GenerationChanged.into());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| FormalAppendError::GenerationChanged)?;
-    let mut buffer = [0u8; 32 * 1024];
-    for chunk in bytes.chunks(buffer.len()) {
-        file.read_exact(&mut buffer[..chunk.len()])
-            .map_err(|_| FormalAppendError::GenerationChanged)?;
-        if buffer[..chunk.len()] != *chunk {
-            return Err(FormalAppendError::GenerationChanged.into());
+        if line.len == 0 {
+            break;
+        }
+        if reject_on_overflow && line.overflowed {
+            // 追加段单行（含超长末尾半行）或超长首行越限：立即拒绝，不再分配或继续读取。
+            return Err(FormalTurnAppendLimitError::LimitExceeded);
+        }
+        total_read += line.len;
+        if !line.has_newline {
+            // 末尾半行：正在写入，不计入完整记录边界也不更新锚点摘要；
+            // 若半行落在冻结前缀内，说明冻结水位本身不是完整记录边界 → 延后至复读后报 PrefixMismatch。
+            if end >= baseline.file_len {
+                incomplete_tail = true;
+            } else {
+                prefix_mismatch = true;
+            }
+            break;
+        }
+        end += line.len;
+        let record_digest_if_needed = || sha256_hex(running_hasher.clone().finalize().into());
+        if checked_baseline && stored_user_end == Some(end) && end > 0 {
+            stored_user_digest = Some(record_digest_if_needed());
+        }
+        if !line.all_ws {
+            count += 1;
+            if budgets.is_some_and(|budgets| count > budgets.max_records) {
+                return Err(FormalTurnAppendLimitError::LimitExceeded);
+            }
+            if !checked_baseline && line.overflowed {
+                if end == baseline.file_len {
+                    let hash: [u8; 32] = prefix_hasher.clone().finalize().into();
+                    if verify_formal_prefix_digest(
+                        hash,
+                        count,
+                        session_meta_id.as_deref(),
+                        baseline,
+                    )
+                    .is_err()
+                    {
+                        prefix_mismatch = true;
+                        break;
+                    }
+                    if stored_user_end == Some(end) && end > 0 {
+                        stored_user_digest = Some(sha256_hex(hash));
+                    }
+                    checked_baseline = true;
+                    continue;
+                }
+                if end > baseline.file_len {
+                    prefix_mismatch = true;
+                    break;
+                }
+                continue;
+            }
+            let value: serde_json::Value = match serde_json::from_slice(&line_buf) {
+                Ok(value) => value,
+                Err(_) => {
+                    if !checked_baseline {
+                        // 冻结前缀无法复核 = 前缀改写，不是「可归类的坏记录」。
+                        prefix_mismatch = true;
+                        break;
+                    }
+                    if event_budget_reached(&events, budgets) {
+                        return Err(FormalTurnAppendLimitError::LimitExceeded);
+                    }
+                    events.push(FormalTurnEvent::MalformedRecord { record_end: end });
+                    continue;
+                }
+            };
+            let kind = value.get("type").and_then(|v| v.as_str());
+            let payload = value.get("payload");
+            if count == 1 {
+                if kind != Some("session_meta") {
+                    prefix_mismatch = true;
+                    break;
+                }
+                session_meta_id = payload
+                    .and_then(|p| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_string);
+                if session_meta_id.is_none() {
+                    prefix_mismatch = true;
+                    break;
+                }
+            } else if kind == Some("session_meta") {
+                // 重复 session_meta：契约 §2.4 前缀代际不复核。
+                prefix_mismatch = true;
+                break;
+            }
+            if !checked_baseline {
+                if end == baseline.file_len {
+                    let hash: [u8; 32] = prefix_hasher.clone().finalize().into();
+                    if verify_formal_prefix_digest(
+                        hash,
+                        count,
+                        session_meta_id.as_deref(),
+                        baseline,
+                    )
+                    .is_err()
+                    {
+                        prefix_mismatch = true;
+                        break;
+                    }
+                    if stored_user_end == Some(end) && end > 0 {
+                        stored_user_digest = Some(sha256_hex(hash));
+                    }
+                    checked_baseline = true;
+                    continue;
+                }
+                if end > baseline.file_len {
+                    // 冻结水位不是记录边界。
+                    prefix_mismatch = true;
+                    break;
+                }
+                continue;
+            }
+            if let Some(event) = classify_formal_turn_event(kind, payload, end) {
+                if event_budget_reached(&events, budgets) {
+                    return Err(FormalTurnAppendLimitError::LimitExceeded);
+                }
+                if matches!(event, FormalTurnEvent::UserMessage { .. }) {
+                    user_candidate = match user_candidate {
+                        UniqueUserCandidateState::None => UniqueUserCandidateState::One {
+                            record_end: end,
+                            digest: record_digest_if_needed(),
+                        },
+                        UniqueUserCandidateState::One { .. }
+                        | UniqueUserCandidateState::Multiple => UniqueUserCandidateState::Multiple,
+                    };
+                }
+                events.push(event);
+            }
+        } else if !checked_baseline && end == baseline.file_len {
+            // 空白行不计数，但可以恰好是冻结水位的结尾。
+            let hash: [u8; 32] = prefix_hasher.clone().finalize().into();
+            if verify_formal_prefix_digest(hash, count, session_meta_id.as_deref(), baseline)
+                .is_err()
+            {
+                prefix_mismatch = true;
+                break;
+            }
+            if stored_user_end == Some(end) && end > 0 {
+                stored_user_digest = Some(sha256_hex(hash));
+            }
+            checked_baseline = true;
         }
     }
-    let parsed = parse_formal_turn_append_limited(&bytes, baseline, budgets)?;
+
+    if prefix_mismatch {
+        // 先流式排空剩余字节，确保读取期并发截断/覆写优先归类为 GenerationChanged。
+        let mut drain_buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut drain_buf)
+                .map_err(|_| FormalAppendError::GenerationChanged)?;
+            if n == 0 {
+                break;
+            }
+            total_read += n as u64;
+            pass1_full_hasher.update(&drain_buf[..n]);
+        }
+    }
+
+    if total_read != stamp.len {
+        return Err(FormalAppendError::GenerationChanged.into());
+    }
+    let pass1_digest: [u8; 32] = pass1_full_hasher.finalize().into();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| FormalAppendError::GenerationChanged)?;
+    let pass2_digest =
+        stream_sha256_exact(file, stamp.len).map_err(|_| FormalAppendError::GenerationChanged)?;
+    if pass2_digest != pass1_digest {
+        return Err(FormalAppendError::GenerationChanged.into());
+    }
     let latest = file_stamp(file).map_err(|_| FormalAppendError::GenerationChanged)?;
     if latest.identity != stamp.identity
         || latest.created != stamp.created
@@ -1452,21 +1810,41 @@ fn read_formal_turn_append_handle_impl(
     {
         return Err(FormalAppendError::GenerationChanged.into());
     }
+    if prefix_mismatch || !checked_baseline {
+        return Err(FormalAppendError::PrefixMismatch.into());
+    }
+    let unique_user_candidate = match user_candidate {
+        UniqueUserCandidateState::One { record_end, digest } => Some((record_end, digest)),
+        UniqueUserCandidateState::None | UniqueUserCandidateState::Multiple => None,
+    };
     Ok((
         FormalTurnAppend {
-            events: parsed.events,
-            bytes,
-            incomplete_tail: parsed.incomplete_tail,
+            events,
+            sample_len: stamp.len,
+            last_complete_end: end,
+            incomplete_tail,
+            stored_user_digest,
+            unique_user_candidate,
         },
         stamp,
     ))
 }
 
-/// 逐行解析的中间产物：已归类事件 + 尾部半行标记。
+/// 冻结前缀复核：记录数 + 前缀 SHA-256 + 首行 `session_meta.id`。
 #[cfg(any(windows, target_os = "macos", test))]
-struct ParsedFormalTurnAppend {
-    events: Vec<FormalTurnEvent>,
-    incomplete_tail: bool,
+fn verify_formal_prefix_digest(
+    hash: [u8; 32],
+    record_count: u64,
+    session_meta_id: Option<&str>,
+    baseline: &FormalWatermark,
+) -> Result<(), FormalAppendError> {
+    if record_count != baseline.record_count
+        || hash != baseline.prefix_sha256
+        || session_meta_id != Some(baseline.session_meta_id.as_str())
+    {
+        return Err(FormalAppendError::PrefixMismatch);
+    }
+    Ok(())
 }
 
 /// 追加段单行原始字节上限（R6 §7：2 MiB）。
@@ -1476,152 +1854,10 @@ const MAX_APPEND_RECORD_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(any(windows, target_os = "macos", test))]
 const MAX_APPEND_RECORD_COUNT: u64 = 1_000_000;
 
-/// 逐行解析完整记录（可选 NQ 预算）：冻结前缀逐项复核，追加段逐条归类。
-///
-/// 尾部半行不返回错误（锚复核需要同一次读取的字节），以 `incomplete_tail` 标记
-/// 停止解析；半行落在冻结前缀内仍按前缀不可信拒绝。`budgets` 为 `None` 时保持
-/// 既有 UIA/delivery 语义（无 NQ 单行/记录/事件上限）；NQ 入口启用全部预算，
-/// 均在计数/分配前判定，越限整次拒绝。
-#[cfg(any(windows, target_os = "macos", test))]
-fn parse_formal_turn_append_limited(
-    bytes: &[u8],
-    baseline: &FormalWatermark,
-    budgets: Option<AppendBudgets>,
-) -> Result<ParsedFormalTurnAppend, FormalTurnAppendLimitError> {
-    let mut events = Vec::new();
-    let mut end = 0usize;
-    let mut count = 0u64;
-    let mut session_meta_id: Option<String> = None;
-    let mut checked_baseline = false;
-    let mut incomplete_tail = false;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if line.last() != Some(&b'\n') {
-            // 末尾半行：正在写入。锚复核由调用方用同一次读取的字节完成；
-            // 若半行落在冻结前缀内，说明冻结水位本身不是完整记录边界 → 前缀不可信。
-            if end as u64 >= baseline.file_len {
-                incomplete_tail = true;
-                break;
-            }
-            return Err(FormalAppendError::PrefixMismatch.into());
-        }
-        if let Some(budgets) = budgets {
-            if checked_baseline && line.len() > budgets.max_record_bytes {
-                // 单行越限：仅对追加段拒绝整次（冻结前缀已由 SHA-256 校验，可能含历史大图/长输出）。
-                return Err(FormalTurnAppendLimitError::LimitExceeded);
-            }
-        }
-        end += line.len();
-        let blank = line.iter().all(u8::is_ascii_whitespace);
-        if !blank {
-            count += 1;
-            if budgets.is_some_and(|budgets| count > budgets.max_records) {
-                return Err(FormalTurnAppendLimitError::LimitExceeded);
-            }
-            if !checked_baseline
-                && count > 1
-                && budgets.is_some_and(|budgets| line.len() > budgets.max_record_bytes)
-            {
-                if end as u64 == baseline.file_len {
-                    verify_formal_prefix(bytes, end, count, session_meta_id.as_deref(), baseline)?;
-                    checked_baseline = true;
-                    continue;
-                }
-                if end as u64 > baseline.file_len {
-                    return Err(FormalAppendError::PrefixMismatch.into());
-                }
-                continue;
-            }
-            let value: serde_json::Value = match serde_json::from_slice(line) {
-                Ok(value) => value,
-                Err(_) => {
-                    if !checked_baseline {
-                        // 冻结前缀无法复核 = 前缀改写，不是「可归类的坏记录」。
-                        return Err(FormalAppendError::PrefixMismatch.into());
-                    }
-                    if event_budget_reached(&events, budgets) {
-                        return Err(FormalTurnAppendLimitError::LimitExceeded);
-                    }
-                    events.push(FormalTurnEvent::MalformedRecord {
-                        record_end: end as u64,
-                    });
-                    continue;
-                }
-            };
-            let kind = value.get("type").and_then(|v| v.as_str());
-            let payload = value.get("payload");
-            if count == 1 {
-                if kind != Some("session_meta") {
-                    return Err(FormalAppendError::PrefixMismatch.into());
-                }
-                session_meta_id = payload
-                    .and_then(|p| p.get("id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|id| !id.trim().is_empty())
-                    .map(str::to_string);
-                if session_meta_id.is_none() {
-                    return Err(FormalAppendError::PrefixMismatch.into());
-                }
-            } else if kind == Some("session_meta") {
-                // 重复 session_meta：契约 §2.4 前缀代际不复核。
-                return Err(FormalAppendError::PrefixMismatch.into());
-            }
-            if !checked_baseline {
-                if end as u64 == baseline.file_len {
-                    verify_formal_prefix(bytes, end, count, session_meta_id.as_deref(), baseline)?;
-                    checked_baseline = true;
-                    continue;
-                }
-                if end as u64 > baseline.file_len {
-                    // 冻结水位不是记录边界。
-                    return Err(FormalAppendError::PrefixMismatch.into());
-                }
-                continue;
-            }
-            if let Some(event) = classify_formal_turn_event(kind, payload, end as u64) {
-                if event_budget_reached(&events, budgets) {
-                    return Err(FormalTurnAppendLimitError::LimitExceeded);
-                }
-                events.push(event);
-            }
-        } else if !checked_baseline && end as u64 == baseline.file_len {
-            // 空白行不计数，但可以恰好是冻结水位的结尾。
-            verify_formal_prefix(bytes, end, count, session_meta_id.as_deref(), baseline)?;
-            checked_baseline = true;
-        }
-    }
-    if !checked_baseline {
-        return Err(FormalAppendError::PrefixMismatch.into());
-    }
-    Ok(ParsedFormalTurnAppend {
-        events,
-        incomplete_tail,
-    })
-}
-
 /// 事件预算判定：只有启用 NQ 预算时才在 push 前拒绝第 `max_events + 1` 个事件。
 #[cfg(any(windows, target_os = "macos", test))]
 fn event_budget_reached(events: &[FormalTurnEvent], budgets: Option<AppendBudgets>) -> bool {
     budgets.is_some_and(|budgets| events.len() >= budgets.max_events)
-}
-
-/// 冻结前缀复核：记录数 + 前缀 SHA-256 + 首行 `session_meta.id`。
-#[cfg(any(windows, target_os = "macos", test))]
-fn verify_formal_prefix(
-    bytes: &[u8],
-    prefix_end: usize,
-    record_count: u64,
-    session_meta_id: Option<&str>,
-    baseline: &FormalWatermark,
-) -> Result<(), FormalAppendError> {
-    use sha2::{Digest, Sha256};
-    let hash: [u8; 32] = Sha256::digest(&bytes[..prefix_end]).into();
-    if record_count != baseline.record_count
-        || hash != baseline.prefix_sha256
-        || session_meta_id != Some(baseline.session_meta_id.as_str())
-    {
-        return Err(FormalAppendError::PrefixMismatch);
-    }
-    Ok(())
 }
 
 /// 追加段单条记录归类（契约 §2.4「追加段事件归类」）。
@@ -2418,8 +2654,598 @@ mod tests {
         );
         std::fs::write(&path, &appended).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
-        let result = read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64)
-            .expect("冻结前缀中的历史超长行不应阻塞追加段对账");
+        let result =
+            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64, None)
+                .expect("冻结前缀中的历史超长行不应阻塞追加段对账");
         assert_eq!(result.events.len(), 4);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn streaming_capture_rollout_handle_matches_full_sha256() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let content = format!(
+            "{}\n{}\n{}\n{}\n",
+            meta("t-stream-1"),
+            user("hello streaming"),
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}"#,
+            user("second turn")
+        );
+        std::fs::write(&path, &content).unwrap();
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        let captured =
+            capture_rollout_handle(&mut file, &stamp, None, StampPolicy::FormalContentOnly)
+                .expect("streaming capture should succeed");
+
+        let expected_hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+        assert!(captured.complete);
+        assert_eq!(captured.watermark.file_len, content.len() as u64);
+        assert_eq!(captured.watermark.record_count, 4);
+        assert_eq!(captured.watermark.session_meta_id, "t-stream-1");
+        assert_eq!(captured.watermark.prefix_sha256, expected_hash);
+        assert_eq!(captured.exact_users.len(), 2);
+        assert_eq!(
+            captured.exact_users[0].digest,
+            Some(exact_text_hash("hello streaming"))
+        );
+        assert_eq!(
+            captured.exact_users[1].digest,
+            Some(exact_text_hash("second turn"))
+        );
+
+        // 追加半行时，complete 应为 false，但 watermark.prefix_sha256 仍覆盖完整前缀 [0, file_len)。
+        let with_tail = format!("{content}{{\"type\":\"event_msg\"");
+        std::fs::write(&path, &with_tail).unwrap();
+        let mut file_tail = std::fs::File::open(&path).unwrap();
+        let stamp_tail = file_stamp(&file_tail).unwrap();
+        let captured_tail = capture_rollout_handle(
+            &mut file_tail,
+            &stamp_tail,
+            Some(&captured.watermark),
+            StampPolicy::FormalContentOnly,
+        )
+        .expect("streaming capture with trailing partial line should succeed");
+        assert!(!captured_tail.complete);
+        assert_eq!(captured_tail.watermark.file_len, content.len() as u64);
+        assert_eq!(captured_tail.watermark.prefix_sha256, expected_hash);
+        assert!(captured_tail.exact_users.is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn streaming_formal_turn_append_matches_full_sha256_and_rejects_tamper() {
+        use sha2::{Digest, Sha256};
+
+        let hex_digest = |slice: &[u8]| -> String {
+            Sha256::digest(slice)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("append.jsonl");
+        let prefix = format!("{}\n{}\n", meta("t-append-1"), user("baseline user"));
+        std::fs::write(&path, &prefix).unwrap();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot =
+            read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-append-1").unwrap();
+
+        let ev1 = format!(
+            "{}\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}"#
+        );
+        let ev2 = format!("{}\n", user("follow-up"));
+        let ev3 = format!(
+            "{}\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}}"#
+        );
+        let full = format!("{prefix}{ev1}{ev2}{ev3}");
+        std::fs::write(&path, &full).unwrap();
+
+        let end1 = (prefix.len() + ev1.len()) as u64;
+        let end2 = (prefix.len() + ev1.len() + ev2.len()) as u64;
+
+        // 1. stored_user_end = 基线边界
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append_base = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(prefix.len() as u64),
+        )
+        .expect("streaming append should succeed");
+        assert!(!append_base.tail_incomplete());
+        assert_eq!(append_base.sample_len(), full.len() as u64);
+        assert_eq!(append_base.last_complete_end(), full.len() as u64);
+        assert_eq!(append_base.events.len(), 3);
+        assert_eq!(
+            append_base.stored_user_digest(),
+            Some(hex_digest(prefix.as_bytes()))
+        );
+        assert_eq!(
+            append_base.unique_user_candidate(),
+            Some((end2, hex_digest(&full.as_bytes()[..end2 as usize]).as_str()))
+        );
+
+        // 2. stored_user_end = ev1 边界
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append_ev1 = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(end1),
+        )
+        .unwrap();
+        assert_eq!(
+            append_ev1.stored_user_digest(),
+            Some(hex_digest(&full.as_bytes()[..end1 as usize]))
+        );
+
+        // 3. 越界 / 低于基线 / 非换行边界 / 0 均应返回 None
+        for bad_end in [0, prefix.len() as u64 - 1, end1 - 1, full.len() as u64 + 1] {
+            let mut file = std::fs::File::open(&path).unwrap();
+            let append_bad = read_formal_turn_append_from_file_limited(
+                &mut file,
+                &snapshot.watermark,
+                64,
+                Some(bad_end),
+            )
+            .unwrap();
+            assert_eq!(
+                append_bad.stored_user_digest(),
+                None,
+                "bad stored_user_end={bad_end} must yield None"
+            );
+        }
+
+        // 4. 带尾部半行：stored_user_end 指向完整结尾有摘要，指向半行结尾为 None
+        let tail = r#"{"type":"event_msg","payload":{"type":"task_co"#;
+        let full_with_tail = format!("{full}{tail}");
+        std::fs::write(&path, &full_with_tail).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append_tail = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(full.len() as u64),
+        )
+        .expect("streaming append with tail should succeed");
+        assert!(append_tail.tail_incomplete());
+        assert_eq!(append_tail.sample_len(), full_with_tail.len() as u64);
+        assert_eq!(append_tail.last_complete_end(), full.len() as u64);
+        assert_eq!(append_tail.events.len(), 3);
+        assert_eq!(
+            append_tail.stored_user_digest(),
+            Some(hex_digest(full.as_bytes()))
+        );
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append_partial_anchor = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(full_with_tail.len() as u64),
+        )
+        .unwrap();
+        assert_eq!(append_partial_anchor.stored_user_digest(), None);
+
+        // 5. 出现第二条 UserMessage 时撤销 unique_user_candidate
+        let two_users = format!("{full}{}\n", user("second follow-up"));
+        std::fs::write(&path, &two_users).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append_two = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(end2),
+        )
+        .unwrap();
+        assert_eq!(append_two.unique_user_candidate(), None);
+        assert_eq!(
+            append_two.stored_user_digest(),
+            Some(hex_digest(&two_users.as_bytes()[..end2 as usize]))
+        );
+
+        // 6. 篡改冻结前缀应拒绝为 PrefixMismatch
+        let tampered_prefix = format!("{}\n{}\n", meta("t-append-1"), user("TAMPERED user"));
+        let tampered = format!("{tampered_prefix}{ev1}");
+        std::fs::write(&path, &tampered).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let err =
+            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64, None)
+                .expect_err("tampered prefix must be rejected");
+        assert_eq!(
+            err,
+            FormalTurnAppendLimitError::Append(FormalAppendError::PrefixMismatch)
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn rollout_limit_constants_are_1gib_and_validate_200mib_watermark() {
+        use crate::remote::codex_native_queue_reader::protocol;
+
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(MAX_ROLLOUT_FILE_BYTES, ONE_GIB);
+        assert_eq!(protocol::MAX_ROLLOUT_SAMPLE_BYTES, ONE_GIB);
+        assert_eq!(MAX_ROLLOUT_FILE_BYTES, protocol::MAX_ROLLOUT_SAMPLE_BYTES);
+
+        let thread_id = "01234567-89ab-cdef-0123-456789abcdef";
+        let wm = protocol::Watermark {
+            file_id: protocol::FileId {
+                volume: 1,
+                index: 2,
+            },
+            file_created: 1,
+            session_meta_id: thread_id.to_string(),
+            file_len: 200 * 1024 * 1024,
+            record_count: 100,
+            prefix_sha256: "a".repeat(64),
+        };
+        assert!(wm.validate(thread_id));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn append_budget_rejects_oversized_complete_line_and_partial_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.jsonl");
+        let prefix = format!("{}\n{}\n", meta("t-budget"), user("baseline"));
+        std::fs::write(&path, &prefix).unwrap();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot =
+            read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-budget").unwrap();
+
+        // 1. 追加段超长完整行（> MAX_APPEND_RECORD_BYTES）→ LimitExceeded
+        let big_text = "x".repeat(MAX_APPEND_RECORD_BYTES + 1024);
+        let with_big_line = format!("{prefix}{}\n", user(&big_text));
+        std::fs::write(&path, &with_big_line).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let err =
+            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64, None)
+                .expect_err("oversized complete append line must fail with LimitExceeded");
+        assert_eq!(err, FormalTurnAppendLimitError::LimitExceeded);
+
+        // 2. 追加段超长末尾半行（无换行符，> MAX_APPEND_RECORD_BYTES）→ LimitExceeded
+        let big_partial =
+            format!("{prefix}{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{big_text}");
+        std::fs::write(&path, &big_partial).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let err =
+            read_formal_turn_append_from_file_limited(&mut file, &snapshot.watermark, 64, None)
+                .expect_err("oversized partial append tail must fail with LimitExceeded");
+        assert_eq!(err, FormalTurnAppendLimitError::LimitExceeded);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn group1_long_unrelated_suffix_keeps_constant_retained_size_and_exact_digests() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_suffix.jsonl");
+        let prefix = format!("{}\n{}\n", meta("t-g1"), user("baseline"));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(prefix.as_bytes()).unwrap();
+        f.flush().unwrap();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot =
+            read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-g1").unwrap();
+
+        let mut ref_hasher = Sha256::new();
+        ref_hasher.update(prefix.as_bytes());
+        let mut cursor = prefix.len() as u64;
+
+        // 先写 1 条无关小行，随后 1 条唯一 UserMessage，再写 20_000 条无关推理/工具小行（~4 MiB 后缀）。
+        let filler = format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"reasoning_delta\",\"text\":\"{}\"}}}}\n",
+            "r".repeat(160)
+        );
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let target_user = format!("{}\n", user("single target message"));
+        f.write_all(target_user.as_bytes()).unwrap();
+        ref_hasher.update(target_user.as_bytes());
+        cursor += target_user.len() as u64;
+        let candidate_end = cursor;
+        let candidate_digest = sha256_hex(ref_hasher.clone().finalize().into());
+
+        for _ in 0..20_000 {
+            f.write_all(filler.as_bytes()).unwrap();
+            ref_hasher.update(filler.as_bytes());
+            cursor += filler.len() as u64;
+        }
+        f.flush().unwrap();
+        let _ = cursor;
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(prefix.len() as u64),
+        )
+        .expect("long unrelated suffix must succeed");
+
+        assert_eq!(append.events.len(), 1);
+        assert_eq!(
+            append.stored_user_digest(),
+            Some(sha256_hex(Sha256::digest(prefix.as_bytes()).into()))
+        );
+        assert_eq!(
+            append.unique_user_candidate(),
+            Some((candidate_end, candidate_digest.as_str()))
+        );
+        // 常量保留字节：结构体本体 + 1 个事件 + 2 个 64-byte hex 摘要，远小于后缀字节数。
+        let retained_estimate = std::mem::size_of_val(&append)
+            + append.events.capacity() * std::mem::size_of::<FormalTurnEvent>()
+            + append
+                .stored_user_digest
+                .as_ref()
+                .map_or(0, String::capacity)
+            + append
+                .unique_user_candidate
+                .as_ref()
+                .map_or(0, |(_, d)| d.capacity());
+        assert!(
+            retained_estimate < 4096,
+            "retained bytes must be O(1), got {retained_estimate}"
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn group2_capture_rejects_oversized_complete_and_partial_lines_before_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture_limit.jsonl");
+        let small_limit = 512usize;
+
+        // 1. 大完整行（> small_limit）在扩容前拒绝
+        let big_line = format!(
+            "{}\n{}\n",
+            meta("t-g2"),
+            user(&"a".repeat(small_limit + 128))
+        );
+        std::fs::write(&path, &big_line).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        assert!(capture_rollout_handle_with_limit(
+            &mut file,
+            &stamp,
+            None,
+            StampPolicy::FormalContentOnly,
+            small_limit,
+            true,
+        )
+        .is_err());
+
+        // 2. 大半行（无换行符，> small_limit）在扩容前拒绝
+        let big_partial = format!(
+            "{}\n{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{}",
+            meta("t-g2"),
+            "b".repeat(small_limit + 128)
+        );
+        std::fs::write(&path, &big_partial).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        assert!(capture_rollout_handle_with_limit(
+            &mut file,
+            &stamp,
+            None,
+            StampPolicy::FormalContentOnly,
+            small_limit,
+            true,
+        )
+        .is_err());
+
+        // 3. 验证 read_line_bounded 在 reject_on_overflow=true 时 line_buf 容量不超 limit
+        let payload = "x".repeat(4096);
+        let mut cursor =
+            std::io::BufReader::with_capacity(256, std::io::Cursor::new(payload.as_bytes()));
+        let mut buf = Vec::new();
+        let line = read_line_bounded(&mut cursor, &mut buf, Some(small_limit), true, |_| {})
+            .expect("read_line_bounded should not io error");
+        assert!(line.overflowed);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= small_limit,
+            "buf grew past limit before rejection: cap={} limit={small_limit}",
+            buf.capacity()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn group3_over_128mib_multiline_rollout_digests_and_perf() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over_128mib.jsonl");
+        let meta_line = format!("{}\r\n", meta("t-g3"));
+        let filler_line = format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"reasoning_delta\",\"text\":\"{}\"}}}}\r\n",
+            "z".repeat(4000)
+        );
+        let target_bytes: u64 = 132 * 1024 * 1024;
+
+        let mut writer =
+            std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path).unwrap());
+        let mut prefix_hasher = Sha256::new();
+        let mut prefix_len = 0u64;
+        let mut prefix_records = 0u64;
+
+        writer.write_all(meta_line.as_bytes()).unwrap();
+        prefix_hasher.update(meta_line.as_bytes());
+        prefix_len += meta_line.len() as u64;
+        prefix_records += 1;
+
+        while prefix_len < target_bytes {
+            writer.write_all(filler_line.as_bytes()).unwrap();
+            prefix_hasher.update(filler_line.as_bytes());
+            prefix_len += filler_line.len() as u64;
+            prefix_records += 1;
+        }
+        writer.flush().unwrap();
+        let expected_prefix_hash: [u8; 32] = prefix_hasher.clone().finalize().into();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+
+        let t0 = Instant::now();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot = read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-g3")
+            .expect("over-128MiB CRLF rollout capture must succeed");
+        let capture_ms = t0.elapsed().as_millis();
+
+        assert_eq!(snapshot.watermark.file_len, prefix_len);
+        assert_eq!(snapshot.watermark.record_count, prefix_records);
+        assert_eq!(snapshot.watermark.prefix_sha256, expected_prefix_hash);
+
+        // 追加 1 条 UserMessage + 尾半行（CRLF）
+        let user1 = format!("{}\r\n", user("unique after 132MiB"));
+        let tail = r#"{"type":"event_msg","payload":{"type":"partial"#;
+        let mut appender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        appender.write_all(user1.as_bytes()).unwrap();
+        prefix_hasher.update(user1.as_bytes());
+        let user1_end = prefix_len + user1.len() as u64;
+        let expected_user1_hex = sha256_hex(prefix_hasher.clone().finalize().into());
+        appender.write_all(tail.as_bytes()).unwrap();
+        appender.flush().unwrap();
+
+        let t1 = Instant::now();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(prefix_len),
+        )
+        .expect("over-128MiB append with unique candidate and partial tail must succeed");
+        let append_ms = t1.elapsed().as_millis();
+
+        assert!(append.tail_incomplete());
+        assert_eq!(append.last_complete_end(), user1_end);
+        assert_eq!(
+            append.stored_user_digest(),
+            Some(sha256_hex(expected_prefix_hash))
+        );
+        assert_eq!(
+            append.unique_user_candidate(),
+            Some((user1_end, expected_user1_hex.as_str()))
+        );
+
+        #[cfg(unix)]
+        let max_rss_kb = {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+            usage.ru_maxrss / 1024
+        };
+        #[cfg(not(unix))]
+        let max_rss_kb = 0i64;
+        println!(
+            "[synthetic-perf] rollout_bytes={prefix_len} capture_ms={capture_ms} append_ms={append_ms} max_rss_kb={max_rss_kb}"
+        );
+
+        // 再追加第 2 条 UserMessage：unique_user_candidate 必须被撤销为 None
+        let mut appender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let finish_tail_and_user2 = format!("_end\"}}}}\r\n{}\r\n", user("second user"));
+        appender
+            .write_all(finish_tail_and_user2.as_bytes())
+            .unwrap();
+        appender.flush().unwrap();
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let append2 = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(user1_end),
+        )
+        .expect("over-128MiB append with two users must succeed");
+        assert!(!append2.tail_incomplete());
+        assert_eq!(append2.unique_user_candidate(), None);
+        assert_eq!(append2.stored_user_digest(), Some(expected_user1_hex));
+
+        // 截断 → GenerationChanged
+        let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        truncated.set_len(prefix_len - 16).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let err = read_formal_turn_append_from_file_limited(
+            &mut file,
+            &snapshot.watermark,
+            64,
+            Some(prefix_len),
+        )
+        .expect_err("truncated rollout must fail");
+        assert_eq!(
+            err,
+            FormalTurnAppendLimitError::Append(FormalAppendError::GenerationChanged)
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn dense_short_user_records_capture_watermark_without_accumulating_exact_users() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense_users.jsonl");
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        writeln!(writer, "{}", meta("t-dense")).unwrap();
+        for i in 0..10_000 {
+            writeln!(writer, "{}", user(&format!("u{i}"))).unwrap();
+        }
+        writer.flush().unwrap();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot = read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-dense")
+            .expect("dense user capture must succeed");
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.watermark.record_count, 10_001);
+        assert!(
+            snapshot.exact_users.is_empty(),
+            "production watermark capture must not accumulate exact_users"
+        );
     }
 }

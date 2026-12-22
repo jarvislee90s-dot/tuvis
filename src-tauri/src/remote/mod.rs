@@ -3518,7 +3518,7 @@ pub(crate) async fn run_server_task_with_revision(
             // 无新监听接替时才停共享的 Codex/旧队列循环；换代场景下共享循环
             // 由新代装配继续拥有，旧装配不得代新代停全局。
             if setup_hub.http_bound_token() == 0 {
-                setup_state.codex_control.stop();
+                setup_state.codex_control.stop_async().await;
                 crate::inject::queue::abort_flush_loop();
                 #[cfg(all(windows, feature = "codex-native-queue-core"))]
                 ordinary_dev_native_send::abort_ordinary_flush_loop();
@@ -4317,7 +4317,7 @@ pub(crate) async fn stop_server_with_async(
     revoke: bool,
     stop_channels: impl FnOnce(),
 ) -> Result<(), String> {
-    let (bridge_stop, stopped) = prepare_stop(state, handle, revoke, stop_channels);
+    let (bridge_stop, stopped, codex_stop) = prepare_stop(state, handle, revoke, stop_channels);
     #[cfg(windows)]
     {
         let token = match &bridge_stop {
@@ -4327,6 +4327,7 @@ pub(crate) async fn stop_server_with_async(
         let control = stopped.control;
         let aborted_task = stopped.task;
         let worker_hub = std::sync::Arc::clone(&state.opencode_native);
+        let codex_stop_slot = std::sync::Arc::new(tokio::sync::Mutex::new(codex_stop));
         HTTP_DRAIN.begin_tracked(
             windows_http_drain::DrainOwner {
                 listener_token: token,
@@ -4351,8 +4352,12 @@ pub(crate) async fn stop_server_with_async(
             Box::new(move || {
                 let stop = bridge_stop.clone();
                 let hub = std::sync::Arc::clone(&worker_hub);
+                let codex_stop_slot = std::sync::Arc::clone(&codex_stop_slot);
                 let listener_token = token;
                 Box::pin(async move {
+                    // 等待 Codex 停机真正通过提交门并撤销写代际后再报告停服完成。
+                    let ticket = codex_stop_slot.lock().await.take();
+                    crate::remote::codex_ipc::CodexControlHub::complete_stop(ticket).await;
                     // 先确认本代 worker 已退出，再受检释放桥；worker 超时不得继续
                     // 报停服完成或允许同端口重绑。
                     if listener_token != 0 {
@@ -4387,18 +4392,23 @@ pub(crate) async fn stop_server_with_async(
         if let Some(task) = stopped.task {
             let _ = task.await;
         }
+        crate::remote::codex_ipc::CodexControlHub::complete_stop(codex_stop).await;
         bridge_stop.run().await
     }
 }
 
 /// 停服的同步前半段（与调用方是否 async 无关）：abort 旧任务、断 SSE、吊销、
-/// 停通道、放电源、暂停各子系统，并返回**仍需等待**的桥释放动作与旧任务句柄。
+/// 停通道、放电源、暂停各子系统，并返回**仍需等待**的桥释放动作、旧任务句柄与 Codex 停机票据。
 fn prepare_stop(
     state: &server::RemoteState,
     handle: Option<ServerHandleSlot>,
     revoke: bool,
     stop_channels: impl FnOnce(),
-) -> (BridgeStop, StoppedServer) {
+) -> (
+    BridgeStop,
+    StoppedServer,
+    Option<crate::remote::codex_ipc::CodexStopTicket>,
+) {
     state.opencode_native.stop_outbox();
     let st_reg = state.sse_registry.clone();
     let st_store = state.store.clone();
@@ -4448,9 +4458,9 @@ fn prepare_stop(
         // M4 T3：电源锁随远程关闭释放（caffeinate kill / 执行状态清除 + 磁盘代设还原）
         power::release,
     );
-    // Codex Desktop IPC：停掉 hub 调度循环（不订阅/不调度未派发项）。已派发任务
-    // （IPC 在途 RPC / detached 兜底回合）不取消——留至落账或 unknown。
-    state.codex_control.stop();
+    // Codex Desktop IPC：同步前半段关闭新准入并停调度循环；异步后半段在
+    // stop_server_with_async 中等待提交门释放后才撤销写代际并报告停服完成。
+    let codex_stop = state.codex_control.begin_stop();
     // 任务 8 / R2：OpenCode 原生交互——停远程 = **可恢复的 pause**，不是永久 shutdown。
     // 取消旧上游、关闭旧 watch、作废旧凭据；动作账本、路由归属、设备都留在共享存储，
     // 重开/热重启后 view/watch 重新发现即可恢复（旧在途投影由 hub 的代际检查拦住）。
@@ -4485,7 +4495,7 @@ fn prepare_stop(
     // H09/H12：控制台网关随远程关闭一并停止——否则其会话与上游凭据会脱离
     // 设备授权生命周期继续存活（撤权/关远程后仍可访问）。
     crate::remote::console_lifecycle::revoke_console_access();
-    (bridge_stop, stopped)
+    (bridge_stop, stopped, codex_stop)
 }
 
 /// 停服仍需等待的桥释放动作（同步前半段已经做完）。

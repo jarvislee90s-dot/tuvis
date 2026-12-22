@@ -1526,6 +1526,19 @@ impl CodexControlRouter {
     ///（防误清同 Thread 上新一轮派发的限制）。返回是否清除。
     /// Task1：**人工 force-clear 保持现有按 action 精确语义**（用户显式解除本身就是
     /// 对该动作的裁决）；自动核对路径不走本函数，走 observe/owned 配对。
+    #[cfg(all(test, feature = "codex-native-queue-core"))]
+    pub(crate) fn seed_active_turn_for_test(&self, key: &ThreadKey, action_id: &str) {
+        let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.insert(
+            key.clone(),
+            ActiveTurn {
+                action_id: action_id.to_string(),
+                turn_id: None,
+                owner: TurnOwner::fresh(),
+            },
+        );
+    }
+
     pub fn force_clear_turn_limit(&self, key: &ThreadKey, action_id: &str) -> bool {
         let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
         if turns.get(key).is_some_and(|t| t.action_id == action_id) {

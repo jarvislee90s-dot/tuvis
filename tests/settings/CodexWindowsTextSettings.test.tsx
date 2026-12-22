@@ -170,8 +170,8 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     render(<RemoteSection />);
     await openCodexCard();
 
+    expect(await screen.findByTestId("codex-windows-native-thread-switch")).toBeChecked();
     expect(screen.getByTestId("codex-windows-text-settings")).toBeTruthy();
-    expect(nativeSwitch()).toBeChecked();
     expect(ipcSwitch()).not.toBeChecked();
 
     cleanup();
@@ -180,7 +180,7 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     installInvoke({ windowsText: preferencesOf(false, true) });
     render(<RemoteSection />);
     await openCodexCard();
-    expect(nativeSwitch()).not.toBeChecked();
+    expect(await screen.findByTestId("codex-windows-native-thread-switch")).not.toBeChecked();
     expect(ipcSwitch()).toBeChecked();
   });
 
@@ -199,6 +199,7 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     render(<RemoteSection />);
     await openCodexCard();
 
+    expect(await screen.findByTestId("codex-windows-native-thread-switch")).toBeDisabled();
     expect(screen.getByTestId("codex-windows-text-settings")).toBeTruthy();
     expect(screen.getByTestId("codex-windows-text-settings-unavailable").textContent).toBe(
       i18n.t("mobile.codex.windowsText.settingsUnavailable")
@@ -207,7 +208,6 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     expect(screen.getByTestId("codex-windows-text-settings-unavailable").textContent).not.toContain(
       i18n.t("settings.remote.codexWindowsTextSettingFailed")
     );
-    expect(nativeSwitch()).toBeDisabled();
     expect(ipcSwitch()).toBeDisabled();
   });
 
@@ -215,7 +215,7 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     const api = installInvoke();
     render(<RemoteSection />);
     await openCodexCard();
-    expect(nativeSwitch()).toBeChecked();
+    expect(await screen.findByTestId("codex-windows-native-thread-switch")).toBeChecked();
 
     fireEvent.click(nativeSwitch());
     await waitFor(() =>
@@ -246,8 +246,8 @@ describe("RemoteSection · Windows Codex 文本偏好（M2 设置面）", () => 
     const api = installInvoke({ preferenceError: "database is locked" });
     render(<RemoteSection />);
     await openCodexCard();
+    expect(await screen.findByTestId("codex-windows-native-thread-switch")).toBeChecked();
     const before = api.statusCalls();
-    expect(nativeSwitch()).toBeChecked();
 
     fireEvent.click(nativeSwitch());
 

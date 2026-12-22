@@ -2013,6 +2013,7 @@ impl<'a> Session<'a> {
             &mut rollout.pin.handle,
             &baseline,
             protocol::MAX_APPEND_EVENTS,
+            stored_user_end,
         )
         .map_err(|error| match error {
             FormalTurnAppendLimitError::Append(FormalAppendError::GenerationChanged) => {
@@ -2034,31 +2035,23 @@ impl<'a> Session<'a> {
         for event in &append.events {
             events.push(append_event_dto(event)?);
         }
-        // `stored_user_end == null` 才返回 null；否则原位置 + 本次样本前缀摘要。
+        // `stored_user_end == null` 才返回 null；否则原位置 + 本次流式读取在完整记录边界捕获的摘要。
         let stored_user_anchor = match stored_user_end {
             None => protocol::Nullable(None),
             Some(end) => protocol::Nullable(Some(protocol::UserAnchor {
                 record_end: end,
-                digest: protocol::Nullable(append.prefix_digest_through(end)),
+                digest: protocol::Nullable(append.stored_user_digest()),
             })),
         };
-        // 整段恰有一条 `UserMessage` 时才存在唯一候选；摘要取本次样本原字节前缀。
-        let user_ends: Vec<u64> = append
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                FormalTurnEvent::UserMessage { record_end, .. } => Some(*record_end),
-                _ => None,
-            })
-            .collect();
-        let unique_user_candidate = match user_ends.as_slice() {
-            [end] => protocol::Nullable(Some(protocol::UserAnchor {
-                record_end: *end,
-                digest: protocol::Nullable(append.prefix_digest_through(*end)),
+        // 整段恰有一条 `UserMessage` 时才存在唯一候选；摘要在流式读取该记录边界时捕获。
+        let unique_user_candidate = match append.unique_user_candidate() {
+            Some((end, digest)) => protocol::Nullable(Some(protocol::UserAnchor {
+                record_end: end,
+                digest: protocol::Nullable(Some(digest.to_string())),
             })),
-            _ => protocol::Nullable(None),
+            None => protocol::Nullable(None),
         };
-        drop(append); // 样本 bytes 在本函数返回前销毁
+        drop(append);
         Ok(protocol::ReaderSuccess::ReadAppendEvidenceA(
             protocol::AppendEvidence {
                 events,
