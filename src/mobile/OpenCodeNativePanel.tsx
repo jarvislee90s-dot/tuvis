@@ -1531,40 +1531,64 @@ export default function OpenCodeNativePanel({
       return;
     }
     let alive = true;
-    void fetchOpenCodeAgents(sessionId, undefined, readBinding, windowIdentity)
-      .then((next) => {
-        if (!alive || seq !== agentFetchSeqRef.current) return;
-        const pending = pendingAgentSwitchReadRef.current;
-        const settledRead =
-          pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current;
-        if (settledRead && next.current !== null) pendingAgentSwitchReadRef.current = null;
-        setAgentView(next);
-        setAgentReadStale(next.current === null);
-        const nextCurrent =
-          next.current ?? (settledRead ? pending.target : next.options[0]?.id) ?? "";
-        const previousCurrent = agentCurrentRef.current;
-        agentCurrentRef.current = next.current;
-        // 保留仍有效的未提交候选；新列表不含该候选时不得继续提交旧值。
-        setAgentChoice((prev) =>
-          settledRead ||
-          prev === "" ||
-          prev === previousCurrent ||
-          !next.options.some((option) => option.id === prev)
-            ? nextCurrent
-            : prev
-        );
-      })
-      .catch(() => {
-        if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
-        const pending = pendingAgentSwitchReadRef.current;
-        if (pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current) {
-          setAgentReadStale(true);
-        } else {
-          setAgentView(null);
-        }
-      });
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelaysMs = [300, 600, 1200];
+    const runFetch = (attempt: number) => {
+      void fetchOpenCodeAgents(sessionId, undefined, readBinding, windowIdentity)
+        .then((next) => {
+          if (!alive || seq !== agentFetchSeqRef.current) return;
+          const pending = pendingAgentSwitchReadRef.current;
+          const settledRead =
+            pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current;
+          if (settledRead && next.current !== null) pendingAgentSwitchReadRef.current = null;
+          setAgentView(next);
+          setAgentReadStale(next.current === null);
+          const nextCurrent =
+            next.current ?? (settledRead ? pending.target : next.options[0]?.id) ?? "";
+          const previousCurrent = agentCurrentRef.current;
+          agentCurrentRef.current = next.current;
+          // 保留仍有效的未提交候选；新列表不含该候选时不得继续提交旧值。
+          setAgentChoice((prev) =>
+            settledRead ||
+            prev === "" ||
+            prev === previousCurrent ||
+            !next.options.some((option) => option.id === prev)
+              ? nextCurrent
+              : prev
+          );
+        })
+        .catch((err: unknown) => {
+          if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
+          const status =
+            typeof err === "object" && err !== null && "status" in err
+              ? (err as { status?: unknown }).status
+              : undefined;
+          const code =
+            typeof err === "object" && err !== null && "code" in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          const transient = status === 503 || code === "OC_READ_BUSY";
+          if (transient && attempt < retryDelaysMs.length) {
+            // 瞬时 503 / OC_READ_BUSY：有限次退避重试，且期间保留已加载的 mode/model 视图，
+            // 避免空闲会话因一次瞬时锁忙丢失模式切换与模型名直到手动刷新。
+            retryTimer = setTimeout(() => {
+              if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
+              runFetch(attempt + 1);
+            }, retryDelaysMs[attempt]);
+            return;
+          }
+          const pending = pendingAgentSwitchReadRef.current;
+          if (pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current) {
+            setAgentReadStale(true);
+          } else if (!transient) {
+            setAgentView(null);
+          }
+        });
+    };
+    runFetch(0);
     return () => {
       alive = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, [owned, readOnlyNative, sessionId, view, readBinding, agentViewApplicable, windowIdentity]);
   useEffect(() => {

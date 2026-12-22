@@ -9413,4 +9413,53 @@ describe("G6 / S2 问答卡与独立权限审批卡分离验证", () => {
       decision: "once",
     });
   });
+
+  it("agents 首次返回 503 OC_READ_BUSY 时自动重试并恢复显示模式与模型", async () => {
+    routes.view = writableView();
+    routes.agents = {
+      current: "orchestrator",
+      options: [
+        { id: "orchestrator", name: "orchestrator" },
+        { id: "build", name: "build" },
+        { id: "plan", name: "plan" },
+      ],
+      model: { providerID: "opencode-go", id: "subq-savant-1.4-free" },
+    };
+    let agentAttempts = 0;
+    vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/opencode/agents")) {
+          agentAttempts += 1;
+          if (agentAttempts === 1) {
+            return new Response(JSON.stringify({ error: "OC_READ_BUSY" }), { status: 503 });
+          }
+          return new Response(JSON.stringify(routes.agents), { status: 200 });
+        }
+        if (url.includes("/opencode/view")) {
+          return new Response(JSON.stringify(routes.view), { status: 200 });
+        }
+        if (url.includes("/opencode/outbox")) {
+          return new Response(JSON.stringify(routes.outbox), { status: 200 });
+        }
+        if (url.includes("/opencode/actions")) {
+          return new Response(JSON.stringify(routes.actions), { status: 200 });
+        }
+        if (url.includes("session-send-info")) {
+          return new Response(JSON.stringify(routes.info), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    expect(await screen.findByTestId("native-mode-current", {}, { timeout: 3000 })).toHaveTextContent(
+      "orchestrator"
+    );
+    expect(agentAttempts).toBeGreaterThanOrEqual(2);
+    expect(screen.getByTestId("native-session-options-trigger")).toHaveTextContent(
+      "opencode-go · subq-savant-1.4-free"
+    );
+  });
 });
