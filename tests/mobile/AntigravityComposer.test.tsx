@@ -931,7 +931,10 @@ it.each(["mode", "plan"])(
     );
     expect(screen.getByRole(role)).toBe(field);
     expect(field).toHaveFocus();
-    fireEvent.click(screen.getByText(kind === "mode" ? "切换模式" : "退回意见"));
+    const actionName = kind === "mode" ? "切换模式" : "退回意见";
+    // 请求已发起并不代表新票已到；续票期间旧表单留在屏上，但动作按钮禁用。
+    await waitFor(() => expect(screen.getByRole("button", { name: actionName })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: actionName }));
     await screen.findByText("核对结果");
     Object.assign(controls, {
       pending: undefined,
