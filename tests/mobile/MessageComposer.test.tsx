@@ -3729,7 +3729,7 @@ describe("移动端附件上传（2026-09-20）", () => {
       />
     );
     await screen.findByTestId("composer-input");
-    expect(screen.getByTestId("attach-add")).toBeEnabled();
+    expect(await screen.findByTestId("attach-add")).toBeEnabled();
     expect(screen.getByTestId("composer-send")).toBeDisabled();
 
     fireEvent.change(screen.getByTestId("attach-file-input"), {
