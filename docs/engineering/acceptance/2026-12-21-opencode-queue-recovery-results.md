@@ -144,3 +144,42 @@
 2. `windows_projection.rs:4630` 中 `windows_subscription_current` 将 `Busy`/`Invalid` 一并折叠为 `OC_GENERATION_MISMATCH` 的行为，是否与现场 S3 有关。
 3. 现场 2.6.6 首次切模式 `precheck_failed` 尚未复现（已备脱敏阶段诊断日志）。
 4. 非属主 `enforce_action_revisions` 与 `windows_action_owned_by_other` 顺序边界及 macOS 异步桥后代次重验缺口。
+
+
+---
+
+## 十、第三轮返工追加记录（R1–R9，冻结代码候选 `4ab3bbdf`）
+
+- **冻结代码候选**：`4ab3bbdf797d906950eb09e5e9f2bac1260b97b6`（`fix(opencode): R1-R8 round-3 queue recovery rework and test fixes`，13 个文件，未触碰既有未提交用户资料，未推送、未打 tag）。
+- **新增无注入 Release 产物**（`cargo build --release --locked`，无测试/mock feature）：
+  - 路径：`E:\LLMproject\Github\tuvis-worktree2\src-tauri\target\release\tuvis.exe`
+  - 大小：`62724608` bytes
+  - 构建时间：`2026/12/22 09:53:32`
+  - SHA-256：`17D7295DB35FF82860CDA3233D85D311EC90E30F6CF96979B4164BA1F002CB3E`
+  - **隔离提示**：Release 构建忽略 `TUVIS_HOME`，正式手测必须在独立 Windows 测试账号或虚拟机中进行。
+
+### R1–R8 修复摘要
+
+| 编号 | 级别 | 修复位置 | 验证证据 |
+| --- | --- | --- | --- |
+| R1 | P0-1 | `src-tauri/src/database/dao/opencode_outbox.rs`（`previous_turn_state_in_transaction`）、`src-tauri/src/services/opencode_native/actions.rs`（入队 `Busy` 记录 `previous_turn_id`+`active`、`record_outbox_turn_evidence` 去互斥） | `opencode_outbox` **64/64**（含 `r1_prior_natural_end_row_never_overrides_current_rows_own_previous_turn`） |
+| R2 | P0-2 | `src-tauri/src/services/opencode_native/actions.rs`（`assistant_links_match_expected`、统一 `evaluate_segment_terminal` 与 `turn_evidence_for_record`） | `turn_evidence_g2_tests` **3/3**（含 `r2_parent_id_respects_idle_failed_incomplete_pages_and_matching_previous_turn`） |
+| R3 | P0-3 | `src-tauri/src/services/opencode_native/actions.rs`（`Plan::Send.planned_busy`、`latest_message_turn_id` 对齐 `projection::busy_turn_id`、`StopSession`/`PrioritizeOutbox` 实时 `object_revision` 核对及 POST 前 `stop_round_state` 复查） | 编译、clippy 通过；`per_op_object_revision_rejects_local_prioritize_when_row_or_turn_changes` 通过 |
+| R4 | P0-4 | `src-tauri/src/services/opencode_native/actions.rs`（独立硬门禁 `has_unresolved_target_barrier` 阻断跨设备/同目标未决动作、`direct_native_queue` 要求 `live_state_known` 排除 `Unknown`/`None`） | `queue_r2_s1`、`per_op_*`、`rework_*` 通过 |
+| R5 | P1-1 | `src-tauri/src/services/opencode_native/windows_projection.rs`（`windows_dispatch_snapshot` 区分 `Busy -> read_busy()` 与 `Invalid -> source_changed()`；`windows_queued_send_snapshot` 新增 `frozen_contract_sha256` 核对，并保留冷恢复 `windows_read_frozen_send` 语义） | 全部 **6 个**冷恢复用例（`windows_cold_worker_*` 与 `windows_outbox_worker_cold_cache_dispatches_frozen_target_once`）在 `task-551` 转绿 |
+| R6 | P1-2 | `src-tauri/src/services/opencode_native/actions.rs`（新增 `prioritize_request_key`，区分 `\|idle`/`\|busy`；补齐 Windows 逐窗核对 `rebind_outbox` 与 `prioritize_outbox` 分支，更新通用核对与 line 4779 跨代回读不误报 `steered_interrupt`）；`opencode_native_windows_first_send.rs` 补强 `queue_r2_s4` 失效 token 重绑失败 6 项安全断言 | `queue_r2_s4` 在 `task-551` 通过 |
+| R7 | P1-3 / P1-4 | `actions.rs`（后台 worker 写回真实等待原因 `paused`/`OC_ACTION_CONFLICT`/`OC_BINDING_STALE`/`waiting_previous_turn_end`/`previous_turn_unconfirmed`/`turn_end_unconfirmed`）；`OpenCodeNativeQueue.tsx`（置灰按钮可见原因 `<span>` + `aria-describedby`、`OC_READ_BUSY -> readBusy`）；`OpenCodeNativePanel.tsx`（Stop 与审批 `disabledDecisions` 临时受阻置灰不隐藏）；`zh.json`/`en.json` 同步（4650 键）；补强 `queue_r2_g5` 查询 `/m/api/v1/opencode/agents` 断言 `current == "agent-b"` | `pnpm check:i18n`（4650 键）、`pnpm lint`（0 errors）、`pnpm build:mobile`、`OpenCodeNativeQueue.test.tsx`（51/51）、`OpenCodeNativeUnresolvedIsolation.test.tsx`（20/20）、`OpenCodeNativePanel.test.tsx` 定向、及 `queue_r2_g5` 通过 |
+| R8 | P1-5 | `src-tauri/src/remote/opencode_native.rs`（`bridge_status().await` 后代次重验 + 平台无关 helper `macos_view_consistent_after_await`）；`src-tauri/src/services/opencode_native/projection.rs`（`current_mac_view_binding`） | `r8_macos_view_consistent_after_await_detects_any_drift` **1/1** 通过；**维持无 Mac 真机证据、不登记新 Mac 构建** |
+
+### 第三轮真实测试结果与仍保留的诚实声明
+
+- **前端检查（`task-387` / `task-369`）**：`pnpm format`、`pnpm check:i18n`（4650 键）、`pnpm lint`（0 errors，21 warnings）、`pnpm build:mobile` 均 exit 0；`OpenCodeNativeQueue.test.tsx` 51/51、`OpenCodeNativeUnresolvedIsolation.test.tsx` 20/20、`OpenCodeNativePanel.test.tsx` 371/372（失败 1 项为旧 `not.toBeInTheDocument()` 已改为置灰可见断言并单独复测通过）。
+- **Rust 静态与单测（`task-486` / `task-493`）**：`cargo fmt --all` 与 `cargo clippy --locked --lib -- -D warnings` 均 exit 0；`opencode_outbox` **64/64**、`turn_evidence_g2_tests` **3/3**、`r8_macos_view_consistent_after_await_detects_any_drift` **1/1**。
+- **`opencode_native_windows_first_send`（`--features opencode-coordinator-tests`）**：
+  - 全量基线运行 `task-500`（`SendService` 默认 `session_activity: None` 修改前）：111 passed / 66 failed（根因：R4 新增 `live_state_known` 拦截了未设活动时间的测试夹具）。
+  - 夹具修复后定向运行 `task-551`（51 项：`queue_r2_`、`p2_attachment_`、`windows_outbox_worker_cold_cache`、`windows_cold_worker_`、`per_op_`、`rework_`）：**46/51 通过**（6 个冷恢复用例、全部 `per_op_*`、全部 `rework_*`、`queue_r2_s4` 均通过）。
+  - 最后 4 项修复后复测：`task-575` 中 `queue_r2_s1` 通过；`task-594` 中 `p2_attachment_only_send_delivers_uploaded_bytes`、`p2_attachment_same_name_distinct_bytes_and_text_are_delivered_once`、`queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock` **3/3 通过**。
+- **尚未重跑/未闭合项（如实声明）**：
+  - 在最终提交 `4ab3bbdf` 上尚未重新执行 `opencode_native_windows_first_send` **全量 177 项**复跑（含其余未逐项迁移的旧 `winclose_task_5a_*` / 7a / 非属主用例）。
+  - 现场首次 `SetAgent` 预检失败仍维持**未复现、原因未确定**，已保留脱敏诊断日志待实机复测采集。
+  - macOS 真机证据仍为空白，不登记新 Mac 构建。
