@@ -1453,28 +1453,29 @@ impl CodexControlHub {
         if !self.capable {
             return None;
         }
-        let target_gen = self.adapter.remote_generation();
-        self.adapter.close_remote_admission();
+        let target_gen = self.adapter.begin_remote_stop();
         self.running.store(false, Ordering::SeqCst);
         if let Some(h) = self.sched.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
-        Some(CodexStopTicket {
+        target_gen.map(|target_gen| CodexStopTicket {
             target_gen,
             adapter: self.adapter.clone(),
         })
     }
 
-    /// 停机异步后半段：等待 `final_gate_sync` 后按代际撤销写权限并收尾跟随/连接。
+    /// 停机异步后半段：等待 `final_gate_sync` 后按代际完成停机并收尾跟随/连接；
+    /// 过期票据返回 `false` 后直接退出，对新代是完整 no-op。
     pub async fn complete_stop(ticket: Option<CodexStopTicket>) {
         let Some(ticket) = ticket else {
             return;
         };
-        let (_, stopped_gen) = ticket
-            .adapter
-            .revoke_remote_writes_for_generation(ticket.target_gen)
-            .await;
-        ticket.adapter.finish_remote_shutdown(stopped_gen).await;
+        if ticket.adapter.complete_remote_stop(ticket.target_gen).await {
+            ticket
+                .adapter
+                .finish_remote_shutdown(ticket.target_gen)
+                .await;
+        }
     }
 
     /// 异步完整停机（供 async 停服与测试直接 await，保证返回前已完成撤权与收尾）。

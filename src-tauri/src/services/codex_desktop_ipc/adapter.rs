@@ -344,8 +344,6 @@ struct AdapterInner {
     /// 持锁核验并 `tx.commit()`。锁序：`permit_gate -> DeviceStore -> final_gate_sync -> (conn / mirrors -> owners)`。
     /// 绝不在此锁内读取设置库、绝不反向获取 `permit_gate` 或 `DeviceStore`。
     final_gate_sync: Arc<tokio::sync::Mutex<()>>,
-    /// 生产停机准入闸：进入停机立即置 `false` 阻止新操作/解除通过，但不抢先撤销 `remote_write_generation`。
-    remote_admitting: AtomicBool,
     /// 静态写门版本：每次 `set_profile`、`set_auto_adapt_gate` 或 `adapt_fact` 变化/清空递增。
     static_gate_version: AtomicU64,
     estimate_pins: std::sync::atomic::AtomicUsize,
@@ -1079,12 +1077,14 @@ impl DesktopIpcAdapter {
         key: &ThreadKey,
         purpose: super::owners::FollowPurpose,
     ) -> Result<FollowLease, ProtocolError> {
-        let generation = self.inner.remote_write_generation.capture();
-        if purpose == super::owners::FollowPurpose::Remote
-            && !self.inner.remote_write_generation.valid(generation)
-        {
-            return Err(ProtocolError::Disconnected("remote stopped".into()));
-        }
+        let generation = if purpose == super::owners::FollowPurpose::Remote {
+            let Some(g) = self.inner.remote_write_generation.running_generation() else {
+                return Err(ProtocolError::Disconnected("remote stopped".into()));
+            };
+            g
+        } else {
+            self.inner.remote_write_generation.capture()
+        };
         let mut pending = if purpose == super::owners::FollowPurpose::TokenizerEstimate {
             self.inner.estimate_pins.fetch_add(1, Ordering::SeqCst);
             self.inner.stopping.store(false, Ordering::SeqCst);
@@ -1312,7 +1312,6 @@ impl DesktopIpcAdapter {
                 followings: Mutex::new(FollowingSet::default()),
                 remote_write_generation: Arc::default(),
                 final_gate_sync: Arc::new(tokio::sync::Mutex::new(())),
-                remote_admitting: AtomicBool::new(true),
                 static_gate_version: AtomicU64::new(1),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
@@ -1671,9 +1670,8 @@ impl DesktopIpcAdapter {
     /// `approval_policy` 与 `attemptable` 是活值，重发布让 SSE 下游收到生产真实
     /// 会发的 availability/可尝试翻转帧（终审 R6 后端半边；F2 安装身份守卫不变）。
     pub fn notify_auto_adapt_changed(&self, enabled: bool) {
-        // A2/M4：内存事实刷新在停机检查**之前**——停机期间的开关也必须落内存
-        // 事实（热启不得沿用旧资格）；后续探测/安装/重发布仍按停机态跳过。
-        self.refresh_adapt_fact();
+        // 已知新值立即写入内存事实并推进 static_gate_version（避免持 DeviceStore 时重入读 DB）。
+        self.apply_adapt_fact_known(enabled);
         // 停机态不触发（stop 后不再有任何新探测/安装/重发布）。
         if self.inner.stopping.load(Ordering::SeqCst) {
             return;
@@ -1690,8 +1688,7 @@ impl DesktopIpcAdapter {
     /// 运行时里做该初始化会阻塞（T08 集成测试实证的死锁）。同步命令线程仍走
     /// [`Self::notify_auto_adapt_changed`]（那里没有当前运行时可用）。
     pub fn notify_auto_adapt_changed_async(&self, enabled: bool) {
-        // A2/M4：同上——停机检查前先刷新内存事实。
-        self.refresh_adapt_fact();
+        self.apply_adapt_fact_known(enabled);
         if self.inner.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -2806,6 +2803,29 @@ impl DesktopIpcAdapter {
     /// A2.2/T8：变化点同步刷新自动适配事实（notify 入口；闭包单次调用）。
     /// A2/M4：gate 锁只用于取闭包（闭包可能读设置 DB，不得持锁调用）；
     /// 读取世代在取值前登记，迟到读不覆盖新读。
+    /// 已知开关新值直接落内存事实并推进代际与 `static_gate_version`（纯内存短锁，零 DB 读）。
+    fn apply_adapt_fact_known(&self, value: bool) {
+        let mut reads = self
+            .inner
+            .adapt_fact_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *reads += 1;
+        drop(reads);
+        let mut fact = self
+            .inner
+            .adapt_fact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if fact.1 != Some(value) {
+            fact.0 = fact.0.wrapping_add(1);
+            fact.1 = Some(value);
+            self.inner
+                .static_gate_version
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn refresh_adapt_fact(&self) {
         // 终审 M2：**先登记读世代、再克隆闭包**——换源（set_auto_adapt_gate）
         // 会推进世代，旧闭包因此拿不到「更新」的号（旧实现先 clone 再登记，
@@ -5025,7 +5045,24 @@ impl DesktopIpcAdapter {
         evidence: super::capability::DesktopContractEvidence,
     ) {
         let epoch = self.inner.epoch.load(Ordering::SeqCst);
-        let target = self.probe_target_snapshot();
+        // 与 probe_target 锁定同一个 probe_key（若尚未解析），并推进世代防止后台
+        // `ensure_schema_evidence` 迟到的 `resolve_probe_key_with` 原地改写 `target.key`。
+        let target = {
+            let mut slot = self
+                .inner
+                .probe_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = slot.as_mut() {
+                if cur.key.is_none() {
+                    cur.key = Some(evidence.probe_key.clone());
+                    self.inner
+                        .probe_key_generation
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            slot.clone()
+        };
         *self
             .inner
             .contract_evidence
@@ -6400,8 +6437,8 @@ impl DesktopIpcAdapter {
     /// 连接失败同样落到 closed——Desktop 晚启动不需要重启 Tuvis，投影照常给出
     /// stale/CompatOnly。身份安装锁序 conn → target → profile，同步段不跨 await。
     async fn ensure_connection(&self) -> Result<ConnectionHandle, ProtocolError> {
-        if self.inner.stopping.load(Ordering::SeqCst) {
-            // C4：shutdown 后不再新建连接（恢复循环/热重启统一由 stop/resume 管理）
+        if self.is_stopping() {
+            // C4：shutdown / stopping 后不再新建连接（有测速租约时 is_stopping() 为 false）
             return Err(ProtocolError::Disconnected("adapter shutting down".into()));
         }
         {
@@ -6416,7 +6453,8 @@ impl DesktopIpcAdapter {
         let (io, endpoint) = match self.inner.connector.connect_endpoint().await {
             Ok(v) => v,
             Err(e) => {
-                // 无 endpoint（Desktop 缺席等）：诚实按 closed 投影
+                // 无 endpoint（Desktop 缺席等）：与 final_gate_sync 串行后再落 closed 档
+                let _sync = self.inner.final_gate_sync.lock().await;
                 self.set_profile(ProtocolProfile::closed());
                 return Err(e);
             }
@@ -6594,10 +6632,9 @@ impl DesktopIpcAdapter {
     /// C2：follow 段经 ensure_lock 串行化——settle 对账与派发路径并发 ensure 时，
     /// 后到者持锁后重查新鲜镜像即短路（不产生第二次 discovery/绑定）。
     pub async fn ensure_thread(&self, key: &ThreadKey) -> Result<ThreadProjection, ProtocolError> {
-        let generation = self.inner.remote_write_generation.capture();
-        if !self.inner.remote_write_generation.valid(generation) {
+        let Some(generation) = self.inner.remote_write_generation.running_generation() else {
             return Err(ProtocolError::Disconnected("remote stopped".into()));
-        }
+        };
         let _lifecycle = self.inner.connection_lifecycle.lock().await;
         if !self.inner.remote_write_generation.valid(generation) {
             return Err(ProtocolError::Disconnected("remote stopped".into()));
@@ -7129,15 +7166,23 @@ impl DesktopIpcAdapter {
         self.inner.static_gate_version.load(Ordering::SeqCst)
     }
 
-    /// 当前是否仍在接受新的远程操作 / 人工解除。
+    /// 当前权威生命周期状态（`Running(g) / Stopping(g) / Stopped(g)`）。
+    pub fn lifecycle_state(&self) -> super::observation::RemoteLifecycleState {
+        self.inner.remote_write_generation.state()
+    }
+
+    /// 当前是否仍在接受新的远程操作 / 人工解除（仅 `Running(_)` 且未停机时为 `true`）。
     pub fn is_remote_admitting(&self) -> bool {
-        self.inner.remote_admitting.load(Ordering::SeqCst)
+        self.inner
+            .remote_write_generation
+            .running_generation()
+            .is_some()
             && !self.inner.stopping.load(Ordering::SeqCst)
     }
 
-    /// 停机入口：立即关闭新操作准入，但不抢先撤销 `remote_write_generation`。
-    pub fn close_remote_admission(&self) {
-        self.inner.remote_admitting.store(false, Ordering::SeqCst);
+    /// 停机入口：原子进入 `Stopping(g)` 并返回该代票据；已 `Stopped(_)` 返回 `None`。
+    pub fn begin_remote_stop(&self) -> Option<u64> {
+        self.inner.remote_write_generation.begin_stop()
     }
 
     /// 捕获完整实时 Clear 期望（`key + epoch + owner_lease + revision + write_generation + static_gate_version`）。
@@ -7873,14 +7918,25 @@ impl DesktopIpcAdapter {
 
     /// 与新测速连接串行，避免迟到的远程关闭任务关掉新连接。
     pub async fn shutdown_if_unused(&self) {
+        self.shutdown_if_unused_for(None).await;
+    }
+
+    async fn shutdown_if_unused_for(&self, expected_stopped_gen: Option<u64>) {
         let _lifecycle = self.inner.connection_lifecycle.lock().await;
-        if self.inner.estimate_pins.load(Ordering::SeqCst) == 0
-            && !self
-                .inner
-                .remote_write_generation
-                .valid(self.inner.remote_write_generation.capture())
-        {
-            self.begin_shutdown_async().await;
+        let stopped_ok = match expected_stopped_gen {
+            Some(g) => self.inner.remote_write_generation.is_stopped_gen(g),
+            None => matches!(
+                self.inner.remote_write_generation.state(),
+                super::observation::RemoteLifecycleState::Stopped(_)
+            ),
+        };
+        if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 && stopped_ok {
+            if let Some(g) = expected_stopped_gen {
+                if !self.inner.remote_write_generation.is_stopped_gen(g) {
+                    return;
+                }
+            }
+            self.inner.stopping.store(true, Ordering::SeqCst);
             // 终审 Blocker 3（生产停机路径）：远程停止也走**同一** worker 监督——
             // 关准入 + 断开入队口 + 3s 有界等待（超时句柄仍被回收者持有）。
             self.inner
@@ -7918,115 +7974,122 @@ impl DesktopIpcAdapter {
     }
 
     /// 收回远程用途；估算用途继续持有相同线程时不发送取消跟随。
+    /// 过期票据（非 `Stopped(generation)`）为完整 no-op。
     pub async fn finish_remote_shutdown(&self, generation: u64) {
         {
             let _lifecycle = self.inner.connection_lifecycle.lock().await;
-            if self.inner.remote_write_generation.capture() != generation
-                || self.inner.remote_write_generation.valid(generation)
+            if !self
+                .inner
+                .remote_write_generation
+                .is_stopped_gen(generation)
             {
                 return;
             }
             let keys = self.inner.followings.lock().await.remote_keys();
             for key in keys {
-                if self.inner.remote_write_generation.capture() != generation {
+                if !self
+                    .inner
+                    .remote_write_generation
+                    .is_stopped_gen(generation)
+                {
                     return;
                 }
                 self.release_following_locked(&key, super::owners::FollowPurpose::Remote, None)
                     .await;
             }
         }
-        self.shutdown_if_unused().await;
+        self.shutdown_if_unused_for(Some(generation)).await;
     }
 
-    /// 异步串行撤销远程写权限：先持 `final_gate_sync`，再置 `remote_write_generation.stop()`。
+    /// 异步串行撤销远程写权限：先持 `final_gate_sync`，再原子转入 `Stopped`。
     pub async fn revoke_remote_writes_synced(&self) {
-        self.close_remote_admission();
         let _sync = self.inner.final_gate_sync.lock().await;
         self.inner.remote_write_generation.stop();
     }
 
-    /// 按目标写代际异步串行撤销远程写权限（防迟到旧停机任务撤销已重启的新代）。
-    ///
-    /// 返回 `(是否同时置 stopping, 停机后的写代际)`。
-    pub async fn revoke_remote_writes_for_generation(&self, target_gen: u64) -> (bool, u64) {
-        self.close_remote_admission();
+    /// 按票据代际完成停机：在确认代际前**不修改任何状态**；过期票据返回 `false` 且为完整 no-op。
+    pub async fn complete_remote_stop(&self, ticket_gen: u64) -> bool {
         let _sync = self.inner.final_gate_sync.lock().await;
-        let stopped = self
-            .inner
+        self.inner
             .remote_write_generation
-            .stop_if_generation(target_gen);
-        let cur = self.inner.remote_write_generation.capture();
-        let should_stop_adapter = self.inner.estimate_pins.load(Ordering::SeqCst) == 0
-            && !self.inner.remote_write_generation.valid(cur)
-            && (stopped || cur == target_gen.wrapping_add(1) || target_gen.is_multiple_of(2));
-        if should_stop_adapter {
-            self.inner.stopping.store(true, Ordering::SeqCst);
-        }
-        (should_stop_adapter, cur)
-    }
-
-    /// 异步串行停机：先关新准入，再持 `final_gate_sync` 撤销写代际并置 `stopping`。
-    pub async fn begin_shutdown_async(&self) {
-        self.close_remote_admission();
-        let _sync = self.inner.final_gate_sync.lock().await;
-        self.inner.remote_write_generation.stop();
-        self.inner.stopping.store(true, Ordering::SeqCst);
+            .complete_stop_and(ticket_gen, || {
+                if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
+                    self.inner.stopping.store(true, Ordering::SeqCst);
+                }
+            })
     }
 
     /// 关闭远程写权限；仍有测速租约时保留只读连接。
     ///
     /// 严禁在 `try_lock()` 失败时绕过 `final_gate_sync` 直接 `stop()`：
-    /// 非 async 线程使用 `blocking_lock()` 串行等待；async 线程若门正忙则先关准入，
-    /// 并派生受代际保护的异步撤权任务等待提交门释放后再撤销。
+    /// 先原子进入 `Stopping(g)`；非 async 线程使用 `blocking_lock()` 完成到 `Stopped(g)`；
+    /// async 线程若门正忙则派生 `complete_remote_stop(g)` 等待提交门释放（过期票据为 no-op）。
     pub fn begin_remote_shutdown(&self) -> bool {
-        self.close_remote_admission();
+        let ticket_gen = self.begin_remote_stop();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let Some(ticket_gen) = ticket_gen else {
+                return self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
+            };
             if let Ok(_guard) = self.inner.final_gate_sync.try_lock() {
-                self.inner.remote_write_generation.stop();
-                let no_pins = self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
-                if no_pins {
-                    self.inner.stopping.store(true, Ordering::SeqCst);
-                }
-                return no_pins;
+                self.inner
+                    .remote_write_generation
+                    .complete_stop_and(ticket_gen, || {
+                        if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
+                            self.inner.stopping.store(true, Ordering::SeqCst);
+                        }
+                    });
+                return self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
             }
-            let target_gen = self.inner.remote_write_generation.capture();
             let adapter = self.clone();
             handle.spawn(async move {
-                let _ = adapter
-                    .revoke_remote_writes_for_generation(target_gen)
-                    .await;
+                let _ = adapter.complete_remote_stop(ticket_gen).await;
             });
             return self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
         }
         let _guard = self.inner.final_gate_sync.blocking_lock();
-        self.inner.remote_write_generation.stop();
-        let no_pins = self.inner.estimate_pins.load(Ordering::SeqCst) == 0;
-        if no_pins {
-            self.inner.stopping.store(true, Ordering::SeqCst);
+        if let Some(ticket_gen) = ticket_gen {
+            self.inner
+                .remote_write_generation
+                .complete_stop_and(ticket_gen, || {
+                    if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
+                        self.inner.stopping.store(true, Ordering::SeqCst);
+                    }
+                });
         }
-        no_pins
+        self.inner.estimate_pins.load(Ordering::SeqCst) == 0
     }
 
     pub fn begin_shutdown(&self) {
-        self.close_remote_admission();
+        let ticket_gen = self.begin_remote_stop();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok(_guard) = self.inner.final_gate_sync.try_lock() {
-                self.inner.remote_write_generation.stop();
+            let Some(ticket_gen) = ticket_gen else {
                 self.inner.stopping.store(true, Ordering::SeqCst);
                 return;
+            };
+            if let Ok(_guard) = self.inner.final_gate_sync.try_lock() {
+                self.inner
+                    .remote_write_generation
+                    .complete_stop_and(ticket_gen, || {
+                        self.inner.stopping.store(true, Ordering::SeqCst);
+                    });
+                return;
             }
-            let target_gen = self.inner.remote_write_generation.capture();
             let adapter = self.clone();
             handle.spawn(async move {
-                let _ = adapter
-                    .revoke_remote_writes_for_generation(target_gen)
-                    .await;
+                let _ = adapter.complete_remote_stop(ticket_gen).await;
             });
             return;
         }
         let _guard = self.inner.final_gate_sync.blocking_lock();
-        self.inner.remote_write_generation.stop();
-        self.inner.stopping.store(true, Ordering::SeqCst);
+        if let Some(ticket_gen) = ticket_gen {
+            self.inner
+                .remote_write_generation
+                .complete_stop_and(ticket_gen, || {
+                    self.inner.stopping.store(true, Ordering::SeqCst);
+                });
+        } else {
+            self.inner.stopping.store(true, Ordering::SeqCst);
+        }
     }
 
     /// C4：从停机恢复（hub.start 热重启路径）——重新允许连接。
@@ -8034,12 +8097,12 @@ impl DesktopIpcAdapter {
     /// notify 前置刷新兜底；此处再刷一次防热启沿用旧资格）。
     pub fn resume(&self) {
         // 终审 Blocker 2/M2：**先建立恢复态事实**（适配/暂停由后台 kick 迅速补齐，
-        // 写边界的活值门始终权威），再开放运行准入与 worker——避免「先开放后刷新」
-        // 的过时资格窗口。
+        // 写边界的活值门始终权威），再与 `complete_remote_stop` 在同一互斥锁内
+        // 原子推进到 `Running(g+1)` 并清 `stopping`——零交错窗口。
         self.refresh_adapt_fact();
-        self.inner.remote_write_generation.resume_next();
-        self.inner.remote_admitting.store(true, Ordering::SeqCst);
-        self.inner.stopping.store(false, Ordering::SeqCst);
+        self.inner.remote_write_generation.resume_next_and(|_| {
+            self.inner.stopping.store(false, Ordering::SeqCst);
+        });
         // 终审 Blocker 2：旧 worker 仍在飞 → **不重开**（替代运行须等旧排空；
         // 旧回收者在代次不变时才会清槽，故此处不推进代次）。
         let worker_busy = self
@@ -8058,10 +8121,16 @@ impl DesktopIpcAdapter {
         }
     }
 
-    /// C4 探针：是否处于停机态。
+    /// C4 探针：是否处于停机或停机中态（有测速租约时保留只读连接，返回 `false`）。
     #[doc(hidden)]
     pub fn is_stopping(&self) -> bool {
         self.inner.stopping.load(Ordering::SeqCst)
+            || (self.inner.estimate_pins.load(Ordering::SeqCst) == 0
+                && matches!(
+                    self.inner.remote_write_generation.state(),
+                    super::observation::RemoteLifecycleState::Stopping(_)
+                        | super::observation::RemoteLifecycleState::Stopped(_)
+                ))
     }
 
     /// 原生 start turn（text 为已组装文本——来源标记由 router 恰好组装一次）。

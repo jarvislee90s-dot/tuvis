@@ -41,10 +41,26 @@ pub struct BodyFrame {
     pub changes: Vec<BodyChange>,
 }
 
-/// 远程写入权限代际；关闭后已捕获的许可不得在重开时复活。
+/// 远程生命周期唯一权威状态：`Running(g) -> Stopping(g) -> Stopped(g) -> Running(g+1)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteLifecycleState {
+    Running(u64),
+    Stopping(u64),
+    Stopped(u64),
+}
+
+impl RemoteLifecycleState {
+    pub const fn generation(self) -> u64 {
+        match self {
+            Self::Running(g) | Self::Stopping(g) | Self::Stopped(g) => g,
+        }
+    }
+}
+
+/// 远程写入权限与生命周期状态机；关闭/开始停机后已捕获的许可不得在重开时复活，
+/// 过期停机票据对新代是完整 no-op。
 pub(crate) struct RemoteWriteGeneration(
-    std::sync::atomic::AtomicU64,
-    std::sync::Mutex<()>,
+    std::sync::Mutex<RemoteLifecycleState>,
     tokio::sync::watch::Sender<u64>,
 );
 
@@ -58,118 +74,137 @@ impl Drop for GenerationChangeOnDrop<'_> {
 impl Default for RemoteWriteGeneration {
     fn default() -> Self {
         Self(
-            std::sync::atomic::AtomicU64::new(1),
-            std::sync::Mutex::new(()),
+            std::sync::Mutex::new(RemoteLifecycleState::Running(1)),
             tokio::sync::watch::channel(0).0,
         )
     }
 }
 impl RemoteWriteGeneration {
-    pub fn capture(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    pub fn state(&self) -> RemoteLifecycleState {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub fn stop(&self) {
-        let _notify = GenerationChangeOnDrop(&self.2);
-        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering;
-        // 不用 Atomic::fetch_update：新版 Rust 已把它标记为 deprecated，CI 的
-        // `-D warnings` 会直接失败。CAS 循环语义相同，且不依赖版本。
-        let mut current = self.0.load(Ordering::SeqCst);
-        while current % 2 == 1 {
-            match self.0.compare_exchange(
-                current,
-                current.wrapping_add(1),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
+    pub fn capture(&self) -> u64 {
+        self.state().generation()
+    }
+    pub fn running_generation(&self) -> Option<u64> {
+        match self.state() {
+            RemoteLifecycleState::Running(g) => Some(g),
+            RemoteLifecycleState::Stopping(_) | RemoteLifecycleState::Stopped(_) => None,
         }
     }
-    /// 仅当当前仍处于指定奇数写代际 `expected` 时停用（防迟到旧停机任务撤销已重启的新代）。
-    pub fn stop_if_generation(&self, expected: u64) -> bool {
-        let _notify = GenerationChangeOnDrop(&self.2);
-        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering;
-        if expected % 2 != 1 {
+    pub fn is_stopped_gen(&self, gen: u64) -> bool {
+        self.state() == RemoteLifecycleState::Stopped(gen)
+    }
+    /// 原子进入停机中：`Running(g) -> Stopping(g)`，`Stopping(g)` 幂等返回 `Some(g)`，
+    /// 已 `Stopped(_)` 返回 `None`。
+    pub fn begin_stop(&self) -> Option<u64> {
+        let mut notify = false;
+        let result = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match *state {
+                RemoteLifecycleState::Running(g) => {
+                    *state = RemoteLifecycleState::Stopping(g);
+                    notify = true;
+                    Some(g)
+                }
+                RemoteLifecycleState::Stopping(g) => Some(g),
+                RemoteLifecycleState::Stopped(_) => None,
+            }
+        };
+        if notify {
+            self.1
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+        result
+    }
+    /// 仅当当前仍为 `Stopping(ticket_gen)` 时原子转入 `Stopped(ticket_gen)` 并在同一把锁内执行 `on_stopped`；
+    /// 任何其他状态（含重启后的 `Running(g2)`、新代 `Stopping(g2)`、已 `Stopped(_)`）均为完整 no-op。
+    pub fn complete_stop_and<F: FnOnce()>(&self, ticket_gen: u64, on_stopped: F) -> bool {
+        let _notify = GenerationChangeOnDrop(&self.1);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != RemoteLifecycleState::Stopping(ticket_gen) {
             return false;
         }
-        self.0
-            .compare_exchange(
-                expected,
-                expected.wrapping_add(1),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
+        *state = RemoteLifecycleState::Stopped(ticket_gen);
+        on_stopped();
+        true
+    }
+    /// 直接停机（无票据；将 `Running(g) | Stopping(g)` 推进到 `Stopped(g)`）。
+    pub fn stop(&self) {
+        let _notify = GenerationChangeOnDrop(&self.1);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let g = state.generation();
+        if !matches!(*state, RemoteLifecycleState::Stopped(_)) {
+            *state = RemoteLifecycleState::Stopped(g);
+        }
+    }
+    /// 推进到新的运行代际 `Running(g + 1)` 并在同一把锁内执行 `on_resumed`
+    /// （使任何在途旧 `Stopping(g)` 票据立即失效且无交错窗口）。
+    pub fn resume_next_and<F: FnOnce(u64)>(&self, on_resumed: F) -> u64 {
+        let _notify = GenerationChangeOnDrop(&self.1);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = state.generation().wrapping_add(1);
+        *state = RemoteLifecycleState::Running(next);
+        on_resumed(next);
+        next
     }
     #[cfg(test)]
     pub fn resume(&self) {
-        let _notify = GenerationChangeOnDrop(&self.2);
-        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering;
-        // 同 stop：CAS 循环替代已弃用的 fetch_update。
-        let mut current = self.0.load(Ordering::SeqCst);
-        while current != 0 && current.is_multiple_of(2) {
-            match self
-                .0
-                .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-    /// 推进到新的奇数写代际：偶数 +1，奇数 +2（保证旧停机票的 `stop_if_generation` 必败）。
-    pub fn resume_next(&self) -> u64 {
-        let _notify = GenerationChangeOnDrop(&self.2);
-        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering;
-        let mut current = self.0.load(Ordering::SeqCst);
-        loop {
-            let next = if current % 2 == 1 {
-                current.wrapping_add(2)
-            } else {
-                current.wrapping_add(1)
-            };
-            match self
-                .0
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return next,
-                Err(actual) => current = actual,
-            }
-        }
+        let _ = self.resume_next_and(|_| {});
     }
     pub fn valid(&self, generation: u64) -> bool {
-        generation % 2 == 1 && self.capture() == generation
+        self.state() == RemoteLifecycleState::Running(generation)
     }
 
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.2.subscribe()
+        self.1.subscribe()
     }
 
     /// 与停用/重开共用一次非阻塞首写的短许可；回调不得等待或异步挂起。
     pub(crate) fn with_first_write<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
-        let _permit = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        self.valid(generation).then(f)
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (*state == RemoteLifecycleState::Running(generation)).then(f)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RemoteWriteGeneration;
+    use super::{RemoteLifecycleState, RemoteWriteGeneration};
     #[test]
     fn stop_reopen_rejects_stale_write_generation() {
         let gate = RemoteWriteGeneration::default();
         let old = gate.capture();
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(old));
         assert!(gate.valid(old));
         gate.stop();
+        assert_eq!(gate.state(), RemoteLifecycleState::Stopped(old));
         assert!(!gate.valid(old));
         gate.resume();
         assert!(!gate.valid(old));
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(old + 1));
         assert!(gate.valid(gate.capture()));
+    }
+
+    #[test]
+    fn stale_stop_ticket_is_complete_noop_after_restart() {
+        let gate = RemoteWriteGeneration::default();
+        let g1 = gate.begin_stop().expect("begin stop g1");
+        assert_eq!(gate.state(), RemoteLifecycleState::Stopping(g1));
+        assert_eq!(gate.running_generation(), None);
+        assert!(!gate.valid(g1));
+        assert_eq!(gate.begin_stop(), Some(g1), "idempotent while stopping");
+
+        let mut resumed_flag = false;
+        let g2 = gate.resume_next_and(|_| resumed_flag = true);
+        assert!(resumed_flag);
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(g2));
+
+        let mut stale_ran = false;
+        assert!(!gate.complete_stop_and(g1, || stale_ran = true));
+        assert!(!stale_ran);
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(g2));
+        assert!(gate.valid(g2));
     }
 }
 
