@@ -2347,6 +2347,13 @@ pub(crate) fn evaluate_eligibility(
 pub(crate) fn reconcile_busy_for_thread(
     thread_id: &str,
 ) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String> {
+    #[cfg(test)]
+    if let Some(hook) = *test_reconcile_busy_hook()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        return hook(thread_id);
+    }
     let runtime = runtime().ok_or_else(|| "nq_locator_not_established".to_string())?;
     let client = crate::remote::codex_native_queue_identity::capture_reader_port()
         .ok_or_else(|| "nq_locator_not_established".to_string())?;
@@ -2360,6 +2367,64 @@ pub(crate) fn reconcile_busy_for_thread(
     locator
         .read_busy_with_expected_and_scope(&client, &expected, Some(startup))
         .map_err(|error| format!("{error:?}"))
+}
+
+#[cfg(test)]
+type TestReconcileBusyHook =
+    fn(&str) -> Result<crate::remote::codex_native_queue_identity::NqBusy, String>;
+
+#[cfg(test)]
+fn test_reconcile_busy_hook() -> &'static std::sync::Mutex<Option<TestReconcileBusyHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<TestReconcileBusyHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+pub(crate) struct TestReconcileBusyGuard;
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+impl Drop for TestReconcileBusyGuard {
+    fn drop(&mut self) {
+        *test_reconcile_busy_hook()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+pub(crate) fn install_test_reconcile_busy_hook(
+    hook: TestReconcileBusyHook,
+) -> TestReconcileBusyGuard {
+    *test_reconcile_busy_hook()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    TestReconcileBusyGuard
+}
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+pub(crate) fn install_test_runtime_guard() -> TestRuntimeGuard {
+    let runtime = Arc::new(OrdinaryDevRuntime {
+        start_generation: 1,
+        store_root_id: "test-store-root".to_string(),
+        reader_data_root: std::path::PathBuf::from("/tmp/tuvis-test-reader-data"),
+        codex_home: std::path::PathBuf::from("/tmp/tuvis-test-codex-home"),
+        settings_epoch: std::sync::atomic::AtomicU64::new(1),
+    });
+    *runtime_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+    TestRuntimeGuard
+}
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+pub(crate) struct TestRuntimeGuard;
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+impl Drop for TestRuntimeGuard {
+    fn drop(&mut self) {
+        reset_runtime();
+    }
 }
 
 /// 普通 GET 的**能力准入**结论（计划 Task 3 Step 4：GET / offer / POST / 临发复核
