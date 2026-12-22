@@ -708,6 +708,10 @@ pub fn routes() -> axum::Router<Arc<RemoteState>> {
             "/opencode/actions/{action_id}/confirm-unknown",
             post(native_action_confirm_unknown),
         )
+        .route(
+            "/opencode/actions/{action_id}/abandon-unconfirmed",
+            post(native_action_abandon_unconfirmed),
+        )
         // 表单结果回读（R5b）：按原 session + formId 只读回读官方状态/答案。
         .route("/opencode/forms/{form_id}", get(native_form_result))
         .route(
@@ -4987,6 +4991,39 @@ pub async fn native_action_confirm_unknown(
     match st
         .opencode_native
         .confirm_unknown(&device_id, &action_id)
+        .await
+    {
+        Ok(view) => action_response(view),
+        Err(err) => native_error_response(&err),
+    }
+}
+
+/// POST /m/api/v1/opencode/actions/{action_id}/abandon-unconfirmed：
+/// 用户在本设备显式放弃等待未确认动作（仅写入 `reason_code = user_abandoned`，
+/// 不改变 `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。
+pub async fn native_action_abandon_unconfirmed(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Path(action_id): Path<String>,
+) -> Response {
+    let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
+        return forbidden_defense();
+    };
+    let action_id = action_id.trim().to_string();
+    if action_id.is_empty() {
+        return bad_request();
+    };
+    if !native_readonly_supported() {
+        return json_error(
+            StatusCode::CONFLICT,
+            OC_PLATFORM_UNVERIFIED,
+            OC_PLATFORM_UNVERIFIED,
+            OC_PLATFORM_UNVERIFIED_REASON,
+        );
+    }
+    match st
+        .opencode_native
+        .abandon_unconfirmed(&device_id, &action_id)
         .await
     {
         Ok(view) => action_response(view),

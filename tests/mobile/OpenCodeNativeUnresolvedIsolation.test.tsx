@@ -212,7 +212,10 @@ describe("同页未决动作隔离", () => {
       const row = await screen.findByTestId("native-action-anchor");
       expect(row.dataset.actionId).toBe(String(posts[0].actionId));
       expect(row.querySelector('[data-testid="native-action-verify"]')).not.toBeNull();
-      expect(screen.queryByTestId("native-decision")).toBeNull();
+      // R7（P1-4）：未决审批存在时，已兼容决定按钮置灰禁用（不再隐藏），无法重发。
+      const decisions = screen.getAllByTestId("native-decision");
+      expect(decisions.length).toBeGreaterThan(0);
+      for (const btn of decisions) expect(btn).toBeDisabled();
       expect(hasUnresolvedAction(session, "decide", "permission-ui", binding)).toBe(true);
     } else if (kind === "stop") {
       await screen.findByTestId("native-messages-toggle");

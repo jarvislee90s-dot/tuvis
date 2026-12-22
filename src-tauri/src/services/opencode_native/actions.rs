@@ -168,6 +168,9 @@ pub mod reason_words {
     pub const ALREADY_ANSWERED: &str = "already_answered";
     /// 整组答题在派发前已被桌面/他端取消（detail 官方状态 `cancelled`）：只读收敛。
     pub const ALREADY_CANCELLED: &str = "already_cancelled";
+    /// 用户在本设备显式放弃等待未确认动作（仅解除本设备后续发送屏障；不改变
+    /// `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。
+    pub const USER_ABANDONED: &str = "user_abandoned";
 }
 
 /// [`NativeActionStore::reserve`] 的结果
@@ -4721,6 +4724,88 @@ impl NativeHub {
         self.with_runtime_dead(device_id, action_id, view)
     }
 
+    /// 用户在本设备显式「放弃等待」一个 `unconfirmed` 动作：
+    /// - 仅核验属主设备（`locate`）；非 `unconfirmed` 状态零写原样返回；
+    /// - 若为 `send` / `rebind_outbox`，先在锁外做一次只读回读；若命中正式消息 ID，
+    ///   在账本锁内（复核 `device_valid` + 属主 + 仍为 `unconfirmed`）收敛为 `confirmed`；
+    /// - 否则在账本锁内仅写入 `reason_code = reason_words::USER_ABANDONED`，绝不改写
+    ///   `state`、绝不重发；仅解除同设备后续发送屏障，跨设备仍硬阻断。
+    pub async fn abandon_unconfirmed(
+        &self,
+        device_id: &str,
+        action_id: &str,
+    ) -> Result<ActionView, NativeError> {
+        let store = self.action_store();
+        let row = store.locate(device_id, action_id)?;
+        if row.state != ActionState::Unconfirmed {
+            return Ok(view_of(&row));
+        }
+        let native_id = if matches!(row.operation.as_str(), "send" | "rebind_outbox") {
+            let session = session_card(&row.session_id, &row.directory);
+            self.read_back_original_message(&session, &row).await
+        } else {
+            None
+        };
+        let view = self.store().with(|conn| {
+            let now = now_ms();
+            if !crate::remote::pairing::device_valid(conn, device_id, now) {
+                return Err(NativeError::new(
+                    codes::OC_UNAUTHORIZED,
+                    "device is no longer paired",
+                ));
+            }
+            let current = dao::get_action_conn(conn, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            if current.state != ActionState::Unconfirmed {
+                return Ok(view_of(&current));
+            }
+            if let Some(nid) = native_id.as_deref() {
+                match dao::finish_action_conn(
+                    conn,
+                    action_id,
+                    ActionState::Confirmed,
+                    Some(nid),
+                    None,
+                    now,
+                )
+                .map_err(store_error)?
+                {
+                    FinishDao::Applied => {}
+                    FinishDao::Illegal => {
+                        return Err(NativeError::new(
+                            action_codes::STATE,
+                            "native action state transition is not allowed",
+                        ))
+                    }
+                    FinishDao::NotFound => {
+                        return Err(NativeError::new(
+                            action_codes::NOT_FOUND,
+                            "native action not found",
+                        ))
+                    }
+                }
+            } else {
+                conn.execute(
+                    "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 WHERE action_id=?1 AND device_id=?4 AND state='unconfirmed'",
+                    rusqlite::params![action_id, reason_words::USER_ABANDONED, now, device_id],
+                )
+                .map_err(store_error)?;
+            }
+            let updated = dao::get_action_conn(conn, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            Ok(view_of(&updated))
+        })?;
+        self.with_runtime_dead(device_id, action_id, view)
+    }
+
     /// F12 项 2.4 的 read-back 原语：经**当前可达服务**（新代际）对原会话与规范目录
     /// 做只读投影，查找 `msg_<actionId>` 正式消息记录。证据三元组（原会话、规范目录、
     /// 消息 id 三者全等）任一不成立、服务不可达或读取失败 ⇒ `None`（保守：不伪造定案，
@@ -6019,13 +6104,21 @@ impl NativeHub {
                                         WHERE o_prev.action_id <> ?1
                                           AND o_prev.session_id = a_cur.session_id
                                           AND a_prev.directory = a_cur.directory
-                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
                                           AND a_prev.reason_code IS NOT ?2
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?4 OR a_prev.reason_code IS NOT ?5)
+                                            )
+                                          )
                                     )",
                                     rusqlite::params![
                                         command.action_id,
                                         queue::OUTBOX_RETRACTED,
                                         scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
                                     ],
                                     |r| r.get(0),
                                 )
@@ -6040,11 +6133,22 @@ impl NativeHub {
                                         WHERE o_prev.action_id <> ?1
                                           AND o_prev.session_id = a_cur.session_id
                                           AND a_prev.directory = a_cur.directory
-                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
                                           AND a_prev.reason_code IS NOT ?2
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?3 OR a_prev.reason_code IS NOT ?4)
+                                            )
+                                          )
                                           AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
                                     )",
-                                    rusqlite::params![command.action_id, queue::OUTBOX_RETRACTED],
+                                    rusqlite::params![
+                                        command.action_id,
+                                        queue::OUTBOX_RETRACTED,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
                                     |r| r.get(0),
                                 )
                                 .map_err(store_error)?
@@ -7277,13 +7381,21 @@ impl NativeHub {
                                         WHERE a_other.action_id <> ?1
                                           AND a_other.session_id = ?2
                                           AND a_other.directory = ?3
-                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                          AND (
+                                            a_other.state IN ('dispatching', 'acknowledged')
+                                            OR (
+                                              a_other.state = 'unconfirmed'
+                                              AND (a_other.device_id <> ?5 OR a_other.reason_code IS NOT ?6)
+                                            )
+                                          )
                                     )",
                                     rusqlite::params![
                                         command.action_id,
                                         command.session_id,
                                         dir.as_ref(),
                                         scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
                                     ],
                                     |r| r.get(0),
                                 )
@@ -7295,13 +7407,21 @@ impl NativeHub {
                                         WHERE a_other.action_id <> ?1
                                           AND a_other.session_id = ?2
                                           AND a_other.directory = ?3
-                                          AND a_other.state IN ('dispatching', 'unconfirmed', 'acknowledged')
+                                          AND (
+                                            a_other.state IN ('dispatching', 'acknowledged')
+                                            OR (
+                                              a_other.state = 'unconfirmed'
+                                              AND (a_other.device_id <> ?4 OR a_other.reason_code IS NOT ?5)
+                                            )
+                                          )
                                           AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a_other.action_id)
                                     )",
                                     rusqlite::params![
                                         command.action_id,
                                         command.session_id,
                                         dir.as_ref(),
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
                                     ],
                                     |r| r.get(0),
                                 )
@@ -7338,8 +7458,14 @@ impl NativeHub {
                                           AND o_cur.session_id = ?2
                                           AND o_prev.session_id = ?2
                                           AND a_prev.directory = ?3
-                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
                                           AND a_prev.reason_code IS NOT ?4
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?6 OR a_prev.reason_code IS NOT ?7)
+                                            )
+                                          )
                                     )",
                                     rusqlite::params![
                                         command.action_id,
@@ -7347,6 +7473,8 @@ impl NativeHub {
                                         dir.as_ref(),
                                         queue::OUTBOX_RETRACTED,
                                         scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
                                     ],
                                     |r| r.get(0),
                                 )
@@ -7362,8 +7490,14 @@ impl NativeHub {
                                           AND o_cur.session_id = ?2
                                           AND o_prev.session_id = ?2
                                           AND a_prev.directory = ?3
-                                          AND a_prev.state IN ('queued', 'dispatching', 'unconfirmed', 'acknowledged')
                                           AND a_prev.reason_code IS NOT ?4
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?5 OR a_prev.reason_code IS NOT ?6)
+                                            )
+                                          )
                                           AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
                                     )",
                                     rusqlite::params![
@@ -7371,6 +7505,8 @@ impl NativeHub {
                                         command.session_id,
                                         dir.as_ref(),
                                         queue::OUTBOX_RETRACTED,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
                                     ],
                                     |r| r.get(0),
                                 )
@@ -28674,5 +28810,110 @@ mod tests {
             .expect("other combo lookup")
             .expect("other combo unlocked");
         assert!(other.hit_for("send").is_none());
+    }
+
+    #[tokio::test]
+    async fn abandon_unconfirmed_marks_user_abandoned_and_keeps_cross_device_barrier() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        let seed_unconfirmed = |action_id: &str, device: &str, reason: Option<&str>| {
+            rig.hub.store().with(|conn| {
+                conn.execute(
+                    "INSERT INTO opencode_native_actions \
+                     (action_id, device_id, session_id, service_id, runtime_pid, \
+                      runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                      reason_code, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'retract', 'sha', 'unconfirmed', ?8, 1, 1)",
+                    rusqlite::params![
+                        action_id,
+                        device,
+                        SESSION_ID,
+                        SERVICE_ID,
+                        i64::from(PID),
+                        STARTED_AT_MS,
+                        dir,
+                        reason,
+                    ],
+                )
+                .expect("seed unconfirmed action");
+            });
+        };
+
+        // 1. 同设备 unconfirmed 调用 abandon_unconfirmed：state 保持 unconfirmed，reason_code = user_abandoned
+        seed_unconfirmed("act_self_unc", DEVICE_ID, None);
+        let abandoned = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_self_unc")
+            .await
+            .expect("abandon_unconfirmed must succeed for owner");
+        assert_eq!(abandoned.state, ActionState::Unconfirmed);
+        assert_eq!(
+            abandoned.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+
+        // 2. 异设备调用 abandon_unconfirmed 返回 OC_ACTION_NOT_FOUND（不泄露存在性）
+        let other_err = rig
+            .hub
+            .abandon_unconfirmed("dev-other", "act_self_unc")
+            .await
+            .expect_err("other device must be rejected");
+        assert_eq!(other_err.code, action_codes::NOT_FOUND);
+
+        // 3. 验证屏障 SQL 语义：
+        //    - 本设备已标记 user_abandoned 的 unconfirmed 不再阻塞本设备
+        //    - 本设备未放弃的 unconfirmed 仍阻塞本设备
+        //    - 异设备即使带 user_abandoned 的 unconfirmed 仍硬阻塞
+        let barrier_for = |actor_device: &str, cur_action: &str| -> bool {
+            rig.hub.store().with(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM opencode_native_actions a_other
+                        WHERE a_other.action_id <> ?1
+                          AND a_other.session_id = ?2
+                          AND a_other.directory = ?3
+                          AND (
+                            a_other.state IN ('dispatching', 'acknowledged')
+                            OR (
+                              a_other.state = 'unconfirmed'
+                              AND (a_other.device_id <> ?4 OR a_other.reason_code IS NOT ?5)
+                            )
+                          )
+                    )",
+                    rusqlite::params![
+                        cur_action,
+                        SESSION_ID,
+                        dir,
+                        actor_device,
+                        reason_words::USER_ABANDONED,
+                    ],
+                    |r| r.get(0),
+                )
+                .expect("query barrier")
+            })
+        };
+        assert!(
+            !barrier_for(DEVICE_ID, "act_next"),
+            "self abandoned unconfirmed must not block same device"
+        );
+        assert!(
+            barrier_for("dev-other", "act_next"),
+            "other device's abandoned unconfirmed must still hard-block"
+        );
+
+        // 本设备存在未放弃的 unconfirmed → 仍硬阻塞
+        seed_unconfirmed("act_self_active_unc", DEVICE_ID, None);
+        assert!(
+            barrier_for(DEVICE_ID, "act_next"),
+            "self non-abandoned unconfirmed must still block same device"
+        );
+
+        // 4. confirm_unknown 对活代际仍返回 OC_ACTION_STATE（契约未破坏）
+        let err = rig
+            .hub
+            .confirm_unknown(DEVICE_ID, "act_self_unc")
+            .await
+            .expect_err("confirm_unknown on live generation must still fail");
+        assert_eq!(err.code, action_codes::STATE);
     }
 }

@@ -446,6 +446,17 @@ export function nativeErrorCode(e: ApiError): string | null {
   return typeof raw === "string" && raw.length > 0 ? raw : null;
 }
 
+/** 是否为「修订号陈旧（revision stale）」导致的 `OC_BINDING_STALE`。
+ *  与真正的绑定死亡区分：仅当错误码为 `OC_BINDING_STALE` 且响应体 `reason` 或
+ *  `message` 明确包含 `revision`（忽略大小写）时返回 true。 */
+export function isRevisionStaleError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (nativeErrorCode(err) !== "OC_BINDING_STALE") return false;
+  const reason = typeof err.data?.reason === "string" ? err.data.reason : "";
+  const message = typeof err.data?.message === "string" ? err.data.message : "";
+  return /revision/i.test(reason) || /revision/i.test(message);
+}
+
 /** H5：**服务端统一端到端预算**（毫秒）的手机侧镜像常量——与后端
  *  `src-tauri/src/services/opencode_native/budget.rs::ACTION_E2E_BUDGET_MS` 同值
  *  （45s；两侧修改必须同步）。统一预算覆盖服务端动作链接收 → 正式回执全链；
@@ -1158,6 +1169,42 @@ export async function verifyOpenCodeAction(
   }
   if (!r.ok) {
     throw new ApiError(r.status, `opencode-action-verify ${r.status}`, await readErrorBody(r));
+  }
+  return (await r.json()) as ActionView;
+}
+
+/** 显式放弃本设备对某个 `unconfirmed` 动作的等待（仅解除本设备后续发送屏障，
+ *  不改变 `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。 */
+export async function abandonUnconfirmedOpenCodeAction(
+  actionId: string,
+  timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS
+): Promise<ActionView> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let r: Response;
+  try {
+    r = await fetch(
+      `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/abandon-unconfirmed`,
+      {
+        method: "POST",
+        signal: controller.signal,
+      }
+    );
+  } catch (e) {
+    if (isAbortError(e)) throw postTimeoutError("opencode-action-abandon-unconfirmed");
+    throw new ApiError(
+      null,
+      `MOBILE_NETWORK_FAIL:opencode-action-abandon-unconfirmed: opencode-action-abandon-unconfirmed 网络异常: ${String(e)}`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!r.ok) {
+    throw new ApiError(
+      r.status,
+      `opencode-action-abandon-unconfirmed ${r.status}`,
+      await readErrorBody(r)
+    );
   }
   return (await r.json()) as ActionView;
 }

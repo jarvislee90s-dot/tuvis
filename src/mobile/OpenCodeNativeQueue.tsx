@@ -7,6 +7,7 @@ import {
   fetchNativeOutbox,
   isConclusiveAction,
   isDefiniteRefusal,
+  isRevisionStaleError,
   nativeErrorCode,
   nativeErrorKey,
   newNativeActionId,
@@ -478,7 +479,11 @@ export default function OpenCodeNativeQueue({
           if (loadEpoch.current !== epoch) return false;
           setAnchor(storedAnchor(sessionId, readBindingToken, windowIdentity));
           setNoticeKey(nativeErrorKey(code) ?? "mobile.openCodeNative.outbox.readFailed");
-          if (!localOnly && code) onBindingRefusal?.(code);
+          if (isRevisionStaleError(error)) {
+            void load();
+          } else if (!localOnly && code) {
+            onBindingRefusal?.(code);
+          }
         } else {
           if (loadEpoch.current !== epoch) return false;
           // 网络异常/传输与响应类 409/未收录码：可能已写出，锚保留（只读核对）。

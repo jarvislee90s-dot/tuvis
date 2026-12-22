@@ -92,6 +92,7 @@ import {
 } from "./opencodeActionAnchors";
 import { fetchOpenCodeSessionActions, type OpenCodeActionListEntry } from "./opencodeNativeApi";
 import {
+  abandonUnconfirmedOpenCodeAction,
   clientMessageIdOf,
   enterOpenCodeNative,
   fetchFrozenOpenCodePendingCount,
@@ -101,6 +102,7 @@ import {
   isAbortError,
   isConclusiveAction,
   isDefiniteRefusal,
+  isRevisionStaleError,
   BINDING_DEAD_RESELECT_CODES,
   isOwnershipRefusalCode,
   nativeErrorCode,
@@ -1547,6 +1549,13 @@ export default function OpenCodeNativePanel({
             next.current ?? (settledRead ? pending.target : next.options[0]?.id) ?? "";
           const previousCurrent = agentCurrentRef.current;
           agentCurrentRef.current = next.current;
+          if (
+            next.current !== null &&
+            (settledRead || (previousCurrent !== null && next.current !== previousCurrent))
+          ) {
+            setAgentError(false);
+            setAgentNotice(null);
+          }
           // 保留仍有效的未提交候选；新列表不含该候选时不得继续提交旧值。
           setAgentChoice((prev) =>
             settledRead ||
@@ -1572,7 +1581,8 @@ export default function OpenCodeNativePanel({
             // 瞬时 503 / OC_READ_BUSY：有限次退避重试，且期间保留已加载的 mode/model 视图，
             // 避免空闲会话因一次瞬时锁忙丢失模式切换与模型名直到手动刷新。
             retryTimer = setTimeout(() => {
-              if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
+              if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current)
+                return;
               runFetch(attempt + 1);
             }, retryDelaysMs[attempt]);
             return;
@@ -2025,8 +2035,14 @@ export default function OpenCodeNativePanel({
           setAnchor(null);
           // G4 patch7：拒绝码随槽留存——绑定死亡族（F5 实录：钉窗退出后重读重建
           // 不了绑定）据此挂「重新选择当前目标」入口；其余码不挂，文案不变。
-          setReceipt({ kind: "rejected", text: errorCopy(err), code });
-          recordBindingRefusal(code);
+          // 修订号陈旧（revision stale）不是绑定死亡，不得触发 bindingDeadReceipt 或锁 writeGateOpen。
+          const revisionStale = isRevisionStaleError(err);
+          setReceipt({ kind: "rejected", text: errorCopy(err), code: revisionStale ? null : code });
+          if (revisionStale) {
+            refresh();
+          } else {
+            recordBindingRefusal(code);
+          }
           return;
         }
         // 其余一律按**结局未知**（网络层异常、传输/服务/响应类 409、未收录码）：
@@ -2155,7 +2171,12 @@ export default function OpenCodeNativePanel({
     setVerifyMissing(false);
     setVerifyErrorCode(null);
     setReceipt({ kind: "abandoned" });
-  }, [sessionId, windowIdentity]);
+    if (actionId) {
+      void abandonUnconfirmedOpenCodeAction(actionId)
+        .then(() => refresh())
+        .catch(() => undefined);
+    }
+  }, [refresh, sessionId, windowIdentity]);
 
   /** 撤回 + **读回**：`DELETE /inbox/{id}` 的 204 不是撤回证据（任务 0 已证），
    *  条目只有在那之后的读回里消失才算撤回。能力未放行时连尝试都不做（F4）。 */
@@ -3561,7 +3582,7 @@ export default function OpenCodeNativePanel({
         return;
       if (err instanceof ApiError && err.status !== null && err.status < 500) {
         setStopReceipt({ kind: "error", reason: code ?? "" });
-        if (isDefiniteRefusal(code)) recordBindingRefusal(code);
+        if (isDefiniteRefusal(code) && !isRevisionStaleError(err)) recordBindingRefusal(code);
         refresh();
       } else {
         // 写请求已发出但回执丢失：停止是幂等语义，但重复点击可能停到下一个回合，故只提示未知。
@@ -3910,7 +3931,9 @@ export default function OpenCodeNativePanel({
       if (agentActionEpochRef.current !== actionEpoch || readBindingRef.current !== actionBinding)
         return;
       if (err instanceof ApiError && err.status !== null && err.status < 500) {
-        if (code === "OC_ACTION_CONFLICT") {
+        if (isRevisionStaleError(err)) {
+          refresh();
+        } else if (code === "OC_ACTION_CONFLICT") {
           // 「等当前回合结束再切换」是可执行的失败原因：放失败槽就地显示。
           setAgentNotice(i18n.t("mobile.openCodeNative.mode.modeBusy"));
         } else {
@@ -5273,6 +5296,7 @@ export default function OpenCodeNativePanel({
       )}
       {!sendAllowed &&
         view !== null &&
+        (sendDecision ? !sendDecision.allowed : view.capabilities.send?.allowed !== true) &&
         !sendBlockedDuplicatedByGate &&
         // 整表归属门在场时由门统一解释；公共归属已证但仅 Send 被拒时
         // （bindingRequired=false + routeReasonCode 仍带旧原因码）必须显示
