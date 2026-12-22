@@ -25,6 +25,8 @@ fn parse_source_id(raw: &str) -> Option<UsageSourceId> {
 }
 
 /// 把一行数据库记录解码为规则；形状异常（绕过 CHECK 的脏数据）必须响亮失败。
+/// 未知 `sourceId`（如更高版本/开发分支写入的工具）记 warn 并返回 `Ok(None)` 跳过，
+/// 不拖垮整体别名查询且不删库里原始行。
 fn decode_alias(
     id: String,
     kind_raw: String,
@@ -32,7 +34,7 @@ fn decode_alias(
     source_raw: Option<String>,
     model_id: Option<String>,
     display_name: String,
-) -> Result<ProviderAliasRule, UsageError> {
+) -> Result<Option<ProviderAliasRule>, UsageError> {
     match kind_raw.as_str() {
         "provider" => {
             if provider_raw.as_deref().is_none_or(|raw| raw.is_empty())
@@ -44,14 +46,14 @@ fn decode_alias(
                     format!("provider row {id:?} has an invalid shape"),
                 ));
             }
-            Ok(ProviderAliasRule {
+            Ok(Some(ProviderAliasRule {
                 id,
                 kind: ProviderAliasKind::Provider,
                 provider: provider_raw,
                 source_id: None,
                 model_id: None,
                 display_name,
-            })
+            }))
         }
         "toolModel" => {
             if provider_raw.is_some() || source_raw.is_none() || model_id.is_none() {
@@ -61,20 +63,20 @@ fn decode_alias(
                 ));
             }
             let raw_source = source_raw.unwrap_or_default();
-            let source_id = parse_source_id(&raw_source).ok_or_else(|| {
-                db_failed(
-                    "provider alias decode failed",
-                    format!("toolModel row {id:?} has unknown sourceId {raw_source:?}"),
-                )
-            })?;
-            Ok(ProviderAliasRule {
+            let Some(source_id) = parse_source_id(&raw_source) else {
+                log::warn!(
+                    "usage provider alias: skipping toolModel row {id:?} with unknown sourceId {raw_source:?}"
+                );
+                return Ok(None);
+            };
+            Ok(Some(ProviderAliasRule {
                 id,
                 kind: ProviderAliasKind::ToolModel,
                 provider: None,
                 source_id: Some(source_id),
                 model_id,
                 display_name,
-            })
+            }))
         }
         other => Err(db_failed(
             "provider alias decode failed",
@@ -109,14 +111,9 @@ pub fn load_aliases_conn(conn: &Connection) -> Result<Vec<ProviderAliasRule>, Us
     for row in rows {
         let (id, kind, provider, source, model, display_name) =
             row.map_err(|e| db_failed("provider alias row read failed", e))?;
-        aliases.push(decode_alias(
-            id,
-            kind,
-            provider,
-            source,
-            model,
-            display_name,
-        )?);
+        if let Some(alias) = decode_alias(id, kind, provider, source, model, display_name)? {
+            aliases.push(alias);
+        }
     }
     Ok(aliases)
 }
@@ -226,4 +223,73 @@ pub fn delete_alias_conn(conn: &Connection, id: &str) -> Result<(), UsageError> 
     )
     .map_err(|e| db_failed("provider alias delete failed", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_provider_alias (
+                id           TEXT PRIMARY KEY,
+                kind         TEXT NOT NULL CHECK(kind IN ('provider','toolModel')),
+                provider_raw TEXT,
+                source_id    TEXT,
+                model_id     TEXT,
+                display_name TEXT NOT NULL,
+                created_at   INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL,
+                CHECK (
+                    (kind = 'provider' AND provider_raw IS NOT NULL AND provider_raw <> ''
+                     AND source_id IS NULL AND model_id IS NULL)
+                    OR
+                    (kind = 'toolModel' AND provider_raw IS NULL
+                     AND source_id IS NOT NULL AND model_id IS NOT NULL)
+                )
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn load_aliases_skips_unknown_source_id_without_deleting_row() {
+        let conn = mem_conn();
+        conn.execute(
+            "INSERT INTO usage_provider_alias
+             (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+             VALUES ('a1', 'provider', 'openai', NULL, NULL, 'OpenAI', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_provider_alias
+             (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+             VALUES ('a2', 'toolModel', NULL, 'codex', 'gpt-5', 'Codex GPT-5', 2, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_provider_alias
+             (id, kind, provider_raw, source_id, model_id, display_name, created_at, updated_at)
+             VALUES ('a3', 'toolModel', NULL, 'antigravity-app', 'gemini-4-neon-high', 'AG', 3, 3)",
+            [],
+        )
+        .unwrap();
+
+        let aliases = load_aliases_conn(&conn).expect("unknown sourceId should be skipped");
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].id, "a1");
+        assert_eq!(aliases[1].id, "a2");
+        assert_eq!(aliases[1].source_id, Some(UsageSourceId::Codex));
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_provider_alias", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 3, "raw unknown sourceId row must remain in database");
+    }
 }
