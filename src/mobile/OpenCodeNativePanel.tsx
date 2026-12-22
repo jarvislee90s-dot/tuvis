@@ -4300,7 +4300,7 @@ export default function OpenCodeNativePanel({
           </div>
         )}
       {((agentViewApplicable && agentView !== null && agentView.options.length > 0) ||
-        outboxControl !== null) && (
+        outboxControl?.paused === true) && (
         <div data-testid="native-mode" className="text-xs">
           <dialog
             ref={modeDialog}
@@ -4354,26 +4354,19 @@ export default function OpenCodeNativePanel({
                     {modeOpen && modeReceipts}
                   </>
                 )}
-                {outboxControl !== null && (
+                {outboxControl?.paused === true && (
                   <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--bd)] pt-2">
                     <button
                       type="button"
                       data-testid="session-options-outbox-pause"
-                      disabled={
-                        outboxControl.busy ||
-                        (outboxControl.paused ? !outboxControl.canResume : !outboxControl.canPause)
-                      }
+                      disabled={outboxControl.busy || !outboxControl.canResume}
                       onClick={outboxControl.toggle}
                       className="rounded-full bg-[var(--cd)] px-2.5 py-1 text-xs text-[var(--tx)] disabled:opacity-40"
                     >
-                      {outboxControl.paused
-                        ? i18n.t("mobile.openCodeNative.outbox.resume")
-                        : i18n.t("mobile.openCodeNative.outbox.pause")}
+                      {i18n.t("mobile.openCodeNative.outbox.resume")}
                     </button>
                     <span className="text-xs text-[var(--mut)]">
-                      {outboxControl.paused
-                        ? i18n.t("mobile.openCodeNative.outbox.pausedInline")
-                        : i18n.t("mobile.openCodeNative.outbox.activeInline")}
+                      {i18n.t("mobile.openCodeNative.outbox.pausedInline")}
                     </span>
                   </div>
                 )}
@@ -5320,7 +5313,7 @@ export default function OpenCodeNativePanel({
             />
           </>
         )}
-        {(currentMode !== null || outboxControl !== null) && (
+        {(currentMode !== null || outboxControl?.paused === true) && (
           <button
             type="button"
             className="composer-summary"
