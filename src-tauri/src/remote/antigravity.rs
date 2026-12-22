@@ -114,6 +114,10 @@ pub(super) fn retain_archived(
     rows: &mut Vec<crate::database::SessionArchiveRow>,
     displayed: &[Session],
 ) {
+    rows.retain(|row| {
+        row.agent_type != "antigravity"
+            || super::candidate_scope_allows_session("antigravity", &row.session_id)
+    });
     if !rows.iter().any(|row| row.agent_type == "antigravity") {
         return;
     }
@@ -190,6 +194,17 @@ impl Binding {
 
 impl Scope<'_> {
     fn device(&self) -> Result<(), StatusCode> {
+        self.device_with_scope(super::candidate_scope_allows_session)
+    }
+
+    fn device_with_scope(
+        &self,
+        allows_session: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<(), StatusCode> {
+        // 专用读链早于通用 handler 分流，仍须在访问快照、归档或文件前通过同一候选围栏。
+        if !allows_session("antigravity", self.sid) {
+            return Err(StatusCode::FORBIDDEN);
+        }
         if self.device.is_empty() || self.host.is_empty() {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -549,6 +564,26 @@ mod tests {
     };
     use crate::session::SessionsResponse;
     use std::sync::Mutex;
+
+    #[test]
+    fn agy_candidate_scope_is_required_before_host_or_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut st, _) = fixture(temp.path());
+        st.host_source = Box::new(|| panic!("denied scope must not look up host or sources"));
+        let scope = Scope {
+            state: &st,
+            device: "paired",
+            host: "test-host-stable",
+            sid: "agy:cli:100:1:test",
+        };
+        assert_eq!(
+            scope.device_with_scope(|tool, sid| {
+                assert_eq!((tool, sid), ("antigravity", scope.sid));
+                false
+            }),
+            Err(StatusCode::FORBIDDEN),
+        );
+    }
 
     #[test]
     fn agy_history_rechecks_version_and_device_after_read() {

@@ -5792,7 +5792,10 @@ fn installed_create_tools() -> Vec<String> {
     crate::inject::create::CREATE_TOOLS
         .iter()
         .filter(|&&t| match t {
-            "antigravity" => crate::inject::create::tool_installed(t),
+            "antigravity" => {
+                api::candidate_scope_allows_session("antigravity", "")
+                    && crate::inject::create::tool_installed(t)
+            }
             _ => crate::linker::program_locator::is_tool_launchable(t),
         })
         .map(|t| t.to_string())

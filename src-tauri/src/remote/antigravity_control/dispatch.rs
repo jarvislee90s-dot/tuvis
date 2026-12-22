@@ -1497,6 +1497,7 @@ pub(super) fn upload_target(
     sid: &str,
     token: &str,
 ) -> Result<Target, StatusCode> {
+    verify_host(st, host, sid)?;
     if !attachment_allowed(rt) {
         return Err(DENIED);
     }

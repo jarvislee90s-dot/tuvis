@@ -24765,7 +24765,10 @@ pub async fn session_create(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionCreateReq>,
 ) -> Response {
-    if antigravity::target(&req.tool, "") && !req.extra.is_empty() {
+    if antigravity::target(&req.tool, "")
+        && (!req.extra.is_empty() || !candidate_scope_allows_session("antigravity", ""))
+    {
+        // D21 没有既有会话可供候选批准；原生 Codex 隔离候选不启动新的 Antigravity。
         return antigravity::denied();
     }
     // ① 设备身份（防御 403 + 花名；管线全程持有——不依赖手机持续在线）
@@ -26140,6 +26143,11 @@ pub async fn session_create_status(
             return response;
         }
         let requested_tool = params.get("tool").map(|value| value.trim()).unwrap_or("");
+        if antigravity::target(requested_tool, "")
+            && !candidate_scope_allows_session("antigravity", "")
+        {
+            return antigravity::denied();
+        }
         // **C-7**：读库错误/坏 JSON ≠ 任务不存在。旧实现折叠成 None 后回 404——
         // 前端据此引导重新发起（可能二次起窗/重发首句）。Unreadable 回 503 +
         // request_unreadable，只有真正缺行才 404。
@@ -27595,7 +27603,11 @@ pub async fn create_projects(
             };
         // 快照优先（活跃 + 展示形态优先）；畸形时间按当前时间兜底（sessions_archived
         // 软归档合成条目同款——活会话不该因时间串畸形而消失）
+        let agy_projects_allowed = candidate_scope_allows_session("antigravity", "");
         for s in (st2.session_source)().sessions {
+            if !agy_projects_allowed && s.agent_type == crate::session::AgentType::Antigravity {
+                continue;
+            }
             let seen = parse_rfc3339_utc(&s.last_activity_at).unwrap_or_else(chrono::Utc::now);
             merge(
                 &s.project_path,
@@ -27607,6 +27619,9 @@ pub async fn create_projects(
         }
         // 归档行：过 N 天窗（畸形时间行防御性排除，sessions_archived 同规）
         for row in (st2.archive_source)() {
+            if !agy_projects_allowed && row.agent_type == "antigravity" {
+                continue;
+            }
             let Some(seen) = parse_rfc3339_utc(&row.last_seen) else {
                 continue;
             };

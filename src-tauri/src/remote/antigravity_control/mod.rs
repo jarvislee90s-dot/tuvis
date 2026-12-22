@@ -46,6 +46,9 @@ fn device(headers: &HeaderMap) -> Result<String, StatusCode> {
     gate::extract_device(headers).ok_or(DENIED)
 }
 fn verify_host(st: &RemoteState, host: &str, sid: &str) -> Result<(), StatusCode> {
+    if !api::candidate_scope_allows_session("antigravity", sid) {
+        return Err(DENIED);
+    }
     if !id(host) || sid.len() > 512 || parse_session_id(sid).is_none() {
         return Err(BAD);
     }
