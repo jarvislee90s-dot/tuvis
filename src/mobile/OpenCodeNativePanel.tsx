@@ -4370,11 +4370,11 @@ export default function OpenCodeNativePanel({
                         ? i18n.t("mobile.openCodeNative.outbox.resume")
                         : i18n.t("mobile.openCodeNative.outbox.pause")}
                     </button>
-                    {outboxControl.paused && (
-                      <span className="text-xs text-[var(--mut)]">
-                        {i18n.t("mobile.openCodeNative.outbox.pausedInline")}
-                      </span>
-                    )}
+                    <span className="text-xs text-[var(--mut)]">
+                      {outboxControl.paused
+                        ? i18n.t("mobile.openCodeNative.outbox.pausedInline")
+                        : i18n.t("mobile.openCodeNative.outbox.activeInline")}
+                    </span>
                   </div>
                 )}
               </div>
@@ -4923,6 +4923,8 @@ export default function OpenCodeNativePanel({
                 }
                 disabledDecisions={
                   owned &&
+                  !readFailed &&
+                  !bindingRequired &&
                   (!writeGateOpen ||
                     view.permissionsUnavailable ||
                     hasUnresolvedAction(

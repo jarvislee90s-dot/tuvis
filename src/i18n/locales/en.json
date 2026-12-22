@@ -4838,6 +4838,7 @@
         "abandonVerification": "Dismiss verification (does not cancel or resend)",
         "pause": "Pause delivery",
         "resume": "Resume delivery",
+        "activeInline": "Auto-dispatch active",
         "pausedInline": "Delivery paused: messages stay local",
         "prioritize": "Send now",
         "prioritizeInterrupt": "Interrupt & send",

@@ -4838,6 +4838,7 @@
         "abandonVerification": "放弃本次核对（不会撤销或重发）",
         "pause": "暂停派发",
         "resume": "恢复派发",
+        "activeInline": "自动派发中",
         "pausedInline": "派发已暂停：消息先留在本地",
         "prioritize": "立即发送",
         "prioritizeInterrupt": "插队",
