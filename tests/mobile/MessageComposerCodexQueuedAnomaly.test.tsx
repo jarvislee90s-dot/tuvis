@@ -394,6 +394,7 @@ describe("MessageComposer：正常路径与共享绑定守卫对照", () => {
       />
     );
     await screen.findByTestId("composer-input");
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("composer-send"));
     await waitFor(() => expect(sendCalls()).toHaveLength(1));
     await waitFor(() => expect(screen.queryByTestId("send-receipt-delivering")).toBeNull(), {
@@ -425,6 +426,7 @@ describe("MessageComposer：正常路径与共享绑定守卫对照", () => {
       />
     );
     await screen.findByTestId("composer-input");
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
     fireEvent.click(screen.getByTestId("composer-send"));
     await screen.findByTestId("codex-recovery-panel");
 
