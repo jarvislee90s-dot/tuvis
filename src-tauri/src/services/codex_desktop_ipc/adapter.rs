@@ -338,9 +338,12 @@ struct AdapterInner {
     answer_validity: Arc<super::answer_validity::AnswerValidityLedger>,
     followings: Mutex<FollowingSet>,
     remote_write_generation: Arc<super::observation::RemoteWriteGeneration>,
-    /// 与解除屏障事务共享的纯内存有界同步点：镜像发布、连接失效与写许可撤销在临界点
-    /// 短暂进出该锁；绝不跨 `.await`，绝不在锁内查库。
-    final_gate_sync: std::sync::Mutex<()>,
+    /// 与解除屏障 SQLite 落账共享的串行化锁（`tokio::sync::Mutex`）：
+    /// 所有实时状态变更（`mirror.apply`、失效、`epoch` 换代、`conn` 置位关闭、写权限撤销）
+    /// 均在**实际修改状态之前**取得该锁；解除提交仅在 `spawn_blocking` 线程经 `blocking_lock`
+    /// 持锁核验并 `tx.commit()`。锁序：`permit_gate -> DeviceStore -> final_gate_sync -> (conn / mirrors)`。
+    /// 绝不在此锁内读取设置库、绝不反向获取 `permit_gate` 或 `DeviceStore`。
+    final_gate_sync: Arc<tokio::sync::Mutex<()>>,
     estimate_pins: std::sync::atomic::AtomicUsize,
     connection_lifecycle: tokio::sync::Mutex<()>,
     release_follow_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -873,6 +876,40 @@ pub enum RelayTailEvidence {
     },
 }
 
+#[cfg(test)]
+type TestInsideFinalCommitGateHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+fn test_inside_final_commit_gate_hook(
+) -> &'static std::sync::Mutex<Option<TestInsideFinalCommitGateHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<TestInsideFinalCommitGateHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+pub(crate) struct TestInsideFinalCommitGateGuard;
+
+#[cfg(all(test, feature = "codex-native-queue-core"))]
+impl Drop for TestInsideFinalCommitGateGuard {
+    fn drop(&mut self) {
+        *test_inside_final_commit_gate_hook()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn run_test_inside_final_commit_gate_hook() {
+    let hook = test_inside_final_commit_gate_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveClearExpectation {
     pub epoch: u64,
@@ -1267,7 +1304,7 @@ impl DesktopIpcAdapter {
                 answer_validity,
                 followings: Mutex::new(FollowingSet::default()),
                 remote_write_generation: Arc::default(),
-                final_gate_sync: std::sync::Mutex::new(()),
+                final_gate_sync: Arc::new(tokio::sync::Mutex::new(())),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
                 release_follow_gate: std::sync::Mutex::new(None),
@@ -6408,8 +6445,9 @@ impl DesktopIpcAdapter {
         } else {
             profile
         };
-        // 双检：另一任务可能已重连（持 conn 锁期间不做其他锁操作）
+        // 双检：另一任务可能已重连（固定锁序 final_gate_sync → conn → target → profile）。
         let (conn, epoch) = {
+            let _sync = self.inner.final_gate_sync.lock().await;
             let mut guard = self.inner.conn.lock().await;
             if let Some(c) = guard.as_ref() {
                 if !c.is_closed() {
@@ -6437,6 +6475,7 @@ impl DesktopIpcAdapter {
                 self.conn_tuning(),
                 self.inner.late.clone(),
             );
+            conn.set_close_sync(Some(self.inner.final_gate_sync.clone()));
             // 终审 R2：写右判定随连接注入（每次新连接重新转发——连接级缝逐连接）
             {
                 let checker = self
@@ -7056,12 +7095,21 @@ impl DesktopIpcAdapter {
         self.inner.remote_write_generation.capture()
     }
 
-    /// 在与镜像发布、连接失效、写许可撤销共享的纯内存有界同步点内，核验目标实时状态并提交。
+    #[cfg(all(test, feature = "codex-native-queue-core"))]
+    pub(crate) fn install_test_inside_final_commit_gate_hook(
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> TestInsideFinalCommitGateGuard {
+        *test_inside_final_commit_gate_hook()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        TestInsideFinalCommitGateGuard
+    }
+
+    /// 在与镜像变更、连接关闭/换代及写权限撤销共享的串行化锁内，核验最新实时状态并提交 SQLite 事务。
     ///
-    /// 锁纪律：
-    /// - 调用方须在此之前完成所有可能等待的锁与设置库读取（本方法**不查设置库**、**不跨 `.await`**）；
-    /// - `conn` 与 `mirrors` 仅做 `try_lock`，且在调用 `commit()` 前**立即释放**；
-    /// - `commit()` 仅在 `final_gate_sync` 内执行。
+    /// 注意：**只能在 `tokio::task::spawn_blocking` 或非 async 线程调用**（内部使用 `blocking_lock`
+    /// 避免阻塞 IPC 异步工作线程）。`commit()` 会执行 SQLite 磁盘提交，因此本锁不是「纯内存锁」。
+    /// `conn` 与 `mirrors` 仅做 `try_lock` 且在 `commit()` 前释放；绝不在此锁内读取设置库。
     pub fn with_final_commit_gate<R, F>(
         &self,
         key: &ThreadKey,
@@ -7071,11 +7119,7 @@ impl DesktopIpcAdapter {
     where
         F: FnOnce() -> R,
     {
-        let _sync = self
-            .inner
-            .final_gate_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _sync = self.inner.final_gate_sync.blocking_lock();
         if expected.epoch == 0 || self.inner.epoch.load(Ordering::SeqCst) != expected.epoch {
             return Err(LiveCommitCheck::Unconfirmed);
         }
@@ -7128,6 +7172,8 @@ impl DesktopIpcAdapter {
         if gate_state != LiveCommitCheck::Clear {
             return Err(gate_state);
         }
+        #[cfg(test)]
+        run_test_inside_final_commit_gate_hook();
         Ok(commit())
     }
 
@@ -7759,16 +7805,17 @@ impl DesktopIpcAdapter {
         self.shutdown_if_unused().await;
     }
 
+    /// 异步串行撤销远程写权限：先持 `final_gate_sync`，再置 `remote_write_generation.stop()`。
+    pub async fn revoke_remote_writes_synced(&self) {
+        let _sync = self.inner.final_gate_sync.lock().await;
+        self.inner.remote_write_generation.stop();
+    }
+
     /// 关闭远程写权限；仍有测速租约时保留只读连接。
     pub fn begin_remote_shutdown(&self) -> bool {
+        let _guard = self.inner.final_gate_sync.try_lock();
         self.inner.remote_write_generation.stop();
-        {
-            let _sync = self
-                .inner
-                .final_gate_sync
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-        }
+        drop(_guard);
         if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
             self.begin_shutdown();
             true
@@ -7778,13 +7825,9 @@ impl DesktopIpcAdapter {
     }
 
     pub fn begin_shutdown(&self) {
+        let _guard = self.inner.final_gate_sync.try_lock();
         self.inner.remote_write_generation.stop();
         self.inner.stopping.store(true, Ordering::SeqCst);
-        let _sync = self
-            .inner
-            .final_gate_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// C4：从停机恢复（hub.start 热重启路径）——重新允许连接。
@@ -9970,11 +10013,11 @@ async fn handle_state_changed(
     // 退化为「先跑窗口动作再取快照」的无害定序——窗内完成的翻转/重发布随后被临界
     // 区内的最新观察吸收）。
     adapter.run_caps_observe_gate("state_changed");
-    // 短锁 2：原子应用
+    // 短锁 2：原子应用（先持 final_gate_sync，确保 mirror.apply 与解除屏障提交严格串行）。
     let mut fresh: Option<(ThreadProjection, Option<AuthorizedHintObservation>)> = None;
     let mut need_recover = false;
     let mut history_needed = false;
-    // T02：暂停事实在镜像锁外读取（锁内不读 DB）。
+    let _final_gate_guard = adapter.inner.final_gate_sync.lock().await;
     {
         let mut mirrors = adapter.inner.mirrors.lock().await;
         let Some(mirror) = mirrors.get_mut(&key) else {
@@ -10209,14 +10252,8 @@ async fn handle_state_changed(
             adapter.overlay_question_display_locked(&key, Some(mirror), projection);
         }
     }
+    drop(_final_gate_guard);
     if fresh.is_some() || need_recover {
-        {
-            let _sync = adapter
-                .inner
-                .final_gate_sync
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-        }
         adapter.notify_auto_relay_mirror_change();
     }
     if need_recover {
@@ -10659,6 +10696,7 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
     adapter.run_caps_observe_gate("client_status_changed");
     let mut projections = Vec::new();
     {
+        let _final_gate_guard = adapter.inner.final_gate_sync.lock().await;
         let mut mirrors = adapter.inner.mirrors.lock().await;
         // 复审 round 6（Q1）：caps 与盖章同一临界区（Q1① 同款论证与锁纪律）。
         let caps = adapter.effective_projection_caps();
@@ -10674,13 +10712,6 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
         }
     }
     if !projections.is_empty() {
-        {
-            let _sync = adapter
-                .inner
-                .final_gate_sync
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-        }
         adapter.notify_auto_relay_mirror_change();
     }
     {
@@ -10748,6 +10779,7 @@ async fn mark_all_mirrors_stale(adapter: &DesktopIpcAdapter, invalidate: bool) {
     adapter.run_caps_observe_gate("mark_all_mirrors_stale");
     let mut projections = Vec::new();
     {
+        let _final_gate_guard = adapter.inner.final_gate_sync.lock().await;
         let mut mirrors = adapter.inner.mirrors.lock().await;
         // 复审 round 6（Q1）：caps 与盖章同一临界区（Q1① 同款论证与锁纪律）。
         let caps = adapter.effective_projection_caps();
@@ -10774,13 +10806,6 @@ async fn mark_all_mirrors_stale(adapter: &DesktopIpcAdapter, invalidate: bool) {
         }
     }
     if !projections.is_empty() {
-        {
-            let _sync = adapter
-                .inner
-                .final_gate_sync
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-        }
         adapter.notify_auto_relay_mirror_change();
     }
     for (key, p) in projections {

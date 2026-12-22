@@ -7616,6 +7616,289 @@ mod ordinary_nq_force_continue_tests {
         let resp4 = f.app.clone().oneshot(other_req).await.expect("resp4");
         assert_eq!(resp4.status(), StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn handler_rejects_when_write_revoked_before_commit() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let _commit_pause = super::install_test_before_nq_commit_hook(Arc::new(move || {
+            let entered_c = entered_c.clone();
+            let release_c = release_c.clone();
+            Box::pin(async move {
+                entered_c.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_c.notified()).await;
+            })
+        }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("commit pause reached");
+
+        f.hub.adapter.revoke_remote_writes_synced().await;
+        release.notify_one();
+        let resp = req_task.await.expect("req join").expect("resp");
+
+        assert_target_not_inputtable(resp, "状态无法确认").await;
+        assert!(has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit);
+    }
+
+    #[tokio::test]
+    async fn handler_commit_gate_blocks_concurrent_write_revoke_until_committed() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let _hook = install_test_reconcile_busy_hook(Arc::new(|_| Ok(NqBusy::Idle)));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+        let _inside_guard =
+            DesktopIpcAdapter::install_test_inside_final_commit_gate_hook(Arc::new(move || {
+                let _ = entered_tx.try_send(());
+                if let Some(rx) = release_rx.lock().expect("rx lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }));
+        let mut f = build_handler_fixture(true);
+        let mut peer = f.peer.take().expect("peer");
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let init_driver = tokio::spawn(async move {
+            drive_snapshot(&mut peer, vec![], "idle").await;
+            peer
+        });
+        let _ = f
+            .hub
+            .adapter
+            .ensure_thread(&key)
+            .await
+            .expect("initial clear");
+        let _peer = init_driver.await.expect("init driver");
+
+        let before_audit = audit_count(&f.conn);
+        let app = f.app.clone();
+        let req_task = tokio::spawn(async move { app.oneshot(force_continue_req()).await });
+
+        // 等待解除线程真正通过核验并持有 `final_gate_sync`（提交尚未落盘）。
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("inside final commit gate reached")
+            .expect("entered open");
+
+        // 发起并发写权限撤销：它必须被同一把 `final_gate_sync` 挡住，不能在提交前生效。
+        let adapter_revoke = f.hub.adapter.clone();
+        let mut revoke_task = tokio::spawn(async move {
+            adapter_revoke.revoke_remote_writes_synced().await;
+        });
+        let write_gen_before = f.hub.adapter.capture_write_generation();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut revoke_task)
+                .await
+                .is_err(),
+            "revoke_remote_writes_synced must block until commit gate releases"
+        );
+        // 核验释放前 write_generation 未被撤销（仍与初始代际一致）。
+        assert_eq!(f.hub.adapter.capture_write_generation(), write_gen_before);
+
+        // 放行提交：解除必须成功（200 OK，审计 +1），随后并发撤销才完成。
+        release_tx.send(()).expect("release commit");
+        let resp = req_task.await.expect("req join").expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!has_active_barrier(&f.store));
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        tokio::time::timeout(Duration::from_secs(5), revoke_task)
+            .await
+            .expect("revoke finishes after commit")
+            .expect("revoke join");
+    }
+
+    #[tokio::test]
+    async fn legacy_route_retry_after_release_returns_200_even_with_static_gate_closed() {
+        let _lock = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _rt = install_test_runtime_guard();
+        let f = build_handler_fixture(true);
+        // 写入一条旧路由 DesktopIpc 的 unknown + 保守屏障动作。
+        let legacy_id = "act-legacy-fc-1";
+        let legacy_thread = "01999999-aaaa-7bbb-8ccc-222222222222";
+        let ctx = ActionContext {
+            action_id: legacy_id.into(),
+            device_id: DEVICE_ID.into(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: ThreadKey {
+                host_id: "local".into(),
+                thread_id: legacy_thread.into(),
+            },
+        };
+        f.store
+            .register(&ctx, ActionKind::Send, None, None, "h-legacy", Some("old"))
+            .expect("register legacy");
+        assert!(f
+            .store
+            .reserve(legacy_id, ControlRoute::DesktopIpc)
+            .expect("reserve legacy"));
+        f.store
+            .finish_with_turn_barrier(
+                &ActionReceipt {
+                    action_id: legacy_id.into(),
+                    delivery: Delivery::UnknownDelivery,
+                    route: ControlRoute::DesktopIpc,
+                    turn_id: None,
+                    envelope_id: None,
+                    reason_code: Some("rpc_timeout".into()),
+                },
+                None,
+            )
+            .expect("finish legacy unknown");
+
+        let before_audit = audit_count(&f.conn);
+        let mk_req = |cookie: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/m/api/v1/codex/queue/force-continue")
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(Body::from(
+                    serde_json::json!({ "actionId": legacy_id }).to_string(),
+                ))
+                .expect("legacy req")
+        };
+
+        // 1. 静态门开启 → 首次解除 200 OK，审计 +1
+        let r1 = f.app.clone().oneshot(mk_req(COOKIE)).await.expect("r1");
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 2. 切到静态门关闭的 hub（同 SQLite 库）→ 同属主重试仍应 200 OK 且审计不增加
+        let device_store = DeviceStore::Owned(f.conn.clone());
+        let (io, _peer) = TestPeer::new();
+        let closed_adapter = Arc::new(DesktopIpcAdapter::new(
+            Arc::new(TestConnector::with_ios(vec![io])),
+            profile_for("windows", TEST_BUILD).expect("profile"),
+        ));
+        let closed_hub = Arc::new(CodexControlHub::with_adapter(
+            device_store.clone(),
+            closed_adapter,
+            false,
+        ));
+        let sessions_resp = SessionsResponse {
+            sessions: vec![],
+            total_count: 0,
+            waiting_count: 0,
+        };
+        let sessions_for_fresh = sessions_resp.clone();
+        let closed_st = Arc::new(RemoteState {
+            ui_config_source: Box::new(|| None),
+            subagent_source: std::collections::HashMap::new(),
+            subagent_message_source: std::collections::HashMap::new(),
+            capability_table: crate::inject::capability::new_table(),
+            session_source: Box::new(move || sessions_resp.clone()),
+            board_snapshot_source: None,
+            fresh_session_snapshot: Box::new(move |_| {
+                crate::adapter::scan_bus::FreshSnapshot::from(sessions_for_fresh.clone())
+            }),
+            pairing_counter: Box::new(Vec::new),
+            board_hidden_ids: Box::new(Vec::new),
+            board_hidden_hide: Arc::new(|_| 0usize),
+            board_hidden_unhide: Arc::new(|_| 0usize),
+            unread_mark_read: Arc::new(|_, _, _| ()),
+            session_close: Arc::new(|_| Ok(())),
+            store: device_store,
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId": "local" } }),
+            ),
+            confirm_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            message_source: Box::new(|_, _, _| Err("test stub".to_string())),
+            path_source: Box::new(|_, _, _| (Vec::new(), false)),
+            watcher_tx: tokio::sync::broadcast::channel(16).0,
+            sse_registry: Arc::new(crate::remote::server::SseRegistry::default()),
+            max_devices_source: Box::new(|| 3),
+            pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::new()),
+            global_pin_limiter: StdMutex::new(crate::remote::pin::PinRateLimiter::global()),
+            pin_source: Box::new(|| Some("1234".to_string())),
+            now_source: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            via_hosts_source: Box::new(|| None),
+            rate_bucket_channels_source: Box::new(Vec::new),
+            home_source: Box::new(|| None),
+            injector: Arc::new(crate::inject::engine::RealInjector),
+            opencode_native: Arc::new(crate::services::opencode_native::NativeHub::new(
+                DeviceStore::global(),
+            )),
+            resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
+            create_hub: Arc::new(crate::remote::server::CreateTaskHub::stub()),
+            archive_source: Box::new(Vec::new),
+            archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
+            confirm_probe: Arc::new(|_, _, _| true),
+            dialog_probe: Arc::new(|_, _| None),
+            screen_probe: Arc::new(|_, _| None),
+            codex_control: closed_hub,
+            desktop_language: Default::default(),
+            dsh_control: crate::services::dsh_control::disabled_arc(),
+            dsh_auto_adapt_source: Arc::new(
+                crate::services::dsh_control::production::dsh_auto_adapt_enabled,
+            ),
+            dsh_console_mount: None,
+            dsh_console_upstream_source: None,
+        });
+        let closed_app = router(closed_st);
+        let r2 = closed_app
+            .clone()
+            .oneshot(mk_req(COOKIE))
+            .await
+            .expect("r2");
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(audit_count(&f.conn), before_audit + 1);
+
+        // 3. 非属主设备重试仍应 404
+        {
+            let conn = f.conn.lock().expect("conn");
+            persist_device(
+                &conn,
+                &NewDevice {
+                    id: "other-dev-legacy".into(),
+                    name: "Other".into(),
+                    ua: "ua-other".into(),
+                    origin_ip: "127.0.0.3".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis() - 60_000,
+                },
+            )
+            .expect("persist other");
+        }
+        let r3 = closed_app
+            .oneshot(mk_req("mam_device=other-dev-legacy"))
+            .await
+            .expect("r3");
+        assert_eq!(r3.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 // ============================================================
@@ -7671,6 +7954,18 @@ pub async fn queue_force_continue(
         Ok(None) => return error_body(StatusCode::NOT_FOUND, "no_action", None),
         Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     };
+    // 成员共享同一实际发送的屏障；属主核对在重定向之前完成。
+    let action_id = match store.canonical_batch_action_id(&action_id) {
+        Ok(id) => id,
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    };
+    // Task 2 (P2)：已人工解除过屏障的属主重试（无论旧路由还是 ordinary NQ）在任何
+    // 静态/在线门禁之前直接回 200（零在线检查、零审计、零接力）。
+    match store.already_force_released_view(&action_id, &device_id) {
+        Ok(Some(view)) => return action_view_response(view),
+        Ok(None) => {}
+        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    }
     #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
     let is_ordinary_nq = {
         use crate::services::codex_desktop_ipc::types::ControlRoute;
@@ -7689,17 +7984,6 @@ pub async fn queue_force_continue(
                 serde_json::json!({ "error": code, "reasonCode": code, "reason": reason }),
             );
         }
-    }
-    // 成员共享同一实际发送的屏障；属主核对在重定向之前完成。
-    let action_id = match store.canonical_batch_action_id(&action_id) {
-        Ok(id) => id,
-        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
-    };
-    // Task 2 (P2)：已人工解除过屏障的属主重试直接回 200（零在线门禁、零审计、零接力）。
-    match store.already_force_released_view(&action_id, &device_id) {
-        Ok(Some(view)) => return action_view_response(view),
-        Ok(None) => {}
-        Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
     }
     let key = local_key(&action_thread_id(store, &action_id));
     // Task2：受限目标（静态门关闭 / 候选授权范围内）在**任何持久变更前**拒绝；
@@ -7804,13 +8088,21 @@ pub async fn queue_force_continue(
     let release = if let Some(expected) = nq_commit_expectation {
         #[cfg(test)]
         run_test_before_nq_commit_hook().await;
-        let adapter = st.codex_control.adapter.clone();
+        // 将 `blocking_lock` 与 SQLite `tx.commit()` 移到阻塞线程池，不阻塞 IPC 异步工作线程。
+        let store_bg = store.clone();
+        let adapter_bg = st.codex_control.adapter.clone();
         let gate_key = key.clone();
-        match store.force_release_barrier_with_commit_gate(&action_id, &device_id, |commit| {
-            adapter.with_final_commit_gate(&gate_key, expected, commit)
-        }) {
-            Ok(Ok(v)) => v,
-            Ok(Err(check)) => {
+        let action_bg = action_id.clone();
+        let device_bg = device_id.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            store_bg.force_release_barrier_with_commit_gate(&action_bg, &device_bg, |commit| {
+                adapter_bg.with_final_commit_gate(&gate_key, expected, commit)
+            })
+        })
+        .await;
+        match joined {
+            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Err(check))) => {
                 use crate::services::codex_desktop_ipc::adapter::LiveCommitCheck;
                 let reason = match check {
                     LiveCommitCheck::Busy => "CODEX_TARGET_NOT_INPUTTABLE: 目标状态不可输入（当前线程正忙或状态证据冲突），请先等待完成或停止后再解除",
@@ -7819,8 +8111,15 @@ pub async fn queue_force_continue(
                 };
                 return error_body(StatusCode::CONFLICT, "target_not_inputtable", Some(reason));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 log::error!("codex/queue/force-continue 解除失败: {e}");
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
+                );
+            }
+            Err(join_err) => {
+                log::error!("codex/queue/force-continue 提交任务异常: {join_err}");
                 return json_no_store(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::json!({ "error": "internal" }),
