@@ -6549,7 +6549,8 @@ mod ordinary_nq_force_continue_tests {
     const COOKIE: &str = "mam_device=dev-fc-1";
     const TEST_BUILD: &str = "26.1013.3656.0";
 
-    static ORDINARY_NQ_HANDLER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static ORDINARY_NQ_HANDLER_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     struct TestPeer {
         io: DuplexStream,
@@ -6835,7 +6836,9 @@ mod ordinary_nq_force_continue_tests {
             unread_mark_read: Arc::new(|_, _, _| ()),
             session_close: Arc::new(|_| Ok(())),
             store: device_store,
-            host_source: Box::new(|| serde_json::json!({ "host": { "name": "t", "hostId": "local" } })),
+            host_source: Box::new(
+                || serde_json::json!({ "host": { "name": "t", "hostId": "local" } }),
+            ),
             confirm_source: Box::new(|_, _, _| Err("test stub".to_string())),
             message_source: Box::new(|_, _, _| Err("test stub".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -6910,7 +6913,10 @@ mod ordinary_nq_force_continue_tests {
             .any(|id| id == ACTION_ID)
     }
 
-    async fn assert_target_not_inputtable(resp: axum::response::Response, expected_reason_part: &str) {
+    async fn assert_target_not_inputtable(
+        resp: axum::response::Response,
+        expected_reason_part: &str,
+    ) {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
             .await
@@ -6943,11 +6949,18 @@ mod ordinary_nq_force_continue_tests {
             drive_snapshot(&mut peer, vec![pending_req], "idle").await;
             let extra = peer.recv_optional(150).await;
             assert!(
-                extra.as_ref().is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+                extra
+                    .as_ref()
+                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
                 "must not redispatch original message: {extra:?}"
             );
         });
-        let resp = f.app.clone().oneshot(force_continue_req()).await.expect("resp");
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
         driver.await.expect("driver");
 
         assert_target_not_inputtable(resp, "有未处理原生请求").await;
@@ -6964,7 +6977,12 @@ mod ordinary_nq_force_continue_tests {
         let before_audit = audit_count(&f.conn);
         assert!(has_active_barrier(&f.store));
 
-        let resp = f.app.clone().oneshot(force_continue_req()).await.expect("resp");
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
 
         assert_target_not_inputtable(resp, "状态无法确认").await;
         assert!(has_active_barrier(&f.store));
@@ -6985,11 +7003,18 @@ mod ordinary_nq_force_continue_tests {
             drive_snapshot(&mut peer, vec![], "idle").await;
             let extra = peer.recv_optional(150).await;
             assert!(
-                extra.as_ref().is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+                extra
+                    .as_ref()
+                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
                 "must not redispatch original message: {extra:?}"
             );
         });
-        let resp = f.app.clone().oneshot(force_continue_req()).await.expect("resp");
+        let resp = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp");
         driver.await.expect("driver");
 
         assert_target_not_inputtable(resp, "正忙或状态证据冲突").await;
@@ -7011,11 +7036,18 @@ mod ordinary_nq_force_continue_tests {
             drive_snapshot(&mut peer, vec![], "idle").await;
             let extra = peer.recv_optional(200).await;
             assert!(
-                extra.as_ref().is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
+                extra
+                    .as_ref()
+                    .is_none_or(|frame| frame["method"] != "thread-follower-start-turn"),
                 "must not redispatch original message: {extra:?}"
             );
         });
-        let resp1 = f.app.clone().oneshot(force_continue_req()).await.expect("resp1");
+        let resp1 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp1");
         let status1 = resp1.status();
         let body1 = axum::body::to_bytes(resp1.into_body(), 16 * 1024)
             .await
@@ -7029,7 +7061,12 @@ mod ordinary_nq_force_continue_tests {
         assert!(!has_active_barrier(&f.store));
         assert_eq!(audit_count(&f.conn), before_audit + 1);
 
-        let resp2 = f.app.clone().oneshot(force_continue_req()).await.expect("resp2");
+        let resp2 = f
+            .app
+            .clone()
+            .oneshot(force_continue_req())
+            .await
+            .expect("resp2");
         driver.await.expect("driver");
 
         assert_eq!(resp2.status(), StatusCode::OK);

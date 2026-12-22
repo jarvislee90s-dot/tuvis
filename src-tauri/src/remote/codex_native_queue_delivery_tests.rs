@@ -2341,9 +2341,7 @@ use super::codex_native_queue_reader::protocol::{
 use super::codex_native_queue_reader::reader_client::{
     ReaderCall, ReaderClient, ReaderClientError, ReaderOperation,
 };
-use crate::services::codex_formal_history::{
-    FormalTurnEvent, FormalWatermark,
-};
+use crate::services::codex_formal_history::{FormalTurnEvent, FormalWatermark};
 /// 脚本读者的可观测轨迹：按 op 记录调用次数与顺序。
 #[derive(Debug, Default)]
 pub(super) struct ReaderTrace {

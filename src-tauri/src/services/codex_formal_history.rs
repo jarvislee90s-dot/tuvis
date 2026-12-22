@@ -2934,7 +2934,8 @@ mod tests {
             (u64::from(stamp.identity.0), stamp.identity.1)
         };
         let mut file = std::fs::File::open(&path).unwrap();
-        let snapshot = read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-g1").unwrap();
+        let snapshot =
+            read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-g1").unwrap();
 
         let mut ref_hasher = Sha256::new();
         ref_hasher.update(prefix.as_bytes());
@@ -2945,7 +2946,10 @@ mod tests {
             "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"reasoning_delta\",\"text\":\"{}\"}}}}\n",
             "r".repeat(160)
         );
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let target_user = format!("{}\n", user("single target message"));
         f.write_all(target_user.as_bytes()).unwrap();
         ref_hasher.update(target_user.as_bytes());
@@ -2982,7 +2986,10 @@ mod tests {
         // 常量保留字节：结构体本体 + 1 个事件 + 2 个 64-byte hex 摘要，远小于后缀字节数。
         let retained_estimate = std::mem::size_of_val(&append)
             + append.events.capacity() * std::mem::size_of::<FormalTurnEvent>()
-            + append.stored_user_digest.as_ref().map_or(0, String::capacity)
+            + append
+                .stored_user_digest
+                .as_ref()
+                .map_or(0, String::capacity)
             + append
                 .unique_user_candidate
                 .as_ref()
@@ -3001,7 +3008,11 @@ mod tests {
         let small_limit = 512usize;
 
         // 1. 大完整行（> small_limit）在扩容前拒绝
-        let big_line = format!("{}\n{}\n", meta("t-g2"), user(&"a".repeat(small_limit + 128)));
+        let big_line = format!(
+            "{}\n{}\n",
+            meta("t-g2"),
+            user(&"a".repeat(small_limit + 128))
+        );
         std::fs::write(&path, &big_line).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         let stamp = file_stamp(&file).unwrap();
@@ -3034,7 +3045,8 @@ mod tests {
 
         // 3. 验证 read_line_bounded 在 reject_on_overflow=true 时 line_buf 容量不超 limit
         let payload = "x".repeat(4096);
-        let mut cursor = std::io::BufReader::with_capacity(256, std::io::Cursor::new(payload.as_bytes()));
+        let mut cursor =
+            std::io::BufReader::with_capacity(256, std::io::Cursor::new(payload.as_bytes()));
         let mut buf = Vec::new();
         let line = read_line_bounded(&mut cursor, &mut buf, Some(small_limit), true, |_| {})
             .expect("read_line_bounded should not io error");
@@ -3063,7 +3075,8 @@ mod tests {
         );
         let target_bytes: u64 = 132 * 1024 * 1024;
 
-        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path).unwrap());
+        let mut writer =
+            std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path).unwrap());
         let mut prefix_hasher = Sha256::new();
         let mut prefix_len = 0u64;
         let mut prefix_records = 0u64;
@@ -3101,7 +3114,10 @@ mod tests {
         // 追加 1 条 UserMessage + 尾半行（CRLF）
         let user1 = format!("{}\r\n", user("unique after 132MiB"));
         let tail = r#"{"type":"event_msg","payload":{"type":"partial"#;
-        let mut appender = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut appender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         appender.write_all(user1.as_bytes()).unwrap();
         prefix_hasher.update(user1.as_bytes());
         let user1_end = prefix_len + user1.len() as u64;
@@ -3144,9 +3160,14 @@ mod tests {
         );
 
         // 再追加第 2 条 UserMessage：unique_user_candidate 必须被撤销为 None
-        let mut appender = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut appender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let finish_tail_and_user2 = format!("_end\"}}}}\r\n{}\r\n", user("second user"));
-        appender.write_all(finish_tail_and_user2.as_bytes()).unwrap();
+        appender
+            .write_all(finish_tail_and_user2.as_bytes())
+            .unwrap();
         appender.flush().unwrap();
 
         let mut file = std::fs::File::open(&path).unwrap();
