@@ -61,25 +61,35 @@ pub fn read_view_frames(dir: &Path) -> Vec<ViewFrame> {
         .collect()
 }
 
-fn signed(exe: &Path) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewRefusal {
+    ProcessUnverified,
+    GenerationChanged,
+    FrameUnavailable,
+    SignaturePending,
+    SignatureUnverified,
+    WindowChanged,
+}
+
+fn signed(exe: &Path) -> Result<(), ViewRefusal> {
     use crate::services::antigravity_quota::{
         installed_path, signed_program, ProgramStamp, VerifiedCli,
     };
     use std::sync::Mutex;
     static CACHE: SignatureCache<ProgramStamp> = Mutex::new(None);
     let Ok(path) = installed_path() else {
-        return false;
+        return Err(ViewRefusal::SignatureUnverified);
     };
     let Ok(expected) = path.canonicalize() else {
-        return false;
+        return Err(ViewRefusal::SignatureUnverified);
     };
     if exe.canonicalize().ok().as_ref() != Some(&expected) {
-        return false;
+        return Err(ViewRefusal::SignatureUnverified);
     }
     let Ok(pin) = VerifiedCli::pin(path) else {
-        return false;
+        return Err(ViewRefusal::SignatureUnverified);
     };
-    cached(&CACHE, pin.stamp, || {
+    signature_check(&CACHE, pin.stamp, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -87,7 +97,11 @@ fn signed(exe: &Path) -> bool {
             .block_on(signed_program())
             .ok()
             .map(|cli| cli.stamp)
-    }) && pin.still_current()
+    })?;
+    if !pin.still_current() {
+        return Err(ViewRefusal::SignatureUnverified);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -100,22 +114,24 @@ enum Check {
 type SignatureCache<T> = std::sync::Mutex<Option<(T, Check)>>;
 
 /// 只保留默认安装文件的一次核验。扫描永不等待工作线程，失败短暂退避。
-fn cached<T: Copy + Eq + Send + 'static>(
+fn signature_check<T: Copy + Eq + Send + 'static>(
     cache: &'static SignatureCache<T>,
     stamp: T,
     verify: impl FnOnce() -> Option<T> + Send + 'static,
-) -> bool {
+) -> Result<(), ViewRefusal> {
     use std::time::{Duration, Instant};
-    let Ok(mut state) = cache.try_lock() else {
-        return false;
+    let mut state = match cache.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(ViewRefusal::SignaturePending),
+        Err(std::sync::TryLockError::Poisoned(_)) => return Err(ViewRefusal::SignatureUnverified),
     };
     match *state {
-        Some((_, Check::Pending)) => return false,
-        Some((key, Check::Passed)) if key == stamp => return true,
+        Some((_, Check::Pending)) => return Err(ViewRefusal::SignaturePending),
+        Some((key, Check::Passed)) if key == stamp => return Ok(()),
         Some((key, Check::Failed(at)))
             if key == stamp && at.elapsed() < Duration::from_secs(10) =>
         {
-            return false
+            return Err(ViewRefusal::SignatureUnverified);
         }
         _ => {}
     }
@@ -137,15 +153,33 @@ fn cached<T: Copy + Eq + Send + 'static>(
         .is_err()
     {
         *state = Some((stamp, Check::Failed(Instant::now())));
+        return Err(ViewRefusal::SignatureUnverified);
     }
-    false
+    Err(ViewRefusal::SignaturePending)
+}
+
+#[cfg(test)]
+fn cached<T: Copy + Eq + Send + 'static>(
+    cache: &'static SignatureCache<T>,
+    stamp: T,
+    verify: impl FnOnce() -> Option<T> + Send + 'static,
+) -> bool {
+    signature_check(cache, stamp, verify).is_ok()
 }
 
 pub(crate) fn live_view(dir: &Path, pid: u32, generation: u64) -> Option<ViewFrame> {
+    diagnose_live_view(dir, pid, generation).ok()
+}
+
+pub(crate) fn diagnose_live_view(
+    dir: &Path,
+    pid: u32,
+    generation: u64,
+) -> Result<ViewFrame, ViewRefusal> {
     if crate::adapter::antigravity::launch::is_delivery(pid, generation) {
-        return None;
+        return Err(ViewRefusal::ProcessUnverified);
     }
-    checked_view(
+    checked_view_result(
         dir,
         pid,
         generation,
@@ -154,6 +188,28 @@ pub(crate) fn live_view(dir: &Path, pid: u32, generation: u64) -> Option<ViewFra
     )
 }
 
+fn checked_view_result(
+    dir: &Path,
+    pid: u32,
+    generation: u64,
+    current: impl Fn() -> Option<(u64, std::path::PathBuf)>,
+    verify: impl Fn(&Path) -> Result<(), ViewRefusal>,
+) -> Result<ViewFrame, ViewRefusal> {
+    let p = current().ok_or(ViewRefusal::ProcessUnverified)?;
+    if generation == 0 || view::seconds(p.0) != generation {
+        return Err(ViewRefusal::GenerationChanged);
+    }
+    let path = dir.join(view_slot(pid, p.0).ok_or(ViewRefusal::ProcessUnverified)?);
+    // Absent, blocked, unsafe, partial and invalid frames are not distinguishable as proof.
+    let before = decode(&path).ok_or(ViewRefusal::FrameUnavailable)?;
+    verify(&p.1)?;
+    if current().as_ref() != Some(&p) || decode(&path).as_ref() != Some(&before) {
+        return Err(ViewRefusal::WindowChanged);
+    }
+    Ok(before)
+}
+
+#[cfg(test)]
 fn checked_view(
     dir: &Path,
     pid: u32,
@@ -161,16 +217,12 @@ fn checked_view(
     current: impl Fn() -> Option<(u64, std::path::PathBuf)>,
     verify: impl Fn(&Path) -> bool,
 ) -> Option<ViewFrame> {
-    let p = current()?;
-    if generation == 0 || view::seconds(p.0) != generation {
-        return None;
-    }
-    let path = dir.join(view_slot(pid, p.0)?);
-    let before = decode(&path)?;
-    if !verify(&p.1) || current()? != p || decode(&path)? != before {
-        return None;
-    }
-    Some(before)
+    checked_view_result(dir, pid, generation, current, |exe| {
+        verify(exe)
+            .then_some(())
+            .ok_or(ViewRefusal::SignatureUnverified)
+    })
+    .ok()
 }
 
 #[test]
@@ -329,4 +381,36 @@ fn agy_p4_t04_incomplete_observation_invalidates_live_view() {
         observe(valid, 3);
         assert!(get().is_none());
     }
+}
+
+#[test]
+fn agy_cli_diagnosis_reports_signature_pending_without_admitting_the_window() {
+    use crate::monitor::hook_listener::{parse_statusline_stdin, view::publish};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    #[cfg(windows)]
+    let born = 116_444_736_100_000_000;
+    #[cfg(not(windows))]
+    let born = 10_000_000;
+    let current = || Some((born, "agy".into()));
+    assert_eq!(
+        checked_view_result(dir, 12, 10, current, |_| panic!(
+            "missing frame must fail first"
+        )),
+        Err(ViewRefusal::FrameUnavailable),
+    );
+    let frame = parse_statusline_stdin(r#"{"conversation_id":"test-root","status":"idle"}"#);
+    publish(dir, 12, born, born + 1, frame.as_ref(), 11).unwrap();
+    assert_eq!(
+        checked_view_result(dir, 12, 10, current, |_| Err(ViewRefusal::SignaturePending)),
+        Err(ViewRefusal::SignaturePending),
+    );
+    assert!(checked_view_result(dir, 12, 10, current, |_| Ok(())).is_ok());
+    assert_eq!(
+        checked_view_result(dir, 12, 10, current, |_| {
+            publish(dir, 12, born, born + 2, frame.as_ref(), 11).unwrap();
+            Ok(())
+        }),
+        Err(ViewRefusal::WindowChanged),
+    );
 }

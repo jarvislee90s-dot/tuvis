@@ -215,7 +215,10 @@ pub fn write_statusline_frame(
     })?;
     fs::create_dir_all(events_dir)?;
     let body = serde_json::to_string(frame).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("serialize err: {e}"))
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("serialize err: {e}"),
+        )
     })?;
     let seq = STATUSLINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = events_dir.join(format!(
@@ -349,7 +352,10 @@ pub(crate) fn install_statusline_with_writer(
     });
 
     if let Some(existing) = root.get("statusLine") {
-        let existing_cmd = existing.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let existing_cmd = existing
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if !command_is_owned_by_tuvis(existing_cmd, helper_path) {
             return Ok(StatusLineInstallOutcome::SkippedUserCustom);
         }
@@ -423,7 +429,11 @@ pub fn statusline_config_state_in_file(
     }
 }
 
-pub(crate) fn write_config_pretty(config_path: &Path, _before: &serde_json::Value, doc: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_config_pretty(
+    config_path: &Path,
+    _before: &serde_json::Value,
+    doc: &serde_json::Value,
+) -> Result<(), String> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("STATUSLINE_MKDIR_FAIL: 创建配置目录失败: {e}"))?;
@@ -443,13 +453,16 @@ mod tests {
     fn agy_p2_statusline() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let cfg_path = home.join(".gemini").join("antigravity-cli").join("settings.json");
+        let cfg_path = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
         let events_dir = home.join(".tuvis").join("events");
         let safe_helper = home.join(".tuvis").join("bin").join("tuvis-hook-listener");
 
         // 1) 无用户自定义状态行：安装成功并开启 stack_with_default=true，且无未知私有键
-        let outcome = install_statusline_in_file(&cfg_path, &safe_helper, false)
-            .expect("无冲突时应安装成功");
+        let outcome =
+            install_statusline_in_file(&cfg_path, &safe_helper, false).expect("无冲突时应安装成功");
         assert_eq!(outcome, StatusLineInstallOutcome::Installed);
         assert_eq!(
             statusline_config_state_in_file(&cfg_path, &safe_helper),
@@ -505,7 +518,10 @@ mod tests {
 
         // 4) Windows 路径含空格 / 引号 / 中文必须自检拒绝
         assert_eq!(
-            validate_statusline_command_for_platform("C:/Users/My Name/tuvis-hook-listener.exe", true),
+            validate_statusline_command_for_platform(
+                "C:/Users/My Name/tuvis-hook-listener.exe",
+                true
+            ),
             Err(StatusLineCommandRejectReason::WindowsContainsWhitespace)
         );
         assert_eq!(
@@ -516,14 +532,23 @@ mod tests {
             validate_statusline_command_for_platform("C:/Users/张三/tuvis-hook-listener.exe", true),
             Err(StatusLineCommandRejectReason::WindowsContainsNonAscii)
         );
-        assert!(
-            validate_statusline_command_for_platform("C:/tuvis/bin/tuvis-hook-listener.exe", true)
-                .is_ok()
-        );
+        assert!(validate_statusline_command_for_platform(
+            "C:/tuvis/bin/tuvis-hook-listener.exe",
+            true
+        )
+        .is_ok());
 
         // 5) 忽略启动空 conversation_id 帧与路径穿越帧
-        assert!(parse_statusline_frame(r#"{"conversation_id":"","status":"idle"}"#, 100, None).is_none());
-        assert!(parse_statusline_frame(r#"{"conversation_id":"../evil","status":"idle"}"#, 100, None).is_none());
+        assert!(
+            parse_statusline_frame(r#"{"conversation_id":"","status":"idle"}"#, 100, None)
+                .is_none()
+        );
+        assert!(parse_statusline_frame(
+            r#"{"conversation_id":"../evil","status":"idle"}"#,
+            100,
+            None
+        )
+        .is_none());
         assert!(statusline_file_path(&events_dir, "../evil").is_none());
 
         // 6) 缺失 task_count 不补零（保持 None）
@@ -553,14 +578,20 @@ mod tests {
         assert_eq!(read_back, frame);
 
         // 8) 带 UTF-8 BOM 的配置文件应能正常读取合并，写回后无 BOM
-        let bom_cfg = home.join(".gemini").join("antigravity-cli").join("bom-settings.json");
+        let bom_cfg = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("bom-settings.json");
         fs::write(&bom_cfg, "\u{feff}{\"theme\":\"dark\"}").unwrap();
         assert_eq!(
             install_statusline_in_file(&bom_cfg, &safe_helper, false).unwrap(),
             StatusLineInstallOutcome::Installed
         );
         let bom_after = fs::read_to_string(&bom_cfg).unwrap();
-        assert!(!bom_after.starts_with('\u{feff}'), "写回后不应保留 UTF-8 BOM");
+        assert!(
+            !bom_after.starts_with('\u{feff}'),
+            "写回后不应保留 UTF-8 BOM"
+        );
         let bom_v: serde_json::Value = serde_json::from_str(&bom_after).unwrap();
         assert_eq!(bom_v["theme"], "dark");
         assert_eq!(bom_v["statusLine"]["stack_with_default"], true);
@@ -613,5 +644,5 @@ fn agy_p4_t04_distinct_view() {
 #[path = "views.rs"]
 mod views;
 pub use hook_listener::view::view_slot;
+pub(crate) use views::{diagnose_live_view, live_view, ViewRefusal};
 pub use views::{read_view_frames, ViewFrame};
-pub(crate) use views::live_view;

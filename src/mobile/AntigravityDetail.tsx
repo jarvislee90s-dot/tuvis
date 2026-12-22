@@ -6,7 +6,13 @@ import AppComposer from "./antigravity/AppComposer";
 import Composer from "./antigravity/Composer";
 import { PendingCard } from "./antigravity/PendingCard";
 import { ModePicker } from "./antigravity/ModePicker";
-import { appReplyEnabled, cliIntent, decisionEnabled, validQueuePage } from "./antigravity/api";
+import {
+  appReplyEnabled,
+  cliIntent,
+  decisionEnabled,
+  validQueuePage,
+  type ControlView,
+} from "./antigravity/api";
 import { useControlView } from "./antigravity/useControlView";
 import { antigravityStatusKey } from "@/lib/antigravityStatus";
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, useRef } from "react";
@@ -22,6 +28,27 @@ import { useMessageRenderers } from "./message-render";
 import { subscribePairingEpoch, currentPairingEpoch } from "./pairing-epoch";
 
 type Metadata = NonNullable<SessionMessagesPage["antigravity"]>;
+// 这里只解释界面为什么没有输入框；是否允许操作仍由服务端视图和票据判定。
+function cliSendUnavailableReason(
+  detached: boolean,
+  error: "expired" | "error" | undefined,
+  meta: Metadata | undefined,
+  control: ControlView | undefined
+) {
+  if (
+    detached ||
+    error === "expired" ||
+    meta?.reason === "cli_unavailable" ||
+    meta?.reason === "ambiguous_instance"
+  )
+    return "unverified";
+  if (error) return "statusUnavailable";
+  if (!meta) return "checking";
+  if (meta.pending || control?.pending) return "pending";
+  if (meta.reason !== "recorded" || meta.capabilities?.read !== true) return "noTranscript";
+  if (control?.phase === "busy") return "busy";
+  return "noCapability";
+}
 function official(meta?: Metadata) {
   const url = meta?.officialUrl;
   return meta?.form === "app" &&
@@ -344,6 +371,8 @@ function Reader({
     (cliIntent(view) === "send" ||
       (cliIntent(view) === "queue" && validQueuePage(view?.outbox)) ||
       (!!appView && appReplyEnabled(appView)));
+  const cliSendReason =
+    cli && !messageWritable ? cliSendUnavailableReason(detached, error, meta, control) : undefined;
   const manageOnly =
     discovered && cliIntent(view) === "manageQueue" && validQueuePage(view?.outbox);
   const writable =
@@ -403,6 +432,16 @@ function Reader({
             <p className="flex min-w-0 flex-[1_1_13rem] items-start gap-1.5 text-xs leading-relaxed text-[var(--mut)]">
               <LockKeyhole size={13} className="mt-0.5 shrink-0" aria-hidden />
               {i18n.t("mobile.antigravity.readonly")}
+            </p>
+          )}
+          {cliSendReason && (
+            <p
+              aria-live="polite"
+              className="basis-full text-xs leading-relaxed text-[var(--mut)]"
+              data-testid="agy-send-unavailable"
+              data-reason={cliSendReason}
+            >
+              {i18n.t(`mobile.antigravity.sendUnavailable.${cliSendReason}`)}
             </p>
           )}
           {url && (

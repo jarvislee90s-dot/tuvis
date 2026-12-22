@@ -147,6 +147,62 @@ it("keeps CLI summary and ignores late App responses", async () => {
   expect(screen.queryByText("Transcript")).toBeNull();
   expect(screen.getAllByRole("button")).toHaveLength(1);
 });
+it.each([
+  [{ reason: "cli_unavailable", capabilities: { read: false }, pending: false }, "unverified"],
+  [{ reason: "recorded", pending: true }, "pending"],
+  [{ reason: "recorded", pending: false }, "noCapability"],
+  [{ reason: "no_transcript", pending: false }, "noTranscript"],
+] as const)(
+  "explains missing CLI send using the current verified page (%s)",
+  async (meta, reason) => {
+    const { fetch } = install();
+    fetch.mockResolvedValueOnce(response({ form: "cli", ...meta }));
+    render(detail({ form: "cli", status: "idle" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("agy-send-unavailable")).toHaveAttribute("data-reason", reason)
+    );
+    expect(!!screen.queryByText("Transcript")).toBe(meta.reason === "recorded");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+    expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+  }
+);
+
+it("does not use a different target's CLI pending state as the send explanation", async () => {
+  install().fetch.mockResolvedValueOnce(
+    response({ form: "cli", sessionId: "other", pending: true })
+  );
+  render(detail({ form: "cli", status: "idle" }));
+  await waitFor(() =>
+    expect(screen.getByTestId("agy-send-unavailable")).toHaveAttribute("data-reason", "unverified")
+  );
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByText("Transcript")).toBeNull();
+});
+
+it("reports a verified busy control state without enabling the CLI composer", async () => {
+  const { fetch } = install();
+  const declaration = {
+    hostId: "host",
+    sessionId: "sid",
+    form: "cli",
+    phase: "unknown",
+    allowed: [],
+    reason: "antigravity_read_only",
+  };
+  fetch
+    .mockResolvedValueOnce(response({ form: "cli", pending: false, control: declaration }))
+    .mockResolvedValueOnce(Response.json({ ...declaration, phase: "busy" }));
+  render(detail({ form: "cli", status: "processing" }));
+  await waitFor(() =>
+    expect(screen.getByTestId("agy-send-unavailable")).toHaveAttribute("data-reason", "busy")
+  );
+  expect(screen.getByTestId("agy-send-unavailable")).toHaveTextContent("请等待当前回合结束");
+  expect(screen.getByText("Transcript")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+});
+
 it("shows verified project and activity when no transcript is available", async () => {
   install().fetch.mockResolvedValueOnce(response({ reason: "no_transcript", pending: false }));
   render(

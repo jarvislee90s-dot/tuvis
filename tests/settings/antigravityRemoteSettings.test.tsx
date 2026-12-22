@@ -134,14 +134,47 @@ it("checks only the explicitly selected CLI window and clears results on selecti
   expect(check).toBeDisabled();
   fireEvent.change(select, { target: { value: "agy:cli:10:42:y" } });
   expect(rpc).toHaveBeenCalledTimes(3);
-  rpc.mockResolvedValueOnce("shared");
+  rpc.mockResolvedValueOnce({ status: "shared" });
   fireEvent.click(check);
-  expect(rpc).toHaveBeenCalledWith("check_agy_cli_connection", { sessionId: "agy:cli:10:42:y" });
   await screen.findByText(/Connected to the local shared service/);
+  expect(rpc).toHaveBeenCalledWith("diagnose_agy_cli_connection", { sessionId: "agy:cli:10:42:y" });
+  expect(screen.getByText("Original window verified at the last check.")).toBeVisible();
+  expect(screen.getByText("Message reading is not checked here.")).toBeVisible();
+  expect(screen.getByText("Sending to existing CLI sessions is disabled.")).toBeVisible();
   fireEvent.change(select, { target: { value: "agy:cli:10:42:x" } });
   expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
-  rpc.mockRejectedValueOnce("unexpected");
+
+  let resolveCheck!: (value: unknown) => void;
+  rpc.mockReturnValueOnce(new Promise((resolve) => (resolveCheck = resolve)));
   fireEvent.click(check);
-  await screen.findByText(/Connection unverified/);
+  expect(check).toBeDisabled();
+  expect(screen.getByText("Checking…")).toBeVisible();
+  resolveCheck({ status: "signature_pending" });
+  await screen.findByText(/signature verification is still running/);
+  expect(screen.getByText("Original window not verified.")).toBeVisible();
+  expect(check).toBeEnabled();
+
+  rpc.mockResolvedValueOnce({ status: "peer_unverified" });
+  fireEvent.click(check);
+  await screen.findByText(/Could not verify the local shared service/);
+  expect(screen.getByText("Original window verified at the last check.")).toBeVisible();
+  expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
+
+  rpc.mockResolvedValueOnce({ status: "window_changed" });
+  fireEvent.click(check);
+  await screen.findByText(/window changed during verification/);
+  expect(screen.getByText("Original window not verified.")).toBeVisible();
+
+  rpc.mockRejectedValueOnce("unknown command with internal private detail");
+  fireEvent.click(check);
+  await screen.findByText(/Connection diagnostics unavailable/);
+  expect(screen.queryByText(/private detail/)).toBeNull();
+  expect(screen.queryByText("Original window not verified.")).toBeNull();
+
+  rpc.mockResolvedValueOnce("shared");
+  fireEvent.click(check);
+  await screen.findByText(/Connection diagnostics unavailable/);
+  expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
+  expect(rpc).not.toHaveBeenCalledWith("check_agy_cli_connection", expect.anything());
   expect(screen.getByText("https://antigravity.google.com/r/A")).toBeVisible();
 });

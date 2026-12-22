@@ -1055,6 +1055,7 @@ pub fn run() {
         commands::antigravity::list_antigravity_instances,
         commands::antigravity::list_agy_cli_windows,
         commands::antigravity::check_agy_cli_connection,
+        commands::antigravity::diagnose_agy_cli_connection,
         commands::antigravity::change_agy_cli_target,
         commands::antigravity::change_antigravity_target,
         commands::antigravity::refresh_antigravity_quota,
@@ -1334,9 +1335,13 @@ thread_local! {
 
 fn with_recovery_gate<R>(f: impl FnOnce(&std::sync::Mutex<Option<String>>) -> R) -> R {
     #[cfg(test)]
-    { REPO_STARTUP_RECOVERY_ERROR.with(f) }
+    {
+        REPO_STARTUP_RECOVERY_ERROR.with(f)
+    }
     #[cfg(not(test))]
-    { f(&REPO_STARTUP_RECOVERY_ERROR) }
+    {
+        f(&REPO_STARTUP_RECOVERY_ERROR)
+    }
 }
 
 pub(crate) fn check_repo_startup_recovery_ready() -> Result<(), String> {
@@ -1370,7 +1375,9 @@ pub(crate) fn set_repo_startup_recovery_error_for_test(err: Option<String>) {
 fn agy_p1_independent_recovery_fixtures_do_not_block_each_other() {
     set_repo_startup_recovery_error_for_test(Some("isolated conflict".into()));
     assert!(check_repo_startup_recovery_ready().is_err());
-    std::thread::spawn(|| assert!(check_repo_startup_recovery_ready().is_ok())).join().unwrap();
+    std::thread::spawn(|| assert!(check_repo_startup_recovery_ready().is_ok()))
+        .join()
+        .unwrap();
     assert!(check_repo_startup_recovery_ready().is_err());
     set_repo_startup_recovery_error_for_test(None);
 }
@@ -1393,9 +1400,9 @@ pub(crate) fn run_startup_repo_recovery(
 ) -> Result<(), String> {
     let _guard = services::resource::antigravity::actions::lock_skill_mutations();
     let res = {
-        let conn = db
-            .lock()
-            .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL: startup repo recovery lock failed".to_string())?;
+        let conn = db.lock().map_err(|_| {
+            "ANTIGRAVITY_DB_LOCK_FAIL: startup repo recovery lock failed".to_string()
+        })?;
         services::skill::repo_tx::recover_repo_ops(&conn)
     };
     record_repo_recovery_error(res.as_ref().err().cloned());
@@ -1444,8 +1451,11 @@ pub(crate) fn run_startup_sequence_with(
     run_startup_repo_recovery(db)?;
     post_repo_recovery();
     let _guard = services::resource::antigravity::actions::lock_skill_mutations();
-    let conn = db.lock().map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
-    let enabled = crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")?;
+    let conn = db
+        .lock()
+        .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
+    let enabled =
+        crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")?;
     services::resource::antigravity::actions::scan_deployments_report(home, &conn, enabled)
 }
 
@@ -1808,7 +1818,8 @@ mod agy_r5_i02_tests {
             let bak = home.join(".tuvis/skills/.agm-bak-crash1");
             let stg = home.join(".tuvis/skills/.agm-stage-crash1");
             let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
-            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            let old_id =
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
             std::fs::rename(&dest, &bak).unwrap();
             std::fs::create_dir_all(&stg).unwrap();
             std::fs::write(stg.join("SKILL.md"), "# V2\n").unwrap();
@@ -1848,7 +1859,11 @@ mod agy_r5_i02_tests {
             "# V1\n"
         );
         let conn = db.lock().unwrap();
-        assert!(crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap().is_empty());
+        assert!(
+            crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1893,12 +1908,14 @@ mod agy_r5_i02_tests {
             let bak = home.join(".tuvis/skills/.agm-bak-crash2");
             let stg = home.join(".tuvis/skills/.agm-stage-crash2");
             let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
-            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            let old_id =
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
             std::fs::rename(&dest, &bak).unwrap();
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("SKILL.md"), "# V2\n").unwrap();
             let new_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
-            let new_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            let new_id =
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
             crate::database::dao::antigravity::upsert_skill_repo_op_conn(
                 &conn,
                 &crate::database::dao::antigravity::SkillRepoOpRecord {
@@ -1951,7 +1968,10 @@ mod agy_r5_i02_tests {
                 &crate::database::dao::antigravity::SkillRepoOpRecord {
                     op_id: "conflict-1".into(),
                     dest_path: dest.to_string_lossy().into(),
-                    staging_path: home.join(".tuvis/skills/.agm-stg-none").to_string_lossy().into(),
+                    staging_path: home
+                        .join(".tuvis/skills/.agm-stg-none")
+                        .to_string_lossy()
+                        .into(),
                     backup_path: Some(bak.to_string_lossy().into()),
                     old_digest: Some("d-old".into()),
                     old_identity: Some("id-old".into()),
@@ -1981,9 +2001,12 @@ mod agy_r5_i02_tests {
             id: "claude".into(),
             dir: home.join(".claude/skills"),
         }];
-        let rescan_err = commands::skill::rescan_skills_with(&home, &db, &sources, &[], false)
-            .unwrap_err();
-        assert!(rescan_err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"), "{rescan_err}");
+        let rescan_err =
+            commands::skill::rescan_skills_with(&home, &db, &sources, &[], false).unwrap_err();
+        assert!(
+            rescan_err.contains("ANTIGRAVITY_DEPLOY_CONFLICT"),
+            "{rescan_err}"
+        );
         assert_eq!(
             std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
             "# EXT_MODIFIED\n"
@@ -2044,7 +2067,9 @@ mod agy_r5_i02_tests {
         );
         let conn = db.lock().unwrap();
         assert_eq!(
-            crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn).unwrap().len(),
+            crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -2085,7 +2110,9 @@ mod agy_r6_j01_tests {
     #[test]
     fn agy_r6_j01_startup_recovery_runs_only_inside_single_instance_setup_not_before_plugin() {
         let lib_src = include_str!("lib.rs");
-        let run_start = lib_src.find("pub fn run()").expect("pub fn run() not found");
+        let run_start = lib_src
+            .find("pub fn run()")
+            .expect("pub fn run() not found");
         let run_end = lib_src[run_start..]
             .find("static REPO_STARTUP_RECOVERY_ERROR")
             .map(|offset| run_start + offset)
@@ -2214,7 +2241,10 @@ mod agy_r6_j01_tests {
 
         // 确认 A 处于 new_placed 暂停态
         let dest = home.join(".tuvis/skills/demo");
-        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# A2\n"
+        );
         let new_placed_identity =
             services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
 
@@ -2224,7 +2254,10 @@ mod agy_r6_j01_tests {
         let dispatched = super::dispatch_startup_if_primary(false, &db_b, |_| {
             b_maintenance_ran = true;
         });
-        assert!(!dispatched, "secondary instance without primary admission must be rejected");
+        assert!(
+            !dispatched,
+            "secondary instance without primary admission must be rejected"
+        );
         assert!(
             !b_maintenance_ran,
             "secondary instance B without primary admission must not run startup recovery or maintenance"
@@ -2233,7 +2266,8 @@ mod agy_r6_j01_tests {
         // 校验 A 的操作日志与 new_placed 目录身份完好
         {
             let conn_check = init_file_db(&db_path);
-            let ops = crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn_check).unwrap();
+            let ops =
+                crate::database::dao::antigravity::list_skill_repo_ops_conn(&conn_check).unwrap();
             assert_eq!(ops.len(), 1, "primary A op log must remain intact");
             assert_eq!(ops[0].phase, "new_placed");
             assert!(!ops[0].committed);
@@ -2241,13 +2275,19 @@ mod agy_r6_j01_tests {
                 services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap(),
                 new_placed_identity
             );
-            assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+            assert_eq!(
+                std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+                "# A2\n"
+            );
         }
 
         // 4) 放行 A 继续提交，应正常落位 A2
         resume_guard.release();
         handle_a.join().unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# A2\n"
+        );
         {
             let conn_check = init_file_db(&db_path);
             assert!(
@@ -2269,12 +2309,14 @@ mod agy_r6_j01_tests {
             let bak = home.join(".tuvis/skills/.agm-bak-crash-j01");
             let stg = home.join(".tuvis/skills/.agm-stage-crash-j01");
             let old_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
-            let old_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            let old_id =
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
             std::fs::rename(&dest, &bak).unwrap();
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("SKILL.md"), "# A3\n").unwrap();
             let new_d = services::resource::antigravity::package::digest_package(&dest).unwrap();
-            let new_id = services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
+            let new_id =
+                services::resource::antigravity::deploy::target_fs_identity(&dest).unwrap();
             crate::database::dao::antigravity::upsert_skill_repo_op_conn(
                 &conn_crash,
                 &crate::database::dao::antigravity::SkillRepoOpRecord {
@@ -2301,9 +2343,13 @@ mod agy_r6_j01_tests {
 
         let db_new_primary = std::sync::Mutex::new(init_file_db(&db_path));
         let mut new_primary_post_called = false;
-        run_startup_sequence_with(&home, &db_new_primary, || new_primary_post_called = true).unwrap();
+        run_startup_sequence_with(&home, &db_new_primary, || new_primary_post_called = true)
+            .unwrap();
         assert!(new_primary_post_called);
-        assert_eq!(std::fs::read_to_string(dest.join("SKILL.md")).unwrap(), "# A2\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "# A2\n"
+        );
     }
 }
 

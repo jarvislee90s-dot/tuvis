@@ -374,13 +374,14 @@ impl CliTunnel {
     }
 }
 
-fn cli_board() -> Vec<(String, String)> {
+fn cli_board() -> Result<Vec<(String, String)>, CliDiagnosticStatus> {
     let age = Duration::from_secs(2);
     let snap = scan_bus::ensure_fresh(age, Duration::from_secs(3));
     if snap.degraded || snap.scanned_at.elapsed() > age {
-        return vec![];
+        return Err(CliDiagnosticStatus::BoardUnavailable);
     }
-    snap.data
+    Ok(snap
+        .data
         .sessions
         .iter()
         .filter_map(|s| {
@@ -391,7 +392,7 @@ fn cli_board() -> Vec<(String, String)> {
                 && s.agent_type == AgentType::Antigravity)
                 .then(|| (s.id.clone(), s.project_path.clone()))
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -403,7 +404,7 @@ pub struct CliWindow {
 }
 
 pub(crate) fn cli_windows() -> Vec<CliWindow> {
-    let mut rows = cli_board();
+    let mut rows = cli_board().unwrap_or_default();
     rows.sort_unstable();
     rows.into_iter()
         .filter_map(|(session_id, cwd)| {
@@ -425,47 +426,141 @@ pub(crate) fn cli_windows() -> Vec<CliWindow> {
         .collect()
 }
 
-fn unique_cli(sid: &str, board: Vec<(String,String)>) -> Option<String> {
-    let (_, _, pid, _) = crate::monitor::antigravity::parse_session_id(sid)?;
-    let mut rows = board.into_iter().filter(|(id, _)| {
-        crate::monitor::antigravity::parse_session_id(id).is_some_and(|(_,_,other,_)| other==pid)
-    });
-    let (id,cwd) = rows.next()?;
-    (id==sid && rows.next().is_none() && std::path::Path::new(&cwd).is_absolute()).then_some(cwd)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliDiagnosticStatus {
+    Shared,
+    BoardUnavailable,
+    WindowMissing,
+    WindowAmbiguous,
+    ProjectUnverified,
+    InvalidSelection,
+    ProcessUnverified,
+    GenerationChanged,
+    FrameUnavailable,
+    SignaturePending,
+    SignatureUnverified,
+    WindowChanged,
+    RootMismatch,
+    PeerBusy,
+    PeerUnverified,
+    WorkerUnavailable,
 }
 
-fn selected(sid: &str) -> Option<(crate::monitor::antigravity::statusline::ViewFrame, String)> {
-    let (form, generation, pid, root) = crate::monitor::antigravity::parse_session_id(sid)?;
+#[derive(Serialize)]
+pub struct CliDiagnostic {
+    status: CliDiagnosticStatus,
+}
+
+fn cli_window_path(
+    sid: &str,
+    board: Result<Vec<(String, String)>, CliDiagnosticStatus>,
+) -> Result<String, CliDiagnosticStatus> {
+    use CliDiagnosticStatus::*;
+    let (form, _, pid, _) =
+        crate::monitor::antigravity::parse_session_id(sid).ok_or(InvalidSelection)?;
     if form != ProcessForm::Cli {
-        return None;
+        return Err(InvalidSelection);
     }
-    let cwd = unique_cli(sid, cli_board())?;
-    let dir = crate::monitor::hook_listener::default_events_dir();
-    let view = crate::monitor::antigravity::statusline::live_view(&dir, pid, generation)?;
-    (view.pid == pid && view.frame.conversation_id == root).then_some((view, cwd))
+    let mut rows = board?.into_iter().filter(|(id, _)| {
+        crate::monitor::antigravity::parse_session_id(id)
+            .is_some_and(|(_, _, other, _)| other == pid)
+    });
+    let (id, cwd) = rows.next().ok_or(WindowMissing)?;
+    if rows.next().is_some() {
+        return Err(WindowAmbiguous);
+    }
+    if id != sid {
+        return Err(WindowChanged);
+    }
+    if !std::path::Path::new(&cwd).is_absolute() {
+        return Err(ProjectUnverified);
+    }
+    Ok(cwd)
 }
 
-async fn current_cli(
-    sid: String,
-) -> Option<(crate::monitor::antigravity::statusline::ViewFrame, String)> {
+#[cfg(test)]
+fn unique_cli(sid: &str, board: Vec<(String, String)>) -> Option<String> {
+    cli_window_path(sid, Ok(board)).ok()
+}
+
+type CheckedCli = (crate::monitor::antigravity::statusline::ViewFrame, String);
+
+fn selected(sid: &str) -> Result<CheckedCli, CliDiagnosticStatus> {
+    use crate::monitor::antigravity::statusline::{diagnose_live_view, ViewRefusal};
+    use CliDiagnosticStatus::*;
+    let (form, generation, pid, root) =
+        crate::monitor::antigravity::parse_session_id(sid).ok_or(InvalidSelection)?;
+    if form != ProcessForm::Cli {
+        return Err(InvalidSelection);
+    }
+    let cwd = cli_window_path(sid, cli_board())?;
+    let dir = crate::monitor::hook_listener::default_events_dir();
+    let view = diagnose_live_view(&dir, pid, generation).map_err(|refusal| match refusal {
+        ViewRefusal::ProcessUnverified => ProcessUnverified,
+        ViewRefusal::GenerationChanged => GenerationChanged,
+        ViewRefusal::FrameUnavailable => FrameUnavailable,
+        ViewRefusal::SignaturePending => SignaturePending,
+        ViewRefusal::SignatureUnverified => SignatureUnverified,
+        ViewRefusal::WindowChanged => WindowChanged,
+    })?;
+    if view.pid != pid || view.frame.conversation_id != root {
+        return Err(RootMismatch);
+    }
+    Ok((view, cwd))
+}
+
+async fn observe_cli(sid: String) -> Result<CheckedCli, CliDiagnosticStatus> {
     tauri::async_runtime::spawn_blocking(move || selected(&sid))
         .await
-        .ok()?
+        .map_err(|_| CliDiagnosticStatus::WorkerUnavailable)?
+}
+
+async fn current_cli(sid: String) -> Option<CheckedCli> {
+    observe_cli(sid).await.ok()
+}
+
+async fn diagnosis(sid: String) -> Result<(), CliDiagnosticStatus> {
+    use CliDiagnosticStatus::*;
+    let before = observe_cli(sid.clone()).await?;
+    let peer = crate::services::antigravity_control::peer::resolve(
+        &before.0,
+        std::path::Path::new(&before.1),
+    )
+    .await;
+    // A failure to resolve the peer is only diagnostic evidence for this
+    // same window; do not report earlier window proof after a replacement.
+    let after = observe_cli(sid).await.ok();
+    if !same_cli(&before, after.as_ref()) {
+        return Err(WindowChanged);
+    }
+    match peer {
+        Ok(_) => Ok(()),
+        Err("peer_busy") => Err(PeerBusy),
+        Err(_) => Err(PeerUnverified),
+    }
+}
+
+pub(crate) async fn diagnose_cli(sid: String) -> CliDiagnostic {
+    CliDiagnostic {
+        status: diagnosis(sid)
+            .await
+            .err()
+            .unwrap_or(CliDiagnosticStatus::Shared),
+    }
 }
 
 pub(crate) async fn check_cli(sid: String) -> Option<&'static str> {
-    let before = current_cli(sid.clone()).await?;
-    crate::services::antigravity_control::peer::resolve(&before.0, std::path::Path::new(&before.1))
-        .await
-        .ok()?;
-    checked_cli(&before, current_cli(sid).await)
+    diagnosis(sid).await.ok().map(|()| "shared")
 }
 
-fn checked_cli(
-    before: &(crate::monitor::antigravity::statusline::ViewFrame,String),
-    after: Option<(crate::monitor::antigravity::statusline::ViewFrame,String)>,
-) -> Option<&'static str> {
-    (after.as_ref() == Some(before)).then_some("shared")
+fn same_cli(before: &CheckedCli, after: Option<&CheckedCli>) -> bool {
+    after == Some(before)
+}
+
+#[cfg(test)]
+fn checked_cli(before: &CheckedCli, after: Option<CheckedCli>) -> Option<&'static str> {
+    same_cli(before, after.as_ref()).then_some("shared")
 }
 
 #[derive(Default)]
@@ -555,27 +650,97 @@ fn agy_p4_t08_channel() {
 
 #[test]
 fn agy_p4_t29_cli_duplicate_window_fails_closed() {
-    let one = ("agy:cli:100:17:a".to_owned(), "/project".to_owned());
+    let project = if cfg!(windows) {
+        r"C:\project"
+    } else {
+        "/project"
+    };
+    let one = ("agy:cli:100:17:a".to_owned(), project.to_owned());
     let other = ("agy:cli:100:17:b".to_owned(), "/project".to_owned());
-    assert!(unique_cli(&one.0,vec![one.clone(),other]).is_none());
-    assert!(unique_cli(&one.0,vec![one.clone(),one.clone()]).is_none());
-    assert_eq!(unique_cli(&one.0,vec![one.clone()]),Some(one.1.clone()));
+    assert!(unique_cli(&one.0, vec![one.clone(), other]).is_none());
+    assert!(unique_cli(&one.0, vec![one.clone(), one.clone()]).is_none());
+    assert_eq!(unique_cli(&one.0, vec![one.clone()]), Some(one.1.clone()));
 }
 
 #[test]
 fn agy_p4_t29_cli_recheck() {
     use crate::monitor::antigravity::statusline::ViewFrame;
-    let before=(ViewFrame{pid:17,born:100,order:101,frame:serde_json::from_value(serde_json::json!({"conversationId":"a","ts":101,"generationTs":100})).unwrap()},String::from("/a"));
-    assert_eq!(checked_cli(&before,Some(before.clone())),Some("shared"));
-    assert_eq!(checked_cli(&before,None),None);
+    let before = (
+        ViewFrame {
+            pid: 17,
+            born: 100,
+            order: 101,
+            frame: serde_json::from_value(
+                serde_json::json!({"conversationId":"a","ts":101,"generationTs":100}),
+            )
+            .unwrap(),
+        },
+        String::from("/a"),
+    );
+    assert_eq!(checked_cli(&before, Some(before.clone())), Some("shared"));
+    assert_eq!(checked_cli(&before, None), None);
     for index in 0..4 {
-        let mut after=before.clone();
+        let mut after = before.clone();
         match index {
-            0=>after.0.frame.conversation_id="b".into(),
-            1=>after.0.born+=1,
-            2=>after.0.order+=1,
-            _=>after.1="/b".into(),
+            0 => after.0.frame.conversation_id = "b".into(),
+            1 => after.0.born += 1,
+            2 => after.0.order += 1,
+            _ => after.1 = "/b".into(),
         }
-        assert_eq!(checked_cli(&before,Some(after)),None);
+        assert_eq!(checked_cli(&before, Some(after)), None);
+    }
+}
+
+#[test]
+fn agy_cli_diagnosis_marks_first_window_failure() {
+    use CliDiagnosticStatus::*;
+    let sid = "agy:cli:100:17:a";
+    let project = if cfg!(windows) {
+        r"C:\project"
+    } else {
+        "/project"
+    };
+    let selected = (sid.to_owned(), project.to_owned());
+    let other = ("agy:cli:100:17:b".to_owned(), "/elsewhere".to_owned());
+    assert_eq!(
+        cli_window_path(sid, Err(BoardUnavailable)),
+        Err(BoardUnavailable)
+    );
+    assert_eq!(
+        cli_window_path("invalid", Ok(vec![])),
+        Err(InvalidSelection)
+    );
+    assert_eq!(cli_window_path(sid, Ok(vec![])), Err(WindowMissing));
+    assert_eq!(
+        cli_window_path(sid, Ok(vec![other.clone()])),
+        Err(WindowChanged)
+    );
+    assert_eq!(
+        cli_window_path(sid, Ok(vec![selected.clone(), other])),
+        Err(WindowAmbiguous)
+    );
+    assert_eq!(
+        cli_window_path(sid, Ok(vec![(sid.to_owned(), "relative".to_owned())])),
+        Err(ProjectUnverified)
+    );
+    assert_eq!(
+        cli_window_path(sid, Ok(vec![selected])),
+        Ok(project.to_owned())
+    );
+}
+
+#[test]
+fn agy_cli_diagnosis_serializes_only_the_classification() {
+    use CliDiagnosticStatus::*;
+    for (state, expected) in [
+        (SignaturePending, "signature_pending"),
+        (RootMismatch, "root_mismatch"),
+        (PeerBusy, "peer_busy"),
+        (PeerUnverified, "peer_unverified"),
+        (WindowChanged, "window_changed"),
+        (Shared, "shared"),
+    ] {
+        let wire = serde_json::to_value(CliDiagnostic { status: state }).unwrap();
+        assert_eq!(wire, serde_json::json!({ "status": expected }));
     }
 }

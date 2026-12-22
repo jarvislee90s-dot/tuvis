@@ -7,7 +7,8 @@ import {
   changeAgyShared,
   type CliWindow,
   listAgyCliWindows,
-  checkAgyCliConnection,
+  type CliConnectionDiagnosticStatus,
+  diagnoseAgyCliConnection,
   readAgyShared,
   type SharedView,
   type SharedMode,
@@ -247,22 +248,27 @@ function CliConnectionPanel() {
   const [rows, setRows] = useState<CliWindow[]>();
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<"connected" | "unverified">();
+  const [result, setResult] = useState<
+    CliConnectionDiagnosticStatus | "unavailable" | "listUnavailable"
+  >();
+  const windowVerified =
+    result === "shared" || result === "peer_busy" || result === "peer_unverified";
+  const hasObservation = result && result !== "unavailable" && result !== "listUnavailable";
 
   async function refresh(check: boolean) {
     setBusy(true);
     setResult(undefined);
     try {
       if (check) {
-        const status = await checkAgyCliConnection(selected);
-        setResult(status === "shared" ? "connected" : "unverified");
+        const status = await diagnoseAgyCliConnection(selected);
+        setResult(status ?? "unavailable");
       } else {
         setSelected("");
         setRows(undefined);
         setRows(await listAgyCliWindows());
       }
     } catch {
-      setResult("unverified");
+      setResult(check ? "unavailable" : "listUnavailable");
     } finally {
       setBusy(false);
     }
@@ -304,15 +310,32 @@ function CliConnectionPanel() {
           </>
         )}
       </div>
-      <p aria-live="polite">
-        {busy
-          ? t("antigravityRemote.checking")
-          : result
-            ? t(`antigravityRemote.${result}`)
-            : rows?.length === 0
-              ? t("antigravityRemote.noWindows")
-              : null}
-      </p>
+      <div aria-live="polite" className="space-y-1">
+        {busy ? (
+          <p>{t("antigravityRemote.checking")}</p>
+        ) : (
+          <>
+            {selected && <p>{t("antigravityRemote.diagnostic.listed")}</p>}
+            {hasObservation && (
+              <p>
+                {t(
+                  windowVerified
+                    ? "antigravityRemote.diagnostic.windowVerified"
+                    : "antigravityRemote.diagnostic.windowNotVerified"
+                )}
+              </p>
+            )}
+            {result && <p>{t(`antigravityRemote.diagnostic.${result}`)}</p>}
+            {!result && rows?.length === 0 && <p>{t("antigravityRemote.noWindows")}</p>}
+          </>
+        )}
+        {selected && (
+          <div className="text-muted-foreground">
+            <p>{t("antigravityRemote.diagnostic.readNotChecked")}</p>
+            <p>{t("antigravityRemote.diagnostic.sendDisabled")}</p>
+          </div>
+        )}
+      </div>
       <p className="text-muted-foreground">{t("antigravityRemote.cliHint")}</p>
     </div>
   );

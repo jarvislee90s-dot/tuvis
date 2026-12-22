@@ -34,8 +34,11 @@ pub async fn change_antigravity_target(
 }
 
 #[tauri::command]
-pub async fn refresh_antigravity_quota() -> Result<crate::services::antigravity_quota::Quota, String> {
-    crate::services::antigravity_quota::refresh().await.map_err(str::to_owned)
+pub async fn refresh_antigravity_quota() -> Result<crate::services::antigravity_quota::Quota, String>
+{
+    crate::services::antigravity_quota::refresh()
+        .await
+        .map_err(str::to_owned)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,14 +50,17 @@ pub struct ListAntigravityArgs {
 }
 
 #[tauri::command]
-pub fn list_antigravity_projects() -> Result<Vec<crate::database::dao::antigravity::ProjectRecord>, String> {
+pub fn list_antigravity_projects(
+) -> Result<Vec<crate::database::dao::antigravity::ProjectRecord>, String> {
     let conn = crate::database::connection::DB
         .lock()
         .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
     crate::database::dao::antigravity::list_projects_conn(&conn).map_err(|e| e.to_string())
 }
 
-fn register_project_path(path: &str) -> Result<crate::database::dao::antigravity::ProjectRecord, String> {
+fn register_project_path(
+    path: &str,
+) -> Result<crate::database::dao::antigravity::ProjectRecord, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("ANTIGRAVITY_ENTRY_UNSAFE: empty project path".into());
@@ -88,11 +94,10 @@ pub async fn select_antigravity_project(
     app: tauri::AppHandle,
 ) -> Result<Option<crate::database::dao::antigravity::ProjectRecord>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        app.dialog().file().blocking_pick_folder()
-    })
-    .await
-    .map_err(|e| format!("ANTIGRAVITY_ENTRY_NOT_FOUND: project picker failed: {e}"))?;
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+            .await
+            .map_err(|e| format!("ANTIGRAVITY_ENTRY_NOT_FOUND: project picker failed: {e}"))?;
     let Some(folder) = picked else {
         return Ok(None);
     };
@@ -189,7 +194,9 @@ pub fn migrate_legacy_antigravity_mcp_recoveries(
                 item.created_at = chrono::Utc::now().to_rfc3339();
             }
             crate::database::dao::antigravity::upsert_mcp_manual_recovery_conn(&tx, &item)
-                .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: database read failed: {e}"))?;
+                .map_err(|e| {
+                    format!("ANTIGRAVITY_DATABASE_READ_FAIL: database read failed: {e}")
+                })?;
         }
         tx.commit()
             .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: tx commit failed: {e}"))?;
@@ -210,9 +217,9 @@ pub(crate) fn confirm_antigravity_mcp_manual_recovery_with(
         .ok_or_else(|| {
             "ANTIGRAVITY_MCP_REVISION_REQUIRED: 必须提供已核对的正式 MCP 配置版本".to_string()
         })?;
-    let keys = expected_keys.filter(|k| !k.is_empty()).ok_or_else(|| {
-        "ANTIGRAVITY_MCP_KEYS_REQUIRED: 必须提供已核对的恢复记录集合".to_string()
-    })?;
+    let keys = expected_keys
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| "ANTIGRAVITY_MCP_KEYS_REQUIRED: 必须提供已核对的恢复记录集合".to_string())?;
     let key_set: std::collections::HashSet<&str> = keys
         .iter()
         .map(|s| s.trim())
@@ -224,9 +231,7 @@ pub(crate) fn confirm_antigravity_mcp_manual_recovery_with(
 
     let (servers, revision) = ag_mcp::read_snapshot(&ag_mcp::config_path(home))?;
     if !revision.exists {
-        return Err(
-            "ANTIGRAVITY_MCP_MISSING: 正式 MCP 配置文件不存在，已保留人工恢复锁".into(),
-        );
+        return Err("ANTIGRAVITY_MCP_MISSING: 正式 MCP 配置文件不存在，已保留人工恢复锁".into());
     }
     if revision.sha256 != exp_rev {
         return Err(
@@ -261,8 +266,7 @@ pub(crate) fn confirm_antigravity_mcp_manual_recovery_with(
         }
     }
 
-    let locked =
-        crate::services::resource::antigravity::preset::has_active_mcp_base_conn(conn)?;
+    let locked = crate::services::resource::antigravity::preset::has_active_mcp_base_conn(conn)?;
 
     let tx = conn
         .unchecked_transaction()
@@ -375,7 +379,9 @@ pub(crate) fn change_antigravity_mcp_with(
             created_at: chrono::Utc::now().to_rfc3339(),
         },
     )
-    .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: 持久化 MCP 写入意图失败，已中止交换: {e}"))?;
+    .map_err(|e| {
+        format!("ANTIGRAVITY_DATABASE_READ_FAIL: 持久化 MCP 写入意图失败，已中止交换: {e}")
+    })?;
 
     match ag_mcp::write_config(&path, &revision, &op) {
         Ok(rev) => {
@@ -423,8 +429,7 @@ pub fn change_antigravity_mcp(
     op: ag_mcp::McpOp,
     revision: ag_mcp::McpFileRevision,
 ) -> Result<ag_mcp::McpFileRevision, String> {
-    let _guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     let home = dirs::home_dir().ok_or_else(|| "ANTIGRAVITY_NO_HOME".to_string())?;
     let conn = crate::database::connection::DB
         .lock()
@@ -435,16 +440,13 @@ pub fn change_antigravity_mcp(
 /// 启动/重扫只报告漂移与恢复未完成的自有事务；不自动重建缺失受管目标。
 #[tauri::command]
 pub fn check_antigravity_deployments() -> Result<Vec<String>, String> {
-    let _guard =
-        crate::services::resource::antigravity::actions::lock_skill_mutations();
+    let _guard = crate::services::resource::antigravity::actions::lock_skill_mutations();
     let home = dirs::home_dir().ok_or_else(|| "ANTIGRAVITY_NO_HOME".to_string())?;
     let conn = crate::database::connection::DB
         .lock()
         .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
-    let enabled = crate::database::dao::agent_tool::get_tool_enabled_checked_conn(
-        &conn,
-        "antigravity",
-    )?;
+    let enabled =
+        crate::database::dao::agent_tool::get_tool_enabled_checked_conn(&conn, "antigravity")?;
     ag::actions::scan_deployments_report(&home, &conn, enabled)
 }
 
@@ -470,7 +472,9 @@ pub fn dismiss_antigravity_cleanup_warnings(keys: Option<Vec<String>>) -> Result
         .lock()
         .map_err(|_| "ANTIGRAVITY_DB_LOCK_FAIL".to_string())?;
     crate::database::dao::antigravity::dismiss_cleanup_warnings_conn(&conn, keys.as_deref())
-        .map_err(|e| format!("ANTIGRAVITY_DATABASE_READ_FAIL: cleanup warnings dismiss failed: {e}"))
+        .map_err(|e| {
+            format!("ANTIGRAVITY_DATABASE_READ_FAIL: cleanup warnings dismiss failed: {e}")
+        })
 }
 
 #[tauri::command]
@@ -486,7 +490,6 @@ pub fn list_antigravity_preset_scopes(
         scopes: list.into_iter().collect(),
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -568,7 +571,8 @@ mod tests {
 
         // 重启后重新打开数据库：恢复记录依然存在且直接调用写 IPC 被拒
         let conn2 = init_r5_db(&db_path);
-        let list = crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn2).unwrap();
+        let list =
+            crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn2).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].reason, "concurrent_conflict");
 
@@ -576,13 +580,14 @@ mod tests {
         let err = change_antigravity_mcp_with(
             &home,
             &conn2,
-            ag_mcp::McpOp::Remove {
-                name: "x".into(),
-            },
+            ag_mcp::McpOp::Remove { name: "x".into() },
             rev,
         )
         .unwrap_err();
-        assert!(err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"), "{err}");
+        assert!(
+            err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -638,7 +643,10 @@ mod tests {
             Some(&[first_key]),
         )
         .unwrap_err();
-        assert!(err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"), "{err}");
+        assert!(
+            err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
+            "{err}"
+        );
 
         // 3) 带全量当前 keys 与匹配 revision 确认后，正常清除锁定并可编辑
         let all_keys: Vec<String> =
@@ -725,9 +733,13 @@ mod tests {
             Some("rev-semicolon-2"),
         )
         .unwrap();
-        assert_eq!(n2, 2, "多条冲突（failures + conflicts）必须全部保存，无遗漏");
+        assert_eq!(
+            n2, 2,
+            "多条冲突（failures + conflicts）必须全部保存，无遗漏"
+        );
 
-        let list = crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn).unwrap();
+        let list =
+            crate::database::dao::antigravity::list_mcp_manual_recoveries_conn(&conn).unwrap();
         assert_eq!(list.len(), 3, "全部 3 条冲突记录必须完整落库");
         for rec in &list {
             assert_eq!(
@@ -770,7 +782,10 @@ mod tests {
             .collect();
         for cols in rows {
             for val in cols {
-                assert!(!val.contains("sk-secret-token-12345"), "禁止保存凭据: {val}");
+                assert!(
+                    !val.contains("sk-secret-token-12345"),
+                    "禁止保存凭据: {val}"
+                );
                 assert!(!val.contains("mcpServers"), "禁止保存配置正文: {val}");
                 assert!(
                     !val.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY:"),
@@ -789,18 +804,18 @@ mod tests {
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
 
-        let legacy_json = r#"{"target":"正式文件","preserved":"留存文件","reason":"first_swap_failed"}"#;
+        let legacy_json =
+            r#"{"target":"正式文件","preserved":"留存文件","reason":"first_swap_failed"}"#;
         let mut record: crate::database::dao::antigravity::McpManualRecoveryRecord =
             serde_json::from_str(legacy_json)
                 .expect("旧格式（无 recoveryKey 与 createdAt）必须能反序列化成功");
 
         if record.recovery_key.is_empty() {
-            record.recovery_key =
-                crate::database::dao::antigravity::make_mcp_manual_recovery_key(
-                    &record.target,
-                    &record.preserved,
-                    &record.reason,
-                );
+            record.recovery_key = crate::database::dao::antigravity::make_mcp_manual_recovery_key(
+                &record.target,
+                &record.preserved,
+                &record.reason,
+            );
         }
         if record.created_at.is_empty() {
             record.created_at = chrono::Utc::now().to_rfc3339();
@@ -833,7 +848,10 @@ mod tests {
             rev,
         )
         .unwrap_err();
-        assert!(err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"), "{err}");
+        assert!(
+            err.contains("ANTIGRAVITY_MCP_MANUAL_RECOVERY_LOCKED"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1081,7 +1099,6 @@ mod tests {
     }
 }
 
-
 #[tauri::command]
 pub fn preview_antigravity_restore(
 ) -> Result<crate::services::resource::antigravity::preset::RestorePreview, String> {
@@ -1130,6 +1147,13 @@ pub async fn check_agy_cli_connection(session_id: String) -> &'static str {
     crate::services::antigravity_remote::check_cli(session_id)
         .await
         .unwrap_or("unverified")
+}
+
+#[tauri::command]
+pub async fn diagnose_agy_cli_connection(
+    session_id: String,
+) -> crate::services::antigravity_remote::CliDiagnostic {
+    crate::services::antigravity_remote::diagnose_cli(session_id).await
 }
 
 #[tauri::command]

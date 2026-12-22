@@ -136,3 +136,35 @@ export type CliWindow = { sessionId: string; pid: number; project: string };
 export const listAgyCliWindows = () => invoke<CliWindow[]>("list_agy_cli_windows");
 export const checkAgyCliConnection = (sessionId: string) =>
   invoke<"shared" | "unverified">("check_agy_cli_connection", { sessionId });
+
+const CLI_CONNECTION_DIAGNOSTIC_STATUSES = [
+  "shared",
+  "board_unavailable",
+  "window_missing",
+  "window_ambiguous",
+  "project_unverified",
+  "invalid_selection",
+  "process_unverified",
+  "generation_changed",
+  "frame_unavailable",
+  "signature_pending",
+  "signature_unverified",
+  "window_changed",
+  "root_mismatch",
+  "peer_busy",
+  "peer_unverified",
+  "worker_unavailable",
+] as const;
+
+export type CliConnectionDiagnosticStatus = (typeof CLI_CONNECTION_DIAGNOSTIC_STATUSES)[number];
+
+export async function diagnoseAgyCliConnection(
+  sessionId: string
+): Promise<CliConnectionDiagnosticStatus | undefined> {
+  const payload = await invoke<unknown>("diagnose_agy_cli_connection", { sessionId });
+  if (typeof payload !== "object" || !payload || Array.isArray(payload) || !("status" in payload)) {
+    return undefined;
+  }
+  // 只把枚举值交给界面，不能把 IPC 诊断错误原文或其它字段转成用户文案。
+  return CLI_CONNECTION_DIAGNOSTIC_STATUSES.find((status) => status === payload.status);
+}
