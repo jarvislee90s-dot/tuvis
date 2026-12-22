@@ -55,6 +55,15 @@ impl RemoteLifecycleState {
             Self::Running(g) | Self::Stopping(g) | Self::Stopped(g) => g,
         }
     }
+
+    /// 外部单调奇偶代际票据：`Running(g)` 为奇数 `2g - 1`，`Stopping(g)` / `Stopped(g)` 为偶数 `2g`。
+    /// 保证进入停机时外部 `remote_generation()` 立即变化，重启后推进到下一个奇数。
+    pub const fn capture_token(self) -> u64 {
+        match self {
+            Self::Running(g) => g.wrapping_mul(2).wrapping_sub(1),
+            Self::Stopping(g) | Self::Stopped(g) => g.wrapping_mul(2),
+        }
+    }
 }
 
 /// 单代停机协调结果：保证同代只派生**唯一**一个清理任务，重复停止共享同一个 `done_rx`。
@@ -117,7 +126,13 @@ impl RemoteWriteGeneration {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).state
     }
     pub fn capture(&self) -> u64 {
-        self.state().generation()
+        self.state().capture_token()
+    }
+    pub fn running_capture_token(&self) -> Option<u64> {
+        match self.state() {
+            state @ RemoteLifecycleState::Running(_) => Some(state.capture_token()),
+            RemoteLifecycleState::Stopping(_) | RemoteLifecycleState::Stopped(_) => None,
+        }
     }
     pub fn running_generation(&self) -> Option<u64> {
         match self.state() {
@@ -364,7 +379,10 @@ impl RemoteWriteGeneration {
         let _ = self.resume_next_and(|_| {});
     }
     pub fn valid(&self, generation: u64) -> bool {
-        self.state() == RemoteLifecycleState::Running(generation)
+        matches!(
+            self.state(),
+            state @ RemoteLifecycleState::Running(_) if state.capture_token() == generation
+        )
     }
 
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -374,7 +392,11 @@ impl RemoteWriteGeneration {
     /// 与停用/重开共用一次非阻塞首写的短许可；回调不得等待或异步挂起。
     pub(crate) fn with_first_write<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
         let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        (inner.state == RemoteLifecycleState::Running(generation)).then(f)
+        matches!(
+            inner.state,
+            state @ RemoteLifecycleState::Running(_) if state.capture_token() == generation
+        )
+        .then(f)
     }
 }
 
@@ -385,24 +407,31 @@ mod tests {
     fn stop_reopen_rejects_stale_write_generation() {
         let gate = RemoteWriteGeneration::default();
         let old = gate.capture();
-        assert_eq!(gate.state(), RemoteLifecycleState::Running(old));
+        assert_eq!(old, 1);
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(1));
         assert!(gate.valid(old));
         gate.stop();
-        assert_eq!(gate.state(), RemoteLifecycleState::Stopped(old));
+        assert_eq!(gate.state(), RemoteLifecycleState::Stopped(1));
+        assert_eq!(gate.capture(), 2);
+        assert_ne!(gate.capture(), old);
         assert!(!gate.valid(old));
         gate.resume();
         assert!(!gate.valid(old));
-        assert_eq!(gate.state(), RemoteLifecycleState::Running(old + 1));
+        assert_eq!(gate.state(), RemoteLifecycleState::Running(2));
+        assert_eq!(gate.capture(), 3);
         assert!(gate.valid(gate.capture()));
     }
 
     #[test]
     fn stale_stop_ticket_is_complete_noop_after_restart() {
         let gate = RemoteWriteGeneration::default();
+        let old_token = gate.capture();
         let g1 = gate.begin_stop().expect("begin stop g1");
         assert_eq!(gate.state(), RemoteLifecycleState::Stopping(g1));
         assert_eq!(gate.running_generation(), None);
-        assert!(!gate.valid(g1));
+        assert_eq!(gate.running_capture_token(), None);
+        assert_ne!(gate.capture(), old_token);
+        assert!(!gate.valid(old_token));
         assert_eq!(gate.begin_stop(), Some(g1), "idempotent while stopping");
 
         let mut resumed_flag = false;
@@ -415,7 +444,8 @@ mod tests {
         assert!(!gate.complete_stop_and(g1, || stale_ran = true));
         assert!(!stale_ran);
         assert_eq!(gate.state(), RemoteLifecycleState::Running(g2));
-        assert!(gate.valid(g2));
+        assert!(!gate.valid(old_token));
+        assert!(gate.valid(gate.capture()));
     }
 
     #[test]

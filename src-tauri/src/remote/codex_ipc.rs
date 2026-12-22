@@ -8035,13 +8035,14 @@ mod ordinary_nq_force_continue_tests {
             .expect("inside final commit gate reached")
             .expect("entered open");
 
+        let lifecycle_gen_before = f.hub.adapter.lifecycle_state().generation();
         let write_gen_before = f.hub.adapter.capture_write_generation();
         let hub_stop = f.hub.clone();
         let mut stop_task = tokio::spawn(async move {
             hub_stop.stop_async().await;
         });
 
-        // 等待停机确实进入阻塞等待，不能在提交持门期间提前撤销 write_generation。
+        // 等待停机确实进入阻塞等待，不能在提交持门期间提前发布 Stopped。
         let stop_finished_early = tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
             .await
             .is_ok();
@@ -8049,11 +8050,11 @@ mod ordinary_nq_force_continue_tests {
             !stop_finished_early,
             "hub.stop_async() must wait until commit gate releases"
         );
-        assert_eq!(f.hub.adapter.capture_write_generation(), write_gen_before);
+        assert_ne!(f.hub.adapter.capture_write_generation(), write_gen_before);
         assert_eq!(
             f.hub.adapter.lifecycle_state(),
             crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopping(
-                write_gen_before
+                lifecycle_gen_before
             )
         );
         assert!(!f.hub.adapter.is_remote_admitting());
@@ -8073,7 +8074,7 @@ mod ordinary_nq_force_continue_tests {
         assert_eq!(
             f.hub.adapter.lifecycle_state(),
             crate::services::codex_desktop_ipc::observation::RemoteLifecycleState::Stopped(
-                write_gen_before
+                lifecycle_gen_before
             )
         );
         assert!(f.hub.adapter.is_stopping());

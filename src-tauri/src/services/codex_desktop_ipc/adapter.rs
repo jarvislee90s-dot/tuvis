@@ -1085,7 +1085,7 @@ impl DesktopIpcAdapter {
         purpose: super::owners::FollowPurpose,
     ) -> Result<FollowLease, ProtocolError> {
         let generation = if purpose == super::owners::FollowPurpose::Remote {
-            let Some(g) = self.inner.remote_write_generation.running_generation() else {
+            let Some(g) = self.inner.remote_write_generation.running_capture_token() else {
                 return Err(ProtocolError::Disconnected("remote stopped".into()));
             };
             g
@@ -6641,7 +6641,7 @@ impl DesktopIpcAdapter {
     /// C2：follow 段经 ensure_lock 串行化——settle 对账与派发路径并发 ensure 时，
     /// 后到者持锁后重查新鲜镜像即短路（不产生第二次 discovery/绑定）。
     pub async fn ensure_thread(&self, key: &ThreadKey) -> Result<ThreadProjection, ProtocolError> {
-        let Some(generation) = self.inner.remote_write_generation.running_generation() else {
+        let Some(generation) = self.inner.remote_write_generation.running_capture_token() else {
             return Err(ProtocolError::Disconnected("remote stopped".into()));
         };
         let _lifecycle = self.inner.connection_lifecycle.lock().await;
