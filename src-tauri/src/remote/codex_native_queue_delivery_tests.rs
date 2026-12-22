@@ -2342,7 +2342,7 @@ use super::codex_native_queue_reader::reader_client::{
     ReaderCall, ReaderClient, ReaderClientError, ReaderOperation,
 };
 use crate::services::codex_formal_history::{
-    read_formal_turn_append_at, FormalTurnEvent, FormalWatermark,
+    FormalTurnEvent, FormalWatermark,
 };
 /// 脚本读者的可观测轨迹：按 op 记录调用次数与顺序。
 #[derive(Debug, Default)]
@@ -2490,7 +2490,12 @@ impl ScriptReader {
                 ReaderStage::Rollout,
             ))
         })?;
-        let append = read_formal_turn_append_at(&self.rollout, &baseline).map_err(|error| {
+        let append = crate::services::codex_formal_history::read_formal_turn_append_at_with_anchor(
+            &self.rollout,
+            &baseline,
+            stored_user_end,
+        )
+        .map_err(|error| {
             let code = match error {
                 FormalAppendError::GenerationChanged => ReaderErrorCode::WatermarkGenerationChanged,
                 FormalAppendError::PrefixMismatch => ReaderErrorCode::AppendPrefixMismatch,
@@ -2544,29 +2549,21 @@ impl ScriptReader {
                 },
             });
         }
-        // 原锚：请求有锚位 ⇒ 回传原位置 + 本次样本前缀摘要（越界时 `digest:null`）。
+        // 原锚：请求有锚位 ⇒ 回传原位置 + 本次流式读取捕获的前缀摘要（越界/非边界时 `digest:null`）。
         let stored_user_anchor = match stored_user_end {
             None => Nullable(None),
             Some(end) => Nullable(Some(UserAnchor {
                 record_end: end,
-                digest: Nullable(append.prefix_digest_through(end)),
+                digest: Nullable(append.stored_user_digest()),
             })),
         };
         // 唯一候选：整段恰有一条 `UserMessage` 时才存在。
-        let user_ends: Vec<u64> = append
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                FormalTurnEvent::UserMessage { record_end, .. } => Some(*record_end),
-                _ => None,
-            })
-            .collect();
-        let unique_user_candidate = match user_ends.as_slice() {
-            [end] => Nullable(Some(UserAnchor {
-                record_end: *end,
-                digest: Nullable(append.prefix_digest_through(*end)),
+        let unique_user_candidate = match append.unique_user_candidate() {
+            Some((end, digest)) => Nullable(Some(UserAnchor {
+                record_end: end,
+                digest: Nullable(Some(digest.to_string())),
             })),
-            _ => Nullable(None),
+            None => Nullable(None),
         };
         let _ = thread_id;
         Ok(AppendEvidence {
