@@ -338,6 +338,9 @@ struct AdapterInner {
     answer_validity: Arc<super::answer_validity::AnswerValidityLedger>,
     followings: Mutex<FollowingSet>,
     remote_write_generation: Arc<super::observation::RemoteWriteGeneration>,
+    /// 与解除屏障事务共享的纯内存有界同步点：镜像发布、连接失效与写许可撤销在临界点
+    /// 短暂进出该锁；绝不跨 `.await`，绝不在锁内查库。
+    final_gate_sync: std::sync::Mutex<()>,
     estimate_pins: std::sync::atomic::AtomicUsize,
     connection_lifecycle: tokio::sync::Mutex<()>,
     release_follow_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -870,6 +873,21 @@ pub enum RelayTailEvidence {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveClearExpectation {
+    pub epoch: u64,
+    pub revision: Option<u64>,
+    pub write_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCommitCheck {
+    Clear,
+    Busy,
+    Pending,
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRelayGateSnapshot {
     pub tail_evidence: RelayTailEvidence,
@@ -1249,6 +1267,7 @@ impl DesktopIpcAdapter {
                 answer_validity,
                 followings: Mutex::new(FollowingSet::default()),
                 remote_write_generation: Arc::default(),
+                final_gate_sync: std::sync::Mutex::new(()),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
                 release_follow_gate: std::sync::Mutex::new(None),
@@ -7027,39 +7046,89 @@ impl DesktopIpcAdapter {
         }
     }
 
-    /// 当前 IPC 连接代际（供写/解除屏障前做零 I/O 同代际复核）。
+    /// 当前 IPC 连接代际。
     pub fn connection_epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::SeqCst)
     }
 
-    /// 同步读取指定连接代际下、仍新鲜且未换代的线程投影（不触发连接、零 `.await`）。
+    /// 当前远程写许可代际。
+    pub fn capture_write_generation(&self) -> u64 {
+        self.inner.remote_write_generation.capture()
+    }
+
+    /// 在与镜像发布、连接失效、写许可撤销共享的纯内存有界同步点内，核验目标实时状态并提交。
     ///
-    /// 任一条件不满足（epoch==0、连接换代、远程写代际失效、静态写门关闭、锁忙、
-    /// 无镜像、mirror stale 或投影 `owner_epoch` 不符）一律返回 `None`。
-    pub fn live_projection_for_epoch(
+    /// 锁纪律：
+    /// - 调用方须在此之前完成所有可能等待的锁与设置库读取（本方法**不查设置库**、**不跨 `.await`**）；
+    /// - `conn` 与 `mirrors` 仅做 `try_lock`，且在调用 `commit()` 前**立即释放**；
+    /// - `commit()` 仅在 `final_gate_sync` 内执行。
+    pub fn with_final_commit_gate<R, F>(
         &self,
         key: &ThreadKey,
-        expected_epoch: u64,
-    ) -> Option<ThreadProjection> {
-        if expected_epoch == 0 || self.inner.epoch.load(Ordering::SeqCst) != expected_epoch {
-            return None;
+        expected: LiveClearExpectation,
+        commit: F,
+    ) -> Result<R, LiveCommitCheck>
+    where
+        F: FnOnce() -> R,
+    {
+        let _sync = self
+            .inner
+            .final_gate_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if expected.epoch == 0 || self.inner.epoch.load(Ordering::SeqCst) != expected.epoch {
+            return Err(LiveCommitCheck::Unconfirmed);
         }
-        let write_gen = self.inner.remote_write_generation.capture();
-        if !self.inner.remote_write_generation.valid(write_gen) || self.send_gate_static().is_err()
+        if !self
+            .inner
+            .remote_write_generation
+            .valid(expected.write_generation)
         {
-            return None;
+            return Err(LiveCommitCheck::Unconfirmed);
         }
-        let caps = self.current_caps();
-        let mirrors = self.inner.mirrors.try_lock().ok()?;
-        let mirror = mirrors.get(key)?;
-        if mirror.is_stale() {
-            return None;
+        {
+            let conn_guard = self
+                .inner
+                .conn
+                .try_lock()
+                .map_err(|_| LiveCommitCheck::Unconfirmed)?;
+            let alive_same_epoch = conn_guard
+                .as_ref()
+                .is_some_and(|c| !c.is_closed() && c.epoch() == expected.epoch);
+            if !alive_same_epoch {
+                return Err(LiveCommitCheck::Unconfirmed);
+            }
         }
-        let projection = mirror.project(caps);
-        if projection.stale || projection.owner_epoch != expected_epoch {
-            return None;
+        let gate_state = {
+            let caps = self.current_caps();
+            let mirrors = self
+                .inner
+                .mirrors
+                .try_lock()
+                .map_err(|_| LiveCommitCheck::Unconfirmed)?;
+            let Some(mirror) = mirrors.get(key) else {
+                return Err(LiveCommitCheck::Unconfirmed);
+            };
+            if mirror.is_stale() {
+                return Err(LiveCommitCheck::Unconfirmed);
+            }
+            let projection = mirror.project(caps);
+            if projection.stale || projection.owner_epoch != expected.epoch {
+                LiveCommitCheck::Unconfirmed
+            } else if !projection.pending.is_empty() {
+                LiveCommitCheck::Pending
+            } else if matches!(projection.runtime_status.as_str(), "active" | "unknown") {
+                LiveCommitCheck::Busy
+            } else if projection.revision != expected.revision {
+                LiveCommitCheck::Unconfirmed
+            } else {
+                LiveCommitCheck::Clear
+            }
+        };
+        if gate_state != LiveCommitCheck::Clear {
+            return Err(gate_state);
         }
-        Some(projection)
+        Ok(commit())
     }
 
     /// S2：同步**发送守卫三态快照** `(状态可确认, 忙, 有未处理原生请求)`（flush
@@ -7693,6 +7762,13 @@ impl DesktopIpcAdapter {
     /// 关闭远程写权限；仍有测速租约时保留只读连接。
     pub fn begin_remote_shutdown(&self) -> bool {
         self.inner.remote_write_generation.stop();
+        {
+            let _sync = self
+                .inner
+                .final_gate_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        }
         if self.inner.estimate_pins.load(Ordering::SeqCst) == 0 {
             self.begin_shutdown();
             true
@@ -7704,6 +7780,11 @@ impl DesktopIpcAdapter {
     pub fn begin_shutdown(&self) {
         self.inner.remote_write_generation.stop();
         self.inner.stopping.store(true, Ordering::SeqCst);
+        let _sync = self
+            .inner
+            .final_gate_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// C4：从停机恢复（hub.start 热重启路径）——重新允许连接。
@@ -10129,6 +10210,13 @@ async fn handle_state_changed(
         }
     }
     if fresh.is_some() || need_recover {
+        {
+            let _sync = adapter
+                .inner
+                .final_gate_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        }
         adapter.notify_auto_relay_mirror_change();
     }
     if need_recover {
@@ -10586,6 +10674,13 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
         }
     }
     if !projections.is_empty() {
+        {
+            let _sync = adapter
+                .inner
+                .final_gate_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        }
         adapter.notify_auto_relay_mirror_change();
     }
     {
@@ -10679,6 +10774,13 @@ async fn mark_all_mirrors_stale(adapter: &DesktopIpcAdapter, invalidate: bool) {
         }
     }
     if !projections.is_empty() {
+        {
+            let _sync = adapter
+                .inner
+                .final_gate_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        }
         adapter.notify_auto_relay_mirror_change();
     }
     for (key, p) in projections {

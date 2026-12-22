@@ -4222,17 +4222,35 @@ pub(crate) fn force_release_barrier_conn(
     device_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<ForceReleaseRow> {
+    force_release_barrier_checked_conn(conn, action_id, device_id, now_ms, |commit| {
+        Ok::<_, rusqlite::Error>(commit())
+    })?
+}
+
+/// 原子 CAS 解除保守屏障，并在 `tx.commit()` 前通过调用方同步点回调完成最后核验与提交。
+///
+/// 若 `commit_gate` 未调用或返回 `Err(e)`，事务随 `drop(tx)` 自动回滚（零持久写入、零审计行）。
+pub(crate) fn force_release_barrier_checked_conn<E, F>(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    now_ms: i64,
+    commit_gate: F,
+) -> rusqlite::Result<Result<ForceReleaseRow, E>>
+where
+    F: FnOnce(Box<dyn FnOnce() -> rusqlite::Result<()> + '_>) -> Result<rusqlite::Result<()>, E>,
+{
     let Some(row) = get_row(conn, action_id)? else {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
     };
     if row.device_id != device_id {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
     }
     if row.route == ControlRoute::DesktopUia {
-        return Ok(ForceReleaseRow::NotEligible(row));
+        return Ok(Ok(ForceReleaseRow::NotEligible(row)));
     }
     if row.barrier_force_released_at.is_some() {
-        return Ok(ForceReleaseRow::AlreadyReleased(row));
+        return Ok(Ok(ForceReleaseRow::AlreadyReleased(row)));
     }
     let tx = conn.unchecked_transaction()?;
     let n = tx.execute(
@@ -4250,7 +4268,7 @@ pub(crate) fn force_release_barrier_conn(
         // 事务零写入，直接丢弃；返回当前行供上层区分 409 文案。
         drop(tx);
         let cur = get_row(conn, action_id)?.unwrap_or(row);
-        return Ok(ForceReleaseRow::NotEligible(cur));
+        return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
     }
     super::write_audit::record_conn_checked(
         &tx,
@@ -4264,9 +4282,35 @@ pub(crate) fn force_release_barrier_conn(
         &audit_summary(&row),
         "barrier_force_released",
     )?;
-    tx.commit()?;
-    let released = get_row(conn, action_id)?.unwrap_or(row);
-    Ok(ForceReleaseRow::Released(released))
+    // 用 Option 持有未提交事务，仅当同步点回调真正放行并调用 commit 时才提交。
+    let tx_slot = std::cell::RefCell::new(Some(tx));
+    let commit_result = commit_gate(Box::new(|| {
+        if let Some(tx) = tx_slot.borrow_mut().take() {
+            tx.commit()
+        } else {
+            Ok(())
+        }
+    }));
+    match commit_result {
+        Ok(Ok(())) => {
+            // 若调用方返回 Ok 但漏调 commit 闭包，显式回滚并按未解除处理。
+            if let Some(uncommitted) = tx_slot.into_inner() {
+                drop(uncommitted);
+                let cur = get_row(conn, action_id)?.unwrap_or(row);
+                return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
+            }
+            let released = get_row(conn, action_id)?.unwrap_or(row);
+            Ok(Ok(ForceReleaseRow::Released(released)))
+        }
+        Ok(Err(db_err)) => {
+            drop(tx_slot.into_inner());
+            Err(db_err)
+        }
+        Err(gate_err) => {
+            drop(tx_slot.into_inner());
+            Ok(Err(gate_err))
+        }
+    }
 }
 
 /// D24（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在

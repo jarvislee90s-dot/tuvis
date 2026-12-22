@@ -1982,6 +1982,26 @@ impl ActionStore {
         })
     }
 
+    /// 若指定属主设备名下的动作已人工解除过保守屏障，返回当前视图（零写入、零在线检查）。
+    pub fn already_force_released_view(
+        &self,
+        action_id: &str,
+        device_id: &str,
+    ) -> Result<Option<CodexActionView>, StoreError> {
+        self.with(|c| {
+            let Some(row) = dao::get_row(c, action_id).map_err(db_err)? else {
+                return Ok(None);
+            };
+            if row.device_id != device_id
+                || row.route == ControlRoute::DesktopUia
+                || row.barrier_force_released_at.is_none()
+            {
+                return Ok(None);
+            }
+            Ok(Some(view_of(c, row).map_err(db_err)?))
+        })
+    }
+
     /// 人工解除保守屏障（仅属主设备；CAS 安全 + 幂等 + 单调，DAO 侧同事务审计）。
     pub fn force_release_barrier(
         &self,
@@ -1991,37 +2011,77 @@ impl ActionStore {
         let permit_gate = self.uia_write_permit_gate();
         let _permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
         self.with(|c| {
-            match dao::force_release_barrier_conn(c, action_id, device_id, now_ms())
-                .map_err(db_err)?
+            Self::map_force_release_row(
+                c,
+                dao::force_release_barrier_conn(c, action_id, device_id, now_ms())
+                    .map_err(db_err)?,
+            )
+        })
+    }
+
+    /// 带提交同步点回调的人工解除保守屏障：先取得写许可锁与 SQLite 锁并完成 CAS UPDATE +
+    /// 审计写入，再在 `tx.commit()` 前进入 `commit_gate` 核验最新实时状态。
+    pub fn force_release_barrier_with_commit_gate<E, F>(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        commit_gate: F,
+    ) -> Result<Result<BarrierRelease, E>, StoreError>
+    where
+        F: FnOnce(
+            Box<dyn FnOnce() -> rusqlite::Result<()> + '_>,
+        ) -> Result<rusqlite::Result<()>, E>,
+    {
+        let permit_gate = self.uia_write_permit_gate();
+        let _permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
+        self.with(|c| {
+            match dao::force_release_barrier_checked_conn(
+                c,
+                action_id,
+                device_id,
+                now_ms(),
+                commit_gate,
+            )
+            .map_err(db_err)?
             {
-                dao::ForceReleaseRow::NotFound => Ok(BarrierRelease::NotFound),
-                dao::ForceReleaseRow::Released(row) => {
-                    let thread_id = row.thread_id.clone();
-                    Ok(BarrierRelease::Released {
-                        view: view_of(c, row).map_err(db_err)?,
-                        thread_id,
-                    })
-                }
-                dao::ForceReleaseRow::AlreadyReleased(row) => {
-                    let thread_id = row.thread_id.clone();
-                    Ok(BarrierRelease::AlreadyReleased {
-                        view: view_of(c, row).map_err(db_err)?,
-                        thread_id,
-                    })
-                }
-                dao::ForceReleaseRow::NotEligible(row) => {
-                    // 屏障在册，或 compat 兜底回合在飞（fence 尚未武装的瞬态窗口也算
-                    // ——该行即将走自动落账，报 no_barrier 会误导用户与排障）
-                    let barrier_in_register = row.compat_outstanding
-                        || (matches!(row.state, ActionState::Reserved)
-                            && row.route == ControlRoute::HeadlessCompat);
-                    Ok(BarrierRelease::NotEligible {
-                        view: view_of(c, row).map_err(db_err)?,
-                        barrier_in_register,
-                    })
-                }
+                Ok(row) => Ok(Ok(Self::map_force_release_row(c, row)?)),
+                Err(gate_err) => Ok(Err(gate_err)),
             }
         })
+    }
+
+    fn map_force_release_row(
+        c: &rusqlite::Connection,
+        row: dao::ForceReleaseRow,
+    ) -> Result<BarrierRelease, StoreError> {
+        match row {
+            dao::ForceReleaseRow::NotFound => Ok(BarrierRelease::NotFound),
+            dao::ForceReleaseRow::Released(row) => {
+                let thread_id = row.thread_id.clone();
+                Ok(BarrierRelease::Released {
+                    view: view_of(c, row).map_err(db_err)?,
+                    thread_id,
+                })
+            }
+            dao::ForceReleaseRow::AlreadyReleased(row) => {
+                let thread_id = row.thread_id.clone();
+                Ok(BarrierRelease::AlreadyReleased {
+                    view: view_of(c, row).map_err(db_err)?,
+                    thread_id,
+                })
+            }
+            dao::ForceReleaseRow::NotEligible(row) => {
+                // 屏障在册，或 compat 兜底回合在飞（fence 尚未武装的瞬态窗口也算
+                // ——该行即将走自动落账，报 no_barrier 会误导用户与排障）
+                let barrier_in_register = row.compat_outstanding
+                    || (matches!(row.state, ActionState::Reserved)
+                        && row.route == ControlRoute::HeadlessCompat);
+                Ok(BarrierRelease::NotEligible {
+                    view: view_of(c, row).map_err(db_err)?,
+                    barrier_in_register,
+                })
+            }
+        }
     }
 
     /// 该 Thread 全部在册屏障的 action_id（队列视图 `blockedActionIds`——人工解除
