@@ -758,7 +758,14 @@ fn capture_rollout_handle(
     baseline: Option<&FormalWatermark>,
     policy: StampPolicy,
 ) -> Result<ExactFormalSnapshot, ()> {
-    capture_rollout_handle_with_limit(file, stamp, baseline, policy, MAX_CAPTURE_RECORD_BYTES)
+    capture_rollout_handle_with_limit(
+        file,
+        stamp,
+        baseline,
+        policy,
+        MAX_CAPTURE_RECORD_BYTES,
+        true,
+    )
 }
 
 fn capture_rollout_handle_with_limit(
@@ -767,6 +774,7 @@ fn capture_rollout_handle_with_limit(
     baseline: Option<&FormalWatermark>,
     policy: StampPolicy,
     max_record_bytes: usize,
+    collect_exact_users: bool,
 ) -> Result<ExactFormalSnapshot, ()> {
     use sha2::{Digest, Sha256};
     use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -846,7 +854,11 @@ fn capture_rollout_handle_with_limit(
                 if tombstone && baseline.is_some() && checked_baseline {
                     return Err(());
                 }
-                if role == Some(ContentRole::User) && !tombstone && checked_baseline {
+                if collect_exact_users
+                    && role == Some(ContentRole::User)
+                    && !tombstone
+                    && checked_baseline
+                {
                     let plain = exact_user_text(payload);
                     exact_users.push(ExactUserRecord {
                         record_end: file_len,
@@ -1170,8 +1182,15 @@ pub(crate) fn read_exact_formal_snapshot_from_file(
         return Err(());
     }
     // NQ 正式水位：沿用 P1-4 之前的契约（代际 + 双读 + 冻结前缀），
-    // 不引入 UIA 短凭据的卷/形态门。
-    let captured = capture_rollout_handle(file, &stamp, None, StampPolicy::FormalContentOnly)?;
+    // 不引入 UIA 短凭据的卷/形态门；且调用方只消费 watermark，不积累 `exact_users`。
+    let captured = capture_rollout_handle_with_limit(
+        file,
+        &stamp,
+        None,
+        StampPolicy::FormalContentOnly,
+        MAX_CAPTURE_RECORD_BYTES,
+        false,
+    )?;
     // 半行可能是提交前已开始的记录，不能用于建立基线或声称追加已结束。
     if !captured.complete || captured.watermark.session_meta_id != thread_id {
         return Err(());
@@ -3021,7 +3040,8 @@ mod tests {
             &stamp,
             None,
             StampPolicy::FormalContentOnly,
-            small_limit
+            small_limit,
+            true,
         )
         .is_err());
 
@@ -3039,7 +3059,8 @@ mod tests {
             &stamp,
             None,
             StampPolicy::FormalContentOnly,
-            small_limit
+            small_limit,
+            true,
         )
         .is_err());
 
@@ -3196,6 +3217,35 @@ mod tests {
         assert_eq!(
             err,
             FormalTurnAppendLimitError::Append(FormalAppendError::GenerationChanged)
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn dense_short_user_records_capture_watermark_without_accumulating_exact_users() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense_users.jsonl");
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        writeln!(writer, "{}", meta("t-dense")).unwrap();
+        for i in 0..10_000 {
+            writeln!(writer, "{}", user(&format!("u{i}"))).unwrap();
+        }
+        writer.flush().unwrap();
+
+        let expected_id = {
+            let file = std::fs::File::open(&path).unwrap();
+            let stamp = file_stamp(&file).unwrap();
+            (u64::from(stamp.identity.0), stamp.identity.1)
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let snapshot = read_exact_formal_snapshot_from_file(&mut file, expected_id, "t-dense")
+            .expect("dense user capture must succeed");
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.watermark.record_count, 10_001);
+        assert!(
+            snapshot.exact_users.is_empty(),
+            "production watermark capture must not accumulate exact_users"
         );
     }
 }
