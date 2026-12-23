@@ -20,8 +20,10 @@ export type PendingAttachment = {
   mime?: string;
   isImage: boolean;
   status: "uploading" | "ready" | "failed";
-  /** 上传成功后的服务端落盘绝对路径（ready 才有）。 */
+  /** 上传成功后的服务端落盘绝对路径（ready 才有；Tuvis 自管隔离暂存不下发本机路径）。 */
   path?: string;
+  /** P1-UPLOAD：Tuvis 自管隔离暂存的不透明引用（按设备/会话核权预览，不含本机路径）。 */
+  attachmentId?: string;
   /** 失败原因（服务端错误码或本地化文案；failed 才有）。 */
   error?: string;
   loaded?: number;
@@ -30,6 +32,8 @@ export type PendingAttachment = {
   rateBps?: number | null;
   /** 上传成功但本地排除规则未确认追加（服务端回执给的提示文本；缺省 = 无告警）。 */
   excludeWarning?: string;
+  /** P1-UPLOAD：仅暂存上传（未启用远程发送时，附件只落暂存、不上送消息）。 */
+  uploadOnly?: boolean;
 };
 
 /** 附件 MIME 身份：扩展名明确为 TIFF 时不依赖浏览器可能为空或误报的 MIME。 */

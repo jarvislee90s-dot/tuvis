@@ -1,7 +1,7 @@
 {
   "name": "tuvis",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.7.2",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -15,7 +15,8 @@
     "preview": "vite preview",
     "release:version": "node scripts/release-version.mjs",
     "tauri": "tauri",
-    "tauri:dev": "node scripts/dev-preflight.mjs && pnpm build:mobile && tauri dev --features hook-listener",
+    "tauri:dev": "node scripts/dev-preflight.mjs --launch",
+    "tauri:dev:codex-native": "node scripts/dev-preflight.mjs --codex-native",
     "tauri:build": "tauri build --bundles nsis --features marker-helper --config src-tauri/tauri.release.conf.json",
     "release": "bash scripts/release.sh",
     "release:macos": "bash scripts/release.sh",

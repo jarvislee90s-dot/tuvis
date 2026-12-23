@@ -4,7 +4,7 @@ import type { SessionsResponse, TransitionEvent } from "@/types/session";
 import { MAX_ATTACHMENT_BYTES } from "./attachments";
 import { revisionHeaders } from "./opencodeOperationState";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
-import type { ActionReceipt } from "./codexIpcApi";
+import type { ActionReceipt, CodexActionState } from "./codexIpcApi";
 // A5：ZCode 官方远控链接的 wire DTO 与桌面端**同一个形状**（type-only import：
 // 移动端零 Tauri 运行时依赖，构建期即擦除；不得在 mobile 侧重定义另一份 DTO）
 import type { ZcodeRemoteConfig } from "@/lib/api/zcodeRemote";
@@ -30,11 +30,22 @@ export class ApiError extends Error {
 }
 
 /** 访问密码配对（M5 A7，唯一配对入口）：POST /pair/pin。
- *  成功 → { ok: true }（180 天 cookie 已由响应 Set-Cookie 落地）；
+ *  成功 → `{ ok: true }`（180 天 cookie 已由响应 Set-Cookie 落地）；
+ *  Windows UIA 候选的 PIN 成功只代表「可配对」，响应额外带 `approved:false` +
+ *  `hostId`（本机批准身份尚未写入）——PairPage 据此进入等待态，不直接进看板。
+ *  普通配对响应不含 `approved`（undefined），保持原有「成功即进看板」语义。
  *  失败 → 抛 ApiError：HTTP 状态在 status、响应体 JSON（error/remaining/retryAfter）
  *  在 data——PairPage 据此分診「剩余次数 / 锁定 / 未设密码 / 设备满 / 网络」文案。
  *  429（限速锁定）与 403（设备上限）也走 ApiError（不再像旧 /pair 静默吞掉） */
-export async function pairWithPin(pin: string): Promise<{ ok: boolean }> {
+export interface PairPinResult {
+  ok: boolean;
+  /** 候选模式才有：false = 已配对、待本机批准；true/undefined = 可直接进看板。 */
+  approved?: boolean;
+  /** 候选模式的宿主标识（恒 "local"），仅诊断/展示，不参与鉴权。 */
+  hostId?: string;
+}
+
+export async function pairWithPin(pin: string): Promise<PairPinResult> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/pair/pin", {
@@ -54,7 +65,95 @@ export async function pairWithPin(pin: string): Promise<{ ok: boolean }> {
     }
     throw new ApiError(r.status, `pair/pin ${r.status}`, data);
   }
-  return { ok: true };
+  // 成功体在旧后端是 {"ok":true}、候选新后端额外带 paired/approved/hostId。
+  // 解析失败不阻断配对（cookie 已落地）：按普通成功处理。
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await r.json()) as Record<string, unknown>;
+  } catch {
+    /* 非 JSON 成功体：按普通配对处理 */
+  }
+  return {
+    ok: true,
+    approved: typeof data?.approved === "boolean" ? data.approved : undefined,
+    hostId: typeof data?.hostId === "string" ? data.hostId : undefined,
+  };
+}
+
+/** 最小配对状态查询结果（GET /pair/status，T1 1.1 / T2 2.1）。
+ *
+ *  - `paired`：服务端给出可识别的 `{paired:true,approved:boolean}`；
+ *  - `unpaired`：服务端明确判定 cookie 无效/已吊销（401，或 403 且 JSON
+ *    `error` 为 `pairing_invalid`）——**只有**这个结果才允许清除手机侧配对状态；
+ *  - `unsupported`：仅限明确的旧后端特征（404、405，或**空体** 403）——此时才
+ *    允许 App 回落既有 Board 首拍探测；
+ *  - `unknown`：200 无法解析/HTML/JSON 缺字段、403 非 JSON/非约定错误码、其他
+ *    4xx/5xx——状态未知，App 必须保持探测/等待页并只重查本端点，不得挂 Board；
+ *  - 网络异常直接抛 ApiError（与 `unknown` 一样只重试，绝不清配对状态）。
+ *
+ *  403 若带 JSON `uia_device_pending_approval`（中间层/旧路由改写）按待批准处理，
+ *  不当成旧后端空体特征。 */
+export type PairStatusResult =
+  | { state: "paired"; approved: boolean; hostId: string | null }
+  | { state: "unpaired" }
+  | { state: "unsupported" }
+  | { state: "unknown" };
+
+type PairStatusBody =
+  { kind: "empty" } | { kind: "json"; value: Record<string, unknown> } | { kind: "bad" };
+
+async function readPairStatusBody(r: Response): Promise<PairStatusBody> {
+  let text: string;
+  try {
+    text = await r.text();
+  } catch {
+    return { kind: "bad" };
+  }
+  if (text.trim() === "") return { kind: "empty" };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { kind: "json", value: parsed as Record<string, unknown> };
+    }
+    return { kind: "bad" };
+  } catch {
+    return { kind: "bad" };
+  }
+}
+
+export async function fetchPairStatus(): Promise<PairStatusResult> {
+  let r: Response;
+  try {
+    r = await fetch("/m/api/v1/pair/status");
+  } catch (e) {
+    throw new ApiError(null, `MOBILE_NETWORK_FAIL:pair/status: pair/status 网络异常: ${String(e)}`);
+  }
+  if (r.status === 401) return { state: "unpaired" };
+  // 明确的旧后端特征：路由不存在/方法不允许。
+  if (r.status === 404 || r.status === 405) return { state: "unsupported" };
+  if (r.status === 403) {
+    const body = await readPairStatusBody(r);
+    if (body.kind === "empty") return { state: "unsupported" }; // 旧后端 fallback 空体 403
+    if (body.kind === "json") {
+      if (body.value.error === "pairing_invalid") return { state: "unpaired" };
+    }
+    // 非 JSON / 非约定错误码：状态未知，不能当旧后端回落。
+    return { state: "unknown" };
+  }
+  if (!r.ok) return { state: "unknown" };
+  const body = await readPairStatusBody(r);
+  if (
+    body.kind !== "json" ||
+    body.value.paired !== true ||
+    typeof body.value.approved !== "boolean"
+  ) {
+    return { state: "unknown" };
+  }
+  return {
+    state: "paired",
+    approved: body.value.approved,
+    hostId: typeof body.value.hostId === "string" ? body.value.hostId : null,
+  };
 }
 
 export async function fetchSessions<T>(signal?: AbortSignal): Promise<T | null> {
@@ -406,6 +505,8 @@ export interface SessionMessage {
     | "system-note"
     | string;
   ts: number | null;
+  /** 可用时用于对齐 Codex 原回合；旧正式历史可能不提供。 */
+  turnId?: string | null;
   toolName?: string | null;
   toolArgs?: string | null;
   collapsed: boolean;
@@ -418,8 +519,11 @@ export interface SessionMessage {
 export interface SessionMessagesPage {
   messages: SessionMessage[];
   truncated: boolean;
+  codexSavedSource?: "rollout" | "thread_history";
   /** N06：只读模型/思考强度摘要（DSH 专属可选键）。缺失 = 无证，不显示。 */
   dshModelSummary?: DshModelSummary;
+  /** 任务 11-A：隔离读者从 rollout 尾部只读提取的待决卡片快照。 */
+  pendingCards?: import("./codexIpcApi").PendingCardSnapshot[];
 }
 
 /** N06：控制台按钮旁展示的只读模型摘要（Rust `content::DshModelSummary` 镜像）。
@@ -444,7 +548,13 @@ export async function fetchSessionMessages(
     expectedHostId,
     instanceId,
     history = false,
-  }: { expectedHostId: string | undefined; instanceId?: string; history?: boolean }
+    codexSavedSource,
+  }: {
+    expectedHostId: string | undefined;
+    instanceId?: string;
+    history?: boolean;
+    codexSavedSource?: "thread_history";
+  }
 ): Promise<SessionMessagesPage> {
   const q = new URLSearchParams({
     agent_type: agentType,
@@ -455,6 +565,7 @@ export async function fetchSessionMessages(
   q.set("expected_host_id", expectedHostId);
   if (instanceId !== undefined) q.set("instanceId", instanceId);
   if (history && agentType === "dsh") q.set("history", "1");
+  if (codexSavedSource && agentType === "codex") q.set("codex_saved_source", codexSavedSource);
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/session-messages/guarded?${q}`, { redirect: "error" });
@@ -468,14 +579,22 @@ export async function fetchSessionMessages(
   const j = (await r.json()) as {
     messages?: SessionMessage[];
     truncated?: boolean;
+    codexSavedSource?: unknown;
     dshModelSummary?: DshModelSummary;
+    pendingCards?: import("./codexIpcApi").PendingCardSnapshot[];
     hostId?: string;
   };
   if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
   return {
     messages: Array.isArray(j.messages) ? j.messages : [],
     truncated: j.truncated === true,
+    ...(j.codexSavedSource === "rollout" || j.codexSavedSource === "thread_history"
+      ? { codexSavedSource: j.codexSavedSource }
+      : {}),
     ...(j.dshModelSummary ? { dshModelSummary: j.dshModelSummary } : {}),
+    ...(Array.isArray(j.pendingCards) && j.pendingCards.length > 0
+      ? { pendingCards: j.pendingCards }
+      : {}),
   };
 }
 
@@ -923,6 +1042,18 @@ export function fetchDshMedia(
   if (!instanceId) return Promise.reject(new ApiError(403, "missing DSH instance"));
   const q = new URLSearchParams({ instanceId, sessionId, refId });
   return fetchFilePayload(`/m/api/v1/dsh/media?${q}`, onProgress, signal);
+}
+
+/** P1-UPLOAD：按 `(device_id, session_id, attachment_id)` 读取 Tuvis 自管暂存附件预览。 */
+export function fetchStagedAttachmentPreview(
+  sessionId: string,
+  attachmentId: string,
+  onProgress?: (loaded: number, total: number | null) => void,
+  signal?: AbortSignal
+): Promise<FilePayload> {
+  if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+  const q = new URLSearchParams({ session_id: sessionId, attachment_id: attachmentId });
+  return fetchFilePayload(`/m/api/v1/session-attachment/preview?${q}`, onProgress, signal);
 }
 
 async function fetchFilePayload(
@@ -1377,12 +1508,46 @@ export interface OpenCodeRoutingView {
 export interface SendInfo {
   readCapabilities?: { readActionList?: boolean; reselect?: boolean; confirmUnknown?: boolean };
   openCodeRouting?: OpenCodeRoutingView;
+  /** **可发送通道**（2026-11-28 AX 通道接入）。
+   *
+   *  - 缺省 / `undefined`：走既有 Desktop IPC 判定；
+   *  - `"desktop_ax"`：本条会话由 **macOS AX 直写通道**服务；
+   *  - `"desktop_uia"`：本条会话由 **Windows UIA 直写通道**服务（默认关闭的开发候选，
+   *    需 `TUVIS_CODEX_UIA_SEND=1` 且调试构建）。两者**不可互换**：Windows 上没有
+   *    侧栏选中态与线程 ID，身份靠内容指纹对位证明；
+   *  - `"desktop_native_queue"`：本条会话由 **Windows 官方 Codex App 原生队列**
+   *    服务（默认关闭的隔离候选）：只发纯文本，服务端签发单次动作 ID/票据，
+   *    回执分「已入队 → 原线程观察到 → 已读到对应回复」阶段推进，不冒充 IPC。
+   *
+   *  客户端据此**不再**用 Desktop IPC 的投影状态（`codexState.stale` /
+   *  `availability`）判"桌面端未连接"——那是另一条通道的结论，
+   *  在直写/队列通道下既不适用也不该阻断发送。 */
+  route?: "desktop_ax" | "desktop_ipc" | "desktop_native_queue";
   injectable: boolean;
   reasonCode?: string;
   reason?: string;
   channels?: string[];
   visibility?: "realtime" | "after_refresh";
   attachmentUnavailableReasonCode?: string;
+  /** Windows UIA 候选只发纯文本：`true` 时前端必须禁用选文件/粘贴上传。 */
+  textOnly?: boolean;
+  /** 忙时/暂停态仅入 Tuvis 本地队列，不直接调用 Codex CLI。 */
+  queueLocalOnly?: boolean;
+  /** 附件引用模式：`local_path` 表示开放项目目录 `.tuvis-attachments/` 路径型附件。 */
+  attachmentReferenceMode?: "local_path";
+  /** Windows UIA 使用服务端签发的动作 ID 与票据，必须成对回传。 */
+  actionId?: string;
+  actionTicket?: string;
+  /** 非凭据的配对／宿主恢复分区，不用于鉴权。 */
+  pairingScope?: string;
+  hostId?: string;
+  /** Windows 原生队列宿主代际的不透明摘要（配对分区的一部分，不是凭据；
+   *  宿主换代后旧动作锚不得跨代恢复）。 */
+  hostGenerationDigest?: string;
+  /** 票据剩余有效期（毫秒），仅用于诊断展示。 */
+  ticketExpiresInMs?: number;
+  /** 可暂存并预览，不能作为消息附件提交。 */
+  attachmentUploadOnly?: boolean;
   /** 配对设备的重试分区，不是授权凭据。 */
   dshRetryScope?: string;
   /**
@@ -1417,6 +1582,47 @@ export interface SendInfo {
    *（旧队列未清等）或不可恢复错误时，面板必须退回旧输入区。缺席 = 已归原生（或非原生）。
    */
   interactionRouteCandidate?: boolean;
+  /**
+   * M2：Windows Codex App 纯文本路由的**服务端投影**（可选 DTO）。
+   *
+   * **可选字段**：只有 Windows dev 策略范围内的构建才有；旧发行、非 Windows 与旧候选
+   * 无此字段。**前端不得本地决定路由**——本字段只是把服务端已经算好的结论原样
+   * 透出（偏好 / 环境 / 线程资格 / 精确原因码）。
+   *
+   * **红线**：「未启用兼容时，旧 IPC 灰灯不能给原生卡加禁发或冒充原生理由」——
+   * 有 M2 投影时，`injectable` / `reasonCode` 以本投影为准，旧
+   * `codexState.stale` / `availability` / `codexAdapt` 观察不得覆盖它。
+   */
+  codexWindowsText?: WindowsCodexTextProjection;
+  /** 任务 11-C：极窄 Stop 逃生通道状态（只读）。 */
+  stopEscape?: import("./codexIpcApi").StopEscapeInfo;
+}
+
+/**
+ * M2：Windows 文本路由的服务端投影（移动端只读消费）。
+ *
+ * 形状契约 = Rust 端 `remote/mod.rs::apply_windows_codex_text_status` 与
+ * `codex_app_text_route` 的 DTO 投影（`preferences` / `environment` /
+ * `presentation` / `reasonCode` / `diagnosticCode`）。
+ */
+export interface WindowsCodexTextProjection {
+  /** 两偏好的生效值与显式标记。**读取不可证时整个字段缺席**（不伪造缺省）。 */
+  preferences?: {
+    nativeThread: { effective: boolean; explicit: boolean | null };
+    ipcTextCompat: { effective: boolean; explicit: boolean | null };
+  };
+  /** `true` = 设置读取不可证（SQL/连接失败）——不是「缺键」。 */
+  settingsUnavailable?: boolean;
+  /** 运行装配环境（缺席 = 尚未评估，不猜）。 */
+  environment?: "inactive" | "scoped_native" | "scoped_without_native" | "ordinary_native";
+  /** 线程资格呈现（缺席 = 未查线程）。 */
+  presentation?: "thread_ineligible" | "native_ready" | "native_queue_busy_local" | "ipc_compat";
+  /** 精确拒绝原因码（机器码；前端按显式 code→文案 表翻译，不直接上屏）。 */
+  reasonCode?: string | null;
+  /** 诊断**细码**（与 `reasonCode` 主码不同层）：证据细码（`evidence_revoked` /
+   *  `evidence_corrupted` / `write_evidence_pending`）、探针细码等。
+   *  缺席 = 无更细原因。 */
+  diagnosticCode?: string | null;
 }
 
 /** 拉取输入区可用性（W4：输入区挂载时一次）。403（设备失效，与 fetchSessions
@@ -1429,6 +1635,7 @@ export async function fetchSendInfo(
   windowIdentity?: string,
   agentType?: string
 ): Promise<SendInfo | null> {
+  const requestStarted = performance.now();
   const q = new URLSearchParams({ session_id: sessionId });
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
@@ -1451,7 +1658,14 @@ export async function fetchSendInfo(
     }
   }
   if (!r.ok) throw new ApiError(r.status, `session-send-info ${r.status}`);
-  return (await r.json()) as SendInfo;
+  const info = (await r.json()) as SendInfo;
+  if (typeof info.ticketExpiresInMs === "number") {
+    info.ticketExpiresInMs = Math.max(
+      0,
+      info.ticketExpiresInMs - (performance.now() - requestStarted)
+    );
+  }
+  return info;
 }
 
 /**
@@ -1648,6 +1862,73 @@ export type SendResult =
    *  unknown_delivery=投递结果未知（**绝不自动重试**）；not_sent=零投递（同 actionId
    *  重试安全）；rejected=明确拒绝。 */
   | { status: "desktop_ipc"; receipt: ActionReceipt }
+  /** **macOS AX 直写回执**（阶段一：目标已是当前会话才发送）。
+   *
+   * 四档**互不替代**，手机端必须按 `status` 分别处理：
+   *
+   * | status | 含义 | 草稿 | 能否自动重试 |
+   * | --- | --- | --- | --- |
+   * | `desktop_ax_delivered` | 原线程已确认收到（消息出现 + 编辑器被消费） | **可清** | — |
+   * | `desktop_ax_not_touched` | 明确没碰过输入框（目标不是当前会话 / 不可核验等） | **保留** | 可（用户手动再发） |
+   * | `desktop_ax_touched_not_submitted` | 桌面可能留有未发内容，明确没提交 | **保留** | **不可**（需先到 Mac 上处理） |
+   * | `desktop_ax_maybe_submitted` | 已按下但未确认，或出现重复风险 | **保留** | **绝不可**（可能已发） |
+   * | `desktop_ax_unavailable` | 通道不可用（无辅助功能权限 / 宿主身份取不到） | **保留** | 可（环境修好后） |
+   *
+   * 判据见 `reasonCode`；`needsMacConfirmation` 为真时手机必须显示"请到 Mac 上确认"。
+   */
+  | {
+      status:
+        | "desktop_ax_delivered"
+        | "desktop_ax_not_touched"
+        | "desktop_ax_touched_not_submitted"
+        | "desktop_ax_maybe_submitted"
+        | "desktop_ax_unavailable";
+      route: "desktop_ax";
+      actionId: string;
+      phase?: string;
+      reasonCode?: string;
+      draftMayBeKept?: boolean;
+      desktopMayHoldUnsent?: boolean;
+      desktopViewMayHaveChanged?: boolean;
+      needsMacConfirmation?: boolean;
+    }
+  /** **Windows 官方 Codex App 原生队列回执**（独立 `desktop_native_queue` 路由）。
+   *
+   * 五档互不替代，阶段单调：`not_sent` < `queued_waiting` < `observed_in_thread`
+   * < `replied_completed`；`unknown` 为保守终态（不自动升级、绝不自动重试）。
+   * 「已入队」只证明 CLI 受理，**不等于送达**；`observed` 只申报原线程观察，
+   * 不冒充协议级 `Delivered`；只有 `replied` 才代表同回合正式回复与完成已证。
+   *
+   * 草稿清理只发生在 `observed`/`replied`（同一动作 + 同草稿版本门）；其余档
+   * 一律保留草稿。`unknown` 只允许 GET 只读核对，严禁普通重发。
+   */
+  | {
+      status:
+        | "desktop_native_queue_local_queued"
+        | "desktop_native_queue_queued"
+        | "desktop_native_queue_observed"
+        | "desktop_native_queue_replied"
+        | "desktop_native_queue_not_sent"
+        | "desktop_native_queue_unknown";
+      route: "desktop_native_queue";
+      actionId: string;
+      phase:
+        | "local_queued"
+        | "about_to_spawn"
+        | "not_sent"
+        | "queued_waiting"
+        | "observed_in_thread"
+        | "replied_completed"
+        | "unknown";
+      position?: number;
+      state: CodexActionState;
+      reasonCode?: string | null;
+      cliQueueId?: string | null;
+      mightHaveSubmitted: boolean;
+      draftMayBeKept: boolean;
+      needsDesktopConfirmation: boolean;
+      receipt: ActionReceipt | null;
+    }
   /** **DSH Desktop 原生回执**（T10）：receipt 与 Rust `dsh_control::model::ActionReceipt`
    *  逐字段对应（camelCase）。queued=忙态排队（同会话效果落地后自动推进，客户端零
    *  重试）；accepted=宿主受理（≠成功）；failed=明确失败（同 actionId 换 payload 前
@@ -1684,9 +1965,20 @@ export async function sessionSend(
     instanceId?: string;
     signal?: AbortSignal;
     dshRetryScope?: string;
+    codexRoute?: SendInfo["route"];
+    actionTicket?: string;
   }
 ): Promise<SendResult> {
-  const { queueOnly, actionId, bypassPausedQueue, instanceId, signal, dshRetryScope } = options;
+  const {
+    queueOnly,
+    actionId,
+    bypassPausedQueue,
+    instanceId,
+    signal,
+    dshRetryScope,
+    codexRoute,
+    actionTicket,
+  } = options;
   const target = resolveSessionTargetIdentity(options, sessionId);
   let r: Response;
   try {
@@ -1705,7 +1997,10 @@ export async function sessionSend(
         ...(actionId !== undefined ? { actionId } : {}),
         ...(bypassPausedQueue ? { bypassPausedQueue: true } : {}),
         ...target,
-        instanceId,
+        ...(instanceId !== undefined ? { instanceId } : {}),
+        ...(codexRoute !== undefined ? { codexRoute } : {}),
+        // 服务端签发票据：只在 UIA/NQ 候选或普通 dev 路径上传；其它通道不带。
+        ...(actionTicket !== undefined ? { actionTicket } : {}),
       }),
     });
   } catch (e) {
@@ -1726,6 +2021,89 @@ export async function sessionSend(
     throw new ApiError(r.status, `session-send ${r.status}`, data);
   }
   return (await r.json()) as SendResult;
+}
+
+/**
+ * P1-1（T6 准入修复）：`/session-send` 的 **W4 用途分支**元数据（显式互斥）。
+ *
+ * 与普通发送**不是同一种请求**：只登记/校验原票与草稿元数据，**绝不携带明文正文**
+ * （`payloadDigest` 是实际 UTF-8 POST 正文的 SHA-256）。服务端按 `op` 分流：
+ * - `bind`：选定本轮 W4 动作时只登记用途（actionId/原票/代际/修订/摘要/截止），
+ *   一个完整元组全作用域仅一条；
+ * - `verify_refusal`：仅原挂载/原代际/原修订/原摘要/原票与有效 W4 资格全匹配时
+ *   的单次验拒（随后不重复）。
+ *
+ * URL 上另带 `w4Purpose=<op>` 的显式标记：普通发送路径的 URL 保持不变，服务端
+ * 按 body 的 `w4Purpose` 早分流（query 只为请求归类与诊断，不参与授权）。
+ */
+export interface W4PurposeMeta {
+  op: "bind" | "verify_refusal";
+  hostId: string;
+  threadId: string;
+  /** 手机生成的不透明草稿代际（编辑/复原都不复活原代际）。 */
+  draftGeneration: string;
+  /** 代内版本（编辑正文/附件前移）。 */
+  draftRevision: number;
+  /** 实际 UTF-8 POST 正文的 SHA-256（不 hash trim 后文本，不落明文）。 */
+  payloadDigest: string;
+  /** 原票截止（epoch ms）；`bind` 时携带，供服务端对齐用途行有效期。 */
+  expiresAt?: number;
+  /** 手机侧 bind 请求标识：回执必须原样回带，只有匹配同次请求的 `bind` 成功
+   *  才把状态机推进到 `bound`（随后才允许 verify_refusal）。 */
+  bindRequestId?: string;
+}
+
+/** `bind` 回执：`{status:"w4_purpose_bound", purposeRevision}`；`verify_refusal`
+ *  回执为既有 `SendResult` 形态（UIA 状态投影）。此处只要求成功解析，具体字段由
+ *  调用方按状态分流。 */
+export interface W4PurposeResult {
+  status?: string;
+  purposeRevision?: number;
+  /** bind 回执原样回带手机侧请求标识（服务端不识语义，只做回显）。 */
+  bindRequestId?: string;
+  [key: string]: unknown;
+}
+
+/** W4 用途分支的唯一入口（普通发送与它互斥：普通 POST 不带 `w4Purpose`）。 */
+export async function w4SessionPurpose(
+  sessionId: string,
+  actionId: string,
+  actionTicket: string,
+  purpose: W4PurposeMeta,
+  signal?: AbortSignal
+): Promise<W4PurposeResult> {
+  let r: Response;
+  try {
+    r = await fetch(`/m/api/v1/session-send?w4Purpose=${encodeURIComponent(purpose.op)}`, {
+      method: "POST",
+      ...(signal ? { signal } : {}),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId,
+        // 原动作与原票原样回传（服务端按它核已签桌面 UIA 票/已批准设备）。
+        actionId,
+        actionTicket,
+        codexRoute: "desktop_uia",
+        // **不含 text**：用途分支只登记/校验元数据，正文以摘要核验。
+        w4Purpose: purpose,
+      }),
+    });
+  } catch (e) {
+    throw new ApiError(
+      null,
+      `MOBILE_NETWORK_FAIL:session-send: session-send 网络异常: ${String(e)}`
+    );
+  }
+  if (!r.ok) {
+    let data: Record<string, unknown> | null = null;
+    try {
+      data = (await r.json()) as Record<string, unknown>;
+    } catch {
+      /* 交验失败保持 null */
+    }
+    throw new ApiError(r.status, `session-send ${purpose.op} ${r.status}`, data);
+  }
+  return (await r.json()) as W4PurposeResult;
 }
 
 function attachmentTooLargeError(): ApiError {
@@ -1759,6 +2137,8 @@ export interface AttachmentUploadReceipt {
   size: number;
   /** 原生路由签发的不透明上传对象身份（旧主机缺席 → 发送回退 path） */
   objectId?: string;
+  /** P1-UPLOAD：Codex 桌面暂存附件的不透明引用 ID（预览用）。 */
+  attachmentId?: string;
   excludeWarning?: string;
 }
 
@@ -1776,7 +2156,7 @@ export async function uploadAttachment(
           windowIdentity?: string;
           capabilityRevision?: string;
         }
-      | { route: "legacy" }
+      | { route: "legacy" | "codex_desktop_staging" }
       | { instanceId: string; route?: never };
   }
 ): Promise<AttachmentUploadReceipt | null> {
@@ -1904,6 +2284,8 @@ export interface QueueItemView {
   content: string;
   enqueuedAt: number;
   position: number;
+  agentType?: string;
+  editable?: boolean;
   /** 缺省按 pending 兼容旧载荷 */
   state?: "pending" | "held" | "reserved" | "unknown";
   /** 非 pending 行有值（后端原因码：held_reason / recovery_reason /

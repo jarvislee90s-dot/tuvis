@@ -335,6 +335,8 @@ struct ConnectionShared {
     /// 事务同一持久源竞争）；`None` = 放行。锁纪律：std::Mutex 短临界区取 Arc
     /// 后即释锁再调用（闭包内自取 DB 锁）。
     write_right_check: std::sync::Mutex<Option<WriteRightCheck>>,
+    /// 与解除屏障提交共享的串行化锁：在 `shared.closed.store(true)` 之前获取。
+    close_sync: std::sync::Mutex<Option<Arc<tokio::sync::Mutex<()>>>>,
     /// 复审 R-T1：**取得首次写出权**的 claim 闭包（生产 = remote 层注入的两态
     /// CAS：`UPDATE … WHERE revoked IS NULL`，与人工继续撤销事务竞争同一持久行）。
     /// 在最终判定 Allow 之后、真正 write_all 之前执行——这是「首次写出权」的
@@ -515,6 +517,7 @@ impl ConnectionHandle {
             .unwrap_or_else(|e| e.into_inner()) = check;
     }
 
+    /// 注入断链置位前必须获取的共享串行化锁（覆盖同代 EOF 尚未标 stale 的窗口）。
     /// 复审 R-T1：注入**取得首次写出权**的 claim（生产 = remote 层；`None` =
     /// 放行）。最终判定之后、write_all 之前执行。
     #[doc(hidden)]
@@ -905,6 +908,18 @@ pub fn spawn_with_tuning(
     tuning: ConnTuning,
     late: Arc<LateSlotRegistry>,
 ) -> ConnectionHandle {
+    spawn_with_tuning_and_close_sync(io, profile, epoch, tuning, late, None)
+}
+
+/// 在 reader/writer 任务启动前即装入 `close_sync`，消除 spawn 后再注入的竞态窗口。
+pub fn spawn_with_tuning_and_close_sync(
+    io: super::transport::BoxIo,
+    profile: super::profile::ProtocolProfile,
+    epoch: u64,
+    tuning: ConnTuning,
+    late: Arc<LateSlotRegistry>,
+    close_sync: Option<Arc<tokio::sync::Mutex<()>>>,
+) -> ConnectionHandle {
     let (events, _) = broadcast::channel(256);
     let (main_tx, main_rx) = mpsc::channel::<FrameCmd>(64);
     let (disc_tx, disc_rx) = mpsc::channel::<FrameCmd>(8);
@@ -928,6 +943,7 @@ pub fn spawn_with_tuning(
         tuning,
         late,
         write_right_check: std::sync::Mutex::new(None),
+        close_sync: std::sync::Mutex::new(close_sync),
         write_right_claim: std::sync::Mutex::new(None),
         write_right_gate: std::sync::Mutex::new(None),
         write_right_reached: AtomicBool::new(false),
@@ -1516,7 +1532,17 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
     // 缺陷1第二道保险：丢弃 init sender，握手等待者立即按断开唤醒
     //（不依赖请求侧超时兜底）
     fail_init_waiters(&shared);
-    shared.closed.store(true, Ordering::SeqCst);
+    let close_sync = shared
+        .close_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(sync) = close_sync {
+        let _sync = sync.lock().await;
+        shared.closed.store(true, Ordering::SeqCst);
+    } else {
+        shared.closed.store(true, Ordering::SeqCst);
+    }
     // C4：唤醒 reader 退出（io 整体 drop，对端见 EOF）
     let _ = shared.teardown_tx.send(true);
     let _ = shared.events.send(ConnectionEvent::Disconnected {
@@ -1853,6 +1879,7 @@ mod tests {
             tuning: ConnTuning::default(),
             late: Arc::default(),
             write_right_check: std::sync::Mutex::new(None),
+            close_sync: std::sync::Mutex::new(None),
             write_right_claim: std::sync::Mutex::new(None),
             write_right_gate: std::sync::Mutex::new(None),
             write_right_reached: AtomicBool::new(false),

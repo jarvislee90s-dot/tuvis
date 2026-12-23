@@ -12,6 +12,9 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
+import CodexDesktopDiagnostic from "@/components/CodexDesktopDiagnostic";
+import type { SendInfo } from "./api";
+import { codexAxStatusCopy } from "./codex-ax-status";
 import {
   fetchCodexAdaptStatus,
   supportOf,
@@ -20,6 +23,11 @@ import {
   type CodexEffectiveOperations,
 } from "./codexIpcApi";
 import { codexOperationLabel, codexReasonText, codexSupportText } from "./CodexOperationToolbar";
+import {
+  windowsCodexTextEnvironmentCopy,
+  windowsCodexTextPresentationCopy,
+  windowsCodexTextPreferenceCopy,
+} from "@/lib/codex-windows-text-status";
 
 export interface CodexAdaptSheetProps {
   sessionId: string;
@@ -29,6 +37,21 @@ export interface CodexAdaptSheetProps {
    *  R07：能力表**只**渲染它；缺省 = 页面还没给出事实 → 不渲染能力表
    *  （不用独立 GET 的旧快照冒充）。 */
   effectiveOperations?: CodexEffectiveOperations;
+  axSendInfo?: SendInfo | null;
+  /** Windows 原生队列候选：不展示 Desktop IPC 的观测/能力状态（≠ IPC 已连接）。 */
+  nativeQueue?: boolean;
+  /**
+   * M2：Windows 文本路由的服务端投影（来自 `send-info.codexWindowsText`）。
+   *
+   * **只读**：移动端**没有**这两个新键的写端点——本页只展示，并提示「请在电脑的
+   * 远程设置中修改」。**不把旧 `set_enabled`（自动适配）用到这两个新键上**。
+   *
+   * 缺席 = 该构建无此能力（如实不渲染，不猜其它平台继承了默认值）。
+   *
+   * 未显式传入时**从本组件已收到的 send-info 快照里取**（同一份服务端投影，
+   * 不另发一次请求）。
+   */
+  windowsText?: SendInfo["codexWindowsText"];
 }
 
 export default function CodexAdaptSheet({
@@ -36,6 +59,9 @@ export default function CodexAdaptSheet({
   open,
   onClose,
   effectiveOperations,
+  axSendInfo,
+  nativeQueue = false,
+  windowsText,
 }: CodexAdaptSheetProps) {
   const [details, setDetails] = useState<CodexAdaptDetails | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +122,13 @@ export default function CodexAdaptSheet({
 
   if (!open) return null;
 
+  // M2 投影：显式传入优先；否则从本组件已收到的 send-info 快照取（同一份服务端
+  // 投影，不另发请求）。三者皆无 = 该构建无此能力（如实不渲染）。
+  const windowsTextProjection = windowsText ?? axSendInfo?.codexWindowsText;
+  const diagnosticTitleKey = details?.systemVersion?.trim().toLowerCase().startsWith("macos")
+    ? "mobile.codex.windowsText.diagnosticTitleMacos"
+    : "mobile.codex.windowsText.diagnosticTitle";
+
   return (
     <div
       data-testid="codex-adapt-sheet"
@@ -136,6 +169,17 @@ export default function CodexAdaptSheet({
               {details.autoAdaptEnabled ? "ON" : "OFF"}
             </button>
           </dd>
+          {details.desktopObservation && !nativeQueue && (
+            <CodexDesktopDiagnostic
+              observation={details.desktopObservation}
+              windowsText={windowsTextProjection ?? null}
+            />
+          )}
+          {details.resultUnknown === true && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              {i18n.t("mobile.codex.adapt.diag_result_unknown")}
+            </p>
+          )}
           <dt className="text-[var(--mut)]">{i18n.t("mobile.codex.adapt.latestFailure")}</dt>
           <dd data-testid="codex-adapt-failure">
             {details.lastFailure
@@ -144,42 +188,108 @@ export default function CodexAdaptSheet({
           </dd>
         </dl>
       )}
-      {effectiveOperations && (
-        <ul data-testid="codex-adapt-ops" className="mt-2 space-y-1 text-xs">
-          {(
-            Object.entries(effectiveOperations.operations) as [
-              string,
-              NonNullable<
-                CodexEffectiveOperations["operations"][keyof CodexEffectiveOperations["operations"]]
-              >,
-            ][]
-          )
-            .filter(([, status]) => status.implemented)
-            .map(([operation, status]) => (
-              <li
-                key={operation}
-                data-testid={`codex-adapt-op-${operation}`}
-                data-allowed={status.allowed ? "true" : "false"}
-                data-support={supportOf(status)}
-                className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
-              >
-                <span className="font-medium">{codexOperationLabel(operation)}</span>
-                {/* T03：支持状态（稳定展示）与当前资格（allowed + 原因）分开说。 */}
-                <span className="text-[var(--mut)]">{codexSupportText(supportOf(status))}</span>
-                <span className={status.allowed ? "text-emerald-600" : "text-[var(--mut)]"}>
-                  {status.allowed
-                    ? i18n.t("mobile.codex.ops.allowed")
-                    : i18n.t("mobile.codex.ops.blocked")}
-                </span>
-                <span className="text-[var(--mut)]">
-                  {i18n.t("mobile.codex.ops.evidence")}: {status.evidence}
-                </span>
-                {status.reasonCode && (
-                  <span className="text-[var(--mut)]">{codexReasonText(status.reasonCode)}</span>
-                )}
-              </li>
-            ))}
-        </ul>
+      {axSendInfo && (
+        <p data-testid="codex-adapt-ax-send" className="mt-2 text-xs">
+          {codexAxStatusCopy(axSendInfo)}
+        </p>
+      )}
+      {/* ============================================================
+          M2：Windows 文本路由两偏好的**只读**展示（移动端无写端点）。
+          - 展示服务端 `send-info.codexWindowsText` 快照，不本地判定路由；
+          - 偏好与环境/资格**分开呈现**，不合成一个「原生开关绿灯」；
+          - 「请在电脑的远程设置中修改」——移动端**不提供**这两个键的开关。
+          ============================================================ */}
+      {windowsTextProjection && (
+        <section
+          data-testid="codex-windows-text-readonly"
+          aria-label={i18n.t(diagnosticTitleKey)}
+          className="mt-2 text-xs"
+        >
+          <h3 className="font-medium">{i18n.t(diagnosticTitleKey)}</h3>
+          {windowsTextProjection.preferences ? (
+            <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+              <dt className="text-[var(--mut)]">
+                {i18n.t("mobile.codex.windowsText.nativePreference")}
+              </dt>
+              <dd data-testid="codex-windows-text-native-pref">
+                {windowsTextProjection.preferences.nativeThread.effective
+                  ? i18n.t("mobile.codex.windowsText.enabled")
+                  : i18n.t("mobile.codex.windowsText.disabled")}
+              </dd>
+              <dt className="text-[var(--mut)]">
+                {i18n.t("mobile.codex.windowsText.ipcPreference")}
+              </dt>
+              <dd data-testid="codex-windows-text-ipc-pref">
+                {windowsTextProjection.preferences.ipcTextCompat.effective
+                  ? i18n.t("mobile.codex.windowsText.enabled")
+                  : i18n.t("mobile.codex.windowsText.disabled")}
+              </dd>
+            </dl>
+          ) : (
+            // 读取不可证：**不伪造缺省偏好**。
+            <p data-testid="codex-windows-text-settings-unavailable" className="mt-1">
+              {i18n.t("mobile.codex.windowsText.settingsUnavailable")}
+            </p>
+          )}
+          {windowsCodexTextPreferenceCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-preference-on" className="mt-1">
+              {windowsCodexTextPreferenceCopy(windowsTextProjection)}
+            </p>
+          )}
+          {windowsCodexTextEnvironmentCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-environment-inactive" className="mt-1">
+              {windowsCodexTextEnvironmentCopy(windowsTextProjection)}
+            </p>
+          )}
+          {windowsCodexTextPresentationCopy(windowsTextProjection) && (
+            <p data-testid="codex-windows-text-presentation" className="mt-1">
+              {windowsCodexTextPresentationCopy(windowsTextProjection)}
+            </p>
+          )}
+          <p data-testid="codex-windows-text-edit-hint" className="mt-1 text-[var(--mut)]">
+            {i18n.t("mobile.codex.windowsText.editOnDesktop")}
+          </p>
+        </section>
+      )}
+      {effectiveOperations && !nativeQueue && (
+        <section className="mt-2 text-xs" aria-label={i18n.t("mobile.codex.adapt.ipcOperations")}>
+          <h3 className="font-medium">{i18n.t("mobile.codex.adapt.ipcOperations")}</h3>
+          <ul data-testid="codex-adapt-ops" className="mt-1 space-y-1">
+            {(
+              Object.entries(effectiveOperations.operations) as [
+                string,
+                NonNullable<
+                  CodexEffectiveOperations["operations"][keyof CodexEffectiveOperations["operations"]]
+                >,
+              ][]
+            )
+              .filter(([, status]) => status.implemented)
+              .map(([operation, status]) => (
+                <li
+                  key={operation}
+                  data-testid={`codex-adapt-op-${operation}`}
+                  data-allowed={status.allowed ? "true" : "false"}
+                  data-support={supportOf(status)}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                >
+                  <span className="font-medium">{codexOperationLabel(operation)}</span>
+                  {/* T03：支持状态（稳定展示）与当前资格（allowed + 原因）分开说。 */}
+                  <span className="text-[var(--mut)]">{codexSupportText(supportOf(status))}</span>
+                  <span className={status.allowed ? "text-emerald-600" : "text-[var(--mut)]"}>
+                    {status.allowed
+                      ? i18n.t("mobile.codex.ops.allowed")
+                      : i18n.t("mobile.codex.ops.blocked")}
+                  </span>
+                  <span className="text-[var(--mut)]">
+                    {i18n.t("mobile.codex.ops.evidence")}: {status.evidence}
+                  </span>
+                  {status.reasonCode && (
+                    <span className="text-[var(--mut)]">{codexReasonText(status.reasonCode)}</span>
+                  )}
+                </li>
+              ))}
+          </ul>
+        </section>
       )}
       {details && !details.hintSeen && (
         <div data-testid="codex-adapt-hint" className="mt-2 rounded-lg bg-[var(--cb)] p-2 text-xs">

@@ -179,6 +179,17 @@ pub struct ActionSnapshot {
     pub payload_hash: String,
     pub receipt: Option<ActionReceipt>,
     pub state: crate::services::codex_desktop_ipc::types::ActionState,
+    /// 账本路由。保留行即使尚无回执（reserved）也必须能核对归属，
+    /// 不能只靠 `receipt.route`（reserved 行 receipt 为空）。
+    pub route: crate::services::codex_desktop_ipc::types::ControlRoute,
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) enum UiaPhaseAdvance {
+    Advanced,
+    Stale,
+    Refused(&'static str),
 }
 
 pub struct ActionStore {
@@ -332,6 +343,10 @@ impl ActionStore {
         &self.store
     }
 
+    pub(crate) fn uia_write_permit_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
+        self.store.uia_write_permit_gate()
+    }
+
     /// Source/live 门禁装配点：hub 用同一份 `Arc<QuestionSkipLive>` 注入本 store
     /// 与 adapter（合同 §1：adapter / ActionStore / hub 的失效接点共享一份）。
     pub(crate) fn set_question_skip_live(&self, live: std::sync::Arc<QuestionSkipLive>) {
@@ -465,6 +480,10 @@ impl ActionStore {
         let device_name = ctx.device_name.clone();
         let kind_s = kind_str(kind);
         self.with(move |c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+            let c = &tx;
             if let Some(existing) = dao::get_row(c, &action_id).map_err(db_err)? {
                 let same = existing.device_id == device_id
                     && existing.thread_id == thread_id
@@ -477,6 +496,14 @@ impl ActionStore {
                 }
                 return view_of(c, existing).map_err(db_err);
             }
+            let blocked = kind == ActionKind::Send
+                && dao::has_uia_fence_conn(c, &thread_id).map_err(db_err)?;
+            // T2-3：原生队列未决动作同样拦截 IPC 入队（跨通道 fence 并联；
+            // 同 UIA 语义——在册即不再接力，避免跨通道重复投递）。
+            let nq_blocked = kind == ActionKind::Send
+                && !blocked
+                && dao::has_native_queue_fence_conn(c, &thread_id).map_err(db_err)?;
+            let blocked = blocked || nq_blocked;
             let row = dao::insert_action_conn_signed(
                 c,
                 &action_id,
@@ -487,13 +514,84 @@ impl ActionStore {
                 request_key,
                 context_token,
                 payload_hash,
-                raw_text,
+                if blocked { None } else { raw_text },
                 signature_applied,
                 &client_message_id,
                 now_ms(),
             )
             .map_err(db_err)?;
-            view_of(c, row).map_err(db_err)
+            let row = if blocked {
+                let receipt = ActionReceipt {
+                    action_id: action_id.clone(),
+                    delivery: crate::services::codex_desktop_ipc::types::Delivery::NotSent,
+                    route: ControlRoute::None,
+                    turn_id: None,
+                    envelope_id: None,
+                    reason_code: Some(
+                        if nq_blocked {
+                            "nq_action_unresolved"
+                        } else {
+                            "uia_action_unresolved"
+                        }
+                        .into(),
+                    ),
+                };
+                if !dao::finish_queued_refusal_conn(c, &receipt, now_ms()).map_err(db_err)? {
+                    return Err(StoreError::Conflict);
+                }
+                dao::get_row(c, &action_id)
+                    .map_err(db_err)?
+                    .ok_or(StoreError::Conflict)?
+            } else {
+                row
+            };
+            let view = view_of(c, row).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(view)
+        })
+    }
+
+    /// **登记 + 立即冻结通道**（单事务；AX 通道用）。
+    ///
+    /// `queued` 语义是「零副作用可重来」。AX 通道登记即意味着"确定要发"，
+    /// 不能留下可被当作没发生的 queued 行（见 `insert_reserved_conn_signed` 文档）。
+    /// 返回 `None` 表示同 ID 已存在（调用方按 `Duplicate` 处理，绝不覆盖）。
+    pub fn register_reserved(
+        &self,
+        ctx: &ActionContext,
+        kind: ActionKind,
+        payload_hash: &str,
+        route: ControlRoute,
+    ) -> Result<Option<CodexActionView>, StoreError> {
+        let client_message_id = new_uuid();
+        let action_id = ctx.action_id.clone();
+        let device_id = ctx.device_id.clone();
+        let device_name = ctx.device_name.clone();
+        let thread_id = ctx.key.thread_id.clone();
+        let kind_s = kind_str(kind);
+        let payload_hash = payload_hash.to_string();
+        self.with(move |c| {
+            let row = dao::insert_reserved_conn_signed(
+                c,
+                &action_id,
+                &device_id,
+                &device_name,
+                &thread_id,
+                kind_s,
+                None,
+                None,
+                &payload_hash,
+                None,
+                None,
+                &client_message_id,
+                route,
+                now_ms(),
+            )
+            .map_err(db_err)?;
+            match row {
+                Some(row) => view_of(c, row).map(Some).map_err(db_err),
+                None => Ok(None),
+            }
         })
     }
 
@@ -602,10 +700,237 @@ impl ActionStore {
         self.with(|c| dao::finish_queued_refusal_conn(c, receipt, now_ms()).map_err(db_err))
     }
 
+    /// 仅仍持有屏障的 UIA 动作可以持久推进写入阶段。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn advance_uia_phase(
+        &self,
+        action_id: &str,
+        previous: &str,
+        next: &str,
+    ) -> Result<UiaPhaseAdvance, StoreError> {
+        self.advance_uia_phase_with_evidence(action_id, previous, next, None)
+    }
+
+    /// 提交前持久冻结原动作的正式历史水位、代际和精确载荷摘要。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn advance_uia_submit_with_evidence(
+        &self,
+        action_id: &str,
+        evidence_json: &str,
+    ) -> Result<UiaPhaseAdvance, StoreError> {
+        self.advance_uia_phase_with_evidence(
+            action_id,
+            "filled",
+            "about_to_submit",
+            Some(evidence_json),
+        )
+    }
+
+    #[cfg(windows)]
+    fn advance_uia_phase_with_evidence(
+        &self,
+        action_id: &str,
+        previous: &str,
+        next: &str,
+        evidence: Option<&str>,
+    ) -> Result<UiaPhaseAdvance, StoreError> {
+        self.with(|c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+            if matches!(
+                next,
+                "navigated" | "about_to_fill" | "about_to_submit" | "submit_attempted"
+            ) {
+                let Some(action) = dao::get_row(&tx, action_id).map_err(db_err)? else {
+                    return Ok(UiaPhaseAdvance::Stale);
+                };
+                let device = tx
+                    .query_row(
+                        "SELECT revoked, last_seen_at FROM remote_devices WHERE id = ?1",
+                        [&action.device_id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if !device.is_some_and(|(revoked, seen)| {
+                    revoked == 0 && now_ms().saturating_sub(seen) <= pairing::DEVICE_TTL_MS
+                }) {
+                    return Ok(UiaPhaseAdvance::Refused("device_revoked"));
+                }
+                let paused = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id = ?1)",
+                        [&action.thread_id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(db_err)?;
+                if paused {
+                    return Ok(UiaPhaseAdvance::Refused("uia_queue_paused"));
+                }
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE codex_uia_action_phase SET phase = ?3
+                 WHERE action_id = ?1 AND phase = ?2 AND EXISTS (
+                     SELECT 1 FROM codex_actions WHERE action_id = ?1
+                     AND route = 'desktop_uia' AND state = 'reserved'
+                     AND compat_outstanding = 1 AND barrier_force_released_at IS NULL)",
+                    rusqlite::params![action_id, previous, next],
+                )
+                .map_err(db_err)?;
+            if let Some(json) = evidence.filter(|_| updated == 1) {
+                tx.execute(
+                    "INSERT INTO codex_uia_submit_evidence(action_id,evidence_json) VALUES (?1,?2)",
+                    rusqlite::params![action_id, json],
+                )
+                .map_err(db_err)?;
+            }
+            if updated == 1 && next == "navigated" {
+                tx.execute(
+                    "INSERT INTO codex_uia_navigation_attempt(action_id) VALUES (?1)",
+                    [action_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(if updated == 1 {
+                UiaPhaseAdvance::Advanced
+            } else {
+                UiaPhaseAdvance::Stale
+            })
+        })
+    }
+
+    /// F0：在调用 `SetForegroundWindow` **之前**持久记录「可能已置前」。
+    ///
+    /// 同一事务内复核共享写权/设备/暂停三项资格；只有成功插入并提交的一方
+    /// 可以继续调用置前。已存在记录、资格失效或落库失败都返回 false，调用方
+    /// 必须零置前退出。`attempted_at` 只是事实时间，不表示置前成功。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn record_uia_foreground_attempt(
+        &self,
+        action_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.with(|c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+            let now = now_ms();
+            let eligible: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_actions a \
+                     WHERE a.action_id = ?1 AND a.route = 'desktop_uia' AND a.kind = 'send' \
+                     AND a.state = 'reserved' AND a.compat_outstanding = 1 \
+                     AND a.barrier_force_released_at IS NULL \
+                     AND EXISTS(SELECT 1 FROM remote_devices d WHERE d.id = a.device_id \
+                         AND d.revoked = 0 AND ?2 - d.last_seen_at <= ?3) \
+                     AND NOT EXISTS(SELECT 1 FROM codex_queue_pause p \
+                         WHERE p.thread_id = a.thread_id))",
+                    rusqlite::params![action_id, now, pairing::DEVICE_TTL_MS],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_err)?;
+            if !eligible {
+                return Ok(false);
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO codex_uia_foreground_attempt \
+                     (action_id, attempted_at) VALUES (?1, ?2)",
+                    rusqlite::params![action_id, now],
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(inserted == 1)
+        })
+    }
+
+    /// 登记失败后：该线程是否已被其它 reserved/屏障动作占用。
+    ///
+    /// 与 `register_reserved` 的拒绝条件同源，用于区分“线程被 IPC 占用”
+    /// 与“账本存储错误”，避免把前者折叠成普通重复动作。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn uia_thread_occupied(&self, thread_id: &str) -> Result<bool, StoreError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 \
+                 AND (state = 'reserved' OR (compat_outstanding = 1 \
+                 AND barrier_force_released_at IS NULL)))",
+                [thread_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(db_err)
+        })
+    }
+
+    /// 读 UIA 动作的持久阶段（`registered`/`navigated`/...）。
+    ///
+    /// 重放/重复登记必须按**阶段表**回答，不能只看 `state='reserved'` 就猜
+    /// “可能已提交”。读失败按 `Err` 传播，调用方保持未知。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn uia_phase(&self, action_id: &str) -> Result<Option<String>, StoreError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT phase FROM codex_uia_action_phase WHERE action_id = ?1",
+                [action_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)
+        })
+    }
+
+    /// T1 末端写许可（T4 4.3）：耗时 UIA 扫描结束后、底层写调用前的最后复核。
+    ///
+    /// 单条只读查询（无写事务）：设备有效、原动作仍属主且占屏障、线程未暂停。
+    /// `Err(code)` 时调用方必须让对应底层调用为零；许可可能被 Invoke 前一刻的
+    /// 吊销/暂停改变，因此只在最终边界调用，不用早期查询代替。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn uia_final_write_permit(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        thread_id: &str,
+    ) -> Result<(), &'static str> {
+        self.with(|c| {
+            dao::uia_final_write_permit_conn(c, action_id, device_id, thread_id, now_ms())
+                .map_err(db_err)
+        })
+        .unwrap_or(Err("uia_ledger_unavailable"))
+    }
+
     /// 落账回执（仅 reserved 可落账；重复 finish = `Conflict`）。NotSent 同事务清
     /// compat fence（零投递动作没有 Turn，不等待 Turn 结束）。
     pub fn finish(&self, receipt: &ActionReceipt) -> Result<(), StoreError> {
         self.with(|c| dao::finish_conn(c, receipt, now_ms()).map_err(db_err))
+    }
+
+    /// 与 NotSent 回执原子添加「已证未改稿」的事实，不回退曾到达的尝试边界。
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) fn finish_uia_pre_side_effect(
+        &self,
+        receipt: &ActionReceipt,
+        final_phase: &str,
+    ) -> Result<(), StoreError> {
+        self.with(|c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+            dao::finish_conn(&tx, receipt, now_ms()).map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO codex_uia_not_edited(action_id,navigation_may_have_occurred) VALUES (?1,?2)",
+                rusqlite::params![receipt.action_id, final_phase == "navigated"],
+            ).map_err(db_err)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// 写前忙回队（reserved→queued，恢复 wire 文本；CAS 失败返回 false）。
@@ -803,6 +1128,7 @@ impl ActionStore {
                         payload_hash: row.payload_hash,
                         receipt: row.receipt,
                         state: row.state,
+                        route: row.route,
                     },
                 )
             }))
@@ -1028,6 +1354,40 @@ impl ActionStore {
         self.with(|c| dao::get_row(c, action_id).map_err(db_err))
     }
 
+    /// 与 [`Self::unknown_desktop_ipc_sends_for_thread`] 同形，但只取 **AX 通道**的动作。
+    ///
+    /// # 为什么必须分成两条
+    ///
+    /// AX 动作的 `state = 'unknown'` 含义与 IPC 不同：IPC 的 unknown 可能对应一个在飞的
+    /// 信封与回合，可以由 IPC 侧的证据收敛；AX 没有信封、没有回合，只能靠
+    /// 「消息是否出现 + 编辑器是否被消费」这两条只读观察收敛。
+    /// 把两类混在一条查询里，会让任一方的恢复逻辑拿到不属于自己的动作。
+    pub fn unknown_desktop_ax_sends_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT action_id, client_message_id FROM codex_actions \
+                     WHERE thread_id = ?1 AND state = 'unknown' AND kind = 'send' \
+                     AND route = 'desktop_ax' AND client_message_id != '' \
+                     ORDER BY created_at, action_id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([thread_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+    }
+
     /// T1（B6-01/X0）：归账候选——本线程**已实际派发**（有正式消息身份）且仍处
     /// Unknown 的普通 desktop_ipc 发送。只给正式回显归账用；`Reserved` 的自动
     /// 提权、运行中异步答题、其他 route/kind 均不在候选集。
@@ -1053,6 +1413,40 @@ impl ActionStore {
             Ok(out)
         })
         .unwrap_or_default()
+    }
+
+    /// 本线程**仍然武装着保守屏障**的未决发送（任何通道）。
+    ///
+    /// # 为什么不是"所有 unknown 行"
+    ///
+    /// `state='unknown'` 表达"投递结果不明"，但它**不等于**当前阻塞写入门。
+    /// 产品既有的准入判据是 `compat_outstanding = 1`（见 `compat_fences_conn` 与
+    /// `force_release_barrier_conn` 的 CAS 条件）：启动恢复产生的 unknown 行
+    /// （`aborted_dispatch_unknown`）里，只有 `TURN_FENCE_ELIGIBLE` 的那部分才
+    /// 置 1；其余是**已收敛的审计事实**，既有 IPC 路径不会再因它们拦新写入。
+    ///
+    /// AX 的跨通道屏障必须与这个口径**逐字一致**：若按"所有 unknown"拦，
+    /// 会把历史残留当成活跃屏障，让会话永久不可写（实机：`hi` 线程有 3 条
+    /// 2026-10-30/31 的恢复残留，其中 2 条 `compat_outstanding=0`）。
+    pub fn armed_barriers_for_thread(&self, thread_id: &str) -> Result<Vec<String>, StoreError> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT action_id FROM codex_actions \
+                     WHERE thread_id = ?1 AND compat_outstanding = 1 \
+                     AND (state IN ('unknown', 'accepted') OR (route IN ('desktop_ax', 'desktop_uia') AND state = 'reserved')) \
+                     AND barrier_force_released_at IS NULL ORDER BY seq ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([thread_id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
     }
 
     /// 读动作的持久 Turn 绑定槽位（`compat_turn_id`；核对 DTO 与 force-continue
@@ -1138,6 +1532,8 @@ impl ActionStore {
         // 签名开关在**登记时**读一次并冻结（与 send_inner 同源）；读失败按关闭处理。
         let signed = self.message_signature_enabled();
         let wire = compose_injection_flagged(device_name, text, signed);
+        let permit_gate = self.uia_write_permit_gate();
+        let permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
         let dao_r = self.with(|c| {
             dao::manual_resume_conn(
                 c,
@@ -1153,6 +1549,7 @@ impl ActionStore {
             )
             .map_err(db_err)
         })?;
+        drop(permit_guard);
         Ok(match dao_r {
             dao::ManualResumeDao::NotFound => ManualResume::NotFound,
             dao::ManualResumeDao::Converged(row) => ManualResume::Converged {
@@ -1351,6 +1748,7 @@ impl ActionStore {
                     payload_hash: row.payload_hash,
                     receipt: row.receipt,
                     state: row.state,
+                    route: row.route,
                 }))
         })
     }
@@ -1584,44 +1982,132 @@ impl ActionStore {
         })
     }
 
+    /// 若指定属主设备名下的动作已人工解除过保守屏障，返回当前视图（零写入、零在线检查）。
+    pub fn already_force_released_view(
+        &self,
+        action_id: &str,
+        device_id: &str,
+    ) -> Result<Option<CodexActionView>, StoreError> {
+        self.with(|c| {
+            let Some(row) = dao::get_row(c, action_id).map_err(db_err)? else {
+                return Ok(None);
+            };
+            if row.device_id != device_id
+                || row.route == ControlRoute::DesktopUia
+                || row.barrier_force_released_at.is_none()
+            {
+                return Ok(None);
+            }
+            Ok(Some(view_of(c, row).map_err(db_err)?))
+        })
+    }
+
     /// 人工解除保守屏障（仅属主设备；CAS 安全 + 幂等 + 单调，DAO 侧同事务审计）。
     pub fn force_release_barrier(
         &self,
         action_id: &str,
         device_id: &str,
     ) -> Result<BarrierRelease, StoreError> {
+        self.force_release_barrier_scoped(
+            action_id,
+            device_id,
+            dao::ForceReleaseScope::Legacy {
+                reject_ordinary_nq_accepted_unbound: false,
+            },
+        )
+    }
+
+    pub(crate) fn force_release_barrier_scoped(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        scope: dao::ForceReleaseScope,
+    ) -> Result<BarrierRelease, StoreError> {
+        let permit_gate = self.uia_write_permit_gate();
+        let _permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
         self.with(|c| {
-            match dao::force_release_barrier_conn(c, action_id, device_id, now_ms())
+            Self::map_force_release_row(
+                c,
+                dao::force_release_barrier_checked_conn(
+                    c,
+                    action_id,
+                    device_id,
+                    now_ms(),
+                    scope,
+                    |commit| Ok::<_, rusqlite::Error>(commit()),
+                )
                 .map_err(db_err)?
+                .map_err(db_err)?,
+            )
+        })
+    }
+
+    /// 带提交同步点回调的人工解除保守屏障：先取得写许可锁与 SQLite 锁并完成 CAS UPDATE +
+    /// 审计写入，再在 `tx.commit()` 前进入 `commit_gate` 核验最新实时状态。
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    pub(crate) fn force_release_barrier_with_commit_gate_scoped<E, F>(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        scope: dao::ForceReleaseScope,
+        commit_gate: F,
+    ) -> Result<Result<BarrierRelease, E>, StoreError>
+    where
+        F: FnOnce(
+            Box<dyn FnOnce() -> rusqlite::Result<()> + '_>,
+        ) -> Result<rusqlite::Result<()>, E>,
+    {
+        let permit_gate = self.uia_write_permit_gate();
+        let _permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
+        self.with(|c| {
+            match dao::force_release_barrier_checked_conn(
+                c,
+                action_id,
+                device_id,
+                now_ms(),
+                scope,
+                commit_gate,
+            )
+            .map_err(db_err)?
             {
-                dao::ForceReleaseRow::NotFound => Ok(BarrierRelease::NotFound),
-                dao::ForceReleaseRow::Released(row) => {
-                    let thread_id = row.thread_id.clone();
-                    Ok(BarrierRelease::Released {
-                        view: view_of(c, row).map_err(db_err)?,
-                        thread_id,
-                    })
-                }
-                dao::ForceReleaseRow::AlreadyReleased(row) => {
-                    let thread_id = row.thread_id.clone();
-                    Ok(BarrierRelease::AlreadyReleased {
-                        view: view_of(c, row).map_err(db_err)?,
-                        thread_id,
-                    })
-                }
-                dao::ForceReleaseRow::NotEligible(row) => {
-                    // 屏障在册，或 compat 兜底回合在飞（fence 尚未武装的瞬态窗口也算
-                    // ——该行即将走自动落账，报 no_barrier 会误导用户与排障）
-                    let barrier_in_register = row.compat_outstanding
-                        || (matches!(row.state, ActionState::Reserved)
-                            && row.route == ControlRoute::HeadlessCompat);
-                    Ok(BarrierRelease::NotEligible {
-                        view: view_of(c, row).map_err(db_err)?,
-                        barrier_in_register,
-                    })
-                }
+                Ok(row) => Ok(Ok(Self::map_force_release_row(c, row)?)),
+                Err(gate_err) => Ok(Err(gate_err)),
             }
         })
+    }
+
+    fn map_force_release_row(
+        c: &rusqlite::Connection,
+        row: dao::ForceReleaseRow,
+    ) -> Result<BarrierRelease, StoreError> {
+        match row {
+            dao::ForceReleaseRow::NotFound => Ok(BarrierRelease::NotFound),
+            dao::ForceReleaseRow::Released(row) => {
+                let thread_id = row.thread_id.clone();
+                Ok(BarrierRelease::Released {
+                    view: view_of(c, row).map_err(db_err)?,
+                    thread_id,
+                })
+            }
+            dao::ForceReleaseRow::AlreadyReleased(row) => {
+                let thread_id = row.thread_id.clone();
+                Ok(BarrierRelease::AlreadyReleased {
+                    view: view_of(c, row).map_err(db_err)?,
+                    thread_id,
+                })
+            }
+            dao::ForceReleaseRow::NotEligible(row) => {
+                // 屏障在册，或 compat 兜底回合在飞（fence 尚未武装的瞬态窗口也算
+                // ——该行即将走自动落账，报 no_barrier 会误导用户与排障）
+                let barrier_in_register = row.compat_outstanding
+                    || (matches!(row.state, ActionState::Reserved)
+                        && row.route == ControlRoute::HeadlessCompat);
+                Ok(BarrierRelease::NotEligible {
+                    view: view_of(c, row).map_err(db_err)?,
+                    barrier_in_register,
+                })
+            }
+        }
     }
 
     /// 该 Thread 全部在册屏障的 action_id（队列视图 `blockedActionIds`——人工解除
@@ -1720,6 +2206,8 @@ impl ActionStore {
         let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
+        let permit_gate = self.uia_write_permit_gate();
+        let permit_guard = permit_gate.write().unwrap_or_else(|e| e.into_inner());
         let result = self.with(|c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
             // 同一连接锁内检查用户已核对的前序，迟到对账不得重新挂起该事实。
@@ -1754,6 +2242,7 @@ impl ActionStore {
             tx.commit().map_err(db_err)?;
             Ok(((inserted, priority), running, persistent))
         });
+        drop(permit_guard);
         finish_stop_write(ticket, result)
     }
 
@@ -2389,6 +2878,7 @@ fn view_of(c: &Connection, row: dao::ActionRow) -> rusqlite::Result<CodexActionV
         receipt: row.receipt,
         stage: crate::services::codex_desktop_ipc::types::DeliveryStage::of_state(row.state),
         text_preview,
+        route: Some(row.route),
     })
 }
 
@@ -3085,5 +3575,252 @@ mod tests {
             .retract_for_edit("reserved", "d", &key())
             .unwrap()
             .is_none());
+    }
+
+    // ============================================================
+    // UIA 武装屏障：register_signed 拒绝入队 / advance_uia_phase 配对与暂停闸 /
+    // 结案后写权恢复。夹具落真实临时文件库（同 DAO 的 uia_file_db 形态），
+    // 全程不碰 ~/.tuvis，也不起真实 UIA 会话。
+    // ============================================================
+
+    /// 文件库夹具：schema::init → migration::migrate 与实际启动同序，ActionStore
+    /// 包裹落盘连接（Arc<Mutex<Connection>>），便于屏障跨语句核对。
+    fn uia_file_store(name: &str) -> (tempfile::TempDir, ActionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.sqlite"));
+        let conn = Connection::open(&path).unwrap();
+        let _ = crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        let store = ActionStore::new(DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        )));
+        (dir, store)
+    }
+
+    /// 武装同 thread 的 desktop_uia reserved 动作（register_reserved 自带屏障 + phase）。
+    fn arm_uia(store: &ActionStore, id: &str, device_id: &str) {
+        let ctx = ActionContext {
+            action_id: id.into(),
+            device_id: device_id.into(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: key(),
+        };
+        let view = store
+            .register_reserved(
+                &ctx,
+                ActionKind::Send,
+                "hash-armed",
+                ControlRoute::DesktopUia,
+            )
+            .unwrap()
+            .expect("UIA 登记必须成功");
+        assert_eq!(view.state, ActionState::Reserved);
+        let route = store
+            .with(|conn| Ok(dao::get_row(conn, id).map_err(db_err)?.map(|row| row.route)))
+            .unwrap();
+        assert_eq!(route, Some(ControlRoute::DesktopUia));
+    }
+
+    fn uia_phase_of(store: &ActionStore, id: &str) -> Option<String> {
+        store
+            .with(|c| {
+                c.query_row(
+                    "SELECT phase FROM codex_uia_action_phase WHERE action_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)
+            })
+            .unwrap()
+    }
+
+    fn uia_not_sent_receipt(id: &str) -> ActionReceipt {
+        ActionReceipt {
+            action_id: id.into(),
+            delivery: crate::services::codex_desktop_ipc::types::Delivery::NotSent,
+            route: ControlRoute::DesktopUia,
+            turn_id: None,
+            envelope_id: None,
+            reason_code: Some("uia_test_not_sent".into()),
+        }
+    }
+
+    #[test]
+    fn armed_uia_fence_rejects_new_register_signed_as_not_sent_without_enqueue() {
+        use crate::services::codex_desktop_ipc::types::Delivery;
+        let (_dir, store) = uia_file_store("uia-armed-register");
+        arm_uia(&store, "uia-armed", "dev-1");
+        assert!(store.has_compat_fence(&key()).unwrap(), "前提：屏障在册");
+
+        let ctx = ActionContext {
+            action_id: "new-send".into(),
+            device_id: "dev-1".into(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: key(),
+        };
+        let view = store
+            .register_signed(
+                &ctx,
+                ActionKind::Send,
+                None,
+                None,
+                "hash-new",
+                Some("被屏障拒绝的正文"),
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(view.state, ActionState::Rejected, "屏障命中不入队");
+        assert_eq!(view.position, None);
+        assert!(view.text_preview.is_none(), "拒绝行不保留待发正文");
+        let receipt = view.receipt.expect("拒绝必须带回执");
+        assert_eq!(receipt.delivery, Delivery::NotSent);
+        assert_eq!(receipt.route, ControlRoute::None);
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("uia_action_unresolved")
+        );
+        assert!(
+            store.next_queued(&key()).unwrap().is_none(),
+            "队列不得新增可派发项"
+        );
+        assert!(store.queued_action_by_id("new-send").unwrap().is_none());
+        assert_eq!(
+            uia_phase_of(&store, "new-send"),
+            None,
+            "被拒动作不建 UIA 阶段行"
+        );
+    }
+
+    #[test]
+    fn settling_armed_uia_action_restores_register_signed_write_right() {
+        let (_dir, store) = uia_file_store("uia-settle-restore");
+        arm_uia(&store, "uia-armed", "dev-1");
+        assert!(store.has_compat_fence(&key()).unwrap());
+
+        store.finish(&uia_not_sent_receipt("uia-armed")).unwrap();
+        assert!(
+            !store.has_compat_fence(&key()).unwrap(),
+            "NotSent 结案同事务清屏障"
+        );
+
+        let ctx = ActionContext {
+            action_id: "after-settle".into(),
+            device_id: "dev-1".into(),
+            device_name: "iPhone".into(),
+            kind: ActionKind::Send,
+            key: key(),
+        };
+        let view = store
+            .register_signed(
+                &ctx,
+                ActionKind::Send,
+                None,
+                None,
+                "hash-after",
+                Some("结案后正文"),
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(view.state, ActionState::Queued, "结案后恢复写权");
+        assert_eq!(view.position, Some(1));
+        let head = store.next_queued(&key()).unwrap().unwrap();
+        assert_eq!(head.raw_text, "结案后正文");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advance_uia_phase_refuses_revoked_pairing_and_keeps_phase() {
+        let (_dir, store) = uia_file_store("uia-phase-revoked");
+        arm_uia(&store, "uia-1", "dev-1");
+        store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO remote_devices (id, revoked, last_seen_at) VALUES ('dev-1', 1, ?1)",
+                    [now_ms()],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .advance_uia_phase("uia-1", "registered", "navigated")
+                .unwrap(),
+            UiaPhaseAdvance::Refused("device_revoked")
+        ));
+        assert_eq!(
+            uia_phase_of(&store, "uia-1").as_deref(),
+            Some("registered"),
+            "拒绝推进不得改写阶段"
+        );
+        assert!(
+            store.has_compat_fence(&key()).unwrap(),
+            "拒绝推进不得自动撤屏障"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advance_uia_phase_refuses_while_queue_paused_and_keeps_phase() {
+        let (_dir, store) = uia_file_store("uia-phase-paused");
+        arm_uia(&store, "uia-1", "dev-1");
+        store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO remote_devices (id, revoked, last_seen_at) VALUES ('dev-1', 0, ?1)",
+                    [now_ms()],
+                )
+                .map_err(db_err)?;
+                c.execute(
+                    "INSERT INTO codex_queue_pause \
+                     (thread_id, paused_at, pause_reason, pause_token) \
+                     VALUES (?1, ?2, 'interrupt_pending', 'tok-1')",
+                    rusqlite::params![THREAD, now_ms()],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .advance_uia_phase("uia-1", "registered", "navigated")
+                .unwrap(),
+            UiaPhaseAdvance::Refused("uia_queue_paused")
+        ));
+        assert_eq!(
+            uia_phase_of(&store, "uia-1").as_deref(),
+            Some("registered"),
+            "暂停期间阶段冻结"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advance_uia_phase_advances_when_paired_and_unpaused() {
+        let (_dir, store) = uia_file_store("uia-phase-ok");
+        arm_uia(&store, "uia-1", "dev-1");
+        store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO remote_devices (id, revoked, last_seen_at) VALUES ('dev-1', 0, ?1)",
+                    [now_ms()],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .advance_uia_phase("uia-1", "registered", "navigated")
+                .unwrap(),
+            UiaPhaseAdvance::Advanced
+        ));
+        assert_eq!(uia_phase_of(&store, "uia-1").as_deref(), Some("navigated"));
     }
 }

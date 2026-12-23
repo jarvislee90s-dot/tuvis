@@ -868,7 +868,9 @@ fn question_page() -> multi_agents_manager_lib::remote::content::MessagesPage {
     use multi_agents_manager_lib::remote::content::{MessagesPage, SessionMessage};
     MessagesPage {
         older_before: None,
+        codex_saved_source: None,
         dsh_model_summary: None,
+        pending_cards: Vec::new(),
         messages: vec![SessionMessage {
 event_id: None,
             blocks: Vec::new(),
@@ -1305,7 +1307,7 @@ impl Fixture {
                 multi_agents_manager_lib::remote::pin::PinRateLimiter::global(),
             ),
             pin_source: Box::new(|| Some("1234".to_string())),
-            now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_source: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
             via_hosts_source: Box::new(|| None),
             rate_bucket_channels_source: Box::new(Vec::new),
             home_source: Box::new(|| None),

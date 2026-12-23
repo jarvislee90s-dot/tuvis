@@ -625,6 +625,7 @@ describe("SessionDetail：F02 DSH 未决发送", () => {
 
     await openFileSplit();
     // 工作区绑定会在重挂后恢复原附件，重按仍须核对同一个动作。
+    expect(screen.getByTestId(/^attach-chip-/)).toBeVisible();
     expect(screen.getByTestId(/^attach-chip-/)).toHaveTextContent("note.txt");
     expect(host.posts).toEqual([original]);
 

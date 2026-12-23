@@ -747,7 +747,7 @@ fn remote_state(
             multi_agents_manager_lib::remote::pin::PinRateLimiter::global(),
         ),
         pin_source: Box::new(|| None),
-        now_source: Box::new(|| NOW),
+        now_source: std::sync::Arc::new(|| NOW),
         via_hosts_source: Box::new(|| None),
         rate_bucket_channels_source: Box::new(Vec::new),
         home_source: Box::new(|| None),

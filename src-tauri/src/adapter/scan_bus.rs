@@ -365,7 +365,15 @@ fn scan_request_at_for_test(reason: ScanReason, arrived_at: Instant) -> ScanRequ
     scan_request_with_clock(reason, || arrived_at)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RawFileSessionIdentity {
+    pub sessions: Vec<crate::session::Session>,
+    pub suppressed_conflict_ids: std::collections::HashSet<String>,
+}
+
 static LAST: Lazy<Mutex<Option<Arc<Snapshot>>>> = Lazy::new(|| Mutex::new(None));
+static LAST_RAW_IDENTITY: Lazy<Mutex<RawFileSessionIdentity>> =
+    Lazy::new(|| Mutex::new(RawFileSessionIdentity::default()));
 static VERSION: AtomicU64 = AtomicU64::new(0);
 /// 扫描纪元：只在**扫描启动**时自增（不是发布时），供 F5 判定「某次扫描是否晚于变更」
 static SCAN_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -592,8 +600,117 @@ pub fn mode() -> Mode {
     *MODE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// NQ 生产候选的**候选短路**（Task 1 · 步骤 4 / 设计 §7）。
+///
+/// 候选运行态下：
+/// - 通用扫描工作线程**根本不启动**（`lib.rs` 启动期按
+///   `codex_native_queue_identity::established()` 跳过 `scan_bus::start`）；
+/// - 但 `ensure_fresh` 在 sender 缺席时仍能启动**通用 fallback**，
+///   `current_snapshot_or_scan` 也会冷启动一次全量扫描——两者都会**打开 B 线程
+///   与其它工具历史**（正是要切断的旁路）。
+///
+/// 因此本短路在**计数、walk、发布之前**返回**内存 A-only 视图**：
+/// - 有可信 A → 返回只含 A 的 `SessionsResponse`；
+/// - 无可信 A → 返回**空且 degraded**（受限视图，不借普通缓存）。
+///
+/// 纪律：
+/// - **不改变**真实 `epoch` / `scan_total`（不制造「发生过扫描」的证据）；
+/// - **不**制造 mutation 已应用证据；
+/// - **不**返回之前的普通缓存（raw identity 路径也不许回落到旧通用缓存）；
+/// - **零**通用扫描轮次、**零**其它历史打开。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+))]
+fn nq_candidate_a_only_view() -> Option<crate::session::SessionsResponse> {
+    crate::remote::codex_native_queue_identity::established()
+        .map(|runtime| runtime.locator.a_session_source())
+}
+
+/// 该快照是否为「候选 A-only 受限视图」（degraded 且无 epoch 推进）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+))]
+fn nq_candidate_snapshot() -> Arc<Snapshot> {
+    let data = nq_candidate_a_only_view().unwrap_or(crate::session::SessionsResponse {
+        sessions: Vec::new(),
+        total_count: 0,
+        waiting_count: 0,
+    });
+    let degraded = crate::remote::codex_native_queue_identity::established().is_none();
+    Arc::new(Snapshot {
+        version: 1,
+        epoch: scan_epoch(),
+        mode: mode(),
+        degraded,
+        scanned_at: Instant::now(),
+        data,
+        relay_observations: Vec::new(),
+        window_creations: std::collections::HashMap::new(),
+    })
+}
+
+/// NQ 候选态是否成立（Windows 候选运行态已建立）。
+#[cfg(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+))]
+fn nq_candidate_active() -> bool {
+    crate::remote::codex_native_queue_identity::established().is_some()
+}
+
+/// 原生队列家族未编入（普通 Windows debug/release、非 Windows）：恒非候选。
+///
+/// 这是编译期事实而非运行态判断——家族未编入时不存在「候选运行态」。
+#[cfg(not(all(
+    windows,
+    debug_assertions,
+    any(
+        feature = "native-queue-phase1-candidate",
+        feature = "native-queue-reader-tests",
+        feature = "native-queue-e2e",
+        feature = "windows-codex-dev-scope"
+    )
+)))]
+fn nq_candidate_active() -> bool {
+    false
+}
+
 /// 无快照时等待首次成功发布；成功空列表与「初始化尚未完成」由 snapshot 是否存在区分。
 fn current_snapshot_or_scan() -> Arc<Snapshot> {
+    // Task 1 · 步骤 4：候选态**零通用扫描**——直接返回内存 A-only 视图。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if nq_candidate_active() {
+        return nq_candidate_snapshot();
+    }
     loop {
         if let Some(s) = snapshot() {
             return s;
@@ -618,6 +735,21 @@ pub fn current_or_scan() -> SessionsResponse {
     current_snapshot_or_scan().data.clone()
 }
 
+/// 候选 `/file` 专用：返回去重、白名单过滤与 CLI/Desktop 抑制前的原始会话身份集（冷启动时触发首扫）。
+pub fn current_or_scan_raw_identity() -> RawFileSessionIdentity {
+    // Task 1 · 步骤 4：候选态**不回落到之前的普通缓存**（那会带出 B / 其它工具
+    // 身份）。raw identity 路径返回**空集**：A-only 视图不含其它工具原始身份。
+    #[cfg(windows)]
+    if nq_candidate_active() {
+        return RawFileSessionIdentity::default();
+    }
+    let _ = current_snapshot_or_scan();
+    LAST_RAW_IDENTITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// 看板专用：从同一份 Arc 一次性取出行、冻结身份和版本；不触发动作补扫。
 pub fn current_board_snapshot() -> RemoteSessionSnapshot {
     let snapshot = current_snapshot_or_arc();
@@ -640,6 +772,24 @@ pub fn current_snapshot_read() -> SnapshotRead {
     }
 }
 
+/// NQ 生产候选（P1-1）：以 A 专用源构造桌面首屏快照读载荷。
+///
+/// 候选运行态下扫描总线工作线程根本不启动（`lib.rs` 启动期按
+/// `codex_native_queue_identity::established()` 跳过 `scan_bus::start`），没有也不
+/// 允许有已发布快照——因此这里不读缓存、不补扫：`data` 就是已批准的线程 A。
+/// `version` 取 1，与 SSE 首帧的 A 分支（`sse_snapshot_and_version`）同口径，
+/// 使前端版本仲裁把首帧当作有效版本；`epoch` 读总线真实纪元（候选态恒 0，
+/// 不伪造扫描发生）；`degraded = false` 表示「A 源已建立且完整」，不是降级空产物。
+pub fn nq_candidate_snapshot_read(data: SessionsResponse) -> SnapshotRead {
+    SnapshotRead {
+        version: 1,
+        epoch: scan_epoch(),
+        mode: mode(),
+        degraded: false,
+        data,
+    }
+}
+
 struct FallbackScanLaunchGuard;
 
 impl Drop for FallbackScanLaunchGuard {
@@ -650,6 +800,11 @@ impl Drop for FallbackScanLaunchGuard {
 
 /// 没有可用 worker sender 时启动一个去重的后台动作扫描。
 fn spawn_fallback_scan(reason: ScanReason) -> bool {
+    // Task 1 · 步骤 4：候选态**零通用扫描**——sender 缺席时的 fallback 绝不能
+    // 启动（它会打开 B 线程与其它工具历史）。
+    if nq_candidate_active() {
+        return false;
+    }
     if IN_FLIGHT.load(Ordering::SeqCst)
         || FALLBACK_SCAN_LAUNCHED
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -679,6 +834,10 @@ fn spawn_fallback_scan(reason: ScanReason) -> bool {
 
 /// 安排一次动作补扫：优先使用常驻 worker；sender 不存在或已断开时走单飞后台 fallback。
 fn request_fresh_scan() {
+    // Task 1 · 步骤 4：候选态**不请求补扫**（候选没有通用扫描可补）。
+    if nq_candidate_active() {
+        return;
+    }
     if IN_FLIGHT.load(Ordering::SeqCst) {
         return;
     }
@@ -695,6 +854,21 @@ fn request_fresh_scan() {
 /// 动作路径：快照龄超过 max_age → 请求补扫并在统一 deadline 内等待，超时返回降级快照。
 /// degraded 快照（空/上次超时产物）**永远不算新鲜**，必须重新补扫。
 pub fn ensure_fresh(max_age: Duration, wait: Duration) -> Arc<Snapshot> {
+    // Task 1 · 步骤 4：候选态**零通用扫描**——直接返回内存 A-only 视图，
+    // 绝不请求补扫、绝不启动 fallback、绝不等待通用快照。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if nq_candidate_active() {
+        return nq_candidate_snapshot();
+    }
     let deadline = Instant::now() + wait;
     if let Some(s) = snapshot() {
         if !s.degraded && s.scanned_at.elapsed() <= max_age {
@@ -764,6 +938,20 @@ pub(crate) fn ensure_fresh_after(barrier_epoch: u64, wait: Duration) -> Arc<Snap
 /// 同步执行一次扫描并发布快照（F5：命令层的展示变更必须立即反映，不等档位周期）。
 /// 与周期扫描共用同一把单飞：并发时等待现有扫描完成，不会产生第二份快照。
 pub fn scan_now_blocking() -> Arc<Snapshot> {
+    // Task 1 · 步骤 4：候选态**零通用扫描**。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if nq_candidate_active() {
+        return nq_candidate_snapshot();
+    }
     scan_once(ScanReason::Action)
 }
 
@@ -831,6 +1019,26 @@ pub fn scan_after_mutation(wait: Duration, gate_epoch: u64) -> MutationScan {
 }
 
 fn scan_after_mutation_inner(wait: Duration, gate_epoch: u64) -> MutationScan {
+    // Task 1 · 步骤 4：候选态对 mutation 返回**未应用**且**不自旋、不发补扫**。
+    // 候选的通用扫描根本不存在（工作线程不启动），因此「变更已反映」在候选态
+    // 永远不可证——如实返回 `applied=false`，不借普通缓存冒充已应用。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if nq_candidate_active() {
+        return MutationScan {
+            snapshot: nq_candidate_snapshot(),
+            applied: false,
+            gate_epoch,
+        };
+    }
     let deadline = Instant::now() + wait;
     loop {
         if let Some(current) = snapshot() {
@@ -1179,6 +1387,22 @@ fn scan_once_authorized_until_impl(
     event_watermark: Option<u64>,
     walk_budget: Duration,
 ) -> Option<Arc<Snapshot>> {
+    // Task 1 · 步骤 4：候选态在**计数、walk、发布之前**短路——返回内存 A-only
+    // 视图（无可信 A 时空且 degraded）。真实 `epoch` / `scan_total` **不**变化，
+    // 不制造「发生过扫描」的证据。
+    #[cfg(all(
+        windows,
+        debug_assertions,
+        any(
+            feature = "native-queue-phase1-candidate",
+            feature = "native-queue-reader-tests",
+            feature = "native-queue-e2e",
+            feature = "windows-codex-dev-scope"
+        )
+    ))]
+    if nq_candidate_active() {
+        return Some(nq_candidate_snapshot());
+    }
     let flight = match try_start_scan(expected_generation) {
         ScanAdmission::Started(flight) => {
             record_scan_reason(reason);
@@ -1251,7 +1475,12 @@ fn scan_once_authorized_until_impl(
     // 纯遍历产物 WalkedScan 与随行冻结的身份，自愈恢复后无处提交（Important-2
     // 结构保证）。身份从扫描行产生时一路透传，发布阶段绝不重查 pid。
     let (walked, frozen_window_creations) = scanned.into_parts();
+    let raw_identity = RawFileSessionIdentity {
+        sessions: walked.raw_sessions.clone(),
+        suppressed_conflict_ids: walked.suppressed_conflict_ids.clone(),
+    };
     let data = super::get_all_sessions_commit(walked);
+    *LAST_RAW_IDENTITY.lock().unwrap_or_else(|e| e.into_inner()) = raw_identity;
     let duration = started.elapsed();
     LAST_SCAN_DURATION_MS.store(duration.as_millis() as u64, Ordering::Relaxed);
     let snap = publish(data, frozen_window_creations, started_ms, epoch);
@@ -2732,6 +2961,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1200));
             crate::adapter::WalkedScan {
                 sessions: vec![],
+                raw_sessions: vec![],
+                suppressed_conflict_ids: std::collections::HashSet::new(),
                 running_tools: Vec::new(),
                 workbuddy_host_alive: false,
                 observations: Vec::new(),
@@ -4936,6 +5167,505 @@ mod tests {
                 processing: true,
                 total: 2
             }
+        );
+    }
+}
+
+// ==== P1-1：候选模式下桌面双命令必须先分流到 A 专用源 ====
+//
+// 缺口：`commands::session::get_sessions_snapshot`（与 `get_all_sessions`）在候选
+// 运行态已建立时仍先调用 `current_snapshot_or_scan()` → `scan_once(ColdStart)`，
+// 通用扫描会枚举/打开 B 线程与其它工具历史。期望：命令先取
+// `crate::remote::nq_a_session_source()`（与 remote 生产装配同源），命中即返回，
+// 通用扫描调用计数为 0。
+//
+// B0 起 `[dev-dependencies]` 已启用 tauri `test` feature（`2.12.0` 中 `test = []`，
+// 零新增 crate、`Cargo.lock` 零新增依赖），`commands::session::get_all_sessions`
+// 与 `plugins::system_tray` 已最小泛型化，因此本模块现在同时覆盖：
+// 1) `get_sessions_snapshot` 的裸命令调用；
+// 2) `get_all_sessions` 的裸命令调用（`tauri::test::mock_app()` 提供 AppHandle）；
+// 3) 两条命令经真实 `generate_handler!` + `tauri::test::get_ipc_response` 的 IPC 全链
+//    （注册名、参数反序列化、AppHandle 注入、响应序列化）；
+// 4) 清除候选运行态后的负例：确认命令确实回到通用扫描总线（防固定返回 A 的替身）。
+// `commands::session::nq_candidate_desktop_snapshot_dispatch_tests` 的源码顺序锁保留
+// 作为额外防回归锁，不删改。
+#[cfg(all(test, windows))]
+mod nq_desktop_snapshot_dispatch_tests {
+    use super::{
+        reset_for_test, scan_total, set_scan_walk_override_for_test, snapshot, test_guard,
+    };
+    use crate::remote::codex_native_queue_identity as identity;
+    use rusqlite::Connection;
+    use std::path::{Path, PathBuf};
+
+    const THREAD_A: &str = "01a17628-1111-7def-8123-0000000000a1";
+    const THREAD_B: &str = "01a17628-1111-7def-8123-0000000000b2";
+    const B_BODY: &str = "NQ-P1-DESKTOP-B-BODY-SENTINEL";
+    const OTHER_BODY: &str = "NQ-P1-DESKTOP-OTHER-HISTORY-SENTINEL";
+
+    /// RED 减震：缺陷现状下命令会真的走通用扫描；用注入遍历替换成空产物，把
+    /// 遍历代价压到 0、并且不打开真实用户历史。`scan_total()` 在遍历**之前**
+    /// 递增，所以「通用扫描被调用」依然可观测。GREEN 分流后该闭包不会被消费，
+    /// Drop/手动 disarm 都会把全局槽清回 None，不污染后续用例。
+    struct EmptyWalkGuard;
+
+    impl EmptyWalkGuard {
+        fn arm() -> Self {
+            set_scan_walk_override_for_test(Some(Box::new(|| crate::adapter::WalkedScan {
+                persisted_clears: None,
+                spool_groups: Vec::new(),
+                pending_clears: std::collections::HashSet::new(),
+                sessions: vec![],
+                raw_sessions: vec![],
+                suppressed_conflict_ids: std::collections::HashSet::new(),
+                running_tools: Vec::new(),
+                workbuddy_host_alive: false,
+                observations: Vec::new(),
+                hook_events: std::collections::HashMap::new(),
+                workbuddy_compensation:
+                    crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
+                #[cfg(windows)]
+                window_creations: std::collections::HashMap::new(),
+            })));
+            Self
+        }
+
+        fn disarm(&self) {
+            set_scan_walk_override_for_test(None);
+        }
+    }
+
+    impl Drop for EmptyWalkGuard {
+        fn drop(&mut self) {
+            set_scan_walk_override_for_test(None);
+        }
+    }
+
+    /// 磁盘隔离根：A/B 两条 App 线程 + 另一工具历史都在临时目录里建立。
+    /// 定位器夹具与 `remote::nq_a_only_source_tests::NqEnv` 同形。
+    struct Fixture {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _root: tempfile::TempDir,
+        old: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        b_rollout: PathBuf,
+        other_history: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let lock = crate::remote::codex_native_queue::CANDIDATE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = tempfile::tempdir().expect("隔离根");
+            std::fs::create_dir(root.path().join(".tuvis")).expect(".tuvis");
+            let keys = [
+                "TUVIS_HOME",
+                crate::remote::codex_native_queue::ENV_SEND,
+                crate::remote::codex_native_queue::ENV_THREAD,
+                "TUVIS_CODEX_UIA_SEND",
+                "TUVIS_CODEX_UIA_THREADS",
+                "CODEX_HOME",
+            ];
+            let old = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            std::env::set_var("TUVIS_HOME", root.path());
+            std::env::set_var(crate::remote::codex_native_queue::ENV_SEND, "1");
+            std::env::set_var(crate::remote::codex_native_queue::ENV_THREAD, THREAD_A);
+            std::env::remove_var("TUVIS_CODEX_UIA_SEND");
+            std::env::remove_var("TUVIS_CODEX_UIA_THREADS");
+            std::env::remove_var("CODEX_HOME");
+
+            let codex_home = root.path().join(".codex");
+            let sessions = codex_home.join("sessions/2026/12/07");
+            std::fs::create_dir_all(&sessions).expect("sessions 目录");
+            let rollout_a = sessions.join(format!("rollout-a-{THREAD_A}.jsonl"));
+            let b_rollout = sessions.join(format!("rollout-b-{THREAD_B}.jsonl"));
+            std::fs::write(
+                &rollout_a,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({"ordinal":0,"type":"session_meta","payload":{"id":THREAD_A,"originator":"Codex Desktop","cwd":"C:/tmp/a"}}),
+                    serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_A,"item":{"type":"userMessage","text":"A-BODY"}}})
+                ),
+            )
+            .expect("A rollout");
+            std::fs::write(
+                &b_rollout,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({"ordinal":0,"type":"session_meta","payload":{"id":THREAD_B,"originator":"Codex Desktop","cwd":"C:/tmp/b"}}),
+                    serde_json::json!({"ordinal":1,"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD_B,"item":{"type":"userMessage","text":B_BODY}}})
+                ),
+            )
+            .expect("B rollout");
+            let db = Connection::open(codex_home.join("state_5.sqlite")).expect("state db");
+            db.execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, archived INTEGER, rollout_path TEXT NOT NULL); DELETE FROM threads;",
+            )
+            .expect("threads 表");
+            for (id, path) in [(THREAD_A, &rollout_a), (THREAD_B, &b_rollout)] {
+                db.execute(
+                    "INSERT INTO threads VALUES(?1,'app',0,?2)",
+                    rusqlite::params![id, path.to_string_lossy()],
+                )
+                .expect("线程行");
+            }
+            drop(db);
+            let other_history = root.path().join(".dsh/sessions/other.jsonl");
+            std::fs::create_dir_all(other_history.parent().unwrap()).expect("dsh 目录");
+            std::fs::write(&other_history, OTHER_BODY).expect("另一工具历史");
+
+            let locator = identity::NativeQueueAppThreadLocator::resolve_with_roots(
+                PathBuf::from(root.path()),
+                codex_home,
+                THREAD_A,
+            )
+            .expect("A 定位器");
+            identity::install_test_native_queue_runtime(Some(identity::NativeQueueRuntime {
+                locator,
+                test_only: true,
+            }));
+            // 定位器解析本身会打开 A 的索引/rollout；账本从这里起只记命令执行期。
+            identity::reset_opened_files();
+            Self {
+                _lock: lock,
+                _root: root,
+                old,
+                b_rollout,
+                other_history,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            identity::install_test_native_queue_runtime(None);
+            for (key, previous) in &self.old {
+                match previous {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 某条路径在「实际打开过的文件」账本里的出现次数（canonicalize 后比较，
+    /// 兼容临时目录的短名/verbatim 前缀差异）。
+    fn opened_count(path: &Path) -> usize {
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        identity::opened_files()
+            .iter()
+            .filter(|p| std::fs::canonicalize(p).unwrap_or_else(|_| (*p).clone()) == target)
+            .count()
+    }
+
+    /// 候选分流的三条共用硬断言（R1-1/R1-2/R1-3 的 A 面）：
+    /// 仅批准线程 A、零通用扫描、B 与其它工具历史零打开、正文哨兵零出现。
+    fn assert_serves_only_a_without_generic_scan(
+        fixture: &Fixture,
+        data: &crate::session::SessionsResponse,
+        context: &str,
+    ) {
+        assert_eq!(
+            scan_total(),
+            0,
+            "{context}：候选模式下不得触发通用扫描（scan_total 必须为 0）"
+        );
+        assert_eq!(
+            data.sessions.len(),
+            1,
+            "{context}：只允许批准线程 A，实际: {data:?}"
+        );
+        assert_eq!(data.sessions[0].id, THREAD_A, "{context}：会话 ID 必须是 A");
+        assert_eq!(data.total_count, 1, "{context}：total_count 必须为 1");
+        let json = serde_json::to_string(data).expect("序列化");
+        assert!(
+            !json.contains(THREAD_B),
+            "{context}：B 不得出现在首屏快照: {json}"
+        );
+        assert!(
+            !json.contains(B_BODY),
+            "{context}：B 正文不得被打开: {json}"
+        );
+        assert!(
+            !json.contains(OTHER_BODY),
+            "{context}：另一工具历史不得被打开: {json}"
+        );
+        assert_eq!(
+            opened_count(&fixture.b_rollout),
+            0,
+            "{context}：B 线程 rollout 打开次数必须为 0: {:?}",
+            identity::opened_files()
+        );
+        assert_eq!(
+            opened_count(&fixture.other_history),
+            0,
+            "{context}：另一工具历史打开次数必须为 0: {:?}",
+            identity::opened_files()
+        );
+    }
+
+    /// 负例共用核对：通用扫描必须真的发生，且产物就是 `EmptyWalkGuard` 的空列表
+    /// （证明命令没有硬编码返回 A 的替身）。
+    fn assert_generic_scan_returns_empty_walk(
+        data: &crate::session::SessionsResponse,
+        context: &str,
+    ) {
+        assert!(
+            scan_total() >= 1,
+            "{context}：候选运行态清除后必须走通用扫描总线（scan_total 需 >= 1）"
+        );
+        assert!(
+            data.sessions.is_empty(),
+            "{context}：返回必须与 EmptyWalkGuard 产出一致（空列表），实际: {data:?}"
+        );
+        assert_eq!(
+            data.total_count, 0,
+            "{context}：total_count 必须与空遍历一致"
+        );
+        let json = serde_json::to_string(data).expect("序列化");
+        assert!(
+            !json.contains(THREAD_A),
+            "{context}：清除候选运行态后不得再返回 A 专用源: {json}"
+        );
+    }
+
+    /// 构造最小测试 App：真实 `generate_handler!` 注册两条桌面命令，真实
+    /// `mock_context` + `noop_assets`，真实 `WebviewWindow`（MockRuntime IPC 全链）。
+    fn build_ipc_test_app() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        tauri::WebviewWindow<tauri::test::MockRuntime>,
+    ) {
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![
+                crate::commands::session::get_all_sessions,
+                crate::commands::session::get_sessions_snapshot
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock tauri App 必须可构建");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock WebviewWindow 必须可构建");
+        (app, webview)
+    }
+
+    /// 经真实 IPC 分发调用一条命令，返回 `Ok(serde_json::Value)` / `Err(错误值)`。
+    fn invoke_via_ipc(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        tauri::test::get_ipc_response(
+            webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost"
+                    .parse()
+                    .expect("IPC 请求 URL 必须可解析"),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .map(|body| {
+            body.deserialize::<serde_json::Value>()
+                .expect("IPC 响应必须是合法 JSON")
+        })
+    }
+
+    /// 解析 `get_sessions_snapshot` 的 IPC JSON：`SnapshotRead` 只派生 Serialize
+    /// （线上字段即真相），因此从 `data` 子对象反序列化回 `SessionsResponse`，
+    /// 并核对结构字段齐全（version/epoch/mode/degraded）——防止拿到一个空壳也蒙混。
+    fn snapshot_payload_from_ipc(
+        value: &serde_json::Value,
+    ) -> (crate::session::SessionsResponse, bool) {
+        for key in ["version", "epoch", "mode", "degraded", "data"] {
+            assert!(
+                value.get(key).is_some(),
+                "快照 IPC 响应缺字段 `{key}`: {value}"
+            );
+        }
+        let degraded = value["degraded"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("degraded 必须是布尔值: {value}"));
+        let data: crate::session::SessionsResponse = serde_json::from_value(value["data"].clone())
+            .expect("快照 IPC 的 data 必须可反序列化为 SessionsResponse");
+        (data, degraded)
+    }
+
+    /// R1-1：候选运行态 + 无 worker + 无缓存时，直接调用真实
+    /// `commands::session::get_all_sessions(app.handle().clone())`（AppHandle 来自
+    /// `tauri::test::mock_app()`）：
+    /// 1) 返回只含批准线程 A（len=1、total_count=1）；
+    /// 2) 通用扫描调用计数为 0；
+    /// 3) B 线程与其它工具历史文件的打开次数为 0。
+    ///
+    /// 托盘预设刷新分支在计数未变化时是 no-op；夹具的 `last_preset_count` 在首次
+    /// 读库后可能与 0 不等，因此该分支可能真的走到 `update_tray_with_presets`——
+    /// 这正是 B0 泛型化 + `try_state` 容错要覆盖的路径（MockRuntime 无托盘时静默）。
+    #[test]
+    fn r1_1_get_all_sessions_serves_a_without_generic_scan() {
+        let fixture = Fixture::new();
+        assert!(
+            identity::established().is_some(),
+            "前置：NQ 测试运行态已建立"
+        );
+        let _guard = test_guard();
+        reset_for_test();
+        assert!(snapshot().is_none(), "前置：不得有缓存快照");
+        let walk = EmptyWalkGuard::arm();
+
+        let app = tauri::test::mock_app();
+        let response = tauri::async_runtime::block_on(crate::commands::session::get_all_sessions(
+            app.handle().clone(),
+        ));
+        walk.disarm();
+
+        assert_serves_only_a_without_generic_scan(&fixture, &response, "R1-1 裸命令");
+    }
+
+    /// R1-2：同一个候选前置下，经真实 `generate_handler!` + `get_ipc_response` 分发
+    /// 依次调用 `"get_all_sessions"` 与 `"get_sessions_snapshot"`：
+    /// 两条真实 IPC 均 Ok，均只含 A、scan_total==0、B 与其他历史零打开；
+    /// 快照 `degraded == false`。
+    #[test]
+    fn r1_2_desktop_commands_serve_a_through_real_ipc_dispatch() {
+        let fixture = Fixture::new();
+        assert!(
+            identity::established().is_some(),
+            "前置：NQ 测试运行态已建立"
+        );
+        let _guard = test_guard();
+        reset_for_test();
+        assert!(snapshot().is_none(), "前置：不得有缓存快照");
+        let walk = EmptyWalkGuard::arm();
+        let (_app, webview) = build_ipc_test_app();
+
+        let all_sessions = invoke_via_ipc(&webview, "get_all_sessions")
+            .unwrap_or_else(|error| panic!("get_all_sessions IPC 必须 Ok，实际错误: {error}"));
+        let all_sessions: crate::session::SessionsResponse =
+            serde_json::from_value(all_sessions).expect("get_all_sessions 响应必须可反序列化");
+        assert_serves_only_a_without_generic_scan(
+            &fixture,
+            &all_sessions,
+            "R1-2 get_all_sessions IPC",
+        );
+
+        let snapshot_json = invoke_via_ipc(&webview, "get_sessions_snapshot")
+            .unwrap_or_else(|error| panic!("get_sessions_snapshot IPC 必须 Ok，实际错误: {error}"));
+        let (snapshot_data, degraded) = snapshot_payload_from_ipc(&snapshot_json);
+        assert_serves_only_a_without_generic_scan(
+            &fixture,
+            &snapshot_data,
+            "R1-2 get_sessions_snapshot IPC",
+        );
+        assert!(
+            !degraded,
+            "已建立的 A 专用源不得被标记为 degraded（快照 IPC）"
+        );
+        walk.disarm();
+    }
+
+    /// R1-3（防替身负例）：清除测试 NQ 运行态并移除 `ENV_SEND` 后调用两条命令：
+    /// 通用扫描必须真的发生（`scan_total() >= 1`），返回与 `EmptyWalkGuard` 产出一致
+    /// （空列表），彻底反证 R1-1/R1-2 不是「固定返回 A」的假替身。
+    #[test]
+    fn r1_3_generic_scan_runs_when_candidate_runtime_is_cleared() {
+        let _fixture = Fixture::new();
+        // 负例前置：运行态与候选开关都不在场（只看本进程内测试运行态 + 环境变量，
+        // 不触碰真实配对/投递）。
+        identity::install_test_native_queue_runtime(None);
+        std::env::remove_var(crate::remote::codex_native_queue::ENV_SEND);
+        assert!(identity::established().is_none(), "前置：NQ 运行态已清除");
+        let _guard = test_guard();
+        reset_for_test();
+        assert!(snapshot().is_none(), "前置：不得有缓存快照");
+        let walk = EmptyWalkGuard::arm();
+
+        let (_app, webview) = build_ipc_test_app();
+        let all_sessions = invoke_via_ipc(&webview, "get_all_sessions")
+            .unwrap_or_else(|error| panic!("负例 get_all_sessions IPC 必须 Ok，实际错误: {error}"));
+        let all_sessions: crate::session::SessionsResponse =
+            serde_json::from_value(all_sessions).expect("get_all_sessions 响应必须可反序列化");
+        assert_generic_scan_returns_empty_walk(&all_sessions, "R1-3 get_all_sessions IPC");
+
+        // 二次调用：快照命令也必须继续走通用总线（单飞，不计新扫描但读已发布快照）。
+        let snapshot_json =
+            invoke_via_ipc(&webview, "get_sessions_snapshot").unwrap_or_else(|error| {
+                panic!("负例 get_sessions_snapshot IPC 必须 Ok，实际错误: {error}")
+            });
+        let (snapshot_data, degraded) = snapshot_payload_from_ipc(&snapshot_json);
+        assert!(
+            scan_total() >= 1,
+            "R1-3 get_sessions_snapshot IPC：必须仍走通用扫描总线"
+        );
+        assert!(
+            snapshot_data.sessions.is_empty(),
+            "R1-3 get_sessions_snapshot IPC：返回必须与 EmptyWalkGuard 产出一致（空列表），实际: {snapshot_data:?}"
+        );
+        assert!(
+            snapshot_data.total_count == 0,
+            "R1-3 get_sessions_snapshot IPC：total_count 必须与空遍历一致"
+        );
+        assert!(
+            !degraded,
+            "R1-3 快照来自已发布的空遍历结果，不是超时降级产物"
+        );
+        walk.disarm();
+    }
+
+    /// P1-1 行为级 RED：候选运行态 + 无 worker + 无缓存时调用真实的
+    /// `get_sessions_snapshot` 命令：
+    /// 1) 返回只含批准线程 A 的快照（保留 SnapshotRead 结构）；
+    /// 2) 通用扫描调用计数为 0；
+    /// 3) B 线程与其它工具历史文件的打开次数为 0。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn nq_candidate_desktop_snapshot_read_serves_a_without_generic_scan() {
+        let fixture = Fixture::new();
+        assert!(
+            identity::established().is_some(),
+            "前置：NQ 测试运行态已建立"
+        );
+        let _guard = test_guard();
+        reset_for_test();
+        assert!(snapshot().is_none(), "前置：不得有缓存快照");
+        let walk = EmptyWalkGuard::arm();
+
+        let read = crate::commands::session::get_sessions_snapshot()
+            .await
+            .expect("桌面首屏快照命令必须成功");
+        walk.disarm();
+
+        assert_eq!(
+            scan_total(),
+            0,
+            "候选模式下桌面首屏快照不得触发通用扫描（scan_total 必须为 0）"
+        );
+        assert_eq!(
+            read.data.sessions.len(),
+            1,
+            "只允许批准线程 A，实际: {:?}",
+            read.data
+        );
+        assert_eq!(read.data.sessions[0].id, THREAD_A);
+        assert_eq!(read.data.total_count, 1);
+        assert!(!read.degraded, "已建立的 A 专用源不得被标记为 degraded");
+        let json = serde_json::to_string(&read.data).expect("序列化");
+        assert!(!json.contains(THREAD_B), "B 不得出现在首屏快照: {json}");
+        assert!(!json.contains(B_BODY), "B 正文不得被打开: {json}");
+        assert!(!json.contains(OTHER_BODY), "另一工具历史不得被打开: {json}");
+        assert_eq!(
+            opened_count(&fixture.b_rollout),
+            0,
+            "B 线程 rollout 打开次数必须为 0: {:?}",
+            identity::opened_files()
+        );
+        assert_eq!(
+            opened_count(&fixture.other_history),
+            0,
+            "另一工具历史打开次数必须为 0: {:?}",
+            identity::opened_files()
         );
     }
 }

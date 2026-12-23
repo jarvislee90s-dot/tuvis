@@ -32,6 +32,7 @@ import {
   fetchDshMedia,
   fetchFile,
   fetchHost,
+  fetchStagedAttachmentPreview,
   type FilePayload,
 } from "./api";
 import { etaRemainingText, formatBytes, transferRateBps, type TransferSample } from "./board-logic";
@@ -46,6 +47,7 @@ interface FilePreviewProps {
   /** 链接片段独立于授权文件路径。 */
   fragment?: string;
   mediaRefId?: string;
+  stagedAttachmentId?: string;
   /** 呈现形态：split=上对话下文件 / split-h=左对话右文件 / fullscreen=全屏浮层
    *  （只影响容器布局语义，布局本身由 SessionDetail 承担） */
   mode: PreviewMode;
@@ -303,6 +305,7 @@ export default function FilePreview({
   filePath,
   fragment,
   mediaRefId,
+  stagedAttachmentId,
   mode,
   onModeChange,
   onBack,
@@ -481,15 +484,17 @@ export default function FilePreview({
       firstSampleRef.current = first;
       setProgress({ loaded, total, rateBps: transferRateBps(first, { loaded, atMs }) });
     };
-    const read = mediaRefId
-      ? fetchDshMedia(session.dshInstanceId, session.id, mediaRefId, onProgress, ctrl.signal)
-      : fetchFile(session.id, filePath, {
-          identity: { expectedHostId, agentType: session.agentType },
-          onProgress,
-          signal: ctrl.signal,
-          instanceId: session.dshInstanceId,
-          windowIdentity: windowIdentityTarget,
-        });
+    const read = stagedAttachmentId
+      ? fetchStagedAttachmentPreview(session.id, stagedAttachmentId, onProgress, ctrl.signal)
+      : mediaRefId
+        ? fetchDshMedia(session.dshInstanceId, session.id, mediaRefId, onProgress, ctrl.signal)
+        : fetchFile(session.id, filePath, {
+            identity: { expectedHostId, agentType: session.agentType },
+            onProgress,
+            signal: ctrl.signal,
+            instanceId: session.dshInstanceId,
+            windowIdentity: windowIdentityTarget,
+          });
     read
       .then((p) => {
         if (!alive) {
@@ -518,7 +523,10 @@ export default function FilePreview({
   }, [
     session.id,
     session.agentType,
+    session.dshInstanceId,
     filePath,
+    mediaRefId,
+    stagedAttachmentId,
     retryTick,
     refreshKey,
     pairingEpoch,
@@ -526,8 +534,6 @@ export default function FilePreview({
     initialHostForOpen,
     openActionKey,
     frameKey,
-    session.dshInstanceId,
-    mediaRefId,
     windowIdentityTarget,
   ]);
 

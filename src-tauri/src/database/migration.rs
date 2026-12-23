@@ -3909,6 +3909,51 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         })?;
     }
 
+    // W4 用途行绑定冻结时的原票摘要（2026-12-04 复审 P1-C）：同一 action 重新
+    // 签发的另一张票不得结案本用途行。可空、无默认——存量行为 NULL = 未绑定，
+    // 结案事务按“旧行不可结案”fail-closed 处理，绝不回填猜测值。
+    if table_exists(conn, "codex_uia_w4_purpose")
+        && !column_exists(conn, "codex_uia_w4_purpose", "ticket_digest")
+    {
+        conn.execute(
+            "ALTER TABLE codex_uia_w4_purpose ADD COLUMN ticket_digest TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!(
+                "MIGRATE_UIA_W4_PURPOSE_TICKET_FAIL: 迁移 codex_uia_w4_purpose.ticket_digest 失败: {e}"
+            )
+        })?;
+    }
+
+    // T6 P1-1（2026-12-08）：手机 bind 登记的原草稿元组。可空、无默认——存量
+    // 用途行全部保持 NULL = 旧行：继续占用动作、不反推、不可再认领/走普通路由/
+    // 授权 prepare/clear；既存终态仍按原有同主体/同正文/原票权限纯 SELECT 回放。
+    for (column, ddl) in [
+        (
+            "draft_generation",
+            "ALTER TABLE codex_uia_w4_purpose ADD COLUMN draft_generation TEXT",
+        ),
+        (
+            "draft_revision",
+            "ALTER TABLE codex_uia_w4_purpose ADD COLUMN draft_revision INTEGER",
+        ),
+        (
+            "purpose_revision",
+            "ALTER TABLE codex_uia_w4_purpose ADD COLUMN purpose_revision INTEGER",
+        ),
+    ] {
+        if table_exists(conn, "codex_uia_w4_purpose")
+            && !column_exists(conn, "codex_uia_w4_purpose", column)
+        {
+            conn.execute(ddl, []).map_err(|e| {
+                format!(
+                    "MIGRATE_UIA_W4_PURPOSE_BINDING_FAIL: 迁移 codex_uia_w4_purpose.{column} 失败: {e}"
+                )
+            })?;
+        }
+    }
+
     // 老库 day_key 空串回填（派生列口径：strftime 不可用于 'YYYY-MM-DDTHH' 形态，用 substr）
     conn.execute(
         "UPDATE usage_detail SET day_key = substr(hour_key, 1, 10) WHERE day_key = ''",

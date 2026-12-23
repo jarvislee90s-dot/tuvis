@@ -468,6 +468,12 @@ function installAppFetch(counters: AppFetchCounters) {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/m/api/v1/pair/status")) {
+        return new Response(
+          JSON.stringify({ paired: true, approved: true, hostId: "board-test-host" }),
+          { status: 200 }
+        );
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
@@ -594,6 +600,13 @@ describe("C11 主机事件连续发生时的焦点", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/m/api/v1/pair/status")) {
+          return forbidden
+            ? new Response(JSON.stringify({ error: "pairing_invalid" }), { status: 401 })
+            : new Response(JSON.stringify({ paired: true, approved: true, hostId }), {
+                status: 200,
+              });
+        }
         if (path.endsWith("/m/api/v1/host")) {
           return new Response(
             JSON.stringify({
@@ -657,7 +670,17 @@ describe("C11 主机事件连续发生时的焦点", () => {
       existingFocus.focus();
       expect(document.activeElement).toBe(existingFocus);
       await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(screen.getByTestId("pin-input")).toBeTruthy();
       expect(document.activeElement).toBe(existingFocus);

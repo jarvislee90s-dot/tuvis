@@ -765,6 +765,14 @@ if (!isTauri) {
       case "remote_toggle_codex_auto_adapt":
         return Promise.resolve(undefined);
 
+      // —— M2：Windows Codex App 纯文本路由的两偏好（设置页目验链路）——
+      //
+      // **不造默认放行**：mock 不给 `codexWindowsText` 字段（= 该构建无此能力），
+      // 设置页那组开关因此**不渲染**——浏览器 mock 不得假装其它平台继承了默认值。
+      // 写入命令恒成功（真实命令写 KV + 审计 + 广播；写失败会 reject）。
+      case "remote_set_windows_codex_text_preference":
+        return Promise.resolve(undefined);
+
       case "detect_tools":
         return Promise.resolve([
           { id: "claude", name: "Claude Code", available: true, path: "/usr/local/bin/claude" },

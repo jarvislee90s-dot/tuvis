@@ -43,7 +43,73 @@ export type RemoteStatus = {
    * S1：用户是否显式写过自动适配设置（`null` = 从未写过 → 缺省开；旧后端缺键 → undefined）。
    */
   codexAutoAdaptExplicit?: boolean | null;
+  /**
+   * M2：Windows Codex App 纯文本路由的两个**正交**偏好（native 开 / compat 关）。
+   *
+   * **可选字段**：只有 Windows dev 策略范围内的构建才有；旧发行、非 Windows 与旧候选
+   * **无此字段**——前端据此「不展示」，不用浏览器推断其它平台继承了默认值。
+   *
+   * 语义（设计 §1）：
+   * - `preferences.nativeThread.{effective,explicit}`：原线程发送偏好；
+   * - `preferences.ipcTextCompat.{effective,explicit}`：Desktop IPC 文本兼容偏好；
+   * - `settingsUnavailable === true`：设置读取**不可证**（SQL 失败）——此时
+   *   `preferences` 缺席，前端不得用缺省值冒充。
+   *
+   * **不包含任何路由判定**：路由由 GET/POST 按需证据算出，不在 status 里预判。
+   */
+  codexWindowsText?: WindowsCodexTextStatus;
 };
+
+/**
+ * M2：Windows 文本偏好的**设置真值 + 显式标记**（`remote_status.codexWindowsText`）。
+ *
+ * 形状契约 = Rust 端 `remote/mod.rs::apply_windows_codex_text_status`。
+ */
+export interface WindowsCodexTextPreferenceView {
+  /** 生效值（缺键/乱串时取该键缺省：native=true / compat=false）。 */
+  effective: boolean;
+  /** `null` = 从未显式写过（缺键或乱串）；`true`/`false` = 用户显式选择。 */
+  explicit: boolean | null;
+}
+
+/** M2：Windows 文本路由的**运行装配**环境（服务端投影）。
+ *
+ * 只描述「运行装配」，**不描述线程资格**：`inactive` = 专用 dev 环境未启用；
+ * `scoped_native` = 专用 dev 环境已启用；`scoped_without_native` = 专用环境已启用但
+ * 本构建未装配原线程发送能力；`ordinary_native` = 普通 `pnpm tauri:dev`（无专用
+ * profile、按动作绑定 reader 的普通形态）。
+ */
+export type WindowsCodexTextEnvironment =
+  "inactive" | "scoped_native" | "scoped_without_native" | "ordinary_native";
+
+/** M2：Windows 文本路由的**线程资格**呈现（服务端按资格结论下发）。
+ *
+ * `thread_ineligible` = 当前线程不可发送；`native_ready` = 可走原生队列；
+ * `ipc_compat` = 走已验证的 Desktop IPC 文本兼容路由。**未查线程时缺席**。
+ */
+export type WindowsCodexTextPresentation =
+  "thread_ineligible" | "native_ready" | "native_queue_busy_local" | "ipc_compat";
+
+/** M2：Windows 文本偏好的状态投影（可选 DTO）。 */
+export interface WindowsCodexTextStatus {
+  /** 两偏好的生效值与显式标记。**读取不可证时整个字段缺席**（不伪造缺省）。 */
+  preferences?: {
+    nativeThread: WindowsCodexTextPreferenceView;
+    ipcTextCompat: WindowsCodexTextPreferenceView;
+  };
+  /** `true` = 设置读取不可证（SQL/连接失败）——不是「缺键」。 */
+  settingsUnavailable?: boolean;
+  /** 运行装配环境（缺席 = 尚未评估，不猜）。 */
+  environment?: WindowsCodexTextEnvironment;
+  /** 线程资格呈现（缺席 = 未查线程）。 */
+  presentation?: WindowsCodexTextPresentation;
+  /** 精确拒绝原因码（机器码，**不得直接上屏**；由前端显式 code→文案 表翻译）。 */
+  reasonCode?: string | null;
+  /** 诊断**细码**（与 `reasonCode` 主码不同层）：能力细码、证据细码
+   *  （`evidence_revoked` / `evidence_corrupted`）、探针细码
+   *  （`probe_in_flight` / `probe_unavailable`）。缺席 = 无更细原因。 */
+  diagnosticCode?: string | null;
+}
 
 // ============================================================
 // S1：Codex 自动适配（CodexAdaptStatus DTO；形状契约 =
@@ -91,6 +157,12 @@ export interface CodexAdaptProbeStatus {
 }
 
 /** 适配状态 DTO（S5 设置页详情的唯一数据源；R1 诊断快照同源）。 */
+export interface CodexDesktopObservation {
+  endpoint: string;
+  accessibility: string;
+  thread: string;
+}
+
 export interface CodexAdaptStatus {
   autoAdaptEnabled: boolean;
   autoAdaptExplicit: boolean | null;
@@ -102,6 +174,7 @@ export interface CodexAdaptStatus {
   evidenced: CodexEvidencedSet;
   schemaEvidence: CodexSchemaEvidence | null;
   lastFailure: CodexFailureObservation | null;
+  desktopObservation?: CodexDesktopObservation;
   probeStatus: CodexAdaptProbeStatus;
 }
 
@@ -120,6 +193,30 @@ export async function codexAdaptStatus(): Promise<CodexAdaptStatus> {
 export async function toggleCodexAutoAdapt(enabled: boolean): Promise<void> {
   return await invoke("remote_toggle_codex_auto_adapt", { enabled });
 }
+
+/**
+ * M2：Windows Codex App 纯文本路由的偏好写入（命令
+ * `remote_set_windows_codex_text_preference`）。
+ *
+ * `kind` 封闭于两个 wire 名——**不接受任意 KV 键**（后端对未知 kind 直接拒绝）：
+ * - `"native_thread"`：优先发到 Windows Codex App 原线程（缺省开）；
+ * - `"ipc_text_compat"`：允许 Windows Desktop IPC 文本兼容（缺省关）。
+ *
+ * 写侧恒写显式两值；**相同显式值是 no-op**。写失败 reject（后端只在真正落库后才
+ * 返回成功）——调用方如实提示「未能保存设置」，不假装成功。
+ *
+ * **与旧「自动适配」开关正交**：本命令不写 `remote.codex_auto_adapt`，也不由旧开关
+ * 推断本键的值。
+ */
+export async function setWindowsCodexTextPreference(
+  kind: WindowsCodexTextPreferenceKind,
+  enabled: boolean
+): Promise<void> {
+  return await invoke("remote_set_windows_codex_text_preference", { kind, enabled });
+}
+
+/** M2：Windows 文本偏好键的封闭 wire 名（与 Rust 端同名字符串逐字一致）。 */
+export type WindowsCodexTextPreferenceKind = "native_thread" | "ipc_text_compat";
 
 /**
  * 适配状态的机器词摘要（报告入口的 `adaptSummary` 引用；只含机器词，无路径/正文）。

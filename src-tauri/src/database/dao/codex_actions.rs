@@ -73,6 +73,13 @@ pub(crate) fn route_to_str(r: ControlRoute) -> &'static str {
     match r {
         ControlRoute::DesktopIpc => "desktop_ipc",
         ControlRoute::HeadlessCompat => "headless_compat",
+        // 独立取值：AX 动作不得在库里冒充 IPC，否则按 route 判 IPC 的去重、
+        // 屏障与完成证据逻辑会误以为拿到了 App 回执。
+        ControlRoute::DesktopAx => "desktop_ax",
+        // Windows UIA 独立取值：不得在库里冒充 AX（两类身份证据不可互换）。
+        ControlRoute::DesktopUia => "desktop_uia",
+        // Windows 官方 App 原生队列独立取值：与 IPC/UIA/AX 证据面均不可互换。
+        ControlRoute::DesktopNativeQueue => "desktop_native_queue",
         ControlRoute::None => "none",
     }
 }
@@ -81,6 +88,9 @@ fn route_from_str(s: &str) -> Option<ControlRoute> {
     match s {
         "desktop_ipc" => Some(ControlRoute::DesktopIpc),
         "headless_compat" => Some(ControlRoute::HeadlessCompat),
+        "desktop_ax" => Some(ControlRoute::DesktopAx),
+        "desktop_uia" => Some(ControlRoute::DesktopUia),
+        "desktop_native_queue" => Some(ControlRoute::DesktopNativeQueue),
         "none" => Some(ControlRoute::None),
         _ => None,
     }
@@ -314,6 +324,7 @@ pub(crate) fn next_queued_conn(
     let sql = format!(
         "SELECT {COLS} FROM codex_actions WHERE thread_id = ?1 \
  AND (state = 'queued' OR (?2 AND state = 'reserved')) AND kind = 'send' \
+ AND route != 'desktop_native_queue' \
  ORDER BY seq ASC LIMIT 1"
     );
     Ok(conn
@@ -458,6 +469,50 @@ pub(crate) fn mark_stale_reserved_unknown_conn(
 }
 
 pub(crate) fn recover_reserved_conn(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    // 原生队列先行收敛（契约 §2.1/§5.3）：`about_to_spawn` 可能已越过提交点，
+    // 必须落 `unknown`（`nq_interrupted_in_flight`）且**严禁重新 spawn**；同一
+    // 事务把 `codex_native_queue_actions.phase` 与 `codex_actions` 状态成对推进。
+    // 收敛后的行不再是 `reserved`，不会进入下方通用恢复循环。
+    //
+    // 门控：`codex_native_queue` DAO 与原生队列家族同门控（普通 Windows
+    // debug/release、非 Windows 未编入）。未编入时该表不存在，也就没有需要
+    // 先行收敛的原生队列行 —— 直接跳过，通用 reserved 恢复循环照常执行。
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        any(
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
+        )
+    ))]
+    let mut n = crate::database::dao::codex_native_queue::recover_interrupted_native_queue_conn(
+        conn, now_ms,
+    )?;
+    #[cfg(not(all(
+        any(windows, target_os = "macos"),
+        any(
+            feature = "codex-native-queue-core",
+            all(
+                debug_assertions,
+                any(
+                    feature = "native-queue-phase1-candidate",
+                    feature = "native-queue-reader-tests",
+                    feature = "native-queue-e2e",
+                    feature = "windows-codex-dev-scope",
+                    test
+                )
+            )
+        )
+    )))]
+    let mut n = 0usize;
     let reserved: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT action_id FROM codex_actions WHERE state = 'reserved' AND NOT EXISTS (SELECT 1 FROM codex_send_batch_members m WHERE m.member_id=codex_actions.action_id AND m.leader_id<>m.member_id) ORDER BY seq ASC",
@@ -465,7 +520,6 @@ pub(crate) fn recover_reserved_conn(conn: &Connection, now_ms: i64) -> rusqlite:
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let mut n = 0usize;
     for action_id in reserved {
         n += recover_one_conn(conn, &action_id, now_ms)?;
     }
@@ -564,6 +618,44 @@ pub(crate) fn restore_zero_write_conn(
 ///「投递结果未知，请在 Desktop 核对」）。
 fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite::Result<usize> {
     let row = get_row(conn, action_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if row.route == ControlRoute::DesktopUia {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        #[cfg(windows)]
+        if read_uia_w4_purpose_conn(&tx, action_id)?.is_some() {
+            return Ok(0);
+        }
+        let phase = tx
+            .query_row(
+                "SELECT phase FROM codex_uia_action_phase WHERE action_id = ?1",
+                [action_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let reason = match phase.as_deref() {
+            Some("registered") => Some("uia_restart_not_touched"),
+            Some("navigated") => Some("uia_restart_navigation_only"),
+            Some("about_to_fill" | "filled") => Some("uia_restart_editor_may_be_touched"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            finish_conn(
+                &tx,
+                &ActionReceipt {
+                    action_id: action_id.to_string(),
+                    delivery: Delivery::NotSent,
+                    route: row.route,
+                    turn_id: None,
+                    envelope_id: None,
+                    reason_code: Some(reason.into()),
+                },
+                now_ms,
+            )?;
+            clear_write_claim_conn(&tx, action_id)?;
+            tx.commit()?;
+            return Ok(1);
+        }
+    }
     // C03：只有**持久**零写证据 + 可恢复原文才自动恢复待发。证据在册但恢复
     // 事务失败（DB 故障等）→ 保守保持 reserved（冻结载荷与证据都在，下一轮
     // 重试），绝不转 unknown（unknown 屏障会让原载荷永久退出自动接力）。
@@ -602,9 +694,9 @@ fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite
     // 重启恢复不得 out0→1）。
     let sql = format!(
         "UPDATE codex_actions SET state = 'unknown', receipt_json = ?2, updated_at = ?3,
- compat_outstanding = CASE WHEN route = 'desktop_ipc'
- AND kind IN ('send', 'async_question') AND {eligible}
- AND NOT {p}
+ compat_outstanding = CASE WHEN (route = 'desktop_ipc' AND kind IN ('send', 'async_question') AND {eligible}
+ OR route IN ('desktop_ax', 'desktop_uia') AND kind = 'send'
+ OR route = 'desktop_native_queue' AND kind = 'send') AND NOT {p}
  THEN 1 ELSE compat_outstanding END,
  compat_turn_id = CASE WHEN route = 'desktop_ipc'
  AND kind IN ('send', 'async_question') AND {eligible}
@@ -662,6 +754,146 @@ pub(crate) fn reserve_conn(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+/// **登记 + 立即冻结通道**（单事务）。
+///
+/// # 为什么必须是一个事务
+///
+/// `register` 之后若进程在 `reserve` 之前死掉，会留下 `state='queued'` 且
+/// `route='none'` 的行。`queued` 在语义上等于「**零副作用、可安全重来**」——
+/// 但对 AX 通道而言这是假的：调用方是"确定要发"才登记的，留下 queued 行会让
+/// 重启后的清理逻辑把它当没发生，而手机端可能已经收到"处理中"。
+///
+/// 本函数把两步合成一次提交：要么都成（reserved + 通道已冻结），要么都不成
+/// （无行）。语义上等价于「登记即进入写路径」。
+#[allow(clippy::too_many_arguments)] // 参数与 insert_action_conn_signed 一一对应；少传一个就会静默用默认值
+pub(crate) fn insert_reserved_conn_signed(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    kind: &str,
+    request_key: Option<&str>,
+    context_token: Option<&str>,
+    payload_hash: &str,
+    raw_text: Option<&str>,
+    signature_applied: Option<bool>,
+    client_message_id: &str,
+    route: ControlRoute,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ActionRow>> {
+    // IMMEDIATE：用途判定与登记写入必须与 `bind_uia_w4_purpose_conn` 的
+    // IMMEDIATE 事务串行化。DEFERRED 事务的 SELECT 可能读到绑定前快照，
+    // 随后 INSERT 把 W4 动作写成普通 Reserved。
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    #[cfg(windows)]
+    if route == ControlRoute::DesktopUia && read_uia_w4_purpose_conn(&tx, action_id)?.is_some() {
+        // 普通登记路径（无票的 `ActionStore::register_reserved` / UIA Journal
+        // 兜底）遇到 W4 用途动作：一律拒绝登记，不产生任何账本行。
+        return Ok(None);
+    }
+    let result = insert_reserved_in_tx(
+        &tx,
+        action_id,
+        device_id,
+        device_name,
+        thread_id,
+        kind,
+        request_key,
+        context_token,
+        payload_hash,
+        raw_text,
+        signature_applied,
+        client_message_id,
+        route,
+        now_ms,
+    )?;
+    if result.is_some() {
+        tx.commit()?;
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_reserved_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    kind: &str,
+    request_key: Option<&str>,
+    context_token: Option<&str>,
+    payload_hash: &str,
+    raw_text: Option<&str>,
+    signature_applied: Option<bool>,
+    client_message_id: &str,
+    route: ControlRoute,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ActionRow>> {
+    // 已存在 → 不覆盖（调用方按 Duplicate 处理）。
+    if get_row(tx, action_id)?.is_some() {
+        return Ok(None);
+    }
+    if matches!(route, ControlRoute::DesktopAx | ControlRoute::DesktopUia)
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 \
+             AND (state = 'reserved' OR (compat_outstanding = 1 AND barrier_force_released_at IS NULL)))",
+            [thread_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    insert_action_conn_signed(
+        tx,
+        action_id,
+        device_id,
+        device_name,
+        thread_id,
+        kind,
+        request_key,
+        context_token,
+        payload_hash,
+        raw_text,
+        signature_applied,
+        client_message_id,
+        now_ms,
+    )?;
+    let n = tx.execute(
+        "UPDATE codex_actions SET state = 'reserved', route = ?2, queued_text = NULL, \
+ updated_at = ?3, compat_outstanding = CASE WHEN ?2 IN ('desktop_ax', 'desktop_uia') THEN 1 ELSE compat_outstanding END \
+ WHERE action_id = ?1 AND state = 'queued'",
+        params![action_id, route_to_str(route), now_ms],
+    )?;
+    if n == 0 {
+        // 刚插入却 CAS 不到，只可能是并发删/改 —— 回滚，不留半截行。
+        return Ok(None);
+    }
+    let Some(row) = get_row(tx, action_id)? else {
+        return Ok(None);
+    };
+    if route == ControlRoute::DesktopUia {
+        tx.execute(
+            "INSERT INTO codex_uia_action_phase (action_id, phase) VALUES (?1, 'registered')",
+            [action_id],
+        )?;
+    }
+    super::write_audit::record_conn_checked(
+        tx,
+        now_ms,
+        &row.device_id,
+        &row.device_name,
+        "codex",
+        &row.thread_id,
+        "codex_desktop_ipc",
+        audit_action_of(&row.kind),
+        &audit_summary(&row),
+        "reserved",
+    )?;
+    Ok(Some(row))
 }
 
 /// 异步答题的 reserve 胜者同事务冻结路径、效果归属与起始审计；重放不能改写。
@@ -1181,15 +1413,38 @@ pub(crate) fn finish_conn(
     let Some(row) = get_row(conn, &receipt.action_id)? else {
         return Err(rusqlite::Error::InvalidQuery);
     };
-    if row.state != ActionState::Reserved {
+    // 原生队列（契约 §2.1 防御守卫）：受理/未知阶段必须保持
+    // `compat_outstanding=1`，通用 finish 的 NotSent/AX 分支会误清屏障或把
+    // `queued_waiting`/`observed_in_thread` 当普通零投递收尾。本通道只允许专用
+    // CAS 结算函数（`settle_native_queue_conn` / `advance_native_queue_phase_conn`）。
+    if row.state != ActionState::Reserved
+        || row.route == ControlRoute::DesktopUia && row.route != receipt.route
+        || row.route == ControlRoute::DesktopNativeQueue
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let receipt_json = serde_json::to_string(receipt)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let state = state_to_str(delivery_to_state(receipt.delivery));
-    if receipt.delivery == Delivery::NotSent {
+    if row.route == ControlRoute::DesktopUia && receipt.delivery == Delivery::Accepted {
+        let may_settle = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_uia_action_phase WHERE action_id = ?1 AND phase = 'submit_attempted')",
+            [&receipt.action_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !may_settle {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    let updated = if receipt.delivery == Delivery::NotSent
+        || (matches!(
+            row.route,
+            ControlRoute::DesktopAx | ControlRoute::DesktopUia
+        ) && receipt.delivery == Delivery::Accepted)
+    {
         // 明确零投递：无 Turn 产生，fence 与落账同事务清除；C03 冻结副本与零写
         // 证据随终态释放（载荷不再有恢复用途）。
+        // AX / UIA 确认送达使用只读归因，不接 IPC Turn 栅栏。
         conn.execute(
             "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
  compat_outstanding = 0, compat_message_id = NULL, compat_turn_id = NULL, \
@@ -1198,7 +1453,7 @@ pub(crate) fn finish_conn(
  zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved'",
             params![receipt.action_id, state, receipt_json, now_ms],
-        )?;
+        )?
     } else {
         conn.execute(
             "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
@@ -1206,7 +1461,10 @@ pub(crate) fn finish_conn(
  zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved'",
             params![receipt.action_id, state, receipt_json, now_ms],
-        )?;
+        )?
+    };
+    if updated != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(())
 }
@@ -1229,7 +1487,1656 @@ pub(crate) fn finish_queued_refusal_conn(
     Ok(n > 0)
 }
 
-/// Task2（2026-11-11 队列占位与强制插队 TDD）：verified 核销在册谓词——源动作已有
+/// UIA **零出线拒绝**的可核对墓碑：本请求从未登记、也从未触碰桌面。
+///
+/// 用于「单飞争用 / 工作线程异常」这类**没有进入编排**的出口。没有账本行时，
+/// 手机的只读核对只能得到 404——那不是“未发送”的证据，未决锚会永久锁住发送
+/// 入口。这里为原 ID 落一条终态 `rejected` + `NotSent` 回执，并补
+/// `codex_uia_action_phase='registered'`，使 `replay_existing_uia_send` / GET
+/// 稳定判成「未触及」。
+///
+/// 与 `insert_reserved_conn_signed` 的区别：
+/// * **不检查线程屏障**——此时屏障可能属于另一条在飞动作，与本次零出线无关；
+/// * 直接终态，`compat_outstanding=0`，不占 FIFO，不会被调度器当工作取走。
+///
+/// 同 ID 已存在 → `Ok(None)`；调用方必须回放既有行，绝不覆盖。
+// 2026-12-04 复审 P1-C：W4 结案不再经本入口直写墓碑（必须走统一结案事务，
+/// 核对用途/原票/冻结摘要）；函数保留给不含 W4 用途的调用方与测试。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn insert_uia_not_sent_tombstone_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    payload_hash: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ActionRow>> {
+    let tx = conn.unchecked_transaction()?;
+    let result = insert_uia_not_sent_tombstone_in_tx(
+        &tx,
+        action_id,
+        device_id,
+        device_name,
+        thread_id,
+        payload_hash,
+        reason_code,
+        now_ms,
+    )?;
+    if result.is_some() {
+        tx.commit()?;
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_uia_not_sent_tombstone_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    payload_hash: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<ActionRow>> {
+    if get_row(tx, action_id)?.is_some() {
+        return Ok(None);
+    }
+    let client_message_id = crate::services::codex_desktop_ipc::types::new_uuid();
+    insert_action_conn_signed(
+        tx,
+        action_id,
+        device_id,
+        device_name,
+        thread_id,
+        "send",
+        None,
+        None,
+        payload_hash,
+        None,
+        None,
+        &client_message_id,
+        now_ms,
+    )?;
+    let receipt = ActionReceipt {
+        action_id: action_id.to_string(),
+        delivery: Delivery::NotSent,
+        route: ControlRoute::DesktopUia,
+        turn_id: None,
+        envelope_id: None,
+        reason_code: Some(reason_code.to_string()),
+    };
+    tx.execute(
+        "UPDATE codex_actions SET route = 'desktop_uia' WHERE action_id = ?1",
+        [action_id],
+    )?;
+    if !finish_queued_refusal_conn(tx, &receipt, now_ms)? {
+        // 竞态：已被别处推进 → 回滚，调用方回放既有行。
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO codex_uia_action_phase (action_id, phase) VALUES (?1, 'registered')",
+        [action_id],
+    )?;
+    get_row(tx, action_id)
+}
+
+pub(crate) struct UiaTicketIdentity<'a> {
+    pub action_id: &'a str,
+    pub digest: &'a str,
+    pub device_id: &'a str,
+    pub thread_id: &'a str,
+    pub host_id: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiaTicketStatus {
+    Valid,
+    Invalid,
+    Expired,
+}
+
+#[allow(dead_code)]
+pub(crate) fn mint_uia_ticket_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    expires_at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO codex_uia_action_ticket(action_id,digest,device_id,thread_id,host_id,route,expires_at)
+         SELECT ?1,?2,?3,?4,?5,'desktop_uia',?6
+         WHERE NOT EXISTS(SELECT 1 FROM codex_actions WHERE action_id=?1)",
+        params![ticket.action_id,ticket.digest,ticket.device_id,ticket.thread_id,ticket.host_id,expires_at],
+    ).and_then(|n| if n == 1 { Ok(()) } else { Err(rusqlite::Error::QueryReturnedNoRows) })
+}
+
+fn read_uia_ticket_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+) -> rusqlite::Result<Option<(i64, Option<String>)>> {
+    conn.query_row(
+        "SELECT expires_at,disposition FROM codex_uia_action_ticket
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4
+         AND host_id=?5 AND route='desktop_uia'",
+        params![
+            ticket.action_id,
+            ticket.digest,
+            ticket.device_id,
+            ticket.thread_id,
+            ticket.host_id
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn uia_registered_ticket_matches_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+) -> rusqlite::Result<bool> {
+    Ok(read_uia_ticket_conn(conn, ticket)?
+        .is_some_and(|(_, status)| status.as_deref() == Some("registered")))
+}
+
+pub(crate) fn uia_ticket_status_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    now: i64,
+) -> rusqlite::Result<UiaTicketStatus> {
+    Ok(match read_uia_ticket_conn(conn, ticket)? {
+        Some((expires, None)) if now < expires => UiaTicketStatus::Valid,
+        Some((_, Some(state))) if state == "expired" => UiaTicketStatus::Expired,
+        Some((_, None)) => UiaTicketStatus::Expired,
+        _ => UiaTicketStatus::Invalid,
+    })
+}
+
+/// 只有这次事务证明「原票 + 持久过期封印 + 确实无行」才能安全结案。
+/// 与 POST 共用 SQLite IMMEDIATE 写锁，时钟回拨也不能使封印失效。
+// Windows 上 GET/POST 已统一走 `resolve_expired_uia_action_conn`；本入口保留给
+// 非 Windows 兜底分支与 DAO 回归用例。
+#[allow(dead_code)]
+pub(crate) fn close_expired_uia_ticket_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if get_row(&tx, ticket.action_id)?.is_some()
+        || uia_ticket_status_conn(&tx, ticket, now)? != UiaTicketStatus::Expired
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE codex_uia_action_ticket SET disposition='expired' WHERE action_id=?1 AND disposition IS NULL",
+        [ticket.action_id],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+// ============================================================
+// Windows 官方 Codex App 原生队列票据（契约 §2.2，T1）
+//
+// 独立于 `codex_uia_action_ticket`（后者 CHECK (route='desktop_uia') 不动）。
+// 明文 token 绝不落库，只存域分离 SHA-256；`disposition` 新票为 NULL，
+// 过期只允许 NULL → 'expired' 的单调封印。
+// ============================================================
+
+/// 原生队列票据身份（与 UIA 票据同形；摘要由调用方按域分离计算）。
+#[allow(dead_code)]
+pub(crate) struct NativeQueueTicketIdentity<'a> {
+    pub action_id: &'a str,
+    pub digest: &'a str,
+    pub device_id: &'a str,
+    pub thread_id: &'a str,
+    pub host_id: &'a str,
+}
+
+/// 一次票据读回的冻结事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct NativeQueueTicketRow {
+    pub host_generation: String,
+    pub package_version: String,
+    pub cli_version: String,
+    pub expires_at: i64,
+    pub disposition: Option<String>,
+}
+
+/// 签发一行原生队列票据。拒绝覆盖已有 `codex_actions` 行（不抢既有动作身份）。
+#[allow(dead_code)]
+pub(crate) fn mint_native_queue_ticket_conn(
+    conn: &Connection,
+    ticket: &NativeQueueTicketIdentity<'_>,
+    host_generation: &str,
+    package_version: &str,
+    cli_version: &str,
+    expires_at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO codex_native_queue_ticket(action_id,digest,device_id,thread_id,host_id,
+            host_generation,package_version,cli_version,route,expires_at)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,'desktop_native_queue',?9
+         WHERE NOT EXISTS(SELECT 1 FROM codex_actions WHERE action_id=?1)",
+        params![
+            ticket.action_id,
+            ticket.digest,
+            ticket.device_id,
+            ticket.thread_id,
+            ticket.host_id,
+            host_generation,
+            package_version,
+            cli_version,
+            expires_at
+        ],
+    )
+    .and_then(|n| {
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        }
+    })
+}
+
+/// 按「动作 ID + 票据摘要 + 设备 + 线程 + 宿主」精确读回票据事实。
+///
+/// 任一不符即 `None`（零泄露：不区分「不存在」与「归属不符」）。
+#[allow(dead_code)]
+pub(crate) fn read_native_queue_ticket_conn(
+    conn: &Connection,
+    ticket: &NativeQueueTicketIdentity<'_>,
+) -> rusqlite::Result<Option<NativeQueueTicketRow>> {
+    conn.query_row(
+        "SELECT host_generation,package_version,cli_version,expires_at,disposition
+         FROM codex_native_queue_ticket
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4
+         AND host_id=?5 AND route='desktop_native_queue'",
+        params![
+            ticket.action_id,
+            ticket.digest,
+            ticket.device_id,
+            ticket.thread_id,
+            ticket.host_id
+        ],
+        |row| {
+            Ok(NativeQueueTicketRow {
+                host_generation: row.get(0)?,
+                package_version: row.get(1)?,
+                cli_version: row.get(2)?,
+                expires_at: row.get(3)?,
+                disposition: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 过期封印：只允许 `disposition IS NULL` 的行一次性置 `'expired'`（单调，不覆盖）。
+#[allow(dead_code)]
+pub(crate) fn mark_native_queue_ticket_expired_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE codex_native_queue_ticket SET disposition='expired'
+         WHERE action_id=?1 AND disposition IS NULL",
+        [action_id],
+    )
+}
+
+/// 单次 `IMMEDIATE` 事务内完成的票据检查/过期封印结论（契约 §4.2 第 12 行）。
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum NativeQueueTicketInspection {
+    /// 无行，或归属/摘要/路由不符（零泄露：不区分不存在与不属于本请求）；
+    /// 亦覆盖「未封印票但派发写权已撤销」（零写、不封印、不报 `not_sent`）。
+    NotFound,
+    /// 本机批准已撤销或当前设备失效（事务内复核）：零写、零封印、零读回，
+    /// handler 统一映射 `403`（不得凭事务外批准结论封印过期票）。
+    AuthRevoked,
+    /// 已被写前事务登记（`registered`）：绝不改写 `expired`，也绝不返 `not_sent`。
+    AlreadyRegistered,
+    /// 已封印过期（`expired`）：幂等返回 `not_sent`，不再写。
+    AlreadyExpired,
+    /// 本次事务内刚把 `NULL` 置为 `expired` 并提交成功。
+    ExpiredNow,
+    /// 未过期且仍可继续后续完整资格/代际/版本复核。
+    Active(NativeQueueTicketRow),
+}
+
+/// **原子**票据检查与过期封印（T1c-2 复审 P1-6）。
+///
+/// 读与条件写合并在**单次 `IMMEDIATE` 事务**内：
+/// * 无行/归属不符 → `NotFound`（零写）；
+/// * `registered` → `AlreadyRegistered`（零写，绝不覆盖）；
+/// * `expired` → `AlreadyExpired`（零写，幂等）；
+/// * `NULL && now >= expires_at` → 同事务 `UPDATE ... WHERE disposition IS NULL`，
+///   影响行数必须恰为 1，提交成功才返回 `ExpiredNow`；任一错误或行数不符都回滚
+///   并向上报错（handler 映射为 `503 nq_ticket_store_unavailable`）。
+// P1-4 确定性测试停点（B0 空壳；B3 保留/微调位置）：handler 预检通过后、DAO
+// `IMMEDIATE` 事务开始之前触发——供测试在此窗口撤销本机批准或推进时钟，证明
+// 封印判据只消费事务内复核结果、不复用事务外结论。单次 `take()` 后执行，不残留。
+#[cfg(all(test, windows))]
+static TEST_BEFORE_TICKET_INSPECT_TX_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, windows))]
+pub(crate) fn install_test_before_ticket_inspect_tx_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+    *TEST_BEFORE_TICKET_INSPECT_TX_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = hook;
+}
+
+#[cfg(all(test, windows))]
+fn run_test_before_ticket_inspect_tx_hook() {
+    let hook = TEST_BEFORE_TICKET_INSPECT_TX_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+/// 原生队列票据原子到期封印（仅当 `now >= expires_at` 且恰更新 1 行时返回 `Ok(true)`）。
+///
+/// 失权（撤回批准/设备失效）不得调用本函数；更新行数不为 1 时返回 `Err`，绝不降级为 `not_sent`。
+#[allow(dead_code)]
+pub(crate) fn seal_native_queue_ticket_if_expired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    action_id: &str,
+    now: i64,
+    expires_at: i64,
+) -> rusqlite::Result<bool> {
+    if now < expires_at {
+        return Ok(false);
+    }
+    let updated = tx.execute(
+        "UPDATE codex_native_queue_ticket SET disposition='expired'
+         WHERE action_id=?1 AND disposition IS NULL",
+        [action_id],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(true)
+}
+
+/// 到期封印的统一事务内守卫结论（GET/POST 预检、冻结入口与慢读之后共用）。
+///
+/// 判据顺序（**全部在同一 `IMMEDIATE` 事务内**）：本机批准 → 事务内实时时钟 →
+/// 当前设备有效性 → 适用动作写权 → 到期封印。任一失权都返回拒绝（零写），
+/// 调用方必须整事务回滚。
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum NativeQueueTicketSeal {
+    /// 本机批准已撤销或批准设备与请求设备不符：零写回滚。
+    ApprovalRevoked,
+    /// 派发写权已撤销（`codex_write_revoke.revoked_at` 非空）：零写回滚。
+    WriteRevoked,
+    /// 当前设备已失效（吊销/超期）：零写回滚。
+    DeviceInvalid,
+    /// 未被拒绝但尚未到期：零写，可继续后续只读复核。
+    NotExpired,
+    /// 仍获准且确实到期：恰更新一行 `NULL → 'expired'`。
+    Sealed,
+}
+
+/// 到期封印的**统一事务内守卫**：先核批准/时钟/设备/写权，再按同一事务内
+/// 实时时钟封印。
+///
+/// 判据顺序与结论：
+/// * 本机批准已撤销（`approved` 闭包在事务内复核）→
+///   [`NativeQueueTicketSeal::ApprovalRevoked`]（零写）；
+/// * 事务内现采 `now_source`，当前设备失效 → [`NativeQueueTicketSeal::DeviceInvalid`]（零写）；
+/// * 写权已撤销 → [`NativeQueueTicketSeal::WriteRevoked`]（零写）；
+/// * 未到期 → [`NativeQueueTicketSeal::NotExpired`]（零写，保留读回）；
+/// * 仍获准且确实到期 → 由 [`seal_native_queue_ticket_if_expired_in_tx`] 严格
+///   更新一行并返回 [`NativeQueueTicketSeal::Sealed`]；0 行/存储错误上抛 `Err`，
+///   绝不降级为 `not_sent`。
+///
+/// 批准闭包与时钟一律在事务内消费：绝不复用 handler 事务外的批准结论或旧采样
+/// 时间（P1-4：消除「预检通过 → 事务开始」之间的撤权/时钟越界竞态）。
+#[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    action_id: &str,
+    device_id: &str,
+    expires_at: i64,
+    approved: &dyn Fn(&Connection) -> bool,
+    now_source: &dyn Fn() -> i64,
+) -> rusqlite::Result<NativeQueueTicketSeal> {
+    use NativeQueueTicketSeal::*;
+    if !approved(tx) {
+        return Ok(ApprovalRevoked);
+    }
+    let now = now_source();
+    if !crate::remote::pairing::device_valid(tx, device_id, now) {
+        return Ok(DeviceInvalid);
+    }
+    if has_write_revoke_conn(tx, action_id)? {
+        return Ok(WriteRevoked);
+    }
+    if seal_native_queue_ticket_if_expired_in_tx(tx, action_id, now, expires_at)? {
+        Ok(Sealed)
+    } else {
+        Ok(NotExpired)
+    }
+}
+
+/// **原子**票据检查与过期封印（T1c-2 复审 P1-6；Task 4 / P1-4 统一守卫）。
+///
+/// 读、认证复核与条件写合并在**单次 `IMMEDIATE` 事务**内（P1-4：批准闭包与
+/// 时钟一律在事务内消费，绝不复用 handler 事务外结论）：
+/// * 事务内先采当下时钟并复核本机批准 + 当前设备 → 任一不成立 `AuthRevoked`
+///   （零写回滚；绝不封印 `NULL` 票，也绝不把旧票投影为 `not_sent`）；
+/// * 无行/归属不符 → `NotFound`（零写）；
+/// * `registered` → `AlreadyRegistered`（零写，绝不覆盖）；
+/// * `expired` → `AlreadyExpired`（零写，幂等；**不查写权**——仅撤动作写权、
+///   设备仍认证/批准时按归属正常只读读回）；
+/// * `NULL` → 统一守卫
+///   [`seal_native_queue_ticket_if_write_right_intact_expired_in_tx`]：写权已撤
+///   → `NotFound`（零写、零 `not_sent`）；未到期 → `Active`；仍获准且确实到期
+///   → 同事务恰更新一行并提交，返回 `ExpiredNow`。任一错误或行数不符都回滚并
+///   向上报错（handler 映射为 `503 nq_ticket_store_unavailable`），绝不伪报
+///   未发送。
+#[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn inspect_or_expire_native_queue_ticket_conn(
+    conn: &Connection,
+    ticket: &NativeQueueTicketIdentity<'_>,
+    approved: &dyn Fn(&Connection) -> bool,
+    now_source: &dyn Fn() -> i64,
+) -> rusqlite::Result<NativeQueueTicketInspection> {
+    // P1-4 测试停点：在开启 `IMMEDIATE` 事务之前触发（handler 预检通过后、
+    // 事务开始前）；契约要求事务内复核批准与时钟，故停点必须留在事务前。
+    #[cfg(all(test, windows))]
+    run_test_before_ticket_inspect_tx_hook();
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // 事务内先采实时时钟并复核认证：任何失权都零写回滚，不读票、不封印。
+    let now = now_source();
+    if !approved(&tx) || !crate::remote::pairing::device_valid(&tx, ticket.device_id, now) {
+        return Ok(NativeQueueTicketInspection::AuthRevoked);
+    }
+    let Some(row) = read_native_queue_ticket_conn(&tx, ticket)? else {
+        return Ok(NativeQueueTicketInspection::NotFound);
+    };
+    match row.disposition.as_deref() {
+        Some("registered") => Ok(NativeQueueTicketInspection::AlreadyRegistered),
+        // 已封印票按归属读回：认证/批准已在上方证明，此处不查写权（零写）。
+        Some("expired") => Ok(NativeQueueTicketInspection::AlreadyExpired),
+        Some(_) => Ok(NativeQueueTicketInspection::NotFound),
+        None => match seal_native_queue_ticket_if_write_right_intact_expired_in_tx(
+            &tx,
+            ticket.action_id,
+            ticket.device_id,
+            row.expires_at,
+            approved,
+            now_source,
+        )? {
+            NativeQueueTicketSeal::Sealed => {
+                tx.commit()?;
+                Ok(NativeQueueTicketInspection::ExpiredNow)
+            }
+            NativeQueueTicketSeal::NotExpired => Ok(NativeQueueTicketInspection::Active(row)),
+            // 失权（本机批准撤销/设备失效）：零写回滚，handler 统一 403。
+            NativeQueueTicketSeal::ApprovalRevoked | NativeQueueTicketSeal::DeviceInvalid => {
+                Ok(NativeQueueTicketInspection::AuthRevoked)
+            }
+            // 仅写权撤销：零写拒绝，绝不把 NULL 封印为 expired，
+            // 也不投影过期/not_sent（同形 404，零泄露）。
+            NativeQueueTicketSeal::WriteRevoked => Ok(NativeQueueTicketInspection::NotFound),
+        },
+    }
+}
+
+/// 同线程是否存在未决跨通道屏障。
+///
+/// GET 签票与 POST 复核共用；屏障在场一律零写拒绝（契约 §4.2 第 10 行）。
+///
+/// 判据（任一成立即屏障在场）：
+/// * `compat_outstanding=1` 且未被强制释放；
+/// * `state IN ('queued','reserved')`——排队/占用中的动作同样可能尚未结算，
+///   不能因为兼容位为 0 就放行新消息（T1c-2 复审 P1-1）。
+#[allow(dead_code)]
+pub(crate) fn native_queue_dispatch_barrier_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions
+         WHERE thread_id=?1
+           AND (
+               (compat_outstanding=1 AND barrier_force_released_at IS NULL)
+               OR state = 'reserved'
+               OR (state = 'queued' AND route != 'desktop_native_queue')
+           ))",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn native_queue_dispatch_barrier_except_action_conn(
+    conn: &Connection,
+    thread_id: &str,
+    action_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions
+         WHERE thread_id=?1
+           AND action_id != ?2
+           AND (
+               (compat_outstanding=1 AND barrier_force_released_at IS NULL)
+               OR state = 'reserved'
+               OR (state = 'queued' AND route != 'desktop_native_queue')
+           ))",
+        params![thread_id, action_id],
+        |row| row.get(0),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_active_in_flight_nq_turn_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM codex_actions a
+            JOIN codex_native_queue_actions q ON q.action_id = a.action_id
+            WHERE a.thread_id = ?1
+              AND a.route = 'desktop_native_queue'
+              AND a.compat_outstanding = 1
+              AND a.barrier_force_released_at IS NULL
+              AND q.phase IN ('queued_waiting', 'observed_in_thread')
+        )",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+/// 入本地队专用屏障：仅在存在真正结果未知/异常或非 NQ 的未决动作时阻塞入本地队；
+/// 正常在跑的 `desktop_native_queue` 回合（`queued_waiting` / `observed_in_thread`）
+/// 允许继续把下一条消息排入 Tuvis 本地队列（不绕过派发屏障，只允许入本地队）。
+pub(crate) fn native_queue_local_enqueue_blocked_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM codex_actions a
+            WHERE a.thread_id = ?1
+              AND (
+                  (
+                      a.compat_outstanding = 1
+                      AND a.barrier_force_released_at IS NULL
+                      AND NOT (
+                          a.route = 'desktop_native_queue'
+                          AND EXISTS (
+                              SELECT 1 FROM codex_native_queue_actions q
+                              WHERE q.action_id = a.action_id
+                                AND q.phase IN ('queued_waiting', 'observed_in_thread')
+                          )
+                      )
+                  )
+                  OR (
+                      a.state = 'reserved'
+                      AND NOT (
+                          a.route = 'desktop_native_queue'
+                          AND EXISTS (
+                              SELECT 1 FROM codex_native_queue_actions q
+                              WHERE q.action_id = a.action_id
+                                AND q.phase IN ('queued_waiting', 'observed_in_thread')
+                          )
+                      )
+                  )
+                  OR (a.state = 'queued' AND a.route != 'desktop_native_queue')
+              )
+        )",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+/// 仅释放因 `nq_turn_aborted`（明确已送达后被用户/宿主中止）遗留的原生队列硬屏障。
+/// 绝不触碰 `nq_rollout_malformed`、`nq_host_generation_changed`、`nq_ambiguous_user_messages`
+/// 等真正未知异常的屏障。
+pub(crate) fn release_aborted_nq_barriers_conn(
+    conn: &Connection,
+    thread_id: &str,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE codex_actions
+         SET compat_outstanding = 0,
+             barrier_force_released_at = ?2,
+             updated_at = ?2
+         WHERE thread_id = ?1
+           AND route = 'desktop_native_queue'
+           AND state = 'unknown'
+           AND compat_outstanding = 1
+           AND barrier_force_released_at IS NULL
+           AND EXISTS (
+               SELECT 1 FROM codex_native_queue_actions q
+               WHERE q.action_id = codex_actions.action_id
+                 AND q.reason_code = 'nq_turn_aborted'
+           )",
+        params![thread_id, now],
+    )
+}
+
+/// 仅清除因打断流程写入的 `interrupt_pending` 自动临时暂停行，绝不清除用户手动暂停。
+pub(crate) fn clear_interrupt_pending_pause_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM codex_queue_pause
+         WHERE thread_id = ?1 AND pause_reason = 'interrupt_pending'",
+        [thread_id],
+    )
+}
+
+#[allow(dead_code, clippy::large_enum_variant)]
+pub(crate) enum LocalQueueEnqueueOutcome {
+    Enqueued { row: ActionRow, position: usize },
+    BarrierPresent,
+    DeviceRefused,
+    TicketInvalid,
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn enqueue_native_queue_local_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    device_name: &str,
+    thread_id: &str,
+    host_id: &str,
+    ticket_digest: &str,
+    payload_hash: &str,
+    raw_text: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LocalQueueEnqueueOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !crate::remote::pairing::device_valid(&tx, device_id, now_ms) {
+        return Ok(LocalQueueEnqueueOutcome::DeviceRefused);
+    }
+    if native_queue_local_enqueue_blocked_conn(&tx, thread_id)? {
+        return Ok(LocalQueueEnqueueOutcome::BarrierPresent);
+    }
+    let updated_ticket = tx.execute(
+        "UPDATE codex_native_queue_ticket SET disposition='registered' \
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+           AND host_id=?5 AND route='desktop_native_queue' AND disposition IS NULL",
+        params![action_id, ticket_digest, device_id, thread_id, host_id],
+    )?;
+    if updated_ticket != 1 {
+        return Ok(LocalQueueEnqueueOutcome::TicketInvalid);
+    }
+    let client_message_id = crate::services::codex_desktop_ipc::types::new_uuid();
+    tx.execute(
+        "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, \
+         request_key, context_token, payload_hash, client_message_id, state, route, \
+         queued_text, signature_applied, created_at, updated_at, compat_outstanding) \
+         VALUES (?1, ?2, ?3, ?4, 'send', NULL, NULL, ?5, ?6, 'queued', \
+         'desktop_native_queue', ?7, NULL, ?8, ?8, 0)",
+        params![
+            action_id,
+            device_id,
+            device_name,
+            thread_id,
+            payload_hash,
+            client_message_id,
+            raw_text,
+            now_ms,
+        ],
+    )?;
+    let Some(row) = get_row(&tx, action_id)? else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    let pos: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM codex_actions \
+         WHERE thread_id = ?1 AND state = 'queued' AND kind = 'send' AND seq <= ?2",
+        params![thread_id, row.seq],
+        |r| r.get(0),
+    )?;
+    super::write_audit::record_conn_checked(
+        &tx,
+        now_ms,
+        device_id,
+        device_name,
+        "codex",
+        thread_id,
+        "desktop_native_queue",
+        "codex_local_enqueue",
+        &audit_summary(&row),
+        "queued",
+    )?;
+    tx.commit()?;
+    Ok(LocalQueueEnqueueOutcome::Enqueued {
+        row,
+        position: usize::try_from(pos).unwrap_or(1),
+    })
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum LocalQueueEditOutcome {
+    Updated(#[allow(dead_code)] ActionRow),
+    AlreadyClaimed,
+    NotFound,
+}
+
+pub(crate) fn edit_native_queue_local_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    new_text: &str,
+    new_payload_hash: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LocalQueueEditOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some(existing) = get_row(&tx, action_id)? else {
+        return Ok(LocalQueueEditOutcome::NotFound);
+    };
+    if existing.device_id != device_id
+        || existing.thread_id != thread_id
+        || existing.route != ControlRoute::DesktopNativeQueue
+        || existing.kind != "send"
+    {
+        return Ok(LocalQueueEditOutcome::NotFound);
+    }
+    if existing.state != ActionState::Queued {
+        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+    }
+    let updated = tx.execute(
+        "UPDATE codex_actions SET queued_text = ?1, payload_hash = ?2, updated_at = ?3 \
+         WHERE action_id = ?4 AND device_id = ?5 AND thread_id = ?6 \
+           AND route = 'desktop_native_queue' AND state = 'queued'",
+        params![
+            new_text,
+            new_payload_hash,
+            now_ms,
+            action_id,
+            device_id,
+            thread_id
+        ],
+    )?;
+    if updated != 1 {
+        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+    }
+    let Some(row) = get_row(&tx, action_id)? else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    super::write_audit::record_conn_checked(
+        &tx,
+        now_ms,
+        &row.device_id,
+        &row.device_name,
+        "codex",
+        &row.thread_id,
+        "desktop_native_queue",
+        "codex_local_edit",
+        &audit_summary(&row),
+        "queued",
+    )?;
+    tx.commit()?;
+    Ok(LocalQueueEditOutcome::Updated(row))
+}
+
+#[allow(dead_code)]
+pub(crate) fn threads_with_native_queue_local_work_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT thread_id FROM codex_actions \
+         WHERE route = 'desktop_native_queue' AND state = 'queued' AND kind = 'send' \
+         ORDER BY thread_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn next_native_queue_local_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<ActionRow>> {
+    let sql = format!(
+        "SELECT {COLS} FROM codex_actions \
+         WHERE thread_id = ?1 AND route = 'desktop_native_queue' \
+           AND state = 'queued' AND kind = 'send' \
+         ORDER BY seq ASC LIMIT 1"
+    );
+    conn.query_row(&sql, [thread_id], row_action).optional()
+}
+
+pub(crate) fn native_queue_thread_barrier_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions
+         WHERE thread_id=?1
+           AND (
+               (compat_outstanding=1 AND barrier_force_released_at IS NULL)
+               OR state IN ('queued', 'reserved')
+           ))",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum UiaTicketRegistration {
+    Reserved,
+    NotSent,
+    Existing,
+    Occupied,
+    /// 该 action 已有 W4 持久用途行，但本次请求没有走 W4 验拒发分支：
+    /// 拒绝普通登记，绝不能把 W4 动作写成普通 `Reserved`。
+    W4Purpose,
+    Ticket(UiaTicketStatus),
+}
+
+/// `w4_verify_refusal` 必须由 **W4 验拒发分支**显式传入 `true`；普通 W1/W2
+/// 发送（含零写拒绝）一律传 `false`。用途判定与动作登记在同一 IMMEDIATE
+/// 事务内完成，避免「查时无用途 → 写时用途已冻结」的竞态。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn register_ticketed_uia_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    device_name: &str,
+    payload_hash: &str,
+    zero_write_reason: Option<&str>,
+    w4_verify_refusal: bool,
+    now: i64,
+) -> rusqlite::Result<UiaTicketRegistration> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // 用途检查必须先于已有行回放；普通拒绝也不能绕过 W4 的身份校验。
+    if !w4_verify_refusal && read_uia_w4_purpose_conn(&tx, ticket.action_id)?.is_some() {
+        return Ok(UiaTicketRegistration::W4Purpose);
+    }
+    if get_row(&tx, ticket.action_id)?.is_some() {
+        return Ok(UiaTicketRegistration::Existing);
+    }
+    let status = uia_ticket_status_conn(&tx, ticket, now)?;
+    if status != UiaTicketStatus::Valid {
+        if status == UiaTicketStatus::Expired {
+            tx.execute(
+                "UPDATE codex_uia_action_ticket SET disposition='expired' WHERE action_id=?1 AND disposition IS NULL",
+                [ticket.action_id],
+            )?;
+            tx.commit()?;
+        }
+        return Ok(UiaTicketRegistration::Ticket(status));
+    }
+    if !crate::remote::pairing::device_valid(&tx, ticket.device_id, now) {
+        return Ok(UiaTicketRegistration::Ticket(UiaTicketStatus::Invalid));
+    }
+    let result = if let Some(reason) = zero_write_reason {
+        if insert_uia_not_sent_tombstone_in_tx(
+            &tx,
+            ticket.action_id,
+            ticket.device_id,
+            device_name,
+            ticket.thread_id,
+            payload_hash,
+            reason,
+            now,
+        )?
+        .is_none()
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        UiaTicketRegistration::NotSent
+    } else {
+        let message_id = crate::services::codex_desktop_ipc::types::new_uuid();
+        if insert_reserved_in_tx(
+            &tx,
+            ticket.action_id,
+            ticket.device_id,
+            device_name,
+            ticket.thread_id,
+            "send",
+            None,
+            None,
+            payload_hash,
+            None,
+            None,
+            &message_id,
+            ControlRoute::DesktopUia,
+            now,
+        )?
+        .is_none()
+        {
+            return Ok(UiaTicketRegistration::Occupied);
+        }
+        UiaTicketRegistration::Reserved
+    };
+    let updated = tx.execute(
+        "UPDATE codex_uia_action_ticket SET disposition='registered' WHERE action_id=?1 AND disposition IS NULL",
+        [ticket.action_id],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.commit()?;
+    Ok(result)
+}
+
+/// W4 本机验拒发用途冻结行（`codex_uia_w4_purpose`）。
+///
+/// 该行在 prepare 真正写桌面稿之前落库；它比进程内 `Round`/`PreparedDraft` 活得
+/// 更久，是跨重启的**用途权威源**：同一 action 的后续 POST 只能被持久结案为
+/// NotSent，绝不进入普通 UIA 发送链。
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UiaW4PurposeRow {
+    pub action_id: String,
+    pub device_id: String,
+    pub thread_id: String,
+    pub host_id: String,
+    pub payload_digest: String,
+    /// 冻结时原票的摘要。`None` = 本列上线前的旧行（未绑定原票），旧行不得凭
+    /// 旧票结案；新行一律由 [`bind_uia_w4_purpose_conn`] 在同一事务内写入。
+    pub ticket_digest: Option<String>,
+    /// T6 P1-1：手机 bind 写入的原草稿元组。`None` = 旧行（新列上线前写入），
+    /// 不反推、不可再认领/走普通路由/授权 prepare/clear。
+    pub draft_generation: Option<String>,
+    pub draft_revision: Option<i64>,
+    pub purpose_revision: Option<i64>,
+    pub expires_at: i64,
+}
+
+/// 行是否具备 T6 P1-1 完整绑定元组。旧行（任一新列为 NULL）一律不满足。
+#[cfg(windows)]
+pub(crate) fn uia_w4_purpose_has_binding(row: &UiaW4PurposeRow) -> bool {
+    row.purpose_revision.is_some()
+        && row
+            .draft_generation
+            .as_deref()
+            .is_some_and(|generation| !generation.is_empty())
+        && row.draft_revision.is_some()
+}
+
+#[cfg(windows)]
+fn read_uia_w4_purpose_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<UiaW4PurposeRow>> {
+    conn.query_row(
+        "SELECT action_id, device_id, thread_id, host_id, payload_digest, ticket_digest, \
+                draft_generation, draft_revision, purpose_revision, expires_at \
+         FROM codex_uia_w4_purpose WHERE action_id=?1 AND purpose='w4_verify_refusal'",
+        [action_id],
+        |row| {
+            Ok(UiaW4PurposeRow {
+                action_id: row.get(0)?,
+                device_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                host_id: row.get(3)?,
+                payload_digest: row.get(4)?,
+                ticket_digest: row.get(5)?,
+                draft_generation: row.get(6)?,
+                draft_revision: row.get(7)?,
+                purpose_revision: row.get(8)?,
+                expires_at: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 只读查询用途行（POST 入口先查它决定是否允许普通发送链；不写任何东西）。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn uia_w4_purpose_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<UiaW4PurposeRow>> {
+    read_uia_w4_purpose_conn(conn, action_id)
+}
+
+/// T6 P1-1：手机 `bind` 的用途行 CAS 插入结果。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum UiaW4BindOutcome {
+    /// 首次登记成功；携带服务端用途修订（首次恒为 1）。
+    Bound(i64),
+    /// 完整元组一致：幂等回同一修订，不续期、不覆写。
+    Idempotent(i64),
+    /// 同 actionId 已有不同用途元组/普通登记抢先。
+    Conflict,
+    /// 原票缺失/错票/已登记/已过期/已封印。
+    TicketInvalid,
+}
+
+/// T6 P1-1：`bind` 的 CAS 插入（同一 SQLite IMMEDIATE 事务）。
+///
+/// 判定顺序：
+/// 1. 已有用途行：完整元组（设备/宿主/线程/冻结原票摘要/草稿代际/代内修订/正文
+///    摘要/截止）逐项一致且已是新绑定 → `Idempotent(修订)`（不续期）；否则
+///    `Conflict`（含旧行 NULL 不得再认领）；
+/// 2. 无用途行：事务内按 actionId 核对原票摘要/设备/线程/宿主/路由、仍开放
+///    （`disposition IS NULL`）且未过期；
+/// 3. 动作尚未登记（普通登记抢先 → `Conflict`）；
+/// 4. 插入用途行，`purpose_revision=1`、`expires_at=min(请求截止, 原票截止)`。
+///
+/// 调用方必须只把 `Bound`/`Idempotent` 当作可继续；其余分支零写。
+#[cfg(windows)]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn bind_uia_w4_purpose_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    host_id: &str,
+    ticket_digest: &str,
+    draft_generation: &str,
+    draft_revision: i64,
+    payload_digest: &str,
+    expires_at: i64,
+    now: i64,
+) -> rusqlite::Result<UiaW4BindOutcome> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(row) = read_uia_w4_purpose_conn(&tx, action_id)? {
+        // 幂等比较用**有效截止**（与首次插入时的 `min(请求, 原票)` 同口径），
+        // 手机重试携带原票墙钟（可能略大于票表值）仍应回同一修订。
+        let ticket_expires_at: Option<i64> = tx
+            .query_row(
+                "SELECT expires_at FROM codex_uia_action_ticket \
+                 WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+                 AND host_id=?5 AND route='desktop_uia'",
+                params![action_id, ticket_digest, device_id, thread_id, host_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        let requested_expires_at = ticket_expires_at
+            .map(|ticket_expires| expires_at.min(ticket_expires))
+            .unwrap_or(expires_at);
+        let same = uia_w4_purpose_has_binding(&row)
+            && row.device_id == device_id
+            && row.thread_id == thread_id
+            && row.host_id == host_id
+            && row.ticket_digest.as_deref() == Some(ticket_digest)
+            && row.draft_generation.as_deref() == Some(draft_generation)
+            && row.draft_revision == Some(draft_revision)
+            && row.payload_digest == payload_digest
+            && row.expires_at == requested_expires_at;
+        return Ok(match (same, row.purpose_revision) {
+            (true, Some(revision)) => UiaW4BindOutcome::Idempotent(revision),
+            _ => UiaW4BindOutcome::Conflict,
+        });
+    }
+    // 原票必须仍开放且属于本次 action/设备/线程/宿主；摘要由服务端域分离计算，
+    // 调用方只传摘要，明文 token 绝不落库。
+    let ticket: Option<i64> = tx
+        .query_row(
+            "SELECT expires_at FROM codex_uia_action_ticket \
+             WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+             AND host_id=?5 AND route='desktop_uia' AND disposition IS NULL",
+            params![action_id, ticket_digest, device_id, thread_id, host_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(ticket_expires_at) = ticket else {
+        tx.commit()?;
+        return Ok(UiaW4BindOutcome::TicketInvalid);
+    };
+    let effective_expires_at = expires_at.min(ticket_expires_at);
+    if ticket_expires_at <= now || effective_expires_at <= now {
+        tx.commit()?;
+        return Ok(UiaW4BindOutcome::TicketInvalid);
+    }
+    if get_row(&tx, action_id)?.is_some() {
+        tx.commit()?;
+        return Ok(UiaW4BindOutcome::Conflict);
+    }
+    tx.execute(
+        "INSERT INTO codex_uia_w4_purpose \
+           (action_id,device_id,thread_id,host_id,payload_digest,ticket_digest, \
+            draft_generation,draft_revision,purpose_revision,expires_at,purpose,created_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1,?9,'w4_verify_refusal',?10)",
+        params![
+            action_id,
+            device_id,
+            thread_id,
+            host_id,
+            payload_digest,
+            ticket_digest,
+            draft_generation,
+            draft_revision,
+            effective_expires_at,
+            now
+        ],
+    )?;
+    tx.commit()?;
+    Ok(UiaW4BindOutcome::Bound(1))
+}
+
+/// 带 W4 持久用途的动作的**统一结案判定**（同一 SQLite IMMEDIATE 事务）。
+///
+/// 判定顺序（任何一步不符都零写返回，绝不先写“从未登记”）：
+/// 1. 无用途行 → [`NotPurpose`](UiaW4Resolution::NotPurpose)；
+/// 2. 用途行设备/线程/宿主与本次票据不符 → `Invalid`；
+/// 3. 用途行冻结的原票摘要缺失（旧行）或与本次票据不一致 → `Invalid`
+///    （错票/旧行永远不能结案）；
+/// 4. 调用方给了正文摘要（POST）时必须与冻结摘要相等 → 否则 `Invalid`；
+/// 5. 必须存在同 action/digest/设备/线程/宿主/路由的原票行 → 缺票 `Invalid`；
+/// 6. 未到 `min(原票截止, 用途冻结截止)` → `Active`（零写；verify 入口可按
+///    只验拒语义绕过该等待，见 [`settle_uia_w4_purpose_refusal_conn`]）；
+/// 7. 已到截止：已有动作行时只允许同身份 `reserved` CAS 为 NotSent；同身份终态
+///    返回 `Existing`（零写回放）；其他身份/状态 `Invalid`（零写不覆盖）；
+///    无动作行时**仅新绑定行**（[`uia_w4_purpose_has_binding`]）按冻结的正文
+///    摘要写 NotSent 墓碑并置原票 `registered`；旧行零写 `Invalid`，不升级。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiaW4Resolution {
+    /// 没有 W4 用途行：普通 UIA 链路完全不变。
+    NotPurpose,
+    /// 用途行命中且未到截止：零写，调用方可继续 W4 验拒发分支。
+    Active,
+    /// 同身份动作行已是终态：零写，回放既有事实。
+    Existing,
+    /// 本事务已持久结案并提交（墓碑或 reserved→NotSent）。
+    Settled,
+    /// 错票/缺票/正文或身份不符/动作行状态不可收束：零写拒绝。
+    Invalid,
+}
+
+#[cfg(windows)]
+impl UiaW4Resolution {
+    /// 事务是否已确认结案（本次写入或既有终态），调用方才能回放既有行。
+    pub(crate) fn settled(self) -> bool {
+        matches!(self, Self::Existing | Self::Settled)
+    }
+}
+
+#[cfg(windows)]
+fn mark_uia_ticket_registered(
+    tx: &rusqlite::Transaction<'_>,
+    ticket: &UiaTicketIdentity<'_>,
+) -> rusqlite::Result<()> {
+    let updated = tx.execute(
+        "UPDATE codex_uia_action_ticket SET disposition='registered' \
+         WHERE action_id=?1 AND digest=?2 AND device_id=?3 AND thread_id=?4 \
+         AND host_id=?5 AND route='desktop_uia'",
+        params![
+            ticket.action_id,
+            ticket.digest,
+            ticket.device_id,
+            ticket.thread_id,
+            ticket.host_id
+        ],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_uia_w4_terminal_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ticket: &UiaTicketIdentity<'_>,
+    payload_digest: Option<&str>,
+    device_name: &str,
+    reason_code: &str,
+    now: i64,
+    // T6 P1-1 `verify_refusal`：只验拒入口不需要等待“用途截止”，可在仍 Active
+    // 时就地持久本轮拒绝；过期/GET 等既有入口保持 false（未到截止零写 Active）。
+    settle_when_active: bool,
+    // T6 P1-1：verify_refusal 只验拒、**不消费原票**——结案时不把 disposition
+    // 置 registered；过期/普通 W4 结案保持既有“消费原票”语义。
+    consume_ticket: bool,
+) -> rusqlite::Result<UiaW4Resolution> {
+    let Some(purpose) = read_uia_w4_purpose_conn(tx, ticket.action_id)? else {
+        return Ok(UiaW4Resolution::NotPurpose);
+    };
+    if purpose.device_id != ticket.device_id
+        || purpose.thread_id != ticket.thread_id
+        || purpose.host_id != ticket.host_id
+    {
+        return Ok(UiaW4Resolution::Invalid);
+    }
+    // 冻结时绑定原票摘要：旧行（NULL）不可结案；同 action/设备/线程下重新
+    // 签发的另一张票也不能结案本用途行。
+    let Some(frozen_ticket) = purpose.ticket_digest.as_deref() else {
+        return Ok(UiaW4Resolution::Invalid);
+    };
+    if frozen_ticket.is_empty() || frozen_ticket != ticket.digest {
+        return Ok(UiaW4Resolution::Invalid);
+    }
+    // POST 必须提交与冻结一致的正文摘要；GET 没有正文，只核对票/身份。
+    if let Some(digest) = payload_digest {
+        if digest != purpose.payload_digest {
+            return Ok(UiaW4Resolution::Invalid);
+        }
+    }
+    // 同 action/digest/设备/线程/宿主/路由的原票必须存在；缺票不得结案。
+    let Some((ticket_expires_at, _)) = read_uia_ticket_conn(tx, ticket)? else {
+        return Ok(UiaW4Resolution::Invalid);
+    };
+    if !settle_when_active && now < ticket_expires_at.min(purpose.expires_at) {
+        return Ok(UiaW4Resolution::Active);
+    }
+    let bound = uia_w4_purpose_has_binding(&purpose);
+    match get_row(tx, ticket.action_id)? {
+        Some(row) => {
+            let same_identity = row.device_id == ticket.device_id
+                && row.thread_id == ticket.thread_id
+                && row.kind == "send"
+                && row.route == ControlRoute::DesktopUia
+                && row.payload_hash == purpose.payload_digest;
+            if !same_identity {
+                return Ok(UiaW4Resolution::Invalid);
+            }
+            match row.state {
+                ActionState::Reserved => {
+                    // 旧行（新列 NULL）不得再结案写入；只允许既存终态零写回放。
+                    if !bound {
+                        return Ok(UiaW4Resolution::Invalid);
+                    }
+                    let receipt = ActionReceipt {
+                        action_id: ticket.action_id.to_string(),
+                        delivery: Delivery::NotSent,
+                        route: ControlRoute::DesktopUia,
+                        turn_id: None,
+                        envelope_id: None,
+                        reason_code: Some(reason_code.to_string()),
+                    };
+                    finish_conn(tx, &receipt, now)?;
+                    if consume_ticket {
+                        mark_uia_ticket_registered(tx, ticket)?;
+                    }
+                    Ok(UiaW4Resolution::Settled)
+                }
+                // 未派发行的 W4 动作不应存在；不猜、不覆盖。
+                ActionState::Queued => Ok(UiaW4Resolution::Invalid),
+                // 已是终态：零写，回放既有事实（旧行也允许原权限只读回放）。
+                _ => Ok(UiaW4Resolution::Existing),
+            }
+        }
+        None => {
+            // 旧行（新列 NULL）不得补造终态；只占用、零写拒绝。
+            if !bound {
+                return Ok(UiaW4Resolution::Invalid);
+            }
+            // 无动作行：按冻结摘要写 NotSent 墓碑（即使原票已被过期封印，W4
+            // 动作也不能消失），并把原票置 registered 供后续带票回放。
+            if insert_uia_not_sent_tombstone_in_tx(
+                tx,
+                ticket.action_id,
+                ticket.device_id,
+                device_name,
+                ticket.thread_id,
+                &purpose.payload_digest,
+                reason_code,
+                now,
+            )?
+            .is_none()
+            {
+                // 竞态：同 ID 刚被别处写入。整笔回滚，调用方重读。
+                return Ok(UiaW4Resolution::Invalid);
+            }
+            if consume_ticket {
+                mark_uia_ticket_registered(tx, ticket)?;
+            }
+            Ok(UiaW4Resolution::Settled)
+        }
+    }
+}
+
+/// POST 用的统一结案入口：判定与写入在同一 IMMEDIATE 事务内完成。
+///
+/// `Ok(Invalid | Active | NotPurpose)` 分支零写（事务回滚）；只有 `Settled`
+/// 提交。调用方在 `settled()` 为 true 时才能回放既有行。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_uia_w4_terminal_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    payload_digest: Option<&str>,
+    device_name: &str,
+    reason_code: &str,
+    now: i64,
+) -> rusqlite::Result<UiaW4Resolution> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let resolution = resolve_uia_w4_terminal_in_tx(
+        &tx,
+        ticket,
+        payload_digest,
+        device_name,
+        reason_code,
+        now,
+        false,
+        true,
+    )?;
+    if resolution == UiaW4Resolution::Settled {
+        tx.commit()?;
+    }
+    Ok(resolution)
+}
+
+/// T6 P1-1 `verify_refusal` 的持久拒绝 CAS：只验拒、不建 Reserved 发送行。
+///
+/// 与 [`resolve_uia_w4_terminal_conn`] 共用同一判定（用途行完整新绑定、冻结原票
+/// 摘要、正文摘要、设备/线程/宿主、原票行），但不等待用途截止，并允许在无动作行
+/// 时写 NotSent 墓碑。调用方必须已在本轮**精确临时稿在场**时取得持久拒绝理由。
+/// 旧行（新列 NULL）→ `Invalid`（零写，不升级）。
+#[cfg(windows)]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn settle_uia_w4_purpose_refusal_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    payload_digest: &str,
+    device_name: &str,
+    reason_code: &str,
+    now: i64,
+) -> rusqlite::Result<UiaW4Resolution> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let resolution = resolve_uia_w4_terminal_in_tx(
+        &tx,
+        ticket,
+        Some(payload_digest),
+        device_name,
+        reason_code,
+        now,
+        true,
+        // 只验拒不消费原票：手机之后仍可用原票 GET 核对；手机无权授权清理。
+        false,
+    )?;
+    if resolution == UiaW4Resolution::Settled {
+        tx.commit()?;
+    }
+    Ok(resolution)
+}
+
+/// 带 W4 持久用途的动作只允许结案为 NotSent（旧签名入口，委托统一事务判定）。
+///
+/// 返回 `true` 表示账本已有可回放的动作行（本次写入或既有终态）。
+// 2026-12-04 复审 P1-C 起，生产 POST 直接使用 `resolve_uia_w4_terminal_conn`
+// 取得分类；本入口仅保留给需要 bool 语义的既有调用方/测试，语义与统一事务一致。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn settle_uia_w4_not_sent_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    device_name: &str,
+    payload_hash: &str,
+    reason_code: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    Ok(resolve_uia_w4_terminal_conn(
+        conn,
+        ticket,
+        Some(payload_hash),
+        device_name,
+        reason_code,
+        now,
+    )?
+    .settled())
+}
+
+/// 进程重启后同一 W4 票的首个 POST：单飞锁内发现的 `reserved` 行只可能来自
+/// 已退出进程（在飞任务持锁），按持久用途收束为 NotSent。终态/无行不动。
+///
+/// 同一事务内核对用途行、冻结原票摘要、原票行与动作行身份/正文；任一项不符
+/// 零写返回 false，绝不借用途行收束无关动作。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn settle_stale_uia_w4_reserved_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    receipt: &ActionReceipt,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some(purpose) = read_uia_w4_purpose_conn(&tx, ticket.action_id)? else {
+        return Ok(false);
+    };
+    if purpose.device_id != ticket.device_id
+        || purpose.thread_id != ticket.thread_id
+        || purpose.host_id != ticket.host_id
+    {
+        return Ok(false);
+    }
+    let Some(frozen_ticket) = purpose.ticket_digest.as_deref() else {
+        return Ok(false);
+    };
+    if frozen_ticket.is_empty() || frozen_ticket != ticket.digest {
+        return Ok(false);
+    }
+    if read_uia_ticket_conn(&tx, ticket)?.is_none() {
+        return Ok(false);
+    }
+    let Some(row) = get_row(&tx, ticket.action_id)? else {
+        return Ok(false);
+    };
+    if row.device_id != ticket.device_id
+        || row.thread_id != ticket.thread_id
+        || row.kind != "send"
+        || row.route != ControlRoute::DesktopUia
+        || row.state != ActionState::Reserved
+        || row.payload_hash != purpose.payload_digest
+        || receipt.action_id != ticket.action_id
+    {
+        return Ok(false);
+    }
+    finish_conn(&tx, receipt, now)?;
+    mark_uia_ticket_registered(&tx, ticket)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// GET 用的统一判定结果。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum UiaExpiredResolution {
+    /// 无用途行，且已按既有规则封印（原票匹配、过期、事务内无行）。
+    NeverRegistered,
+    /// 无用途行，但不满足封印条件（非过期/错票/已有行）。
+    NotSealed,
+    /// W4 用途动作已结案（事务确认）：回放既有行。
+    W4Settled,
+    /// W4 用途动作仍 Active：零写，只读核对应报“处理中”。
+    W4Active,
+    /// 错票/缺票/身份不符/旧行未绑定：零写，不得封印原票。
+    Invalid,
+}
+
+/// GET 的只读核对入口：**同一 IMMEDIATE 事务**内先判 W4 用途，再决定通用过期封印。
+///
+/// * 无用途行：保持原 `close_expired_uia_ticket_conn` 行为（匹配的原票 + 过期 +
+///   无行 → 封印并返回 `NeverRegistered`）；
+/// * 有用途行：按 [`resolve_uia_w4_terminal_in_tx`] 同一判定返回
+///   `W4Settled`/`W4Active`/`Invalid`，绝不先写“从未登记”，也不得封印原票。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn resolve_expired_uia_action_conn(
+    conn: &Connection,
+    ticket: &UiaTicketIdentity<'_>,
+    payload_digest: Option<&str>,
+    device_name: &str,
+    reason_code: &str,
+    now: i64,
+) -> rusqlite::Result<UiaExpiredResolution> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if read_uia_w4_purpose_conn(&tx, ticket.action_id)?.is_none() {
+        if get_row(&tx, ticket.action_id)?.is_some()
+            || uia_ticket_status_conn(&tx, ticket, now)? != UiaTicketStatus::Expired
+        {
+            return Ok(UiaExpiredResolution::NotSealed);
+        }
+        // 与 `close_expired_uia_ticket_conn` 同语义：已 matched 的过期原票即使
+        // 已被上一次 GET/POST 封印（disposition 已是 expired），本事务仍证明
+        // “匹配原票 + 过期 + 无行”，重复封印是幂等的。
+        tx.execute(
+            "UPDATE codex_uia_action_ticket SET disposition='expired' WHERE action_id=?1 AND disposition IS NULL",
+            [ticket.action_id],
+        )?;
+        tx.commit()?;
+        return Ok(UiaExpiredResolution::NeverRegistered);
+    }
+    let resolution = resolve_uia_w4_terminal_in_tx(
+        &tx,
+        ticket,
+        payload_digest,
+        device_name,
+        reason_code,
+        now,
+        false,
+        // GET/过期封印入口保持既有“结案即消费原票”语义。
+        true,
+    )?;
+    if resolution == UiaW4Resolution::Settled {
+        tx.commit()?;
+    }
+    Ok(match resolution {
+        UiaW4Resolution::Settled | UiaW4Resolution::Existing => UiaExpiredResolution::W4Settled,
+        UiaW4Resolution::Active => UiaExpiredResolution::W4Active,
+        UiaW4Resolution::Invalid | UiaW4Resolution::NotPurpose => UiaExpiredResolution::Invalid,
+    })
+}
+
+/// 当前原票（无论 registered/开放）的截止时间；`expired` 封印或行缺失 → None。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn current_uia_ticket_expires_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    host_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT expires_at FROM codex_uia_action_ticket \
+         WHERE action_id=?1 AND device_id=?2 AND thread_id=?3 AND host_id=?4 \
+         AND route='desktop_uia' AND disposition IS NOT 'expired'",
+        params![action_id, device_id, thread_id, host_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// F0 置前副作用事实：只读取「该动作是否曾记录过可能置前」。
+///
+/// 记录本身表示**可能已调用** `SetForegroundWindow`（调用前先落库），不是
+/// 置前成功证据；成功与否由现场回查决定。
+#[allow(dead_code)]
+pub(crate) fn uia_foreground_attempted_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_uia_foreground_attempt WHERE action_id = ?1)",
+        [action_id],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+/// T1 末端写许可（T4 4.3 消费）：在真正 `SetValue` / `Invoke` 之前复核本动作的
+/// 实时资格。单条 SELECT 在同一只读快照内回答，不持写事务：
+///
+/// * 行必须仍是**同一设备、同一线程**的 `send` 动作且路由为 `desktop_uia`；
+/// * 仍处于 `reserved`、屏障未释放（`compat_outstanding=1` 且
+///   `barrier_force_released_at IS NULL`）；
+/// * 设备未吊销且 `last_seen_at` 在配对 TTL 内；
+/// * 线程未被持久暂停。
+///
+/// 返回 `Err(code)` 时调用方必须让对应底层调用为零，并按实际阶段落账。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn uia_final_write_permit_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    now: i64,
+) -> rusqlite::Result<Result<(), &'static str>> {
+    type PermitRow = (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        bool,
+    );
+    let row: Option<PermitRow> = conn
+        .query_row(
+            "SELECT a.device_id, a.thread_id, a.kind, a.state, a.compat_outstanding, \
+                    a.barrier_force_released_at, \
+                    COALESCE(d.revoked, 1), COALESCE(d.last_seen_at, 0), \
+                    EXISTS(SELECT 1 FROM codex_queue_pause p WHERE p.thread_id = a.thread_id) \
+             FROM codex_actions a LEFT JOIN remote_devices d ON d.id = a.device_id \
+             WHERE a.action_id = ?1 AND a.route = 'desktop_uia'",
+            [action_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        owner_device,
+        owner_thread,
+        kind,
+        state,
+        compat_outstanding,
+        barrier_released_at,
+        revoked,
+        last_seen_at,
+        paused,
+    )) = row
+    else {
+        return Ok(Err("uia_action_not_owned"));
+    };
+    if owner_device != device_id || owner_thread != thread_id || kind != "send" {
+        return Ok(Err("uia_action_not_owned"));
+    }
+    if state != "reserved" || compat_outstanding != 1 || barrier_released_at.is_some() {
+        return Ok(Err("uia_barrier_lost"));
+    }
+    if revoked != 0 || now.saturating_sub(last_seen_at) > crate::remote::pairing::DEVICE_TTL_MS {
+        return Ok(Err("device_revoked"));
+    }
+    if paused {
+        return Ok(Err("uia_queue_paused"));
+    }
+    Ok(Ok(()))
+}
+
 /// `verified_complete` 核销事实 = 其运行屏障（compat_outstanding 槽位）已随核销**永久
 /// 消化**。与 `barrier_force_released_at` 同类的**单调守卫**：所有会把 out 0→1 的既有
 /// 写点必须带 `NOT EXISTS` 本谓词（已核销源不得复活屏障；真实回执事实仍可补记）。
@@ -2002,6 +3909,33 @@ pub(crate) fn set_native_wire_evidence_conn(
 }
 
 /// 该 Thread 是否有未清 fence（fence 在册 = 队列不接力，界面说明需回 Desktop 核对）
+pub(crate) fn has_uia_fence_conn(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 AND route = 'desktop_uia'
+         AND compat_outstanding = 1 AND barrier_force_released_at IS NULL)",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+/// 该 Thread 是否有未决原生队列动作（T2-3 跨通道 fence）。
+///
+/// 与 [`has_uia_fence_conn`] 同判据（`compat_outstanding=1` 且未被人工强制释放）：
+/// 原生队列动作在册时，IPC 队列不得接力新工作（`register_signed` 落 `not_sent`），
+/// 避免跨通道重复投递。`replied_completed` 会清 `compat_outstanding`，fence 随之消失。
+pub(crate) fn has_native_queue_fence_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions WHERE thread_id = ?1 \
+         AND route = 'desktop_native_queue' \
+         AND compat_outstanding = 1 AND barrier_force_released_at IS NULL)",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn has_compat_fence_conn(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM codex_actions WHERE thread_id = ?1 AND compat_outstanding = 1",
@@ -2276,44 +4210,134 @@ pub(crate) enum ForceReleaseRow {
     NotEligible(ActionRow),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForceReleaseScope {
+    Legacy {
+        reject_ordinary_nq_accepted_unbound: bool,
+    },
+    #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+    OrdinaryNqAcceptedUnbound,
+}
+
 /// 人工解除保守屏障（复审 Important：native 投递 unknown 的队列屏障无出口）：
 /// **原子 CAS UPDATE**——仅属主设备、仅「屏障在册且已终态」的行（state IN
 /// ('unknown','accepted')；queued 走既有撤回，reserved 在飞行有自动路径不在此列），
 /// 同事务写审计；重复调用幂等（已解除过的行返回 [`ForceReleaseRow::AlreadyReleased`]，
 /// 绝不重复写审计）。解除同时落 `barrier_force_released_at` 标记——全部置屏障写点
 /// 带同名单调性守卫，解除后任何路径不得把 `compat_outstanding` 置回 1。
+#[cfg(test)]
 pub(crate) fn force_release_barrier_conn(
     conn: &Connection,
     action_id: &str,
     device_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<ForceReleaseRow> {
+    force_release_barrier_checked_conn(
+        conn,
+        action_id,
+        device_id,
+        now_ms,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        },
+        |commit| Ok::<_, rusqlite::Error>(commit()),
+    )?
+}
+
+/// 原子 CAS 解除保守屏障，并在 `tx.commit()` 前通过调用方同步点回调完成最后核验与提交。
+///
+/// 若 `commit_gate` 未调用或返回 `Err(e)`，事务随 `drop(tx)` 自动回滚（零持久写入、零审计行）。
+pub(crate) fn force_release_barrier_checked_conn<E, F>(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    now_ms: i64,
+    scope: ForceReleaseScope,
+    commit_gate: F,
+) -> rusqlite::Result<Result<ForceReleaseRow, E>>
+where
+    F: FnOnce(Box<dyn FnOnce() -> rusqlite::Result<()> + '_>) -> Result<rusqlite::Result<()>, E>,
+{
     let Some(row) = get_row(conn, action_id)? else {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
     };
     if row.device_id != device_id {
-        return Ok(ForceReleaseRow::NotFound);
+        return Ok(Ok(ForceReleaseRow::NotFound));
+    }
+    if row.route == ControlRoute::DesktopUia {
+        return Ok(Ok(ForceReleaseRow::NotEligible(row)));
     }
     if row.barrier_force_released_at.is_some() {
-        return Ok(ForceReleaseRow::AlreadyReleased(row));
+        return Ok(Ok(ForceReleaseRow::AlreadyReleased(row)));
+    }
+    let is_nq_accepted_unbound = row.route == ControlRoute::DesktopNativeQueue
+        && row.state == ActionState::Accepted
+        && row.compat_turn_id.is_none();
+    match scope {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        ForceReleaseScope::OrdinaryNqAcceptedUnbound => {
+            if !is_nq_accepted_unbound || !row.compat_outstanding {
+                return Ok(Ok(ForceReleaseRow::NotEligible(row)));
+            }
+        }
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: true,
+        } => {
+            if is_nq_accepted_unbound {
+                return Ok(Ok(ForceReleaseRow::NotEligible(row)));
+            }
+        }
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        } => {}
     }
     let tx = conn.unchecked_transaction()?;
-    let n = tx.execute(
-        "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+    let n = match scope {
+        #[cfg(all(any(windows, target_os = "macos"), feature = "codex-native-queue-core"))]
+        ForceReleaseScope::OrdinaryNqAcceptedUnbound => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+ compat_turn_id = NULL, compat_rollout_path = NULL, \
+ compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
+ barrier_force_released_at = ?3, updated_at = ?3 \
+ WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
+ AND route = 'desktop_native_queue' AND state = 'accepted' \
+ AND compat_turn_id IS NULL \
+ AND barrier_force_released_at IS NULL",
+            params![action_id, device_id, now_ms],
+        )?,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: true,
+        } => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
+ compat_turn_id = NULL, compat_rollout_path = NULL, \
+ compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
+ barrier_force_released_at = ?3, updated_at = ?3 \
+ WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
+ AND state IN ('unknown', 'accepted') \
+ AND NOT (route = 'desktop_native_queue' AND state = 'accepted' \
+          AND compat_turn_id IS NULL) \
+ AND barrier_force_released_at IS NULL",
+            params![action_id, device_id, now_ms],
+        )?,
+        ForceReleaseScope::Legacy {
+            reject_ordinary_nq_accepted_unbound: false,
+        } => tx.execute(
+            "UPDATE codex_actions SET compat_outstanding = 0, compat_message_id = NULL, \
  compat_turn_id = NULL, compat_rollout_path = NULL, \
  compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
  barrier_force_released_at = ?3, updated_at = ?3 \
  WHERE action_id = ?1 AND device_id = ?2 AND compat_outstanding = 1 \
  AND state IN ('unknown', 'accepted') \
  AND barrier_force_released_at IS NULL",
-        params![action_id, device_id, now_ms],
-    )?;
+            params![action_id, device_id, now_ms],
+        )?,
+    };
     if n == 0 {
         // CAS 未命中：屏障不在册（queued / reserved 在飞 / 已被自动路径解除）。
         // 事务零写入，直接丢弃；返回当前行供上层区分 409 文案。
         drop(tx);
         let cur = get_row(conn, action_id)?.unwrap_or(row);
-        return Ok(ForceReleaseRow::NotEligible(cur));
+        return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
     }
     super::write_audit::record_conn_checked(
         &tx,
@@ -2327,9 +4351,35 @@ pub(crate) fn force_release_barrier_conn(
         &audit_summary(&row),
         "barrier_force_released",
     )?;
-    tx.commit()?;
-    let released = get_row(conn, action_id)?.unwrap_or(row);
-    Ok(ForceReleaseRow::Released(released))
+    // 用 Option 持有未提交事务，仅当同步点回调真正放行并调用 commit 时才提交。
+    let tx_slot = std::cell::RefCell::new(Some(tx));
+    let commit_result = commit_gate(Box::new(|| {
+        if let Some(tx) = tx_slot.borrow_mut().take() {
+            tx.commit()
+        } else {
+            Ok(())
+        }
+    }));
+    match commit_result {
+        Ok(Ok(())) => {
+            // 若调用方返回 Ok 但漏调 commit 闭包，显式回滚并按未解除处理。
+            if let Some(uncommitted) = tx_slot.into_inner() {
+                drop(uncommitted);
+                let cur = get_row(conn, action_id)?.unwrap_or(row);
+                return Ok(Ok(ForceReleaseRow::NotEligible(cur)));
+            }
+            let released = get_row(conn, action_id)?.unwrap_or(row);
+            Ok(Ok(ForceReleaseRow::Released(released)))
+        }
+        Ok(Err(db_err)) => {
+            drop(tx_slot.into_inner());
+            Err(db_err)
+        }
+        Err(gate_err) => {
+            drop(tx_slot.into_inner());
+            Ok(Err(gate_err))
+        }
+    }
 }
 
 /// D24（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在
@@ -2370,7 +4420,7 @@ pub(crate) fn barrier_action_ids_conn(
         "SELECT action_id FROM codex_actions \
  WHERE thread_id = ?1 AND compat_outstanding = 1 \
  AND state IN ('unknown', 'accepted') \
- ORDER BY seq ASC",
+ AND route <> 'desktop_uia' \n  ORDER BY seq ASC",
     )?;
     let rows = stmt.query_map([thread_id], |r| r.get::<_, String>(0))?;
     rows.collect()
@@ -2414,6 +4464,14 @@ pub(crate) fn action_thread_and_cmid_conn(
 /// 复审 R-T1 两态行：**只认撤销态**（revoked_at 非 NULL）——claim-only 行（写右
 /// 已取得、未撤销）不算撤销（否则已越过不可撤回写入点的动作会被误拦收尾）。
 pub(crate) fn has_write_revoke_conn(conn: &Connection, action_id: &str) -> rusqlite::Result<bool> {
+    // 测试缝：慢读期间由钩子模拟撤权（钩子在冻结事务内运行，不能另开写连接自锁）。
+    // 生产构建恒不读取；用例结束由 reset_delivery_test_state 复位。
+    #[cfg(all(test, windows))]
+    if crate::database::dao::codex_actions::TEST_WRITE_REVOKE_OVERRIDE
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(true);
+    }
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM codex_write_revoke \
  WHERE action_id = ?1 AND revoked_at IS NOT NULL",
@@ -2421,6 +4479,16 @@ pub(crate) fn has_write_revoke_conn(conn: &Connection, action_id: &str) -> rusql
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// 慢读期间撤权的测试覆盖开关（仅 Windows 测试构建；生产不可达）。
+#[cfg(all(test, windows))]
+pub(crate) static TEST_WRITE_REVOKE_OVERRIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, windows))]
+pub(crate) fn install_test_write_revoke_override(value: bool) {
+    TEST_WRITE_REVOKE_OVERRIDE.store(value, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 复审 R-T1：**取得首次写出权**（writer 在真正 `write_all` 前调用的原子 CAS——
@@ -2438,8 +4506,12 @@ pub(crate) fn claim_write_right_conn(
     now_ms: i64,
 ) -> rusqlite::Result<bool> {
     let n = conn.execute(
-        "INSERT INTO codex_write_revoke (action_id, claimed_at) VALUES (?1, ?2) \
- ON CONFLICT(action_id) DO UPDATE SET claimed_at = excluded.claimed_at \
+        "INSERT INTO codex_write_revoke (action_id, claimed_at) \
+ SELECT ?1, ?2 WHERE NOT EXISTS (\
+   SELECT 1 FROM codex_actions AS own JOIN codex_actions AS ax ON ax.thread_id = own.thread_id \
+   WHERE own.action_id = ?1 AND ax.action_id <> own.action_id AND ax.route IN ('desktop_ax', 'desktop_uia', 'desktop_native_queue') \
+   AND ax.compat_outstanding = 1 AND ax.barrier_force_released_at IS NULL\
+ ) ON CONFLICT(action_id) DO UPDATE SET claimed_at = excluded.claimed_at \
  WHERE revoked_at IS NULL",
         params![action_id, now_ms],
     )?;
@@ -2505,6 +4577,9 @@ pub(crate) fn manual_resume_conn(
     let Some(old) = get_row(conn, old_action_id)? else {
         return Ok(ManualResumeDao::NotFound);
     };
+    if old.route == ControlRoute::DesktopUia {
+        return Ok(ManualResumeDao::Conflict);
+    }
     // ① 复核当前状态：已收敛 → 返回最新事实（不建后继、不重发）
     if matches!(
         old.state,
@@ -2705,16 +4780,47 @@ pub(crate) fn tombstone_expired_terminal_conn(
     batch_limit: i64,
 ) -> rusqlite::Result<usize> {
     let cutoff = now_ms - retention_ms;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // 只保存清理前确实存在的原回执。无回执的历史 accepted 不能推断出送达。
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO codex_uia_terminal_projection(action_id,receipt_json)
+         SELECT action_id,receipt_json FROM codex_actions
+         WHERE route='desktop_uia' AND state='accepted' AND receipt_json IS NOT NULL
+           AND CASE WHEN json_valid(receipt_json) THEN
+             json_extract(receipt_json,'$.delivery')='accepted'
+             AND json_extract(receipt_json,'$.actionId')=action_id
+             AND json_extract(receipt_json,'$.route')='desktop_uia'
+           ELSE 0 END
+           AND seq IN ({SQL_TOMBSTONE_CANDIDATES})"
+        ),
+        params![cutoff, batch_limit],
+    )?;
+    // 旧读面约定保留候选观察标记，现行投影优先使用完整原回执。
+    tx.execute(
+        &format!(
+            "UPDATE codex_actions SET compat_wire_hash='uia_evidence:observed'
+         WHERE route='desktop_uia' AND state='accepted'
+           AND receipt_json LIKE '%\"desktop_uia_observed\"%'
+           AND seq IN ({SQL_TOMBSTONE_CANDIDATES})"
+        ),
+        params![cutoff, batch_limit],
+    )?;
     let sql = format!(
         "UPDATE codex_actions SET \
  queued_text = NULL, receipt_json = NULL, \
  frozen_text = NULL, frozen_signature_applied = NULL, \
  zero_write_at = NULL, zero_write_reason = NULL, \
  compat_message_id = NULL, compat_turn_id = NULL, compat_rollout_path = NULL, \
- compat_rollout_baseline = NULL, compat_wire_hash = NULL, updated_at = ?3 \
+ compat_rollout_baseline = NULL, \
+ compat_wire_hash = CASE WHEN compat_wire_hash = 'uia_evidence:observed' \
+                         THEN compat_wire_hash ELSE NULL END, \
+ updated_at = ?3 \
  WHERE seq IN ({SQL_TOMBSTONE_CANDIDATES})"
     );
-    conn.execute(&sql, params![cutoff, batch_limit, now_ms])
+    let changed = tx.execute(&sql, params![cutoff, batch_limit, now_ms])?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 // =====================================================
@@ -2864,7 +4970,10 @@ pub(crate) fn reserve_send_batch_conn(
         return Ok(None);
     }
     let ids = {
-        let mut stmt = tx.prepare("SELECT action_id FROM codex_actions WHERE thread_id=?1 AND state='queued' AND kind='send' ORDER BY seq")?;
+        // 原生队列行在写前冻结事务内直接落 `reserved`（从不以 `queued` 提交），
+        // 此处再显式排除 `desktop_native_queue` 作纵深防御：本通道绝不进入 IPC
+        // FIFO / 批合并（契约 §2.1 触点表）。
+        let mut stmt = tx.prepare("SELECT action_id FROM codex_actions WHERE thread_id=?1 AND state='queued' AND kind='send' AND route <> 'desktop_native_queue' ORDER BY seq")?;
         let result = stmt
             .query_map([&head.thread_id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5593,6 +7702,65 @@ mod tests {
     /// 墓碑化行为（PR #165 事项②）：超期**无屏障终态行**重载荷置 NULL、行保留、
     /// 状态/载荷指纹列保全；新行、unknown 行（含无屏障形态）、屏障在册行、非终态行
     /// 一律不动；updated_at 刷新使重复跑幂等收敛（0 增量）；LIMIT 分批安全。
+    /// 墓碑清理必须**保住候选档位标记**，否则手机把 observed 显示成正式送达。
+    ///
+    /// 复审 Critical-5：`desktop_uia_observed` 与协议级 `accepted` 共用
+    /// `Delivery::Accepted`，唯一区分是 receipt.reasonCode；清空 receipt 后必须
+    /// 有第二处持久证据。
+    #[test]
+    fn tombstone_preserves_uia_observed_evidence_mark_only() {
+        const DAY: i64 = 86_400_000;
+        let c = mem();
+        let t0 = 1_000_000i64;
+        let now = t0 + 40 * DAY;
+        // UIA observed 终态行
+        insert(&c, "uia-obs", Some("甲"), t0);
+        c.execute(
+            "UPDATE codex_actions SET state='accepted', route='desktop_uia',              receipt_json='{\"delivery\":\"accepted\",\"route\":\"desktop_uia\",\"reasonCode\":\"desktop_uia_observed\"}'              WHERE action_id='uia-obs'",
+            [],
+        )
+        .unwrap();
+        // 对照：UIA 的**普通** accepted（无候选标记）——标记不得凭空出现
+        insert(&c, "uia-plain", Some("乙"), t0);
+        c.execute(
+            "UPDATE codex_actions SET state='accepted', route='desktop_uia',              receipt_json='{\"delivery\":\"accepted\",\"route\":\"desktop_uia\"}'              WHERE action_id='uia-plain'",
+            [],
+        )
+        .unwrap();
+        // 对照：非 UIA 行即使 reasonCode 文本撞车也不打标
+        insert(&c, "ipc-obs", Some("丙"), t0);
+        c.execute(
+            "UPDATE codex_actions SET state='accepted', route='desktop_ipc',              receipt_json='{\"delivery\":\"accepted\",\"reasonCode\":\"desktop_uia_observed\"}'              WHERE action_id='ipc-obs'",
+            [],
+        )
+        .unwrap();
+
+        let swept = tombstone_expired_terminal_conn(&c, 30 * DAY, now, 500).unwrap();
+        assert_eq!(swept, 3, "三行都超期");
+
+        let wire = |id: &str| -> Option<String> {
+            c.query_row(
+                &format!("SELECT compat_wire_hash FROM codex_actions WHERE action_id = '{id}'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            wire("uia-obs").as_deref(),
+            Some("uia_evidence:observed"),
+            "候选档位必须比 receipt 活得更久"
+        );
+        assert_eq!(wire("uia-plain"), None, "普通 accepted 不得被打标");
+        assert_eq!(wire("ipc-obs"), None, "非 UIA 路由不得被打标");
+        // receipt 仍然清空（不靠 receipt 承载档位）。
+        for id in ["uia-obs", "uia-plain", "ipc-obs"] {
+            let row = get_row(&c, id).unwrap().unwrap();
+            assert!(row.receipt.is_none(), "{id} receipt 已清");
+            assert_eq!(state_to_str(row.state), "accepted");
+        }
+    }
+
     #[test]
     fn tombstone_expired_terminal_tombstones_old_terminal_rows_only() {
         const DAY: i64 = 86_400_000;
@@ -6405,5 +8573,808 @@ mod tests {
             |r| r.get::<_, i64>(0),
         )
         .unwrap() as usize
+    }
+
+    // ============================================================
+    // UIA 共享屏障接线：真实临时 SQLite 文件测试
+    // 内存库覆盖不了「关闭连接再打开」的重启面；本组夹具一律落真实文件。
+    // ============================================================
+
+    /// 建一个真实文件库并完成 schema/migration，返回持有的临时目录与文件路径。
+    fn uia_file_db(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.sqlite"));
+        let conn = Connection::open(&path).unwrap();
+        let _ = crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        drop(conn);
+        (dir, path)
+    }
+
+    /// 打开（或重开）同一路径；schema/migration 全部幂等，对应应用启动重连。
+    fn uia_reopen(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        let _ = crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// UIA 登记（与 `ActionStore::register_reserved` 的 DAO 入口同形）：单事务
+    /// reserved + 屏障 + phase='registered' + 审计。
+    fn uia_register(c: &Connection, id: &str) -> Option<ActionRow> {
+        insert_reserved_conn_signed(
+            c,
+            id,
+            "dev-1",
+            "iPhone",
+            THREAD,
+            "send",
+            None,
+            None,
+            "hash-uia",
+            Some("UIA 正文"),
+            None,
+            &format!("cm-{id}"),
+            ControlRoute::DesktopUia,
+            1000,
+        )
+        .unwrap()
+    }
+
+    fn uia_phase(c: &Connection, id: &str) -> Option<String> {
+        c.query_row(
+            "SELECT phase FROM codex_uia_action_phase WHERE action_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn uia_receipt(id: &str, delivery: Delivery) -> ActionReceipt {
+        ActionReceipt {
+            action_id: id.to_string(),
+            delivery,
+            route: ControlRoute::DesktopUia,
+            turn_id: None,
+            envelope_id: None,
+            reason_code: Some("uia_terminal".into()),
+        }
+    }
+
+    #[test]
+    fn uia_expired_ticket_is_durable_and_cannot_admit_a_late_post() {
+        let (_dir, path) = uia_file_db("uia-expired-ticket");
+        let c = uia_reopen(&path);
+        let ticket = UiaTicketIdentity {
+            action_id: "signed-id",
+            digest: "digest",
+            device_id: "dev-1",
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &ticket, 1100).unwrap();
+        drop(c);
+        let c = uia_reopen(&path);
+        assert!(!close_expired_uia_ticket_conn(&c, &ticket, 1099).unwrap());
+        assert!(close_expired_uia_ticket_conn(&c, &ticket, 1100).unwrap());
+        // 即使重启后系统时钟回拨，也不能复活已结案的 ID。
+        assert!(matches!(
+            uia_ticket_status_conn(&c, &ticket, 1099).unwrap(),
+            UiaTicketStatus::Expired
+        ));
+        assert!(get_row(&c, ticket.action_id).unwrap().is_none());
+    }
+
+    /// IPC 已 reserved 且 writer 已取首次写权 → UIA 登记必须零副作用失败。
+    #[test]
+    fn uia_ipc_reserved_with_write_claim_blocks_uia_registration() {
+        let (_dir, path) = uia_file_db("uia-ipc-reserved");
+        let c = uia_reopen(&path);
+
+        insert(&c, "ipc-1", Some("ipc"), 1000);
+        assert!(reserve_conn(&c, "ipc-1", ControlRoute::DesktopIpc, 1100).unwrap());
+        assert!(
+            claim_write_right_conn(&c, "ipc-1", 1200).unwrap(),
+            "IPC writer 已取首次写权"
+        );
+
+        let denied = insert_reserved_conn_signed(
+            &c,
+            "uia-1",
+            "dev-1",
+            "iPhone",
+            THREAD,
+            "send",
+            None,
+            None,
+            "hash-uia",
+            Some("UIA 正文"),
+            None,
+            "cm-uia",
+            ControlRoute::DesktopUia,
+            1300,
+        )
+        .unwrap();
+        assert!(denied.is_none(), "IPC 在途占住同 thread → UIA 登记失败");
+        assert!(
+            get_row(&c, "uia-1").unwrap().is_none(),
+            "失败登记不留半截行"
+        );
+        assert_eq!(uia_phase(&c, "uia-1"), None, "失败登记不建 UIA 阶段行");
+        assert!(
+            !has_write_revoke_conn(&c, "uia-1").unwrap(),
+            "失败登记不得为 UIA 动作取得写权"
+        );
+
+        // IPC 的在途事实不受这次失败登记干扰。
+        assert!(
+            claim_write_right_conn(&c, "ipc-1", 1400).unwrap(),
+            "IPC 写权幂等重取不受干扰"
+        );
+        let ipc = get_row(&c, "ipc-1").unwrap().unwrap();
+        assert_eq!(ipc.route, ControlRoute::DesktopIpc);
+        assert_eq!(ipc.state, ActionState::Reserved);
+    }
+
+    /// UIA 先登记 → 同 thread 的 IPC claim 首次写权必须失败（屏障跨通道共享）。
+    #[test]
+    fn uia_registered_barrier_blocks_ipc_claim_write_right() {
+        let (_dir, path) = uia_file_db("uia-barrier-claim");
+        let c = uia_reopen(&path);
+
+        let uia = uia_register(&c, "uia-1").unwrap();
+        assert_eq!(uia.state, ActionState::Reserved);
+        assert_eq!(uia.route, ControlRoute::DesktopUia);
+        assert!(uia.compat_outstanding, "UIA 登记即建立共享屏障");
+        assert_eq!(uia_phase(&c, "uia-1").as_deref(), Some("registered"));
+
+        insert(&c, "ipc-1", Some("ipc"), 1100);
+        assert!(reserve_conn(&c, "ipc-1", ControlRoute::DesktopIpc, 1200).unwrap());
+        assert!(
+            !claim_write_right_conn(&c, "ipc-1", 1300).unwrap(),
+            "UIA 共享屏障在册 → IPC 首次写权 CAS 必输"
+        );
+        let claimed: Option<i64> = c
+            .query_row(
+                "SELECT claimed_at FROM codex_write_revoke WHERE action_id='ipc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(claimed, None, "写权失败不落 claim 行");
+
+        // 屏障按 thread 隔离：另一 thread 的 IPC claim 不受影响。
+        insert_on(&c, "other-thread", "ipc-other", Some("x"), 1400);
+        assert!(reserve_conn(&c, "ipc-other", ControlRoute::DesktopIpc, 1500).unwrap());
+        assert!(claim_write_right_conn(&c, "ipc-other", 1600).unwrap());
+    }
+
+    /// 关闭重开（真实文件）→ reserved 恢复 unknown 且 UIA 屏障保留，IPC 仍被拦。
+    #[test]
+    fn uia_reopen_recovers_unknown_and_keeps_shared_barrier() {
+        let (_dir, path) = uia_file_db("uia-reopen");
+        {
+            let c = uia_reopen(&path);
+            let uia = uia_register(&c, "uia-reopen-1").unwrap();
+            assert!(uia.compat_outstanding);
+            c.execute(
+                "UPDATE codex_uia_action_phase SET phase = 'about_to_submit' WHERE action_id = ?1",
+                ["uia-reopen-1"],
+            )
+            .unwrap();
+            assert_eq!(
+                uia_phase(&c, "uia-reopen-1").as_deref(),
+                Some("about_to_submit")
+            );
+        } // 关闭连接 = 应用退出
+
+        {
+            let c = uia_reopen(&path);
+            assert_eq!(
+                recover_reserved_conn(&c, 2000).unwrap(),
+                1,
+                "重开后 reserved → unknown"
+            );
+            let row = get_row(&c, "uia-reopen-1").unwrap().unwrap();
+            assert_eq!(row.state, ActionState::Unknown);
+            assert_eq!(row.route, ControlRoute::DesktopUia);
+            assert!(row.compat_outstanding, "UIA 屏障跨关闭重开保留");
+            assert_eq!(
+                uia_phase(&c, "uia-reopen-1").as_deref(),
+                Some("about_to_submit"),
+                "UIA 阶段记录持久化"
+            );
+            assert!(
+                has_compat_fence_conn(&c, THREAD).unwrap(),
+                "UIA unknown + 屏障进入 thread 待处理视图"
+            );
+            assert_eq!(
+                row.receipt.unwrap().reason_code.as_deref(),
+                Some("process_restart")
+            );
+
+            insert(&c, "ipc-after", Some("ipc"), 2100);
+            assert!(reserve_conn(&c, "ipc-after", ControlRoute::DesktopIpc, 2200).unwrap());
+            assert!(
+                !claim_write_right_conn(&c, "ipc-after", 2300).unwrap(),
+                "重开后屏障仍在 → IPC 写权仍被拦"
+            );
+        }
+
+        {
+            // 二次重开：UIA 行已是 unknown，恢复幂等（ipc-after 仍是 reserved，
+            // 会自行恢复——这里只核对 UIA 行的屏障事实不被再次改写）。
+            let c = uia_reopen(&path);
+            recover_reserved_conn(&c, 3000).unwrap();
+            let row = get_row(&c, "uia-reopen-1").unwrap().unwrap();
+            assert_eq!(row.state, ActionState::Unknown);
+            assert_eq!(row.route, ControlRoute::DesktopUia);
+            assert!(row.compat_outstanding);
+            assert_eq!(
+                uia_phase(&c, "uia-reopen-1").as_deref(),
+                Some("about_to_submit")
+            );
+        }
+    }
+
+    /// 终态确认：submit_attempted 之前一律拒绝；成功后落 accepted 并清共享屏障。
+    #[test]
+    fn uia_pre_submit_recovery_clears_fence_and_preserves_side_effect_class() {
+        for (phase, reason) in [
+            ("registered", "uia_restart_not_touched"),
+            ("navigated", "uia_restart_navigation_only"),
+            ("about_to_fill", "uia_restart_editor_may_be_touched"),
+            ("filled", "uia_restart_editor_may_be_touched"),
+        ] {
+            let (_dir, path) = uia_file_db(phase);
+            {
+                let c = uia_reopen(&path);
+                uia_register(&c, "uia-before-submit").unwrap();
+                c.execute("UPDATE codex_uia_action_phase SET phase = ?1", [phase])
+                    .unwrap();
+            }
+            let c = uia_reopen(&path);
+            assert_eq!(recover_reserved_conn(&c, 2000).unwrap(), 1);
+            assert_eq!(recover_reserved_conn(&c, 2001).unwrap(), 0);
+            let row = get_row(&c, "uia-before-submit").unwrap().unwrap();
+            assert_eq!(row.state, ActionState::Rejected);
+            assert!(!row.compat_outstanding);
+            let receipt = row.receipt.unwrap();
+            assert_eq!(receipt.delivery, Delivery::NotSent);
+            assert_eq!(receipt.reason_code.as_deref(), Some(reason));
+            insert(&c, "ipc-after", Some("ipc"), 2100);
+            assert!(reserve_conn(&c, "ipc-after", ControlRoute::DesktopIpc, 2200).unwrap());
+            assert!(claim_write_right_conn(&c, "ipc-after", 2300).unwrap());
+        }
+    }
+
+    #[test]
+    fn uia_finish_rejects_before_submit_attempted_and_clears_barrier_after() {
+        let (_dir, path) = uia_file_db("uia-finish");
+        let c = uia_reopen(&path);
+
+        let uia = uia_register(&c, "uia-finish-1").unwrap();
+        assert!(uia.compat_outstanding);
+        let receipt = uia_receipt("uia-finish-1", Delivery::Accepted);
+
+        for phase in ["registered", "filled", "about_to_submit"] {
+            c.execute(
+                "UPDATE codex_uia_action_phase SET phase=?2 WHERE action_id=?1",
+                params!["uia-finish-1", phase],
+            )
+            .unwrap();
+            assert!(
+                finish_conn(&c, &receipt, 2000).is_err(),
+                "phase={phase} 未到 submit_attempted → 终态确认必须拒绝"
+            );
+            let row = get_row(&c, "uia-finish-1").unwrap().unwrap();
+            assert_eq!(row.state, ActionState::Reserved, "phase={phase}");
+            assert!(row.compat_outstanding, "phase={phase}");
+        }
+
+        // UIA 动作不得用 IPC 冒充回执落账（即使已 submit_attempted）。
+        c.execute(
+            "UPDATE codex_uia_action_phase SET phase='submit_attempted' WHERE action_id=?1",
+            ["uia-finish-1"],
+        )
+        .unwrap();
+        let wrong_route = ActionReceipt {
+            route: ControlRoute::DesktopIpc,
+            ..receipt.clone()
+        };
+        assert!(
+            finish_conn(&c, &wrong_route, 2050).is_err(),
+            "UIA 动作不接受 IPC 回执"
+        );
+        assert_eq!(
+            get_row(&c, "uia-finish-1").unwrap().unwrap().state,
+            ActionState::Reserved
+        );
+
+        finish_conn(&c, &receipt, 2100).unwrap();
+        let row = get_row(&c, "uia-finish-1").unwrap().unwrap();
+        assert_eq!(row.state, ActionState::Accepted);
+        assert!(!row.compat_outstanding, "UIA 成功确认同事务清共享屏障");
+        assert!(!has_compat_fence_conn(&c, THREAD).unwrap());
+        assert_eq!(row.receipt.unwrap().delivery, Delivery::Accepted);
+        assert!(
+            finish_conn(&c, &receipt, 2200).is_err(),
+            "终态重放 = Conflict，不再改写屏障"
+        );
+    }
+
+    /// T4 4.3：末端写许可在单条读快照内同时核对原动作属主/屏障、设备有效与暂停。
+    #[cfg(windows)]
+    #[test]
+    fn uia_final_write_permit_checks_device_action_barrier_and_pause() {
+        const DEVICE: &str = "permit-device";
+        const ACTION: &str = "permit-action";
+        let c = mem();
+        let now = 1_700_000_000_000i64;
+        crate::remote::pairing::persist_device(
+            &c,
+            &crate::remote::pairing::NewDevice {
+                id: DEVICE.into(),
+                name: "iPhone".into(),
+                ua: "permit".into(),
+                origin_ip: "127.0.0.1".into(),
+                via: String::new(),
+                paired_at: now,
+            },
+        )
+        .unwrap();
+        let identity = UiaTicketIdentity {
+            action_id: ACTION,
+            digest: "permit-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &identity, now + 60_000).unwrap();
+        assert_eq!(
+            register_ticketed_uia_conn(&c, &identity, "iPhone", "permit-hash", None, false, now)
+                .unwrap(),
+            UiaTicketRegistration::Reserved
+        );
+        let permit = |action: &str, device: &str, thread: &str| {
+            uia_final_write_permit_conn(&c, action, device, thread, now).unwrap()
+        };
+        assert_eq!(permit(ACTION, DEVICE, THREAD), Ok(()));
+        assert_eq!(
+            permit(ACTION, "other-device", THREAD),
+            Err("uia_action_not_owned")
+        );
+        assert_eq!(
+            permit(ACTION, DEVICE, "other-thread"),
+            Err("uia_action_not_owned")
+        );
+        assert_eq!(
+            permit("missing-action", DEVICE, THREAD),
+            Err("uia_action_not_owned")
+        );
+
+        c.execute(
+            "UPDATE codex_actions SET barrier_force_released_at=?2 WHERE action_id=?1",
+            params![ACTION, now],
+        )
+        .unwrap();
+        assert_eq!(permit(ACTION, DEVICE, THREAD), Err("uia_barrier_lost"));
+        c.execute(
+            "UPDATE codex_actions SET barrier_force_released_at=NULL WHERE action_id=?1",
+            [ACTION],
+        )
+        .unwrap();
+
+        c.execute(
+            "INSERT INTO codex_queue_pause(thread_id,paused_at,pause_reason) VALUES (?1,?2,'test')",
+            params![THREAD, now],
+        )
+        .unwrap();
+        assert_eq!(permit(ACTION, DEVICE, THREAD), Err("uia_queue_paused"));
+        c.execute("DELETE FROM codex_queue_pause WHERE thread_id=?1", [THREAD])
+            .unwrap();
+
+        assert_eq!(
+            crate::remote::pairing::revoke_device(&c, DEVICE).unwrap(),
+            1
+        );
+        assert_eq!(permit(ACTION, DEVICE, THREAD), Err("device_revoked"));
+    }
+
+    /// Critical 2：登记事务内原子判定 W4 用途。普通票据登记撞上用途行必须返回
+    /// `W4Purpose`（专用拒绝）且零账本写入；只有 W4 验拒发分支显式放行才可
+    /// 登记 `Reserved`，绝不允许把 W4 动作注册成普通动作。
+    #[cfg(windows)]
+    #[test]
+    fn uia_w4_purpose_blocks_normal_ticket_registration() {
+        const DEVICE: &str = "w4-purpose-device";
+        const ACTION: &str = "w4-purpose-action";
+        let c = mem();
+        let now = 1_700_000_000_000i64;
+        crate::remote::pairing::persist_device(
+            &c,
+            &crate::remote::pairing::NewDevice {
+                id: DEVICE.into(),
+                name: "iPhone".into(),
+                ua: "w4-purpose".into(),
+                origin_ip: "127.0.0.1".into(),
+                via: String::new(),
+                paired_at: now,
+            },
+        )
+        .unwrap();
+        let identity = UiaTicketIdentity {
+            action_id: ACTION,
+            digest: "w4-purpose-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &identity, now + 60_000).unwrap();
+        c.execute(
+            "INSERT INTO codex_uia_w4_purpose \
+               (action_id,device_id,thread_id,host_id,payload_digest,expires_at,purpose,created_at) \
+             VALUES (?1,?2,?3,'local','w4-purpose-hash',?4,'w4_verify_refusal',?5)",
+            params![ACTION, DEVICE, THREAD, now + 60_000, now],
+        )
+        .unwrap();
+
+        assert_eq!(
+            register_ticketed_uia_conn(
+                &c,
+                &identity,
+                "iPhone",
+                "w4-purpose-hash",
+                None,
+                false,
+                now,
+            )
+            .unwrap(),
+            UiaTicketRegistration::W4Purpose,
+            "普通登记不得把 W4 用途动作写成 Reserved"
+        );
+        assert!(
+            get_row(&c, ACTION).unwrap().is_none(),
+            "拒绝登记必须零账本写入"
+        );
+        let disposition: Option<String> = c
+            .query_row(
+                "SELECT disposition FROM codex_uia_action_ticket WHERE action_id=?1",
+                [ACTION],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(disposition, None, "拒绝登记不得标记原票 registered");
+
+        assert_eq!(
+            register_ticketed_uia_conn(
+                &c,
+                &identity,
+                "iPhone",
+                "w4-purpose-hash",
+                None,
+                true,
+                now,
+            )
+            .unwrap(),
+            UiaTicketRegistration::Reserved,
+            "只有 W4 验拒发分支允许登记 Reserved"
+        );
+        let row = get_row(&c, ACTION).unwrap().unwrap();
+        assert_eq!(row.route, ControlRoute::DesktopUia);
+        assert_eq!(row.state, ActionState::Reserved);
+    }
+
+    /// 普通无票登记路径（`ActionStore::register_reserved` / UIA Journal 兜底）
+    /// 同样必须在事务内看用途行：存在即拒绝，且不影响无用途动作。
+    #[cfg(windows)]
+    #[test]
+    fn uia_w4_purpose_blocks_ordinary_reserved_registration() {
+        const DEVICE: &str = "w4-ordinary-device";
+        const ACTION: &str = "w4-ordinary-action";
+        let c = mem();
+        let now = 1_700_000_000_000i64;
+        c.execute(
+            "INSERT INTO codex_uia_w4_purpose \
+               (action_id,device_id,thread_id,host_id,payload_digest,expires_at,purpose,created_at) \
+             VALUES (?1,?2,?3,'local','w4-ordinary-hash',?4,'w4_verify_refusal',?5)",
+            params![ACTION, DEVICE, THREAD, now + 60_000, now],
+        )
+        .unwrap();
+        let register = |action: &str| {
+            insert_reserved_conn_signed(
+                &c,
+                action,
+                DEVICE,
+                "iPhone",
+                THREAD,
+                "send",
+                None,
+                None,
+                "w4-ordinary-hash",
+                Some("UIA 正文"),
+                None,
+                &format!("cm-{action}"),
+                ControlRoute::DesktopUia,
+                now,
+            )
+            .unwrap()
+        };
+        assert!(register(ACTION).is_none(), "有用途行的动作不得走普通登记");
+        assert!(
+            get_row(&c, ACTION).unwrap().is_none(),
+            "拒绝登记必须零账本写入"
+        );
+        assert!(
+            register("w4-ordinary-unaffected").is_some(),
+            "无用途行的普通 UIA 登记行为必须不变"
+        );
+    }
+
+    /// T6 P1-1：`bind` 的 IMMEDIATE CAS —— 同完整元组幂等回同一 revision、
+    /// 不同元组/普通登记抢先/旧行占用/过期票全部零写冲突或拒绝。
+    #[cfg(windows)]
+    #[test]
+    fn uia_w4_purpose_bind_cas_is_idempotent_and_conflict_safe() {
+        const DEVICE: &str = "w4-bind-device";
+        const ACTION: &str = "w4-bind-action";
+        let c = mem();
+        let now = 1_700_000_000_000i64;
+        crate::remote::pairing::persist_device(
+            &c,
+            &crate::remote::pairing::NewDevice {
+                id: DEVICE.into(),
+                name: "iPhone".into(),
+                ua: "w4-bind".into(),
+                origin_ip: "127.0.0.1".into(),
+                via: String::new(),
+                paired_at: now,
+            },
+        )
+        .unwrap();
+        let identity = UiaTicketIdentity {
+            action_id: ACTION,
+            digest: "w4-bind-ticket-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &identity, now + 60_000).unwrap();
+        let bind = |generation: &str, revision: i64, payload: &str, expires: i64| {
+            bind_uia_w4_purpose_conn(
+                &c,
+                ACTION,
+                DEVICE,
+                THREAD,
+                "local",
+                identity.digest,
+                generation,
+                revision,
+                payload,
+                expires,
+                now,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            bind("gen-1", 0, "w4-bind-payload", now + 50_000),
+            UiaW4BindOutcome::Bound(1)
+        );
+        // 同完整元组：幂等回同一 revision，不续期、不覆写。
+        assert_eq!(
+            bind("gen-1", 0, "w4-bind-payload", now + 50_000),
+            UiaW4BindOutcome::Idempotent(1)
+        );
+        let (generation, revision, purpose_revision, stored_expires): (String, i64, i64, i64) = c
+            .query_row(
+                "SELECT draft_generation,draft_revision,purpose_revision,expires_at \
+                 FROM codex_uia_w4_purpose WHERE action_id=?1",
+                [ACTION],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(generation, "gen-1");
+        assert_eq!(revision, 0);
+        assert_eq!(purpose_revision, 1);
+        assert_eq!(stored_expires, now + 50_000);
+        // 不同元组：冲突且零覆写。
+        assert_eq!(
+            bind("gen-2", 0, "w4-bind-payload", now + 50_000),
+            UiaW4BindOutcome::Conflict
+        );
+        assert_eq!(
+            bind("gen-1", 1, "w4-bind-payload", now + 50_000),
+            UiaW4BindOutcome::Conflict
+        );
+        assert_eq!(
+            bind("gen-1", 0, "other-payload", now + 50_000),
+            UiaW4BindOutcome::Conflict
+        );
+        assert!(get_row(&c, ACTION).unwrap().is_none());
+
+        // 普通登记抢先：动作行已存在 → bind 冲突、零用途行、零动作改写。
+        let raced_identity = UiaTicketIdentity {
+            action_id: "w4-bind-raced",
+            digest: "w4-bind-raced-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &raced_identity, now + 60_000).unwrap();
+        insert_reserved_conn_signed(
+            &c,
+            raced_identity.action_id,
+            DEVICE,
+            "iPhone",
+            THREAD,
+            "send",
+            None,
+            None,
+            "w4-bind-raced-payload",
+            Some("raced"),
+            None,
+            "cm-raced",
+            ControlRoute::DesktopUia,
+            now,
+        )
+        .unwrap()
+        .expect("普通登记应先成功");
+        assert_eq!(
+            bind_uia_w4_purpose_conn(
+                &c,
+                raced_identity.action_id,
+                DEVICE,
+                THREAD,
+                "local",
+                raced_identity.digest,
+                "gen-1",
+                0,
+                "w4-bind-raced-payload",
+                now + 50_000,
+                now,
+            )
+            .unwrap(),
+            UiaW4BindOutcome::Conflict
+        );
+        assert!(uia_w4_purpose_conn(&c, raced_identity.action_id)
+            .unwrap()
+            .is_none());
+        assert!(get_row(&c, raced_identity.action_id).unwrap().is_some());
+
+        // 过期票：拒绝且零用途行。
+        let expired_identity = UiaTicketIdentity {
+            action_id: "w4-bind-expired",
+            digest: "w4-bind-expired-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &expired_identity, now - 1).unwrap();
+        assert_eq!(
+            bind_uia_w4_purpose_conn(
+                &c,
+                expired_identity.action_id,
+                DEVICE,
+                THREAD,
+                "local",
+                expired_identity.digest,
+                "gen-1",
+                0,
+                "w4-bind-expired-payload",
+                now + 50_000,
+                now,
+            )
+            .unwrap(),
+            UiaW4BindOutcome::TicketInvalid
+        );
+        assert!(uia_w4_purpose_conn(&c, expired_identity.action_id)
+            .unwrap()
+            .is_none());
+
+        // 旧行（新列 NULL）保持占用：不得再认领。
+        let legacy_identity = UiaTicketIdentity {
+            action_id: "w4-bind-legacy",
+            digest: "w4-bind-legacy-digest",
+            device_id: DEVICE,
+            thread_id: THREAD,
+            host_id: "local",
+        };
+        mint_uia_ticket_conn(&c, &legacy_identity, now + 60_000).unwrap();
+        c.execute(
+            "INSERT INTO codex_uia_w4_purpose \
+               (action_id,device_id,thread_id,host_id,payload_digest,ticket_digest,expires_at,purpose,created_at) \
+             VALUES (?1,?2,?3,'local','w4-bind-legacy-payload',?4,?5,'w4_verify_refusal',?6)",
+            params![
+                legacy_identity.action_id,
+                DEVICE,
+                THREAD,
+                legacy_identity.digest,
+                now + 50_000,
+                now
+            ],
+        )
+        .unwrap();
+        let legacy = uia_w4_purpose_conn(&c, legacy_identity.action_id)
+            .unwrap()
+            .unwrap();
+        assert!(!uia_w4_purpose_has_binding(&legacy));
+        assert_eq!(
+            bind_uia_w4_purpose_conn(
+                &c,
+                legacy_identity.action_id,
+                DEVICE,
+                THREAD,
+                "local",
+                legacy_identity.digest,
+                "gen-1",
+                0,
+                "w4-bind-legacy-payload",
+                now + 50_000,
+                now,
+            )
+            .unwrap(),
+            UiaW4BindOutcome::Conflict
+        );
+    }
+
+    #[test]
+    fn release_aborted_nq_barriers_only_clears_turn_aborted_and_preserves_unknowns() {
+        let c = mem();
+        let device = "dev-aborted-test";
+        let now = 1_700_000_000_000i64;
+        for (aid, reason) in [
+            ("nq-aborted-1", "nq_turn_aborted"),
+            ("nq-malformed-1", "nq_rollout_malformed"),
+            ("nq-gen-1", "nq_host_generation_changed"),
+        ] {
+            c.execute(
+                "INSERT INTO codex_actions (action_id, device_id, device_name, thread_id, kind, payload_hash, client_message_id, state, route, compat_outstanding, created_at, updated_at)
+                 VALUES (?1, ?2, 'dev', ?3, 'send', 'h', ?1, 'unknown', 'desktop_native_queue', 1, ?4, ?4)",
+                params![aid, device, THREAD, now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO codex_native_queue_actions (action_id, ticket_digest, host_generation, package_version, cli_version, cli_path_digest, rollout_path_digest, watermark_json, phase, might_have_submitted, reason_code, created_at, updated_at)
+                 VALUES (?1, 'td', 'hg', 'pv', 'cv', 'cpd', 'rpd', '{}', 'unknown', 1, ?2, ?3, ?3)",
+                params![aid, reason, now],
+            )
+            .unwrap();
+        }
+
+        let released = release_aborted_nq_barriers_conn(&c, THREAD, now + 1000).unwrap();
+        assert_eq!(released, 1);
+
+        let outstanding = |aid: &str| -> i64 {
+            c.query_row(
+                "SELECT compat_outstanding FROM codex_actions WHERE action_id = ?1",
+                [aid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(outstanding("nq-aborted-1"), 0);
+        assert_eq!(outstanding("nq-malformed-1"), 1);
+        assert_eq!(outstanding("nq-gen-1"), 1);
+
+        // 验证 clear_interrupt_pending_pause_conn 只清 interrupt_pending、保留 user_pause
+        c.execute(
+            "INSERT INTO codex_queue_pause (thread_id, paused_at, pause_reason, pause_token)
+             VALUES (?1, ?2, 'interrupt_pending', 'tok-auto')",
+            params![THREAD, now],
+        )
+        .unwrap();
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 1);
+        assert!(queue_pause_conn(&c, THREAD).unwrap().is_none());
+
+        c.execute(
+            "INSERT INTO codex_queue_pause (thread_id, paused_at, pause_reason, pause_token)
+             VALUES (?1, ?2, 'user_pause', 'tok-user')",
+            params![THREAD, now],
+        )
+        .unwrap();
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 0);
+        assert!(queue_pause_conn(&c, THREAD).unwrap().is_some());
     }
 }
