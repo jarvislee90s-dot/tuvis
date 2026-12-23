@@ -1358,9 +1358,7 @@ impl WindowsDispatchReady {
         hub: &NativeHub,
         before_send: impl FnOnce() -> Result<(), NativeError>,
     ) -> Result<super::super::client::NativeWriteReply, NativeError> {
-        if !hub.windows_dispatch_current(&self) {
-            return Err(source_changed());
-        }
+        dispatch_state_result(hub.windows_dispatch_state(&self))?;
         let target = self.target().clone();
         let Self {
             sealed,
@@ -1369,38 +1367,30 @@ impl WindowsDispatchReady {
             confirmation,
             ..
         } = self;
+        let check_pre_send = || {
+            if !hub.windows_dispatch_unique(&binding)
+                || !bridge.confirmation_matches(
+                    &confirmation,
+                    &target.session_id,
+                    &target.directory,
+                )
+            {
+                return Err(source_changed());
+            }
+            dispatch_state_result(hub.windows_subscription_source_state(&binding))
+        };
         let result = binding
             .source
             .client
             .send_sealed_action_checked(sealed, || {
-                if hub.windows_dispatch_unique(&binding)
-                    && hub.windows_subscription_current(&binding)
-                    && bridge.confirmation_matches(
-                        &confirmation,
-                        &target.session_id,
-                        &target.directory,
-                    )
-                {
-                    before_send()?;
-                    // **写前最后一次复核放宽 revision**：`before_send` 内的账本
-                    // 读取/计时与正常投影刷新都可能推进共享 revision，但那不代表
-                    // 换代。这里只要求同一来源指针/绑定令牌/订阅代际与桥确认仍
-                    // 成立；目标身份（会话/目录/服务/窗口）不因此放宽。
-                    if hub.windows_dispatch_unique(&binding)
-                        && hub.windows_subscription_source_current(&binding)
-                        && bridge.confirmation_matches(
-                            &confirmation,
-                            &target.session_id,
-                            &target.directory,
-                        )
-                    {
-                        Ok(())
-                    } else {
-                        Err(source_changed())
-                    }
-                } else {
-                    Err(source_changed())
-                }
+                check_pre_send()?;
+                before_send()?;
+                // **写前复核放宽 revision 并区分三态**：正常投影刷新与 `before_send`
+                // 内的账本读取/计时都可能推进共享 revision，那不代表换代。这里统一使用
+                // `windows_subscription_source_state`（只核对代际、描述符、窗口观察、
+                // 同一 source 指针、未撤权与绑定令牌）；`Busy` 返回 `OC_READ_BUSY`，
+                // 仅 `Invalid` 或窗口/桥失效返回 `OC_GENERATION_MISMATCH`。
+                check_pre_send()
             })
             .await?;
         // **发送成功后不再按 revision 复核**：本次 prompt 的正常投影刷新会让
@@ -1438,6 +1428,14 @@ fn source_changed() -> NativeError {
         codes::OC_GENERATION_MISMATCH,
         "native source changed during projection",
     )
+}
+
+fn dispatch_state_result(state: WindowsSubscriptionState) -> Result<(), NativeError> {
+    match state {
+        WindowsSubscriptionState::Current => Ok(()),
+        WindowsSubscriptionState::Busy => Err(read_busy()),
+        WindowsSubscriptionState::Invalid => Err(source_changed()),
+    }
 }
 
 /// 逐窗路由缺行/不匹配/非 active：本端对该窗没有写权（零改写，不自动建行）。
@@ -1497,16 +1495,33 @@ fn windows_window_capabilities(
     effective
 }
 
-/// 无等待取投影状态锁：poisoned 保留既有 `state_lock()` 的「取出内部值继续」
-/// 语义，只有 `WouldBlock` 才是真正的忙 → 503。用于持有窗口许可或上游投影锁
-/// 时不能排队的只读路径（表单结果、SSE 握手订阅）。
+/// 有界短退避取投影状态锁：首次 `try_lock()` 成功则 0ms 立即返回；
+/// 遇 `WouldBlock` 最多重试 5 次 × 3ms（上限 15ms），仍忙才返回 `OC_READ_BUSY`。
+/// poisoned 保留既有 `state_lock()` 的「取出内部值继续」语义。
+const STATE_TRY_LOCK_MAX_RETRIES: usize = 5;
+const STATE_TRY_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(3);
+
 impl HubInner {
-    fn try_state_lock(&self) -> Result<std::sync::MutexGuard<'_, State>, NativeError> {
-        match self.state.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => Err(read_busy()),
+    fn try_lock_state_bounded(&self) -> Result<std::sync::MutexGuard<'_, State>, NativeError> {
+        for attempt in 0..=STATE_TRY_LOCK_MAX_RETRIES {
+            match self.state.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock)
+                    if attempt < STATE_TRY_LOCK_MAX_RETRIES =>
+                {
+                    std::thread::sleep(STATE_TRY_LOCK_RETRY_DELAY);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return Err(read_busy()),
+            }
         }
+        Err(read_busy())
+    }
+
+    fn try_state_lock(&self) -> Result<std::sync::MutexGuard<'_, State>, NativeError> {
+        self.try_lock_state_bounded()
     }
 
     /// 读取同窗键上次已验证的展示元数据。只按完整窗键 + 窗口身份哈希命中；
@@ -4655,7 +4670,7 @@ impl NativeHub {
             .windows_read_permit(&binding.key)
             .lock_owned()
             .await;
-        match self.windows_subscription_state(&binding) {
+        match self.windows_subscription_source_state(&binding) {
             WindowsSubscriptionState::Current => {}
             WindowsSubscriptionState::Busy => return Err(read_busy()),
             WindowsSubscriptionState::Invalid => return Err(source_changed()),
@@ -4673,7 +4688,7 @@ impl NativeHub {
         if raw.binding_token != binding.binding {
             return Err(source_changed());
         }
-        match self.windows_subscription_state(&binding) {
+        match self.windows_subscription_source_state(&binding) {
             WindowsSubscriptionState::Current => {}
             WindowsSubscriptionState::Busy => return Err(read_busy()),
             WindowsSubscriptionState::Invalid => return Err(source_changed()),
@@ -4806,28 +4821,36 @@ impl NativeHub {
             sealed,
             listener_token,
         };
-        self.windows_dispatch_current(&ready)
-            .then_some(ready)
-            .ok_or_else(source_changed)
+        dispatch_state_result(self.windows_dispatch_state(&ready)).map(|()| ready)
+    }
+
+    pub(in crate::services::opencode_native) fn windows_dispatch_state(
+        &self,
+        ready: &WindowsDispatchReady,
+    ) -> WindowsSubscriptionState {
+        if ready.listener_token == 0
+            || self.http_bound_token() != ready.listener_token
+            || !ready.sealed.connection_open()
+            || !self.windows_dispatch_unique(&ready.binding)
+            || !self
+                .bridge_runtime()
+                .is_some_and(|bridge| Arc::ptr_eq(&bridge, &ready.bridge))
+            || !ready.bridge.confirmation_matches(
+                &ready.confirmation,
+                &ready.target().session_id,
+                &ready.target().directory,
+            )
+        {
+            return WindowsSubscriptionState::Invalid;
+        }
+        self.windows_subscription_source_state(&ready.binding)
     }
 
     pub(in crate::services::opencode_native) fn windows_dispatch_current(
         &self,
         ready: &WindowsDispatchReady,
     ) -> bool {
-        ready.listener_token != 0
-            && self.http_bound_token() == ready.listener_token
-            && ready.sealed.connection_open()
-            && self.windows_dispatch_unique(&ready.binding)
-            && self.windows_subscription_current(&ready.binding)
-            && self
-                .bridge_runtime()
-                .is_some_and(|bridge| Arc::ptr_eq(&bridge, &ready.bridge))
-            && ready.bridge.confirmation_matches(
-                &ready.confirmation,
-                &ready.target().session_id,
-                &ready.target().directory,
-            )
+        self.windows_dispatch_state(ready) == WindowsSubscriptionState::Current
     }
 
     pub(crate) async fn windows_readonly_candidate(
@@ -5182,8 +5205,8 @@ impl NativeHub {
         ) {
             return WindowsSubscriptionState::Invalid;
         }
-        // 共享投影锁：读侧不得在这里等待（会拖住窗口许可与共享补读泵）。
-        let Ok(state) = self.inner.state.try_lock() else {
+        // 共享投影锁：经有界短退避（上限 15ms）获取，仍忙则返回 Busy。
+        let Ok(state) = self.inner.try_lock_state_bounded() else {
             return WindowsSubscriptionState::Busy;
         };
         if self.inner.epoch() != binding.epoch
@@ -5235,10 +5258,22 @@ impl NativeHub {
         ) {
             return WindowsSubscriptionState::Invalid;
         }
-        let Ok(state) = self.inner.state.try_lock() else {
+        let Ok(state) = self.inner.try_lock_state_bounded() else {
             return WindowsSubscriptionState::Busy;
         };
-        if self.inner.epoch() == binding.epoch
+        if self.windows_subscription_source_slot_matches(&state, binding) {
+            WindowsSubscriptionState::Current
+        } else {
+            WindowsSubscriptionState::Invalid
+        }
+    }
+
+    fn windows_subscription_source_slot_matches(
+        &self,
+        state: &State,
+        binding: &WindowsReadSubscription,
+    ) -> bool {
+        self.inner.epoch() == binding.epoch
             && state
                 .windows_sources
                 .get(&binding.runtime)
@@ -5251,16 +5286,6 @@ impl NativeHub {
                             .and_then(|entry| entry.snapshot.as_ref())
                             .is_some_and(|snap| snap.binding_token == binding.binding)
                 })
-        {
-            WindowsSubscriptionState::Current
-        } else {
-            WindowsSubscriptionState::Invalid
-        }
-    }
-
-    /// 写前只接受 `Current`：锁忙/读错一律 fail closed。
-    fn windows_subscription_source_current(&self, binding: &WindowsReadSubscription) -> bool {
-        self.windows_subscription_source_state(binding) == WindowsSubscriptionState::Current
     }
 
     /// 从已发布的同窗绑定读取 agent；不认领路由，也不借模式写能力放行。
@@ -6931,5 +6956,278 @@ impl HubInner {
         }
         state.windows_sources.remove(runtime);
         true
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dispatch_lock_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn test_hub() -> NativeHub {
+        NativeHub::with_sources(
+            DeviceStore::memory(),
+            DiscoveryInput {
+                state_file: PathBuf::from("unused-dispatch-lock-state.json"),
+                home: PathBuf::from("unused-dispatch-lock-home"),
+            },
+            Arc::new(|_| None),
+            None,
+            None,
+        )
+    }
+
+    fn test_binding(
+        hub: &NativeHub,
+        port: u16,
+        binding_token: &str,
+    ) -> (WindowsReadSubscription, Arc<Source>) {
+        let runtime = RuntimeKey {
+            service_id: "windows-dispatch-lock-test".into(),
+            pid: std::process::id(),
+            started_at_ms: 1_700_000_000_000,
+        };
+        let descriptor = ServiceDescriptor {
+            runtime: runtime.clone(),
+            endpoint: reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).expect("loopback"),
+            password: "dispatch-lock-password".into(),
+            version: "2.4.1".into(),
+            explicit: true,
+        };
+        let client = Arc::new(NativeClient::new(descriptor.clone()).expect("loopback client"));
+        let source = Arc::new(Source {
+            descriptor,
+            client,
+            capabilities: BTreeMap::new(),
+            contract_attachments: false,
+            contract_steer: false,
+            contract_sha256: String::new(),
+        });
+        let window = crate::services::opencode_native::binding_gate::LockedWindow {
+            pid: std::process::id(),
+            started_at_ms: 1_700_000_100_000,
+            boot: Some("boot-test".into()),
+        };
+        let key = WindowsWindowKey {
+            session_id: "ses_dispatch_lock".into(),
+            pid: window.pid,
+            started_at_ms: window.started_at_ms,
+            boot: "boot-test".into(),
+        };
+        let peer = VerifiedPeer {
+            address: ([127, 0, 0, 1], port).into(),
+            pid: std::process::id(),
+            creation: 1,
+        };
+        let evidence = ReadEvidence {
+            window,
+            creation: 1,
+            peer,
+            scope: "scope-test".into(),
+            location: "E:/unused".into(),
+            project_id: None,
+            window_identity: Some("id-test".into()),
+            published_at: Instant::now(),
+        };
+        let epoch = hub.inner.epoch();
+        let target = NativeTarget {
+            runtime: runtime.clone(),
+            session_id: key.session_id.clone(),
+            directory: PathBuf::from("E:/unused"),
+        };
+        let card = Session {
+            id: key.session_id.clone(),
+            agent_type: crate::session::AgentType::OpenCode,
+            project_name: "unused".into(),
+            project_path: "E:/unused".into(),
+            title: None,
+            git_branch: None,
+            github_url: None,
+            status: crate::session::SessionStatus::Idle,
+            turn_termination: crate::session::TurnTermination::Unknown,
+            last_message: None,
+            last_message_role: None,
+            last_message_subagent_report: false,
+            flap_from_subagent_activity: false,
+            last_activity_at: String::new(),
+            pid: key.pid,
+            cpu_usage: 0.0,
+            active_subagent_count: 0,
+            form: crate::session::ProcessForm::Cli,
+            jump_supported: false,
+            unread: false,
+            unread_turned_green_at_ms: None,
+            dsh_instance_id: None,
+            dsh_subagent: None,
+        };
+        let snapshot = Arc::new(Snapshot {
+            source_client: Arc::clone(&source.client),
+            native_title: None,
+            native_updated_at_ms: None,
+            message_ids: BTreeMap::new(),
+            tool_call_ids: BTreeMap::new(),
+            question_answers: BTreeMap::new(),
+            session: card,
+            target,
+            capabilities: BTreeMap::new(),
+            contract_attachments: true,
+            contract_steer: true,
+            contract_sha256: String::new(),
+            local_queue_admission: None,
+            messages: Vec::new(),
+            files: BTreeMap::new(),
+            complete: true,
+            partial_reason: None,
+            pending: Vec::new(),
+            pending_unavailable: None,
+            forms_unavailable: None,
+            permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
+            inbox: Vec::new(),
+            runtime_state: "idle".into(),
+            service_url: source.descriptor.endpoint.to_string(),
+            permission_rules: Vec::new(),
+            permission_rules_known: true,
+            model: None,
+            binding_token: binding_token.to_owned(),
+        });
+        let mut state = hub.inner.state_lock();
+        let mut entry = Entry::new();
+        entry.snapshot = Some(snapshot);
+        let mut entries = HashMap::new();
+        entries.insert(key.clone(), entry);
+        let mut windows = HashMap::new();
+        windows.insert(key.clone(), evidence.clone());
+        state.windows_sources.insert(
+            runtime.clone(),
+            WindowsSourceState {
+                source: Arc::clone(&source),
+                revision: 1,
+                last_view: Instant::now(),
+                entries,
+                windows,
+                last_verified_view_route: None,
+                pump: None,
+            },
+        );
+        drop(state);
+        (
+            WindowsReadSubscription {
+                runtime,
+                key,
+                revision: 1,
+                epoch,
+                source: Arc::clone(&source),
+                binding: binding_token.to_owned(),
+                evidence,
+            },
+            source,
+        )
+    }
+
+    #[test]
+    fn try_lock_state_bounded_retries_brief_contention_and_succeeds() {
+        let hub = test_hub();
+        let inner = Arc::clone(&hub.inner);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = inner.state_lock();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(8));
+        });
+        locked_rx.recv().unwrap();
+        assert!(hub.inner.try_lock_state_bounded().is_ok());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn try_lock_state_bounded_returns_read_busy_on_long_lock() {
+        let hub = test_hub();
+        let inner = Arc::clone(&hub.inner);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = inner.state_lock();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+        });
+        locked_rx.recv().unwrap();
+        let started = Instant::now();
+        let err = match hub.inner.try_lock_state_bounded() {
+            Ok(_) => panic!("long lock must return OC_READ_BUSY"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(err.code, codes::OC_READ_BUSY);
+        assert!(
+            elapsed < Duration::from_millis(110),
+            "try_lock_state_bounded waited too long: {elapsed:?}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn source_slot_matches_ignores_revision_increment_and_rejects_real_invalidation() {
+        let hub = test_hub();
+        let (binding, source) = test_binding(&hub, 49_201, "tok-1");
+        {
+            let mut state = hub.inner.state_lock();
+            let slot = state.windows_sources.get_mut(&binding.runtime).unwrap();
+            slot.revision = 42;
+            assert!(
+                hub.windows_subscription_source_slot_matches(&state, &binding),
+                "normal slot.revision increment must not invalidate source binding"
+            );
+        }
+
+        // binding_token 变化必须拒绝
+        let mut wrong_token = WindowsReadSubscription {
+            runtime: binding.runtime.clone(),
+            key: binding.key.clone(),
+            revision: binding.revision,
+            epoch: binding.epoch,
+            source: Arc::clone(&binding.source),
+            binding: "tok-other".into(),
+            evidence: binding.evidence.clone(),
+        };
+        {
+            let state = hub.inner.state_lock();
+            assert!(!hub.windows_subscription_source_slot_matches(&state, &wrong_token));
+        }
+
+        // epoch 变化必须拒绝
+        wrong_token.binding = "tok-1".into();
+        wrong_token.epoch = binding.epoch + 1;
+        {
+            let state = hub.inner.state_lock();
+            assert!(!hub.windows_subscription_source_slot_matches(&state, &wrong_token));
+        }
+
+        // client 撤权必须拒绝
+        source.client.invalidate();
+        {
+            let state = hub.inner.state_lock();
+            assert!(!hub.windows_subscription_source_slot_matches(&state, &binding));
+        }
+    }
+
+    #[test]
+    fn dispatch_state_result_distinguishes_busy_from_generation_mismatch() {
+        assert!(dispatch_state_result(WindowsSubscriptionState::Current).is_ok());
+        assert_eq!(
+            dispatch_state_result(WindowsSubscriptionState::Busy)
+                .unwrap_err()
+                .code,
+            codes::OC_READ_BUSY
+        );
+        assert_eq!(
+            dispatch_state_result(WindowsSubscriptionState::Invalid)
+                .unwrap_err()
+                .code,
+            codes::OC_GENERATION_MISMATCH
+        );
     }
 }

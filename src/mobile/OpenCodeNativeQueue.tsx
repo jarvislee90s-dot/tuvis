@@ -3,6 +3,7 @@ import i18n from "@/i18n";
 import { ApiError } from "./api";
 import { queuePreview } from "./queuePreview";
 import {
+  abandonUnconfirmedOpenCodeAction,
   confirmOpenCodeActionUnknown,
   fetchNativeOutbox,
   isConclusiveAction,
@@ -19,6 +20,33 @@ import {
   type OutboxSnapshot,
 } from "./opencodeNativeApi";
 import { operationState, type OperationDecision } from "./opencodeOperationState";
+
+/** 将本地排队项的后端原因码映射为国际化文案键。 */
+function queuedReasonKey(reasonCode: string): string {
+  switch (reasonCode) {
+    case "OC_BINDING_STALE":
+      return "needsRebind";
+    case "OC_ATTACHMENT_REFUSED":
+      return "attachmentUnavailable";
+    case "OC_ACTION_CONFLICT":
+      return "waitingPreviousTurn";
+    case "OC_GENERATION_MISMATCH":
+      return "generationMismatch";
+    case "OC_ROUTE_WINDOW_MISMATCH":
+      return "routeWindowMismatch";
+    case "previous_turn_unconfirmed":
+    case "turn_end_unconfirmed":
+    case "waiting_previous_turn_end":
+      return "waitingTurnEnd";
+    case "OC_READ_BUSY":
+      return "readBusy";
+    case "paused":
+    case "outbox_paused":
+      return "pausedInline";
+    default:
+      return "waitingConnection";
+  }
+}
 
 export interface OutboxPauseControl {
   paused: boolean;
@@ -607,6 +635,33 @@ export default function OpenCodeNativeQueue({
       }
     }
   };
+  /** D25：队列区 `unconfirmed` 行就地「放弃本次核对」。成功或 404 时刷新列表，失败则提示错误；不重发。 */
+  const abandonNative = async (actionId: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(false);
+    const epoch = loadEpoch.current;
+    try {
+      const action = await abandonUnconfirmedOpenCodeAction(actionId);
+      if (loadEpoch.current !== epoch) return;
+      const converged =
+        isConclusiveAction(action) ||
+        (action.state === "not_sent" && Boolean(action.reasonCode)) ||
+        ((action.state === "unconfirmed" || action.state === "acknowledged") &&
+          action.reasonCode === "user_abandoned");
+      if (!converged) setError(true);
+    } catch (e) {
+      if (loadEpoch.current !== epoch) return;
+      if (!(e instanceof ApiError && e.status === 404)) setError(true);
+    } finally {
+      if (loadEpoch.current === epoch) {
+        busyRef.current = false;
+        setBusy(false);
+        void load();
+      }
+    }
+  };
   // B3（忙时队列可见性）：兔维斯拥有且尚未派发的本地项（queued / not_sent）**全部列出**，
   // 不再因「未暂停、无 reasonCode」把正常排队项过滤掉——连发 2 条必须能看到列表、
   // 暂停、单条撤回与插队入口。reasonCode / 孤儿文案照旧显示（原样保留）。
@@ -615,15 +670,19 @@ export default function OpenCodeNativeQueue({
   // `scope` / 「恢复本地派发」整块删除；暂停状态只经 `onPausedChange` 上报给面板，
   // 由发送键体现（禁用 + 简短文案）。暂停期间本地待发项仍列在这里（可撤回）。
   const entries = snapshot?.items ?? [];
-  /** 本地待发（兔维斯仍在本地持有、尚未派发）：queued / not_sent 全列。
-   *  已受理 / 已确认的原生项不在此列。 */
+  /** 本地待发（兔维斯仍在本地持有、尚未派发）：queued 与无理由裸孤儿 not_sent。
+   *  带 reasonCode 的 not_sent 属于已撤回/已作废的终态墓碑（无可执行动作），不再滞留展示。 */
   const localAttention = entries.filter(
-    (item) => item.owner === "tuvis" && (item.state === "queued" || item.state === "not_sent")
+    (item) =>
+      item.owner === "tuvis" &&
+      (item.state === "queued" || (item.state === "not_sent" && !item.reasonCode))
   );
-  /** 结果未知的原生发送仍需只读核对；已受理/已确认不再列。 */
+  /** 结果未知的原生发送仍需只读核对；已受理/已确认及本设备已放弃不再列。 */
   const nativeAttention = entries.filter(
     (item) =>
-      item.owner === "native" && (item.state === "unconfirmed" || item.state === "dispatching")
+      item.owner === "native" &&
+      (item.state === "unconfirmed" || item.state === "dispatching") &&
+      item.reasonCode !== "user_abandoned"
   );
   // `loadError` 只在**本组件自己**能给出解释时才值得建框：`readFailed` 表示会话级读取
   // 失败已由面板统一解释，此时再建一个空外框只会多出一块没有内容的区域（复审 I-2）。
@@ -644,20 +703,19 @@ export default function OpenCodeNativeQueue({
       data-testid="native-outbox"
       className="mb-3 space-y-2 rounded-lg border border-[var(--bd)] p-3 text-xs"
     >
-      {/* 暂停/恢复的**唯一**入口：只在本组件已因「有待发项」出现时附一行小字，
-          不单独成框、不常驻。暂停语义 = 只拦兔维斯尚未派发的消息。 */}
-      {localAttention.length > 0 && (
+      {/* 异常暂停态时保留恢复派发入口（与 OpenCodeNativePanel 弹窗口径一致）；
+          未暂停时不展示「暂停派发」按钮。 */}
+      {localAttention.length > 0 && snapshot?.paused === true && (
         <p data-testid="outbox-pause-line" className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             data-testid="outbox-pause"
-            disabled={disabledLocal || snapshot === null || (snapshot.paused && disabledNative)}
+            disabled={disabledLocal || disabledNative}
             onClick={() =>
-              snapshot &&
               void execute(
                 {
                   kind: "set_outbox_paused",
-                  paused: !snapshot.paused,
+                  paused: false,
                   expectedRevision: snapshot.revision,
                 },
                 undefined,
@@ -666,9 +724,9 @@ export default function OpenCodeNativeQueue({
             }
             className="underline disabled:opacity-50"
           >
-            {snapshot?.paused ? t("resume") : t("pause")}
+            {t("resume")}
           </button>
-          {snapshot?.paused && <span className="text-[var(--mut)]">{t("pausedInline")}</span>}
+          <span className="text-[var(--mut)]">{t("pausedInline")}</span>
         </p>
       )}
       {historyIncomplete && (
@@ -768,6 +826,9 @@ export default function OpenCodeNativeQueue({
                     const isIdleState = (state?: string) =>
                       state === "idle" || Boolean(state?.startsWith("idle:"));
                     const isIdleMode = isIdleState(runtimeState);
+                    // D24（2026-12-23 修订）：无可靠实时打断 steer 时隐藏非空闲态（运行中/未知态）
+                    // 的「插队」按钮；仅保留空闲态的「立即发送」。
+                    if (!SHOW_OPENCODE_STEER_CONTROLS && !isIdleMode) return null;
                     const isBusyMode =
                       runtimeState === "running" ||
                       (runtimeState === undefined && Boolean(objectRevision));
@@ -811,14 +872,14 @@ export default function OpenCodeNativeQueue({
                       !disabledPrioritize && hasRequiredRevisions
                     );
                     if (prioritizeState === "hidden") return null;
-                    const disabledReason =
-                      prioritizeState === "enabled"
-                        ? undefined
-                        : paused
-                          ? t("prioritizePaused")
-                          : !hasRequiredRevisions
-                            ? t("prioritizeMissingRevision")
-                            : undefined;
+                    let disabledReason: string | undefined;
+                    if (prioritizeState !== "enabled") {
+                      if (paused) {
+                        disabledReason = t("prioritizePaused");
+                      } else if (!hasRequiredRevisions) {
+                        disabledReason = t("prioritizeMissingRevision");
+                      }
+                    }
                     return (
                       <span className="inline-flex shrink-0 items-center gap-1">
                         <button
@@ -1059,28 +1120,7 @@ export default function OpenCodeNativeQueue({
             </div>
             {item.reasonCode && item.state === "queued" && (
               <p className="mt-0.5 text-[var(--status-warn)]">
-                {t(
-                  item.reasonCode === "OC_BINDING_STALE"
-                    ? "needsRebind"
-                    : item.reasonCode === "OC_ATTACHMENT_REFUSED"
-                      ? "attachmentUnavailable"
-                      : item.reasonCode === "OC_ACTION_CONFLICT"
-                        ? "waitingPreviousTurn"
-                        : item.reasonCode === "OC_GENERATION_MISMATCH"
-                          ? "generationMismatch"
-                          : item.reasonCode === "OC_ROUTE_WINDOW_MISMATCH"
-                            ? "routeWindowMismatch"
-                            : item.reasonCode === "previous_turn_unconfirmed" ||
-                                item.reasonCode === "turn_end_unconfirmed" ||
-                                item.reasonCode === "waiting_previous_turn_end"
-                              ? "waitingTurnEnd"
-                              : item.reasonCode === "OC_READ_BUSY"
-                                ? "readBusy"
-                                : item.reasonCode === "paused" ||
-                                    item.reasonCode === "outbox_paused"
-                                  ? "pausedInline"
-                                  : "waitingConnection"
-                )}
+                {t(queuedReasonKey(item.reasonCode))}
               </p>
             )}
           </div>
@@ -1106,6 +1146,18 @@ export default function OpenCodeNativeQueue({
           >
             {t("verify")}
           </button>
+          {item.state === "unconfirmed" && (
+            <button
+              type="button"
+              data-testid={`outbox-abandon-${item.actionId}`}
+              aria-label={`${i18n.t("mobile.openCodeNative.unresolvedActions.abandon")}: ${item.textSummary}`}
+              disabled={busy}
+              onClick={() => void abandonNative(item.actionId)}
+              className="mt-1 ml-2 underline disabled:opacity-50"
+            >
+              {i18n.t("mobile.openCodeNative.unresolvedActions.abandon")}
+            </button>
+          )}
           {confirmUnknownAllowed && item.state === "unconfirmed" && (
             <button
               type="button"

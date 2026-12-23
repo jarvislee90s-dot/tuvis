@@ -305,8 +305,18 @@ impl DeviceStore {
             Self::Global => &*crate::database::connection::DB,
             Self::Owned(arc) => &**arc,
         };
-        let guard = mutex.try_lock().ok()?;
-        Some(f(&guard))
+        const MAX_RETRIES: usize = 6;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+        for attempt in 0..=MAX_RETRIES {
+            match mutex.try_lock() {
+                Ok(guard) => return Some(f(&guard)),
+                Err(std::sync::TryLockError::WouldBlock) if attempt < MAX_RETRIES => {
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     fn with_core<R>(
@@ -690,5 +700,45 @@ mod tests {
         persist_device(&conn, &dev("d1", "UA", "1.1.1.1", 1000)).unwrap();
         assert_eq!(device_name(&conn, "d1"), "自报名-d1");
         assert_eq!(device_name(&conn, "no-such"), "unknown");
+    }
+
+    #[test]
+    fn try_with_retries_brief_contention_and_succeeds() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(memory_conn()));
+        let store = DeviceStore::Owned(std::sync::Arc::clone(&mutex));
+        let holder = std::sync::Arc::clone(&mutex);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        locked_rx.recv().unwrap();
+        let result = store.try_with(|conn| total_rows(conn));
+        handle.join().unwrap();
+        assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn try_with_returns_none_within_bounded_time_on_long_lock() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(memory_conn()));
+        let store = DeviceStore::Owned(std::sync::Arc::clone(&mutex));
+        let holder = std::sync::Arc::clone(&mutex);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let result = store.try_with(|conn| total_rows(conn));
+        let elapsed = started.elapsed();
+        assert_eq!(result, None);
+        assert!(
+            elapsed < std::time::Duration::from_millis(110),
+            "try_with waited too long on contention: {elapsed:?}"
+        );
+        handle.join().unwrap();
     }
 }

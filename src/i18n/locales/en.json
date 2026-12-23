@@ -4551,7 +4551,8 @@
         "switchReadbackPending": "The switch was submitted, but the current mode has not been read back yet. Read again to confirm.",
         "modeBusy": "Wait for the current turn to finish before switching.",
         "modelReadOnly": "Current session model (read-only)",
-        "readStale": "The switch was committed, but reading the current mode failed. Use Retry to confirm."
+        "readStale": "The switch was committed, but reading the current mode failed. Use Retry to confirm.",
+        "switchBlockedByUnresolved": "A mode switch action is still unconfirmed, so switching is disabled. Verify its result or give up this check first."
       },
       "stop": {
         "action": "Stop current turn",
@@ -4628,6 +4629,9 @@
         "rowLabel": "{{kind}}, target: {{targetId}}",
         "verify": "Verify result",
         "verifying": "Verifying…",
+        "abandon": "Give up this check",
+        "abandoning": "Giving up…",
+        "abandonFailed": "Failed to give up this check; the record was kept. Retry — nothing will be resent.",
         "checkFailed": "This verification got no conclusion (timeout or connection failure): retry — nothing will be resent.",
         "notFound": "This action has not shown up yet and the result is still unconfirmed: verify again shortly — nothing will be resent.",
         "unknownDisposition": "The current state cannot prove this action took effect; it will not be resent. Check the desktop first, or explicitly abandon the pending action by returning to the legacy input path.",

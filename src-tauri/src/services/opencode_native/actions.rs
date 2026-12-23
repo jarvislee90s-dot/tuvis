@@ -3750,7 +3750,7 @@ impl NativeHub {
                     let _ = self.store().with(|conn| {
                         conn.execute(
                             "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 \
-                             WHERE action_id=?1 AND state='queued' AND (reason_code IS NULL OR reason_code IN ('waiting_previous_turn_end', 'previous_turn_unconfirmed', 'turn_end_unconfirmed', 'paused', 'OC_READ_BUSY'))",
+                             WHERE action_id=?1 AND state='queued' AND (reason_code IS NULL OR reason_code IN ('waiting_previous_turn_end', 'previous_turn_unconfirmed', 'turn_end_unconfirmed', 'paused', 'OC_READ_BUSY', 'OC_ACTION_CONFLICT'))",
                             rusqlite::params![action_id, reason, now_ms()],
                         )
                     });
@@ -3944,6 +3944,74 @@ impl NativeHub {
     ///
     /// 出参为 `acknowledged`/`unconfirmed` 行附加 [`Self::with_runtime_dead`]
     /// 的行代际呈现面（M3）：核对没收敛的死代际行，回执当场告诉前端出口在场。
+    /// 收敛非在飞的裸 `not_sent(reason=NULL)` 孤儿行（D25）：
+    /// - 若仍在本进程 `active_in_flight()` 或 `prioritize_pair_in_flight()` 中，原样返回（不抢在飞协程）；
+    /// - 否则在账本事务内复核设备有效 + 属主 + 行仍为 `NotSent && reason_code.is_none()`，
+    ///   再次检查在飞集合后调用 `dao::apply_finish_conn` 写入终态墓碑并释放 `opencode_native_claims` 占用。
+    fn converge_orphan_not_sent(
+        &self,
+        device_id: &str,
+        action_id: &str,
+        reason: &str,
+    ) -> Result<ActionView, NativeError> {
+        let view = self.store().with(|conn| {
+            let now = now_ms();
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
+            if !crate::remote::pairing::device_valid(&tx, device_id, now) {
+                return Err(NativeError::new(
+                    codes::OC_UNAUTHORIZED,
+                    "device is no longer paired",
+                ));
+            }
+            let current = dao::get_action_conn(&tx, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            if current.state != ActionState::NotSent
+                || current.reason_code.is_some()
+                || self.active_in_flight().iter().any(|id| id == action_id)
+                || self.prioritize_pair_in_flight(action_id)
+            {
+                return Ok(view_of(&current));
+            }
+            match dao::apply_finish_conn(
+                &tx,
+                action_id,
+                ActionState::NotSent,
+                None,
+                Some(reason),
+                now,
+            )
+            .map_err(store_error)?
+            {
+                FinishDao::Applied => {}
+                FinishDao::Illegal => {
+                    return Err(NativeError::new(
+                        action_codes::STATE,
+                        "native action state transition is not allowed",
+                    ))
+                }
+                FinishDao::NotFound => {
+                    return Err(NativeError::new(
+                        action_codes::NOT_FOUND,
+                        "native action not found",
+                    ))
+                }
+            }
+            let updated = dao::get_action_conn(&tx, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            tx.commit().map_err(store_error)?;
+            Ok(view_of(&updated))
+        })?;
+        self.with_runtime_dead(device_id, action_id, view)
+    }
+
     pub async fn verify(
         &self,
         device_id: &str,
@@ -4114,6 +4182,9 @@ impl NativeHub {
     ) -> Result<ActionView, NativeError> {
         // 无证据/不可核对的形态：不经上游，直接由受保护出口返回当前视图。
         let keep = || self.windows_action_exit(device_id, action_id, None, None, None);
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         if !matches!(
             row.state,
             ActionState::Dispatching | ActionState::Acknowledged | ActionState::Unconfirmed
@@ -4460,6 +4531,9 @@ impl NativeHub {
         if in_flight_prioritize_pair(self, action_id) {
             return Ok(current);
         }
+        if current.state == ActionState::NotSent && current.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         if !matches!(
             current.state,
             ActionState::Dispatching | ActionState::Acknowledged | ActionState::Unconfirmed
@@ -4467,6 +4541,9 @@ impl NativeHub {
             return Ok(current);
         }
         let row = store.locate(device_id, action_id)?;
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         // 只在「结果不明（含派发中被取消的 dispatching）」时回读；未派发与终态没有
         // 可证明的转移。
         if !matches!(
@@ -4724,10 +4801,10 @@ impl NativeHub {
         self.with_runtime_dead(device_id, action_id, view)
     }
 
-    /// 用户在本设备显式「放弃等待」一个 `unconfirmed` 动作：
-    /// - 仅核验属主设备（`locate`）；非 `unconfirmed` 状态零写原样返回；
+    /// 用户在本设备显式「放弃等待」一个 `unconfirmed` 或 `acknowledged` 动作：
+    /// - 仅核验属主设备（`locate`）；非 `unconfirmed` / `acknowledged` 状态零写原样返回；
     /// - 若为 `send` / `rebind_outbox`，先在锁外做一次只读回读；若命中正式消息 ID，
-    ///   在账本锁内（复核 `device_valid` + 属主 + 仍为 `unconfirmed`）收敛为 `confirmed`；
+    ///   在账本锁内（复核 `device_valid` + 属主 + 仍为 `unconfirmed` / `acknowledged`）收敛为 `confirmed`；
     /// - 否则在账本锁内仅写入 `reason_code = reason_words::USER_ABANDONED`，绝不改写
     ///   `state`、绝不重发；仅解除同设备后续发送屏障，跨设备仍硬阻断。
     pub async fn abandon_unconfirmed(
@@ -4737,7 +4814,17 @@ impl NativeHub {
     ) -> Result<ActionView, NativeError> {
         let store = self.action_store();
         let row = store.locate(device_id, action_id)?;
-        if row.state != ActionState::Unconfirmed {
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(
+                device_id,
+                action_id,
+                reason_words::USER_ABANDONED,
+            );
+        }
+        if !matches!(
+            row.state,
+            ActionState::Unconfirmed | ActionState::Acknowledged
+        ) {
             return Ok(view_of(&row));
         }
         let native_id = if matches!(row.operation.as_str(), "send" | "rebind_outbox") {
@@ -4760,7 +4847,10 @@ impl NativeHub {
                 .ok_or_else(|| {
                     NativeError::new(action_codes::NOT_FOUND, "native action not found")
                 })?;
-            if current.state != ActionState::Unconfirmed {
+            if !matches!(
+                current.state,
+                ActionState::Unconfirmed | ActionState::Acknowledged
+            ) {
                 return Ok(view_of(&current));
             }
             if let Some(nid) = native_id.as_deref() {
@@ -4790,7 +4880,7 @@ impl NativeHub {
                 }
             } else {
                 conn.execute(
-                    "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 WHERE action_id=?1 AND device_id=?4 AND state='unconfirmed'",
+                    "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 WHERE action_id=?1 AND device_id=?4 AND state IN ('unconfirmed', 'acknowledged')",
                     rusqlite::params![action_id, reason_words::USER_ABANDONED, now, device_id],
                 )
                 .map_err(store_error)?;
@@ -5242,39 +5332,63 @@ impl NativeHub {
         let windows_anchor = if snapshot.source_client.verified_peer().is_some() {
             let load = || {
                 let identity = self.windows_queue_identity(snapshot)?;
-                let (scope, _) = identity.scope().map_err(store_error)?;
+                let (scope, _) = identity.scope().map_err(claim_store_error)?;
                 let (_, version) = self
                     .store()
                     .with(|conn| queue::windows_action_scope(conn, &command.action_id))
-                    .map_err(store_error)?
+                    .map_err(claim_store_error)?
                     .filter(|(stored, version)| stored == &scope && version.is_some())
                     .ok_or_else(binding_stale)?;
                 Ok::<_, NativeError>((identity, scope, version))
             };
-            let anchor = match load() {
-                Ok(anchor) => anchor,
-                Err(error) => {
-                    // **写后复核 Busy 三态**（P2-0 第 4 项）：`windows_queue_identity`
-                    // 把「账本锁/读暂时不可用」折叠成 `source_changed`，但锁忙不是
-                    // 换代证据。先做一次有界只读重试；仍失败且账本锁拿不到 ⇒ Busy：
-                    // 保留原回执，按原 action ID 有界只读核对（零重投/零改派/零墓碑）。
-                    // 账本可读而复核仍不符 ⇒ Invalid：按既有受控拒绝收敛。
-                    match load() {
-                        Ok(anchor) => anchor,
-                        Err(_) => {
-                            if self.store().try_with(|_| ()).is_none() {
-                                return self
-                                    .post_write_busy_receipt(&actor.device_id, &command.action_id)
-                                    .await;
-                            }
-                            return resolve_dispatch_failure(
-                                store,
-                                &actor.device_id,
-                                &command.action_id,
-                                error,
-                            );
+            let mut last_error: Option<NativeError> = None;
+            let mut loaded = None;
+            for attempt in 0..4u8 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                match load() {
+                    Ok(anchor) => {
+                        loaded = Some(anchor);
+                        break;
+                    }
+                    Err(error) => {
+                        let busy = error.code == codes::OC_READ_BUSY
+                            || self.store().try_with(|_| ()).is_none();
+                        last_error = Some(error);
+                        if !busy {
+                            // **写后复核 Busy 三态**（P2-0 第 4 项）：`windows_queue_identity`
+                            // 把「账本锁/读暂时不可用」折叠成 `source_changed`，但锁忙不是
+                            // 换代证据。继续有界重试以区分瞬时锁忙与真实换代。
+                            continue;
                         }
                     }
+                }
+            }
+            let anchor = match loaded {
+                Some(anchor) => anchor,
+                None => {
+                    let error = last_error.unwrap_or_else(binding_stale);
+                    let busy = error.code == codes::OC_READ_BUSY
+                        || self.store().try_with(|_| ()).is_none();
+                    if busy {
+                        return self
+                            .post_write_busy_receipt(&actor.device_id, &command.action_id)
+                            .await;
+                    }
+                    let view = resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error.clone(),
+                    )?;
+                    if view.state == ActionState::NotSent && view.reason_code.is_none() {
+                        return Err(NativeError::new(
+                            codes::OC_READ_BUSY,
+                            "the native action store is temporarily unavailable",
+                        ));
+                    }
+                    return Ok(view);
                 }
             };
             Some(anchor)
@@ -7358,13 +7472,6 @@ impl NativeHub {
                             live_outbox_turn,
                             Some(SessionTurnObservation::Idle { .. })
                         );
-                        let live_state_known = matches!(
-                            live_outbox_turn,
-                            Some(
-                                SessionTurnObservation::Idle { .. }
-                                    | SessionTurnObservation::Busy { .. }
-                            )
-                        );
                         let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst)
                             && self.outbox_runtime().epoch.load(Ordering::SeqCst) == delivery_epoch;
                         // R4（P0-4）：独立硬门禁——同目标（含跨设备）存在任何未决写/控制动作
@@ -7382,9 +7489,9 @@ impl NativeHub {
                                           AND a_other.session_id = ?2
                                           AND a_other.directory = ?3
                                           AND (
-                                            a_other.state IN ('dispatching', 'acknowledged')
+                                            a_other.state = 'dispatching'
                                             OR (
-                                              a_other.state = 'unconfirmed'
+                                              a_other.state IN ('acknowledged', 'unconfirmed')
                                               AND (a_other.device_id <> ?5 OR a_other.reason_code IS NOT ?6)
                                             )
                                           )
@@ -7408,9 +7515,9 @@ impl NativeHub {
                                           AND a_other.session_id = ?2
                                           AND a_other.directory = ?3
                                           AND (
-                                            a_other.state IN ('dispatching', 'acknowledged')
+                                            a_other.state = 'dispatching'
                                             OR (
-                                              a_other.state = 'unconfirmed'
+                                              a_other.state IN ('acknowledged', 'unconfirmed')
                                               AND (a_other.device_id <> ?4 OR a_other.reason_code IS NOT ?5)
                                             )
                                           )
@@ -7434,15 +7541,15 @@ impl NativeHub {
                                 "another unresolved action is in flight for this target",
                             ));
                         }
-                        // F5（A09 / D24）+ G1 + R4：本地队列接力项必须严格通过 `auto_dispatchable`；
-                        // 未暂停的全新用户主动 `Send` 在实时状态已知（排除 Unknown/None）、无 pending
-                        // 审批/待答、同作用域无本地积压屏障时，按 D24 直发/交原生队列受理 1 次。
+                        // D24（2026-12-23 修订）：仅在会话实时空闲（`live_idle`）、无 pending
+                        // 审批/待答、未暂停、同作用域无本地积压屏障时直发 OpenCode；忙时（Busy）
+                        // 与未知态（Unknown/None）的新 `Send` 一律留兔维斯本地 `queued` 队列，零上游写。
                         let direct_native_queue = current.state == ActionState::NotSent
                             && matches!(command.operation, NativeOperation::Send(_))
                             && !paused_now
                             && claim_open
                             && live_pending_clear
-                            && live_state_known;
+                            && live_idle;
                         let has_prior_row: bool = if direct_native_queue {
                             let dir = snapshot.target.directory.to_string_lossy();
                             if let Some(scope) = outbox_scope.as_deref() {
@@ -7460,9 +7567,9 @@ impl NativeHub {
                                           AND a_prev.directory = ?3
                                           AND a_prev.reason_code IS NOT ?4
                                           AND (
-                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            a_prev.state IN ('queued', 'dispatching')
                                             OR (
-                                              a_prev.state = 'unconfirmed'
+                                              a_prev.state IN ('acknowledged', 'unconfirmed')
                                               AND (a_prev.device_id <> ?6 OR a_prev.reason_code IS NOT ?7)
                                             )
                                           )
@@ -7492,9 +7599,9 @@ impl NativeHub {
                                           AND a_prev.directory = ?3
                                           AND a_prev.reason_code IS NOT ?4
                                           AND (
-                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            a_prev.state IN ('queued', 'dispatching')
                                             OR (
-                                              a_prev.state = 'unconfirmed'
+                                              a_prev.state IN ('acknowledged', 'unconfirmed')
                                               AND (a_prev.device_id <> ?5 OR a_prev.reason_code IS NOT ?6)
                                             )
                                           )
@@ -11188,14 +11295,24 @@ fn verify_send(
             None,
         ));
     }
-    if snapshot.inbox.iter().any(|item| item.id == native_id)
-        && current != ActionState::Acknowledged
+    if snapshot.inbox.iter().any(|item| item.id == native_id) {
+        return if current != ActionState::Acknowledged {
+            Some(Outcome::terminal(
+                ActionState::Acknowledged,
+                Some(native_id),
+                None,
+            ))
+        } else {
+            None
+        };
+    }
+    if current == ActionState::Acknowledged
+        && snapshot.inbox_unavailable.is_none()
+        && snapshot.messages_unavailable.is_none()
     {
-        return Some(Outcome::terminal(
-            ActionState::Acknowledged,
-            Some(native_id),
-            None,
-        ));
+        return Some(Outcome::unconfirmed(Some(
+            reason_words::ID_ABSENT.to_string(),
+        )));
     }
     converge_if_dispatching(current, reason_words::ID_ABSENT)
 }
@@ -11968,6 +12085,16 @@ fn explicit_turn_link(item: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn record_has_non_null_error(item: &Value) -> bool {
+    let err = item.get("error").or_else(|| item.pointer("/info/error"));
+    match err {
+        Some(Value::Object(_)) => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
 fn is_record_interrupted(item: &Value) -> bool {
     item.get("interrupted").and_then(Value::as_bool) == Some(true)
         || item.pointer("/info/interrupted").and_then(Value::as_bool) == Some(true)
@@ -11975,13 +12102,9 @@ fn is_record_interrupted(item: &Value) -> bool {
             item.get("finish")
                 .or_else(|| item.pointer("/info/finish"))
                 .and_then(Value::as_str),
-            Some("abort" | "aborted" | "interrupted")
+            Some("abort" | "aborted" | "interrupted" | "error" | "cancelled" | "canceled")
         )
-        || item
-            .pointer("/error/name")
-            .or_else(|| item.pointer("/info/error/name"))
-            .and_then(Value::as_str)
-            == Some("MessageAbortedError")
+        || record_has_non_null_error(item)
         || (record_role(item) == Some("idle")
             && matches!(
                 item.get("outcome")
@@ -12002,6 +12125,25 @@ fn assistant_completed(item: &Value) -> bool {
                 .and_then(Value::as_str),
             Some("stop" | "end_turn")
         )
+}
+
+/// OpenCode 2.6.6 真实结构中 `assistant` 记录可能省略 `time.completed` 与 `finish`，
+/// 回合结束由后续独立 `idle:succeeded` 表达。仅在已满足 `assistant_completed` 或
+/// （无显式 `finish`、无显式 `error`、未命中中断/失败特征）时，允许该 `assistant`
+/// 参与 `idle:succeeded` 段终态配对。
+fn assistant_segment_eligible_for_idle(item: &Value) -> bool {
+    if assistant_completed(item) {
+        return true;
+    }
+    let has_finish = matches!(
+        item.get("finish").or_else(|| item.pointer("/info/finish")),
+        Some(v) if !v.is_null()
+    );
+    let has_error = matches!(
+        item.get("error").or_else(|| item.pointer("/info/error")),
+        Some(v) if !v.is_null()
+    );
+    !has_finish && !has_error && !is_record_interrupted(item)
 }
 
 fn assistant_links_match_expected(
@@ -12046,7 +12188,7 @@ fn evaluate_segment_terminal(
                 if !assistant_links_match_expected(item, expected_user_id, expected_turn_id) {
                     return None;
                 }
-                if assistant_completed(item) {
+                if assistant_segment_eligible_for_idle(item) {
                     last_completed_assistant_idx = Some(idx);
                 }
             }
@@ -12102,6 +12244,10 @@ fn previous_turn_terminal_from_records(
     session_turn: &SessionTurnObservation,
 ) -> Option<&'static str> {
     if !messages_complete {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=incomplete_messages expected={}",
+            expected_previous_turn_id
+        );
         return None;
     }
     let expected_busy = expected_previous_turn_id
@@ -12112,9 +12258,20 @@ fn previous_turn_terminal_from_records(
             busy: Some(busy_ts),
             ..
         } => *busy_ts,
-        _ => return None,
+        _ => {
+            log::debug!(
+                "previous_turn_terminal_from_records: None reason=not_idle_with_busy expected={}",
+                expected_previous_turn_id
+            );
+            return None;
+        }
     };
     if current_busy != expected_busy {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=busy_mismatch expected={} current={}",
+            expected_busy,
+            current_busy
+        );
         return None;
     }
     let last_user_idx = records
@@ -12135,13 +12292,20 @@ fn previous_turn_terminal_from_records(
         .filter(|s| !s.is_empty())
         .or(expected_user_id);
     let segment = &records[last_user_idx + 1..];
-    evaluate_segment_terminal(
+    let result = evaluate_segment_terminal(
         segment,
         session_turn,
         Some(expected_busy),
         expected_user_id,
         expected_turn_id,
-    )
+    );
+    if result.is_none() {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=segment_not_terminal expected={}",
+            expected_previous_turn_id
+        );
+    }
+    result
 }
 
 /// F5（A09）+ G2 + R2：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
@@ -12287,6 +12451,7 @@ impl NativeHub {
                        AND o.seq < ?4 \
                        AND a.state <> 'not_sent' \
                        AND a.reason_code IS NOT ?5 \
+                       AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?6 AND a.reason_code IS ?7) \
                      ORDER BY o.seq DESC LIMIT 1",
                     rusqlite::params![
                         head_row.session_id,
@@ -12294,6 +12459,8 @@ impl NativeHub {
                         scope,
                         current_seq,
                         queue::OUTBOX_RETRACTED,
+                        head_row.device_id,
+                        reason_words::USER_ABANDONED,
                     ],
                     |r| {
                         Ok((
@@ -12317,6 +12484,7 @@ impl NativeHub {
                        AND o.seq < ?3 \
                        AND a.state <> 'not_sent' \
                        AND a.reason_code IS NOT ?4 \
+                       AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?5 AND a.reason_code IS ?6) \
                        AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o.action_id) \
                      ORDER BY o.seq DESC LIMIT 1",
                     rusqlite::params![
@@ -12324,6 +12492,8 @@ impl NativeHub {
                         head_row.directory,
                         current_seq,
                         queue::OUTBOX_RETRACTED,
+                        head_row.device_id,
+                        reason_words::USER_ABANDONED,
                     ],
                     |r| {
                         Ok((
@@ -12501,6 +12671,120 @@ mod turn_evidence_g2_tests {
         ];
         assert_eq!(
             turn_evidence_for_record(&dup_user, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn opencode_266_assistant_without_completed_field_plus_idle_succeeded_is_natural_end() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        // OpenCode 2.6.6 真实形状：assistant 仅含 time.created / text，无 time.completed 与 finish，
+        // 随后紧跟独立 idle:succeeded。
+        let recs_266 = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_266",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "text": "完成"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_266, true, "busy:300", &idle_turn),
+            Some("natural_end")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_266, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+
+        // idle:failed 仍必须 fail-closed 为 interrupted（不得误判 natural_end）
+        let recs_idle_failed = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_266",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "text": "部分输出"
+            }),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_idle_failed, true, "busy:300", &idle_turn),
+            Some("interrupted")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_idle_failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+
+        // assistant 携带非空 error（即使非 MessageAbortedError）-> interrupted
+        let recs_err = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_err",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "error": { "name": "ProviderError", "message": "boom" }
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_err, true, "busy:300", &idle_turn),
+            Some("interrupted")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_err, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+
+        // assistant 携带显式非终态 finish="tool-calls" -> 不得凭 idle:succeeded 判定 natural_end
+        let recs_tool_calls = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_tc",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "finish": "tool-calls"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_tool_calls, true, "busy:300", &idle_turn),
+            None
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_tool_calls, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+
+        // 仅 idle:succeeded 无任何 assistant -> 仍 fail-closed 返回 None
+        let idle_only = vec![user_rec("u1"), idle_rec("i1", 316, "succeeded")];
+        assert_eq!(
+            previous_turn_terminal_from_records(&idle_only, true, "busy:300", &idle_turn),
+            None
+        );
+        assert_eq!(
+            turn_evidence_for_record(&idle_only, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+
+        // 传统无 idle 回退：缺 time.completed/finish 仍必须 fail-closed（不得放宽）
+        let no_idle_parent = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_legacy",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305 }
+            }),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&no_idle_parent, "u1", &idle_turn, true),
             Some(("u1".to_owned(), None))
         );
     }
@@ -12873,60 +13157,80 @@ fn resolve_dispatch_failure(
     action_id: &str,
     error: NativeError,
 ) -> Result<ActionView, NativeError> {
-    let result = store.store.with(|conn| {
-        let tx = conn.unchecked_transaction().map_err(store_error)?;
-        let row = dao::get_action_conn(&tx, action_id)
-            .map_err(store_error)?
-            .filter(|row| row.device_id == device_id)
-            .ok_or_else(|| NativeError::new(action_codes::NOT_FOUND, "native action not found"))?;
-        let view = match row.state {
-            ActionState::Queued => {
-                crate::database::dao::opencode_outbox::set_queued_reason_in_transaction(
-                    &tx,
-                    action_id,
-                    Some(&error.code),
-                    now_ms(),
-                )
-                .map_err(store_error)?;
-                Some(view_of(
-                    &dao::get_action_conn(&tx, action_id)
-                        .map_err(store_error)?
-                        .ok_or_else(action_invalid)?,
-                ))
-            }
-            ActionState::NotSent if row.reason_code.is_none() => {
-                // 2026-12-06 修复：claim 事务未提交、零 HTTP 发包的失败绝不能留下
-                // `not_sent(reason=NULL)` 永久锁死审批按钮。即使 error.code 是
-                // STORE_FAILED 也要尝试写确定收敛的墓碑：上面的 `row` 已确认本行仍是
-                // not_sent 且无理由，finish(NotSent, reason) 按既有 DAO 语义删除
-                // opencode_native_claims 占用。墓碑写入本身失败（锁仍忙/存储真故障）
-                // 时返回**原错误**（不是新的 store_error）——行尚未落任何新状态、
-                // dispatch_epoch 未推进，下一次同 ID 重试由 existing_command_outcome
-                // 的「零发包 + 未认领」条件放行，绝不留下不可恢复的锁死。
-                match dao::apply_finish_conn(
-                    &tx,
-                    action_id,
-                    ActionState::NotSent,
-                    None,
-                    Some(abandon_reason(&error.code)),
-                    now_ms(),
-                ) {
-                    Ok(FinishDao::Applied) => None,
-                    Ok(_) => return Err(action_invalid()),
-                    Err(write_error) => {
-                        log::error!("opencode native tombstone write failed: {write_error}");
-                        return Err(error.clone());
+    enum Step {
+        View(ActionView),
+        NotFound,
+        Tombstoned,
+        Invalid,
+    }
+    let mut attempt = 0u8;
+    loop {
+        let step: Result<Step, rusqlite::Error> = store.store.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let row = match dao::get_action_conn(&tx, action_id)? {
+                Some(row) if row.device_id == device_id => row,
+                _ => return Ok(Step::NotFound),
+            };
+            let outcome = match row.state {
+                ActionState::Queued => {
+                    crate::database::dao::opencode_outbox::set_queued_reason_in_transaction(
+                        &tx,
+                        action_id,
+                        Some(&error.code),
+                        now_ms(),
+                    )?;
+                    match dao::get_action_conn(&tx, action_id)? {
+                        Some(updated) => Step::View(view_of(&updated)),
+                        None => Step::Invalid,
                     }
                 }
+                ActionState::NotSent if row.reason_code.is_none() => {
+                    // 2026-12-06 修复：claim 事务未提交、零 HTTP 发包的失败绝不能留下
+                    // `not_sent(reason=NULL)` 永久锁死审批按钮。墓碑写入遇 SQLITE_BUSY
+                    // 做有界短重试（最多 3 次 × 30ms）；仍失败时返回原错误。
+                    match dao::apply_finish_conn(
+                        &tx,
+                        action_id,
+                        ActionState::NotSent,
+                        None,
+                        Some(abandon_reason(&error.code)),
+                        now_ms(),
+                    )? {
+                        FinishDao::Applied => Step::Tombstoned,
+                        FinishDao::Illegal | FinishDao::NotFound => Step::Invalid,
+                    }
+                }
+                _ => Step::View(view_of(&row)),
+            };
+            if matches!(outcome, Step::Invalid) {
+                return Ok(outcome);
             }
-            _ => Some(view_of(&row)),
-        };
-        tx.commit().map_err(store_error)?;
-        Ok(view)
-    })?;
-    match result {
-        Some(view) => Ok(view),
-        None => Err(error),
+            tx.commit()?;
+            Ok(outcome)
+        });
+        match step {
+            Ok(Step::View(view)) => return Ok(view),
+            Ok(Step::NotFound) => {
+                return Err(NativeError::new(
+                    action_codes::NOT_FOUND,
+                    "native action not found",
+                ))
+            }
+            Ok(Step::Tombstoned) => return Err(error),
+            Ok(Step::Invalid) => return Err(action_invalid()),
+            Err(busy_err) if store_busy(&busy_err) && attempt < 3 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(write_err) => {
+                log::error!("opencode native tombstone write failed: {write_err}");
+                return Err(if store_busy(&write_err) {
+                    error
+                } else {
+                    store_error(write_err)
+                });
+            }
+        }
     }
 }
 
@@ -28915,5 +29219,262 @@ mod tests {
             .await
             .expect_err("confirm_unknown on live generation must still fail");
         assert_eq!(err.code, action_codes::STATE);
+    }
+
+    #[tokio::test]
+    async fn verify_converges_idle_orphan_not_sent_and_releases_claim() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  reason_code, created_at, updated_at) \
+                 VALUES ('act_orphan_set_agent', ?1, ?2, ?3, ?4, ?5, ?6, 'set_agent', 'sha', 'not_sent', NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                ],
+            )
+            .expect("seed orphan not_sent action");
+            conn.execute(
+                "INSERT INTO opencode_native_claims \
+                 (occupancy_key, action_id, session_id, created_at, updated_at) \
+                 VALUES ('occ_orphan_set_agent', 'act_orphan_set_agent', ?1, 1, 1)",
+                rusqlite::params![SESSION_ID],
+            )
+            .expect("seed claim");
+        });
+
+        let verified = rig
+            .hub
+            .verify(DEVICE_ID, "act_orphan_set_agent")
+            .await
+            .expect("verify orphan not_sent must succeed");
+        assert_eq!(verified.state, ActionState::NotSent);
+        assert_eq!(
+            verified.reason_code.as_deref(),
+            Some(abandon_reasons::PRECHECK)
+        );
+        let remaining_claims: i64 = rig.hub.store().with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM opencode_native_claims WHERE action_id = 'act_orphan_set_agent'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count claims")
+        });
+        assert_eq!(remaining_claims, 0, "claim must be released on convergence");
+    }
+
+    #[tokio::test]
+    async fn verify_does_not_steal_in_flight_orphan_not_sent() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  reason_code, created_at, updated_at) \
+                 VALUES ('act_inflight_orphan', ?1, ?2, ?3, ?4, ?5, ?6, 'set_agent', 'sha', 'not_sent', NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                ],
+            )
+            .expect("seed orphan not_sent action");
+        });
+        let _guard = rig.hub.begin_in_flight("act_inflight_orphan");
+
+        let verified = rig
+            .hub
+            .verify(DEVICE_ID, "act_inflight_orphan")
+            .await
+            .expect("verify in-flight orphan must return current view");
+        assert_eq!(verified.state, ActionState::NotSent);
+        assert_eq!(verified.reason_code, None);
+    }
+
+    #[tokio::test]
+    async fn abandon_unconfirmed_converges_orphan_not_sent_and_marks_set_agent_stop() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            for (id, op, state) in [
+                ("act_abandon_orphan", "set_agent", "not_sent"),
+                ("act_abandon_set_agent_unc", "set_agent", "unconfirmed"),
+                ("act_abandon_stop_unc", "stop", "unconfirmed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO opencode_native_actions \
+                     (action_id, device_id, session_id, service_id, runtime_pid, \
+                      runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                      reason_code, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sha', ?9, NULL, 1, 1)",
+                    rusqlite::params![
+                        id,
+                        DEVICE_ID,
+                        SESSION_ID,
+                        SERVICE_ID,
+                        i64::from(PID),
+                        STARTED_AT_MS,
+                        dir,
+                        op,
+                        state,
+                    ],
+                )
+                .expect("seed action");
+            }
+            conn.execute(
+                "INSERT INTO opencode_native_claims \
+                 (occupancy_key, action_id, session_id, created_at, updated_at) \
+                 VALUES ('occ_abandon_orphan', 'act_abandon_orphan', ?1, 1, 1)",
+                rusqlite::params![SESSION_ID],
+            )
+            .expect("seed orphan claim");
+        });
+
+        let orphan = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_abandon_orphan")
+            .await
+            .expect("abandon orphan not_sent must succeed");
+        assert_eq!(orphan.state, ActionState::NotSent);
+        assert_eq!(
+            orphan.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+        let remaining_claims: i64 = rig.hub.store().with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM opencode_native_claims WHERE action_id = 'act_abandon_orphan'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count claims")
+        });
+        assert_eq!(remaining_claims, 0, "claim must be released on abandon");
+
+        for id in ["act_abandon_set_agent_unc", "act_abandon_stop_unc"] {
+            let res = rig
+                .hub
+                .abandon_unconfirmed(DEVICE_ID, id)
+                .await
+                .expect("abandon unconfirmed must succeed");
+            assert_eq!(res.state, ActionState::Unconfirmed);
+            assert_eq!(
+                res.reason_code.as_deref(),
+                Some(reason_words::USER_ABANDONED)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_send_converges_absent_acknowledged_and_abandon_acknowledged_unblocks_same_device(
+    ) {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+
+        #[cfg(windows)]
+        {
+            // 1. verify_send: Acknowledged 且不在 records/inbox，双列表可读 ⇒ Unconfirmed(native_id_absent)
+            let mut snapshot = windows_test_dispatch_snapshot(&rig.project);
+            let outcome = verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged)
+                .expect("absent acknowledged with readable lists must converge");
+            assert_eq!(outcome.state, ActionState::Unconfirmed);
+            assert_eq!(outcome.reason.as_deref(), Some(reason_words::ID_ABSENT));
+
+            // 2. inbox 不可读 ⇒ 保持现状（None）
+            snapshot.inbox_unavailable = Some("timeout".into());
+            assert!(
+                verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged).is_none(),
+                "unreadable inbox must keep acknowledged"
+            );
+
+            // 3. 仍在 inbox ⇒ 保持现状（None）
+            snapshot.inbox_unavailable = None;
+            snapshot.inbox = vec![crate::services::opencode_native::types::InboxView {
+                id: client_message_id_of("act_ack_gone"),
+                text: "queued".into(),
+                delivery: DeliveryKind::Queue,
+                state: "waiting".into(),
+                object_revision: None,
+            }];
+            assert!(
+                verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged).is_none(),
+                "acknowledged still present in inbox must stay acknowledged"
+            );
+        }
+
+        // 4. abandon_unconfirmed 兼容 Acknowledged：读不到原消息时仅写 reason_code=user_abandoned，
+        //    不改 state，解除本设备屏障但保留跨设备硬阻断。
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  native_id, reason_code, created_at, updated_at) \
+                 VALUES ('act_ack_abn', ?1, ?2, ?3, ?4, ?5, ?6, 'send', 'sha', 'acknowledged', ?7, NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                    client_message_id_of("act_ack_abn"),
+                ],
+            )
+            .expect("seed acknowledged action");
+        });
+        let abandoned = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_ack_abn")
+            .await
+            .expect("abandon_unconfirmed must support acknowledged");
+        assert_eq!(abandoned.state, ActionState::Acknowledged);
+        assert_eq!(
+            abandoned.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+        let barrier_for = |actor_device: &str| -> bool {
+            rig.hub.store().with(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM opencode_native_actions a_other
+                        WHERE a_other.action_id <> 'act_next'
+                          AND a_other.session_id = ?1
+                          AND a_other.directory = ?2
+                          AND (
+                            a_other.state = 'dispatching'
+                            OR (
+                              a_other.state IN ('acknowledged', 'unconfirmed')
+                              AND (a_other.device_id <> ?3 OR a_other.reason_code IS NOT ?4)
+                            )
+                          )
+                    )",
+                    rusqlite::params![SESSION_ID, dir, actor_device, reason_words::USER_ABANDONED,],
+                    |r| r.get(0),
+                )
+                .expect("query barrier")
+            })
+        };
+        assert!(
+            !barrier_for(DEVICE_ID),
+            "same-device user_abandoned acknowledged must not block same device"
+        );
+        assert!(
+            barrier_for("dev-other"),
+            "cross-device user_abandoned acknowledged must still hard-block"
+        );
     }
 }

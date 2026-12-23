@@ -446,4 +446,359 @@ describe("同页未决动作隔离", () => {
     });
     expect(sessionStorage.getItem(sendKey)).toBe(newId);
   });
+
+  it("set_agent 收到 not_sent(reason=null) 后跨刷新可见原因与就地核对/放弃出口，点核对收敛后可再次切换成功", async () => {
+    let firstPost = true;
+    let actionList: unknown[] = [];
+    vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          posts.push(body);
+          if (firstPost) {
+            firstPost = false;
+            return response({ actionId: body.actionId, state: "not_sent", reasonCode: null });
+          }
+          return response({
+            actionId: body.actionId,
+            state: "settled",
+            reasonCode: "agent_switched",
+          });
+        }
+        if (url.includes("/opencode/view"))
+          return response({
+            sessionId: session,
+            bindingToken: binding,
+            revision: 1,
+            complete: true,
+            capabilities: {
+              send: { allowed: true, evidence: "prompt", reasonCode: null },
+              set_agent: { allowed: true, evidence: "agent", reasonCode: null },
+              stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+              answer_group: { allowed: true, evidence: "answer", reasonCode: null },
+              permission_once: { allowed: true, evidence: "once", reasonCode: null },
+              permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+              answer_group: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
+            readCapabilities: { readAgents: true, readOutbox: true, readActionList: true },
+            messages: [],
+            pending: [],
+            inbox: [],
+            runtimeState: "ready",
+            files: {},
+            route: "opencode_native",
+            routeReasonCode: null,
+          });
+        if (url.includes("/opencode/agents"))
+          return response({
+            current: "plan",
+            options: [
+              { id: "build", name: "Build" },
+              { id: "plan", name: "Plan" },
+            ],
+          });
+        if (url.includes("/opencode/outbox"))
+          return response({ sessionId: session, revision: 0, paused: false, items: [] });
+        if (url.includes("/opencode/actions?") && (!init?.method || init.method === "GET"))
+          return response(actionList);
+        if (url.endsWith("/verify")) {
+          verifies.push(url);
+          const id = url.split("/").slice(-2, -1)[0];
+          return response({ actionId: id, state: "not_sent", reasonCode: "precheck_failed" });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      })
+    );
+
+    const first = render(<OpenCodeNativePanel sessionId={session} />);
+    fireEvent.change(await screen.findByTestId("native-mode-select"), {
+      target: { value: "build" },
+    });
+    fireEvent.click(screen.getByTestId("native-mode-switch"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const actionId = String(posts[0].actionId);
+    actionList = [{ actionId, state: "not_sent", operation: "set_agent", reasonCode: null }];
+    // 模拟 F5 刷新：卸载组件、清空内存、保留 sessionStorage
+    first.unmount();
+    resetActionAnchorMemoryForTests();
+
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute("open", "");
+    };
+    try {
+      render(<OpenCodeNativePanel sessionId={session} />);
+      const trigger = await screen.findByTestId("native-session-options-trigger");
+      fireEvent.click(trigger);
+      const blocked = await screen.findByTestId("native-mode-switch-blocked");
+      expect(blocked).toBeVisible();
+      expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+      fireEvent.click(screen.getByTestId("native-mode-blocked-verify"));
+      await waitFor(() => expect(verifies).toHaveLength(1));
+      actionList = [];
+      await waitFor(() =>
+        expect(screen.queryByTestId("native-mode-switch-blocked")).not.toBeInTheDocument()
+      );
+      fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "build" } });
+      const switchBtn = screen.getByTestId("native-mode-switch");
+      expect(switchBtn).toBeEnabled();
+      fireEvent.click(switchBtn);
+      await waitFor(() => expect(posts).toHaveLength(2));
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal;
+    }
+  });
+
+  it("set_agent 收到 503 无账本 404 后跨刷新点放弃本次核对清锚解灰，并可再次切换成功", async () => {
+    let firstPost = true;
+    const abandons: string[] = [];
+    vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          posts.push(body);
+          if (firstPost) {
+            firstPost = false;
+            return new Response(JSON.stringify({ reasonCode: "OC_READ_BUSY" }), { status: 503 });
+          }
+          return response({
+            actionId: body.actionId,
+            state: "settled",
+            reasonCode: "agent_switched",
+          });
+        }
+        if (url.includes("/opencode/view"))
+          return response({
+            sessionId: session,
+            bindingToken: binding,
+            revision: 1,
+            complete: true,
+            capabilities: {
+              send: { allowed: true, evidence: "prompt", reasonCode: null },
+              set_agent: { allowed: true, evidence: "agent", reasonCode: null },
+              stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+              answer_group: { allowed: true, evidence: "answer", reasonCode: null },
+              permission_once: { allowed: true, evidence: "once", reasonCode: null },
+              permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+              answer_group: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
+            readCapabilities: { readAgents: true, readOutbox: true, readActionList: true },
+            messages: [],
+            pending: [],
+            inbox: [],
+            runtimeState: "ready",
+            files: {},
+            route: "opencode_native",
+            routeReasonCode: null,
+          });
+        if (url.includes("/opencode/agents"))
+          return response({
+            current: "plan",
+            options: [
+              { id: "build", name: "Build" },
+              { id: "plan", name: "Plan" },
+            ],
+          });
+        if (url.includes("/opencode/outbox"))
+          return response({ sessionId: session, revision: 0, paused: false, items: [] });
+        if (url.includes("/opencode/actions?") && (!init?.method || init.method === "GET"))
+          return response([]);
+        if (url.endsWith("/abandon-unconfirmed")) {
+          abandons.push(url);
+          return new Response(JSON.stringify({ reasonCode: "OC_ACTION_NOT_FOUND" }), {
+            status: 404,
+          });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      })
+    );
+
+    const first = render(<OpenCodeNativePanel sessionId={session} />);
+    fireEvent.change(await screen.findByTestId("native-mode-select"), {
+      target: { value: "build" },
+    });
+    fireEvent.click(screen.getByTestId("native-mode-switch"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    // 模拟 F5 刷新：卸载组件、清空内存、保留 sessionStorage
+    first.unmount();
+    resetActionAnchorMemoryForTests();
+
+    render(<OpenCodeNativePanel sessionId={session} />);
+    await screen.findByTestId("native-mode-switch-blocked");
+    fireEvent.click(screen.getByTestId("native-mode-blocked-abandon"));
+    await waitFor(() => expect(abandons).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.queryByTestId("native-mode-switch-blocked")).not.toBeInTheDocument()
+    );
+    fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "build" } });
+    const switchBtn = screen.getByTestId("native-mode-switch");
+    expect(switchBtn).toBeEnabled();
+    fireEvent.click(switchBtn);
+    await waitFor(() => expect(posts).toHaveLength(2));
+  });
+
+  it("syncActionAnchors 收到终态 not_sent(precheck_failed) 后同步清 sessionStorage 锚且切换模式立即可点", async () => {
+    const orphanId = "act_sync_tombstoned";
+    addActionAnchor(session, { actionId: orphanId, kind: "set_agent", targetId: "build" });
+    rememberActionBinding(orphanId, binding);
+    expect(hasUnresolvedAction(session, "set_agent", session, binding)).toBe(true);
+
+    vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/opencode/view"))
+          return response({
+            sessionId: session,
+            bindingToken: binding,
+            revision: 1,
+            complete: true,
+            capabilities: {
+              send: { allowed: true, evidence: "prompt", reasonCode: null },
+              set_agent: { allowed: true, evidence: "agent", reasonCode: null },
+              stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+              answer_group: { allowed: true, evidence: "answer", reasonCode: null },
+              permission_once: { allowed: true, evidence: "once", reasonCode: null },
+              permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+              answer_group: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+              permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
+            readCapabilities: { readAgents: true, readOutbox: true, readActionList: true },
+            messages: [],
+            pending: [],
+            inbox: [],
+            runtimeState: "ready",
+            files: {},
+            route: "opencode_native",
+            routeReasonCode: null,
+          });
+        if (url.includes("/opencode/agents"))
+          return response({
+            current: "plan",
+            options: [
+              { id: "build", name: "Build" },
+              { id: "plan", name: "Plan" },
+            ],
+          });
+        if (url.includes("/opencode/outbox"))
+          return response({ sessionId: session, revision: 0, paused: false, items: [] });
+        if (url.includes("/opencode/actions?") && (!init?.method || init.method === "GET"))
+          return response([
+            {
+              actionId: orphanId,
+              state: "not_sent",
+              operation: "set_agent",
+              reasonCode: "precheck_failed",
+            },
+          ]);
+        throw new Error(`Unexpected request: ${url}`);
+      })
+    );
+
+    render(<OpenCodeNativePanel sessionId={session} />);
+    await waitFor(() =>
+      expect(hasUnresolvedAction(session, "set_agent", session, binding)).toBe(false)
+    );
+    fireEvent.change(await screen.findByTestId("native-mode-select"), {
+      target: { value: "build" },
+    });
+    expect(screen.getByTestId("native-mode-switch")).toBeEnabled();
+  });
+
+  it("D25：不在 view.inbox 的活代际 acknowledged 行可见，放弃本次核对后清锚消失", async () => {
+    const ackId = "ack-absent-live";
+    let listRows: Array<Record<string, unknown>> = [
+      {
+        actionId: ackId,
+        operation: "send",
+        state: "acknowledged",
+        nativeId: `msg_${ackId}`,
+        runtimeDead: false,
+      },
+    ];
+    const abandonCalls: string[] = [];
+    vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === "POST" && url.endsWith(`/${ackId}/abandon-unconfirmed`)) {
+          abandonCalls.push(url);
+          listRows = listRows.map((row) => ({ ...row, reasonCode: "user_abandoned" }));
+          return response({
+            actionId: ackId,
+            state: "acknowledged",
+            nativeId: `msg_${ackId}`,
+            reasonCode: "user_abandoned",
+          });
+        }
+        if (url.includes("/opencode/view"))
+          return response({
+            sessionId: session,
+            bindingToken: binding,
+            revision: 1,
+            complete: true,
+            capabilities: {
+              send: { allowed: true, evidence: "prompt", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
+            readCapabilities: { readAgents: true, readOutbox: true, readActionList: true },
+            messages: [],
+            pending: [],
+            inbox: [],
+            runtimeState: "ready",
+            files: {},
+            route: "opencode_native",
+            routeReasonCode: null,
+          });
+        if (url.includes("/opencode/agents"))
+          return response({
+            current: "build",
+            options: [{ id: "build", name: "Build" }],
+          });
+        if (url.includes("/opencode/outbox"))
+          return response({ sessionId: session, revision: 0, paused: false, items: [] });
+        if (url.includes("/opencode/actions?") && (!init?.method || init.method === "GET"))
+          return response(listRows);
+        throw new Error(`Unexpected request: ${url}`);
+      })
+    );
+
+    render(<OpenCodeNativePanel sessionId={session} />);
+    const row = await screen.findByTestId("native-action-anchor");
+    expect(row.dataset.actionId).toBe(ackId);
+    fireEvent.click(within(row).getByTestId("native-action-abandon"));
+    await waitFor(() => expect(abandonCalls).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByTestId("native-action-anchor")).toBeNull());
+    expect(JSON.parse(sessionStorage.getItem(actionAnchorStorageKey(session)) ?? "[]")).toEqual([]);
+  });
 });

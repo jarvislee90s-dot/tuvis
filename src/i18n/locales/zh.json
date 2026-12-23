@@ -4551,7 +4551,8 @@
         "switchReadbackPending": "切换已提交，但当前模式尚未读回：请重新读取确认。",
         "modeBusy": "等待当前回合结束后再切换。",
         "modelReadOnly": "当前会话模型（只读）",
-        "readStale": "切换已提交，但当前模式读取失败：请点「重新读取」确认。"
+        "readStale": "切换已提交，但当前模式读取失败：请点「重新读取」确认。",
+        "switchBlockedByUnresolved": "存在未确认的模式切换动作，暂不可再次切换。请先核对结果或放弃本次核对。"
       },
       "stop": {
         "action": "停止当前回合",
@@ -4628,6 +4629,9 @@
         "rowLabel": "{{kind}}，目标：{{targetId}}",
         "verify": "核对结果",
         "verifying": "核对中…",
+        "abandon": "放弃本次核对",
+        "abandoning": "放弃中…",
+        "abandonFailed": "放弃失败，已保留原记录：请重试，不会重发。",
         "checkFailed": "这次核对没有拿到结论（超时或连接失败）：请重试，不会重发。",
         "notFound": "尚未查到该动作，结果仍未确认：可稍后再核对，不会重发。",
         "unknownDisposition": "无法从当前状态证明这次操作已生效；不会重发。请先在桌面确认，或通过「退回旧输入区」显式作废未决动作。",

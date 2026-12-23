@@ -2178,7 +2178,13 @@ describe("N4：拆开原生已受理和发送结果未知", () => {
 
   it("首条普通消息返回精确受理：显示「OpenCode 已受理，等待处理」但不渲染活代际锚，不锁新发送", async () => {
     const input = await renderNative();
-    routes.action = ackOf;
+    routes.action = (body) => {
+      const receipt = ackOf(body);
+      routes.view = nativeView({
+        inbox: [{ id: receipt.nativeId!, text: "普通项 Q", delivery: "queue", state: "waiting" }],
+      });
+      return receipt;
+    };
     fireEvent.change(input, { target: { value: "普通项 Q" } });
     fireEvent.click(screen.getByTestId("native-send"));
 
@@ -2267,7 +2273,12 @@ describe("N4：拆开原生已受理和发送结果未知", () => {
     const sent = JSON.parse(actionBodies[0]) as { actionId: string };
     expect(screen.getByTestId("native-send")).toBeDisabled();
 
-    // 只读核对读到精确受理（账本证据）⇒ 已证受理
+    // 只读核对读到精确受理（账本证据）⇒ 已证受理（仍在原生队列中）
+    routes.view = nativeView({
+      inbox: [
+        { id: `msg_${sent.actionId}`, text: "结果不明的那条", delivery: "queue", state: "waiting" },
+      ],
+    });
     routes.verify = {
       actionId: sent.actionId,
       state: "acknowledged",
@@ -2291,7 +2302,13 @@ describe("N4：拆开原生已受理和发送结果未知", () => {
 
   it("首条已受理后第二条派发边界超时（网络层未知态）：锚只锁第二条，首条已受理锚保留", async () => {
     const input = await renderNative();
-    routes.action = ackOf;
+    routes.action = (body) => {
+      const receipt = ackOf(body);
+      routes.view = nativeView({
+        inbox: [{ id: receipt.nativeId!, text: "普通项 Q", delivery: "queue", state: "waiting" }],
+      });
+      return receipt;
+    };
     fireEvent.change(input, { target: { value: "普通项 Q" } });
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(readActionAnchors("sess-1").length).toBeGreaterThan(0));
@@ -2574,7 +2591,18 @@ describe("M3：已受理区的死代际确认出口", () => {
    *  第二条同样走发送键——插队入口已移到队列行，本组只验证受理态呈现）。 */
   async function sendNormalAndSteerBothAcknowledged() {
     const input = await renderNative();
-    routes.action = ackOf;
+    const inboxItems: Array<{ id: string; text: string; delivery: string; state: string }> = [];
+    routes.action = (body) => {
+      const receipt = ackOf(body);
+      inboxItems.push({
+        id: receipt.nativeId!,
+        text: "受理项",
+        delivery: "queue",
+        state: "waiting",
+      });
+      routes.view = nativeView({ inbox: [...inboxItems] });
+      return receipt;
+    };
     fireEvent.change(input, { target: { value: "普通项 Q" } });
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(readActionAnchors("sess-1").length).toBeGreaterThan(0));
@@ -2648,8 +2676,19 @@ describe("M3：已受理区的死代际确认出口", () => {
 
   it("非死代际不出现出口：runtimeDead=false 与缺省（未判定）都不展示发送锚", async () => {
     const { ids } = await sendNormalAndSteerBothAcknowledged();
-    // 权威投影换新代际，但账本宣告行代际仍可核对（活代际）→ 不开放
-    routes.view = nativeView({ runtimeState: "running", serviceId: "svc", servicePid: 4321 });
+    const liveInbox = ids.map((id) => ({
+      id: `msg_${id}`,
+      text: "仍在队列",
+      delivery: "queue",
+      state: "waiting",
+    }));
+    // 权威投影换新代际，但账本宣告行代际仍可核对（活代际，且仍在 view.inbox）→ 不开放
+    routes.view = nativeView({
+      runtimeState: "running",
+      serviceId: "svc",
+      servicePid: 4321,
+      inbox: liveInbox,
+    });
     routes.actionList = acknowledgedRows(ids, false);
     await act(async () => {
       MockEventSource.latest().emit("revision", "2");
@@ -2659,9 +2698,14 @@ describe("M3：已受理区的死代际确认出口", () => {
     expect(screen.queryAllByTestId("native-action-confirm-unknown")).toHaveLength(0);
     expect(querySendAnchors()).toHaveLength(0);
 
-    // 缺省（字段缺席 = 未判定 ≠ 死亡）：同样不开放
+    // 缺省（字段缺席 = 未判定 ≠ 死亡，且仍在 view.inbox）：同样不开放
     routes.actionList = acknowledgedRows(ids);
-    routes.view = nativeView({ runtimeState: "running", serviceId: "svc", servicePid: 8888 });
+    routes.view = nativeView({
+      runtimeState: "running",
+      serviceId: "svc",
+      servicePid: 8888,
+      inbox: liveInbox,
+    });
     await act(async () => {
       MockEventSource.latest().emit("revision", "3");
       await Promise.resolve();
@@ -5557,7 +5601,7 @@ describe("同会话重选后的表单索引和 agent 回执隔离", () => {
           expect(readActionAnchors("sess-1").map((a) => a.actionId)).toContain(action.actionId);
           routes.verify = { actionId: action.actionId, state: "confirmed" };
           const anchor = screen.getByTestId("native-action-anchor");
-          fireEvent.click(within(anchor).getByRole("button", { name: /核对/ }));
+          fireEvent.click(within(anchor).getByRole("button", { name: /核对结果/ }));
           await waitFor(() => expect(verifyCalls).toBe(1));
           expect(
             fetchMock.mock.calls.some((call) =>
@@ -5735,7 +5779,7 @@ describe("跨绑定的迟到动作回执", () => {
       routes.verify = { actionId: actionA.actionId, state: "confirmed" };
       const previousVerifyCalls = verifyCalls;
       const anchor = screen.getByTestId("native-action-anchor");
-      fireEvent.click(within(anchor).getByRole("button", { name: /核对/ }));
+      fireEvent.click(within(anchor).getByRole("button", { name: /核对结果/ }));
       await waitFor(() => expect(verifyCalls).toBe(previousVerifyCalls + 1));
       expect(
         fetchMock.mock.calls.some((call) =>
@@ -5778,7 +5822,7 @@ describe("跨绑定的迟到动作回执", () => {
         const anchors = readActionAnchors("sess-1");
         if (anchors.some((a) => a.actionId === action.actionId)) {
           const row = screen.getByTestId("native-action-anchor");
-          expect(within(row).getByRole("button", { name: /核对/ })).toBeEnabled();
+          expect(within(row).getByRole("button", { name: /核对结果/ })).toBeEnabled();
         }
         expect(actionBodies).toHaveLength(1);
       } finally {
@@ -6036,8 +6080,8 @@ it("B1 归属已存在时本地撤回仍可用、重绑禁用，既有未知项�
   // 面板自身的发送控件也必须按同一能力表禁用（夹具与生产 source() 的能力门一致）
   expect(screen.getByTestId("native-send")).toBeDisabled();
   // 本地安全控件不产生原生写，不能因 B1 一并封死；重绑仍需归属。
-  // 待发项在场 ⇒ 队列区出现，其内提供单一「暂停派发」文字链（无独立框）。
-  expect(screen.getByTestId("outbox-pause")).toBeInTheDocument();
+  // 未暂停时不展示「暂停派发」按钮（仅异常暂停态保留「恢复派发」）。
+  expect(screen.queryByTestId("outbox-pause")).toBeNull();
   expect(screen.getByTestId("outbox-retract-local1")).not.toBeDisabled();
   expect(screen.getByTestId("outbox-rebind-local1")).toBeDisabled();
   // 真正可能已写出的未知项：核对仍可用，不得因已知阻断被误判成确定失败
@@ -6081,6 +6125,158 @@ describe("会话级停止", () => {
     expect(readActionAnchors("sess-1")).toEqual([
       expect.objectContaining({ kind: "stop", targetId: "sess-1" }),
     ]);
+  });
+
+  it("stop_session 返回 unconfirmed(readback_failed) 后，点击放弃本次核对立即清除 native-stop-result", async () => {
+    installFetch();
+    const abandonedUrls: string[] = [];
+    let stopActionId = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/abandon-unconfirmed") && method === "POST") {
+          abandonedUrls.push(url);
+          return new Response(
+            JSON.stringify({
+              actionId: stopActionId,
+              sessionId: "sess-1",
+              operation: "stop_session",
+              state: "unconfirmed",
+              reasonCode: "user_abandoned",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/opencode/actions") && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+          stopActionId = String(body.actionId ?? "");
+          return new Response(
+            JSON.stringify({
+              actionId: stopActionId,
+              sessionId: "sess-1",
+              operation: "stop_session",
+              state: "unconfirmed",
+              reasonCode: "readback_failed",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/opencode/view")) {
+          return new Response(JSON.stringify(nativeView({ runtimeState: "running" })), {
+            status: 200,
+          });
+        }
+        if (url.includes("/opencode/agents")) {
+          return new Response(JSON.stringify(routes.agents), { status: 200 });
+        }
+        if (url.includes("/opencode/outbox")) {
+          return new Response(JSON.stringify(routes.outbox), { status: 200 });
+        }
+        if (url.includes("/opencode/actions") && method === "GET") {
+          return new Response(JSON.stringify(routes.actions), { status: 200 });
+        }
+        if (url.includes("session-send-info")) {
+          return new Response(JSON.stringify(routes.info), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-stop"));
+    expect(await screen.findByTestId("native-stop-result")).toBeInTheDocument();
+    const abandonBtn = await screen.findByTestId("native-action-abandon");
+    fireEvent.click(abandonBtn);
+    await waitFor(() => {
+      expect(abandonedUrls).toContain(
+        `/m/api/v1/opencode/actions/${stopActionId}/abandon-unconfirmed`
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    });
+  });
+
+  it("点击 native-stop-dismiss 只收起提示，不移除未解决的 stop 锚", async () => {
+    installFetch();
+    routes.view = nativeView({ runtimeState: "running" });
+    routes.action = (body) => ({
+      actionId: String(body.actionId),
+      state: "unconfirmed",
+      reasonCode: "readback_failed",
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-stop"));
+    expect(await screen.findByTestId("native-stop-result")).toBeInTheDocument();
+    expect(readActionAnchors("sess-1")).toEqual([
+      expect.objectContaining({ kind: "stop", targetId: "sess-1" }),
+    ]);
+
+    fireEvent.click(await screen.findByTestId("native-stop-dismiss"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    });
+    expect(readActionAnchors("sess-1")).toEqual([
+      expect.objectContaining({ kind: "stop", targetId: "sess-1" }),
+    ]);
+  });
+
+  it("stop 锚已清除后，发起新发送会清除残留的 native-stop-result", async () => {
+    installFetch();
+    routes.view = nativeView({ runtimeState: "running", objectRevision: "rev-1" });
+    routes.action = (body) => {
+      const op = (body.operation as { kind?: string } | undefined)?.kind;
+      if (op === "stop_session") {
+        routes.view = nativeView({ runtimeState: "ready", objectRevision: "rev-2" });
+        return {
+          actionId: String(body.actionId),
+          state: "settled",
+          reasonCode: "interrupted",
+        };
+      }
+      return {
+        actionId: String(body.actionId),
+        state: "acknowledged",
+        nativeId: "msg-new-1",
+      };
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-stop"));
+    expect(await screen.findByTestId("native-stop-result")).toBeInTheDocument();
+    expect(readActionAnchors("sess-1")).toEqual([]);
+
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "新回合消息" } });
+    fireEvent.click(await screen.findByTestId("native-send"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    });
+  });
+
+  it("stop 锚已清除后，以不同 objectRevision 进入新 running 回合会清除残留的 native-stop-result", async () => {
+    installFetch();
+    routes.view = nativeView({ runtimeState: "running", objectRevision: "rev-1" });
+    routes.action = (body) => {
+      routes.view = nativeView({ runtimeState: "ready", objectRevision: "rev-1" });
+      return {
+        actionId: String(body.actionId),
+        state: "settled",
+        reasonCode: "interrupted",
+      };
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-stop"));
+    expect(await screen.findByTestId("native-stop-result")).toBeInTheDocument();
+    expect(readActionAnchors("sess-1")).toEqual([]);
+
+    // 切换到新 objectRevision 且进入 running 回合，触发视图刷新
+    routes.view = nativeView({ runtimeState: "running", objectRevision: "rev-2", revision: 2 });
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    });
   });
 });
 
@@ -7381,9 +7577,8 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
     fireEvent.click(screen.getByTestId("outbox-rebind-act_q1"));
     expect(actionBodies).toHaveLength(0);
 
-    // 本地语义操作保留：暂停/恢复与撤回本地行不动服务端（后端 local_only，零原生写）
-    // 待发项在场 ⇒ 队列区出现，其内提供单一「暂停派发」文字链（无独立框）。
-    expect(screen.getByTestId("outbox-pause")).toBeInTheDocument();
+    // 未暂停时不展示「暂停派发」按钮；本地撤回保留（后端 local_only，零原生写）。
+    expect(screen.queryByTestId("outbox-pause")).toBeNull();
     expect(screen.getByTestId("outbox-retract-act_q1")).not.toBeDisabled();
     // 只读核对不受影响（既有动作的核对入口仍在）
     expect(screen.queryByTestId("outbox-unknown")).toBeNull(); // 本用例无控制锚；仅锁新派发
@@ -8486,7 +8681,15 @@ describe("G4 patch7：已接管详情错误区的重选入口（native-reselect-
     seedAcknowledgedAnchor("act_gc_matrix");
     installFetch();
     routes.info = nativeSendInfo();
-    routes.view = nativeView();
+    routes.view = nativeView(
+      withEntry
+        ? {}
+        : {
+            inbox: [
+              { id: "msg_act_gc_matrix", text: "仍在队列", delivery: "queue", state: "waiting" },
+            ],
+          }
+    );
     mockAcknowledgedAction("act_gc_matrix", runtimeDead);
     render(<OpenCodeNativePanel sessionId="sess-1" />);
     await waitFor(() => expect(actionListReads.at(-1)).toEqual(["act_gc_matrix"]));
@@ -9071,6 +9274,37 @@ describe("输入区单键与附件问号（用户口径）", () => {
     const copy = screen.getByTestId("native-mode-inflight").textContent ?? "";
     expect(copy).not.toMatch(/未确认/);
     expect(copy).toMatch(/切换/);
+  });
+
+  it("本地排队 send（queued）不重复出现在「未确认动作」中，dispatching/unconfirmed 仍可见", async () => {
+    installFetch();
+    routes.info = nativeSendInfo();
+    routes.view = nativeView();
+    routes.actionList = [
+      {
+        actionId: "act_queued_send",
+        operation: "send",
+        state: "queued",
+      },
+      {
+        actionId: "act_dispatching_send",
+        operation: "send",
+        state: "dispatching",
+      },
+      {
+        actionId: "act_unconfirmed_send",
+        operation: "send",
+        state: "unconfirmed",
+      },
+    ];
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const list = await screen.findByTestId("native-unresolved-actions");
+    const ids = within(list)
+      .getAllByTestId("native-action-anchor")
+      .map((row) => row.dataset.actionId);
+    expect(ids).not.toContain("act_queued_send");
+    expect(ids).toContain("act_dispatching_send");
+    expect(ids).toContain("act_unconfirmed_send");
   });
 
   it("已受理不回执：acknowledged 不渲染「OpenCode 已受理，等待处理」", async () => {

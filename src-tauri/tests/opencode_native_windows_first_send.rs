@@ -16350,3 +16350,317 @@ async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
         "g5 send must post exactly once"
     );
 }
+
+#[tokio::test]
+async fn opencode_266_auto_dispatch_and_idle_prioritize_e2e() {
+    let _serial = fixture_serial_guard().await;
+
+    // 场景 A：OpenCode 2.6.6 真实 assistant（无 time.completed / finish）+ 独立 idle:succeeded
+    // 忙时入队 → 零上游 POST → 真实自然结束 → 后台 flush_outbox_scoped 自动派发到 confirmed。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 299}));
+        f.service.state.messages.lock().unwrap().push(json!({
+            "type": "user",
+            "id": "u_266_1",
+            "time": { "created": 300 },
+            "text": "第一轮"
+        }));
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_a_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pause failed: {tx}");
+
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (st, tx) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_266_a_msg", "2.6.6 自动续派"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "enqueue failed: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "{tx}");
+        assert_eq!(f.service.prompt_posts(), 0, "忙时暂停期间零 POST");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_a_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resume failed: {tx}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(f.service.prompt_posts(), 0, "仍忙时不得派发");
+
+        // 模拟 OpenCode 2.6.6 真实自然结束：assistant 无 time.completed/finish + idle:succeeded
+        {
+            let mut msgs = f.service.state.messages.lock().unwrap();
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_1",
+                "time": { "created": 305 },
+                "text": "完成回复"
+            }));
+            msgs.push(json!({
+                "type": "idle",
+                "id": "i_266_1",
+                "time": { "created": 315 },
+                "outcome": "succeeded"
+            }));
+        }
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 320}));
+        f.sources.collect(&f.home).await;
+
+        let settled = wait_action_state(
+            &f.app,
+            "act_266_a_msg",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(settled["nativeId"], "msg_act_266_a_msg");
+        assert_eq!(
+            f.service.prompt_posts(),
+            1,
+            "2.6.6 natural_end 后必须自动派发且仅 POST 1 次"
+        );
+    }
+
+    // 场景 B：前序同设备已放弃的 unconfirmed 行 + 回合中断后新回合完成：
+    // 排队消息保持 queued 并更新等待原因（覆盖 OC_ACTION_CONFLICT），
+    // 用户在空闲态点击「立即发送」（PrioritizeOutbox(Idle)）后应干净送达 confirmed。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 420}));
+        {
+            let mut msgs = f.service.state.messages.lock().unwrap();
+            msgs.push(json!({
+                "type": "user",
+                "id": "u_266_b1",
+                "time": { "created": 400 },
+                "text": "中断回合"
+            }));
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_b1",
+                "time": { "created": 405 },
+                "interrupted": true
+            }));
+            msgs.push(json!({
+                "type": "user",
+                "id": "u_266_b2",
+                "time": { "created": 410 },
+                "text": "恢复回合"
+            }));
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_b2",
+                "time": { "created": 415 },
+                "text": "已回复"
+            }));
+            msgs.push(json!({
+                "type": "idle",
+                "id": "i_266_b2",
+                "time": { "created": 418 },
+                "outcome": "succeeded"
+            }));
+        }
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_b_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pause failed: {tx}");
+
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (st, tx) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_266_b_target", "立即发送目标"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "enqueue failed: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "{tx}");
+
+        // 模拟瞬态 OC_ACTION_CONFLICT 原因码写入，并固定一个不匹配的 previous_turn_id
+        // 以确保后台 flush 保持 queued（尊重 P0-1，不自动派发）并将 OC_ACTION_CONFLICT 覆盖为 turn_end_unconfirmed；
+        // 同时写入同设备同 scope 的前序 user_abandoned unconfirmed 行，验证其不阻断立即发送。
+        f.state.store.with(|conn| {
+            let now = chrono::Utc::now().timestamp_millis();
+            let (dev_id, svc_id, rt_pid, rt_started, dir): (String, String, i64, i64, String) = conn
+                .query_row(
+                    "SELECT device_id, service_id, runtime_pid, runtime_started_at_ms, directory \
+                     FROM opencode_native_actions WHERE action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .expect("read target metadata");
+            let (target_seq, target_scope, target_route_ver): (i64, String, Option<i64>) = conn
+                .query_row(
+                    "SELECT o.seq, x.scope, x.route_version \
+                     FROM opencode_outbox o \
+                     JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id \
+                     WHERE o.action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("read target outbox/scope");
+            conn.execute(
+                "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+                 VALUES ('act_266_b_prev',?1,?2,?3,?4,?5,?6,'send','hash-prev','unconfirmed','user_abandoned',?7,?7)",
+                rusqlite::params![dev_id, sid, svc_id, rt_pid, rt_started, dir, now - 1000],
+            )
+            .expect("insert abandoned prev");
+            conn.execute(
+                "INSERT INTO opencode_outbox(seq,action_id,session_id,command_json,text_summary,attachment_count) \
+                 VALUES (?1,'act_266_b_prev',?2,NULL,'prev',0)",
+                rusqlite::params![target_seq - 1, sid],
+            )
+            .expect("insert abandoned prev outbox");
+            conn.execute(
+                "INSERT INTO opencode_windows_queue_actions(action_id,scope,route_version) VALUES ('act_266_b_prev',?1,?2)",
+                rusqlite::params![target_scope, target_route_ver],
+            )
+            .expect("insert abandoned prev scope");
+            conn.execute(
+                "UPDATE opencode_outbox SET previous_turn_id='busy:399', turn_terminal_evidence=NULL WHERE action_id='act_266_b_target'",
+                [],
+            )
+            .expect("set unmatched previous_turn_id");
+            conn.execute(
+                "UPDATE opencode_native_actions SET reason_code='OC_ACTION_CONFLICT' WHERE action_id='act_266_b_target'",
+                [],
+            )
+            .expect("set transient OC_ACTION_CONFLICT");
+        });
+        // 等待后台 flush 刷新等待原因（OC_ACTION_CONFLICT 应被真实原因覆盖）
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_b_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resume failed: {tx}");
+        let mut reason_after_flush: Option<String>;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            f.sources.collect(&f.home).await;
+            reason_after_flush = f.state.store.with(|conn| {
+                conn.query_row(
+                    "SELECT reason_code FROM opencode_native_actions WHERE action_id='act_266_b_target'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query reason_code")
+            });
+            if reason_after_flush.as_deref() != Some("OC_ACTION_CONFLICT")
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let diag: (String, Option<String>, Option<String>, Option<String>) =
+            f.state.store.with(|conn| {
+                conn.query_row(
+                    "SELECT a.state, a.reason_code, o.previous_turn_id, o.turn_terminal_evidence \
+                     FROM opencode_native_actions a JOIN opencode_outbox o ON o.action_id=a.action_id \
+                     WHERE a.action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .expect("query diag")
+            });
+        assert_ne!(
+            reason_after_flush.as_deref(),
+            Some("OC_ACTION_CONFLICT"),
+            "flush_outbox_scoped must overwrite transient OC_ACTION_CONFLICT; diag={diag:?}"
+        );
+
+        let view_idle = wait_view_runtime_state(&f, &sid, "idle").await;
+        let cap_rev = view_idle["capabilityRevision"]
+            .as_str()
+            .expect("capabilityRevision")
+            .to_owned();
+        let row_rev = wait_outbox_row_revision(&f, "act_266_b_target").await;
+        let (p_st, p_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_266_b_prioritize",
+                    "act_266_b_target",
+                    "idle",
+                ),
+                Some(&cap_rev),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "idle prioritize HTTP failed: {p_tx}");
+        assert_eq!(
+            json(&p_tx)["state"],
+            "settled",
+            "idle prioritize control action must settle cleanly: {p_tx}"
+        );
+        let dispatched = wait_action_state(
+            &f.app,
+            "act_266_b_target",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(dispatched["nativeId"], "msg_act_266_b_target");
+        assert_eq!(
+            f.service.prompt_posts(),
+            1,
+            "idle prioritize must POST exactly once"
+        );
+    }
+}

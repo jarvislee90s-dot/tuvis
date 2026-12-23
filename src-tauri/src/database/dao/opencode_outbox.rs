@@ -869,15 +869,17 @@ pub(crate) fn previous_turn_state_in_transaction(
     scope: Option<&str>,
 ) -> rusqlite::Result<crate::services::opencode_native::outbox::PreviousTurn> {
     use crate::services::opencode_native::outbox::PreviousTurn;
-    let current: Option<(i64, Option<String>, Option<String>)> = conn
+    let current: Option<(i64, Option<String>, Option<String>, String)> = conn
         .query_row(
-            "SELECT seq, previous_turn_id, turn_terminal_evidence \
-             FROM opencode_outbox WHERE action_id = ?1 AND session_id = ?2",
+            "SELECT o.seq, o.previous_turn_id, o.turn_terminal_evidence, a_cur.device_id \
+             FROM opencode_outbox o \
+             JOIN opencode_native_actions a_cur ON a_cur.action_id = o.action_id AND a_cur.session_id = o.session_id \
+             WHERE o.action_id = ?1 AND o.session_id = ?2",
             params![action_id, session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((current_seq, own_previous_turn_id, own_terminal)) = current else {
+    let Some((current_seq, own_previous_turn_id, own_terminal, current_device_id)) = current else {
         return Ok(PreviousTurn::Unknown);
     };
     let prev: Option<(String, Option<String>, Option<String>)> = if let Some(scope) = scope {
@@ -890,8 +892,9 @@ pub(crate) fn previous_turn_state_in_transaction(
                AND o.seq < ?4 \
                AND a.state <> 'not_sent' \
                AND a.reason_code IS NOT ?5 \
+               AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?6 AND a.reason_code IS 'user_abandoned') \
              ORDER BY o.seq DESC LIMIT 1",
-            params![session_id, directory, scope, current_seq, OUTBOX_RETRACTED],
+            params![session_id, directory, scope, current_seq, OUTBOX_RETRACTED, &current_device_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
@@ -904,9 +907,10 @@ pub(crate) fn previous_turn_state_in_transaction(
                AND o.seq < ?3 \
                AND a.state <> 'not_sent' \
                AND a.reason_code IS NOT ?4 \
+               AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?5 AND a.reason_code IS 'user_abandoned') \
                AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o.action_id) \
              ORDER BY o.seq DESC LIMIT 1",
-            params![session_id, directory, current_seq, OUTBOX_RETRACTED],
+            params![session_id, directory, current_seq, OUTBOX_RETRACTED, &current_device_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
@@ -1623,20 +1627,36 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
     if require_device_valid
         && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)?
     {
+        log::warn!(
+            "claim_scoped_prioritized rejected action_id={} reason=device_invalid",
+            action_id
+        );
         return Ok(false);
     }
     // F4：绝不因 `(expected_cap, expected_obj)` 同时为 `None` 而跳过冻结修订核验；
     // 缺少非空 `expected_capability_revision` 或目标行缺失冻结证据时一律 fail closed。
     let Some(expected_cap) = expected_capability_revision.filter(|s| !s.is_empty()) else {
+        log::warn!(
+            "claim_scoped_prioritized rejected action_id={} reason=missing_expected_cap",
+            action_id
+        );
         return Ok(false);
     };
     let Some(frozen) = get_frozen_evidence_conn(conn, action_id)? else {
+        log::warn!(
+            "claim_scoped_prioritized rejected action_id={} reason=missing_frozen_evidence",
+            action_id
+        );
         return Ok(false);
     };
     if !crate::services::opencode_native::types::same_revision(
         Some(expected_cap),
         frozen.capability_revision.as_deref(),
     ) {
+        log::warn!(
+            "claim_scoped_prioritized rejected action_id={} reason=cap_revision_mismatch",
+            action_id
+        );
         return Ok(false);
     }
     if let Some(expected_obj) = expected_object_revision {
@@ -1646,6 +1666,10 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
                 frozen.object_revision.as_deref(),
             )
         {
+            log::warn!(
+                "claim_scoped_prioritized rejected action_id={} reason=object_revision_mismatch",
+                action_id
+            );
             return Ok(false);
         }
     }
@@ -1657,17 +1681,29 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
                 current_row.as_deref(),
             )
         {
+            log::warn!(
+                "claim_scoped_prioritized rejected action_id={} reason=row_revision_mismatch",
+                action_id
+            );
             return Ok(false);
         }
     }
     // F4：逐窗队列（scoped == true）在认领事务内复核目标行的冻结 scope / route_version，
     // 并在 Windows 上重验 opencode_windows_window_routes 为 active 且 route_version 精确匹配。
-    if scoped {
+    let verified_scope: Option<String> = if scoped {
         let Some((scope, Some(version))) = windows_action_scope(conn, action_id)? else {
+            log::warn!(
+                "claim_scoped_prioritized rejected action_id={} reason=missing_windows_scope",
+                action_id
+            );
             return Ok(false);
         };
         if frozen.scope.as_deref() != Some(scope.as_str()) || frozen.route_version != Some(version)
         {
+            log::warn!(
+                "claim_scoped_prioritized rejected action_id={} reason=frozen_scope_route_mismatch",
+                action_id
+            );
             return Ok(false);
         }
         #[cfg(windows)]
@@ -1680,16 +1716,31 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
                 )
                 .optional()?;
             let Some(identity_json) = identity_json else {
+                log::warn!(
+                    "claim_scoped_prioritized rejected action_id={} reason=missing_scope_identity",
+                    action_id
+                );
                 return Ok(false);
             };
             let Ok(identity) = serde_json::from_str::<WindowsQueueIdentity>(&identity_json) else {
+                log::warn!(
+                    "claim_scoped_prioritized rejected action_id={} reason=invalid_scope_identity",
+                    action_id
+                );
                 return Ok(false);
             };
             if identity.current_route(conn)? != Some(Some(version)) {
+                log::warn!(
+                    "claim_scoped_prioritized rejected action_id={} reason=route_version_stale",
+                    action_id
+                );
                 return Ok(false);
             }
         }
-    }
+        Some(scope)
+    } else {
+        None
+    };
     let pause_gate = if scoped {
         "AND EXISTS (SELECT 1 FROM opencode_windows_queue_actions x
             JOIN opencode_windows_queue_scopes t ON t.scope=x.scope WHERE x.action_id=?1 AND t.paused=0)"
@@ -1702,8 +1753,22 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
     // 用户显式 `PrioritizeOutbox` 会主动中断当前回合，且入口已由 `objectRevision`、
     // `outbox_row_revision` 与 `pending_write_guard` 锁定，因此这里只拦截「前序行已受理
     // 但尚无 `started_turn_id` 关联」的歧义窗口（以及活跃 claim 冲突）。
-    let promoted = conn.execute(
-        &format!("UPDATE opencode_native_actions SET state='dispatching', dispatch_epoch=?5, updated_at=?6, reason_code=NULL \
+    // D25：同设备已显式放弃（`user_abandoned`）的 `acknowledged` / `unconfirmed`
+    // 行不再永久阻断本设备后续「立即发送」；异设备或未放弃项仍严格拦截。
+    let (prev_scope_join, prev_scope_filter) = if verified_scope.is_some() {
+        (
+            "JOIN opencode_windows_queue_actions x_prev \
+             ON x_prev.action_id=o_prev.action_id AND x_prev.scope=?11",
+            "",
+        )
+    } else {
+        (
+            "",
+            "AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x_prev WHERE x_prev.action_id=o_prev.action_id)",
+        )
+    };
+    let promote_sql = format!(
+        "UPDATE opencode_native_actions SET state='dispatching', dispatch_epoch=?5, updated_at=?6, reason_code=NULL \
          WHERE action_id=?1 AND device_id=?2 AND session_id=?3 AND directory=?4 AND state='queued' \
            AND reason_code IS NOT ?7 \
            AND reason_code IS NOT ?8 \
@@ -1711,16 +1776,54 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
            AND NOT EXISTS (SELECT 1 FROM opencode_outbox o_prev \
                            JOIN opencode_native_actions a_prev \
                              ON a_prev.action_id=o_prev.action_id AND a_prev.session_id=o_prev.session_id \
+                           {prev_scope_join} \
                            WHERE o_prev.session_id=?3 AND a_prev.directory=?4 \
                              AND o_prev.seq < (SELECT seq FROM opencode_outbox WHERE action_id=?1) \
                              AND a_prev.state IN ('acknowledged','unconfirmed','settled') \
                              AND o_prev.started_turn_id IS NULL \
-                             AND a_prev.reason_code IS NOT ?9) \
+                             AND a_prev.reason_code IS NOT ?9 \
+                             {prev_scope_filter} \
+                             AND (a_prev.state NOT IN ('acknowledged','unconfirmed') \
+                                  OR a_prev.device_id<>?2 \
+                                  OR a_prev.reason_code IS NOT ?10)) \
            AND EXISTS (SELECT 1 FROM opencode_outbox o WHERE o.action_id=?1 AND o.session_id=?3 \
                         AND o.command_json IS NOT NULL) \
-           {pause_gate}"),
-        params![action_id, device_id, session_id, directory, epoch, now_ms, OC_ROUTE_WINDOW_MISMATCH, OC_ATTACHMENT_REFUSED, OUTBOX_RETRACTED],
-    )?;
+           {pause_gate}"
+    );
+    let promoted = if let Some(ref scope) = verified_scope {
+        conn.execute(
+            &promote_sql,
+            params![
+                action_id,
+                device_id,
+                session_id,
+                directory,
+                epoch,
+                now_ms,
+                OC_ROUTE_WINDOW_MISMATCH,
+                OC_ATTACHMENT_REFUSED,
+                OUTBOX_RETRACTED,
+                "user_abandoned",
+                scope
+            ],
+        )?
+    } else {
+        conn.execute(
+            &promote_sql,
+            params![
+                action_id,
+                device_id,
+                session_id,
+                directory,
+                epoch,
+                now_ms,
+                OC_ROUTE_WINDOW_MISMATCH,
+                OC_ATTACHMENT_REFUSED,
+                OUTBOX_RETRACTED,
+                "user_abandoned"
+            ],
+        )?
+    };
     if promoted == 1 {
         conn.execute(
             "UPDATE opencode_outbox SET command_json=NULL WHERE action_id=?1",
@@ -1729,6 +1832,12 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
         if !scoped {
             conn.execute("UPDATE opencode_outbox_targets SET revision=revision+1 WHERE EXISTS (SELECT 1 FROM opencode_native_actions a WHERE a.action_id=?1 AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [action_id])?;
         }
+    } else {
+        log::warn!(
+            "claim_scoped_prioritized rejected action_id={} reason=update_affected_zero scoped={}",
+            action_id,
+            scoped
+        );
     }
     Ok(promoted == 1)
 }
@@ -3362,6 +3471,372 @@ mod tests {
         assert_eq!(
             super::previous_turn_state_in_transaction(&conn, "s", "/project", "d", None).unwrap(),
             PreviousTurn::NaturalEnd
+        );
+    }
+
+    #[test]
+    fn claim_scoped_prioritized_exempts_same_device_user_abandoned_only() {
+        let conn = queued_fixture();
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET paused=0 WHERE session_id='s' AND directory='/project'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_native_actions (action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at) \
+             VALUES ('b','d','s','svc',1,1,'/project','send','hash-b','queued',2,2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('b','s','payload-b','summary-b',0)",
+            [],
+        )
+        .unwrap();
+        super::set_frozen_evidence_conn(
+            &conn,
+            "b",
+            &super::OutboxFrozenEvidence {
+                capability_revision: Some("cap-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let try_claim = |conn: &Connection, epoch: &str| {
+            super::claim_scoped_prioritized_with_row_revision_in_transaction(
+                conn,
+                "d",
+                "s",
+                "/project",
+                "b",
+                epoch,
+                100,
+                false,
+                Some("cap-1"),
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let reset_b = |conn: &Connection| {
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='queued', dispatch_epoch=NULL, reason_code=NULL WHERE action_id='b'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE opencode_outbox SET command_json='payload-b' WHERE action_id='b'",
+                [],
+            )
+            .unwrap();
+        };
+
+        // 1. 同设备未放弃的 acknowledged 阻断
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='acknowledged', device_id='d', reason_code=NULL WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !try_claim(&conn, "ep1"),
+            "non-abandoned acknowledged must still block"
+        );
+
+        // 2. 同设备 user_abandoned 的 acknowledged 豁免
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='acknowledged', device_id='d', reason_code='user_abandoned' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            try_claim(&conn, "ep2"),
+            "same-device user_abandoned acknowledged must allow prioritize"
+        );
+
+        // 3. 同设备 user_abandoned 的 unconfirmed 豁免
+        reset_b(&conn);
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='unconfirmed', device_id='d', reason_code='user_abandoned' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            try_claim(&conn, "ep3"),
+            "same-device user_abandoned unconfirmed must allow prioritize"
+        );
+
+        // 4. 异设备 user_abandoned 的 acknowledged 仍硬阻断
+        reset_b(&conn);
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='acknowledged', device_id='other', reason_code='user_abandoned' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !try_claim(&conn, "ep4"),
+            "cross-device user_abandoned acknowledged must still block"
+        );
+
+        // 5. 异设备 user_abandoned 的 unconfirmed 仍硬阻断
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='unconfirmed', device_id='other', reason_code='user_abandoned' WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !try_claim(&conn, "ep5"),
+            "cross-device user_abandoned unconfirmed must still block"
+        );
+    }
+
+    #[test]
+    fn previous_turn_state_exempts_same_device_user_abandoned_only() {
+        use crate::services::opencode_native::outbox::PreviousTurn;
+
+        let setup = |scoped: bool| {
+            let conn = queued_fixture();
+            conn.execute(
+                "INSERT INTO opencode_native_actions (action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at) \
+                 VALUES ('b','d','s','svc',1,1,'/project','send','hash-b','queued',2,2)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,turn_terminal_evidence) \
+                 VALUES ('b','s','payload-b','summary-b',0,'natural_end')",
+                [],
+            )
+            .unwrap();
+            if scoped {
+                conn.execute(
+                    "INSERT INTO opencode_windows_queue_actions(action_id,scope) VALUES ('a','scope-1'),('b','scope-1')",
+                    [],
+                )
+                .unwrap();
+            }
+            conn
+        };
+
+        for (scoped, scope_opt) in [(false, None), (true, Some("scope-1"))] {
+            let conn = setup(scoped);
+            // 1. 同设备未放弃（reason_code=NULL）acknowledged -> 仍 Unknown（阻断）
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='acknowledged', device_id='d', reason_code=NULL WHERE action_id='a'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", scope_opt)
+                    .unwrap(),
+                PreviousTurn::Unknown,
+                "scoped={scoped}: NULL reason_code must NOT be exempted"
+            );
+            // 2. 同设备 user_abandoned acknowledged -> 跳过前序，读到自身 natural_end
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='acknowledged', device_id='d', reason_code='user_abandoned' WHERE action_id='a'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", scope_opt)
+                    .unwrap(),
+                PreviousTurn::NaturalEnd,
+                "scoped={scoped}: same-device user_abandoned acknowledged must be exempted"
+            );
+            // 3. 同设备 user_abandoned unconfirmed -> 跳过前序，读到自身 natural_end
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='unconfirmed', device_id='d', reason_code='user_abandoned' WHERE action_id='a'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", scope_opt)
+                    .unwrap(),
+                PreviousTurn::NaturalEnd,
+                "scoped={scoped}: same-device user_abandoned unconfirmed must be exempted"
+            );
+            // 4. 异设备 user_abandoned acknowledged -> 仍 Unknown（硬阻断）
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='acknowledged', device_id='other', reason_code='user_abandoned' WHERE action_id='a'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", scope_opt)
+                    .unwrap(),
+                PreviousTurn::Unknown,
+                "scoped={scoped}: cross-device user_abandoned acknowledged must still return Unknown"
+            );
+            // 5. 异设备 user_abandoned unconfirmed -> 仍 Unknown（硬阻断）
+            conn.execute(
+                "UPDATE opencode_native_actions SET state='unconfirmed', device_id='other', reason_code='user_abandoned' WHERE action_id='a'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                super::previous_turn_state_in_transaction(&conn, "s", "/project", "b", scope_opt)
+                    .unwrap(),
+                PreviousTurn::Unknown,
+                "scoped={scoped}: cross-device user_abandoned unconfirmed must still return Unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_scoped_prioritized_isolates_other_scope_prev_row() {
+        let conn = queued_fixture();
+        // 前序行 a 落在 scope_old（未放弃的 unconfirmed，且无 started_turn_id）
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='unconfirmed', device_id='d', reason_code=NULL WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        let make_identity = |svc: &str, pid: u32, started: i64, win: &str| {
+            #[cfg(windows)]
+            {
+                let id = super::WindowsQueueIdentity {
+                    target: crate::services::opencode_native::types::NativeTarget {
+                        runtime: crate::services::opencode_native::types::RuntimeKey {
+                            service_id: svc.to_owned(),
+                            pid,
+                            started_at_ms: started,
+                        },
+                        session_id: "s".to_owned(),
+                        directory: std::path::PathBuf::from("/project"),
+                    },
+                    window_pid: pid,
+                    window_started_at_ms: started,
+                    window_boot: "boot-1".to_owned(),
+                    window_creation: 1,
+                    service_creation: 1,
+                    service_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4096)),
+                    location: "/project".to_owned(),
+                    window_identity: Some(win.to_owned()),
+                    project_id: Some("proj-1".to_owned()),
+                };
+                serde_json::to_string(&id).unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                serde_json::json!({
+                    "serviceId": svc,
+                    "runtimePid": pid,
+                    "runtimeStartedAtMs": started,
+                    "windowId": win,
+                    "sessionId": "s",
+                    "directory": "/project"
+                })
+                .to_string()
+            }
+        };
+        let identity_old = make_identity("svc-old", 10, 100, "win-old");
+        let identity_new = make_identity("svc-new", 20, 200, "win-new");
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_scopes(scope, identity_json, paused, revision) VALUES ('scope_old', ?1, 0, 1), ('scope_new', ?2, 0, 1)",
+            rusqlite::params![identity_old, identity_new],
+        )
+        .unwrap();
+        #[cfg(windows)]
+        {
+            crate::database::migration::ensure_windows_window_routes_shape(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO opencode_windows_window_routes(session_id,window_identity,window_pid,window_creation,window_boot,window_started_at_ms,anchor_route_version,service_id,runtime_pid,runtime_started_at_ms,service_creation,directory,normalized_address,location,project_id,route_state,route_version,created_at,updated_at) \
+                 VALUES ('s','win-old',10,1,'boot-1',100,1,'svc-old',10,100,1,'/project','127.0.0.1:4096','/project','proj-1','active',1,0,0), \
+                        ('s','win-new',20,1,'boot-1',200,2,'svc-new',20,200,1,'/project','127.0.0.1:4096','/project','proj-1','active',2,0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_actions(action_id, scope, route_version) VALUES ('a','scope_old',1)",
+            [],
+        )
+        .unwrap();
+
+        // 目标行 b 落在 scope_new
+        conn.execute(
+            "INSERT INTO opencode_native_actions (action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at) \
+             VALUES ('b','d','s','svc-new',20,200,'/project','send','hash-b','queued',2,2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('b','s','payload-b','summary-b',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_actions(action_id, scope, route_version) VALUES ('b','scope_new',2)",
+            [],
+        )
+        .unwrap();
+        super::set_frozen_evidence_conn(
+            &conn,
+            "b",
+            &super::OutboxFrozenEvidence {
+                scope: Some("scope_new".into()),
+                route_version: Some(2),
+                capability_revision: Some("cap-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // scope_old 的未放弃前序行不得阻断 scope_new 的立即发送
+        assert!(
+            super::claim_scoped_prioritized_with_row_revision_in_transaction(
+                &conn,
+                "d",
+                "s",
+                "/project",
+                "b",
+                "ep1",
+                100,
+                true,
+                Some("cap-1"),
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+            "other-scope un-abandoned row must NOT block scope_new prioritize"
+        );
+
+        // 将 a 移入 scope_new 并重置 b：同 scope 未放弃前序行仍必须阻断
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='queued', dispatch_epoch=NULL, reason_code=NULL WHERE action_id='b'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE opencode_outbox SET command_json='payload-b' WHERE action_id='b'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE opencode_windows_queue_actions SET scope='scope_new', route_version=2 WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !super::claim_scoped_prioritized_with_row_revision_in_transaction(
+                &conn,
+                "d",
+                "s",
+                "/project",
+                "b",
+                "ep2",
+                100,
+                true,
+                Some("cap-1"),
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+            "same-scope un-abandoned row must still block scope_new prioritize"
         );
     }
 }

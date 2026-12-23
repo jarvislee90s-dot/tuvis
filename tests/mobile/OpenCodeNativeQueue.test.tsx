@@ -1,5 +1,4 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { flushSync } from "react-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import OpenCodeNativeQueue, { resetQueueControlMemoryForTests } from "@/mobile/OpenCodeNativeQueue";
 import i18n from "@/i18n";
@@ -687,7 +686,7 @@ it("阻断待发和原生未决条目同场可处理，已受理项不占行", a
   expect(screen.getByTestId("outbox-verify-unknown")).not.toBeDisabled();
 });
 
-it("普通本地排队不显示插队，暂停后仍可撤回", async () => {
+it("普通本地排队未暂停时不显示暂停或插队按钮；异常暂停态仅显示恢复且仍可撤回", async () => {
   let paused = false;
   const items = ["local", "second"].map((actionId) => ({
     actionId,
@@ -708,18 +707,23 @@ it("普通本地排队不显示插队，暂停后仍可撤回", async () => {
       return Response.json({ sessionId: "s", revision: 4, paused, items });
     })
   );
-  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  const view = render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
   expect(await screen.findByTestId("native-outbox")).toBeVisible();
+  expect(screen.queryByTestId("outbox-pause")).toBeNull();
   for (const id of ["local", "second"]) {
     expect(screen.getByTestId(`outbox-local-${id}`)).toBeVisible();
     expect(screen.getByTestId(`outbox-retract-${id}`)).toBeEnabled();
     expect(screen.queryByTestId(`outbox-prioritize-${id}`)).toBeNull();
   }
-  fireEvent.click(screen.getByTestId("outbox-pause"));
+  paused = true;
+  view.rerender(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" refreshKey="paused" />);
+  const resume = await screen.findByTestId("outbox-pause");
+  expect(resume).toHaveTextContent(i18n.t("mobile.openCodeNative.outbox.resume"));
+  fireEvent.click(resume);
   await waitFor(() => expect(bodies).toHaveLength(1));
   expect(bodies[0].operation).toEqual({
     kind: "set_outbox_paused",
-    paused: true,
+    paused: false,
     expectedRevision: 4,
   });
   for (const id of ["local", "second"]) {
@@ -959,19 +963,24 @@ it("重新编辑：面板取消（onEditDraft 返回 null）时零撤回", async
 });
 
 // ============================================================
-// F3：中断类插队冻结capability/object/row修订并校验请求头顺序与弹窗期间漂移
+// D24（2026-12-23 修订）：无可靠实时打断 steer 时隐藏运行中/未知态的「插队」按钮，
+// 仅保留空闲态「立即发送」及各状态下的「修改 / 撤回」。
 // ============================================================
-it("插队（prioritize_outbox）透传冻结修订且请求头顺序一致", async () => {
-  const capturedHeaders: Array<Array<[string, string]>> = [];
+it.each([
+  { name: "运行中（running）", runtimeState: "running", objectRevision: "turn-obj-rev-1" },
+  {
+    name: "省略 runtimeState 但有 objectRevision",
+    runtimeState: undefined,
+    objectRevision: "turn-obj-rev-1",
+  },
+  { name: "运行态未知（unknown）", runtimeState: "unknown", objectRevision: undefined },
+])("D24：$name 时隐藏插队按钮，保留撤回与重新编辑", async ({ runtimeState, objectRevision }) => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        bodies.push(body);
-        const h = init.headers as Record<string, string>;
-        capturedHeaders.push(Object.entries(h));
-        return Response.json({ actionId: body.actionId, state: "settled" });
+        bodies.push(JSON.parse(String(init.body)));
+        return Response.json({ actionId: "x", state: "settled" });
       }
       return Response.json({
         sessionId: "s",
@@ -982,7 +991,7 @@ it("插队（prioritize_outbox）透传冻结修订且请求头顺序一致", as
             actionId: "row-1",
             owner: "tuvis",
             state: "queued",
-            textSummary: "要插队的消息",
+            textSummary: "待发的消息",
             attachmentCount: 0,
             rowRevision: "row-rev-1",
           },
@@ -995,111 +1004,21 @@ it("插队（prioritize_outbox）透传冻结修订且请求头顺序一致", as
     <OpenCodeNativeQueue
       sessionId="s"
       bindingToken="binding"
+      runtimeState={runtimeState}
       capabilityRevision="cap-rev-1"
-      objectRevision="turn-obj-rev-1"
-      operationDecisions={{ prioritize_outbox: { compatibility: "supported", allowed: true } }}
+      objectRevision={objectRevision}
+      operationDecisions={{
+        send: { compatibility: "supported", allowed: true },
+        prioritize_outbox: { compatibility: "supported", allowed: true },
+      }}
+      onEditDraft={() => () => {}}
     />
   );
-  fireEvent.click(await screen.findByTestId("outbox-prioritize-row-1"));
-  await waitFor(() => expect(bodies).toHaveLength(1));
-  expect(confirm).toHaveBeenCalledOnce();
-  expect(bodies[0].operation).toEqual({
-    kind: "prioritize_outbox",
-    targetActionId: "row-1",
-    expectedState: "busy",
-  });
-  expect(capturedHeaders[0]).toEqual([
-    ["content-type", "application/json"],
-    ["x-opencode-capability-revision", "cap-rev-1"],
-    ["x-opencode-object-revision", "turn-obj-rev-1"],
-    ["x-opencode-outbox-row-revision", "row-rev-1"],
-  ]);
-});
-
-it("插队取消确认：零请求且原行保持不变", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST") {
-        bodies.push(JSON.parse(String(init.body)));
-        return Response.json({ actionId: "x", state: "settled" });
-      }
-      return Response.json({
-        sessionId: "s",
-        revision: 4,
-        paused: false,
-        items: [
-          {
-            actionId: "row-cancel",
-            owner: "tuvis",
-            state: "queued",
-            textSummary: "取消插队",
-            attachmentCount: 0,
-            rowRevision: "row-rev-c",
-          },
-        ],
-      });
-    })
-  );
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-  render(
-    <OpenCodeNativeQueue
-      sessionId="s"
-      bindingToken="binding"
-      capabilityRevision="cap-rev-1"
-      objectRevision="turn-obj-rev-1"
-      operationDecisions={{ prioritize_outbox: { compatibility: "supported", allowed: true } }}
-    />
-  );
-  fireEvent.click(await screen.findByTestId("outbox-prioritize-row-cancel"));
-  expect(confirm).toHaveBeenCalledOnce();
-  expect(bodies).toHaveLength(0);
-  expect(screen.getByTestId("outbox-local-row-cancel")).toBeTruthy();
-});
-
-it.each([
-  { name: "缺capabilityRevision", cap: undefined, obj: "turn-obj-1", row: "row-rev-1" },
-  { name: "缺objectRevision", cap: "cap-rev-1", obj: undefined, row: "row-rev-1" },
-  { name: "缺rowRevision", cap: "cap-rev-1", obj: "turn-obj-1", row: undefined },
-])("插队缺少必要修订依据（$name）：不发请求", async ({ cap, obj, row }) => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST") {
-        bodies.push(JSON.parse(String(init.body)));
-        return Response.json({ actionId: "x", state: "settled" });
-      }
-      return Response.json({
-        sessionId: "s",
-        revision: 4,
-        paused: false,
-        items: [
-          {
-            actionId: "row-missing",
-            owner: "tuvis",
-            state: "queued",
-            textSummary: "缺修订的消息",
-            attachmentCount: 0,
-            ...(row ? { rowRevision: row } : {}),
-          },
-        ],
-      });
-    })
-  );
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  render(
-    <OpenCodeNativeQueue
-      sessionId="s"
-      bindingToken="binding"
-      capabilityRevision={cap}
-      objectRevision={obj}
-      operationDecisions={{ prioritize_outbox: { compatibility: "supported", allowed: true } }}
-    />
-  );
-  const btn = await screen.findByTestId("outbox-prioritize-row-missing");
-  expect((btn as HTMLButtonElement).disabled).toBe(true);
-  expect(btn.getAttribute("title")).toBeTruthy();
-  fireEvent.click(btn);
+  expect(await screen.findByTestId("outbox-local-row-1")).toBeVisible();
+  expect(screen.queryByTestId("outbox-prioritize-row-1")).toBeNull();
+  expect(screen.getByTestId("outbox-reedit-row-1")).toBeEnabled();
+  expect(screen.getByTestId("outbox-retract-row-1")).toBeEnabled();
+  expect(screen.queryByTestId("outbox-pause")).toBeNull();
   expect(confirm).not.toHaveBeenCalled();
   expect(bodies).toHaveLength(0);
 });
@@ -1211,7 +1130,7 @@ it("空闲态（idle:succeeded）同样识别为空闲立即发送", async () =>
   });
 });
 
-it("空闲态暂停或运行态未知时置灰并说明原因，不支持时隐藏", async () => {
+it("空闲态暂停时置灰并说明原因；运行态与未知态隐藏按钮", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () =>
@@ -1254,9 +1173,7 @@ it("空闲态暂停或运行态未知时置灰并说明原因，不支持时隐�
       operationDecisions={{ send: { compatibility: "supported", allowed: true } }}
     />
   );
-  const unknownBtn = await screen.findByTestId("outbox-prioritize-row-paused");
-  expect((unknownBtn as HTMLButtonElement).disabled).toBe(true);
-  expect(unknownBtn.getAttribute("title")).toBeTruthy();
+  expect(screen.queryByTestId("outbox-prioritize-row-paused")).toBeNull();
 
   rerender(
     <OpenCodeNativeQueue
@@ -1272,130 +1189,6 @@ it("空闲态暂停或运行态未知时置灰并说明原因，不支持时隐�
     />
   );
   expect(screen.queryByTestId("outbox-prioritize-row-paused")).toBeNull();
-});
-
-it.each([
-  { name: "切窗", switchWindow: true, newObj: "turn-obj-1", newRow: "row-rev-1" },
-  { name: "切回合", switchWindow: false, newObj: "turn-obj-2", newRow: "row-rev-1" },
-])("确认弹窗打开期间发生$name：取消插队且零中断零发送", async ({ switchWindow, newObj }) => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST") {
-        bodies.push(JSON.parse(String(init.body)));
-        return Response.json({ actionId: "x", state: "settled" });
-      }
-      return Response.json({
-        sessionId: "s",
-        revision: 4,
-        paused: false,
-        items: [
-          {
-            actionId: "row-drift",
-            owner: "tuvis",
-            state: "queued",
-            textSummary: "漂移测试",
-            attachmentCount: 0,
-            rowRevision: "row-rev-1",
-          },
-        ],
-      });
-    })
-  );
-  const decisions = { prioritize_outbox: { compatibility: "supported" as const, allowed: true } };
-  const view = render(
-    <OpenCodeNativeQueue
-      sessionId="s"
-      bindingToken="binding"
-      windowIdentity="win-A"
-      capabilityRevision="cap-rev-1"
-      objectRevision="turn-obj-1"
-      operationDecisions={decisions}
-    />
-  );
-  await screen.findByTestId("outbox-prioritize-row-drift");
-  vi.spyOn(window, "confirm").mockImplementation(() => {
-    flushSync(() => {
-      view.rerender(
-        <OpenCodeNativeQueue
-          sessionId="s"
-          bindingToken="binding"
-          windowIdentity={switchWindow ? "win-B" : "win-A"}
-          capabilityRevision="cap-rev-1"
-          objectRevision={newObj}
-          operationDecisions={decisions}
-        />
-      );
-    });
-    return true;
-  });
-  fireEvent.click(screen.getByTestId("outbox-prioritize-row-drift"));
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(bodies).toHaveLength(0);
-});
-
-it("确认弹窗打开期间发生原行/修订更新：取消插队且零中断零发送", async () => {
-  let rowRev = "row-rev-1";
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST") {
-        bodies.push(JSON.parse(String(init.body)));
-        return Response.json({ actionId: "x", state: "settled" });
-      }
-      return Response.json({
-        sessionId: "s",
-        revision: rowRev === "row-rev-1" ? 4 : 5,
-        paused: false,
-        items: [
-          {
-            actionId: "row-drift",
-            owner: "tuvis",
-            state: "queued",
-            textSummary: "漂移测试",
-            attachmentCount: 0,
-            rowRevision: rowRev,
-          },
-        ],
-      });
-    })
-  );
-  const decisions = { prioritize_outbox: { compatibility: "supported" as const, allowed: true } };
-  const view = render(
-    <OpenCodeNativeQueue
-      sessionId="s"
-      bindingToken="binding"
-      windowIdentity="win-A"
-      capabilityRevision="cap-rev-1"
-      objectRevision="turn-obj-1"
-      operationDecisions={decisions}
-    />
-  );
-  await screen.findByTestId("outbox-prioritize-row-drift");
-  // 若确认期间原行已被新视图/新快照更新，组件在确认返回后必须拒绝向新修订插队。
-  vi.spyOn(window, "confirm").mockImplementation(() => {
-    rowRev = "row-rev-2";
-    flushSync(() => {
-      view.rerender(
-        <OpenCodeNativeQueue
-          sessionId="s"
-          bindingToken="binding"
-          windowIdentity="win-A"
-          capabilityRevision="cap-rev-2"
-          objectRevision="turn-obj-1"
-          operationDecisions={decisions}
-        />
-      );
-    });
-    return true;
-  });
-  fireEvent.click(screen.getByTestId("outbox-prioritize-row-drift"));
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(bodies).toHaveLength(0);
 });
 
 it("G4/S4：rebind_outbox 预检失败（not_sent / precheck_failed）释放控制锁且保留原队列行", async () => {
@@ -1485,4 +1278,86 @@ it.each([
   if (expectedKey !== "mobile.openCodeNative.outbox.waitingConnection") {
     expect(screen.queryByText(i18n.t("mobile.openCodeNative.outbox.waitingConnection"))).toBeNull();
   }
+});
+
+it("已撤回或墓碑化的 not_sent 行不再滞留本地待发列表，裸孤儿 not_sent 仍保留撤回按钮", async () => {
+  await renderQueueSnapshot([
+    {
+      actionId: "tombstone-retracted",
+      owner: "tuvis",
+      state: "not_sent",
+      reasonCode: "outbox_retracted",
+      textSummary: "执行完成之后 总结一下步骤",
+      attachmentCount: 0,
+    },
+    {
+      actionId: "tombstone-precheck",
+      owner: "tuvis",
+      state: "not_sent",
+      reasonCode: "precheck_failed",
+      textSummary: "执行完成之后 总结一下步骤",
+      attachmentCount: 0,
+    },
+    {
+      actionId: "orphan-bare",
+      owner: "tuvis",
+      state: "not_sent",
+      reasonCode: null,
+      textSummary: "",
+      attachmentCount: 0,
+    },
+  ]);
+  expect(screen.queryByTestId("outbox-local-tombstone-retracted")).toBeNull();
+  expect(screen.queryByTestId("outbox-local-tombstone-precheck")).toBeNull();
+  expect(screen.getByTestId("outbox-local-orphan-bare")).toBeInTheDocument();
+  expect(screen.getByTestId("outbox-retract-orphan-bare")).toBeInTheDocument();
+});
+
+it("D25：nativeAttention 的 unconfirmed 行支持放弃本次核对，且 user_abandoned 不再滞留", async () => {
+  let items = [
+    {
+      actionId: "unc-live",
+      owner: "native",
+      state: "unconfirmed",
+      reasonCode: "native_id_absent",
+      textSummary: "待放弃项",
+      attachmentCount: 0,
+    },
+    {
+      actionId: "unc-abandoned",
+      owner: "native",
+      state: "unconfirmed",
+      reasonCode: "user_abandoned",
+      textSummary: "已放弃项",
+      attachmentCount: 0,
+    },
+  ];
+  const abandonCalls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/abandon-unconfirmed")) {
+        abandonCalls.push(url);
+        items = items.map((item) =>
+          item.actionId === "unc-live" ? { ...item, reasonCode: "user_abandoned" } : item
+        );
+        return new Response(
+          JSON.stringify({
+            actionId: "unc-live",
+            state: "unconfirmed",
+            reasonCode: "user_abandoned",
+          })
+        );
+      }
+      return new Response(JSON.stringify({ sessionId: "s", revision: 4, paused: false, items }));
+    })
+  );
+  render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
+  const liveRow = await screen.findByTestId("outbox-native-unc-live");
+  expect(screen.queryByTestId("outbox-native-unc-abandoned")).toBeNull();
+  fireEvent.click(within(liveRow).getByTestId("outbox-abandon-unc-live"));
+  await waitFor(() => expect(abandonCalls).toHaveLength(1));
+  expect(abandonCalls[0]).toContain("/unc-live/abandon-unconfirmed");
+  await waitFor(() => expect(screen.queryByTestId("outbox-native-unc-live")).toBeNull());
 });
