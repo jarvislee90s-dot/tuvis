@@ -2342,7 +2342,7 @@ impl NativeHub {
         session_id: &str,
     ) -> Option<(String, Option<String>, Option<u32>)> {
         let state = self.inner.state.lock().ok()?;
-        let entry = state.entries.get(session_id)?;
+        let entry = state.sessions.get(session_id)?;
         let snapshot = entry.snapshot.as_ref()?;
         Some((
             snapshot.binding_token.clone(),

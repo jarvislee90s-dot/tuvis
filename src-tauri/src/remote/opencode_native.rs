@@ -3863,9 +3863,10 @@ pub async fn native_view_with(
                 // 服务代际、路由版本与预期目标，避免异步等待期间发生换代/切窗却继续按
                 // 旧视图计算能力与修订号并写入 `observed_revisions`。
                 let current_route = st
-                    .opencode_native
-                    .action_store()
-                    .route_for(&ctx.session.id)
+                    .store
+                    .with(|conn| {
+                        crate::database::dao::opencode_actions::route_conn(conn, &ctx.session.id)
+                    })
                     .ok()
                     .flatten();
                 let current_target_ok = st
@@ -3880,7 +3881,7 @@ pub async fn native_view_with(
                             &cur_token,
                             cur_svc.as_deref(),
                             cur_pid,
-                            current_route.as_ref().and_then(|r| r.route_version),
+                            current_route.as_ref().map(|r| r.route_version),
                         )
                     });
                 if !current_target_ok {
