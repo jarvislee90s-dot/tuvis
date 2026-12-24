@@ -17873,7 +17873,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn f7_mac_revocation_and_bridge_conflict_fail_closed() {
         use super::super::types::OperationAvailability;

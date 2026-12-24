@@ -2052,10 +2052,10 @@ mod gate_runtime_tests {
         let mut probe = StdArc::new(FakeProbe::new());
         {
             let p = Arc::get_mut(&mut probe).unwrap();
-            // 预读挂 80ms > 窗口 30ms：预算耗尽即拒。
-            p.read_delay_ms = 80;
+            // 预读挂 250ms > 窗口 120ms：预算耗尽即拒（留足慢 CI 调度余量，避免误落 NO_ACK）。
+            p.read_delay_ms = 250;
         }
-        let rt = GateRuntime::with(30, 1, home.path().to_path_buf(), StdArc::new(now_ms));
+        let rt = GateRuntime::with(120, 1, home.path().to_path_buf(), StdArc::new(now_ms));
         let transport = probe.transport();
         let tui_fact = fact(STARTED);
         let locked = lookup(LOCKED_PID, STARTED);

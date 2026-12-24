@@ -14625,7 +14625,7 @@ mod tests {
                 delete_status: 204,
                 agent: "build".to_string(),
                 busy: None,
-                idle: None,
+                idle: Some(1_793_289_224_800),
                 probe: None,
             }
         }
@@ -16927,7 +16927,8 @@ mod tests {
         assert_eq!(rig.peer.non_get(), 0);
     }
 
-    /// steer 是直接投递：不进本地 FIFO，body.delivery 必须是 steer，且只写一次。
+    /// T6（A10）：未关联原本地队列行的直接 `Send(Steer)` 必须被拒绝（零账本、零排队、零上游写）。
+    /// 唯一合法插队路径是携带原动作 ID 的 `PrioritizeOutbox`。
     #[cfg(not(windows))]
     #[tokio::test]
     async fn steer_delivery_is_direct_and_confirmed() {
@@ -16939,23 +16940,15 @@ mod tests {
         if let NativeOperation::Send(payload) = &mut command.operation {
             payload.delivery = DeliveryKind::Steer;
         }
-        let view = rig
+        let error = rig
             .hub
             .execute(&actor(), &rig.card, command)
             .await
-            .expect("steer 必须放行");
-        assert_eq!(view.state, ActionState::Confirmed);
-        let posted = rig
-            .peer
-            .log()
-            .into_iter()
-            .find(|request| request.path() == format!("/api/session/{SESSION_ID}/prompt"))
-            .expect("必须有 prompt POST");
-        assert_eq!(
-            posted.body.expect("prompt body")["delivery"],
-            json!("steer")
-        );
-        assert_eq!(rig.peer.prompt_posts(), 1, "steer 只允许一次派发");
+            .expect_err("未关联队列行的直接 Send(Steer) 必须按 T6/A10 拒绝");
+        assert_eq!(error.code, codes::OC_COMMAND_UNSUPPORTED);
+        assert_eq!(ledger_rows(&rig), 0, "预留前拒绝不得落账");
+        assert_eq!(inject_queue_rows(&rig), 0, "预留前拒绝不得入队");
+        assert_eq!(rig.peer.non_get(), 0, "预留前拒绝零非 GET 写");
     }
 
     /// **插队双行结算的原子性**：`finish_prioritized_rows` 先落原行、再落控制动作。
@@ -21532,7 +21525,9 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn prioritize_outbox_dispatches_existing_row_once() {
-        let world = World::new();
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let rig = boot(world).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
@@ -21624,6 +21619,11 @@ mod tests {
                 revision,
             )
             .unwrap();
+        });
+        // 上游回合结束后回到 idle，剩余队首才能由后台循环派发。
+        rig.peer.set(|w| {
+            w.busy = None;
+            w.idle = Some(1_793_289_224_800);
         });
         rig.hub.flush_outbox(&rig.card).await.unwrap();
         rig.hub.flush_outbox(&rig.card).await.unwrap();
@@ -27636,8 +27636,11 @@ mod tests {
         const CONTROL_ID: &str = "act_task5_prioritize_control";
         const TARGET_ID: &str = "act_task5_prioritize_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db_path, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -27821,8 +27824,11 @@ mod tests {
         const CONTROL_ID: &str = "act_task5_prioritize_control";
         const TARGET_ID: &str = "act_task5_prioritize_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db_path, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -28037,8 +28043,11 @@ mod tests {
         const CONTROL_ID: &str = "act_t5_boundary_control";
         const TARGET_ID: &str = "act_t5_boundary_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -28114,8 +28123,11 @@ mod tests {
         const CONTROL_ID: &str = "act_t5_guard_send_control";
         const TARGET_ID: &str = "act_t5_guard_send_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
