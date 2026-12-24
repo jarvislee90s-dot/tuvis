@@ -24127,8 +24127,14 @@ mod tests {
         assert_eq!(row.state, ActionState::Queued);
         let a_view = rig.hub.view(&rig.card).await.expect("A 投影");
         assert_eq!(a_view.pending.len(), 1, "A 的待答仍在 A");
-        // 恢复 A 的队列派发：必须仍写 A，绝不写 B。
+        // 待答已处理完毕后恢复 A 的队列派发（仍受 P0-4 与 T6/A09 约束）：必须仍写 A，绝不写 B。
+        rig.peer.set(|w| w.forms.clear());
         rig.hub.store().with(|c| {
+            c.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'act_r2_stay'",
+                [],
+            )
+            .unwrap();
             let (revision, _) = crate::database::dao::opencode_outbox::target_state_conn(
                 c,
                 SESSION_ID,
