@@ -149,7 +149,7 @@ fn aggregate(
         ttft_sum_ms.map(|s| (s as f64 / ttft_sample_count as f64).round() as i64);
     // 点内 TPS = 1000×Σ输出/Σ生成毫秒（Spec §2/§7；不平均单请求 TPS）
     let tps = (sum_generation_ms > 0)
-        .then(|| 1000.0 * sum_output_tokens as f64 / sum_generation_ms as f64);
+        .then_some(1000.0 * sum_output_tokens as f64 / sum_generation_ms as f64);
     let latest_ended_at = recent.first().map(|o| o.ended_at_ms);
     let age_ms = latest_ended_at.map(|e| (now_ms - e).max(0));
     // 头条样本的包含关系 = 最近一条入样调用的 scope（展示口径：最近值的事实归属）

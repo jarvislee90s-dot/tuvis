@@ -5524,24 +5524,24 @@ impl NativeHub {
             return Err(stale());
         }
         self.inner.store.with(|conn| {
-            let tx = conn.unchecked_transaction().map_err(&store_error)?;
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
             if !opencode_creates::get(&tx, device, request)
-                .map_err(&store_error)?
+                .map_err(store_error)?
                 .is_some_and(|record| record.matches_bound_window(target, window))
             {
                 return Err(stale());
             }
-            let route = dao::route_conn(&tx, &target.session_id).map_err(&store_error)?;
+            let route = dao::route_conn(&tx, &target.session_id).map_err(store_error)?;
             if route.as_ref().is_some_and(|current| {
                 current.route_state != dao::ROUTE_ACTIVE || !current.same_runtime(target)
             }) {
                 return Err(stale());
             }
-            opencode_pinned_windows::ensure_table_conn(&tx).map_err(&store_error)?;
+            opencode_pinned_windows::ensure_table_conn(&tx).map_err(store_error)?;
             let pin = HubInner::pinned_row_for(target, window);
             if let Some(existing) =
                 opencode_pinned_windows::pinned_window_conn(&tx, &target.session_id)
-                    .map_err(&store_error)?
+                    .map_err(store_error)?
             {
                 if existing != pin {
                     return Err(stale());
@@ -5556,14 +5556,14 @@ impl NativeHub {
                 Some(&route),
                 Some(&pin),
             )
-            .map_err(&store_error)?
+            .map_err(store_error)?
             {
                 return Err(NativeError::new(
                     codes::OC_ROUTE_NOT_OWNED,
                     "native route has pending work",
                 ));
             }
-            tx.commit().map_err(&store_error)
+            tx.commit().map_err(store_error)
         })?;
         self.inner.record_pinned_window_in_registry(target, window);
         Ok(self.binding_token_for(target))
