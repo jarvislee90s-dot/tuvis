@@ -18204,19 +18204,24 @@ mod tests {
         assert_eq!(view.reason_code.as_deref(), Some("write_refused"));
         assert_eq!(rig.peer.prompt_posts(), 1);
 
-        rig.peer.set(|world| world.prompt = PromptMode::BadRequest);
-        let view = rig
+        // P0-4/D24：409 留下 Unconfirmed 后同会话下一条发送会排队；400 拒绝在独立会话验证。
+        let mut world2 = World::new();
+        world2.prompt = PromptMode::BadRequest;
+        let rig2 = boot(world2).await;
+        claim_route(&rig2);
+        let binding2 = current_binding(&rig2).await;
+        let view = rig2
             .hub
             .execute(
                 &actor(),
-                &rig.card,
-                send_cmd("act_bad_request", &binding, "坏请求"),
+                &rig2.card,
+                send_cmd("act_bad_request", &binding2, "坏请求"),
             )
             .await
             .expect("400 不是错误");
         assert_eq!(view.state, ActionState::Unconfirmed);
         assert_eq!(view.reason_code.as_deref(), Some("write_refused"));
-        assert_eq!(rig.peer.prompt_posts(), 2, "每个动作各一次，绝不重试");
+        assert_eq!(rig2.peer.prompt_posts(), 1, "每个动作各一次，绝不重试");
     }
 
     /// I-1：写之后换代际（同端口服务重启），新代际的空 pending / 空 inbox / 空消息列表
@@ -21475,6 +21480,16 @@ mod tests {
         action_id: &str,
         text: &str,
     ) -> super::super::outbox::FrozenSend {
+        seed_queued_outbox_row_with_cap(rig, action_id, text, None, None)
+    }
+
+    fn seed_queued_outbox_row_with_cap(
+        rig: &Rig,
+        action_id: &str,
+        text: &str,
+        capability_revision: Option<&str>,
+        turn_terminal_evidence: Option<&str>,
+    ) -> super::super::outbox::FrozenSend {
         let command = send_cmd(action_id, "binding", text);
         rig.hub
             .action_store()
@@ -21485,6 +21500,13 @@ mod tests {
         };
         let frozen_send = send.clone();
         rig.hub.store().with(|conn| {
+            if let Some(cap) = capability_revision {
+                conn.execute(
+                    "UPDATE opencode_native_actions SET capability_revision = ?2 WHERE action_id = ?1",
+                    rusqlite::params![action_id, cap],
+                )
+                .unwrap();
+            }
             assert!(
                 crate::database::dao::opencode_outbox::enqueue_frozen_conn(
                     conn,
@@ -21497,6 +21519,13 @@ mod tests {
                 .unwrap(),
                 "前置：queued 行必须入队成功"
             );
+            if let Some(ev) = turn_terminal_evidence {
+                conn.execute(
+                    "UPDATE opencode_outbox SET turn_terminal_evidence = ?2 WHERE action_id = ?1",
+                    rusqlite::params![action_id, ev],
+                )
+                .unwrap();
+            }
         });
         super::super::outbox::FrozenSend {
             command,
@@ -21531,17 +21560,41 @@ mod tests {
         let rig = boot(world).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
+        let view = rig.hub.view(&rig.card).await.expect("首轮投影");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
         // 两行排队：插队行是**后**排的那条（越队必须成立）。
-        let head = seed_queued_outbox_row(&rig, "act_prioritize_head", "排在前面");
-        let target = seed_queued_outbox_row(&rig, "act_prioritize_target", "插队这一条");
+        let head = seed_queued_outbox_row_with_cap(
+            &rig,
+            "act_prioritize_head",
+            "排在前面",
+            Some(&cap_rev),
+            Some("no_previous_proven"),
+        );
+        let target = seed_queued_outbox_row_with_cap(
+            &rig,
+            "act_prioritize_target",
+            "插队这一条",
+            Some(&cap_rev),
+            None,
+        );
         assert_eq!(rig.peer.prompt_posts(), 0, "前置：入队不派发");
 
         let receipt = rig
             .hub
-            .execute(
+            .execute_pinned_with_revisions(
                 &actor(),
                 &rig.card,
                 prioritize_cmd("act_prioritize_now", &binding, "act_prioritize_target"),
+                None,
+                Some(&observed),
             )
             .await
             .expect("插队必须放行");
@@ -23975,6 +24028,11 @@ mod tests {
                 None,
             )
             .unwrap());
+            conn.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'ownership_queued'",
+                [],
+            )
+            .unwrap();
         });
         let result = rig.hub.flush_outbox(&rig.card).await;
         assert_eq!(rig.peer.non_get(), 0, "归属未证不得向服务写入");
@@ -24027,8 +24085,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn changed_window_selection_does_not_retarget_action() {
-        let mut world = World::new();
-        world.forms = vec![form_entry()];
+        let world = World::new();
         // 协调器隔离测试：注入绕过身份门，不证明生产归属或真实桌面切换。
         let rig = boot_r2(world, true, false).await;
         claim_route_verified(&rig);
@@ -24055,6 +24112,8 @@ mod tests {
             .expect("已验证目标在暂停期只入队");
         assert_eq!(queued.state, ActionState::Queued);
         assert_eq!(rig.peer.prompt_posts(), 0);
+        // 入队后再出现待答表单（避免 P0-4 在入队前因 pending_write_guard 拦截）。
+        rig.peer.set(|w| w.forms = vec![form_entry()]);
         // 桌面切到 B：B 的卡片投影并认领（hub 可见的「B 成为当前窗口」类比；
         // R0 已证 hub 观察不到桌面窗口本身，任何以「当前窗口」重定向目标的实现都会在此翻车）。
         let (_, claim_b) = rig
@@ -25884,6 +25943,13 @@ mod tests {
         // 冻结队列行（Windows 上 G1 的合成窗口无法通过真实连接核验）。
         let rig = boot(World::new()).await;
         let _binding = seed_queued_outbox_offline(&rig, "act_i1b").await;
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'act_i1b'",
+                [],
+            )
+            .unwrap();
+        });
         let (task, frozen_before) = i1_rejection_lands_between_pick_and_lock(&rig, "act_i1b").await;
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
@@ -26709,23 +26775,37 @@ mod tests {
             "归档行保持终态"
         );
 
-        // 变体 2：已受理插队（steer）项（换代后原进程退出可证）。
+        // 变体 2：已受理插队（steer）项（经合法 T6/A10 PrioritizeOutbox 路径；换代后原进程退出可证）。
         let mode2 = Arc::new(FactMode::new(0));
         let mut world2 = World::new();
         world2.prompt = PromptMode::QueuedThenDropped;
+        world2.busy = Some(1_793_289_224_800);
+        world2.idle = None;
         // G3 收紧迁移：mode 2 的死亡经三形态缝表达为 NoSuchProcess。
         let (fact2, generation2) = switchable_facts(Arc::clone(&mode2));
         let rig2 = boot_with_facts(world2, fact2, generation2).await;
         claim_route(&rig2);
         let binding2 = current_binding(&rig2).await;
-        let mut steer = send_cmd("act_f12i2", &binding2, "插队项");
-        let NativeOperation::Send(send) = &mut steer.operation else {
-            unreachable!();
+        let view_meta2 = rig2.hub.view(&rig2.card).await.expect("首轮投影");
+        let cap_rev2 = view_meta2
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_2".to_string());
+        let observed2 = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev2.clone()),
+            object_revision: view_meta2.object_revision.clone(),
+            outbox_row_revision: None,
         };
-        send.delivery = DeliveryKind::Steer;
+        seed_queued_outbox_row_with_cap(&rig2, "act_f12i2", "插队项", Some(&cap_rev2), None);
         let view2 = rig2
             .hub
-            .execute(&actor(), &rig2.card, steer)
+            .execute_pinned_with_revisions(
+                &actor(),
+                &rig2.card,
+                prioritize_cmd("act_f12i2_steer", &binding2, "act_f12i2"),
+                None,
+                Some(&observed2),
+            )
             .await
             .expect("丢响应是未知结果");
         assert_eq!(view2.state, ActionState::Unconfirmed);
@@ -26740,6 +26820,16 @@ mod tests {
             .await
             .expect("死亡代际放行归档");
         assert_eq!(archived2.state, ActionState::UnknownConfirmed);
+        let control2 = rig2.hub.action(DEVICE_ID, "act_f12i2_steer").await.unwrap();
+        if matches!(
+            control2.state,
+            ActionState::Unconfirmed | ActionState::Acknowledged
+        ) {
+            rig2.hub
+                .confirm_unknown(DEVICE_ID, "act_f12i2_steer")
+                .await
+                .expect("死亡代际放行控制行归档");
+        }
         let new_target2 = NativeTarget {
             runtime: rig2.hub.current_runtime().expect("新代际可发现"),
             session_id: SESSION_ID.into(),
@@ -26754,7 +26844,12 @@ mod tests {
         );
         assert_eq!(rig2.peer.prompt_posts(), 1, "归档→重选零新投递");
         let outbox2 = rig2.hub.outbox_view(&rig2.card).unwrap();
-        assert_eq!(outbox2.items.len(), 0, "插队项不进本地 FIFO（outbox 零行）");
+        assert_eq!(outbox2.items.len(), 1, "T6/A10 合法插队关联原 outbox 行");
+        assert_eq!(
+            rig2.hub.action(DEVICE_ID, "act_f12i2").await.unwrap().state,
+            ActionState::UnknownConfirmed,
+            "归档行保持终态"
+        );
     }
 
     /// F12 RED j：归档证据分流——经当前可达服务对原会话+规范目录 read-back 查到
@@ -27656,7 +27751,17 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        let target_row = seed_queued_outbox_row(&rig, TARGET_ID, "插队原队列项");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        let target_row =
+            seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "插队原队列项", Some(&cap_rev), None);
         assert_eq!(
             target_row.command.action_id, TARGET_ID,
             "原动作 ID 必须原样入队"
@@ -27667,10 +27772,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -27844,7 +27951,17 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        let target_row = seed_queued_outbox_row(&rig, TARGET_ID, "插队原队列项");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        let target_row =
+            seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "插队原队列项", Some(&cap_rev), None);
         assert_eq!(
             target_row.command.action_id, TARGET_ID,
             "原动作 ID 必须原样入队"
@@ -27855,10 +27972,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -28062,7 +28181,16 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        seed_queued_outbox_row(&rig, TARGET_ID, "边界用例");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "边界用例", Some(&cap_rev), None);
 
         // 提交前：不得有任何 pair 登记。
         assert!(
@@ -28077,10 +28205,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -28142,16 +28272,27 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        seed_queued_outbox_row(&rig, TARGET_ID, "send 族插队");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "send 族插队", Some(&cap_rev), None);
         assert_eq!(rig.peer.prompt_posts(), 0, "前置：入队零派发");
 
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
