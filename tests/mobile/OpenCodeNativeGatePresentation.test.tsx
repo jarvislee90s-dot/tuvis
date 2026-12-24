@@ -754,8 +754,8 @@ describe("队列的门码呈现与按钮跟随能力", () => {
     );
     await screen.findByTestId("outbox-local-local-1");
     expect(screen.getByTestId("outbox-rebind-local-1")).toBeDisabled();
-    // 有待发项 ⇒ 队列区在场，其内只有一个「暂停派发」文字链（无独立框、无说明段）。
-    expect(screen.getByTestId("outbox-pause")).toBeInTheDocument();
+    // D24：未暂停态不渲染「暂停派发」按钮（仅异常暂停态显示「恢复」）。
+    expect(screen.queryByTestId("outbox-pause")).toBeNull();
     expect(screen.getByTestId("outbox-retract-local-1")).not.toBeDisabled();
     // 队列只显示本地控制结果：归属/门的原因由会话级单处解释
     expect(

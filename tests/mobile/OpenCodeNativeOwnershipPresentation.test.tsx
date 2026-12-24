@@ -199,7 +199,11 @@ describe("OpenCode 归属与能力的展示", () => {
     const row = screen.getByTestId("native-pending-permission");
     expect(screen.getByTestId("native-unresolved-actions")).toHaveTextContent(/待核对|未确认|未知/);
     expect(screen.getByTestId("native-action-verify")).toBeEnabled();
-    expect(within(row).queryByTestId("native-decision")).not.toBeInTheDocument();
+    const decisionButtons = within(row).getAllByTestId("native-decision");
+    expect(decisionButtons.length).toBeGreaterThan(0);
+    for (const button of decisionButtons) {
+      expect(button).toBeDisabled();
+    }
     expect(within(row).queryByTestId("native-pending-permission-readonly")).not.toBeInTheDocument();
   });
 

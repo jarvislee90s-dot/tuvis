@@ -87,6 +87,7 @@ pub(crate) struct OutboxRuntime {
     task: Mutex<Option<(u64, u64, tokio::task::JoinHandle<()>)>>,
     /// 逐 scope 的轻量退避：针对 `Active`/`Unknown` 队首记录 `(head_action_id, next_allowed, streak)`，
     /// 避免在 1 Hz tick 下无限高频空转观察。
+    #[cfg_attr(not(windows), allow(dead_code))]
     scope_backoff: Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
 }
 

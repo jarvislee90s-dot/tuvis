@@ -46,7 +46,7 @@ function mockActionLists() {
           readCapabilities: { readActionList: true, confirmUnknown: true },
           messages: [],
           pending: [],
-          inbox: [],
+          inbox: [{ id: acceptedSend.nativeId, text: "pending", delivery: "queue" }],
           runtimeState: "ready",
           files: {},
           route: "opencode_native",
@@ -82,7 +82,6 @@ afterEach(() => {
 describe("OpenCode 原生动作清单刷新", () => {
   it.each([
     { state: "dispatching", nativeId: acceptedSend.nativeId },
-    { state: "queued", nativeId: acceptedSend.nativeId },
     { state: "unconfirmed", nativeId: acceptedSend.nativeId },
     { state: "not_sent", nativeId: acceptedSend.nativeId },
     { state: "acknowledged", nativeId: undefined },

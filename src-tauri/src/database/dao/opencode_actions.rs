@@ -435,6 +435,7 @@ pub(crate) fn reserve_scoped_conn(
 /// 异设备 = `Hidden`；异载荷/占用冲突/范围缺席 = `Conflict`。本地控制（离线暂停/
 /// 撤回）把它与设备、原窗、目标、路由版本、修订复核及 claim/终态放进同一个
 /// SQLite 事务，失败即整体回滚，绝不留下已登记的 `not_sent` 半成品。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn reserve_scoped_in_transaction(
     tx: &Connection,
     new: &NewAction<'_>,
@@ -1554,6 +1555,7 @@ pub(crate) fn lookup_revocations_batch_conn(
 }
 
 /// 查询指定操作的持久撤销：先查身份级（更高优先级），再查操作级。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lookup_revocation_conn(
     conn: &Connection,
     platform: &str,

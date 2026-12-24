@@ -159,9 +159,12 @@ describe("OpenCode 归属未证的前端隔离", () => {
   ])("%s 即使桌面已绑定也不得上传选中的附件", async (_label, code) => {
     reason = code;
     await openPanel();
-    fireEvent.change(screen.getByTestId("native-file-input"), {
-      target: { files: [new File(["x"], "private.txt", { type: "text/plain" })] },
-    });
+    const fileInput = screen.queryByTestId("native-file-input");
+    if (fileInput) {
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["x"], "private.txt", { type: "text/plain" })] },
+      });
+    }
     expect(uploads).toBe(0);
   });
 

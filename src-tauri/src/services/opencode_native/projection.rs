@@ -17532,6 +17532,8 @@ mod tests {
                             steer: bool,
                             forms_unavailable: Option<&str>,
                             local_queue: Option<(bool, bool, bool)>| {
+            #[cfg(not(windows))]
+            let _ = &local_queue;
             let mut capabilities = Capabilities::new();
             capabilities.insert(
                 NativeOperationId::Send,
@@ -17665,6 +17667,8 @@ mod tests {
         let make_snapshot = |capabilities: Capabilities,
                              permission_rules_known: bool,
                              local_queue: Option<(bool, bool, bool)>| {
+            #[cfg(not(windows))]
+            let _ = &local_queue;
             let target = NativeTarget {
                 runtime: RuntimeKey {
                     service_id: "svc-rework-fc".to_owned(),
@@ -18022,7 +18026,7 @@ mod tests {
                 started_at_ms: 12_000,
             };
             let descriptor = ServiceDescriptor {
-                endpoint: "http://127.0.0.1:4096".to_owned(),
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
                 password: "pw".to_owned(),
                 version: "2.2.5".to_owned(),
                 runtime: runtime.clone(),
@@ -18047,7 +18051,7 @@ mod tests {
                 entry.snapshot = Some(Arc::new(Snapshot {
                     source_client: Arc::new(
                         NativeClient::new(ServiceDescriptor {
-                            endpoint: "http://127.0.0.1:4096".to_owned(),
+                            endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
                             password: "pw".to_owned(),
                             version: "2.2.5".to_owned(),
                             runtime: runtime.clone(),

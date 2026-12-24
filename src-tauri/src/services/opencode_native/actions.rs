@@ -635,6 +635,7 @@ impl NativeActionStore {
     }
 
     /// 查询指定操作是否命中持久撤销（先查身份级，再查操作级）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn lookup_revocation(
         &self,
         platform: &str,
