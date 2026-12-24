@@ -706,7 +706,15 @@ it("队列最新读取失败后禁止恢复和重绑派发，仍可查看并核�
   const id = "read-failure-anchor";
   sessionStorage.setItem(key, id);
   sessionStorage.setItem(`${key}.ids`, JSON.stringify([id]));
-  const view = render(queue("A"));
+  const rebindDecisions = { rebind_outbox: { compatibility: "supported" as const, allowed: true } };
+  const view = render(
+    <OpenCodeNativeQueue
+      sessionId={sessionId}
+      bindingToken="A"
+      readBindingToken="A"
+      operationDecisions={rebindDecisions}
+    />
+  );
   await expectQueueRead("A");
   failQueueRead = true;
   view.rerender(
@@ -715,6 +723,7 @@ it("队列最新读取失败后禁止恢复和重绑派发，仍可查看并核�
       bindingToken="A"
       readBindingToken="A"
       refreshKey="retry"
+      operationDecisions={rebindDecisions}
     />
   );
   await waitFor(() => expect(queueReads.length).toBeGreaterThanOrEqual(2));

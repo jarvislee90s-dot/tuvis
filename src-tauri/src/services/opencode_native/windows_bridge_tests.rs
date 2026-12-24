@@ -3174,10 +3174,10 @@ async fn windows_production_entry_stop_releases_http_and_pipe_then_rebinds_same_
     };
     assert!(spawned, "空句柄必须启动一轮");
 
-    // 等真实 listener 发布令牌。
+    // 等真实 listener 发布令牌并回调写入实际端口（避免先发布 token 后写端口的竞态）。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if hub.listener_token_for_tests() != 0 {
+        if hub.listener_token_for_tests() != 0 && *port_holder.lock().unwrap() != 0 {
             break;
         }
         assert!(

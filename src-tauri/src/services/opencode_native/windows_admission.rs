@@ -356,12 +356,16 @@ pub(crate) struct WindowsHubFacts<'a> {
     pub generation_ready: bool,
 }
 
-/// 统一判定结论。除 `admitted` 外的字段都只用于只读摘要/诊断；`generation_ready`
-/// 只是消费者状态，不能据此认定任何一次业务写已获授权。
+/// 统一判定结论。`admitted` 是基于实时归属与完整构建摘要的兼容位（不再要求历史
+/// 登记匹配）；`admission_recorded` 仅表示历史构建证据表是否登记过该组合（诊断用）。
+/// `generation_ready` 只是消费者状态，不能据此认定任何一次业务写已获授权。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowsHubDecision {
-    /// **唯一**与授权相关的位：该构建组合 + 启动形态 + 服务拓扑 + 实际操作已登记。
+    /// 实时受控目标与操作位：Windows + `managed` + `registered` + 唯一选窗 +
+    /// 双方创建代际匹配 + 完整双构建与契约摘要 + 支持的托管写操作/本地形态。
     pub admitted: bool,
+    /// 历史诊断位：历史构建证据表是否登记过该 `(平台, 形态, 拓扑, 双 SHA, 契约, 操作)`。
+    pub admission_recorded: bool,
     pub selected_window_unique: bool,
     pub service_creation_matches: bool,
     pub launch_form: Option<String>,
@@ -373,68 +377,121 @@ pub(crate) struct WindowsHubDecision {
     pub generation_ready: bool,
 }
 
+/// 摘要必须是完整的 64 位小写 hex SHA-256。
+fn complete_digest(s: Option<&str>) -> bool {
+    s.is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// 实时受控托管目标检查：取消历史构建摘要匹配，但严格保留平台、启动形态、
+/// 登记拓扑、唯一选窗、进程创建代际与三份完整 SHA-256 摘要完整性。
+fn tracked_managed_target(f: &WindowsHubFacts<'_>) -> bool {
+    platform_word() == "windows"
+        && f.launch_form == Some(LAUNCH_MANAGED)
+        && f.service_topology == "registered"
+        && f.selected_window_unique
+        && f.window_pid != 0
+        && f.window_creation != 0
+        && f.service_pid != 0
+        && f.service_creation != 0
+        && f.service_creation_matches
+        && complete_digest(f.tui_sha256)
+        && complete_digest(f.service_sha256)
+        && complete_digest(f.contract_sha256)
+}
+
+/// 托管 A 主表支持的 9 个写操作；读操作与未识别操作一律不从写准入放行。
+pub(crate) fn is_managed_write_operation(operation: NativeOperationId) -> bool {
+    matches!(
+        operation,
+        NativeOperationId::Send
+            | NativeOperationId::PermissionOnce
+            | NativeOperationId::PermissionReject
+            | NativeOperationId::PermissionAlways
+            | NativeOperationId::AnswerGroup
+            | NativeOperationId::StopSession
+            | NativeOperationId::SetAgent
+            | NativeOperationId::Retract
+            | NativeOperationId::PromoteInbox
+    )
+}
+
 /// 统一 Windows Hub 判定（纯函数；fail-closed）。
 ///
 /// 缺选择、同 SID 多窗、双方创建代际不可证、argv 形态不可证、任一 SHA/契约缺失
-/// 或未登记 → `admitted = false`。它**不是**一次业务写的最终授权：调用方仍须完成
-/// 实际连接归属复核、桥确认、claim 与同连接终验。
+/// 或格式非法、或非 `managed + registered` → `admitted = false`。历史登记表只写入
+/// 诊断字段 `admission_recorded`，不再阻断兼容的新构建。它**不是**一次业务写的
+/// 最终授权：调用方仍须完成契约逐操作判定、实际连接归属复核、桥确认、claim 与
+/// 同连接终验。
 pub(crate) fn hub_decision(
     facts: &WindowsHubFacts<'_>,
     operation: NativeOperationId,
 ) -> WindowsHubDecision {
-    hub_decision_with(facts, |launch_form, topology, tui, service, contract| {
-        admitted(
-            platform_word(),
-            launch_form,
-            topology,
-            tui,
-            service,
-            contract,
-            operation,
-        )
-    })
+    hub_decision_with(
+        facts,
+        is_managed_write_operation(operation),
+        |launch_form, topology, tui, service, contract| {
+            admitted(
+                platform_word(),
+                launch_form,
+                topology,
+                tui,
+                service,
+                contract,
+                operation,
+            )
+        },
+    )
 }
 
 /// 统一 Windows Hub 的**本地队列形态**判定（与 [`hub_decision`] 共用同一套
-/// 事实与 fail-closed 门：明确窗口、双方创建代际、唯一选窗、argv 形态、双 SHA
-/// 与契约摘要全部成立后，才按独立登记表逐形态求值）。
+/// 实时事实门；历史本地登记表仅作为诊断字段 `admission_recorded` 输出）。
 ///
-/// 它**不**复用任何 `NativeOperationId` 的登记结果；Queue `Send` 的准入不会
-/// 传导到 Steer / Prioritize / Rebind。
+/// 具体形态的契约支持（如 `Steer` 需要 `contract.steer`）仍由调用方结合
+/// `evaluate_operation_contract` 逐项核验。
 pub(crate) fn hub_decision_local(
     facts: &WindowsHubFacts<'_>,
     form: WindowsLocalQueueForm,
 ) -> WindowsHubDecision {
-    hub_decision_with(facts, |launch_form, topology, tui, service, contract| {
-        local_queue_admitted(
-            platform_word(),
-            launch_form,
-            topology,
-            tui,
-            service,
-            contract,
-            form,
-        )
-    })
+    let supported_form = matches!(
+        form,
+        WindowsLocalQueueForm::Steer
+            | WindowsLocalQueueForm::Prioritize
+            | WindowsLocalQueueForm::Rebind
+    );
+    hub_decision_with(
+        facts,
+        supported_form,
+        |launch_form, topology, tui, service, contract| {
+            local_queue_admitted(
+                platform_word(),
+                launch_form,
+                topology,
+                tui,
+                service,
+                contract,
+                form,
+            )
+        },
+    )
 }
 
 /// [`hub_decision`] 与 [`hub_decision_local`] 共用的唯一事实门与结论构造。
 fn hub_decision_with(
     facts: &WindowsHubFacts<'_>,
-    evaluate: impl FnOnce(&str, &str, &str, &str, &str) -> bool,
+    live_operation_supported: bool,
+    evaluate_recorded: impl FnOnce(&str, &str, &str, &str, &str) -> bool,
 ) -> WindowsHubDecision {
     let launch_form = facts.launch_form.map(str::to_owned);
     let service_topology = facts.service_topology.to_owned();
     let tui_sha256 = facts.tui_sha256.map(str::to_owned);
     let service_sha256 = facts.service_sha256.map(str::to_owned);
     let contract_sha256 = facts.contract_sha256.map(str::to_owned);
-    // 双方创建代际必须真实存在（0 = 取不到），且读取前后未变。
-    let creations_proven = facts.window_creation != 0 && facts.service_creation != 0;
-    let admitted = facts.window_pid != 0
-        && facts.service_pid != 0
-        && creations_proven
-        && facts.selected_window_unique
-        && facts.service_creation_matches
+    let tracked = tracked_managed_target(facts);
+    let admission_recorded = tracked
         && match (
             facts.launch_form,
             facts.tui_sha256,
@@ -442,7 +499,7 @@ fn hub_decision_with(
             facts.contract_sha256,
         ) {
             (Some(launch_form), Some(tui_sha256), Some(service_sha256), Some(contract_sha256)) => {
-                evaluate(
+                evaluate_recorded(
                     launch_form,
                     facts.service_topology,
                     tui_sha256,
@@ -452,8 +509,10 @@ fn hub_decision_with(
             }
             _ => false,
         };
+    let admitted = tracked && live_operation_supported;
     WindowsHubDecision {
         admitted,
+        admission_recorded,
         selected_window_unique: facts.selected_window_unique,
         service_creation_matches: facts.service_creation_matches,
         launch_form,
@@ -1172,6 +1231,119 @@ mod tests {
         assert_eq!(platform_word(), "windows");
         #[cfg(target_os = "macos")]
         assert_eq!(platform_word(), "macos");
+    }
+
+    /// 生产 `managed + registered` 实时允许四类未登记但完整摘要的输入组合，
+    /// 同时 `admission_recorded` 如实保持 `false`。
+    #[test]
+    fn hub_decision_allows_unregistered_managed_with_complete_digests_but_keeps_history_false() {
+        let other_tui = "1".repeat(64);
+        let other_svc = "2".repeat(64);
+        let other_contract = "3".repeat(64);
+        let cases = [
+            (other_tui.as_str(), V243_SHA256, V243_CONTRACT_SHA256),
+            (V243_SHA256, other_svc.as_str(), V243_CONTRACT_SHA256),
+            (other_tui.as_str(), other_svc.as_str(), V243_CONTRACT_SHA256),
+            (V243_SHA256, V243_SHA256, other_contract.as_str()),
+        ];
+        for (tui, svc, contract) in cases {
+            let f = WindowsHubFacts {
+                window_pid: 100,
+                window_creation: 1,
+                selected_window_unique: true,
+                service_pid: 200,
+                service_creation: 2,
+                service_creation_matches: true,
+                launch_form: Some(LAUNCH_MANAGED),
+                service_topology: REGISTERED_SERVICE,
+                tui_sha256: Some(tui),
+                service_sha256: Some(svc),
+                contract_sha256: Some(contract),
+                generation_ready: false,
+            };
+            for op in managed_a_operations() {
+                let d = hub_decision(&f, op);
+                assert_eq!(d.admitted, platform_word() == "windows", "{op:?}");
+                assert!(!d.admission_recorded, "{op:?}");
+            }
+            for form in WindowsLocalQueueForm::ALL {
+                let d = hub_decision_local(&f, form);
+                assert_eq!(d.admitted, platform_word() == "windows", "{form:?}");
+                assert!(!d.admission_recorded, "{form:?}");
+            }
+        }
+    }
+
+    /// 显式 `--server`、独立拓扑、缺失/非法摘要、多窗/代际漂移在实时判定上仍全部拒绝。
+    #[test]
+    fn hub_decision_rejects_explicit_independent_missing_digest_or_drifted_target() {
+        let base = WindowsHubFacts {
+            window_pid: 100,
+            window_creation: 1,
+            selected_window_unique: true,
+            service_pid: 200,
+            service_creation: 2,
+            service_creation_matches: true,
+            launch_form: Some(LAUNCH_MANAGED),
+            service_topology: REGISTERED_SERVICE,
+            tui_sha256: Some(V243_SHA256),
+            service_sha256: Some(V243_SHA256),
+            contract_sha256: Some(V243_CONTRACT_SHA256),
+            generation_ready: true,
+        };
+        let upper = "A".repeat(64);
+        let short = "a".repeat(63);
+        let variants = [
+            WindowsHubFacts {
+                launch_form: Some(LAUNCH_EXPLICIT),
+                ..base
+            },
+            WindowsHubFacts {
+                launch_form: Some(LAUNCH_EXPLICIT),
+                service_topology: INDEPENDENT_SERVICE,
+                ..base
+            },
+            WindowsHubFacts {
+                service_topology: INDEPENDENT_SERVICE,
+                ..base
+            },
+            WindowsHubFacts {
+                launch_form: None,
+                ..base
+            },
+            WindowsHubFacts {
+                selected_window_unique: false,
+                ..base
+            },
+            WindowsHubFacts {
+                service_creation_matches: false,
+                ..base
+            },
+            WindowsHubFacts {
+                window_creation: 0,
+                ..base
+            },
+            WindowsHubFacts {
+                service_creation: 0,
+                ..base
+            },
+            WindowsHubFacts {
+                tui_sha256: None,
+                ..base
+            },
+            WindowsHubFacts {
+                service_sha256: Some(upper.as_str()),
+                ..base
+            },
+            WindowsHubFacts {
+                contract_sha256: Some(short.as_str()),
+                ..base
+            },
+        ];
+        for f in variants {
+            assert!(!hub_decision(&f, NativeOperationId::Send).admitted);
+            assert!(!hub_decision_local(&f, WindowsLocalQueueForm::Steer).admitted);
+        }
     }
 
     /// 托管 A 生产登记的九个写操作（顺序稳定，供穷举）。

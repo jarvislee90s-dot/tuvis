@@ -37,7 +37,9 @@ use crate::session::Session;
 use super::actions::NativeActionStore;
 use super::bridge::{BridgePaths, BridgeRuntime, BridgeStatus};
 use super::client::{NativeClient, MAX_RESPONSE_BYTES};
-use super::contract::{evaluate_contract, parse_form};
+#[cfg(test)]
+use super::contract::evaluate_contract;
+use super::contract::parse_form;
 use super::discovery::{bind_session, discover};
 use super::types::{
     codes, Capabilities, DeliveryKind, DiscoveryInput, FieldKind, FormAnswerValue, FormField,
@@ -863,7 +865,12 @@ fn production_process_env(pid: u32, key: &str) -> Option<String> {
     process.environ().iter().find_map(|entry| {
         let rendered = entry.to_string_lossy();
         let (name, value) = rendered.split_once('=')?;
-        (name == key && !value.is_empty()).then(|| value.to_string())
+        let matched = if cfg!(windows) {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        };
+        (matched && !value.is_empty()).then(|| value.to_string())
     })
 }
 
@@ -1329,6 +1336,14 @@ struct PendingForm {
     content_hash: String,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LocalQueueAdmission {
+    pub(super) steer_admitted: bool,
+    pub(super) prioritize_admitted: bool,
+    pub(super) rebind_admitted: bool,
+}
+
 /// 一次成功投影的完整快照（watch 发布的修订号与它对应）。
 struct Snapshot {
     source_client: Arc<NativeClient>,
@@ -1342,6 +1357,12 @@ struct Snapshot {
     session: Session,
     target: NativeTarget,
     capabilities: Capabilities,
+    contract_attachments: bool,
+    contract_steer: bool,
+    #[allow(dead_code)]
+    contract_sha256: String,
+    #[cfg(windows)]
+    local_queue_admission: Option<LocalQueueAdmission>,
     messages: Vec<SessionMessage>,
     /// R5c：原生 user 消息附件，按消息 `seq` 关联。
     files: BTreeMap<i64, Vec<NativeFileView>>,
@@ -1360,6 +1381,9 @@ struct Snapshot {
     pending_unavailable: Option<String>,
     forms_unavailable: Option<String>,
     permissions_unavailable: Option<String>,
+    messages_unavailable: Option<String>,
+    inbox_unavailable: Option<String>,
+    agents_unavailable: Option<String>,
     inbox: Vec<InboxView>,
     runtime_state: String,
     service_url: String,
@@ -1387,12 +1411,21 @@ struct RawSnapshot {
     pending_unavailable: Option<String>,
     forms_unavailable: Option<String>,
     permissions_unavailable: Option<String>,
+    messages_unavailable: Option<String>,
+    inbox_unavailable: Option<String>,
+    agents_unavailable: Option<String>,
     message_ids: BTreeMap<i64, String>,
     tool_call_ids: BTreeMap<i64, String>,
     question_answers: BTreeMap<i64, Vec<NativeFormAnswerView>>,
     session: Session,
     target: NativeTarget,
     capabilities: Capabilities,
+    contract_attachments: bool,
+    contract_steer: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    contract_sha256: String,
+    #[cfg(windows)]
+    local_queue_admission: Option<LocalQueueAdmission>,
     records: Vec<Value>,
     /// 已投影消息（与 `records` 同源）：`refresh` 直接复用，避免对同一页投影两次。
     messages: Vec<SessionMessage>,
@@ -1428,6 +1461,12 @@ pub(crate) struct DispatchSnapshot {
     pub target: NativeTarget,
     /// 逐操作能力表（缺键 = 未判定 = 不放行）。
     pub capabilities: Capabilities,
+    /// OpenAPI 契约是否声明附件上传子能力（独立于文字 Send）。
+    pub contract_attachments: bool,
+    /// OpenAPI 契约是否声明 `steer` 投递子能力（独立于普通 `queue` Send）。
+    pub contract_steer: bool,
+    /// 本代际已核验 OpenAPI 契约的规范化 SHA-256 摘要（空串 = 缺失）。
+    pub contract_sha256: String,
     /// 当前 binding token：命令携带的令牌必须与它逐字相等。
     pub binding_token: String,
     /// 原始消息记录（带原生 `id`）。
@@ -1441,6 +1480,12 @@ pub(crate) struct DispatchSnapshot {
     pub permissions_trusted: bool,
     pub forms_unavailable: Option<String>,
     pub permissions_unavailable: Option<String>,
+    #[allow(dead_code)]
+    pub messages_unavailable: Option<String>,
+    #[allow(dead_code)]
+    pub inbox_unavailable: Option<String>,
+    #[allow(dead_code)]
+    pub agents_unavailable: Option<String>,
     /// 原生 inbox 项。
     pub inbox: Vec<InboxView>,
 }
@@ -1450,6 +1495,9 @@ pub(crate) struct Source {
     pub(crate) descriptor: ServiceDescriptor,
     pub(crate) client: Arc<NativeClient>,
     pub(crate) capabilities: Capabilities,
+    pub(crate) contract_attachments: bool,
+    pub(crate) contract_steer: bool,
+    pub(crate) contract_sha256: String,
 }
 
 /// 一条下游订阅所依赖的固定来源与上游实例。
@@ -1698,6 +1746,7 @@ struct HubInner {
     prioritize_pairs: Mutex<HashMap<String, String>>,
     /// 已发布桥的所属代际。桥只发布到创建它的生命周期代际，读取/停机均先核对此值。
     ownership: std::sync::Mutex<OwnershipState>,
+    observed_revisions: Mutex<ObservedRevisionCache>,
     /// 每个 hub 的同代启动闸：BridgeRuntime::start 在闸内串行，后到者复用已发布 runtime。
     bridge_start: tokio::sync::Mutex<()>,
     /// Windows 的真实 HTTP 已绑定代际（0 = 未绑定）。它挂在 hub 上，避免另建全局真相。
@@ -1815,6 +1864,49 @@ struct OwnedBridge {
     /// 桥发布时的启停代际；仅用于拒绝被更旧的启动顶替。
     epoch: u64,
     runtime: Arc<BridgeRuntime>,
+}
+
+/// T4（A04）：按 `(device_id, session_id, binding_token)` 缓存的最近一次已发布修订快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CachedRevisionSnapshot {
+    pub capability_revision: String,
+    pub turn_object_revision: Option<String>,
+    pub inbox_revisions: BTreeMap<String, String>,
+}
+
+const MAX_OBSERVED_REVISIONS: usize = 256;
+
+#[derive(Default)]
+struct ObservedRevisionCache {
+    order: std::collections::VecDeque<(String, String, String)>,
+    entries: HashMap<(String, String, String), CachedRevisionSnapshot>,
+}
+
+impl ObservedRevisionCache {
+    fn insert(&mut self, key: (String, String, String), snapshot: CachedRevisionSnapshot) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        }
+        while self.entries.len() >= MAX_OBSERVED_REVISIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, snapshot);
+    }
+
+    fn get(&self, key: &(String, String, String)) -> Option<&CachedRevisionSnapshot> {
+        self.entries.get(key)
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
 }
 
 /// 原生只读投影中枢。
@@ -2209,6 +2301,679 @@ impl ClaimPostCommitHold {
 }
 
 impl NativeHub {
+    /// T4（A04）：记录某设备在某会话/绑定令牌上最近一次已发布的修订快照。
+    pub(crate) fn record_observed_revisions(&self, device_id: &str, view: &PublicNativeView) {
+        let Some(capability_revision) = view.capability_revision.clone() else {
+            return;
+        };
+        let inbox_revisions = view
+            .inbox
+            .iter()
+            .filter_map(|item| {
+                item.object_revision
+                    .as_ref()
+                    .map(|rev| (item.id.clone(), rev.clone()))
+            })
+            .collect();
+        let snapshot = CachedRevisionSnapshot {
+            capability_revision,
+            turn_object_revision: view.object_revision.clone(),
+            inbox_revisions,
+        };
+        self.inner
+            .observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (
+                    device_id.to_owned(),
+                    view.session_id.clone(),
+                    view.binding_token.clone(),
+                ),
+                snapshot,
+            );
+    }
+
+    /// R8（P1-5）：读取当前 macOS/非 Windows 共享投影中的绑定三元组 `(binding_token, service_id, service_pid)`，
+    /// 供 `bridge_status().await` 之后做跨异步代次重验。
+    #[cfg(not(windows))]
+    pub(crate) fn current_mac_view_binding(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Option<String>, Option<u32>)> {
+        let state = self.inner.state.lock().ok()?;
+        let entry = state.sessions.get(session_id)?;
+        let snapshot = entry.snapshot.as_ref()?;
+        Some((
+            snapshot.binding_token.clone(),
+            Some(snapshot.target.runtime.service_id.clone()),
+            Some(snapshot.target.runtime.pid),
+        ))
+    }
+
+    /// T4/F4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源、已锁窗口身份、双构建摘要
+    /// 与完整操作契约（含规范化 OpenAPI 契约摘要）计算 `capabilityRevision`。
+    /// 任一关键锚点（TUI 构建摘要、服务构建摘要、规范化 OpenAPI 摘要）缺失时 fail closed 返回 `None`。
+    #[cfg(not(windows))]
+    pub(crate) fn compute_mac_capability_revision(
+        &self,
+        device_id: &str,
+        view: &PublicNativeView,
+        route_version: Option<i64>,
+    ) -> Option<String> {
+        let (
+            listener_generation,
+            service_started_at_ms,
+            explicit,
+            service_version,
+            project_id,
+            contract_attachments,
+            contract_steer,
+            openapi_contract_sha256,
+        ) = {
+            let state = self.inner.state_lock();
+            let source = state.source.as_ref();
+            let started = source
+                .map(|s| s.descriptor.runtime.started_at_ms)
+                .unwrap_or(0);
+            let explicit = source.is_some_and(|s| s.descriptor.explicit);
+            let version = source
+                .map(|s| s.descriptor.version.clone())
+                .unwrap_or_default();
+            let contract_attachments = source.is_some_and(|s| s.contract_attachments);
+            let contract_steer = source.is_some_and(|s| s.contract_steer);
+            let openapi_contract_sha256 = source
+                .map(|s| s.contract_sha256.clone())
+                .unwrap_or_default();
+            let project_id = state
+                .sessions
+                .get(&view.session_id)
+                .and_then(|entry| entry.snapshot.as_ref())
+                .map(|snap| snap.target.directory.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                state.source_revision,
+                started,
+                explicit,
+                version,
+                project_id,
+                contract_attachments,
+                contract_steer,
+                openapi_contract_sha256,
+            )
+        };
+        if openapi_contract_sha256.is_empty() {
+            return None;
+        }
+        // F4：纳入实际已锁窗口的 pid / started_at_ms / boot，禁止退化为静态桌面标志。
+        let pinned = self
+            .inner
+            .pinned_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&view.session_id)
+            .cloned();
+        let (window_pid, window_started_at_ms, window_boot) = pinned
+            .as_ref()
+            .map(|p| {
+                (
+                    Some(p.window.pid),
+                    p.window.started_at_ms,
+                    p.window.boot.as_deref().unwrap_or_default(),
+                )
+            })
+            .unwrap_or((None, 0, ""));
+        let window_pid_str = window_pid.map(|p| p.to_string()).unwrap_or_default();
+        let window_started_str = window_started_at_ms.to_string();
+        let window_binding = super::types::revision_digest(
+            "oc-mac-window-binding-v1",
+            &[
+                if view.desktop_bound {
+                    "desktop_bound"
+                } else {
+                    "desktop_unbound"
+                },
+                if explicit { "explicit" } else { "managed" },
+                &window_pid_str,
+                &window_started_str,
+                window_boot,
+            ],
+        );
+        // F4：双构建摘要分别从真实 TUI 进程与服务进程取样；任一不可证时 fail closed 返回 None，
+        // 绝不静默用空串冒充可写 capability_revision。
+        let tui_sha256 = window_pid
+            .and_then(|pid| (self.inner.tui_binary_sha)(pid))
+            .filter(|s| !s.is_empty())?;
+        let service_sha256 = view
+            .service_pid
+            .and_then(|pid| (self.inner.service_binary_sha)(pid))
+            .filter(|s| !s.is_empty())?;
+        // F4：契约摘要包含规范化 OpenAPI 摘要、操作表、逐操作裁决、子能力（附件/改投）及服务版本。
+        let capabilities_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
+        let decisions_json = serde_json::to_string(&view.operation_decisions).unwrap_or_default();
+        let attachments_flag = if contract_attachments { "1" } else { "0" };
+        let steer_flag = if contract_steer { "1" } else { "0" };
+        let contract_digest = super::types::revision_digest(
+            "oc-mac-contract-v2",
+            &[
+                &openapi_contract_sha256,
+                &service_version,
+                &capabilities_json,
+                &decisions_json,
+                attachments_flag,
+                steer_flag,
+            ],
+        );
+        let input = super::types::CapabilityRevisionInput {
+            platform: "macos",
+            window_binding: &window_binding,
+            device_id,
+            listener_generation,
+            service_id: view.service_id.as_deref().unwrap_or_default(),
+            service_pid: view.service_pid.unwrap_or_default(),
+            service_started_at_ms,
+            service_creation: service_started_at_ms.max(0) as u64,
+            project_id: &project_id,
+            directory: view.directory.as_deref().unwrap_or_default(),
+            route_version,
+            tui_sha256: &tui_sha256,
+            service_sha256: &service_sha256,
+            contract_sha256: &contract_digest,
+            rule_revision: super::types::ADMISSION_RULE_REVISION,
+        };
+        Some(super::types::compute_capability_revision(&input))
+    }
+
+    /// F7（A15–A17）：在只读路径（零探针写、零标题更新）基于已选窗口、插件 boot、
+    /// 原生作用域、服务代次、双构建摘要与 Unix 桥旁证状态计算 `MacosAdmissionEvidence`，
+    /// 并同步收紧 `view.capabilities` / `view.operation_decisions` / `view.pending` 上的远端写项。
+    ///
+    /// * `h02_applicable` 仅在已选窗口、未重载、双构建摘要可取且命中 `attribution_evidence`
+    ///   同一条登记条目时为 `true`；未登记或缺失任一前置依据时必为 `false`；
+    /// * `verification_state` 严格保持 `"unexecuted"`（只读视图不执行实时 echo-challenge）；
+    /// * Unix 桥只作旁证：缺席/断开不额外封禁、单独连接不开放写入、身份明确冲突（`attested`
+    ///   且 `runtime != target.runtime`）时 `bridge_state = "conflict"` 并停写。
+    #[cfg(not(windows))]
+    pub(crate) fn apply_mac_admission_and_evidence(
+        &self,
+        view: &mut PublicNativeView,
+        declined_reason: Option<&str>,
+        bridge_status: Option<&BridgeStatus>,
+    ) -> super::types::MacosAdmissionEvidence {
+        let (descriptor, target, contract_sha256) = {
+            let state = self.inner.state_lock();
+            let descriptor = state.source.as_ref().map(|s| s.descriptor.clone());
+            let contract_sha256 = state
+                .source
+                .as_ref()
+                .map(|s| s.contract_sha256.clone())
+                .unwrap_or_default();
+            let target = state
+                .sessions
+                .get(&view.session_id)
+                .and_then(|entry| entry.snapshot.as_ref())
+                .map(|snap| snap.target.clone());
+            (descriptor, target, contract_sha256)
+        };
+
+        // 1. 解析 Unix 桥旁证状态（仅观察，不单独放行、缺席不封禁；身份冲突停写）。
+        let bridge_state = match bridge_status {
+            None => "absent",
+            Some(status) if !status.attested => {
+                if status.last_error.is_some() {
+                    "error"
+                } else {
+                    "disconnected"
+                }
+            }
+            Some(status) => match (&status.runtime, &target) {
+                (Some(bridge_rt), Some(tgt)) if bridge_rt != &tgt.runtime => "conflict",
+                (Some(bridge_rt), Some(tgt)) if bridge_rt == &tgt.runtime => "connected",
+                _ => "unverified",
+            },
+        };
+        let bridge_conflict = bridge_state == "conflict";
+
+        // 2. 基于真实已选窗口、插件 boot、服务代次与双构建 SHA 计算 H02 语义准入。
+        let mut admitted_key: Option<(&'static str, String, String)> = None;
+        let (observer_state, h02_applicable, admission_reason) =
+            if self.inner.binding_gate.is_none() {
+                // 未装门（仅旧单测构造函数）：不伪造 H02 适用，也不改变既有单测能力表。
+                let obs = if (self.inner.gate_locked_window)(&view.session_id).is_some() {
+                    "observed"
+                } else {
+                    "unobserved"
+                };
+                (obs, false, None)
+            } else {
+                let (Some(descriptor), Some(target)) = (&descriptor, &target) else {
+                    let obs = if (self.inner.gate_locked_window)(&view.session_id).is_some() {
+                        "observed"
+                    } else {
+                        "unobserved"
+                    };
+                    let block_reason = if bridge_conflict {
+                        codes::OC_BINDING_STALE
+                    } else {
+                        codes::OC_GATE_SEMANTICS_UNPROVEN
+                    };
+                    Self::block_mac_view_writes(view, block_reason);
+                    return super::types::MacosAdmissionEvidence {
+                        observer_state: obs.to_owned(),
+                        h02_applicable: false,
+                        verification_state: "unexecuted".to_owned(),
+                        bridge_state: bridge_state.to_owned(),
+                        reason_code: declined_reason
+                            .map(str::to_owned)
+                            .or_else(|| Some(block_reason.to_owned())),
+                    };
+                };
+                if descriptor.runtime != target.runtime {
+                    let obs = if (self.inner.gate_locked_window)(&view.session_id).is_some() {
+                        "observed"
+                    } else {
+                        "unobserved"
+                    };
+                    Self::block_mac_view_writes(view, codes::OC_BINDING_STALE);
+                    return super::types::MacosAdmissionEvidence {
+                        observer_state: obs.to_owned(),
+                        h02_applicable: false,
+                        verification_state: "unexecuted".to_owned(),
+                        bridge_state: bridge_state.to_owned(),
+                        reason_code: Some(codes::OC_BINDING_STALE.to_owned()),
+                    };
+                }
+                let lookup = self.inner.locked_window_for_write(target);
+                let window = lookup(&target.session_id);
+                match window {
+                    None => ("unobserved", false, Some(codes::OC_GATE_SEMANTICS_UNPROVEN)),
+                    Some(window) => {
+                        if self
+                            .inner
+                            .reject_reloaded_window(target, Some(&window))
+                            .is_err()
+                        {
+                            ("reloaded", false, Some(codes::OC_BINDING_STALE))
+                        } else {
+                            let obs = if window.boot.is_some() {
+                                "observed"
+                            } else {
+                                "observed_no_boot"
+                            };
+                            match self
+                                .inner
+                                .admit_semantic_evidence_for_window(descriptor, Some(&window))
+                            {
+                                Ok(()) => {
+                                    let launch_form = if descriptor.explicit {
+                                        super::attribution_evidence::LAUNCH_EXPLICIT
+                                    } else {
+                                        super::attribution_evidence::LAUNCH_MANAGED
+                                    };
+                                    if let (Some(tui_sha), Some(service_sha)) = (
+                                        self.inner
+                                            .tui_binary_sha_cached(window.pid, window.started_at_ms)
+                                            .filter(|s| !s.is_empty()),
+                                        self.inner
+                                            .service_binary_sha_cached(
+                                                descriptor.runtime.pid,
+                                                descriptor.runtime.started_at_ms,
+                                            )
+                                            .filter(|s| !s.is_empty()),
+                                    ) {
+                                        admitted_key = Some((launch_form, tui_sha, service_sha));
+                                    }
+                                    (obs, true, None)
+                                }
+                                Err(_) => (obs, false, Some(codes::OC_GATE_SEMANTICS_UNPROVEN)),
+                            }
+                        }
+                    }
+                }
+            };
+
+        // 3. 当已装门且 H02 不适用，或 Unix 桥身份明确冲突时，收紧视图内全部远端写项
+        //   （只读项原样保留），与真实写门 `admit_semantic_evidence_for_window` 同口径。
+        let mut revocation_reason: Option<String> = None;
+        let block_reason = if bridge_conflict {
+            Some(codes::OC_BINDING_STALE)
+        } else if self.inner.binding_gate.is_some() && !h02_applicable {
+            admission_reason.or(Some(codes::OC_GATE_SEMANTICS_UNPROVEN))
+        } else {
+            None
+        };
+        if let Some(code) = block_reason {
+            Self::block_mac_view_writes(view, code);
+        } else if self.inner.binding_gate.is_some() && h02_applicable {
+            // 4. H02 适用且无桥冲突时，读取与 `record_verified_macos_revocation` 同键的
+            //    持久反例撤销表；缺摘要/锁忙/读失败一律 fail-closed。
+            match admitted_key {
+                Some((launch_form, tui_sha, service_sha)) if !contract_sha256.is_empty() => {
+                    match self.action_store().try_lookup_revocations_batch(
+                        super::attribution_evidence::platform_word(),
+                        launch_form,
+                        &tui_sha,
+                        &service_sha,
+                        &contract_sha256,
+                    ) {
+                        Ok(Some(snapshot)) => {
+                            if let Some(hit) = snapshot.identity.as_ref() {
+                                Self::block_mac_view_writes(view, &hit.reason_code);
+                                revocation_reason = Some(hit.reason_code.clone());
+                            } else if !snapshot.operations.is_empty() {
+                                Self::block_mac_revoked_operations(view, &snapshot);
+                                if let Some(first) = snapshot.operations.values().next() {
+                                    revocation_reason = Some(first.reason_code.clone());
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            Self::block_mac_view_writes(view, codes::OC_READ_BUSY);
+                            revocation_reason = Some(codes::OC_READ_BUSY.to_owned());
+                        }
+                        Err(_) => {
+                            Self::block_mac_view_writes(
+                                view,
+                                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                            );
+                            revocation_reason =
+                                Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned());
+                        }
+                    }
+                }
+                _ => {
+                    Self::block_mac_view_writes(view, codes::OC_GATE_SEMANTICS_UNPROVEN);
+                    revocation_reason = Some(codes::OC_GATE_SEMANTICS_UNPROVEN.to_owned());
+                }
+            }
+        }
+
+        let reason_code = if bridge_conflict {
+            Some(codes::OC_BINDING_STALE.to_owned())
+        } else {
+            declined_reason
+                .map(str::to_owned)
+                .or(revocation_reason)
+                .or_else(|| admission_reason.map(str::to_owned))
+        };
+
+        super::types::MacosAdmissionEvidence {
+            observer_state: observer_state.to_owned(),
+            h02_applicable,
+            verification_state: "unexecuted".to_owned(),
+            bridge_state: bridge_state.to_owned(),
+            reason_code,
+        }
+    }
+
+    /// 按操作级持久撤销快照收紧 macOS 视图中匹配的操作及其依赖项（保留其它未撤销项与全部只读项）。
+    #[cfg(not(windows))]
+    fn block_mac_revoked_operations(
+        view: &mut PublicNativeView,
+        revocations: &crate::database::dao::opencode_actions::RevocationSnapshot,
+    ) {
+        let mut send_revoked: Option<&str> = None;
+        for operation in [
+            NativeOperationId::Send,
+            NativeOperationId::Retract,
+            NativeOperationId::PromoteInbox,
+            NativeOperationId::PermissionOnce,
+            NativeOperationId::PermissionReject,
+            NativeOperationId::PermissionAlways,
+            NativeOperationId::AnswerGroup,
+            NativeOperationId::StopSession,
+            NativeOperationId::SetAgent,
+        ] {
+            if let Some(hit) = revocations.hit_for(operation.as_str()) {
+                if operation == NativeOperationId::Send {
+                    send_revoked = Some(hit.reason_code.as_str());
+                }
+                if let Some(capability) = view.capabilities.get_mut(&operation) {
+                    if capability.allowed {
+                        capability.allowed = false;
+                        capability.reason_code = Some(hit.reason_code.clone());
+                    }
+                }
+                if let Some(decision) = view.operation_decisions.get_mut(operation.as_str()) {
+                    if decision.allowed {
+                        decision.allowed = false;
+                        decision.reason_code = Some(hit.reason_code.clone());
+                    }
+                }
+            }
+        }
+        if let Some(reason_code) = send_revoked {
+            for key in ["attachments", "steer", "prioritize_outbox", "rebind_outbox"] {
+                if let Some(decision) = view.operation_decisions.get_mut(key) {
+                    if decision.allowed {
+                        decision.allowed = false;
+                        decision.reason_code = Some(reason_code.to_owned());
+                    }
+                }
+            }
+        }
+        view.pending = pending_with_effective_decisions(&view.pending, &view.capabilities);
+    }
+
+    /// F7（A15–A17）：macOS 最终派发前的持久反例撤销复核（与 `record_verified_macos_revocation`
+    /// 逐字同键；锁忙/读失败/缺摘要一律 fail-closed）。
+    #[cfg(not(windows))]
+    pub(in crate::services::opencode_native) fn check_macos_snapshot_revocation(
+        &self,
+        source: &Source,
+        snapshot: &DispatchSnapshot,
+        operation: NativeOperationId,
+    ) -> Result<(), NativeError> {
+        if self.inner.binding_gate.is_none() {
+            return Ok(());
+        }
+        let lookup = self.inner.locked_window_for_write(&snapshot.target);
+        let Some(window) = lookup(&snapshot.target.session_id) else {
+            return Err(super::attribution_evidence::unproven_error());
+        };
+        let Some(tui_sha) = self
+            .inner
+            .tui_binary_sha_cached(window.pid, window.started_at_ms)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(super::attribution_evidence::unproven_error());
+        };
+        let Some(service_sha) = self
+            .inner
+            .service_binary_sha_cached(
+                source.descriptor.runtime.pid,
+                source.descriptor.runtime.started_at_ms,
+            )
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(super::attribution_evidence::unproven_error());
+        };
+        let contract_sha = if !snapshot.contract_sha256.is_empty() {
+            snapshot.contract_sha256.as_str()
+        } else {
+            source.contract_sha256.as_str()
+        };
+        if contract_sha.is_empty() {
+            return Err(super::attribution_evidence::unproven_error());
+        }
+        let launch_form = if source.descriptor.explicit {
+            super::attribution_evidence::LAUNCH_EXPLICIT
+        } else {
+            super::attribution_evidence::LAUNCH_MANAGED
+        };
+        match self.action_store().try_lookup_revocations_batch(
+            super::attribution_evidence::platform_word(),
+            launch_form,
+            &tui_sha,
+            &service_sha,
+            contract_sha,
+        ) {
+            Ok(Some(batch)) => {
+                if let Some(hit) = batch.hit_for(operation.as_str()) {
+                    return Err(NativeError::new(
+                        &hit.reason_code,
+                        "native operation or identity revoked",
+                    ));
+                }
+                Ok(())
+            }
+            Ok(None) => Err(NativeError::new(
+                codes::OC_READ_BUSY,
+                "revocation store is busy",
+            )),
+            Err(_) => Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "revocation store unavailable",
+            )),
+        }
+    }
+
+    /// F7（A15–A17）：macOS 真实写路径上的 Unix 桥旁证冲突检查——桥缺席/断开/未认证
+    /// 不额外封禁；仅当已认证且 `runtime != target.runtime` 时停写（`OC_BINDING_STALE`）。
+    #[cfg(not(windows))]
+    pub(in crate::services::opencode_native) async fn check_macos_bridge_conflict(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<(), NativeError> {
+        let Some(status) = self.bridge_status().await else {
+            return Ok(());
+        };
+        if status.attested
+            && status
+                .runtime
+                .as_ref()
+                .is_some_and(|bridge_rt| bridge_rt != &target.runtime)
+        {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the native bridge identity conflicts with the bound service runtime",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 收紧 macOS 视图中的全部远端写操作能力与决策（保留所有只读项）。
+    #[cfg(not(windows))]
+    fn block_mac_view_writes(view: &mut PublicNativeView, reason_code: &str) {
+        for operation in [
+            NativeOperationId::Send,
+            NativeOperationId::Retract,
+            NativeOperationId::PromoteInbox,
+            NativeOperationId::PermissionOnce,
+            NativeOperationId::PermissionReject,
+            NativeOperationId::PermissionAlways,
+            NativeOperationId::AnswerGroup,
+            NativeOperationId::StopSession,
+            NativeOperationId::SetAgent,
+        ] {
+            if let Some(capability) = view.capabilities.get_mut(&operation) {
+                if capability.allowed {
+                    capability.allowed = false;
+                    capability.reason_code = Some(reason_code.to_owned());
+                }
+            }
+            if let Some(decision) = view.operation_decisions.get_mut(operation.as_str()) {
+                if decision.allowed {
+                    decision.allowed = false;
+                    decision.reason_code = Some(reason_code.to_owned());
+                }
+            }
+        }
+        for key in ["attachments", "steer", "prioritize_outbox", "rebind_outbox"] {
+            if let Some(decision) = view.operation_decisions.get_mut(key) {
+                if decision.allowed {
+                    decision.allowed = false;
+                    decision.reason_code = Some(reason_code.to_owned());
+                }
+            }
+        }
+        view.pending = pending_with_effective_decisions(&view.pending, &view.capabilities);
+    }
+
+    /// F7：macOS 侧在 2xx 正式应答出现已证反例时写入持久撤销（fail-closed：缺任一
+    /// 必填身份/构建/契约摘要或应答后契约已漂移时放弃写入）。
+    #[cfg(not(windows))]
+    pub(in crate::services::opencode_native) async fn record_verified_macos_revocation(
+        &self,
+        source: &Source,
+        snapshot: &DispatchSnapshot,
+        dispatched_contract_sha256: Option<&str>,
+        revocation_scope: crate::database::dao::opencode_actions::RevocationScope,
+        operation: &str,
+        reason_code: &str,
+    ) -> Result<bool, NativeError> {
+        let contract_sha = match revocation_scope {
+            crate::database::dao::opencode_actions::RevocationScope::Identity => "",
+            crate::database::dao::opencode_actions::RevocationScope::Operation => {
+                let Some(dispatched) = dispatched_contract_sha256.filter(|s| !s.is_empty()) else {
+                    return Ok(false);
+                };
+                let openapi = source.client.read_json(OPENAPI_PATH, &[]).await?;
+                let live_contract_sha = super::client::contract_sha256(&openapi);
+                // 应答后若服务契约已漂移，不得对新契约写入操作级永久撤销。
+                if live_contract_sha != dispatched {
+                    return Ok(false);
+                }
+                dispatched
+            }
+        };
+        let lookup = self.inner.locked_window_for_write(&snapshot.target);
+        let Some(window) = lookup(&snapshot.target.session_id) else {
+            return Ok(false);
+        };
+        let Some(tui_sha) = self
+            .inner
+            .tui_binary_sha_cached(window.pid, window.started_at_ms)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        let Some(service_sha) = self
+            .inner
+            .service_binary_sha_cached(
+                source.descriptor.runtime.pid,
+                source.descriptor.runtime.started_at_ms,
+            )
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        let launch_form = if source.descriptor.explicit {
+            super::attribution_evidence::LAUNCH_EXPLICIT
+        } else {
+            super::attribution_evidence::LAUNCH_MANAGED
+        };
+        self.action_store().record_revocation(
+            revocation_scope,
+            super::attribution_evidence::platform_word(),
+            launch_form,
+            &tui_sha,
+            &service_sha,
+            contract_sha,
+            operation,
+            reason_code,
+        )
+    }
+
+    /// T4（A04）：读取某设备/会话/绑定令牌最近一次已发布的修订快照。
+    pub(crate) fn observed_revisions_for(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        binding_token: &str,
+    ) -> Option<CachedRevisionSnapshot> {
+        self.inner
+            .observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(
+                device_id.to_owned(),
+                session_id.to_owned(),
+                binding_token.to_owned(),
+            ))
+            .cloned()
+    }
+
     /// 新会话尚无 TUI 关联证据，只能使用唯一且已登记的后台服务。
     pub(crate) fn discover_create_service(
         &self,
@@ -3217,6 +3982,17 @@ impl NativeHub {
 
     /// 测试/隔离夹具的真实 HTTP bind：成功后才把当前 bridge epoch 发布为已绑定代际。
     /// listener 暂存在 hub 内，使 server.rs 的 bind 函数能原样返回「listener + 代际」。
+    #[cfg(all(test, windows))]
+    pub(crate) async fn bind_test_listener_and_outbox(&self) {
+        let token = self.reserve_listener_token_for_tests();
+        self.bind_http_listener_for_tests("127.0.0.1", 0, token)
+            .await
+            .expect("bind isolated test listener");
+        self.outbox_runtime()
+            .ready_token
+            .store(token, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
     pub async fn bind_http_listener_for_tests(
         &self,
@@ -3879,6 +4655,7 @@ impl NativeHub {
                     #[cfg(windows)]
                     receipts: HashMap::new(),
                 }),
+                observed_revisions: Mutex::new(ObservedRevisionCache::default()),
                 bridge_start: tokio::sync::Mutex::new(()),
                 #[cfg(windows)]
                 bridge_listener: std::sync::atomic::AtomicU64::new(0),
@@ -4236,6 +5013,9 @@ impl NativeHub {
             read_epoch: self.inner.epoch(),
             target: raw.target,
             capabilities: raw.capabilities,
+            contract_attachments: raw.contract_attachments,
+            contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
             binding_token: raw.binding_token,
             records: raw.records,
             complete: raw.complete,
@@ -4243,6 +5023,9 @@ impl NativeHub {
             permissions_trusted: raw.permissions_trusted,
             forms_unavailable: raw.forms_unavailable.clone(),
             permissions_unavailable: raw.permissions_unavailable.clone(),
+            messages_unavailable: raw.messages_unavailable.clone(),
+            inbox_unavailable: raw.inbox_unavailable.clone(),
+            agents_unavailable: raw.agents_unavailable.clone(),
             inbox: raw.inbox,
         })
     }
@@ -4741,24 +5524,24 @@ impl NativeHub {
             return Err(stale());
         }
         self.inner.store.with(|conn| {
-            let tx = conn.unchecked_transaction().map_err(&store_error)?;
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
             if !opencode_creates::get(&tx, device, request)
-                .map_err(&store_error)?
+                .map_err(store_error)?
                 .is_some_and(|record| record.matches_bound_window(target, window))
             {
                 return Err(stale());
             }
-            let route = dao::route_conn(&tx, &target.session_id).map_err(&store_error)?;
+            let route = dao::route_conn(&tx, &target.session_id).map_err(store_error)?;
             if route.as_ref().is_some_and(|current| {
                 current.route_state != dao::ROUTE_ACTIVE || !current.same_runtime(target)
             }) {
                 return Err(stale());
             }
-            opencode_pinned_windows::ensure_table_conn(&tx).map_err(&store_error)?;
+            opencode_pinned_windows::ensure_table_conn(&tx).map_err(store_error)?;
             let pin = HubInner::pinned_row_for(target, window);
             if let Some(existing) =
                 opencode_pinned_windows::pinned_window_conn(&tx, &target.session_id)
-                    .map_err(&store_error)?
+                    .map_err(store_error)?
             {
                 if existing != pin {
                     return Err(stale());
@@ -4773,14 +5556,14 @@ impl NativeHub {
                 Some(&route),
                 Some(&pin),
             )
-            .map_err(&store_error)?
+            .map_err(store_error)?
             {
                 return Err(NativeError::new(
                     codes::OC_ROUTE_NOT_OWNED,
                     "native route has pending work",
                 ));
             }
-            tx.commit().map_err(&store_error)
+            tx.commit().map_err(store_error)
         })?;
         self.inner.record_pinned_window_in_registry(target, window);
         Ok(self.binding_token_for(target))
@@ -4863,8 +5646,9 @@ impl NativeHub {
             .await?;
         // F12 项 1：认领走写权链时捕获回声验证通过的窗口身份（门装配的生产路径此值
         // 为 None——view 认领零远端写；测试逃逸形态有 echo 时优先用它提交绑定）。
+        // 结构性护栏：只要装配了 binding_gate，GET/view/claim 路径绝不发起 echo 挑战或建探针。
         let mut verified_window = None;
-        if claim && verified {
+        if claim && verified && self.inner.binding_gate.is_none() {
             verified_window = self
                 .verify_target_identity_capturing(&snapshot.target)
                 .await?;
@@ -5292,10 +6076,15 @@ impl NativeHub {
                     let client = Arc::new(NativeClient::new(descriptor.clone())?);
                     let openapi = client.read_json(OPENAPI_PATH, &[]).await?;
                     // 能力表只承载结构性判定；写归属门在下面逐次核对，不在这里预判。
+                    let op_contract =
+                        super::contract::operation::evaluate_operation_contract(&openapi);
                     let source = Arc::new(Source {
                         descriptor,
                         client,
-                        capabilities: evaluate_contract(&openapi),
+                        capabilities: op_contract.operations,
+                        contract_attachments: op_contract.attachments,
+                        contract_steer: op_contract.steer,
+                        contract_sha256: super::client::contract_sha256(&openapi),
                     });
                     (source, installed_now)
                 }
@@ -6600,6 +7389,10 @@ impl HubInner {
         // 代际与状态在同一把锁内推进：ensure_pump/commit 看到的
         // epoch 与 source/pump 永远属于同一代，不出现「新代际 + 旧 source」。
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.observed_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(pump) = state.pump.take() {
             let _ = pump.cancel.send(true);
             if let Some(handle) = pump.handle {
@@ -6703,12 +7496,15 @@ impl HubInner {
         // 能力表只承载结构性判定（路径/形状/决定词是否被契约支持）。写归属门是
         // 动态证据判定（R2 服务身份门），在 reserve/claim 前逐次核对，不在这里
         // 按任何静态归属状态预关写能力。
-        let capabilities = evaluate_contract(&openapi);
+        let op_contract = super::contract::operation::evaluate_operation_contract(&openapi);
         self.install_guarded(
             Arc::new(Source {
                 descriptor,
                 client,
-                capabilities,
+                capabilities: op_contract.operations,
+                contract_attachments: op_contract.attachments,
+                contract_steer: op_contract.steer,
+                contract_sha256: super::client::contract_sha256(&openapi),
             }),
             epoch,
             Some(source_revision),
@@ -7166,6 +7962,11 @@ impl HubInner {
             session: raw.session,
             target: raw.target,
             capabilities: raw.capabilities,
+            contract_attachments: raw.contract_attachments,
+            contract_steer: raw.contract_steer,
+            contract_sha256: raw.contract_sha256,
+            #[cfg(windows)]
+            local_queue_admission: raw.local_queue_admission,
             messages: raw.messages,
             files: raw.files,
             complete: raw.complete,
@@ -7174,6 +7975,9 @@ impl HubInner {
             pending_unavailable: raw.pending_unavailable,
             forms_unavailable: raw.forms_unavailable,
             permissions_unavailable: raw.permissions_unavailable,
+            messages_unavailable: raw.messages_unavailable,
+            inbox_unavailable: raw.inbox_unavailable,
+            agents_unavailable: raw.agents_unavailable,
             inbox: raw.inbox,
             runtime_state: raw.runtime_state,
             service_url: raw.service_url,
@@ -7264,9 +8068,22 @@ impl HubInner {
         let (permission_rules, permission_rules_known) = permission_rules_from(&native);
         let model = session_model_from(&native);
         let capabilities = &source.capabilities;
+        let mut messages_unavailable = None;
         let (records, complete, oversize_stopped) =
             if capability_allowed(capabilities, NativeOperationId::ReadMessages) {
-                read_records(&source.client, &target).await?
+                match read_records(&source.client, &target).await {
+                    Ok(result) => result,
+                    Err(error)
+                        if is_session_binding_failure(&error)
+                            || error.code == codes::OC_DIRECTORY_MISMATCH =>
+                    {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        messages_unavailable = Some(error.code);
+                        (Vec::new(), false, false)
+                    }
+                }
             } else {
                 // 关掉只读消息：不给历史，也不声称「读完整」（不可作投递证据）。
                 (Vec::new(), false, false)
@@ -7277,7 +8094,11 @@ impl HubInner {
         } else {
             None
         };
-        let runtime_state = runtime_state(&records);
+        let runtime_state = if messages_unavailable.is_some() {
+            "unknown".to_string()
+        } else {
+            runtime_state(&records)
+        };
         let scoped_binding =
             binding_scope
                 .zip(native_scope)
@@ -7336,11 +8157,25 @@ impl HubInner {
         let pending_unavailable = forms_unavailable
             .clone()
             .or_else(|| permissions_unavailable.clone());
+        let mut inbox_unavailable = None;
         let inbox = if capability_allowed(capabilities, NativeOperationId::ReadInbox) {
-            read_inbox(&source.client, &target).await?
+            match read_inbox(&source.client, &target).await {
+                Ok(items) => items,
+                Err(error)
+                    if is_session_binding_failure(&error)
+                        || error.code == codes::OC_DIRECTORY_MISMATCH =>
+                {
+                    return Err(error)
+                }
+                Err(error) => {
+                    inbox_unavailable = Some(error.code);
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
+        let agents_unavailable = None;
         Ok(RawSnapshot {
             #[cfg(windows)]
             native_project_id: project_id.map(str::to_owned),
@@ -7364,12 +8199,20 @@ impl HubInner {
             pending_unavailable,
             forms_unavailable,
             permissions_unavailable,
+            messages_unavailable,
+            inbox_unavailable,
+            agents_unavailable,
             message_ids: projection.message_ids,
             tool_call_ids: projection.tool_call_ids,
             question_answers: projection.question_answers,
             session: session.clone(),
             target,
             capabilities: source.capabilities.clone(),
+            contract_attachments: source.contract_attachments,
+            contract_steer: source.contract_steer,
+            contract_sha256: source.contract_sha256.clone(),
+            #[cfg(windows)]
+            local_queue_admission: None,
             records,
             messages: projection.messages,
             files,
@@ -7476,6 +8319,9 @@ impl HubInner {
                 && prev.pending == snapshot.pending
                 && prev.forms_unavailable == snapshot.forms_unavailable
                 && prev.permissions_unavailable == snapshot.permissions_unavailable
+                && prev.messages_unavailable == snapshot.messages_unavailable
+                && prev.inbox_unavailable == snapshot.inbox_unavailable
+                && prev.agents_unavailable == snapshot.agents_unavailable
                 && prev.inbox == snapshot.inbox
                 && prev.runtime_state == snapshot.runtime_state
                 && prev.binding_token == snapshot.binding_token;
@@ -7502,6 +8348,7 @@ impl HubInner {
             for operation in [
                 NativeOperationId::Send,
                 NativeOperationId::Retract,
+                NativeOperationId::PromoteInbox,
                 NativeOperationId::PermissionOnce,
                 NativeOperationId::PermissionReject,
                 NativeOperationId::PermissionAlways,
@@ -7516,12 +8363,73 @@ impl HubInner {
                 }
             }
         }
+        // pending 任一列表读失败时，阻断依赖 pending 终验的新发送（但不影响已核验的另一列表与绑定态）。
+        if let Some(pending_err) = snapshot
+            .forms_unavailable
+            .as_deref()
+            .or(snapshot.permissions_unavailable.as_deref())
+        {
+            if let Some(capability) = effective_capabilities.get_mut(&NativeOperationId::Send) {
+                if capability.allowed {
+                    capability.allowed = false;
+                    capability.reason_code = Some(pending_err.to_owned());
+                }
+            }
+        }
+        if let Some(forms_err) = snapshot.forms_unavailable.as_deref() {
+            if let Some(capability) =
+                effective_capabilities.get_mut(&NativeOperationId::AnswerGroup)
+            {
+                if capability.allowed {
+                    capability.allowed = false;
+                    capability.reason_code = Some(forms_err.to_owned());
+                }
+            }
+        }
+        if let Some(perm_err) = snapshot.permissions_unavailable.as_deref() {
+            for op in [
+                NativeOperationId::PermissionOnce,
+                NativeOperationId::PermissionReject,
+                NativeOperationId::PermissionAlways,
+            ] {
+                if let Some(capability) = effective_capabilities.get_mut(&op) {
+                    if capability.allowed {
+                        capability.allowed = false;
+                        capability.reason_code = Some(perm_err.to_owned());
+                    }
+                }
+            }
+        }
+        let operation_decisions =
+            build_operation_decisions(&effective_capabilities, snapshot.as_ref());
         // 审批决定词与本次发布的能力表同源：Windows 的 `effective_capabilities`
         // 已在 `/view` 发布前按**当前选中窗口**的即时准入证据逐操作叠加
         // （`windows_window_capabilities`），未绑定门控也在上面收紧；因此
         // `once/reject/always` 与能力表同窗、同代，服务级 `Source` 契约缓存不能
         // 单独决定某一扇窗广告哪些决定词。
         let pending = pending_with_effective_decisions(&snapshot.pending, &effective_capabilities);
+        let turn_id = busy_turn_id(snapshot.as_ref());
+        let object_revision = super::types::compute_busy_turn_object_revision(
+            &snapshot.target.session_id,
+            &snapshot.runtime_state,
+            turn_id,
+        );
+        let inbox = snapshot
+            .inbox
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                item.object_revision = Some(super::types::compute_inbox_object_revision(
+                    &snapshot.target.session_id,
+                    &item.id,
+                    &item.text,
+                    item.delivery,
+                    &item.state,
+                    turn_id,
+                ));
+                item
+            })
+            .collect();
         PublicNativeView {
             message_ids: snapshot.message_ids.clone(),
             session_id: snapshot.target.session_id.clone(),
@@ -7571,13 +8479,19 @@ impl HubInner {
             pending_unavailable: snapshot.pending_unavailable.clone(),
             forms_unavailable: snapshot.forms_unavailable.clone(),
             permissions_unavailable: snapshot.permissions_unavailable.clone(),
-            inbox: snapshot.inbox.clone(),
+            messages_unavailable: snapshot.messages_unavailable.clone(),
+            inbox_unavailable: snapshot.inbox_unavailable.clone(),
+            agents_unavailable: snapshot.agents_unavailable.clone(),
+            operation_decisions,
+            inbox,
             runtime_state: snapshot.runtime_state.clone(),
             model: snapshot.model.clone(),
             permission_rules: snapshot.permission_rules.clone(),
             permission_rules_known: snapshot.permission_rules_known,
             files: snapshot.files.clone(),
             tool_call_ids: snapshot.tool_call_ids.clone(),
+            capability_revision: None,
+            object_revision,
             question_answers: snapshot.question_answers.clone(),
         }
     }
@@ -8251,7 +9165,10 @@ fn merge_record(records: &mut Vec<Value>, seen: &mut HashMap<String, usize>, ite
 }
 
 fn is_session_binding_failure(error: &NativeError) -> bool {
-    error.code == codes::OC_DIRECTORY_MISMATCH && error.message.contains("session binding")
+    matches!(
+        error.code.as_str(),
+        codes::OC_UNAUTHORIZED | codes::OC_SESSION_MISMATCH | codes::OC_DIRECTORY_UNRESOLVED
+    ) || (error.code == codes::OC_DIRECTORY_MISMATCH && error.message.contains("session binding"))
 }
 
 /// pending 表单：会话级端点优先，不可用时回退全局读（必须带绑定目录）。
@@ -8630,6 +9547,286 @@ fn pending_with_effective_decisions(
         .collect()
 }
 
+fn build_operation_decisions(
+    capabilities: &Capabilities,
+    snapshot: &Snapshot,
+) -> BTreeMap<String, super::types::OperationDecision> {
+    use super::types::{Compatibility, OperationDecision};
+    let mut decisions = BTreeMap::new();
+    for id in NativeOperationId::ALL {
+        let decision = match capabilities.get(&id) {
+            Some(cap) => {
+                let compatibility = if cap.allowed {
+                    Compatibility::Supported
+                } else {
+                    match cap.reason_code.as_deref() {
+                        Some(
+                            codes::OC_CONTRACT_MISSING
+                            | codes::OC_CONTRACT_ID_UNSUPPORTED
+                            | codes::OC_COMMAND_UNSUPPORTED
+                            | codes::OC_FORM_UNSUPPORTED
+                            | codes::OC_ANSWER_UNSUPPORTED,
+                        ) => Compatibility::Unsupported,
+                        None => Compatibility::Unknown,
+                        _ => Compatibility::Supported,
+                    }
+                };
+                OperationDecision {
+                    compatibility,
+                    allowed: cap.allowed,
+                    reason_code: cap.reason_code.clone(),
+                }
+            }
+            None => OperationDecision {
+                compatibility: Compatibility::Unknown,
+                allowed: false,
+                reason_code: Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            },
+        };
+        decisions.insert(id.as_str().to_owned(), decision);
+    }
+
+    // 纵深防御：授权规则回读未知时，不放行 permission_always。
+    if !snapshot.permission_rules_known {
+        if let Some(decision) = decisions.get_mut(NativeOperationId::PermissionAlways.as_str()) {
+            if decision.allowed {
+                decision.allowed = false;
+                decision.compatibility = Compatibility::Unknown;
+                decision.reason_code = Some(codes::OC_CONTRACT_MISSING.to_owned());
+            }
+        }
+    }
+
+    let send_decision = decisions.get(NativeOperationId::Send.as_str()).cloned();
+    let pending_blocked = snapshot
+        .forms_unavailable
+        .clone()
+        .or_else(|| snapshot.permissions_unavailable.clone());
+
+    // attachments: 独立核验契约附件子能力与 Send 文字通道，不复制 Send 的契约支持结论。
+    let (att_allowed, att_reason, att_compat) = if !snapshot.contract_attachments {
+        (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
+        )
+    } else {
+        match &send_decision {
+            Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+            None => (
+                false,
+                Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                Compatibility::Unknown,
+            ),
+        }
+    };
+    decisions.insert(
+        "attachments".to_owned(),
+        OperationDecision {
+            compatibility: att_compat,
+            allowed: att_allowed,
+            reason_code: att_reason,
+        },
+    );
+
+    // steer: 独立核验契约 steer 子能力、pending 守卫与（Windows）独立子登记。
+    // 直接新稿 Send(Steer) 无原待发行仍由后端动作入口拒绝。
+    let (steer_allowed, steer_reason, steer_compat) = if !snapshot.contract_steer {
+        (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
+        )
+    } else if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (false, Some(code.clone()), Compatibility::Supported)
+    } else {
+        #[cfg(windows)]
+        {
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.steer_admitted => (true, None, Compatibility::Supported),
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+    };
+    decisions.insert(
+        "steer".to_owned(),
+        OperationDecision {
+            compatibility: steer_compat,
+            allowed: steer_allowed,
+            reason_code: steer_reason,
+        },
+    );
+
+    // prioritize_outbox: 实际以 DeliveryKind::Steer 重发原队列行，要求 contract_steer + Send + pending 就绪。
+    let (prio_allowed, prio_reason, prio_compat) = if !snapshot.contract_steer {
+        (
+            false,
+            Some(codes::OC_CONTRACT_MISSING.to_owned()),
+            Compatibility::Unsupported,
+        )
+    } else if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (false, Some(code.clone()), Compatibility::Supported)
+    } else {
+        #[cfg(windows)]
+        {
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.prioritize_admitted => {
+                        (true, None, Compatibility::Supported)
+                    }
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+    };
+    decisions.insert(
+        "prioritize_outbox".to_owned(),
+        OperationDecision {
+            compatibility: prio_compat,
+            allowed: prio_allowed,
+            reason_code: prio_reason,
+        },
+    );
+
+    // rebind_outbox: 按原冻结行重新派发，要求 Send 契约支持 + pending 就绪 +（Windows）独立子登记。
+    let (rebind_allowed, rebind_reason, rebind_compat) = if matches!(
+        send_decision.as_ref().map(|d| d.compatibility),
+        Some(Compatibility::Unsupported)
+    ) {
+        (
+            false,
+            send_decision.as_ref().and_then(|d| d.reason_code.clone()),
+            Compatibility::Unsupported,
+        )
+    } else if let Some(ref code) = pending_blocked {
+        (
+            false,
+            Some(code.clone()),
+            send_decision
+                .as_ref()
+                .map_or(Compatibility::Unknown, |d| d.compatibility),
+        )
+    } else {
+        #[cfg(windows)]
+        {
+            match &send_decision {
+                Some(send) if send.allowed => match snapshot.local_queue_admission {
+                    Some(local) if local.rebind_admitted => (true, None, Compatibility::Supported),
+                    Some(_) => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Supported,
+                    ),
+                    None => (
+                        false,
+                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                },
+                Some(send) => (false, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &send_decision {
+                Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                None => (
+                    false,
+                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                    Compatibility::Unknown,
+                ),
+            }
+        }
+    };
+    decisions.insert(
+        "rebind_outbox".to_owned(),
+        OperationDecision {
+            compatibility: rebind_compat,
+            allowed: rebind_allowed,
+            reason_code: rebind_reason,
+        },
+    );
+
+    decisions
+}
+
 /// 会话级/全局 pending 列表项 → 可展示字段。
 ///
 /// **列表项不携带权威 state**：任务 0 实测（`followup/fixtures/g4.scope.json`）会话级与全局
@@ -8815,6 +10012,19 @@ async fn scoped_read(
     Ok(value)
 }
 
+/// 当前运行回合（busy turn）的标识：仅在 `running` 态取最后一条消息 ID。
+/// 不含时间戳/轮询计数，确保同一回合重复读得到完全一致的 `objectRevision`。
+fn busy_turn_id(snapshot: &Snapshot) -> Option<&str> {
+    if snapshot.runtime_state != "running" {
+        return None;
+    }
+    snapshot
+        .message_ids
+        .values()
+        .next_back()
+        .map(String::as_str)
+}
+
 /// inbox：`payload.text`（原生形态）与顶层 `text` 都接受；未知 delivery 词不猜。
 ///
 /// 派发路径经投影间接消费本函数的结果（`DispatchSnapshot::inbox`）：撤回的 204 不是
@@ -8860,13 +10070,23 @@ async fn read_inbox(
             text: text.to_string(),
             delivery,
             state: String::new(),
+            object_revision: None,
         })
         .to_string();
+        let object_revision = Some(super::types::compute_inbox_object_revision(
+            &target.session_id,
+            id,
+            text,
+            delivery,
+            &state,
+            None,
+        ));
         inbox.push(InboxView {
             id: id.to_string(),
             text: text.to_string(),
             delivery,
             state,
+            object_revision,
         });
     }
     Ok(inbox)
@@ -12347,6 +13567,8 @@ mod tests {
         let project = fixture.project.canonicalize().unwrap();
         let peer = Peer::start(Script::new(&project)).await;
         let hub = hub(&fixture, peer.port);
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
 
         let (first, claim) = hub
             .view_and_claim(&fixture.card, true)
@@ -12406,6 +13628,8 @@ mod tests {
             verified.state
         );
 
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let (reopened, claim) = hub
             .view_and_claim(&fixture.card, true)
             .await
@@ -12496,6 +13720,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         assert!(hub
             .inner
             .store
@@ -12581,6 +13807,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let hold = Arc::new(ThreadHold::new());
         *hub.inner.after_claim_test_hold.lock().unwrap() = Some(hold.clone());
         let view_hub = hub.clone();
@@ -12643,6 +13871,8 @@ mod tests {
             s.pages = vec![vec![user_message("msg_b", "服务 B", 2)]];
         });
         let hub = Arc::new(hub(&fixture, old_peer.port));
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         if claim {
             hub.view_and_claim(&fixture.card, true)
                 .await
@@ -12752,6 +13982,8 @@ mod tests {
             )
             .with_test_ownership_evidence(),
         );
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let (initial, _) = hub
             .view_and_claim(&fixture.card, true)
             .await
@@ -12846,6 +14078,8 @@ mod tests {
         let peer = Peer::start(Script::new(&fixture.project.canonicalize().unwrap())).await;
         peer.set(|s| s.pages = vec![vec![user_message("old", "旧投影", 1)]]);
         let hub = Arc::new(hub(&fixture, peer.port).with_test_ownership_evidence());
+        #[cfg(windows)]
+        hub.bind_test_listener_and_outbox().await;
         let hold = Arc::new(Hold::new());
         *hub.inner.before_claim_test_hold.lock().unwrap() = Some(hold.clone());
         let task_hub = hub.clone();
@@ -13682,10 +14916,13 @@ mod tests {
             .unwrap());
             crate::database::dao::opencode_actions::route_conn(conn, SESSION_ID).unwrap()
         });
-        let (baseline, baseline_claim) = hub
-            .view_and_claim_pinned(&fixture.card, true, Some(&target_a))
-            .await
-            .expect("登记 A 时，既有固定授权必须可读");
+        let (baseline, baseline_claim) = {
+            #[cfg(windows)]
+            hub.bind_test_listener_and_outbox().await;
+            hub.view_and_claim_pinned(&fixture.card, true, Some(&target_a))
+                .await
+                .expect("登记 A 时，既有固定授权必须可读")
+        };
         assert!(baseline_claim.owned);
         assert_eq!(
             baseline_claim.declined_reason,
@@ -13802,6 +15039,9 @@ mod tests {
                 client: Arc::new(NativeClient::new(descriptor.clone()).unwrap()),
                 descriptor,
                 capabilities: old.capabilities.clone(),
+                contract_attachments: old.contract_attachments,
+                contract_steer: old.contract_steer,
+                contract_sha256: old.contract_sha256.clone(),
             });
             assert_eq!(replacement.descriptor.runtime, old.descriptor.runtime);
             state.source = Some(replacement);
@@ -14165,6 +15405,9 @@ mod tests {
                 descriptor: old.descriptor.clone(),
                 client: Arc::new(NativeClient::new(old.descriptor.clone()).unwrap()),
                 capabilities: old.capabilities.clone(),
+                contract_attachments: old.contract_attachments,
+                contract_steer: old.contract_steer,
+                contract_sha256: old.contract_sha256.clone(),
             });
             assert!(!Arc::ptr_eq(&old.client, &replacement.client));
             state.source = Some(replacement);
@@ -15138,6 +16381,13 @@ mod tests {
         );
         let paths = BridgePaths::in_dir(temp.path().join("bridge"));
         let fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync> = Arc::new(|_pid| Some(12_000));
+        #[cfg(windows)]
+        {
+            let token = hub.reserve_listener_token_for_tests();
+            hub.bind_http_listener_for_tests("127.0.0.1", 0, token)
+                .await
+                .unwrap();
+        }
         hub.start_bridge_with(paths.clone(), input.clone(), Arc::clone(&fact))
             .await
             .unwrap();
@@ -16273,5 +17523,633 @@ mod tests {
         assert!(!capabilities.read_agents);
         assert!(capabilities.read_outbox, "已核验窗口开放忙时队列读取");
         assert!(!capabilities.reconnect_command, "托管 A 不需要桌面重连命令");
+    }
+
+    #[test]
+    fn rework_operation_decisions_preserve_full_contract_subcapabilities() {
+        use super::super::types::{Compatibility, OperationAvailability};
+        let snapshot_for = |attachments: bool,
+                            steer: bool,
+                            forms_unavailable: Option<&str>,
+                            local_queue: Option<(bool, bool, bool)>| {
+            #[cfg(not(windows))]
+            let _ = &local_queue;
+            let mut capabilities = Capabilities::new();
+            capabilities.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: true,
+                    evidence: "contract".to_owned(),
+                    reason_code: None,
+                },
+            );
+            let target = NativeTarget {
+                runtime: RuntimeKey {
+                    service_id: "svc-rework".to_owned(),
+                    pid: 42,
+                    started_at_ms: 1000,
+                },
+                session_id: "ses-rework".to_owned(),
+                directory: std::path::PathBuf::from("/tmp/rework"),
+            };
+            let descriptor = ServiceDescriptor {
+                runtime: target.runtime.clone(),
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
+                password: "pw".to_owned(),
+                version: "2.6.4".to_owned(),
+                explicit: false,
+            };
+            let client = Arc::new(NativeClient::new(descriptor).unwrap());
+            let mut session = super::super::actions::session_card("ses-rework", "/tmp/rework");
+            session.status = crate::session::SessionStatus::Idle;
+            Snapshot {
+                source_client: client,
+                #[cfg(windows)]
+                native_title: None,
+                #[cfg(windows)]
+                native_updated_at_ms: None,
+                message_ids: BTreeMap::new(),
+                tool_call_ids: BTreeMap::new(),
+                question_answers: BTreeMap::new(),
+                session,
+                target,
+                capabilities: capabilities.clone(),
+                contract_attachments: attachments,
+                contract_steer: steer,
+                contract_sha256: String::new(),
+                #[cfg(windows)]
+                local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
+                    steer_admitted: s,
+                    prioritize_admitted: p,
+                    rebind_admitted: r,
+                }),
+                messages: Vec::new(),
+                files: BTreeMap::new(),
+                complete: true,
+                partial_reason: None,
+                pending: Vec::new(),
+                pending_unavailable: forms_unavailable.map(str::to_owned),
+                forms_unavailable: forms_unavailable.map(str::to_owned),
+                permissions_unavailable: None,
+                messages_unavailable: None,
+                inbox_unavailable: None,
+                agents_unavailable: None,
+                inbox: Vec::new(),
+                runtime_state: "idle".to_owned(),
+                service_url: "http://127.0.0.1:4096".to_owned(),
+                permission_rules: Vec::new(),
+                permission_rules_known: false,
+                model: None,
+                binding_token: "tok".to_owned(),
+            }
+        };
+
+        // 缺附件与 steer 契约时，即使 Send 允许，子能力也必须独立判为 Unsupported。
+        let no_sub = snapshot_for(false, false, None, Some((true, true, true)));
+        let decisions = build_operation_decisions(&no_sub.capabilities, &no_sub);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Supported);
+        assert!(decisions["send"].allowed);
+        assert_eq!(
+            decisions["attachments"].compatibility,
+            Compatibility::Unsupported
+        );
+        assert!(!decisions["attachments"].allowed);
+        assert_eq!(decisions["steer"].compatibility, Compatibility::Unsupported);
+        assert!(!decisions["steer"].allowed);
+        assert_eq!(
+            decisions["prioritize_outbox"].compatibility,
+            Compatibility::Unsupported
+        );
+        assert!(!decisions["prioritize_outbox"].allowed);
+        // rebind_outbox 不依赖 steer 契约，在条件满足时不得固定为 Unknown。
+        assert_eq!(
+            decisions["rebind_outbox"].compatibility,
+            Compatibility::Supported
+        );
+        assert!(decisions["rebind_outbox"].allowed);
+
+        // 具备子能力但 pending 暂不可读时，steer / prioritize / rebind 为 Supported + 禁用。
+        let pending_err = snapshot_for(
+            true,
+            true,
+            Some(codes::OC_READ_BUSY),
+            Some((true, true, true)),
+        );
+        let decisions = build_operation_decisions(&pending_err.capabilities, &pending_err);
+        for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+            assert_eq!(
+                decisions[key].compatibility,
+                Compatibility::Supported,
+                "{key} 应保持 Supported"
+            );
+            assert!(!decisions[key].allowed, "{key} 在 pending 不可读时不得放行");
+            assert_eq!(
+                decisions[key].reason_code.as_deref(),
+                Some(codes::OC_READ_BUSY)
+            );
+        }
+
+        // Windows 独立子登记：steer=false, prioritize=true, rebind=true 各自独立生效。
+        #[cfg(windows)]
+        {
+            let split = snapshot_for(true, true, None, Some((false, true, true)));
+            let decisions = build_operation_decisions(&split.capabilities, &split);
+            assert_eq!(decisions["steer"].compatibility, Compatibility::Supported);
+            assert!(!decisions["steer"].allowed);
+            assert!(decisions["prioritize_outbox"].allowed);
+            assert!(decisions["rebind_outbox"].allowed);
+        }
+    }
+
+    #[test]
+    fn rework_operation_decisions_fail_closed_gating() {
+        use super::super::types::{Compatibility, OperationAvailability};
+        let make_snapshot = |capabilities: Capabilities,
+                             permission_rules_known: bool,
+                             local_queue: Option<(bool, bool, bool)>| {
+            #[cfg(not(windows))]
+            let _ = &local_queue;
+            let target = NativeTarget {
+                runtime: RuntimeKey {
+                    service_id: "svc-rework-fc".to_owned(),
+                    pid: 43,
+                    started_at_ms: 1001,
+                },
+                session_id: "ses-rework-fc".to_owned(),
+                directory: std::path::PathBuf::from("/tmp/rework-fc"),
+            };
+            let descriptor = ServiceDescriptor {
+                runtime: target.runtime.clone(),
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4097").unwrap(),
+                password: "pw".to_owned(),
+                version: "2.6.4".to_owned(),
+                explicit: false,
+            };
+            let client = Arc::new(NativeClient::new(descriptor).unwrap());
+            let mut session =
+                super::super::actions::session_card("ses-rework-fc", "/tmp/rework-fc");
+            session.status = crate::session::SessionStatus::Idle;
+            Snapshot {
+                source_client: client,
+                #[cfg(windows)]
+                native_title: None,
+                #[cfg(windows)]
+                native_updated_at_ms: None,
+                message_ids: BTreeMap::new(),
+                tool_call_ids: BTreeMap::new(),
+                question_answers: BTreeMap::new(),
+                session,
+                target,
+                capabilities,
+                contract_attachments: true,
+                contract_steer: true,
+                contract_sha256: String::new(),
+                #[cfg(windows)]
+                local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
+                    steer_admitted: s,
+                    prioritize_admitted: p,
+                    rebind_admitted: r,
+                }),
+                messages: Vec::new(),
+                files: BTreeMap::new(),
+                complete: true,
+                partial_reason: None,
+                pending: Vec::new(),
+                pending_unavailable: None,
+                forms_unavailable: None,
+                permissions_unavailable: None,
+                messages_unavailable: None,
+                inbox_unavailable: None,
+                agents_unavailable: None,
+                inbox: Vec::new(),
+                runtime_state: "idle".to_owned(),
+                service_url: "http://127.0.0.1:4097".to_owned(),
+                permission_rules: Vec::new(),
+                permission_rules_known,
+                model: None,
+                binding_token: "tok-fc".to_owned(),
+            }
+        };
+
+        // 1. OC_CONTRACT_ID_UNSUPPORTED -> Compatibility::Unsupported
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: false,
+                evidence: "contract".to_owned(),
+                reason_code: Some(codes::OC_CONTRACT_ID_UNSUPPORTED.to_owned()),
+            },
+        );
+        let snap = make_snapshot(caps, true, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Unsupported);
+        assert!(!decisions["send"].allowed);
+        assert_eq!(
+            decisions["send"].reason_code.as_deref(),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+
+        // 2. allowed: false, reason_code: None -> Compatibility::Unknown
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: false,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = make_snapshot(caps, true, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert_eq!(decisions["send"].compatibility, Compatibility::Unknown);
+        assert!(!decisions["send"].allowed);
+        assert_eq!(decisions["send"].reason_code, None);
+
+        // 3. binding_required == true zeroes PromoteInbox
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::Send,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        caps.insert(
+            NativeOperationId::PromoteInbox,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = Arc::new(make_snapshot(caps, true, Some((true, true, true))));
+        let mut entry = Entry::new();
+        let view = HubInner::publish_entry(&mut entry, snap, true, true, false);
+        assert!(!view.operation_decisions["promote_inbox"].allowed);
+        assert_eq!(
+            view.operation_decisions["promote_inbox"]
+                .reason_code
+                .as_deref(),
+            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)
+        );
+
+        // 4. Windows steer / prioritize_outbox / rebind_outbox fail-closed checks
+        #[cfg(windows)]
+        {
+            // local_queue_admission == None -> Unknown + disallowed
+            let mut caps = Capabilities::new();
+            caps.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: true,
+                    evidence: "contract".to_owned(),
+                    reason_code: None,
+                },
+            );
+            let snap = make_snapshot(caps, true, None);
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert_eq!(
+                    decisions[key].compatibility,
+                    Compatibility::Unknown,
+                    "{key} 在 local_queue_admission 为 None 时应为 Unknown"
+                );
+                assert!(!decisions[key].allowed, "{key} 不得放行");
+            }
+
+            // send capability missing (treated as Unknown) -> Unknown + disallowed
+            let empty_caps = Capabilities::new();
+            let snap = make_snapshot(empty_caps, true, Some((true, true, true)));
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert_eq!(
+                    decisions[key].compatibility,
+                    Compatibility::Unknown,
+                    "{key} 在 send 缺失时应为 Unknown"
+                );
+                assert!(!decisions[key].allowed, "{key} 在 send 缺失时不得放行");
+            }
+
+            // send.allowed == false (ownership unverified) -> disallowed + propagates reason_code
+            let mut caps = Capabilities::new();
+            caps.insert(
+                NativeOperationId::Send,
+                OperationAvailability {
+                    allowed: false,
+                    evidence: "binding".to_owned(),
+                    reason_code: Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                },
+            );
+            let snap = make_snapshot(caps, true, Some((true, true, true)));
+            let decisions = build_operation_decisions(&snap.capabilities, &snap);
+            for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+                assert!(!decisions[key].allowed, "{key} 在 send 禁用时不得放行");
+                assert_eq!(
+                    decisions[key].reason_code.as_deref(),
+                    Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED),
+                    "{key} 应传播 send 的 reason_code"
+                );
+            }
+        }
+
+        // 5. permission_always disallowed when permission_rules_known == false
+        let mut caps = Capabilities::new();
+        caps.insert(
+            NativeOperationId::PermissionAlways,
+            OperationAvailability {
+                allowed: true,
+                evidence: "contract".to_owned(),
+                reason_code: None,
+            },
+        );
+        let snap = make_snapshot(caps, false, Some((true, true, true)));
+        let decisions = build_operation_decisions(&snap.capabilities, &snap);
+        assert!(!decisions["permission_always"].allowed);
+        assert_eq!(
+            decisions["permission_always"].compatibility,
+            Compatibility::Unknown
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn f7_mac_revocation_and_bridge_conflict_fail_closed() {
+        use super::super::types::OperationAvailability;
+        use crate::database::dao::opencode_actions::{
+            RevocationHit, RevocationScope, RevocationSnapshot,
+        };
+
+        let make_view = |caps: Capabilities| -> PublicNativeView {
+            let mut decision_map = BTreeMap::new();
+            for op in NativeOperationId::ALL {
+                let allowed = caps.get(&op).is_some_and(|c| c.allowed);
+                decision_map.insert(
+                    op.as_str().to_owned(),
+                    super::super::types::OperationDecision {
+                        compatibility: if allowed {
+                            super::super::types::Compatibility::Supported
+                        } else {
+                            super::super::types::Compatibility::Unsupported
+                        },
+                        allowed,
+                        reason_code: None,
+                    },
+                );
+            }
+            for key in ["attachments", "steer", "prioritize_outbox", "rebind_outbox"] {
+                decision_map.insert(
+                    key.to_owned(),
+                    super::super::types::OperationDecision {
+                        compatibility: super::super::types::Compatibility::Supported,
+                        allowed: true,
+                        reason_code: None,
+                    },
+                );
+            }
+            PublicNativeView {
+                message_ids: BTreeMap::new(),
+                session_id: "ses-f7".to_owned(),
+                model: None,
+                service_id: Some("svc-f7".to_owned()),
+                service_pid: Some(PID),
+                service_url: Some("http://127.0.0.1:4096".to_owned()),
+                directory: Some("/tmp/f7".to_owned()),
+                binding_required: false,
+                desktop_bound: true,
+                binding_token: "tok-f7".to_owned(),
+                revision: 1,
+                complete: true,
+                partial_reason: None,
+                capabilities: caps,
+                read_capabilities: super::super::types::NativeReadCapabilities {
+                    read_agents: true,
+                    read_action_list: true,
+                    read_outbox: true,
+                    verify_action: true,
+                    confirm_unknown: true,
+                    reselect: true,
+                    reconnect_command: true,
+                },
+                messages: Vec::new(),
+                pending: Vec::new(),
+                pending_unavailable: None,
+                forms_unavailable: None,
+                permissions_unavailable: None,
+                messages_unavailable: None,
+                inbox_unavailable: None,
+                agents_unavailable: None,
+                operation_decisions: decision_map,
+                inbox: Vec::new(),
+                runtime_state: "idle".to_owned(),
+                permission_rules: Vec::new(),
+                permission_rules_known: true,
+                files: BTreeMap::new(),
+                tool_call_ids: BTreeMap::new(),
+                capability_revision: None,
+                object_revision: None,
+                question_answers: BTreeMap::new(),
+            }
+        };
+
+        // 1. 操作级撤销仅关闭 send 及其依赖项，保留无关写项与只读项。
+        let mut caps = BTreeMap::new();
+        for op in NativeOperationId::ALL {
+            caps.insert(
+                op,
+                OperationAvailability {
+                    allowed: true,
+                    evidence: "contract".to_owned(),
+                    reason_code: None,
+                },
+            );
+        }
+        let mut view = make_view(caps.clone());
+        let mut ops = BTreeMap::new();
+        ops.insert(
+            "send".to_owned(),
+            RevocationHit {
+                scope: RevocationScope::Operation,
+                reason_code: codes::OC_CONTRACT_ID_UNSUPPORTED.to_owned(),
+                created_at_ms: 1,
+            },
+        );
+        NativeHub::block_mac_revoked_operations(
+            &mut view,
+            &RevocationSnapshot {
+                identity: None,
+                operations: ops,
+            },
+        );
+        assert!(view.capabilities[&NativeOperationId::ReadMessages].allowed);
+        for blocked in [
+            "send",
+            "attachments",
+            "steer",
+            "prioritize_outbox",
+            "rebind_outbox",
+        ] {
+            assert!(!view.operation_decisions[blocked].allowed, "{blocked}");
+            assert_eq!(
+                view.operation_decisions[blocked].reason_code.as_deref(),
+                Some(codes::OC_CONTRACT_ID_UNSUPPORTED),
+                "{blocked}"
+            );
+        }
+        assert!(view.operation_decisions["stop_session"].allowed);
+
+        // 2. Unix 桥身份明确冲突 + 持久撤销表在 apply_mac_admission_and_evidence 生效。
+        let fixture = fixture();
+        let sha_ok =
+            crate::services::opencode_native::attribution_evidence::H02_ANCHOR_SHA256.to_string();
+        let sha_tui = Arc::new(sha_ok.clone());
+        let sha_svc = Arc::new(sha_ok.clone());
+        let opened = Arc::new(std::sync::Mutex::new(Some((
+            "ses-f7".to_owned(),
+            TUI_PID,
+            TUI_STARTED_AT_MS,
+        ))));
+        let hub = pinned_window_hub(
+            &fixture,
+            4096,
+            opened,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicI64::new(TUI_STARTED_AT_MS)),
+            Arc::new(move |_| Some((*sha_tui).clone())),
+            Arc::new(move |_| Some((*sha_svc).clone())),
+        );
+        for explicit in [false, true] {
+            let runtime = RuntimeKey {
+                service_id: "svc-f7".to_owned(),
+                pid: PID,
+                started_at_ms: 12_000,
+            };
+            let descriptor = ServiceDescriptor {
+                endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
+                password: "pw".to_owned(),
+                version: "2.2.5".to_owned(),
+                runtime: runtime.clone(),
+                explicit,
+            };
+            let target = NativeTarget {
+                session_id: "ses-f7".to_owned(),
+                directory: PathBuf::from("/tmp/f7"),
+                runtime: runtime.clone(),
+            };
+            {
+                let mut state = hub.inner.state_lock();
+                state.source = Some(Arc::new(Source {
+                    descriptor: descriptor.clone(),
+                    client: Arc::new(NativeClient::new(descriptor).unwrap()),
+                    capabilities: caps.clone(),
+                    contract_attachments: true,
+                    contract_steer: true,
+                    contract_sha256: "contract-f7".to_owned(),
+                }));
+                let mut entry = Entry::new();
+                entry.snapshot = Some(Arc::new(Snapshot {
+                    source_client: Arc::new(
+                        NativeClient::new(ServiceDescriptor {
+                            endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
+                            password: "pw".to_owned(),
+                            version: "2.2.5".to_owned(),
+                            runtime: runtime.clone(),
+                            explicit,
+                        })
+                        .unwrap(),
+                    ),
+                    message_ids: BTreeMap::new(),
+                    tool_call_ids: BTreeMap::new(),
+                    question_answers: BTreeMap::new(),
+                    session: super::super::actions::session_card("ses-f7", "/tmp/f7"),
+                    target: target.clone(),
+                    capabilities: caps.clone(),
+                    contract_attachments: true,
+                    contract_steer: true,
+                    contract_sha256: "contract-f7".to_owned(),
+                    messages: Vec::new(),
+                    files: BTreeMap::new(),
+                    complete: true,
+                    partial_reason: None,
+                    pending: Vec::new(),
+                    pending_unavailable: None,
+                    forms_unavailable: None,
+                    permissions_unavailable: None,
+                    messages_unavailable: None,
+                    inbox_unavailable: None,
+                    agents_unavailable: None,
+                    inbox: Vec::new(),
+                    runtime_state: "idle".to_owned(),
+                    service_url: "http://127.0.0.1:4096".to_owned(),
+                    permission_rules: Vec::new(),
+                    permission_rules_known: true,
+                    model: None,
+                    binding_token: "tok-f7".to_owned(),
+                }));
+                state.sessions.insert("ses-f7".to_owned(), entry);
+            }
+
+            // (a) 桥缺席不封禁，托管/显式均判定 H02 适用且未执行实时 ACK。
+            let mut v_absent = make_view(caps.clone());
+            let ev_absent = hub.apply_mac_admission_and_evidence(&mut v_absent, None, None);
+            assert!(ev_absent.h02_applicable);
+            assert_eq!(ev_absent.verification_state, "unexecuted");
+            assert_eq!(ev_absent.bridge_state, "absent");
+            assert!(v_absent.operation_decisions["send"].allowed);
+
+            // (b) 桥身份明确冲突 -> 停写并透出 OC_BINDING_STALE。
+            let conflict_bridge = BridgeStatus {
+                attested: true,
+                runtime: Some(RuntimeKey {
+                    service_id: "svc-other".to_owned(),
+                    pid: PID + 1,
+                    started_at_ms: 99_000,
+                }),
+                incarnation: None,
+                location: None,
+                peer_pid: None,
+                live_peer_count: 1,
+                last_error: None,
+            };
+            let mut v_conflict = make_view(caps.clone());
+            let ev_conflict =
+                hub.apply_mac_admission_and_evidence(&mut v_conflict, None, Some(&conflict_bridge));
+            assert_eq!(ev_conflict.bridge_state, "conflict");
+            assert_eq!(
+                ev_conflict.reason_code.as_deref(),
+                Some(codes::OC_BINDING_STALE)
+            );
+            assert!(!v_conflict.operation_decisions["send"].allowed);
+            assert!(v_conflict.capabilities[&NativeOperationId::ReadMessages].allowed);
+
+            // (c) 写入身份级撤销后，后续预检必须关闭全部远端写项（保留只读项）。
+            let launch_form = if explicit {
+                crate::services::opencode_native::attribution_evidence::LAUNCH_EXPLICIT
+            } else {
+                crate::services::opencode_native::attribution_evidence::LAUNCH_MANAGED
+            };
+            hub.action_store()
+                .record_revocation(
+                    RevocationScope::Identity,
+                    crate::services::opencode_native::attribution_evidence::platform_word(),
+                    launch_form,
+                    &sha_ok,
+                    &sha_ok,
+                    "",
+                    "",
+                    codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                )
+                .unwrap();
+            let mut v_revoked = make_view(caps.clone());
+            let ev_revoked = hub.apply_mac_admission_and_evidence(&mut v_revoked, None, None);
+            assert_eq!(
+                ev_revoked.reason_code.as_deref(),
+                Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)
+            );
+            assert!(!v_revoked.operation_decisions["send"].allowed);
+            assert!(!v_revoked.operation_decisions["stop_session"].allowed);
+            assert!(v_revoked.capabilities[&NativeOperationId::ReadMessages].allowed);
+        }
     }
 }

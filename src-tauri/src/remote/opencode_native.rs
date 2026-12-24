@@ -111,6 +111,11 @@ pub struct NativeRouteView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) windows_admission_evidence:
         Option<crate::services::opencode_native::windows_admission::WindowsAdmissionEvidence>,
+    /// macOS 只读取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。
+    #[cfg(not(windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) macos_admission_evidence:
+        Option<crate::services::opencode_native::types::MacosAdmissionEvidence>,
 }
 
 /// 五路由的公共前置：设备身份（403 防御）→ 会话解析（**只**经 `session_source` 缝）
@@ -187,6 +192,202 @@ fn expected_binding_header(headers: &HeaderMap) -> Result<Option<&str>, Response
         .get("x-opencode-expected-binding")
         .map(|value| value.to_str().map_err(|_| bad_request()))
         .transpose()
+}
+
+/// T4（A04）：从请求头一次性解析单个可选修订号。
+/// 重复出现（multi-header）、非 UTF-8 或空串一律 400 拒绝。
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_single_revision_header(
+    headers: &HeaderMap,
+    name: &'static str,
+) -> Result<Option<String>, Response> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(bad_request());
+    }
+    let raw = first.to_str().map_err(|_| bad_request())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(bad_request());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// T4（A04）：入口处一次性解析全部逐操作修订号请求头。
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_observed_revisions(
+    headers: &HeaderMap,
+) -> Result<crate::services::opencode_native::types::ObservedRevisions, Response> {
+    use crate::services::opencode_native::types::{
+        ObservedRevisions, HEADER_CAPABILITY_REVISION, HEADER_OBJECT_REVISION,
+        HEADER_OUTBOX_ROW_REVISION,
+    };
+    Ok(ObservedRevisions {
+        capability_revision: parse_single_revision_header(headers, HEADER_CAPABILITY_REVISION)?,
+        object_revision: parse_single_revision_header(headers, HEADER_OBJECT_REVISION)?,
+        outbox_row_revision: parse_single_revision_header(headers, HEADER_OUTBOX_ROW_REVISION)?,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn lookup_outbox_row_revision(
+    st: &RemoteState,
+    device_id: &str,
+    command: &NativeCommand,
+    target_action_id: &str,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let snapshot = st
+            .opencode_native
+            .windows_outbox_view(device_id, &command.session_id, &command.binding_token)
+            .ok()?;
+        snapshot
+            .items
+            .into_iter()
+            .find(|item| item.action_id == target_action_id)
+            .and_then(|item| item.row_revision)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_id;
+        let target = st
+            .opencode_native
+            .cached_target_for_binding(&command.session_id, &command.binding_token)?;
+        let snapshot = st
+            .opencode_native
+            .outbox_view_for_target(&command.session_id, &target.directory.to_string_lossy())
+            .ok()?;
+        snapshot
+            .items
+            .into_iter()
+            .find(|item| item.action_id == target_action_id)
+            .and_then(|item| item.row_revision)
+    }
+}
+
+/// T4（A04）：在动作入口核对观测修订号（缺失或失配一律 fail-closed，绝不静默补齐）。
+#[allow(clippy::result_large_err)]
+fn enforce_action_revisions(
+    st: &RemoteState,
+    device_id: &str,
+    command: &NativeCommand,
+    observed: &crate::services::opencode_native::types::ObservedRevisions,
+) -> Result<(), Response> {
+    use crate::services::opencode_native::types::{same_revision, NativeOperation as Op};
+    let stale = |msg: &str| {
+        Err(native_error_response(&NativeError::new(
+            codes::OC_BINDING_STALE,
+            msg,
+        )))
+    };
+    match &command.operation {
+        // 纯本地暂停：依赖属主 + 作用域 + payload.expected_revision（离线可用）。
+        Op::SetOutboxPaused(payload) if payload.paused => return Ok(()),
+        // 纯本地撤回：依赖属主 + 作用域 + outbox rowRevision（离线可用，不触网/不跑 H02）。
+        Op::RetractOutbox(payload) => {
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(snapshot) = st.opencode_native.observed_revisions_for(
+        device_id,
+        &command.session_id,
+        &command.binding_token,
+    ) else {
+        return stale("the observed capability revision is missing or stale");
+    };
+    if !same_revision(
+        observed.capability_revision.as_deref(),
+        Some(snapshot.capability_revision.as_str()),
+    ) {
+        return stale("the capability revision changed");
+    }
+    match &command.operation {
+        Op::StopSession(_) => {
+            if !same_revision(
+                observed.object_revision.as_deref(),
+                snapshot.turn_object_revision.as_deref(),
+            ) {
+                return stale("the busy turn revision changed");
+            }
+        }
+        Op::Retract(payload) | Op::PromoteInbox(payload) => {
+            let current = snapshot
+                .inbox_revisions
+                .get(&payload.item_id)
+                .map(String::as_str);
+            if !same_revision(observed.object_revision.as_deref(), current) {
+                return stale("the native inbox item revision changed");
+            }
+        }
+        Op::RebindOutbox(payload) => {
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+        }
+        Op::PrioritizeOutbox(payload) => {
+            use crate::services::opencode_native::types::OutboxPrioritizeState;
+            let current =
+                lookup_outbox_row_revision(st, device_id, command, &payload.target_action_id);
+            if !same_revision(observed.outbox_row_revision.as_deref(), current.as_deref()) {
+                return stale("the outbox row revision changed");
+            }
+            match payload.expected_state {
+                Some(OutboxPrioritizeState::Idle) => {
+                    if snapshot.turn_object_revision.is_some() {
+                        return Err(native_error_response(&NativeError::new(
+                            crate::services::opencode_native::actions::action_codes::CONFLICT,
+                            "the session is no longer idle",
+                        )));
+                    }
+                    if observed.object_revision.is_some() {
+                        return stale("idle send must not carry a busy turn revision");
+                    }
+                }
+                Some(OutboxPrioritizeState::Busy) | None => {
+                    if !same_revision(
+                        observed.object_revision.as_deref(),
+                        snapshot.turn_object_revision.as_deref(),
+                    ) {
+                        return stale("the busy turn revision changed");
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// R8（P1-5）：平台无关 helper——验证跨异步等待（如 macOS `bridge_status().await`）
+/// 前后的绑定令牌、服务 ID、PID 与路由版本是否仍然一致。
+#[allow(dead_code, clippy::too_many_arguments)]
+fn macos_view_consistent_after_await(
+    observed_binding_token: &str,
+    observed_service_id: Option<&str>,
+    observed_service_pid: Option<u32>,
+    observed_route_version: Option<i64>,
+    current_binding_token: &str,
+    current_service_id: Option<&str>,
+    current_service_pid: Option<u32>,
+    current_route_version: Option<i64>,
+) -> bool {
+    !observed_binding_token.is_empty()
+        && observed_binding_token == current_binding_token
+        && observed_service_id == current_service_id
+        && observed_service_pid == current_service_pid
+        && observed_route_version == current_route_version
 }
 
 #[allow(
@@ -506,6 +707,10 @@ pub fn routes() -> axum::Router<Arc<RemoteState>> {
         .route(
             "/opencode/actions/{action_id}/confirm-unknown",
             post(native_action_confirm_unknown),
+        )
+        .route(
+            "/opencode/actions/{action_id}/abandon-unconfirmed",
+            post(native_action_abandon_unconfirmed),
         )
         // 表单结果回读（R5b）：按原 session + formId 只读回读官方状态/答案。
         .route("/opencode/forms/{form_id}", get(native_form_result))
@@ -3649,6 +3854,56 @@ pub async fn native_view_with(
         .await
     {
         Ok((view, claim)) => {
+            #[cfg(not(windows))]
+            let mut view = view;
+            #[cfg(not(windows))]
+            let macos_admission_evidence = {
+                let bridge = st.opencode_native.bridge_status().await;
+                // R8（P1-5）：`bridge_status().await` 之后必须重验原视图的绑定令牌、
+                // 服务代际、路由版本与预期目标，避免异步等待期间发生换代/切窗却继续按
+                // 旧视图计算能力与修订号并写入 `observed_revisions`。
+                let current_route = st
+                    .store
+                    .with(|conn| {
+                        crate::database::dao::opencode_actions::route_conn(conn, &ctx.session.id)
+                    })
+                    .ok()
+                    .flatten();
+                let current_target_ok = st
+                    .opencode_native
+                    .current_mac_view_binding(&ctx.session.id)
+                    .is_some_and(|(cur_token, cur_svc, cur_pid)| {
+                        macos_view_consistent_after_await(
+                            &view.binding_token,
+                            view.service_id.as_deref(),
+                            view.service_pid,
+                            claim.route_version,
+                            &cur_token,
+                            cur_svc.as_deref(),
+                            cur_pid,
+                            current_route.as_ref().map(|r| r.route_version),
+                        )
+                    });
+                if !current_target_ok {
+                    return native_error_response(&NativeError::new(
+                        codes::OC_BINDING_STALE,
+                        "macOS native view changed while awaiting bridge status; refresh required",
+                    ));
+                }
+                let evidence = st.opencode_native.apply_mac_admission_and_evidence(
+                    &mut view,
+                    claim.declined_reason,
+                    bridge.as_ref(),
+                );
+                view.capability_revision = st.opencode_native.compute_mac_capability_revision(
+                    &ctx.device_id,
+                    &view,
+                    claim.route_version,
+                );
+                st.opencode_native
+                    .record_observed_revisions(&ctx.device_id, &view);
+                evidence
+            };
             let body = NativeRouteView {
                 view,
                 route: if claim.owned {
@@ -3660,6 +3915,8 @@ pub async fn native_view_with(
                 route_version: claim.route_version,
                 #[cfg(windows)]
                 windows_admission_evidence: None,
+                #[cfg(not(windows))]
+                macos_admission_evidence: Some(macos_admission_evidence),
             };
             json_no_store(
                 StatusCode::OK,
@@ -4087,26 +4344,28 @@ pub async fn native_action_execute(
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
+    let observed_revisions = match parse_observed_revisions(&headers) {
+        Ok(rev) => rev,
+        Err(resp) => return resp,
+    };
     let remote_enabled = crate::services::opencode_native::policy::remote_enabled(&st.store);
-    // 两个平台关闭后都保留原属主动作回读；不把已有动作误报为未发送。
-    if cfg!(windows) || !remote_enabled {
-        match st
-            .opencode_native
-            .existing_command_outcome(&device_id, &command)
-        {
-            Ok(Some(view)) => {
-                // B-0：附件墓碑的同 ID 重试仍按确定拒绝回执（不退成 200 ActionView）。
-                if let Some(response) = attachment_refused_tombstone_response(&view) {
-                    return response;
-                }
-                return action_response(view);
+    // 两个平台均先回读原属主已有动作，再校验新写修订号；避免已提交重试被陈旧修订号挡回。
+    match st
+        .opencode_native
+        .existing_command_outcome(&device_id, &command)
+    {
+        Ok(Some(view)) => {
+            // B-0：附件墓碑的同 ID 重试仍按确定拒绝回执（不退成 200 ActionView）。
+            if let Some(response) = attachment_refused_tombstone_response(&view) {
+                return response;
             }
-            Ok(None) => {}
-            Err(error)
-                if error.code
-                    == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {}
-            Err(error) => return native_error_response(&error),
+            return action_response(view);
         }
+        Ok(None) => {}
+        Err(error)
+            if error.code == crate::services::opencode_native::actions::action_codes::NOT_FOUND => {
+        }
+        Err(error) => return native_error_response(&error),
     }
     use crate::services::opencode_native::types::NativeOperation;
     let local_only = match &command.operation {
@@ -4116,6 +4375,11 @@ pub async fn native_action_execute(
     };
     if !remote_enabled && !local_only {
         return native_error_response(&crate::services::opencode_native::policy::remote_disabled());
+    }
+    // T4（A04）：在任何路由/动作/队列持久变化或上游探针前核对观测修订号。
+    if let Err(response) = enforce_action_revisions(&st, &device_id, &command, &observed_revisions)
+    {
+        return response;
     }
     // 非属主重交：与「无法认领的 ID」返回同一受控 400，不提供存在性预言机。
     #[cfg(windows)]
@@ -4162,7 +4426,14 @@ pub async fn native_action_execute(
             {
                 Some("attachment send has no recoverable Windows binding")
             }
-            Op::PrioritizeOutbox(source) | Op::RebindOutbox(source)
+            Op::PrioritizeOutbox(source)
+                if st
+                    .opencode_native
+                    .windows_existing_action_binding_missing(&source.target_action_id) =>
+            {
+                Some("the original queued action has no recoverable Windows binding")
+            }
+            Op::RebindOutbox(source)
                 if st
                     .opencode_native
                     .windows_existing_action_binding_missing(&source.target_action_id) =>
@@ -4203,7 +4474,11 @@ pub async fn native_action_execute(
         let action_id = command.action_id.clone();
         return match st
             .opencode_native
-            .execute_windows_native_action(&actor, command)
+            .execute_windows_native_action_with_revisions(
+                &actor,
+                command,
+                Some(&observed_revisions),
+            )
             .await
         {
             Ok(view) => json_no_store(
@@ -4308,7 +4583,13 @@ pub async fn native_action_execute(
         let action_id = command.action_id.clone();
         match st
             .opencode_native
-            .execute_pinned(&actor, &ctx.session, command, ctx.expected_target.as_ref())
+            .execute_pinned_with_revisions(
+                &actor,
+                &ctx.session,
+                command,
+                ctx.expected_target.as_ref(),
+                Some(&observed_revisions),
+            )
             .await
         {
             Ok(view) => json_no_store(
@@ -4718,6 +4999,39 @@ pub async fn native_action_confirm_unknown(
     }
 }
 
+/// POST /m/api/v1/opencode/actions/{action_id}/abandon-unconfirmed：
+/// 用户在本设备显式放弃等待未确认动作（仅写入 `reason_code = user_abandoned`，
+/// 不改变 `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。
+pub async fn native_action_abandon_unconfirmed(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    Path(action_id): Path<String>,
+) -> Response {
+    let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
+        return forbidden_defense();
+    };
+    let action_id = action_id.trim().to_string();
+    if action_id.is_empty() {
+        return bad_request();
+    };
+    if !native_readonly_supported() {
+        return json_error(
+            StatusCode::CONFLICT,
+            OC_PLATFORM_UNVERIFIED,
+            OC_PLATFORM_UNVERIFIED,
+            OC_PLATFORM_UNVERIFIED_REASON,
+        );
+    }
+    match st
+        .opencode_native
+        .abandon_unconfirmed(&device_id, &action_id)
+        .await
+    {
+        Ok(view) => action_response(view),
+        Err(err) => native_error_response(&err),
+    }
+}
+
 fn action_response(view: ActionView) -> Response {
     json_no_store(
         StatusCode::OK,
@@ -4980,5 +5294,69 @@ mod revision_stream_tests {
 
         drop(h.body);
         assert!(!h.registry.has(DEVICE), "流结束后连接守卫必须反注册");
+    }
+
+    #[test]
+    fn r8_macos_view_consistent_after_await_detects_any_drift() {
+        assert!(macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-2",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-2"),
+            Some(100),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(101),
+            Some(1),
+        ));
+        assert!(!macos_view_consistent_after_await(
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(1),
+            "tok-1",
+            Some("svc-1"),
+            Some(100),
+            Some(2),
+        ));
     }
 }

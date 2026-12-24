@@ -73,6 +73,10 @@ function installServer(routes: Routes, posts: string[]) {
               send: { allowed: true, evidence: "prompt", reasonCode: null },
               stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
             },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+            },
             messages: [],
             pending: [],
             inbox: [],
@@ -369,6 +373,10 @@ describe("停止回执槽随核对同步（H09 parked O2/O3）", () => {
             capabilities: {
               send: { allowed: true, evidence: "prompt", reasonCode: null },
               stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
             },
             messages: [],
             pending: [],

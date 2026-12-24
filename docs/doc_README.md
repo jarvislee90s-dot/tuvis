@@ -19,6 +19,7 @@
 - [Claude/macOS 远程交互设计](engineering/specs/2026-12-12-claude-macos-remote-interaction.md)：写前环境守卫、整卷答题串行状态机、三态回执、macOS 屏读底座、Hook 通道与 helper 分发。
 - [DSH Desktop 远程连接统一 Spec](engineering/specs/2026-10-29-dsh-desktop-remote-design.md)：八类功能、支撑证据、逐操作版本兼容与验收条件。
 - [OpenCode 原生操控](engineering/specs/opencode-native-control.md)：macOS 基线与 Windows 逐操作对齐、同窗绑定、实际通道和验收边界。
+- [OpenCode Windows 逐操作准入与会话按钮设计](engineering/specs/2026-12-19-opencode-windows-per-op-admission-design.md) 是本分支已开会话的主设计，涵盖升级兼容、逐项降级、队列操作和输入区一致性。
 - [四个 CLI 的程序定位与会话窗口](engineering/specs/cli-program-location-and-session-window.md)：桌面检测与路径设置、共享新建及首句、原会话恢复。
 - OpenCode 历史设计基线：[原生功能总表](engineering/specs/2026-11-01-OpenCode原生功能总表.md) / [远程写入原生化收口与复查标准](engineering/specs/2026-11-23-OpenCode远程写入原生化收口与复查标准.md)。现行能力以原生操控说明为准。
 - [CLI 整组答题与双端一致性顶层设计](engineering/specs/2026-10-29-CLI整组答题与双端一致性顶层设计.md)：跨 CLI 的答题卡语义与双端一致性公共规格（公共规格，非 OpenCode 专用）。

@@ -57,9 +57,17 @@ fn target_view_reads_only_the_selected_directory() {
     use crate::services::opencode_native::NativeHub;
     use crate::session::{AgentType, ProcessForm, Session, SessionStatus};
     use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("a").to_string_lossy().into_owned();
+    let dir_b = dir.path().join("b").to_string_lossy().into_owned();
     let conn = fixture();
-    add(&conn, "a", "/a");
-    add(&conn, "b", "/b");
+    conn.execute(
+        "INSERT INTO opencode_outbox_targets VALUES ('s',?1,10,0),('s',?2,20,0)",
+        params![dir_a, dir_b],
+    )
+    .unwrap();
+    add(&conn, "a", &dir_a);
+    add(&conn, "b", &dir_b);
     let hub = NativeHub::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))));
     let card = Session {
         turn_termination: crate::session::TurnTermination::Unknown,
@@ -69,7 +77,7 @@ fn target_view_reads_only_the_selected_directory() {
         id: "s".into(),
         agent_type: AgentType::OpenCode,
         project_name: String::new(),
-        project_path: "/a".into(),
+        project_path: dir_a,
         title: None,
         git_branch: None,
         github_url: None,

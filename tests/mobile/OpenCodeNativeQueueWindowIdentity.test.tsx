@@ -18,7 +18,7 @@ it("同会话窗口各自读取队列并隔离控制锚，所有控制动作携�
   const reads: string[] = [];
   const posts: Array<{ actionId: string; windowIdentity: string | null }> = [];
   const releases: Array<(response: Response) => void> = [];
-  const paused: Record<string, boolean> = { a: false, b: false };
+  const paused: Record<string, boolean> = { a: true, b: true };
   vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.stubGlobal(
     "fetch",
@@ -57,11 +57,27 @@ it("同会话窗口各自读取队列并隔离控制锚，所有控制动作携�
       );
     })
   );
+  const decisions = {
+    pause_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    resume_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    retract_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+    rebind_outbox: { compatibility: "supported" as const, allowed: true, reasonCode: null },
+  };
   const a = render(
-    <OpenCodeNativeQueue sessionId={sid} bindingToken="binding" windowIdentity="a" />
+    <OpenCodeNativeQueue
+      sessionId={sid}
+      bindingToken="binding"
+      windowIdentity="a"
+      operationDecisions={decisions}
+    />
   );
   const b = render(
-    <OpenCodeNativeQueue sessionId={sid} bindingToken="binding" windowIdentity="b" />
+    <OpenCodeNativeQueue
+      sessionId={sid}
+      bindingToken="binding"
+      windowIdentity="b"
+      operationDecisions={decisions}
+    />
   );
   await within(a.container).findByTestId("outbox-local-item-a");
   await within(b.container).findByTestId("outbox-local-item-b");
@@ -78,13 +94,13 @@ it("同会话窗口各自读取队列并隔离控制锚，所有控制动作携�
   expect(sessionStorage.getItem(key("b"))).toBe(posts[1].actionId);
   expect(posts[0]).toMatchObject({
     windowIdentity: "a",
-    operation: { kind: "set_outbox_paused", paused: true },
+    operation: { kind: "set_outbox_paused", paused: false },
   });
   expect(posts[1]).toMatchObject({
     windowIdentity: "b",
     operation: { kind: "retract_outbox", targetActionId: "item-b" },
   });
-  paused.a = true;
+  paused.a = false;
   await act(async () =>
     releases[0](Response.json({ actionId: posts[0].actionId, state: "settled" }))
   );
@@ -96,23 +112,17 @@ it("同会话窗口各自读取队列并隔离控制锚，所有控制动作携�
   await waitFor(() => expect(sessionStorage.getItem(key("b"))).toBeNull());
   expect(within(a.container).queryByTestId("outbox-prioritize-item-a")).toBeNull();
   expect(within(a.container).getByTestId("outbox-retract-item-a")).toBeEnabled();
-  for (const [testId, kind] of [
-    ["outbox-pause", "set_outbox_paused"],
-    ["outbox-rebind-item-a", "rebind_outbox"],
-  ]) {
-    const button = within(a.container).getByTestId(testId);
-    await waitFor(() => expect(button).toBeEnabled());
-    fireEvent.click(button);
-    const index = posts.length - 1;
-    await waitFor(() => expect(posts[index].operation.kind).toBe(kind));
-    expect(posts[index].windowIdentity).toBe("a");
-    if (kind === "set_outbox_paused") {
-      expect(posts[index].operation.paused).toBe(false);
-      paused.a = false;
-    } else expect(posts[index].operation.targetActionId).toBe("item-a");
-    await act(async () =>
-      releases[index](Response.json({ actionId: posts[index].actionId, state: "settled" }))
-    );
-    await waitFor(() => expect(sessionStorage.getItem(key("a"))).toBeNull());
-  }
+  // D24：恢复派发（paused: false）后不再渲染「暂停派发」按钮，继续验证重绑控制锚隔离。
+  await waitFor(() => expect(within(a.container).queryByTestId("outbox-pause")).toBeNull());
+  const rebindButton = within(a.container).getByTestId("outbox-rebind-item-a");
+  await waitFor(() => expect(rebindButton).toBeEnabled());
+  fireEvent.click(rebindButton);
+  const index = posts.length - 1;
+  await waitFor(() => expect(posts[index].operation.kind).toBe("rebind_outbox"));
+  expect(posts[index].windowIdentity).toBe("a");
+  expect(posts[index].operation.targetActionId).toBe("item-a");
+  await act(async () =>
+    releases[index](Response.json({ actionId: posts[index].actionId, state: "settled" }))
+  );
+  await waitFor(() => expect(sessionStorage.getItem(key("a"))).toBeNull());
 });

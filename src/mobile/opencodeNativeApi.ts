@@ -18,6 +18,9 @@
 // `verifyOpenCodeAction` 是**只读核对**，本模块不提供任何「已发出但结果不明 ⇒ 重发」的入口。
 import { ApiError } from "./api";
 import type { SessionMessage } from "./api";
+import { revisionHeaders, type OperationDecision } from "./opencodeOperationState";
+
+export type { OperationDecision };
 
 /** 原生通道单文件预算（5 MiB）：与后端 `MAX_ATTACHMENT_FILE_BYTES` 同值。
  *  Mac OpenCode 2.0.22 接受 5 MiB，8–20 MiB 会被上游 `Prompt.Base64` 拒绝（500）；
@@ -108,6 +111,8 @@ export interface InboxView {
   /** 后端给出的可区分状态词：`waiting` = 等当前回合结束；`steering` = 正在打断并交付。
    *  两者都表示**已交给 OpenCode**，不是「还在本地待发」。 */
   state?: "waiting" | "steering";
+  /** 原生 inbox 项的不透明对象修订号（绑定条目 ID、原文、投递态与当前观察回合）。 */
+  objectRevision?: string | null;
 }
 
 /** 单条原生消息里的一个附件（R5c；与 Rust `NativeFileView` 逐字段镜像）。
@@ -158,6 +163,15 @@ export interface WindowsAdmissionEvidence {
   ownership?: string;
   /** 只是本代队列消费者状态，不能授权。 */
   generationReady?: boolean;
+}
+
+/** `/view` 的 macOS 归属取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。 */
+export interface MacosAdmissionEvidence {
+  observerState: string;
+  h02Applicable: boolean;
+  verificationState: string;
+  bridgeState: string;
+  reasonCode?: string | null;
 }
 
 /** `GET /opencode/view` 的权威只读投影（`NativeRouteView` = 本视图 flatten + 路由字段）。
@@ -214,6 +228,15 @@ export interface PublicNativeView {
   pendingUnavailable?: string | null;
   formsUnavailable?: string | null;
   permissionsUnavailable?: string | null;
+  messagesUnavailable?: string | null;
+  inboxUnavailable?: string | null;
+  agentsUnavailable?: string | null;
+  /** 逐操作统一视图决策（缺席 = 未确认/未知，不得从旧字段推断 supported）。 */
+  operationDecisions?: Record<string, OperationDecision>;
+  /** 动作账本与视图修订号（T4 A04）。 */
+  capabilityRevision?: string | null;
+  /** 当前运行回合（busy turn）的不透明对象修订号。 */
+  objectRevision?: string | null;
   inbox: InboxView[];
   runtimeState: string;
   /** Session.Info.permissions 原始规则；不是合并后的最终有效权限。 */
@@ -231,6 +254,8 @@ export interface PublicNativeView {
   /** Windows 只读取证摘要（脱敏；非 Windows 或取证失败时缺省）。
    *  只读展示，**不是**写授权；见 {@link WindowsAdmissionEvidence}。 */
   windowsAdmissionEvidence?: WindowsAdmissionEvidence | null;
+  /** macOS 只读取证摘要（脱敏；非 macOS 或取证失败时缺省）。 */
+  macosAdmissionEvidence?: MacosAdmissionEvidence | null;
 }
 
 /** 原生权限规则（只读展示；不推断继承/合并）。 */
@@ -266,9 +291,11 @@ export type NativeOperation =
   | { kind: "retract"; itemId: string }
   | { kind: "set_outbox_paused"; paused: boolean; expectedRevision: number }
   | { kind: "retract_outbox" | "rebind_outbox"; targetActionId: string }
-  /** 插队（本地待发 → 原生）：把队列里**既有那一行**以 OpenCode 原生 steer 投出去
-   *  （自带打断当前回合）。载荷只有目标 actionId——**不携带正文副本**。 */
-  | { kind: "prioritize_outbox"; targetActionId: string }
+  /** 插队或空闲立即发送（本地待发 → 原生）：把队列里**既有那一行**交给 OpenCode。
+   *  - `expectedState: "idle"`：空闲立即发送，走普通 queue 投递，不打断、不 steer；
+   *  - `expectedState: "busy"`（缺省兼容）：运行中插队，原生 steer 自带打断当前回合。
+   *  载荷只有目标 actionId 与预期状态——**不携带正文副本**。 */
+  | { kind: "prioritize_outbox"; targetActionId: string; expectedState?: "idle" | "busy" }
   /** 插队（原生 inbox 内）：把**已在 OpenCode 队列**的 queue 项 PATCH 成 steer，
    *  由上游在当前回合交付并打断。载荷只有 inbox 项 id——同样不带正文。 */
   | { kind: "promote_inbox"; itemId: string }
@@ -419,6 +446,17 @@ export function nativeErrorCode(e: ApiError): string | null {
   return typeof raw === "string" && raw.length > 0 ? raw : null;
 }
 
+/** 是否为「修订号陈旧（revision stale）」导致的 `OC_BINDING_STALE`。
+ *  与真正的绑定死亡区分：仅当错误码为 `OC_BINDING_STALE` 且响应体 `reason` 或
+ *  `message` 明确包含 `revision`（忽略大小写）时返回 true。 */
+export function isRevisionStaleError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (nativeErrorCode(err) !== "OC_BINDING_STALE") return false;
+  const reason = typeof err.data?.reason === "string" ? err.data.reason : "";
+  const message = typeof err.data?.message === "string" ? err.data.message : "";
+  return /revision/i.test(reason) || /revision/i.test(message);
+}
+
 /** H5：**服务端统一端到端预算**（毫秒）的手机侧镜像常量——与后端
  *  `src-tauri/src/services/opencode_native/budget.rs::ACTION_E2E_BUDGET_MS` 同值
  *  （45s；两侧修改必须同步）。统一预算覆盖服务端动作链接收 → 正式回执全链；
@@ -555,7 +593,10 @@ export async function submitOpenCodeAction(
     ? OPENCODE_STOP_SERVER_BUDGET_MS + 5_000
     : OPENCODE_ACTION_POST_TIMEOUT_MS,
   signal?: AbortSignal,
-  windowIdentity?: string
+  windowIdentity?: string,
+  capabilityRevision?: string,
+  objectRevision?: string,
+  rowRevision?: string
 ): Promise<ActionView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const controller = new AbortController();
@@ -568,7 +609,10 @@ export async function submitOpenCodeAction(
   try {
     const r = await fetch(actionUrl, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...revisionHeaders(capabilityRevision, objectRevision, rowRevision),
+      },
       body: JSON.stringify(command),
       signal: controller.signal,
     });
@@ -1129,6 +1173,42 @@ export async function verifyOpenCodeAction(
   return (await r.json()) as ActionView;
 }
 
+/** 显式放弃本设备对某个 `unconfirmed` 动作的等待（仅解除本设备后续发送屏障，
+ *  不改变 `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。 */
+export async function abandonUnconfirmedOpenCodeAction(
+  actionId: string,
+  timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS
+): Promise<ActionView> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let r: Response;
+  try {
+    r = await fetch(
+      `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/abandon-unconfirmed`,
+      {
+        method: "POST",
+        signal: controller.signal,
+      }
+    );
+  } catch (e) {
+    if (isAbortError(e)) throw postTimeoutError("opencode-action-abandon-unconfirmed");
+    throw new ApiError(
+      null,
+      `MOBILE_NETWORK_FAIL:opencode-action-abandon-unconfirmed: opencode-action-abandon-unconfirmed 网络异常: ${String(e)}`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!r.ok) {
+    throw new ApiError(
+      r.status,
+      `opencode-action-abandon-unconfirmed ${r.status}`,
+      await readErrorBody(r)
+    );
+  }
+  return (await r.json()) as ActionView;
+}
+
 /** 核对请求的统一超时（G8）：15s 内没有结论就中止并让按钮恢复可点。 */
 export const OPENCODE_VERIFY_TIMEOUT_MS = 15_000;
 
@@ -1590,6 +1670,8 @@ export interface OutboxItem {
   text?: string;
   attachmentCount: number;
   reasonCode?: string | null;
+  /** 本地 outbox 行的不透明修订号（冻结用于行操作 CAS 校验）。 */
+  rowRevision?: string | null;
 }
 export interface OutboxSnapshot {
   sessionId: string;

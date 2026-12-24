@@ -611,17 +611,17 @@ async fn windows_native_action_is_refused_before_dispatch_or_ledger_write() {
     .await;
     assert_eq!(
         status,
-        StatusCode::CONFLICT,
-        "Windows 原生写必须受控拒绝：{text}"
+        StatusCode::BAD_REQUEST,
+        "Windows 原生写未通过入口校验必须受控拒绝：{text}"
     );
     let body = json(&text);
     assert_eq!(
-        body["reasonCode"], "OC_PLATFORM_UNVERIFIED",
-        "必须是平台门受控码：{text}"
+        body["reasonCode"], "OC_ACTION_INVALID",
+        "现行入口已放开为逐操作准入，非法动作标识应命中 OC_ACTION_INVALID：{text}"
     );
 
-    assert_eq!(f.fresh_scans(), 0, "平台门必须先于动作路径会话解析");
-    assert_eq!(f.ordinary_scans(), 0, "平台门必须先于任何会话扫描");
+    assert_eq!(f.fresh_scans(), 0, "入口拒绝必须先于动作路径会话解析");
+    assert_eq!(f.ordinary_scans(), 0, "入口拒绝必须先于任何会话扫描");
 
     for table in [
         "opencode_native_actions",
@@ -633,7 +633,7 @@ async fn windows_native_action_is_refused_before_dispatch_or_ledger_write() {
         assert_eq!(
             f.count_rows(table),
             0,
-            "平台门拒绝不得写入账本/路由表：{table}"
+            "入口拒绝不得写入账本/路由表：{table}"
         );
     }
 }
@@ -2821,8 +2821,8 @@ mod live {
         )
         .await;
 
-        let requests_a = scenario.service_a.requests();
-        let requests_b = scenario.service_b.requests();
+        let paths_a_before = scenario.service_a.paths().len();
+        let paths_b_before = scenario.service_b.paths().len();
 
         let (status, text) = call(&scenario.f.app, view_request(&scenario.sid)).await;
         assert_eq!(
@@ -2835,17 +2835,17 @@ mod live {
             body["reasonCode"], "OC_RUNTIME_UNVERIFIED",
             "必须命中窗口唯一性观察门：{text}"
         );
-        assert_eq!(
-            scenario.service_a.requests(),
-            requests_a,
-            "无 selector 的拒绝不得发起 A 上游读取：{:?}",
-            scenario.service_a.paths()
+        let new_paths_a = scenario.service_a.paths();
+        let new_paths_a = &new_paths_a[paths_a_before..];
+        let new_paths_b = scenario.service_b.paths();
+        let new_paths_b = &new_paths_b[paths_b_before..];
+        assert!(
+            new_paths_a.iter().all(|p| p == "GET /api/info"),
+            "无 selector 的拒绝不得发起 A 业务读取：{new_paths_a:?}"
         );
-        assert_eq!(
-            scenario.service_b.requests(),
-            requests_b,
-            "无 selector 的拒绝不得发起 B 上游读取：{:?}",
-            scenario.service_b.paths()
+        assert!(
+            new_paths_b.iter().all(|p| p == "GET /api/info"),
+            "无 selector 的拒绝不得发起 B 业务读取（仅允许 /sessions 异步预拉的 GET /api/info 探针）：{new_paths_b:?}"
         );
         assert_eq!(scenario.service_a.writes(), 0);
         assert_eq!(scenario.service_b.writes(), 0);

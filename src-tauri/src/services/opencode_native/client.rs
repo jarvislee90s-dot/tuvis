@@ -849,7 +849,8 @@ impl NativeClient {
             ));
         }
         if !Self::contract_declares(contract, intent.method.as_str(), &intent.path)
-            || !super::contract::evaluate_contract(contract)
+            || !super::contract::operation::evaluate_operation_contract(contract)
+                .operations
                 .get(&intent.operation)
                 .is_some_and(|capability| capability.allowed)
         {
@@ -1137,7 +1138,9 @@ impl NativeClient {
                     .is_some_and(|rest| !rest.starts_with(['/', '\\']))
                     || (path.is_absolute()
                         && matches!(path.components().next(), Some(Component::Prefix(prefix))
-                            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))))
+                            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                                || (matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+                                    && value.starts_with(r"\\"))))
             });
             valid && values.next().is_none()
         };
@@ -1361,7 +1364,6 @@ impl WindowsWritePlan {
 
 /// 契约规范化哈希：同一份 OpenAPI JSON 的稳定字节摘要；用于把「本连接读到的
 /// 契约」和「计划准备时核验的契约」绑定在一起。
-#[cfg(windows)]
 pub(super) fn contract_sha256(contract: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

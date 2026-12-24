@@ -84,6 +84,11 @@ function installServer() {
             permission_once: { allowed: true, evidence: "once", reasonCode: null },
             permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
           },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           messages: [],
           pending: [permission],
           inbox: [],

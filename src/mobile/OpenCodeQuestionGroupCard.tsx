@@ -77,6 +77,7 @@ export interface OpenCodeQuestionGroupCardProps {
   sessionId: string;
   bindingToken: string;
   windowIdentity?: string;
+  capabilityRevision?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
   onChanged: () => void;
@@ -126,6 +127,7 @@ export default function OpenCodeQuestionGroupCard({
   sessionId,
   bindingToken,
   windowIdentity,
+  capabilityRevision,
   form,
   onChanged,
   onFormSettled,
@@ -274,6 +276,7 @@ export default function OpenCodeQuestionGroupCard({
       return;
     submittingRef.current = true;
     const frozen = values; // 点击帧冻结：这份快照就是本次提交的全部内容
+    const frozenCapabilityRevision = capabilityRevision;
     const answers = check.answers;
     const actionId = newNativeActionId();
     // 恢复锚：**派发前**就落（只含 id），结果未知时刷新/卸载后仍有只读核对入口
@@ -292,17 +295,23 @@ export default function OpenCodeQuestionGroupCard({
     setSubmitting(true);
     setReceipt(null);
     try {
-      const action = await submitOpenCodeAction({
-        actionId,
-        sessionId,
-        bindingToken,
-        operation: {
-          kind: "answer",
-          formId: form.id,
-          contextToken: token,
-          answers,
+      const action = await submitOpenCodeAction(
+        {
+          actionId,
+          sessionId,
+          bindingToken,
+          operation: {
+            kind: "answer",
+            formId: form.id,
+            contextToken: token,
+            answers,
+          },
         },
-      });
+        undefined,
+        undefined,
+        windowIdentity,
+        frozenCapabilityRevision
+      );
       if (epochRef.current !== myEpoch) return; // 迟到回执：不落地
       settle(action, actionId, frozen);
     } catch (e) {
@@ -343,6 +352,7 @@ export default function OpenCodeQuestionGroupCard({
   }, [
     bindingToken,
     canSubmit,
+    capabilityRevision,
     check,
     form.id,
     onChanged,
@@ -450,6 +460,8 @@ export default function OpenCodeQuestionGroupCard({
   // 视觉沿用既有蓝色问答卡（InteractiveCard tone="question" + QuestionChoiceRow）：
   // 题干、选项与主按钮的层级和 QuestionCard 一致，只是内容来自原生整组表单。
   const tone = toneTokens("question");
+  const isLastQuestion = current >= fields.length - 1;
+  const actionPillButton = `rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${tone.action}`;
   return (
     <InteractiveCard
       tone="question"
@@ -561,22 +573,22 @@ export default function OpenCodeQuestionGroupCard({
         </p>
       )}
 
-      <div className="mt-1 flex flex-wrap gap-2">
+      <div data-testid="opencode-q-action-row" className="mt-2 flex flex-wrap items-center gap-2">
         <button
           type="button"
           data-testid="opencode-q-prev"
           disabled={current === 0}
           onClick={() => setIndex((i) => Math.max(0, Math.min(i, fields.length - 1) - 1))}
-          className={SMALL_BUTTON}
+          className={actionPillButton}
         >
           {i18n.t("mobile.openCodeNative.questions.prev")}
         </button>
         <button
           type="button"
           data-testid="opencode-q-next"
-          disabled={current >= fields.length - 1}
+          disabled={isLastQuestion}
           onClick={() => setIndex((i) => Math.min(fields.length - 1, i + 1))}
-          className={SMALL_BUTTON}
+          className={actionPillButton}
         >
           {i18n.t("mobile.openCodeNative.questions.next")}
         </button>
@@ -588,6 +600,21 @@ export default function OpenCodeQuestionGroupCard({
         >
           {i18n.t("mobile.openCodeNative.questions.clear")}
         </button>
+        {/* 仅在最后一题且未锁定时显示提交整组，避免前几题误触；
+            单题组自然满足 isLastQuestion。已定案/未确认时写入口真的撤下。 */}
+        {!locked && isLastQuestion && (
+          <button
+            type="button"
+            data-testid="opencode-q-submit"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+            className={actionPillButton}
+          >
+            {submitting
+              ? i18n.t("mobile.openCodeNative.questions.submitting")
+              : i18n.t("mobile.openCodeNative.questions.submit")}
+          </button>
+        )}
       </div>
 
       {/* 缺必答：当场列出（不产生请求） */}
@@ -638,21 +665,6 @@ export default function OpenCodeQuestionGroupCard({
       )}
 
       <div className="mt-1 flex flex-wrap gap-2">
-        {/* 已定案/未确认：**不渲染**提交键（不是禁用），写入口真的撤下；
-            未确认时唯一的出路是上面的只读核对，这里没有重发。 */}
-        {!locked && (
-          <button
-            type="button"
-            data-testid="opencode-q-submit"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-            className={`w-full rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${tone.action}`}
-          >
-            {submitting
-              ? i18n.t("mobile.openCodeNative.questions.submitting")
-              : i18n.t("mobile.openCodeNative.questions.submit")}
-          </button>
-        )}
         <button
           type="button"
           data-testid="opencode-q-abandon"

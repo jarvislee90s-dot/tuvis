@@ -82,19 +82,40 @@ function formFixture(over: Partial<PendingForm> = {}): PendingForm {
   };
 }
 
+function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
+  return Object.fromEntries(
+    Object.entries(capabilities).flatMap(([key, value]) =>
+      value
+        ? [
+            [
+              key,
+              {
+                compatibility: "supported" as const,
+                allowed: value.allowed,
+                reasonCode: value.reasonCode ?? null,
+              },
+            ],
+          ]
+        : []
+    )
+  );
+}
+
 /** 权威视图夹具（与 Rust `PublicNativeView` 的 serde 形状对应）。 */
 function nativeView(over: Partial<PublicNativeView> = {}): PublicNativeView {
+  const capabilities = over.capabilities ?? {
+    answer_group: { allowed: true, evidence: "contract: form reply", reasonCode: null },
+    permission_once: { allowed: true, evidence: "contract: once", reasonCode: null },
+    permission_reject: { allowed: true, evidence: "contract: reject", reasonCode: null },
+  };
   return {
     sessionId: "sess-1",
     bindingToken: "bind_1",
     routeVersion: 1,
     revision: 1,
     complete: true,
-    capabilities: {
-      answer_group: { allowed: true, evidence: "contract: form reply", reasonCode: null },
-      permission_once: { allowed: true, evidence: "contract: once", reasonCode: null },
-      permission_reject: { allowed: true, evidence: "contract: reject", reasonCode: null },
-    },
+    capabilities,
+    operationDecisions: over.operationDecisions ?? decisionsFromCapabilities(capabilities),
     messages: [],
     pending: [],
     inbox: [],
@@ -264,7 +285,9 @@ async function finishAction(body: unknown) {
 }
 
 function actionPosts() {
-  return posts.filter((p) => p.url.endsWith("/opencode/actions"));
+  return posts.filter((p) =>
+    new URL(p.url, "http://localhost").pathname.endsWith("/opencode/actions")
+  );
 }
 
 /** 当前题目里某个选项按钮（按原生 value 定位，不按展示 label）。 */
@@ -289,13 +312,20 @@ function renderCard(form: PendingForm = formFixture(), onChanged = vi.fn()) {
   return { ...view, onChanged };
 }
 
-/** 填满两个必答字段（q0 选「预发布」= value `q0-red`；q1 输入自由文本）。 */
+/** 填满两个必答字段并翻到最后一题（新交互：仅最后一题显示「提交整组答案」）。 */
 function fillRequired() {
   fireEvent.click(optionButton("q0", "q0-red"));
   fireEvent.click(screen.getByTestId("opencode-q-next"));
   fireEvent.change(screen.getByTestId("opencode-q-text"), {
     target: { value: "发布说明一段" },
   });
+  goToLastQuestion();
+}
+
+/** 切到当前表单的最后一题（纯粹本地跳题）。 */
+function goToLastQuestion() {
+  const jumps = screen.getAllByTestId("opencode-q-jump");
+  fireEvent.click(jumps[jumps.length - 1]);
 }
 
 describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
@@ -328,6 +358,8 @@ describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
 
     const missing = screen.getByTestId("opencode-q-missing");
     expect(missing.textContent).toContain("发布说明");
+    expect(screen.queryByTestId("opencode-q-submit")).toBeNull();
+    goToLastQuestion();
     const submit = screen.getByTestId("opencode-q-submit") as HTMLButtonElement;
     expect(submit).toBeDisabled();
     fireEvent.click(submit);
@@ -510,6 +542,7 @@ describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
     expect(screen.getByTestId("opencode-q-stale-field").textContent).toBe(
       i18n.t("mobile.openCodeNative.questions.staleField")
     );
+    goToLastQuestion();
     const submit = screen.getByTestId("opencode-q-submit") as HTMLButtonElement;
     expect(submit).toBeDisabled();
     fireEvent.click(submit);
@@ -547,6 +580,7 @@ describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
         onChanged={onChanged}
       />
     );
+    goToLastQuestion();
     expect(screen.getByTestId("opencode-q-submit")).toBeDisabled();
 
     fireEvent.click(screen.getByTestId("opencode-q-reaffirm"));
@@ -1031,6 +1065,7 @@ describe("OpenCodeQuestionGroupCard × 字段题干", () => {
     fireEvent.click(screen.getByTestId("opencode-q-prev"));
     expect(screen.getByTestId("opencode-q-description").textContent).toBe("部署窗口：周五晚");
 
+    goToLastQuestion();
     fireEvent.click(screen.getByTestId("opencode-q-submit"));
     await waitFor(() => expect(actionPosts()).toHaveLength(1));
     const operation = actionPosts()[0].body?.operation as {
@@ -1125,11 +1160,15 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
 
   it("once 点击即提交：一次 decide POST、只含后端列出的决定词、不弹二次确认", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const view = nativeView({ pending: [permission] });
+    const view = nativeView({ pending: [permission], permissionRulesKnown: true });
     view.capabilities.permission_always = {
       allowed: true,
       evidence: "contract: always",
       reasonCode: null,
+    };
+    view.operationDecisions = {
+      ...view.operationDecisions,
+      permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
     };
     await renderPanel(view);
 
@@ -1182,6 +1221,7 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
   it("表单能力放行：待答表单挂成可写作答卡（面板不复制草稿逻辑）", async () => {
     await renderPanel(nativeView({ pending: [formFixture()] }));
     expect(await screen.findByTestId("opencode-question-card")).toBeTruthy();
+    goToLastQuestion();
     expect(screen.getByTestId("opencode-q-submit")).toBeTruthy();
   });
 
@@ -1220,8 +1260,9 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
     );
 
     expect.soft(screen.queryByTestId("opencode-q-receipt")).toBeNull();
-    expect.soft(screen.queryByTestId("opencode-q-submit")).toBeInTheDocument();
     expect.soft(screen.getByTestId("opencode-q-text")).toHaveValue("B 的草稿");
+    goToLastQuestion();
+    expect.soft(screen.queryByTestId("opencode-q-submit")).toBeInTheDocument();
     expect.soft(formResultGets.filter((call) => call.binding === "bind_2")).toHaveLength(0);
     expect.soft(actionPosts()).toHaveLength(1);
     expect.soft(posts.filter((call) => call.url.endsWith("/verify"))).toHaveLength(1);
@@ -1401,6 +1442,7 @@ it("T10 首题自定义 5、次题选项 1/2/3/4，只有最终整组写", async
   fireEvent.click(screen.getByTestId("opencode-q-prev"));
   expect(screen.getByTestId("opencode-q-text")).toHaveValue("5");
   expect(posts).toHaveLength(0);
+  goToLastQuestion();
   fireEvent.click(screen.getByTestId("opencode-q-submit"));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body?.operation).toMatchObject({
@@ -1493,12 +1535,15 @@ it.each([true, false])(
     expect(posts).toHaveLength(0);
     fireEvent.click(screen.getByTestId("opencode-q-clear"));
     expect(screen.getAllByTestId("opencode-q-multi-custom")).toHaveLength(1);
+    goToLastQuestion();
     expect(screen.getByTestId("opencode-q-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("opencode-q-prev"));
     fireEvent.change(screen.getAllByTestId("opencode-q-multi-custom")[0], {
       target: { value: "final" },
     });
     if (custom) fireEvent.click(optionButton("q0", "red"));
     expect(posts).toHaveLength(0);
+    goToLastQuestion();
     fireEvent.click(screen.getByTestId("opencode-q-submit"));
     await waitFor(() => expect(posts).toHaveLength(1));
     const operation = posts[0].body?.operation as {
@@ -1536,6 +1581,7 @@ it("T10 R3 逐键输入选项前缀保持焦点与整项，编辑清空后整组
   await user.click(screen.getByTestId("opencode-q-prev"));
   expect(screen.getAllByTestId("opencode-q-multi-custom")[0]).toHaveValue("redirection");
   expect(posts).toHaveLength(0);
+  goToLastQuestion();
   await user.click(screen.getByTestId("opencode-q-submit"));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body?.operation).toMatchObject({
@@ -1588,6 +1634,7 @@ it("unsupported_form_and_unknown_outcome_stay_local：题型不支持只在题�
   fireEvent.click(optionButton("q0", "q0-red"));
   fireEvent.click(screen.getByTestId("opencode-q-next"));
   fireEvent.change(screen.getByTestId("opencode-q-text"), { target: { value: "发布说明一段" } });
+  goToLastQuestion();
   fireEvent.click(screen.getByTestId("opencode-q-submit"));
 
   const receipt = await screen.findByTestId("opencode-q-receipt");
@@ -1635,4 +1682,30 @@ it("多选自定义输入框同样放大（rows=2 + 边框样式）", () => {
   expect(custom.className).toContain("border");
   expect(custom.className).toContain("rounded-xl");
   expect(custom.className).toContain("min-h-[42px]");
+});
+
+it("上一题/下一题常驻且与提交整组同排同样式；仅最后一题显示提交整组，清除保持原样式", () => {
+  renderCard();
+  const row = screen.getByTestId("opencode-q-action-row");
+  const prev = within(row).getByTestId("opencode-q-prev");
+  const next = within(row).getByTestId("opencode-q-next");
+  const clear = within(row).getByTestId("opencode-q-clear");
+
+  // 第 1 题：上一题禁用、下一题可用、清除在同排，提交整组不渲染（防误触）。
+  expect(prev).toBeDisabled();
+  expect(next).toBeEnabled();
+  expect(clear).toBeEnabled();
+  expect(within(row).queryByTestId("opencode-q-submit")).toBeNull();
+  expect(prev.className).toContain("font-medium");
+  expect(next.className).toContain("font-medium");
+  expect(prev.className).toBe(next.className);
+  expect(clear.className).not.toBe(prev.className);
+
+  // 翻到最后一题：上一题/下一题/清除/提交整组全部在同一排，且上一题/下一题与提交整组样式一致。
+  goToLastQuestion();
+  const submit = within(row).getByTestId("opencode-q-submit");
+  expect(within(row).getByTestId("opencode-q-prev")).toBeEnabled();
+  expect(within(row).getByTestId("opencode-q-next")).toBeDisabled();
+  expect(submit.className).toBe(prev.className);
+  expect(submit.className).not.toContain("w-full");
 });

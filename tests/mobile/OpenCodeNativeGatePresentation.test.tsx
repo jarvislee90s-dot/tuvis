@@ -56,8 +56,33 @@ function capability(allowed: boolean, reasonCode: string | null = null) {
   return { allowed, evidence: "contract", reasonCode };
 }
 
+function decisionsFromCapabilities(capabilities: PublicNativeView["capabilities"]) {
+  return Object.fromEntries(
+    Object.entries(capabilities).flatMap(([key, value]) =>
+      value
+        ? [
+            [
+              key,
+              {
+                compatibility: "supported" as const,
+                allowed: value.allowed,
+                reasonCode: value.reasonCode ?? null,
+              },
+            ],
+          ]
+        : []
+    )
+  );
+}
+
 /** 权威视图夹具（与 OpenCodeNativePanel.test.tsx 的 nativeView 同形状）。 */
 function baseView(over: Partial<PublicNativeView> = {}): PublicNativeView {
+  const capabilities = over.capabilities ?? {
+    send: capability(true),
+    retract: capability(true),
+    stop_session: capability(true),
+    set_agent: capability(true),
+  };
   return {
     sessionId,
     bindingToken: "bind-1",
@@ -66,12 +91,8 @@ function baseView(over: Partial<PublicNativeView> = {}): PublicNativeView {
     complete: true,
     route: "opencode_native",
     routeReasonCode: null,
-    capabilities: {
-      send: capability(true),
-      retract: capability(true),
-      stop_session: capability(true),
-      set_agent: capability(true),
-    },
+    capabilities,
+    operationDecisions: over.operationDecisions ?? decisionsFromCapabilities(capabilities),
     messages: [],
     pending: [],
     inbox: [],
@@ -172,7 +193,18 @@ describe("发送被 echo 写门拒绝：单处专属文案 + 确定零写出 + �
         const url = String(input);
         if (url.endsWith("/opencode/actions") && init?.method === "POST")
           return new Response(JSON.stringify({ error: code, reasonCode: code }), { status: 409 });
-        if (url.includes("/opencode/view")) return Response.json(baseView());
+        if (url.includes("/opencode/view"))
+          return Response.json(
+            baseView({
+              operationDecisions: {
+                send: { compatibility: "supported", allowed: true, reasonCode: null },
+                attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+                retract: { compatibility: "supported", allowed: true, reasonCode: null },
+                stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+                set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              },
+            })
+          );
         if (url.includes("/opencode/outbox"))
           return Response.json({ sessionId, revision: 1, paused: false, items: [] });
         if (url.includes("/opencode/agents")) return Response.json({ current: null, options: [] });
@@ -432,7 +464,18 @@ describe("上传口过门 = 提前失败：门拒绝原因如实呈现", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("/opencode/view")) return Response.json(baseView());
+        if (url.includes("/opencode/view"))
+          return Response.json(
+            baseView({
+              operationDecisions: {
+                send: { compatibility: "supported", allowed: true, reasonCode: null },
+                attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+                retract: { compatibility: "supported", allowed: true, reasonCode: null },
+                stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+                set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
+              },
+            })
+          );
         if (url.includes("/opencode/outbox"))
           return Response.json({ sessionId, revision: 1, paused: false, items: [] });
         if (url.includes("/opencode/agents")) return Response.json({ current: null, options: [] });
@@ -664,7 +707,13 @@ describe("队列的门码呈现与按钮跟随能力", () => {
       })
     );
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    render(<OpenCodeNativeQueue sessionId="q" bindingToken="binding" />);
+    render(
+      <OpenCodeNativeQueue
+        sessionId="q"
+        bindingToken="binding"
+        operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
+      />
+    );
     fireEvent.click(await screen.findByTestId("outbox-rebind-local-1"));
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(confirm).toHaveBeenCalled();
@@ -700,12 +749,13 @@ describe("队列的门码呈现与按钮跟随能力", () => {
         sessionId="q2"
         bindingToken="binding"
         writeBlockedCode="OC_GATE_NO_ACK"
+        operationDecisions={{ rebind_outbox: { compatibility: "supported", allowed: true } }}
       />
     );
     await screen.findByTestId("outbox-local-local-1");
     expect(screen.getByTestId("outbox-rebind-local-1")).toBeDisabled();
-    // 有待发项 ⇒ 队列区在场，其内只有一个「暂停派发」文字链（无独立框、无说明段）。
-    expect(screen.getByTestId("outbox-pause")).toBeInTheDocument();
+    // D24：未暂停态不渲染「暂停派发」按钮（仅异常暂停态显示「恢复」）。
+    expect(screen.queryByTestId("outbox-pause")).toBeNull();
     expect(screen.getByTestId("outbox-retract-local-1")).not.toBeDisabled();
     // 队列只显示本地控制结果：归属/门的原因由会话级单处解释
     expect(

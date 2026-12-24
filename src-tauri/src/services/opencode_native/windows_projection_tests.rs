@@ -45,6 +45,9 @@ fn source(runtime: RuntimeKey, port: u16) -> Arc<Source> {
         descriptor,
         client,
         capabilities: BTreeMap::new(),
+        contract_attachments: false,
+        contract_steer: false,
+        contract_sha256: String::new(),
     })
 }
 
@@ -83,10 +86,17 @@ fn registered_source(port: u16, password: &str, version: &str) -> Arc<Source> {
         .expect("读取 OpenAPI 契约夹具"),
     )
     .expect("OpenAPI 契约夹具必须是合法 JSON");
+    let op_contract =
+        crate::services::opencode_native::contract::operation::evaluate_operation_contract(
+            &openapi,
+        );
     Arc::new(Source {
         descriptor,
         client,
         capabilities: evaluate_contract(&openapi),
+        contract_attachments: op_contract.attachments,
+        contract_steer: op_contract.steer,
+        contract_sha256: crate::services::opencode_native::client::contract_sha256(&openapi),
     })
 }
 
@@ -176,6 +186,11 @@ fn snapshot(
         session: card.clone(),
         target,
         capabilities: BTreeMap::new(),
+        contract_attachments: true,
+        contract_steer: true,
+        contract_sha256: String::new(),
+        #[cfg(windows)]
+        local_queue_admission: None,
         messages: vec![assistant_text(text, Some(1))],
         files: BTreeMap::new(),
         complete: true,
@@ -184,6 +199,9 @@ fn snapshot(
         pending_unavailable: None,
         forms_unavailable: None,
         permissions_unavailable: None,
+        messages_unavailable: None,
+        inbox_unavailable: None,
+        agents_unavailable: None,
         inbox: Vec::new(),
         runtime_state: "idle".to_string(),
         service_url: source.descriptor.endpoint.to_string(),
@@ -854,17 +872,15 @@ async fn paused_rest_result_cannot_publish_after_same_target_descriptor_change_w
     paused_rest_result_after_optional_registration_rotation(Some((PASSWORD, "2.0.23"))).await;
 }
 
-/// 生产写准入（非测试 feature）必须**双闸**：
-/// 1. `windows_native_entry_available` = 机制是否可能可用（登记表非空）；
-/// 2. `windows_text_send_admitted` = 本次绑定是否逐项登记（平台/形态/双构建 SHA）。
-///
-/// 登记表已有条目时入口可用，但入口可用不等于任意逐窗绑定已准入。
+/// 生产写入口不以历史构建证据表非空为前提；但入口可用本身**不授予**
+/// 任意逐窗绑定写权（仍须实时归属、桥确认、契约与同连接终验）。
 #[cfg(not(feature = "opencode-coordinator-tests"))]
 #[test]
 fn windows_send_entry_is_available_when_admission_registry_is_nonempty() {
     let hub = isolated_hub();
     assert!(!crate::services::opencode_native::windows_admission::registry().is_empty());
     assert!(hub.windows_native_entry_available());
+    assert!(hub.windows_text_send_supported());
 }
 
 /// `admitted()` 对未登记组合必须为假——包括空 SHA、格式合法但未登记

@@ -7535,6 +7535,9 @@ pub async fn session_send_info(
         let injectable = route_status
             .as_ref()
             .is_some_and(|status| status.writable && !status.blocked);
+        let native_owned = route_status
+            .as_ref()
+            .is_some_and(|status| !status.binding_required);
         let route_reason = route_status
             .as_ref()
             .and_then(|status| status.reason)
@@ -7550,7 +7553,7 @@ pub async fn session_send_info(
                 "readCapabilities": read_capabilities,
                 "openCodeRouting": { "policy": "native_only", "platform": "windows",
                     "connection": if injectable { "ready" } else if ready { "read_only" } else { "unavailable" },
-                    "nativeOwned": injectable, "legacyAllowed": false,
+                    "nativeOwned": native_owned, "legacyAllowed": false,
                     "reasonCode": if injectable {
                         serde_json::Value::Null
                     } else if ready {
@@ -9156,6 +9159,15 @@ pub async fn session_attachment(
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty());
+    // T4（A04）：OpenCode 原生附件签发/预检入口一次性解析修订号请求头。
+    let observed_revisions = if requested_route == "opencode_native" {
+        match crate::remote::opencode_native::parse_observed_revisions(&headers) {
+            Ok(rev) => Some(rev),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     // 一旦声明逐窗身份（windowIdentity），就不能降级为旧路径授权：只有
     // `interaction_route=opencode_native` 的逐窗请求走对象签发；legacy（含非法
     // 路由）带 windowIdentity 一律按「窗口归属未证」受控拒绝，不落旧上传。
@@ -9169,7 +9181,23 @@ pub async fn session_attachment(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-
+    if let Some(observed) = observed_revisions.as_ref() {
+        let current = binding
+            .and_then(|token| {
+                st.opencode_native
+                    .observed_revisions_for(&device_id, &sid, token)
+            })
+            .map(|snapshot| snapshot.capability_revision);
+        if !crate::services::opencode_native::types::same_revision(
+            observed.capability_revision.as_deref(),
+            current.as_deref(),
+        ) {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "OC_BINDING_STALE" }),
+            );
+        }
+    }
     use crate::services::dsh_control::production::UploadAdmission;
     let admission = UploadAdmission::capture(params.get("instanceId").map(String::as_str));
     // ② 路由与平台边界**先于任何请求体缓冲**（Task 5）：非 macOS 的暂存路由、
@@ -9237,6 +9265,7 @@ pub async fn session_attachment(
             window_identity,
             binding.unwrap_or_default().to_owned(),
             body,
+            observed_revisions,
         )
         .await;
     }
@@ -9960,6 +9989,7 @@ async fn discard_native_prepared_upload(prepared: NativePreparedUpload) {
 ///    对象，对象行提交成功才把副本转为正式附件。
 ///
 /// 不调用任何 OpenCode 写 API；客户端文件名与路径都不参与授权。
+#[allow(clippy::too_many_arguments)]
 async fn native_window_attachment(
     st: Arc<RemoteState>,
     device_id: String,
@@ -9968,6 +9998,7 @@ async fn native_window_attachment(
     window_identity: String,
     binding: String,
     body: axum::body::Bytes,
+    observed_revisions: Option<crate::services::opencode_native::types::ObservedRevisions>,
 ) -> Response {
     let identity =
         match native_upload_identity(&st.opencode_native, &session, &window_identity, &binding)
@@ -10144,6 +10175,23 @@ async fn native_window_attachment(
                 );
             }
         };
+    // F4：签发对象前（DB 锁外）再次核对入口观测修订号，防止读取正文/异步核验期间漂移。
+    if let Some(observed) = observed_revisions.as_ref() {
+        let current = st
+            .opencode_native
+            .observed_revisions_for(&device_id, &session.id, &binding)
+            .map(|snapshot| snapshot.capability_revision);
+        if !crate::services::opencode_native::types::same_revision(
+            observed.capability_revision.as_deref(),
+            current.as_deref(),
+        ) {
+            discard_native_prepared_upload(prepared).await;
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "OC_BINDING_STALE" }),
+            );
+        }
+    }
     // 阶段 3：设备三查 + 对象行签发（单条短事务）。失败时回滚守卫 Drop 删除本次
     // 副本；对象行提交成功才把副本转为正式附件。
     let store = Arc::clone(&st);

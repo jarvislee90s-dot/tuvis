@@ -50,6 +50,14 @@ function view(
       permission_reject: { allowed: true, evidence: "contract", reasonCode: null },
       stop_session: { allowed: true, evidence: "contract", reasonCode: null },
     },
+    operationDecisions: {
+      send: { compatibility: "supported", allowed: true, reasonCode: null },
+      attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+      answer_group: { compatibility: "supported", allowed: true, reasonCode: null },
+      permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+      permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+      stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+    },
     messages: [
       {
         seq: 0,

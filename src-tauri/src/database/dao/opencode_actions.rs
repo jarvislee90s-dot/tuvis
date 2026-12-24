@@ -391,6 +391,7 @@ pub(crate) enum ReserveDao {
 ///    任一不等 = Conflict（含另一台设备重放同 id：不给它复用别人的写出权）；
 /// 2. 不存在 → 插动作行（not_sent）；
 /// 3. 有占用键 → 插唯一占用；主键/唯一冲突 = 该表单或审批已有活占用 → 回滚并 Conflict。
+#[cfg(test)]
 pub(crate) fn reserve_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -400,6 +401,7 @@ pub(crate) fn reserve_conn(
 }
 
 /// 仅新登记时冻结原 Send 目标，既有动作不能补写或换绑。
+#[cfg(test)]
 pub(crate) fn reserve_with_windows_binding_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -409,6 +411,7 @@ pub(crate) fn reserve_with_windows_binding_conn(
     reserve_scoped_conn(conn, new, now_ms, windows_send_binding, None)
 }
 
+#[cfg(test)]
 pub(crate) fn reserve_scoped_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -432,12 +435,37 @@ pub(crate) fn reserve_scoped_conn(
 /// 异设备 = `Hidden`；异载荷/占用冲突/范围缺席 = `Conflict`。本地控制（离线暂停/
 /// 撤回）把它与设备、原窗、目标、路由版本、修订复核及 claim/终态放进同一个
 /// SQLite 事务，失败即整体回滚，绝不留下已登记的 `not_sent` 半成品。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn reserve_scoped_in_transaction(
     tx: &Connection,
     new: &NewAction<'_>,
     now_ms: i64,
     windows_send_binding: Option<&str>,
     scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+) -> rusqlite::Result<ReserveDao> {
+    reserve_scoped_with_revisions_in_transaction(
+        tx,
+        new,
+        now_ms,
+        windows_send_binding,
+        scope,
+        None,
+        None,
+    )
+}
+
+/// F4：与 [`reserve_scoped_in_transaction`] 同一事务，在**新建行**时原子写入
+/// 观测到的 `capability_revision` 与 `object_revision`；既有行（含历史 NULL 行）
+/// 绝不借新请求的重算修订号补写或覆盖。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_scoped_with_revisions_in_transaction(
+    tx: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
 ) -> rusqlite::Result<ReserveDao> {
     if let Some(row) = get_action_conn(tx, new.action_id)? {
         if row.device_id != new.device_id {
@@ -476,8 +504,9 @@ pub(crate) fn reserve_scoped_in_transaction(
     tx.execute(
         "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
          runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
-         occupancy_key, state, created_at, updated_at, windows_send_binding) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13)",
+         occupancy_key, state, created_at, updated_at, windows_send_binding, \
+         capability_revision, object_revision) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13, ?14, ?15)",
         params![
             new.action_id,
             new.device_id,
@@ -491,7 +520,9 @@ pub(crate) fn reserve_scoped_in_transaction(
             new.payload_sha256,
             new.occupancy_key,
             now_ms,
-            windows_send_binding
+            windows_send_binding,
+            capability_revision,
+            object_revision
         ],
     )?;
     if let Some((scope, version)) = scope {
@@ -1199,6 +1230,36 @@ fn transition_allowed(
     }
 }
 
+/// T4（A04）：写入动作行观测到的修订号（仅填空或同值写入，绝不改写状态/占用）。
+#[cfg(test)]
+pub(crate) fn record_revisions_conn(
+    conn: &Connection,
+    action_id: &str,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE opencode_native_actions \
+         SET capability_revision = COALESCE(capability_revision, ?2), \
+             object_revision = COALESCE(object_revision, ?3) \
+         WHERE action_id = ?1",
+        params![action_id, capability_revision, object_revision],
+    )
+}
+
+/// T4（A04）：读取动作行记录的修订号证据。
+pub(crate) fn get_revisions_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
+    conn.query_row(
+        "SELECT capability_revision, object_revision FROM opencode_native_actions WHERE action_id = ?1",
+        params![action_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
 /// 落账结论 + 同事务结算占用。
 ///
 /// `(Unconfirmed, Unconfirmed)` 同态刷新保留占用；原因与有效原生 ID 均未变时，
@@ -1309,6 +1370,229 @@ pub(crate) fn apply_finish_conn(
         )?;
     }
     Ok(FinishDao::Applied)
+}
+
+// ============================================================
+// T5（A05–A08）持久反例撤销注册表（仅存受控词与构建摘要，不存答案/令牌/凭据）
+// ============================================================
+
+/// 撤销作用域：
+/// * `Operation`：逐操作语义反例（仅失效匹配的五元组 + 操作）；
+/// * `Identity`：更高优先级的身份反例（失效匹配的四元组下全部新远程写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevocationScope {
+    Operation,
+    Identity,
+}
+
+impl RevocationScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Operation => "operation",
+            Self::Identity => "identity",
+        }
+    }
+}
+
+/// 已命中的持久撤销记录（不含任何敏感载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevocationHit {
+    pub scope: RevocationScope,
+    pub reason_code: String,
+    pub created_at_ms: i64,
+}
+
+/// 写入（或幂等更新）一条已确认的反例撤销记录。
+/// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
+/// * 内置瞬态错误守卫与必填字段校验：拒绝空 `reason_code`、`OC_TRANSPORT_TIMEOUT`、
+///   `OC_READ_BUSY`、`OC_TRANSPORT_FAILED` 及缺必填键（返回 `Ok(false)`、零写入）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_revocation_conn(
+    conn: &Connection,
+    scope: RevocationScope,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    use crate::services::opencode_native::types::codes;
+    if reason_code.is_empty()
+        || matches!(
+            reason_code,
+            codes::OC_TRANSPORT_TIMEOUT | codes::OC_READ_BUSY | codes::OC_TRANSPORT_FAILED
+        )
+    {
+        return Ok(false);
+    }
+    if platform.is_empty()
+        || launch_form.is_empty()
+        || tui_sha256.is_empty()
+        || service_sha256.is_empty()
+    {
+        return Ok(false);
+    }
+    let (contract, op) = match scope {
+        RevocationScope::Identity => ("", ""),
+        RevocationScope::Operation => {
+            if contract_sha256.is_empty() || operation.is_empty() {
+                return Ok(false);
+            }
+            (contract_sha256, operation)
+        }
+    };
+    conn.execute(
+        "INSERT INTO opencode_native_revocations \
+         (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation) \
+         DO UPDATE SET reason_code = excluded.reason_code",
+        params![
+            scope.as_str(),
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract,
+            op,
+            reason_code,
+            now_ms,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// 查询身份级反例撤销（高优先级）。
+pub(crate) fn identity_revoked_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'identity' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = '' AND operation = ''",
+        params![platform, launch_form, tui_sha256, service_sha256],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Identity,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 同批一致的持久撤销快照：单次锁内同时读取身份级（更高优先级）与该契约下的所有操作级记录，
+/// 避免逐操作重复加锁或同批视图出现前后不一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RevocationSnapshot {
+    pub identity: Option<RevocationHit>,
+    pub operations: std::collections::BTreeMap<String, RevocationHit>,
+}
+
+impl RevocationSnapshot {
+    pub(crate) fn hit_for(&self, operation: &str) -> Option<&RevocationHit> {
+        self.identity
+            .as_ref()
+            .or_else(|| self.operations.get(operation))
+    }
+}
+
+/// 在已持有的数据库连接上一次性读取匹配的身份级与操作级持久撤销。
+pub(crate) fn lookup_revocations_batch_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+) -> rusqlite::Result<RevocationSnapshot> {
+    let identity = identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?;
+    let mut operations = std::collections::BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT operation, reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                RevocationHit {
+                    scope: RevocationScope::Operation,
+                    reason_code: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                },
+            ))
+        },
+    )?;
+    for row in rows {
+        let (op, hit) = row?;
+        operations.insert(op, hit);
+    }
+    Ok(RevocationSnapshot {
+        identity,
+        operations,
+    })
+}
+
+/// 查询指定操作的持久撤销：先查身份级（更高优先级），再查操作级。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn lookup_revocation_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    if let Some(hit) =
+        identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?
+    {
+        return Ok(Some(hit));
+    }
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5 AND operation = ?6",
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256,
+            operation
+        ],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Operation,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
 }
 
 // ============================================================
@@ -2784,6 +3068,77 @@ mod tests {
         assert_eq!(
             action_count_and_updated_at(&conn, "act-g2-old-null"),
             (1, 4_000)
+        );
+    }
+
+    #[test]
+    fn rework_reserve_persists_revisions_atomically_and_never_overwrites_legacy() {
+        let conn = mem();
+        let target = target();
+        let new = send_action("act-f4-new", &target);
+        let tx = conn.unchecked_transaction().unwrap();
+        let reserved = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            1_000,
+            None,
+            None,
+            Some("cap-v1"),
+            Some("obj-v1"),
+        )
+        .unwrap();
+        assert!(matches!(reserved, ReserveDao::New));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 重放同动作带不同修订号：返回 Existing，原修订绝不被覆盖。
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            2_000,
+            None,
+            None,
+            Some("cap-v2"),
+            Some("obj-v2"),
+        )
+        .unwrap();
+        assert!(matches!(replayed, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 历史 NULL 修订行：重放带新修订号时保持 NULL，不补写伪造依据。
+        let legacy = send_action("act-f4-legacy", &target);
+        assert!(matches!(
+            reserve_conn(&conn, &legacy, 3_000).unwrap(),
+            ReserveDao::New
+        ));
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed_legacy = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &legacy,
+            4_000,
+            None,
+            None,
+            Some("cap-recomputed"),
+            Some("obj-recomputed"),
+        )
+        .unwrap();
+        assert!(matches!(replayed_legacy, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
         );
     }
 }

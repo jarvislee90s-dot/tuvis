@@ -330,7 +330,7 @@ struct SendServiceState {
     /// 凭据轮换夹具：服务端同时接受的新口令（同 PID/端口，仅凭据代际变化）。
     extra_auth: StdMutex<Option<String>>,
     directory: String,
-    contract: Value,
+    contract: StdMutex<Value>,
     /// 正式消息页：prompt 写入后追加一条 `user` 记录，供产品动作路径做
     /// `msg_<actionId>` 权威回读（Confirmed 的唯一依据）。
     messages: StdMutex<Vec<Value>>,
@@ -346,6 +346,8 @@ struct SendServiceState {
     pending_fault_responses: AtomicUsize,
     prompt_bodies: StdMutex<Vec<Value>>,
     prompt_file_bytes: StdMutex<Vec<Vec<u8>>>,
+    /// 下一次 prompt 覆盖应答状态码与 JSON 正文；只影响一次请求。
+    prompt_reply_override: StdMutex<Option<(StatusCode, Value)>>,
     /// 下一次 prompt 已写入正式消息页，但只回 2xx 头 + 不可解析正文：
     /// 等价于「回执丢失/不可读」，客户端只能记 Unknown，绝不能自动重发。
     lose_next_prompt_reply: AtomicBool,
@@ -388,6 +390,19 @@ struct SendServiceState {
     fail_agent_write: AtomicBool,
     emit_agent_switch_record: AtomicBool,
     agent_read_hold: StdMutex<Option<(String, Arc<BridgeStartHold>)>>,
+    messages_fault: StdMutex<Option<ReadFault>>,
+    messages_cursor: StdMutex<Option<String>>,
+    agents_fault: StdMutex<Option<ReadFault>>,
+    inbox_fault: StdMutex<Option<ReadFault>>,
+    forms_http_fault: StdMutex<Option<ReadFault>>,
+    permissions_http_fault: StdMutex<Option<ReadFault>>,
+}
+
+/// 单读源 HTTP 故障形态（Task T3 部分读失败隔离用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadFault {
+    Http500,
+    MalformedJson,
 }
 
 /// 表单 detail 的归属破坏形态（只影响 `/api/session/{id}/form/{form_id}`）。
@@ -493,7 +508,7 @@ impl SendService {
             auth,
             extra_auth: StdMutex::new(None),
             directory: directory.to_string(),
-            contract,
+            contract: StdMutex::new(contract),
             messages: StdMutex::new(vec![json!({
                 "type": "user",
                 "id": format!("msg-{tag}-existing"),
@@ -511,6 +526,7 @@ impl SendService {
             pending_fault_responses: AtomicUsize::new(0),
             prompt_bodies: StdMutex::new(Vec::new()),
             prompt_file_bytes: StdMutex::new(Vec::new()),
+            prompt_reply_override: StdMutex::new(None),
             lose_next_prompt_reply: AtomicBool::new(false),
             drop_next_prompt_record: AtomicBool::new(false),
             pending_fault: StdMutex::new(None),
@@ -527,7 +543,7 @@ impl SendService {
             lose_next_permission_reply: AtomicBool::new(false),
             permission_history_enabled: AtomicBool::new(false),
             session_directory_override: StdMutex::new(None),
-            session_activity: StdMutex::new(None),
+            session_activity: StdMutex::new(Some(json!({"busy": 1, "idle": 2}))),
             writable_agents,
             selected_agent: StdMutex::new("agent-a".to_string()),
             interrupted_turns: StdMutex::new(Vec::new()),
@@ -536,6 +552,12 @@ impl SendService {
             fail_agent_write: AtomicBool::new(false),
             emit_agent_switch_record: AtomicBool::new(false),
             agent_read_hold: StdMutex::new(None),
+            messages_fault: StdMutex::new(None),
+            messages_cursor: StdMutex::new(None),
+            agents_fault: StdMutex::new(None),
+            inbox_fault: StdMutex::new(None),
+            forms_http_fault: StdMutex::new(None),
+            permissions_http_fault: StdMutex::new(None),
         });
         let app = send_service_router(Arc::clone(&state));
         let task = tokio::spawn(async move {
@@ -586,6 +608,18 @@ impl SendService {
         self.state.paths.lock().unwrap().clone()
     }
 
+    fn contract(&self) -> Value {
+        self.state.contract.lock().unwrap().clone()
+    }
+
+    fn set_contract(&self, contract: Value) {
+        *self.state.contract.lock().unwrap() = contract;
+    }
+
+    fn prompt_file_bytes(&self) -> Vec<Vec<u8>> {
+        self.state.prompt_file_bytes.lock().unwrap().clone()
+    }
+
     fn auth_header(&self) -> &str {
         &self.state.auth
     }
@@ -630,6 +664,11 @@ impl SendService {
             "text": text,
             "time": { "created": created },
         }));
+    }
+
+    /// 覆盖下一次 prompt 的应答状态码与 JSON 正文；只影响一次请求。
+    fn override_next_prompt_reply(&self, status: StatusCode, body: Value) {
+        *self.state.prompt_reply_override.lock().unwrap() = Some((status, body));
     }
 
     /// 让下一次 prompt 在正式入库后丢失可读回执；只影响一次请求。
@@ -708,7 +747,7 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
             "/openapi.json",
             get(move || {
                 let state = Arc::clone(&openapi_state);
-                async move { Json(state.contract.clone()) }
+                async move { Json(state.contract.lock().unwrap().clone()) }
             }),
         )
         .route(
@@ -753,11 +792,28 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
             get(move || {
                 let state = Arc::clone(&messages_state);
                 async move {
+                    match *state.messages_fault.lock().unwrap() {
+                        Some(ReadFault::Http500) => {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        Some(ReadFault::MalformedJson) => {
+                            return (
+                                StatusCode::OK,
+                                [("content-type", "application/json")],
+                                "{not-json",
+                            )
+                                .into_response();
+                        }
+                        None => {}
+                    }
+                    let cursor = state.messages_cursor.lock().unwrap().clone();
                     Json(json!({
                         "data": state.messages.lock().unwrap().clone(),
                         // 文档尾页：`cursor: null` = 无下一页（投影 complete=true）。
-                        "cursor": null,
+                        // 缺页负例可通过 `messages_cursor` 注入非空游标。
+                        "cursor": cursor,
                     }))
+                    .into_response()
                 }
             }),
         )
@@ -770,6 +826,20 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                 >| {
                     let state = Arc::clone(&state);
                     async move {
+                        match *state.agents_fault.lock().unwrap() {
+                            Some(ReadFault::Http500) => {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            Some(ReadFault::MalformedJson) => {
+                                return (
+                                    StatusCode::OK,
+                                    [("content-type", "application/json")],
+                                    "{not-json",
+                                )
+                                    .into_response();
+                            }
+                            None => {}
+                        }
                         if query.get("location[directory]") != Some(&state.directory) {
                             return StatusCode::BAD_REQUEST.into_response();
                         }
@@ -903,7 +973,23 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                 let state = Arc::clone(&state);
                 move || {
                     let state = Arc::clone(&state);
-                    async move { Json(json!({ "data": state.inbox.lock().unwrap().clone() })) }
+                    async move {
+                        match *state.inbox_fault.lock().unwrap() {
+                            Some(ReadFault::Http500) => {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            Some(ReadFault::MalformedJson) => {
+                                return (
+                                    StatusCode::OK,
+                                    [("content-type", "application/json")],
+                                    "{not-json",
+                                )
+                                    .into_response();
+                            }
+                            None => {}
+                        }
+                        Json(json!({ "data": state.inbox.lock().unwrap().clone() })).into_response()
+                    }
                 }
             }),
         )
@@ -1046,6 +1132,26 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
 /// 列表不能当作「没有待处理」的证据。这里把三种破坏形态做成可注入的负例。
 /// `kind` 决定读哪张列表的独立故障态——表单/审批互不影响。
 fn pending_reply(state: Arc<SendServiceState>, kind: PendingKind) -> Response {
+    let http_fault = match kind {
+        PendingKind::Forms => *state.forms_http_fault.lock().unwrap(),
+        PendingKind::Permissions => *state.permissions_http_fault.lock().unwrap(),
+    };
+    match http_fault {
+        Some(ReadFault::Http500) => {
+            state.pending_fault_responses.fetch_add(1, Ordering::SeqCst);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Some(ReadFault::MalformedJson) => {
+            state.pending_fault_responses.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                "{not-json",
+            )
+                .into_response();
+        }
+        None => {}
+    }
     // 先各自取值，避免把锁 guard 的借用带出语句；独立故障优先，缺省回落到
     // 兼容旧用例的共享 pending_fault。
     let specific = match kind {
@@ -1179,6 +1285,9 @@ fn ingest_prompt(state: Arc<SendServiceState>, session_id: String, body: Value) 
     }
     state.prompt_posts.fetch_add(1, Ordering::SeqCst);
     state.prompt_bodies.lock().unwrap().push(body);
+    if let Some((status, body)) = state.prompt_reply_override.lock().unwrap().take() {
+        return (status, Json(body)).into_response();
+    }
     if state.lose_next_prompt_reply.swap(false, Ordering::SeqCst) {
         // 正式消息页已经写入（上面的 messages.push），但从客户端视角回执不可读：
         // 2xx 头后跟被截断的 JSON。生产客户端必须把结果记 Unknown，且重复同一
@@ -1227,7 +1336,15 @@ async fn permission_reply(
         "request_id": request_id,
         "body": body,
     }));
-    let approved = body.get("decision").and_then(Value::as_str) == Some("once");
+    let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
+    let approved = matches!(decision, "once" | "always");
+    if decision == "always" {
+        state.saved_permissions.lock().unwrap().push(json!({
+            "action": "read",
+            "resource": "*.env",
+            "projectID": "project-a",
+        }));
+    }
     state.messages.lock().unwrap().push(json!({
         "type": "tool",
         "id": format!("tool_{request_id}"),
@@ -2294,6 +2411,246 @@ async fn start_case_with_agent_write(
         .0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionFixture {
+    Injected,
+    Production,
+}
+
+async fn production_case(case: Case) -> FirstSendFixture {
+    start_case_with_policy(
+        case,
+        false,
+        true,
+        false,
+        true,
+        false,
+        AdmissionFixture::Production,
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn per_op_view_is_read_only() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    assert!(!f.binding_token.is_empty());
+    assert_eq!(f.service.writes(), 0);
+    assert_eq!(f.service.prompt_posts(), 0);
+}
+
+#[tokio::test]
+async fn per_op_unregistered_managed_view_allows_queue() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let evidence = &view["windowsAdmissionEvidence"];
+    assert_eq!(evidence["bridge"], "confirmed");
+    assert_eq!(evidence["ownership"], "verified");
+    let send = evidence["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .unwrap();
+    assert_eq!(send["admissionRecorded"], false);
+    assert_eq!(send["allowed"], true);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn per_op_explicit_topologies_stay_read_only() {
+    let _serial = fixture_serial_guard().await;
+    for case in [Case::ExplicitB1, Case::ExplicitRegisteredB1] {
+        let f = production_case(case).await;
+        let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        let evidence = &view["windowsAdmissionEvidence"];
+        let ops = evidence["operations"].as_array().unwrap();
+        for op in ops {
+            let name = op["operation"].as_str().unwrap();
+            let read_only = matches!(
+                name,
+                "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+            );
+            if !read_only {
+                assert_eq!(op["allowed"], false, "{case:?} {name}");
+                assert_eq!(op["admissionRecorded"], false, "{case:?} {name}");
+            }
+        }
+        assert_eq!(f.service.writes(), 0, "{case:?}");
+    }
+}
+
+#[tokio::test]
+async fn per_op_absent_bridge_keeps_every_remote_write_false() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let FirstSendFixture {
+        plugin,
+        app,
+        home,
+        sources,
+        session_id,
+        service,
+        ..
+    } = f;
+    drop(plugin);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let view = wait_view(&app, &home, &sources, &session_id).await;
+    let evidence = &view["windowsAdmissionEvidence"];
+    assert_ne!(evidence["bridge"], "confirmed");
+    for op in evidence["operations"].as_array().unwrap() {
+        let name = op["operation"].as_str().unwrap();
+        let read_only = matches!(
+            name,
+            "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+        );
+        if !read_only {
+            assert_eq!(
+                op["allowed"], false,
+                "{name} when bridge={}",
+                evidence["bridge"]
+            );
+        }
+    }
+    assert_eq!(service.writes(), 0);
+}
+
+fn check_pending_projection(view: &serde_json::Value, expected: bool) {
+    assert_eq!(view["capabilities"]["send"]["allowed"], expected);
+    assert_eq!(view["capabilities"]["answer_group"]["allowed"], false);
+    assert_eq!(view["capabilities"]["permission_once"]["allowed"], true);
+    assert_eq!(view["bindingRequired"], false);
+}
+
+#[tokio::test]
+async fn per_op_partial_read_source_failure_isolates_unrelated_sections() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    f.service.seed_assistant_message("msg-t3-ok", "正文仍可读");
+    *f.service.state.inbox.lock().unwrap() = vec![json!({
+        "type": "user",
+        "id": "inb-t3-1",
+        "delivery": "queue",
+        "text": "排队项仍可读",
+    })];
+
+    // 1. messages 500：视图仍 200，不能伪装成 idle，也不能把整份视图丢掉
+    *f.service.state.messages_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    assert_eq!(view["sessionId"].as_str(), Some(sid.as_str()));
+    assert_eq!(
+        view["complete"], false,
+        "messages 500 不得标记 complete=true: {view}"
+    );
+    assert_ne!(
+        view["runtimeState"].as_str(),
+        Some("idle"),
+        "messages 500 不得伪装成 idle: {view}"
+    );
+    assert_eq!(
+        view["inbox"].as_array().map(|items| items.len()),
+        Some(1),
+        "messages 500 不得影响 inbox 读取: {view}"
+    );
+    *f.service.state.messages_fault.lock().unwrap() = None;
+
+    // 2. inbox 500：视图仍 200，正文仍可读，不能伪装成已撤回/空队列
+    *f.service.state.inbox_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(
+        body.contains("正文仍可读"),
+        "inbox 500 不得丢弃正文: {view}"
+    );
+    assert!(
+        view.get("inboxUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "inbox 500 必须显式标出 inboxUnavailable: {view}"
+    );
+    *f.service.state.inbox_fault.lock().unwrap() = None;
+
+    // 3. forms 500：权限仍可读，formsUnavailable 标出，send 被阻断
+    *f.service.state.forms_http_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(
+        body.contains("正文仍可读"),
+        "forms 500 不得丢弃正文: {view}"
+    );
+    assert!(
+        view.get("formsUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "forms 500 必须标出 formsUnavailable: {view}"
+    );
+    assert!(
+        view.get("permissionsUnavailable").is_none() || view["permissionsUnavailable"].is_null(),
+        "forms 500 不得污染 permissionsUnavailable: {view}"
+    );
+    check_pending_projection(&view, false);
+    *f.service.state.forms_http_fault.lock().unwrap() = None;
+
+    // 4. permissions 500：表单仍可读，permissionsUnavailable 标出
+    *f.service.state.permissions_http_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(
+        body.contains("正文仍可读"),
+        "permissions 500 不得丢弃正文: {view}"
+    );
+    assert!(
+        view.get("permissionsUnavailable")
+            .and_then(Value::as_str)
+            .is_some(),
+        "permissions 500 必须标出 permissionsUnavailable: {view}"
+    );
+    assert!(
+        view.get("formsUnavailable").is_none() || view["formsUnavailable"].is_null(),
+        "permissions 500 不得污染 formsUnavailable: {view}"
+    );
+    *f.service.state.permissions_http_fault.lock().unwrap() = None;
+
+    // 5. agents 500：视图仍 200，正文仍可读
+    *f.service.state.agents_fault.lock().unwrap() = Some(ReadFault::Http500);
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let body = serde_json::to_string(&view).unwrap();
+    assert!(
+        body.contains("正文仍可读"),
+        "agents 500 不得丢弃正文: {view}"
+    );
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn per_op_missing_form_submit_contract_keeps_send_and_permission_allowed() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+
+    // 仅移除表单提交契约（/api/session/{sessionID}/form/{formID}/reply），保留其它契约。
+    let mut contract = f.service.contract();
+    if let Some(paths) = contract.get_mut("paths").and_then(Value::as_object_mut) {
+        paths.remove("/api/session/{sessionID}/form/{formID}/reply");
+    }
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    check_pending_projection(&view, true);
+    assert_eq!(
+        view["capabilities"]["answer_group"]["reasonCode"].as_str(),
+        Some("OC_CONTRACT_MISSING")
+    );
+    assert_eq!(
+        view["operationDecisions"]["answer_group"]["compatibility"].as_str(),
+        Some("unsupported")
+    );
+    assert_eq!(f.service.writes(), 0);
+}
+
 async fn start_case_inner(
     case: Case,
     reconnect: bool,
@@ -2301,6 +2658,32 @@ async fn start_case_inner(
     disk: bool,
     writable_agents: bool,
     arm_stop: bool,
+) -> (
+    FirstSendFixture,
+    Option<
+        Arc<multi_agents_manager_lib::services::opencode_native::projection::ClaimPostCommitHold>,
+    >,
+) {
+    start_case_with_policy(
+        case,
+        reconnect,
+        agents,
+        disk,
+        writable_agents,
+        arm_stop,
+        AdmissionFixture::Injected,
+    )
+    .await
+}
+
+async fn start_case_with_policy(
+    case: Case,
+    reconnect: bool,
+    agents: bool,
+    disk: bool,
+    writable_agents: bool,
+    arm_stop: bool,
+    policy: AdmissionFixture,
 ) -> (
     FirstSendFixture,
     Option<
@@ -2418,22 +2801,29 @@ async fn start_case_inner(
     // ESTABLISHED 连接的反向元组核对，而合成服务 listener 就在本测试进程内，
     // 所以接受方 PID 就是 `std::process::id()`。`explicit` 与生产 source parser
     // 同源：登记服务为 false，独立 B1 走 argv + 进程环境凭据为 true。
-    use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
-    state
-        .opencode_native
-        .set_windows_operation_evidence_for_tests(
-            pid,
-            std::process::id(),
-            matches!(case, Case::ExplicitB1),
-            &[
-                NativeOperationId::Send,
-                NativeOperationId::PermissionOnce,
-                NativeOperationId::PermissionReject,
-                NativeOperationId::AnswerGroup,
-                NativeOperationId::StopSession,
-                NativeOperationId::SetAgent,
-            ],
-        );
+    // Production 策略下清空隔离 Hub 与进程共享的测试证据槽，绝不注入。
+    if policy == AdmissionFixture::Injected {
+        use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
+        state
+            .opencode_native
+            .set_windows_operation_evidence_for_tests(
+                pid,
+                std::process::id(),
+                matches!(case, Case::ExplicitB1),
+                &[
+                    NativeOperationId::Send,
+                    NativeOperationId::PermissionOnce,
+                    NativeOperationId::PermissionReject,
+                    NativeOperationId::AnswerGroup,
+                    NativeOperationId::StopSession,
+                    NativeOperationId::SetAgent,
+                ],
+            );
+    } else {
+        state
+            .opencode_native
+            .clear_windows_test_evidence_for_tests();
+    }
 
     // 先证明产品只读入口可用，再启动真实桥/插件；这样视图失败与桥失败可区分，
     // 也不会让夹具基础设施先于产品入口掩盖红灯位置。
@@ -2459,13 +2849,20 @@ async fn start_case_inner(
     let plugin = start_plugin(&bridge_paths, &directory, BRIDGE_INCARNATION).await;
     wait_bridge_attached(&state, BRIDGE_INCARNATION).await;
     start_opencode_outbox(&state, listener_token);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !state.opencode_native.windows_bound_ready_for_tests() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("Windows outbox worker 在 5 秒内未就绪");
+    if state.opencode_native.windows_text_send_supported() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.opencode_native.windows_bound_ready_for_tests() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Windows outbox worker 在 5 秒内未就绪");
+    }
+    if policy == AdmissionFixture::Production {
+        state
+            .opencode_native
+            .assert_windows_test_evidence_empty_for_tests();
+    }
     // 桥与 worker 就绪后重新发布视图，登记完整窗口身份的本地队列凭据。
     let view = wait_view(&app, &home, &sources, case.session_id()).await;
     let binding_token = view
@@ -3130,7 +3527,29 @@ fn send_body(session_id: &str, binding: &str, action_id: &str, text: &str) -> St
 }
 
 async fn post_action(f: &FirstSendFixture, body: String) -> (StatusCode, String) {
-    post_action_app(&f.app, body).await
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let sid = parsed["sessionId"].as_str().unwrap_or(&f.session_id);
+    let kind = parsed["operation"]["kind"].as_str().unwrap_or_default();
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, sid).await;
+    let cap = (v_status == StatusCode::OK)
+        .then(|| view["capabilityRevision"].as_str())
+        .flatten();
+    let obj = (v_status == StatusCode::OK)
+        .then(|| match kind {
+            "stop_session" => view["objectRevision"].as_str(),
+            "retract" | "promote_inbox" => {
+                let item_id = parsed["operation"]["itemId"].as_str();
+                view["inbox"].as_array().and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item["id"].as_str() == item_id)
+                        .and_then(|item| item["objectRevision"].as_str())
+                })
+            }
+            _ => None,
+        })
+        .flatten();
+    call(&f.app, req_with_revisions(COOKIE, body, cap, obj, None)).await
 }
 
 async fn post_action_app(app: &Router, body: String) -> (StatusCode, String) {
@@ -4074,16 +4493,7 @@ async fn assert_first_send(case: Case) {
         }
     })
     .to_string();
-    let (status, response) = call(
-        &f.app,
-        opencode_http::req(
-            "POST",
-            "/m/api/v1/opencode/actions",
-            Some(COOKIE),
-            Some(body),
-        ),
-    )
-    .await;
+    let (status, response) = post_action(&f, body).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -10321,13 +10731,19 @@ async fn p2_upload(
         .append_pair("interaction_route", "opencode_native")
         .append_pair("windowIdentity", window)
         .finish();
-    let request = Request::builder()
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    let cap = (v_status == StatusCode::OK)
+        .then(|| view["capabilityRevision"].as_str())
+        .flatten();
+    let mut builder = Request::builder()
         .method("POST")
         .uri(format!("/m/api/v1/session-attachment?expected_host_id=fixture-host&agent_type=opencode&{query}"))
         .header(header::COOKIE, COOKIE)
-        .header("x-opencode-expected-binding", &f.binding_token)
-        .body(Body::from(bytes))
-        .unwrap();
+        .header("x-opencode-expected-binding", &f.binding_token);
+    if let Some(cap) = cap {
+        builder = builder.header("x-opencode-capability-revision", cap);
+    }
+    let request = builder.body(Body::from(bytes)).unwrap();
     call(&f.app, request).await
 }
 
@@ -10656,6 +11072,11 @@ async fn p2_attachment_only_send_delivers_uploaded_bytes() {
     body["operation"]["attachmentPaths"] = json!([object_id]);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "纯附件发送必须受理：{text}");
+    assert_eq!(
+        json(&text)["state"],
+        "confirmed",
+        "R9/G1/D24：前序无未决积压且空闲时纯附件直发应立即 confirmed：{text}"
+    );
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -10702,6 +11123,15 @@ async fn p2_attachment_count_limit_case(count: usize, size: usize, action: &str)
     body["operation"]["attachmentPaths"] = json!(ids);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert!(!status.is_success(), "超限发送必须拒绝：{status}: {text}");
+    let rejection = json(&text);
+    let reason = rejection["reasonCode"]
+        .as_str()
+        .or_else(|| rejection["error"].as_str());
+    assert_eq!(
+        reason,
+        Some("OC_ATTACHMENT_REFUSED"),
+        "超限发送必须命中 OC_ATTACHMENT_REFUSED，不得被其它错误码冒充：{status}: {text}"
+    );
     assert_eq!(f.service.writes(), writes, "超限发送不得产生业务写");
 }
 
@@ -10840,15 +11270,51 @@ async fn p2_attachment_same_session_other_window_cannot_consume_object() {
             false,
             &[NativeOperationId::Send],
         );
+    let query_a = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("session_id", &f.session_id)
+        .append_pair("windowIdentity", &identity_a)
+        .finish();
+    let (status, text) = call(
+        &f.app,
+        opencode_http::req(
+            "GET",
+            &format!("/m/api/v1/opencode/view?{query_a}"),
+            Some(COOKIE),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "A 窗 view 必须可读：{text}");
+    let view_a = json(&text);
+    let token_a = view_a["bindingToken"].as_str().unwrap().to_string();
     let mut body = json(&send_body(
         &f.session_id,
-        &f.binding_token,
+        &token_a,
         "act_p2_cross_window_a",
         "原窗",
     ));
     body["operation"]["attachmentPaths"] = json!([object_id]);
-    let (status, text) = post_action(&f, body.to_string()).await;
+    let (status, text) = post_at_view(&f, &view_a, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "A 窗必须能消费自己对象：{text}");
+    if json(&text)["state"] == "queued" {
+        assert_eq!(f.service.writes(), writes, "前序未结束前不得提前写出");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+        seed_f5_assistant_reply(
+            &f.service,
+            "reply_p2_cross_window_bind",
+            "msg_act_p2_attachment_bind",
+            "stop",
+            Some(110),
+            false,
+        );
+        wait_action_state(
+            &f.app,
+            "act_p2_cross_window_a",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+    }
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -11050,6 +11516,11 @@ async fn p2_attachment_same_name_distinct_bytes_and_text_are_delivered_once() {
     body["operation"]["attachmentPaths"] = json!(ids);
     let (status, text) = post_action(&f, body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "混合发送必须受理：{text}");
+    assert_eq!(
+        json(&text)["state"],
+        "confirmed",
+        "R9/G1/D24：前序无未决积压且空闲时混合发送应立即 confirmed：{text}"
+    );
     assert_eq!(f.service.writes(), writes + 1);
     assert_eq!(
         f.service.state.prompt_file_bytes.lock().unwrap().as_slice(),
@@ -11392,8 +11863,24 @@ async fn p2_stop_new_turn_after_preflight_does_not_interrupt_it() {
     let body = json!({"actionId": "act_p2_stop_new_turn", "sessionId": f.session_id,
         "bindingToken": f.binding_token, "operation": {"kind": "stop_session"}})
     .to_string();
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+    let obj = view["objectRevision"]
+        .as_str()
+        .expect("objectRevision")
+        .to_owned();
     let app = f.app.clone();
-    let mut task = tokio::spawn(async move { post_action_app(&app, body).await });
+    let mut task = tokio::spawn(async move {
+        call(
+            &app,
+            req_with_revisions(COOKIE, body, Some(&cap), Some(&obj), None),
+        )
+        .await
+    });
     tokio::select! {
         _ = hold.started.notified() => {},
         result = &mut task => panic!("停止未到发包前同步点：{:?}", result),
@@ -11877,7 +12364,7 @@ async fn winclose_task_7a_b_triggers_head_a_without_claiming_b_through_product_r
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{b_text}");
-    assert_eq!(json(&b_text)["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(json(&b_text)["reasonCode"], "OC_LEGACY_DISABLED");
     assert!(injector.calls.lock().unwrap().is_empty());
     assert!(injector.keys.lock().unwrap().is_empty());
     store.with(|conn| {
@@ -12183,7 +12670,7 @@ async fn winclose_task_7a_missing_original_target_rejects_without_writes() {
         .send("no original target", Some("act_7a_no_target"), false)
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
     f.assert_no_effects();
     f.store.with(|conn| {
         for table in [
@@ -12247,6 +12734,13 @@ async fn winclose_task_7a_named_same_sid_routes_to_the_selected_tool() {
     for (agent, pid) in [("claude", 28), ("opencode", 27)] {
         let f = Task7aFixture::with_agents(vec![AgentType::OpenCode, AgentType::Claude]);
         let (status, body) = f.typed_send(Some(agent), "selected", false).await;
+        if agent == "opencode" {
+            // D23 NativeOnly：OpenCode 旧通道停用且零写；Claude 仍按所选工具路由。
+            assert_eq!(status, StatusCode::CONFLICT, "{agent}: {body}");
+            assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+            f.assert_no_effects();
+            continue;
+        }
         assert_eq!(status, StatusCode::OK, "{agent}: {body}");
         assert!(
             matches!(body["status"].as_str(), Some("delivered" | "submitted")),
@@ -12393,34 +12887,10 @@ async fn winclose_task_7a_opencode_without_id_dispatches_without_arbitration() {
     let _serial = fixture_serial_guard().await;
     let f = Task7aFixture::new(AgentType::OpenCode);
     let (status, body) = f.send("no id message", None, false).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        matches!(body["status"].as_str(), Some("delivered" | "submitted")),
-        "{body}"
-    );
-    assert_eq!(
-        *f.injector.calls.lock().unwrap(),
-        vec![(27, "no id message".to_string())]
-    );
-    f.store.with(|conn| {
-        let (source, action): (String, Option<String>) = conn
-            .query_row(
-                "SELECT identity_source, action_id FROM inject_queue WHERE session_id=?1",
-                ["ses-task7a-extra"],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(source, "no_id");
-        assert_eq!(action, None);
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM opencode_action_arbitration",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
-    });
+    // D23 NativeOnly：OpenCode 旧终端注入通道已停用，必须 409 OC_LEGACY_DISABLED 且零写。
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reasonCode"], "OC_LEGACY_DISABLED");
+    f.assert_no_effects();
 }
 
 #[tokio::test]
@@ -12560,7 +13030,7 @@ async fn winclose_task_7a_restart_frozen_head_never_replays_or_blocks_later_acti
     });
     let (status, trigger) = f.send("trigger C", Some("act_7a_trigger"), false).await;
     assert_eq!(status, StatusCode::CONFLICT, "{trigger}");
-    assert_eq!(trigger["reasonCode"], "OC_ACTION_TARGET_UNAVAILABLE");
+    assert_eq!(trigger["reasonCode"], "OC_LEGACY_DISABLED");
     assert!(f.injector.calls.lock().unwrap().is_empty());
     assert!(f.injector.keys.lock().unwrap().is_empty());
     f.store.with(|conn| {
@@ -12785,4 +13255,3412 @@ async fn winclose_task_7a_no_id_settle_failure_reopen_never_resends() {
 #[tokio::test]
 async fn winclose_task_7a_claude_settle_failure_reopen_never_resends() {
     task_7a_settle_failure_reopen_does_not_resend(AgentType::Claude).await;
+}
+
+// =========================================================================
+// T4（A04）逐操作修订号锁（capabilityRevision / objectRevision / rowRevision）
+// =========================================================================
+
+async fn fetch_view_json(app: &Router, cookie: &str, session_id: &str) -> (StatusCode, Value) {
+    let uri = format!("/m/api/v1/opencode/view?session_id={session_id}");
+    let (status, text) = call(app, opencode_http::req("GET", &uri, Some(cookie), None)).await;
+    let body = if text.is_empty() {
+        Value::Null
+    } else {
+        json(&text)
+    };
+    (status, body)
+}
+
+fn req_with_revisions(
+    cookie: &str,
+    body: String,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+    row_revision: Option<&str>,
+) -> Request<Body> {
+    let mut request = opencode_http::req(
+        "POST",
+        "/m/api/v1/opencode/actions",
+        Some(cookie),
+        Some(body),
+    );
+    let headers = request.headers_mut();
+    if let Some(cap) = capability_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-capability-revision"),
+            axum::http::HeaderValue::from_str(cap).expect("capability header"),
+        );
+    }
+    if let Some(obj) = object_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-object-revision"),
+            axum::http::HeaderValue::from_str(obj).expect("object header"),
+        );
+    }
+    if let Some(row) = row_revision {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-opencode-outbox-row-revision"),
+            axum::http::HeaderValue::from_str(row).expect("row header"),
+        );
+    }
+    request
+}
+
+async fn post_at_view(f: &FirstSendFixture, view: &Value, body: String) -> (StatusCode, String) {
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("view must emit capabilityRevision");
+    call(
+        &f.app,
+        req_with_revisions(COOKIE, body, Some(cap), None, None),
+    )
+    .await
+}
+
+fn stop_body(session_id: &str, binding: &str, action_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "stop_session" }
+    })
+    .to_string()
+}
+
+fn retract_inbox_body(session_id: &str, binding: &str, action_id: &str, item_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "retract", "itemId": item_id }
+    })
+    .to_string()
+}
+
+fn promote_inbox_body(session_id: &str, binding: &str, action_id: &str, item_id: &str) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "promote_inbox", "itemId": item_id }
+    })
+    .to_string()
+}
+
+fn prioritize_outbox_body(
+    session_id: &str,
+    binding: &str,
+    action_id: &str,
+    target_action_id: &str,
+) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": { "kind": "prioritize_outbox", "targetActionId": target_action_id }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn per_op_object_revision_plain_text_send_with_observed_view_succeeds() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v1_status, view1) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v1_status, StatusCode::OK, "{view1}");
+    let cap1 = view1["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision must be emitted")
+        .to_owned();
+    assert!(!cap1.is_empty());
+
+    // 同一事实重复读取必须得到完全一致的 capabilityRevision。
+    let (v2_status, view2) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v2_status, StatusCode::OK, "{view2}");
+    assert_eq!(view2["capabilityRevision"].as_str(), Some(cap1.as_str()));
+
+    let action_id = "act_per_op_rev_ok";
+    let (status, text) = post_at_view(
+        &f,
+        &view1,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello rev"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_missing_duplicate_stale_wrong_device_and_cross_window() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+
+    // 1) 缺失头
+    let (s_missing, t_missing) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, &f.binding_token, "act_rev_missing", "m"),
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_missing, StatusCode::CONFLICT, "{t_missing}");
+
+    // 2) 重复头（multi-header）
+    let mut dup_req = req_with_revisions(
+        COOKIE,
+        send_body(&f.session_id, &f.binding_token, "act_rev_dup", "d"),
+        Some(&cap),
+        None,
+        None,
+    );
+    dup_req.headers_mut().append(
+        axum::http::header::HeaderName::from_static("x-opencode-capability-revision"),
+        axum::http::HeaderValue::from_str(&cap).unwrap(),
+    );
+    let (s_dup, t_dup) = call(&f.app, dup_req).await;
+    assert_eq!(s_dup, StatusCode::BAD_REQUEST, "{t_dup}");
+
+    // 3) 陈旧头
+    let (s_stale, t_stale) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, &f.binding_token, "act_rev_stale", "s"),
+            Some("cap-v1-stale"),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_stale, StatusCode::CONFLICT, "{t_stale}");
+
+    // 4) 错设备
+    let other_device = "dev-per-op-other";
+    f.store
+        .with(|conn| {
+            persist_device(
+                conn,
+                &NewDevice {
+                    id: other_device.to_owned(),
+                    name: "other".to_owned(),
+                    ua: "ua-per-op-other".to_owned(),
+                    origin_ip: "127.0.0.1#per-op-other".to_owned(),
+                    via: "lan".to_owned(),
+                    paired_at: chrono::Utc::now().timestamp_millis(),
+                },
+            )
+        })
+        .unwrap();
+    let other_cookie = format!("mam_device={other_device}");
+    let (s_dev, t_dev) = call(
+        &f.app,
+        req_with_revisions(
+            &other_cookie,
+            send_body(&f.session_id, &f.binding_token, "act_rev_wrong_dev", "w"),
+            Some(&cap),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(s_dev, StatusCode::CONFLICT | StatusCode::FORBIDDEN),
+        "wrong device must fail: {s_dev} {t_dev}"
+    );
+
+    // 5) 跨窗口 token
+    let (s_win, t_win) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            send_body(&f.session_id, "tok_other_window", "act_rev_cross_win", "x"),
+            Some(&cap),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_win, StatusCode::CONFLICT, "{t_win}");
+
+    assert_eq!(f.service.prompt_posts(), 0, "所有拒绝均不得写出上游");
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_stop_retract_promote_when_object_revision_stale() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+
+    // Stop with stale turn revision -> 409, zero upstream writes
+    let (s_stop, t_stop) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            stop_body(&f.session_id, &f.binding_token, "act_rev_stop_stale"),
+            Some(&cap),
+            Some("turn-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_stop, StatusCode::CONFLICT, "{t_stop}");
+
+    // Native retract with stale inbox revision -> 409
+    let (s_retract, t_retract) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            retract_inbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_retract_stale",
+                "inb_1",
+            ),
+            Some(&cap),
+            Some("inbox-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_retract, StatusCode::CONFLICT, "{t_retract}");
+
+    // Native promote with stale inbox revision -> 409
+    let (s_promote, t_promote) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            promote_inbox_body(
+                &f.session_id,
+                &f.binding_token,
+                "act_rev_promote_stale",
+                "inb_1",
+            ),
+            Some(&cap),
+            Some("inbox-v1-stale"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s_promote, StatusCode::CONFLICT, "{t_promote}");
+
+    assert_eq!(f.service.prompt_posts(), 0);
+}
+
+fn prioritize_outbox_body_with_state(
+    session_id: &str,
+    binding: &str,
+    action_id: &str,
+    target_action_id: &str,
+    expected_state: &str,
+) -> String {
+    json!({
+        "actionId": action_id,
+        "sessionId": session_id,
+        "bindingToken": binding,
+        "operation": {
+            "kind": "prioritize_outbox",
+            "targetActionId": target_action_id,
+            "expectedState": expected_state,
+        }
+    })
+    .to_string()
+}
+
+async fn wait_view_runtime_state(f: &FirstSendFixture, sid: &str, expected_prefix: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = wait_view(&f.app, &f.home, &f.sources, sid).await;
+        if view["runtimeState"]
+            .as_str()
+            .is_some_and(|s| s == expected_prefix || s.starts_with(&format!("{expected_prefix}:")))
+        {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for runtimeState={expected_prefix}, last={view}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_outbox_row_revision(f: &FirstSendFixture, target_action_id: &str) -> String {
+    let snapshot = product_outbox(f).await;
+    snapshot["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["actionId"] == target_action_id)
+                .and_then(|item| item["rowRevision"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| panic!("missing rowRevision for {target_action_id}: {snapshot}"))
+}
+
+#[tokio::test]
+async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_changes() {
+    let _serial = fixture_serial_guard().await;
+    // Part 1: 保留原“不存在的行”反例（row stale / turn stale 均 409 且零写）。
+    {
+        let f = start_case(Case::RegisteredA).await;
+        let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+        assert_eq!(v_status, StatusCode::OK, "{view}");
+        let cap = view["capabilityRevision"]
+            .as_str()
+            .expect("capabilityRevision")
+            .to_owned();
+
+        // (a) changed row revision
+        let (s_row, t_row) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body(
+                    &f.session_id,
+                    &f.binding_token,
+                    "act_rev_prio_row_stale",
+                    "act_missing_row",
+                ),
+                Some(&cap),
+                view["objectRevision"].as_str(),
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        assert_eq!(s_row, StatusCode::CONFLICT, "{t_row}");
+
+        // (b) changed turn revision (same row header, wrong turn header)
+        let (s_turn, t_turn) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body(
+                    &f.session_id,
+                    &f.binding_token,
+                    "act_rev_prio_turn_stale",
+                    "act_missing_row",
+                ),
+                Some(&cap),
+                Some("turn-v1-changed"),
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        assert_eq!(s_turn, StatusCode::CONFLICT, "{t_turn}");
+
+        assert_eq!(f.service.prompt_posts(), 0);
+    }
+
+    // Part 2: 经正常路径生成真实可操作待发项（先建立 route_version=1），验证空闲“立即发送”正例 + 仅行变化反例 + 空闲变忙拒绝。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let view_init = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (init_st, init_tx) = post_at_view(
+            &f,
+            &view_init,
+            send_body(&sid, &token, "act_g3_idle_seed", "建立路由的首条消息"),
+        )
+        .await;
+        assert_eq!(init_st, StatusCode::OK, "g3 idle seed: {init_tx}");
+        // 先暂停入队（产生真实 queued 行，且入队时为 busy 回合）。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 99}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_st, p_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_idle_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "g3 idle pause: {p_tx}");
+        let view_q = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (q_st, q_tx) = post_at_view(
+            &f,
+            &view_q,
+            send_body(&sid, &token, "act_g3_idle_target", "G3空闲立即发送"),
+        )
+        .await;
+        assert_eq!(q_st, StatusCode::OK, "g3 idle enqueue: {q_tx}");
+        assert_eq!(json(&q_tx)["state"], "queued", "{q_tx}");
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_st, r_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_idle_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_st, StatusCode::OK, "g3 idle resume: {r_tx}");
+        let row_rev = wait_outbox_row_revision(&f, "act_g3_idle_target").await;
+
+        // 空闲变忙反例：expectedState="idle" 但当前服务仍 busy -> 拒绝且零写出。
+        let view_busy = wait_view_runtime_state(&f, &sid, "running").await;
+        let cap_busy = view_busy["capabilityRevision"]
+            .as_str()
+            .expect("cap busy")
+            .to_owned();
+        let posts_before_idle = f.service.prompt_posts();
+        assert_eq!(
+            posts_before_idle, 1,
+            "only seed message should be sent so far"
+        );
+        let (b_st, b_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_when_busy",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_busy),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(
+            b_st,
+            StatusCode::CONFLICT,
+            "expected idle when busy: {b_tx}"
+        );
+        assert_eq!(json(&b_tx)["reasonCode"], "OC_ACTION_CONFLICT", "{b_tx}");
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_idle,
+            "busy rejection must be zero write"
+        );
+
+        // 切到空闲：追加 idle 终态记录并更新 session_activity，等待权威视图观测到 idle。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 120}));
+        f.service.state.messages.lock().unwrap().push(json!({
+            "id": "msg_g3_idle_end",
+            "type": "idle",
+            "time": { "created": 120 },
+            "outcome": "succeeded"
+        }));
+        let view_idle = wait_view_runtime_state(&f, &sid, "idle").await;
+        assert!(
+            view_idle["objectRevision"].is_null(),
+            "idle view must not emit busy objectRevision: {view_idle}"
+        );
+        let cap_idle = view_idle["capabilityRevision"]
+            .as_str()
+            .expect("cap idle")
+            .to_owned();
+        let (sr_st, sr_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_row_stale",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_idle),
+                None,
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        assert_eq!(sr_st, StatusCode::CONFLICT, "row stale: {sr_tx}");
+        assert_eq!(f.service.prompt_posts(), posts_before_idle);
+
+        // 空闲立即发送正例：无 objectRevision，仅传 capabilityRevision + outboxRowRevision -> 交付 1 次，delivery=queue，无打断！
+        let (ok_st, ok_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_idle_ok",
+                    "act_g3_idle_target",
+                    "idle",
+                ),
+                Some(&cap_idle),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "idle send ok: {ok_tx}");
+        assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
+        assert!(
+            json(&ok_tx)["reasonCode"].is_null(),
+            "idle send must not stamp steered_interrupt: {ok_tx}"
+        );
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_idle + 1,
+            "idle send must deliver once"
+        );
+        let last_body = f
+            .service
+            .prompt_bodies()
+            .into_iter()
+            .last()
+            .expect("prompt body");
+        assert_eq!(last_body["delivery"], json!("queue"), "{last_body}");
+        assert_eq!(
+            last_body["id"],
+            json!("msg_act_g3_idle_target"),
+            "{last_body}"
+        );
+    }
+
+    // Part 3: 经正常路径生成真实可操作待发项（先建立 route_version=1），验证运行中“插队”三修订独立校验正例 + 仅行/仅回合变化反例。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let view_init = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (init_st, init_tx) = post_at_view(
+            &f,
+            &view_init,
+            send_body(&sid, &token, "act_g3_busy_seed", "建立路由的首条消息"),
+        )
+        .await;
+        assert_eq!(init_st, StatusCode::OK, "g3 busy seed: {init_tx}");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_st, p_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_busy_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "g3 busy pause: {p_tx}");
+        let view_q = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (q_st, q_tx) = post_at_view(
+            &f,
+            &view_q,
+            send_body(&sid, &token, "act_g3_busy_target", "G3忙时插队"),
+        )
+        .await;
+        assert_eq!(q_st, StatusCode::OK, "g3 busy enqueue: {q_tx}");
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_st, r_tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_g3_busy_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_st, StatusCode::OK, "g3 busy resume: {r_tx}");
+        let row_rev = wait_outbox_row_revision(&f, "act_g3_busy_target").await;
+        let view_busy = wait_view_runtime_state(&f, &sid, "running").await;
+        let cap_busy = view_busy["capabilityRevision"]
+            .as_str()
+            .expect("cap busy")
+            .to_owned();
+        let turn_obj = view_busy["objectRevision"]
+            .as_str()
+            .expect("busy objectRevision")
+            .to_owned();
+
+        // 仅行变化反例（回合正确，行修订错）-> 409
+        let (r_bad, r_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_row_stale",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some(&turn_obj),
+                Some("row-v1-stale"),
+            ),
+        )
+        .await;
+        let posts_before_busy = f.service.prompt_posts();
+        assert_eq!(
+            posts_before_busy, 1,
+            "only seed message should be sent so far"
+        );
+        assert_eq!(r_bad, StatusCode::CONFLICT, "row stale: {r_tx}");
+
+        // 仅回合变化反例（行正确，回合修订错）-> 409
+        let (t_bad, t_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_turn_stale",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some("turn-v1-changed"),
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(t_bad, StatusCode::CONFLICT, "turn stale: {t_tx}");
+        assert_eq!(f.service.prompt_posts(), posts_before_busy);
+
+        // 忙时插队正例（三修订均正确）-> 交付 1 次，delivery=steer，reasonCode=steered_interrupt
+        let (ok_st, ok_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_g3_busy_ok",
+                    "act_g3_busy_target",
+                    "busy",
+                ),
+                Some(&cap_busy),
+                Some(&turn_obj),
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "busy prioritize ok: {ok_tx}");
+        assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
+        assert_eq!(
+            json(&ok_tx)["reasonCode"],
+            "steered_interrupt",
+            "busy steer must stamp steered_interrupt: {ok_tx}"
+        );
+        assert_eq!(
+            f.service.prompt_posts(),
+            posts_before_busy + 1,
+            "busy steer must deliver once"
+        );
+        let last_body = f
+            .service
+            .prompt_bodies()
+            .into_iter()
+            .last()
+            .expect("prompt body");
+        assert_eq!(last_body["delivery"], json!("steer"), "{last_body}");
+        assert_eq!(
+            last_body["id"],
+            json!("msg_act_g3_busy_target"),
+            "{last_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn per_op_managed_send_is_delivered_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let confirmations_before = f.plugin.confirmations();
+    let action_id = "act_per_op_send";
+    let body = send_body(&f.session_id, &f.binding_token, action_id, "hello per op");
+
+    let (s1, t1) = post_at_view(&f, &view, body.clone()).await;
+    assert_eq!(s1, StatusCode::OK, "first send failed: {t1}");
+    let j1 = json(&t1);
+    assert_eq!(j1["state"], "confirmed", "{j1}");
+    assert_eq!(j1["nativeId"], "msg_act_per_op_send", "{j1}");
+    assert!(
+        f.plugin.confirmations() > confirmations_before,
+        "plugin confirmations must increase"
+    );
+
+    // 同一 actionId 重放：只读返回既有确认，零第二次写出。
+    let (s2, t2) = post_at_view(&f, &view, body).await;
+    assert_eq!(s2, StatusCode::OK, "replay send failed: {t2}");
+    let j2 = json(&t2);
+    assert_eq!(j2["state"], "confirmed", "{j2}");
+    assert_eq!(j2["nativeId"], "msg_act_per_op_send", "{j2}");
+    assert_eq!(f.service.prompt_posts(), 1, "must post prompt exactly once");
+    assert_eq!(
+        f.service.writes(),
+        1,
+        "must perform exactly one upstream write"
+    );
+}
+
+#[tokio::test]
+async fn per_op_managed_without_steer_sends_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+
+    // 从锁定契约中移除 promote_inbox 与 steer 投递词，保留 queue。
+    let mut contract = f.service.contract();
+    if let Some(paths) = contract.get_mut("paths").and_then(Value::as_object_mut) {
+        if let Some(item) = paths.get_mut("/api/session/{sessionID}/inbox/{inboxID}") {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("patch");
+            }
+        }
+    }
+    if let Ok(raw) = serde_json::to_string(&contract) {
+        let stripped = raw.replace("\"steer\"", "\"queue\"");
+        if let Ok(parsed) = serde_json::from_str::<Value>(&stripped) {
+            contract = parsed;
+        }
+    }
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_per_op_no_steer",
+            "hello queue only",
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "queue-only send must succeed: {text}"
+    );
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+    assert!(
+        f.service
+            .paths()
+            .iter()
+            .all(|p| !p.starts_with("PATCH ") && !p.contains("/promote")),
+        "no promote/steer calls allowed: {:?}",
+        f.service.paths()
+    );
+
+    // 破坏 prompt 关联 ID 回显：必须零写出拒绝。
+    let mut broken = f.service.contract();
+    if let Some(prompt_op) = broken
+        .pointer_mut("/paths/~1api~1session~1{sessionID}~1prompt/post")
+        .and_then(Value::as_object_mut)
+    {
+        prompt_op.remove("responses");
+    }
+    f.service.set_contract(broken);
+    let broken_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let (s_broken, t_broken) = post_at_view(
+        &f,
+        &broken_view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_per_op_broken_id",
+            "must reject",
+        ),
+    )
+    .await;
+    assert_eq!(s_broken, StatusCode::CONFLICT, "{t_broken}");
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "broken correlation id echo must not issue prompt write"
+    );
+}
+
+#[tokio::test]
+async fn per_op_pending_write_guard_blocks_at_start_for_form_and_permission() {
+    let _serial = fixture_serial_guard().await;
+    for is_form in [true, false] {
+        let f = production_case(Case::RegisteredA).await;
+        f.service.seed_permission(&f.session_id);
+        if is_form {
+            f.service.state.form_mode.store(true, Ordering::SeqCst);
+            *f.service.state.form_status.lock().unwrap() = "pending".to_string();
+        }
+        let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        let writes_before = f.service.writes();
+
+        // 1. 普通发送必须被阻塞（零写出、零入队）
+        let (s_send, t_send) = post_at_view(
+            &f,
+            &view,
+            send_body(
+                &f.session_id,
+                &f.binding_token,
+                if is_form {
+                    "act_pwg_start_form_send"
+                } else {
+                    "act_pwg_start_perm_send"
+                },
+                "blocked while pending",
+            ),
+        )
+        .await;
+        assert_eq!(
+            s_send,
+            StatusCode::CONFLICT,
+            "send must be blocked when pending (is_form={is_form}): {t_send}"
+        );
+        assert_eq!(
+            f.service.writes(),
+            writes_before,
+            "blocked send must produce 0 upstream writes (is_form={is_form})"
+        );
+
+        // 2. 原待答表单或原审批仍可直接提交
+        let pending_item = view["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == if is_form { "form" } else { "permission" })
+            .expect("pending item must be visible");
+        let resolve_body = if is_form {
+            json!({
+                "actionId": "act_pwg_start_resolve_form",
+                "sessionId": f.session_id,
+                "bindingToken": f.binding_token,
+                "operation": {
+                    "kind": "answer",
+                    "formId": "frm-lane",
+                    "contextToken": pending_item["context_token"],
+                    "answers": { "q0": { "kind": "text", "value": "ok" } }
+                }
+            })
+        } else {
+            json!({
+                "actionId": "act_pwg_start_resolve_perm",
+                "sessionId": f.session_id,
+                "bindingToken": f.binding_token,
+                "operation": {
+                    "kind": "decide",
+                    "requestId": "permission-lane",
+                    "decision": "once",
+                    "contextToken": pending_item["context_token"]
+                }
+            })
+        };
+        let (s_res, t_res) = post_at_view(&f, &view, resolve_body.to_string()).await;
+        assert_eq!(
+            s_res,
+            StatusCode::OK,
+            "original pending item must remain submittable (is_form={is_form}): {t_res}"
+        );
+
+        // 3. 解除阻塞后不得自动重放被拒动作；显式新点击恰一次写出
+        let writes_after_resolve = f.service.writes();
+        let clear_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+        assert_eq!(
+            f.service.writes(),
+            writes_after_resolve,
+            "clearing block must not replay rejected clicks (is_form={is_form})"
+        );
+        let (s_new, t_new) = post_at_view(
+            &f,
+            &clear_view,
+            send_body(
+                &f.session_id,
+                &f.binding_token,
+                if is_form {
+                    "act_pwg_after_form_send"
+                } else {
+                    "act_pwg_after_perm_send"
+                },
+                "explicit new click",
+            ),
+        )
+        .await;
+        assert_eq!(
+            s_new,
+            StatusCode::OK,
+            "new click after clearing block must succeed (is_form={is_form}): {t_new}"
+        );
+        assert_eq!(f.service.prompt_posts(), 1, "exactly one new prompt write");
+    }
+}
+
+#[tokio::test]
+async fn per_op_persisted_revocation_enforced_in_view_and_runtime() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view0 = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let ev0 = &view0["windowsAdmissionEvidence"];
+    let launch_form = ev0["launchForm"].as_str().expect("launchForm").to_owned();
+    let tui_sha = ev0["tuiSha256"].as_str().expect("tuiSha256").to_owned();
+    let service_sha = ev0["serviceSha256"]
+        .as_str()
+        .expect("serviceSha256")
+        .to_owned();
+    let contract_sha = ev0["contractSha256"]
+        .as_str()
+        .expect("contractSha256")
+        .to_owned();
+
+    // 先完成一次正常发送，用于验证后续身份撤销下既有动作仍只读可读。
+    let (s_ok, t_ok) = post_at_view(
+        &f,
+        &view0,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_existing_ok",
+            "before revocation",
+        ),
+    )
+    .await;
+    assert_eq!(s_ok, StatusCode::OK, "initial send must succeed: {t_ok}");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 1. 写入操作级反例撤销（仅 send）
+    f.store
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_revocations \
+                 (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+                 VALUES ('operation', 'windows', ?1, ?2, ?3, ?4, 'send', 'OC_CONTRACT_ID_UNSUPPORTED', 1000)",
+                rusqlite::params![launch_form, tui_sha, service_sha, contract_sha],
+            )
+            .expect("insert op revocation");
+            Ok::<(), String>(())
+        })
+        .expect("store op revocation");
+
+    let view_op = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let ops_op = view_op["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .unwrap();
+    let send_op = ops_op.iter().find(|o| o["operation"] == "send").unwrap();
+    let stop_op = ops_op
+        .iter()
+        .find(|o| o["operation"] == "stop_session")
+        .unwrap();
+    assert_eq!(
+        send_op["allowed"], false,
+        "revoked send must be disallowed in view"
+    );
+    assert_eq!(
+        stop_op["allowed"], true,
+        "other operation must stay allowed"
+    );
+
+    let (s_blk, t_blk) = post_at_view(
+        &f,
+        &view_op,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_op_blocked",
+            "must be blocked",
+        ),
+    )
+    .await;
+    assert_eq!(
+        s_blk,
+        StatusCode::CONFLICT,
+        "revoked send must fail closed: {t_blk}"
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "revoked send must emit 0 new prompt writes"
+    );
+
+    // 2. 写入更高优先级的身份级反例撤销（覆盖所有操作）
+    f.store
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_revocations \
+                 (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+                 VALUES ('identity', 'windows', ?1, ?2, ?3, '', '', 'OC_GATE_SEMANTICS_UNPROVEN', 2000)",
+                rusqlite::params![launch_form, tui_sha, service_sha],
+            )
+            .expect("insert identity revocation");
+            Ok::<(), String>(())
+        })
+        .expect("store identity revocation");
+
+    let view_id = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    for op in view_id["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .unwrap()
+    {
+        let name = op["operation"].as_str().unwrap();
+        let read_only = matches!(
+            name,
+            "read_messages" | "read_agents" | "read_inbox" | "read_pending"
+        );
+        if !read_only {
+            assert_eq!(
+                op["allowed"], false,
+                "identity revocation must block {name} in view"
+            );
+        }
+    }
+
+    let (s_stop, t_stop) = post_at_view(
+        &f,
+        &view_id,
+        stop_body(&f.session_id, &f.binding_token, "act_rev_id_stop_blocked"),
+    )
+    .await;
+    assert_eq!(
+        s_stop,
+        StatusCode::CONFLICT,
+        "identity revocation must block stop at runtime: {t_stop}"
+    );
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 既有已确认动作仍可只读回显（零重放）。
+    let (s_ro, t_ro) = post_at_view(
+        &f,
+        &view_id,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rev_existing_ok",
+            "before revocation",
+        ),
+    )
+    .await;
+    assert_eq!(
+        s_ro,
+        StatusCode::OK,
+        "existing action readback must remain intact: {t_ro}"
+    );
+    assert_eq!(json(&t_ro)["state"], "confirmed");
+    assert_eq!(f.service.prompt_posts(), 1);
+}
+
+#[tokio::test]
+async fn per_op_queue_legacy_missing_evidence_blocks_auto_dispatch() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    // 正常首条纯文本发送先确认成功，拿到已登记的本地队列作用域与动作账本形态。
+    let (s1, t1) = post_at_view(
+        &f,
+        &view,
+        send_body(&f.session_id, &f.binding_token, "act_q_legacy_seed", "seed"),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{t1}");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 模拟迁移前遗留的排队行：三列回合证据均为 NULL；worker 与 flush 都绝不自动派发。
+    f.store.with(|conn| {
+        conn.execute(
+            "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+             SELECT 'act_q_legacy_null',device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,'send','sha-legacy','queued',NULL,created_at+1,updated_at+1 \
+             FROM opencode_native_actions WHERE action_id='act_q_legacy_seed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,previous_turn_id,started_turn_id,turn_terminal_evidence) \
+             VALUES ('act_q_legacy_null',?1,'{}','legacy null evidence',0,NULL,NULL,NULL)",
+            [&f.session_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_actions(action_id,scope,route_version) \
+             SELECT 'act_q_legacy_null',scope,route_version FROM opencode_windows_queue_actions WHERE action_id='act_q_legacy_seed'",
+            [],
+        )
+        .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let state: String = f.store.with(|conn| {
+        conn.query_row(
+            "SELECT state FROM opencode_native_actions WHERE action_id='act_q_legacy_null'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        state, "queued",
+        "legacy row missing turn evidence must stay queued"
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "must not auto-dispatch legacy row"
+    );
+}
+
+#[tokio::test]
+async fn per_op_queue_direct_steer_without_outbox_row_is_rejected() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let (v_status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(v_status, StatusCode::OK, "{view}");
+    let cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision")
+        .to_owned();
+    let obj = view["objectRevision"]
+        .as_str()
+        .expect("objectRevision")
+        .to_owned();
+    let steer_body = serde_json::json!({
+        "actionId": "act_direct_steer_rejected",
+        "sessionId": f.session_id,
+        "bindingToken": f.binding_token,
+        "operation": {
+            "kind": "send",
+            "text": "direct steer without outbox row",
+            "clientMessageId": "msg_act_direct_steer_rejected",
+            "delivery": "steer",
+            "attachmentPaths": []
+        }
+    })
+    .to_string();
+    let (status, reply) = call(
+        &f.app,
+        req_with_revisions(COOKIE, steer_body, Some(&cap), Some(&obj), None),
+    )
+    .await;
+    assert!(
+        matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+        ),
+        "direct steer without outbox row must be rejected: {status} {reply}"
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        0,
+        "must produce zero upstream writes"
+    );
+}
+
+#[tokio::test]
+async fn rework_nullable_delivery_registered_a_sends_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    // 用真实的 nullable `$ref` union 替换 prompt.delivery（其它字段沿用合成服务当前契约）。
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["admissionRecorded"], false, "{send}");
+    assert_eq!(send["contractSupported"], true, "{send}");
+    assert_eq!(send["allowed"], true, "{send}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], true,
+        "{view}"
+    );
+
+    let before_messages = f.service.state.messages.lock().unwrap().len();
+    let action_id = "act_rework_nullable_delivery_ok";
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello nullable"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+    let after_messages = f.service.state.messages.lock().unwrap();
+    assert_eq!(after_messages.len(), before_messages + 1);
+    assert!(
+        after_messages
+            .iter()
+            .any(|msg| msg["id"].as_str() == Some("msg_act_rework_nullable_delivery_ok")),
+        "formal message page must contain msg_<actionId>: {:?}",
+        *after_messages
+    );
+}
+
+#[tokio::test]
+async fn rework_steer_only_nullable_delivery_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["components"]["schemas"]["Session.Inbox.Delivery"]["enum"] = json!(["steer"]);
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_steer_only",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn rework_missing_correlation_id_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/Session.Inbox.Delivery" },
+            { "type": "null" }
+        ]
+    });
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["responses"]["200"]["content"]
+        ["application/json"]["schema"] = json!({
+        "type": "object",
+        "properties": { "sessionID": { "type": "string" } }
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_missing_id",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn rework_recursive_ref_delivery_rejects_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let mut contract = f.service.contract();
+    contract["components"]["schemas"]["DeliveryCycleA"] = json!({
+        "anyOf": [
+            { "$ref": "#/components/schemas/DeliveryCycleB" },
+            { "type": "null" }
+        ]
+    });
+    contract["components"]["schemas"]["DeliveryCycleB"] = json!({
+        "$ref": "#/components/schemas/DeliveryCycleA"
+    });
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["delivery"] = json!({
+        "$ref": "#/components/schemas/DeliveryCycleA"
+    });
+    f.service.set_contract(contract);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let send = view["windowsAdmissionEvidence"]["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .find(|op| op["operation"] == "send")
+        .expect("send entry");
+    assert_eq!(send["contractSupported"], false, "{send}");
+    assert_eq!(send["allowed"], false, "{send}");
+    assert_eq!(
+        view["operationDecisions"]["send"]["allowed"], false,
+        "{view}"
+    );
+
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_cycle_ref",
+            "should reject",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+#[tokio::test]
+async fn rework_f4_reserve_persists_revisions_atomically_on_valid_first_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let expected_cap = view["capabilityRevision"]
+        .as_str()
+        .expect("capabilityRevision in view")
+        .to_owned();
+    assert!(!expected_cap.is_empty());
+
+    // 稳定视图重复刷新后，合法首发仍恰好 1 次。
+    let view2 = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    assert_eq!(
+        view2["capabilityRevision"].as_str(),
+        Some(expected_cap.as_str()),
+        "stable refresh must keep capabilityRevision unchanged"
+    );
+
+    let action_id = "act_rework_f4_atomic_rev";
+    let (status, text) = post_at_view(
+        &f,
+        &view2,
+        send_body(&f.session_id, &f.binding_token, action_id, "hello f4"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = json(&text);
+    assert_eq!(body["state"], "confirmed", "{body}");
+    assert_eq!(f.service.prompt_posts(), 1);
+    assert_eq!(f.service.writes(), 1);
+
+    let stored_cap: Option<String> = f.store.with(|conn| {
+        conn.query_row(
+            "SELECT capability_revision FROM opencode_native_actions WHERE action_id = ?1",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    // G4：首发前 view2 尚无持久化路由（route_version=None）；认领 route_version=1 后，
+    // 账本持久化的 capability_revision 必须与落定路由后的视图同口径，且与首发前不同。
+    let view_after = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    let post_route_cap = view_after["capabilityRevision"]
+        .as_str()
+        .expect("post-route capabilityRevision in view");
+    assert_eq!(
+        stored_cap.as_deref(),
+        Some(post_route_cap),
+        "capability_revision must match post-route view revision (pre={expected_cap} post={post_route_cap})"
+    );
+    assert_ne!(
+        post_route_cap, expected_cap,
+        "route_version=None -> Some(1) should produce distinct capabilityRevision"
+    );
+}
+
+#[tokio::test]
+async fn rework_f4_rejects_stale_capability_revision_with_zero_writes() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let stale_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+
+    // 契约变更后刷新，产生新的 capabilityRevision。
+    let mut contract = f.service.contract();
+    contract["paths"]["/api/session/{sessionID}/prompt"]["post"]["description"] =
+        json!("contract-drift-f4");
+    f.service.set_contract(contract);
+    let fresh_view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
+    assert_ne!(
+        stale_view["capabilityRevision"], fresh_view["capabilityRevision"],
+        "contract-only drift must rotate capabilityRevision"
+    );
+
+    let (status, text) = post_at_view(
+        &f,
+        &stale_view,
+        send_body(
+            &f.session_id,
+            &f.binding_token,
+            "act_rework_f4_stale_cap",
+            "must not write",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("OC_BINDING_STALE"),
+        "expected OC_BINDING_STALE, got {text}"
+    );
+    assert_eq!(f.service.prompt_posts(), 0);
+    assert_eq!(f.service.writes(), 0);
+}
+
+fn seed_f5_assistant_reply(
+    service: &SendService,
+    reply_id: &str,
+    parent_user_id: &str,
+    finish: &str,
+    completed: Option<i64>,
+    interrupted: bool,
+) {
+    let mut messages = service.state.messages.lock().unwrap();
+    let created = messages.len() as i64 + 1;
+    let mut time = json!({ "created": created });
+    if let Some(done) = completed {
+        time["completed"] = json!(done);
+    }
+    let mut record = json!({
+        "type": "assistant",
+        "id": reply_id,
+        "parentID": parent_user_id,
+        "finish": finish,
+        "time": time,
+        "text": "ok",
+    });
+    if interrupted {
+        record["interrupted"] = json!(true);
+    }
+    messages.push(record);
+}
+
+#[tokio::test]
+async fn rework_f5_sequential_relay_waits_for_busy_confirmed_and_natural_end() {
+    let _serial = fixture_serial_guard().await;
+    // 子场景 A：原回合仍忙时入队；仅将 time.idle >= time.busy 而不给助手完成证据时，
+    // 绝不得推导 natural_end 或自动派发首项。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 99}));
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (status, text) = post_action(
+            &f,
+            json!({
+                "actionId": "act_rework_f5_busy_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pause failed: {text}");
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (status, text) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_rework_f5_busy_a", "忙时入队"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "enqueue busy_a: {text}");
+        assert_eq!(json(&text)["state"], "queued", "{text}");
+        assert_eq!(f.service.prompt_posts(), 0, "暂停期间零派发");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (status, text) = post_action(
+            &f,
+            json!({
+                "actionId": "act_rework_f5_busy_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resume failed: {text}");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(f.service.prompt_posts(), 0, "原回合仍忙时恢复不得派发");
+
+        // 仅翻转 time.idle >= time.busy（无助手完成证据）：保持 Unknown/Active，不得派发。
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        assert_eq!(
+            f.service.prompt_posts(),
+            0,
+            "缺少正向助手终态证据时不得仅凭 time.idle >= time.busy 放行"
+        );
+    }
+
+    // 子场景 B：无在途原回合（no_previous_proven）时暂停入队甲、乙、丙；
+    // 恢复后严格按 甲 confirmed -> 甲自然结束 -> 乙 confirmed -> 乙自然结束 -> 丙 confirmed 接力。
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (status, text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_rework_f5_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pause failed: {text}");
+    assert_eq!(f.service.prompt_posts(), 0);
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    for (id, msg) in [
+        ("act_rework_f5_a", "甲"),
+        ("act_rework_f5_b", "乙"),
+        ("act_rework_f5_c", "丙"),
+    ] {
+        let (status, text) = post_at_view(&f, &view, send_body(&sid, &token, id, msg)).await;
+        assert_eq!(status, StatusCode::OK, "enqueue {id}: {text}");
+        assert_eq!(json(&text)["state"], "queued", "{id}: {text}");
+    }
+    assert_eq!(f.service.prompt_posts(), 0, "暂停期间零派发");
+
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (status, text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_rework_f5_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resume failed: {text}");
+
+    // 模拟生产环境 lib.rs 每 COLLECT_CADENCE_MS = 2s 的后台观察采集节拍，
+    // 防止三轮顺序接力总耗时超过 OBSERVATION_FRESH_MS (15s) 触发合法的新鲜度拒绝。
+    f.sources.collect(&f.home).await;
+    let a = wait_action_state(
+        &f.app,
+        "act_rework_f5_a",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(a["nativeId"], "msg_act_rework_f5_a");
+    assert_eq!(f.service.prompt_posts(), 1, "只应派发甲");
+
+    // 甲已 confirmed（但无回合自然结束证据）：乙不得被放行。
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "confirmed 仅证明送达，不得释放乙"
+    );
+
+    // 甲回合自然结束（关联 msg_act_rework_f5_a）：放行乙。
+    f.sources.collect(&f.home).await;
+    seed_f5_assistant_reply(
+        &f.service,
+        "reply_rework_f5_a",
+        "msg_act_rework_f5_a",
+        "stop",
+        Some(110),
+        false,
+    );
+    let b = wait_action_state(
+        &f.app,
+        "act_rework_f5_b",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(b["nativeId"], "msg_act_rework_f5_b");
+    assert_eq!(f.service.prompt_posts(), 2, "甲自然结束后应只放行乙");
+
+    // 重复事件/继续等待：无乙终态时丙不得被放行。
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(f.service.prompt_posts(), 2, "乙未自然结束不得释放丙");
+
+    // 乙回合自然结束：放行丙。
+    f.sources.collect(&f.home).await;
+    seed_f5_assistant_reply(
+        &f.service,
+        "reply_rework_f5_b",
+        "msg_act_rework_f5_b",
+        "stop",
+        Some(120),
+        false,
+    );
+    let c = wait_action_state(
+        &f.app,
+        "act_rework_f5_c",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(c["nativeId"], "msg_act_rework_f5_c");
+    assert_eq!(f.service.prompt_posts(), 3, "乙自然结束后应放行丙");
+
+    // 重复轮询零额外派发，顺序严格为甲 -> 乙 -> 丙。
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(f.service.prompt_posts(), 3, "完成后零额外派发");
+    let bodies = f.service.prompt_bodies();
+    let ids: Vec<&str> = bodies
+        .iter()
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "msg_act_rework_f5_a",
+            "msg_act_rework_f5_b",
+            "msg_act_rework_f5_c"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rework_f5_busy_unpaused_native_queue_accepts_once() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 忙时未暂停：原生 queue 受理 1 次，本地重复派发 0。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_rework_f5_busy_native", "忙时原生入队"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "busy unpaused send: {text}");
+    assert_eq!(json(&text)["state"], "confirmed", "{text}");
+    assert_eq!(f.service.prompt_posts(), 1, "忙时未暂停应只受理 1 次");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(f.service.prompt_posts(), 1, "本地队列不得重复派发");
+}
+
+#[tokio::test]
+async fn rework_f5_interrupted_turn_blocks_successor() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 无在途原回合时暂停排入甲、乙，恢复后只发甲；甲中断后乙永久不得续派。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 201}));
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (status, text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_rework_f5_int_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pause failed: {text}");
+
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    for (id, msg) in [
+        ("act_rework_f5_int_a", "甲-中断"),
+        ("act_rework_f5_int_b", "乙-禁发"),
+    ] {
+        let (status, text) = post_at_view(&f, &view, send_body(&sid, &token, id, msg)).await;
+        assert_eq!(status, StatusCode::OK, "enqueue {id}: {text}");
+        assert_eq!(json(&text)["state"], "queued", "{id}: {text}");
+    }
+
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (status, text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_rework_f5_int_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resume failed: {text}");
+
+    // 只发甲。
+    let a = wait_action_state(
+        &f.app,
+        "act_rework_f5_int_a",
+        "confirmed",
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(a["nativeId"], "msg_act_rework_f5_int_a");
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 甲被中断：乙绝对不得自动续派。
+    seed_f5_assistant_reply(
+        &f.service,
+        "reply_rework_f5_int_a",
+        "msg_act_rework_f5_int_a",
+        "abort",
+        None,
+        true,
+    );
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(f.service.prompt_posts(), 1, "甲中断后乙绝不得自动续派");
+}
+
+#[tokio::test]
+async fn rework_f6_end_to_end_settle_persists_revocation_and_rejects_after_restart() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    let count_revocations =
+        |store: &multi_agents_manager_lib::remote::pairing::DeviceStore| -> i64 {
+            store.with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM opencode_native_revocations",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count revocations")
+            })
+        };
+
+    // 1. 2xx 显式回显矛盾 messageID：经真实 settle -> record_verified_windows_revocation -> SQLite 落库。
+    f.service.override_next_prompt_reply(
+        StatusCode::OK,
+        json!({
+            "data": {
+                "messageID": "msg_contradiction_999",
+                "sessionID": sid,
+            }
+        }),
+    );
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_revoke", "触发反例撤销"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "contradicting send action: {text}");
+    let posts_after_contradiction = f.service.prompt_posts();
+    assert_eq!(
+        posts_after_contradiction, 1,
+        "contradicting send text={text}"
+    );
+
+    // 核对 SQLite 撤销行字段与派发契约摘要完全一致（只读查询，无直接 SQL INSERT）。
+    let rows: Vec<(String, String, String, String, String, String, String, String)> =
+        f.state.store.with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code
+                     FROM opencode_native_revocations",
+                )
+                .expect("prepare revocation query");
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .expect("query revocations")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect revocations")
+        });
+    assert_eq!(rows.len(), 1, "应恰好写入 1 条持久撤销行: {rows:?}");
+    let (scope, platform, launch_form, tui_sha, service_sha, contract_sha, operation, reason_code) =
+        &rows[0];
+    assert_eq!(scope, "operation");
+    assert_eq!(platform, "windows");
+    assert!(!launch_form.is_empty());
+    assert!(!tui_sha.is_empty());
+    assert!(!service_sha.is_empty());
+    let expected_contract_sha: String = {
+        use sha2::{Digest, Sha256};
+        let mut canonical = f.service.state.contract.lock().unwrap().clone();
+        canonical.sort_all_objects();
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(&canonical).unwrap_or_default());
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    assert_eq!(
+        contract_sha, &expected_contract_sha,
+        "撤销行 contract_sha256 必须精确等于派发时核验的契约摘要"
+    );
+    assert_eq!(operation, "send");
+    assert_eq!(reason_code, "OC_CONTRACT_ID_UNSUPPORTED");
+
+    // 另一操作/其它组合不受影响：只读核对撤销表未命中，且视图中其它操作仍不被该原因码禁用。
+    let other_count: i64 = f.state.store.with(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM opencode_native_revocations
+             WHERE (scope_kind = 'identity' AND platform = ?1 AND launch_form = ?2 AND tui_sha256 = ?3 AND service_sha256 = ?4)
+                OR (platform = ?1 AND launch_form = ?2 AND tui_sha256 = ?3 AND service_sha256 = ?4 AND contract_sha256 = ?5 AND operation = 'stop_session')
+                OR (platform = ?1 AND launch_form = ?2 AND tui_sha256 = 'other-tui-sha' AND service_sha256 = ?4 AND contract_sha256 = ?5 AND operation = 'send')",
+            rusqlite::params![platform, launch_form, tui_sha, service_sha, contract_sha],
+            |r| r.get(0),
+        )
+        .expect("count unrelated revocations")
+    });
+    assert_eq!(other_count, 0, "同组合其它操作或其它摘要组合不得被误撤销");
+
+    // 3. 同一组合后续 send 必须被拒绝且零新增上游 POST。
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_after_revoke", "撤销后禁止发送"),
+    )
+    .await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        posts_after_contradiction,
+        "撤销后不得继续向上游派发 send: status={status} text={text}"
+    );
+    assert!(
+        status != StatusCode::OK || text.contains("OC_CONTRACT_ID_UNSUPPORTED"),
+        "撤销后必须明确拒绝: status={status} text={text}"
+    );
+
+    // 4. 重启后同一组合仍被拒绝且零新增上游 POST。
+    let f = f.restart_router().await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    let view_after_restart = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    assert_eq!(
+        view_after_restart["capabilities"]["send"]["allowed"],
+        json!(false),
+        "重启后视图中 send 能力必须仍被撤销: {view_after_restart}"
+    );
+    let (status, text) = post_at_view(
+        &f,
+        &view_after_restart,
+        send_body(
+            &sid,
+            &token,
+            "act_rework_f6_after_restart",
+            "重启后仍禁止发送",
+        ),
+    )
+    .await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        posts_after_contradiction,
+        "重启后撤销仍必须生效且零新增上游 POST: status={status} text={text}"
+    );
+    assert!(
+        status != StatusCode::OK || text.contains("OC_CONTRACT_ID_UNSUPPORTED"),
+        "重启后必须明确拒绝: status={status} text={text}"
+    );
+    drop(f);
+
+    // 5. 独立夹具：非 2xx 拒绝（即使携带矛盾 messageID）不得写入任何撤销行。
+    let f_refused = production_case(Case::RegisteredA).await;
+    let sid = f_refused.session_id.clone();
+    let token = f_refused.binding_token.clone();
+    f_refused.service.override_next_prompt_reply(
+        StatusCode::CONFLICT,
+        json!({ "messageID": "msg_conflict_ignored" }),
+    );
+    let view = wait_view(&f_refused.app, &f_refused.home, &f_refused.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f_refused,
+        &view,
+        send_body(&sid, &token, "act_rework_f6_refused", "非2xx拒绝"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refused send action: {text}");
+    assert_eq!(f_refused.service.prompt_posts(), 1);
+    assert_eq!(
+        count_revocations(&f_refused.state.store),
+        0,
+        "非 2xx 拒绝绝不得写入持久撤销"
+    );
+}
+
+// ============================================================
+// G0 第二轮返工复现：queue_r2_（S1–S4 先红复现）
+// 合成结构不含 parentID / parent_id / replyTo / turnID / turn_id
+// ============================================================
+
+fn queue_r2_terminal_records(
+    assistant_id: &str,
+    idle_id: &str,
+    created: i64,
+    outcome: &str,
+) -> Vec<Value> {
+    let mut assistant = json!({
+        "id": assistant_id,
+        "type": "assistant",
+        "time": { "created": created, "completed": created + 10 },
+        "content": [{ "type": "text", "text": "ok" }],
+        "finish": if outcome == "interrupted" { "abort" } else { "stop" }
+    });
+    if outcome == "interrupted" {
+        assistant["interrupted"] = json!(true);
+    }
+    vec![
+        assistant,
+        json!({
+            "id": idle_id,
+            "type": "idle",
+            "time": { "created": created + 11 },
+            "outcome": outcome
+        }),
+    ]
+}
+
+fn queue_r2_append_terminal(
+    service: &SendService,
+    assistant_id: &str,
+    idle_id: &str,
+    created: i64,
+    outcome: &str,
+) {
+    let records = queue_r2_terminal_records(assistant_id, idle_id, created, outcome);
+    for rec in &records {
+        for forbidden in ["parentID", "parent_id", "replyTo", "turnID", "turn_id"] {
+            assert!(
+                rec.get(forbidden).is_none(),
+                "queue_r2 synthetic terminal fixture must omit {forbidden}"
+            );
+        }
+    }
+    service.state.messages.lock().unwrap().extend(records);
+}
+
+fn queue_r2_action_diag(f: &FirstSendFixture, action_id: &str) -> String {
+    f.store.with(|conn| {
+        let act = conn
+            .query_row(
+                "SELECT state, COALESCE(reason_code,''), COALESCE(native_id,'')
+                 FROM opencode_native_actions
+                 WHERE action_id = ?1",
+                [action_id],
+                |r| {
+                    Ok(format!(
+                        "action={action_id} state={} reason={} native_id={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|e| format!("action={action_id} <missing: {e}>"));
+        let ob = conn
+            .query_row(
+                "SELECT COALESCE(started_turn_id,''),
+                        COALESCE(previous_turn_id,''),
+                        COALESCE(turn_terminal_evidence,'')
+                 FROM opencode_outbox
+                 WHERE action_id = ?1",
+                [action_id],
+                |r| {
+                    Ok(format!(
+                        "started_turn={} prev_turn={} turn_term={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|_| "outbox=<none>".to_string());
+        format!("{act} {ob}")
+    })
+}
+
+async fn queue_r2_wait_window_view(
+    f: &FirstSendFixture,
+    sid: &str,
+    window_identity: &str,
+) -> Value {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("session_id", sid)
+        .append_pair("windowIdentity", window_identity)
+        .finish();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        f.sources.collect(&f.home).await;
+        let (status, text) = call(
+            &f.app,
+            opencode_http::req(
+                "GET",
+                &format!("/m/api/v1/opencode/view?{query}"),
+                Some(COOKIE),
+                None,
+            ),
+        )
+        .await;
+        if status == StatusCode::OK {
+            return json(&text);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window {window_identity} view not ready: {status} {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn queue_r2_s1_consecutive_sends_after_natural_end_no_parent_id() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+
+    // 1. 首条发送：必须成功 confirmed。
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status, text) = post_at_view(
+        &f,
+        &view,
+        send_body(&sid, &token, "act_queue_r2_s1_1", "第一条消息"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "s1 first send failed: {text}");
+    let first = json(&text);
+    assert_eq!(
+        first["state"], "confirmed",
+        "s1 first send must confirm: {text}"
+    );
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 模拟真实回合结束：无 parentID/parent_id/replyTo/turnID/turn_id 的 assistant + idle(succeeded)。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s1_assistant_1",
+        "msg_r2_s1_idle_1",
+        105,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 102, "idle": 116}));
+    f.sources.collect(&f.home).await;
+    let view_after_1 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+
+    // 1b. 插入一次切 Plan 预检失败（模拟 S1：非法智能体在预检阶段被拒并落 not_sent，不留 unconfirmed），再重试成功（不创建发送队列项）。
+    let (agent_fail_status, agent_fail_text) = post_at_view(
+        &f,
+        &view_after_1,
+        json!({
+            "actionId": "act_queue_r2_s1_agent_fail",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "nonexistent-agent"}
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] agent_fail status={agent_fail_status} body={agent_fail_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_agent_fail")
+    );
+    f.service
+        .state
+        .emit_agent_switch_record
+        .store(true, Ordering::SeqCst);
+    let view_retry_agent = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (agent_ok_status, agent_ok_text) = post_at_view(
+        &f,
+        &view_retry_agent,
+        json!({
+            "actionId": "act_queue_r2_s1_agent_ok",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] agent_ok status={agent_ok_status} body={agent_ok_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_agent_ok")
+    );
+
+    // 2. 第二条发送：同会话在无 parentID 终态后再次主动发送，必须直发成功而非滞留 queued。
+    let view_2 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status2, text2) = post_at_view(
+        &f,
+        &view_2,
+        send_body(&sid, &token, "act_queue_r2_s1_2", "第二条消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] send_1={} send_2_status={status2} send_2_body={text2} send_2={} prompt_posts={} writes={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s1_2"),
+        f.service.prompt_posts(),
+        f.service.writes(),
+    );
+    assert_eq!(status2, StatusCode::OK, "s1 second send HTTP: {text2}");
+    let second = json(&text2);
+    assert_eq!(
+        second["state"], "confirmed",
+        "s1 second send after natural end (no parentID) must confirm, not stall: {text2}; diag1={}; diag2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s1_2"),
+    );
+
+    // 3. 第三条发送：再补无 parentID 终态后继续发送。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s1_assistant_2",
+        "msg_r2_s1_idle_2",
+        130,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 120, "idle": 141}));
+    f.sources.collect(&f.home).await;
+    let view_3 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (status3, text3) = post_at_view(
+        &f,
+        &view_3,
+        send_body(&sid, &token, "act_queue_r2_s1_3", "第三条消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s1] send_3_status={status3} send_3_body={text3} send_3={} prompt_posts={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_3"),
+        f.service.prompt_posts(),
+    );
+    assert_eq!(status3, StatusCode::OK, "s1 third send HTTP: {text3}");
+    assert_eq!(
+        json(&text3)["state"],
+        "confirmed",
+        "s1 third send must confirm: {text3}; diag3={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s1_3"),
+    );
+    assert_eq!(f.service.prompt_posts(), 3);
+}
+
+#[tokio::test]
+async fn queue_r2_s2_stop_continue_answer_then_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 原回合忙碌 -> 停止回合（必须带 view["objectRevision"]）。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    let view_busy = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_busy = view_busy["capabilityRevision"]
+        .as_str()
+        .expect("busy capabilityRevision");
+    let obj_busy = view_busy["objectRevision"].as_str();
+    let (stop_status, stop_text) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            json!({
+                "actionId": "act_queue_r2_s2_stop",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "stop_session"}
+            })
+            .to_string(),
+            Some(cap_busy),
+            obj_busy,
+            None,
+        ),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] stop status={stop_status} body={stop_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_stop")
+    );
+    assert_eq!(stop_status, StatusCode::OK, "s2 stop HTTP: {stop_text}");
+
+    // 停止后明确变为已结束/空闲，再发新消息 1。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s2_assistant_0",
+        "msg_r2_s2_idle_0",
+        201,
+        "interrupted",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 212}));
+    f.sources.collect(&f.home).await;
+    let view_1 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (s1_status, s1_text) = post_at_view(
+        &f,
+        &view_1,
+        send_body(&sid, &token, "act_queue_r2_s2_new_1", "停止后新消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] new_1 status={s1_status} body={s1_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1")
+    );
+    assert_eq!(s1_status, StatusCode::OK, "s2 new_1 HTTP: {s1_text}");
+    assert_eq!(
+        json(&s1_text)["state"],
+        "confirmed",
+        "s2 new_1 must confirm: {s1_text}"
+    );
+    assert_eq!(f.service.prompt_posts(), 1);
+
+    // 新回合发起 Questions 表单并回答成功。
+    f.service.seed_permission(&sid);
+    f.service.state.form_mode.store(true, Ordering::SeqCst);
+    *f.service.state.form_status.lock().unwrap() = "pending".to_string();
+    f.sources.collect(&f.home).await;
+    let view_form = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let form_item = view_form["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "form")
+        .expect("s2 form pending item must exist");
+    let (ans_status, ans_text) = post_at_view(
+        &f,
+        &view_form,
+        json!({
+            "actionId": "act_queue_r2_s2_answer",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {
+                "kind": "answer",
+                "formId": "frm-lane",
+                "contextToken": form_item["context_token"],
+                "answers": {"q0": {"kind": "text", "value": "blue"}}
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] answer status={ans_status} body={ans_text} diag={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_answer")
+    );
+    assert_eq!(ans_status, StatusCode::OK, "s2 answer HTTP: {ans_text}");
+    assert_eq!(
+        json(&ans_text)["state"],
+        "confirmed",
+        "s2 answer must confirm: {ans_text}"
+    );
+    f.service.state.form_mode.store(false, Ordering::SeqCst);
+    *f.service.state.pending_owner.lock().unwrap() = None;
+
+    // 回答后无 parentID 自然结束，再发新消息 2。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s2_assistant_1",
+        "msg_r2_s2_idle_1",
+        220,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 215, "idle": 231}));
+    f.sources.collect(&f.home).await;
+    let view_2 = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (s2_status, s2_text) = post_at_view(
+        &f,
+        &view_2,
+        send_body(&sid, &token, "act_queue_r2_s2_new_2", "回答后继续发送"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s2] new_2 status={s2_status} body={s2_text} diag1={} diag2={} prompt_posts={} writes={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_2"),
+        f.service.prompt_posts(),
+        f.service.writes(),
+    );
+    assert_eq!(s2_status, StatusCode::OK, "s2 new_2 HTTP: {s2_text}");
+    assert_eq!(
+        json(&s2_text)["state"], "confirmed",
+        "s2 new_2 after answer + natural end (no parentID) must confirm: {s2_text}; diag1={}; diag2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s2_new_2"),
+    );
+    assert_eq!(f.service.prompt_posts(), 2);
+}
+
+#[tokio::test]
+async fn queue_r2_s3_idle_immediate_send_and_busy_relay_no_parent_id() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 同一忙碌原回合下暂停，排入甲、乙、丙。
+    f.service
+        .seed_user_message("msg_r2_s3_origin", "原忙碌回合");
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 299}));
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_status, p_text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s3_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_status, StatusCode::OK, "s3 pause: {p_text}");
+    let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    for (id, msg) in [
+        ("act_queue_r2_s3_a", "甲"),
+        ("act_queue_r2_s3_b", "乙"),
+        ("act_queue_r2_s3_c", "丙"),
+    ] {
+        let (st, tx) = post_at_view(&f, &view, send_body(&sid, &token, id, msg)).await;
+        assert_eq!(st, StatusCode::OK, "s3 enqueue {id}: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "s3 enqueue {id}: {tx}");
+    }
+    assert_eq!(f.service.prompt_posts(), 0);
+
+    // 恢复本地派发：原回合仍忙 -> 0。
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (r_status, r_text) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s3_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_status, StatusCode::OK, "s3 resume: {r_text}");
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.service.prompt_posts(), 0, "仍忙时恢复不得派发");
+
+    // 仅变空闲（无终态记录）-> 仍 0。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 301}));
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        f.service.prompt_posts(),
+        0,
+        "仅 time.idle >= time.busy 不得派发"
+    );
+
+    // 缺页（非空 cursor）即使有终态也不得自动接力。
+    *f.service.state.messages_cursor.lock().unwrap() = Some("cursor-page-gap".to_string());
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_0",
+        "msg_r2_s3_idle_0",
+        305,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    eprintln!(
+        "[queue_r2_s3] after_gap prompt_posts={} a={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a")
+    );
+    assert_eq!(f.service.prompt_posts(), 0, "缺页时不得触发自动接力");
+
+    // 清除缺页游标，此时原回合已有无 parentID 的 assistant + idle(succeeded) 完整自然结束证据。
+    *f.service.state.messages_cursor.lock().unwrap() = None;
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() == 0 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "[queue_r2_s3] after_origin_end prompt_posts={} a={} b={} c={} outbox={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_b"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_c"),
+        product_outbox(&f).await,
+    );
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "原回合无 parentID 自然结束后应只放行甲 1 次; a={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+    );
+
+    // 乙必须等待甲自然结束；甲中断/失败时不得释放乙。
+    let _a = wait_action_state(
+        &f.app,
+        "act_queue_r2_s3_a",
+        "confirmed",
+        Duration::from_secs(10),
+    )
+    .await;
+    f.sources.collect(&f.home).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.service.prompt_posts(), 1, "甲 confirmed 未结束不得放行乙");
+
+    // 甲无 parentID 自然结束 -> 期望放行乙。
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_a",
+        "msg_r2_s3_idle_a",
+        320,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() < 2 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "[queue_r2_s3] after_a_end prompt_posts={} a={} b={} c={}",
+        f.service.prompt_posts(),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_a"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_b"),
+        queue_r2_action_diag(&f, "act_queue_r2_s3_c"),
+    );
+    assert_eq!(f.service.prompt_posts(), 2, "甲自然结束后应放行乙");
+
+    // 乙无 parentID 自然结束 -> 期望放行丙。
+    let _b = wait_action_state(
+        &f.app,
+        "act_queue_r2_s3_b",
+        "confirmed",
+        Duration::from_secs(10),
+    )
+    .await;
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s3_assistant_b",
+        "msg_r2_s3_idle_b",
+        340,
+        "succeeded",
+    );
+    f.sources.collect(&f.home).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && f.service.prompt_posts() < 3 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(f.service.prompt_posts(), 3, "乙自然结束后应放行丙");
+}
+
+#[tokio::test]
+async fn queue_r2_s3_negative_interrupt_and_failed_no_relay() {
+    let _serial = fixture_serial_guard().await;
+    for outcome in ["interrupted", "failed"] {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+        let orig_id = format!("msg_r2_s3_neg_origin_{outcome}");
+        let a_id = format!("act_queue_r2_s3_neg_{outcome}_a");
+        f.service.seed_user_message(&orig_id, "原回合");
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 399}));
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (p_status, p_text) = post_action(
+            &f,
+            json!({
+                "actionId": format!("act_queue_r2_s3_neg_pause_{outcome}"),
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(p_status, StatusCode::OK, "{outcome} pause: {p_text}");
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (enq_st, enq_tx) =
+            post_at_view(&f, &view, send_body(&sid, &token, &a_id, "禁发项")).await;
+        assert_eq!(enq_st, StatusCode::OK, "{outcome} enqueue: {enq_tx}");
+        assert_eq!(json(&enq_tx)["state"], "queued");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (r_status, r_text) = post_action(
+            &f,
+            json!({
+                "actionId": format!("act_queue_r2_s3_neg_resume_{outcome}"),
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(r_status, StatusCode::OK, "{outcome} resume: {r_text}");
+
+        queue_r2_append_terminal(
+            &f.service,
+            &format!("msg_r2_s3_neg_ast_{outcome}"),
+            &format!("msg_r2_s3_neg_idle_{outcome}"),
+            405,
+            outcome,
+        );
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 416}));
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            f.service.prompt_posts(),
+            0,
+            "{outcome} 终态绝不得触发自动接力; diag={}",
+            queue_r2_action_diag(&f, &a_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
+    use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token_a = f.binding_token.clone();
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 500, "idle": 501}));
+
+    // 同一套服务、账本与 Router 下增加第二个真实隔离窗口 B。
+    let mut window_b = WindowProcess::spawn(
+        fixture_executable(),
+        &f.home,
+        "queue-r2-s4-window-b",
+        &sid,
+        &f.directory,
+        ServiceTarget::Ordinary {
+            endpoint: f.service.endpoint().to_string(),
+        },
+    )
+    .await;
+    window_b.wait_registration(&f.home).await;
+    register_fixture_window(&mut window_b, &f.sources, None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (identity_a, identity_b) = loop {
+        f.sources.collect(&f.home).await;
+        let (status, text) = call(
+            &f.app,
+            opencode_http::req("GET", "/m/api/v1/sessions", Some(COOKIE), None),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && json(&text)["error"].as_str() == Some("board_snapshot_unavailable")
+            && json(&text)["retryable"].as_bool() == Some(true)
+        {
+            assert!(Instant::now() < deadline, "双窗看板持续不可用：{text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "双窗看板必须可读：{text}");
+        let cards = json(&text);
+        let arr = cards["sessions"].as_array().unwrap();
+        let a = arr
+            .iter()
+            .find(|card| {
+                card["id"] == sid && card["pid"].as_u64() == Some(u64::from(f.window.pid()))
+            })
+            .and_then(|card| card["windowIdentity"].as_str());
+        let b = arr
+            .iter()
+            .find(|card| {
+                card["id"] == sid && card["pid"].as_u64() == Some(u64::from(window_b.pid()))
+            })
+            .and_then(|card| card["windowIdentity"].as_str());
+        if let (Some(ia), Some(ib)) = (a, b) {
+            break (ia.to_string(), ib.to_string());
+        }
+        assert!(Instant::now() < deadline, "双窗 A/B 未投影到看板：{text}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_ne!(identity_a, identity_b, "双窗必须各有独立 identity");
+    f.state
+        .opencode_native
+        .set_windows_operation_evidence_for_tests(
+            window_b.pid(),
+            std::process::id(),
+            false,
+            &[NativeOperationId::Send],
+        );
+
+    // 1. 窗口 A 发送第一条 -> confirmed，然后无 parentID 自然结束。
+    let view_a1 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (s1_st, s1_tx) = post_at_view(
+        &f,
+        &view_a1,
+        send_body(&sid, &token_a, "act_queue_r2_s4_a1", "A窗第一条"),
+    )
+    .await;
+    assert_eq!(s1_st, StatusCode::OK, "s4 a1 HTTP: {s1_tx}");
+    assert_eq!(json(&s1_tx)["state"], "confirmed", "s4 a1: {s1_tx}");
+    queue_r2_append_terminal(
+        &f.service,
+        "msg_r2_s4_assistant_a1",
+        "msg_r2_s4_idle_a1",
+        505,
+        "succeeded",
+    );
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 502, "idle": 516}));
+
+    // 2. 切到窗口 B 拉取只读 view，零业务写。
+    let _view_b = queue_r2_wait_window_view(&f, &sid, &identity_b).await;
+    assert_eq!(f.service.prompt_posts(), 1, "切到 B 不得产生额外发送");
+
+    // 3. 切回窗口 A 发新消息。
+    let view_a2 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (s2_st, s2_tx) = post_at_view(
+        &f,
+        &view_a2,
+        send_body(&sid, &token_a, "act_queue_r2_s4_a2", "切回A窗新消息"),
+    )
+    .await;
+    eprintln!(
+        "[queue_r2_s4] back_to_a status={s2_st} body={s2_tx} a1={} a2={} prompt_posts={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
+        f.service.prompt_posts(),
+    );
+
+    // 4. 在同一会话核对 rebind_outbox 预检失败（not_sent / precheck_failed）后不留下幽灵控制锁或阻塞队列。
+    let rev = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_st, p_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_queue_r2_s4_pause",
+            "sessionId": sid,
+            "bindingToken": token_a,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_st, StatusCode::OK, "s4 pause: {p_tx}");
+    let view_p = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
+    let (q_st, q_tx) = post_at_view(
+        &f,
+        &view_p,
+        send_body(&sid, &token_a, "act_queue_r2_s4_queued", "待重绑项"),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK, "s4 enqueue: {q_tx}");
+    let outbox_before_rb = product_outbox(&f).await;
+    let queued_row_rev = outbox_before_rb["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["actionId"] == "act_queue_r2_s4_queued")
+                .and_then(|item| item["rowRevision"].as_str())
+        })
+        .expect("s4 queued rowRevision");
+    let cap_p = view_p["capabilityRevision"]
+        .as_str()
+        .expect("s4 pause capabilityRevision");
+    let (rb_st, rb_tx) = call(
+        &f.app,
+        req_with_revisions(
+            COOKIE,
+            json!({
+                "actionId": "act_queue_r2_s4_rebind",
+                "sessionId": sid,
+                "bindingToken": "stale-wrong-binding-token",
+                "operation": {"kind": "rebind_outbox", "targetActionId": "act_queue_r2_s4_queued"}
+            })
+            .to_string(),
+            Some(cap_p),
+            None,
+            Some(queued_row_rev),
+        ),
+    )
+    .await;
+    let outbox_after_rb = product_outbox(&f).await;
+    let rb_body = json(&rb_tx);
+    let rb_items = outbox_after_rb["items"]
+        .as_array()
+        .expect("s4 outbox items");
+    eprintln!(
+        "[queue_r2_s4] rebind status={rb_st} body={rb_tx} diag={} outbox={outbox_after_rb}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_rebind"),
+    );
+    // R6 补强断言：
+    // 1. 重绑操作进入预期拒绝/未发状态，不产生幽灵队列项；
+    assert!(
+        rb_st != StatusCode::OK || rb_body["state"] == "not_sent",
+        "s4 rebind must be rejected or not_sent: status={rb_st} body={rb_tx}"
+    );
+    assert!(
+        rb_items
+            .iter()
+            .all(|item| item["actionId"] != "act_queue_r2_s4_rebind"),
+        "s4 failed rebind must not create a new sendable queue item: {outbox_after_rb}"
+    );
+    // 2. 原始待发项仍存在且内容未变；
+    let orig_queued = rb_items
+        .iter()
+        .find(|item| item["actionId"] == "act_queue_r2_s4_queued")
+        .expect("s4 original queued item must remain after failed rebind");
+    assert_eq!(
+        orig_queued["state"], "queued",
+        "original item stays queued: {orig_queued}"
+    );
+    // 3. 确定未发出的控制动作不得锁住队列；
+    assert!(
+        rb_items
+            .iter()
+            .all(|item| item["state"] != "unconfirmed" && item["state"] != "dispatching"),
+        "s4 rejected rebind must not leave queue locked: {outbox_after_rb}"
+    );
+
+    // 断言切回 A 的新消息必须 confirmed（不得卡在 queued 或 OC_ACTION_CONFLICT）。
+    assert_eq!(s2_st, StatusCode::OK, "s4 back_to_a HTTP: {s2_tx}");
+    assert_eq!(
+        json(&s2_tx)["state"],
+        "confirmed",
+        "s4 back_to_a must confirm, not stall: {s2_tx}; a1={}; a2={}",
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a1"),
+        queue_r2_action_diag(&f, "act_queue_r2_s4_a2"),
+    );
+}
+
+#[tokio::test]
+async fn queue_r2_g4_first_unrouted_window_enqueue_then_idle_send() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+    // 明确空闲，且当前窗口尚未建立任何持久化路由（route_version = None）。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 100, "idle": 101}));
+
+    // 先暂停本地派发，让全新未建路由窗口的首条消息直接进入 queued。
+    let rev0 = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision");
+    let (p_st, p_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_g4_first_pause",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev0}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(p_st, StatusCode::OK, "g4 pause: {p_tx}");
+
+    let view_pre_route = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_pre_route = view_pre_route["capabilityRevision"]
+        .as_str()
+        .expect("pre-route capabilityRevision")
+        .to_string();
+    let (q_st, q_tx) = post_at_view(
+        &f,
+        &view_pre_route,
+        send_body(&sid, &token, "act_g4_first_queued", "首条即排队"),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK, "g4 first enqueue HTTP: {q_tx}");
+    assert_eq!(json(&q_tx)["state"], "queued", "g4 first enqueue: {q_tx}");
+    assert_eq!(f.service.prompt_posts(), 0, "暂停入队不得写出");
+
+    // 路由落定后重新读取视图，验证冻结能力修订与视图同口径。
+    let view_post_route = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let cap_post_route = view_post_route["capabilityRevision"]
+        .as_str()
+        .expect("post-route capabilityRevision")
+        .to_string();
+    let frozen_cap: Option<String> = f.state.store.with(|conn| {
+        conn.query_row(
+            "SELECT frozen_capability_revision FROM opencode_outbox WHERE action_id='act_g4_first_queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        frozen_cap.as_deref(),
+        Some(cap_post_route.as_str()),
+        "首条未建路由窗口入队后，frozen_capability_revision 必须与落定 route_version=1 后的视图一致（pre={cap_pre_route} post={cap_post_route}）"
+    );
+    assert_ne!(
+        cap_post_route, cap_pre_route,
+        "route_version=None -> Some(1) 必须产出不同的 capabilityRevision"
+    );
+
+    // 恢复派发后，首条行必须能立即正常派发并 confirmed（仅投递 1 次，无 F4 修订漂移拒绝）。
+    let rev1 = product_outbox(&f).await["revision"]
+        .as_u64()
+        .expect("outbox revision after enqueue");
+    let (r_st, r_tx) = post_action(
+        &f,
+        json!({
+            "actionId": "act_g4_first_resume",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev1}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_st, StatusCode::OK, "g4 resume: {r_tx}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && f.service.prompt_posts() == 0 {
+        f.sources.collect(&f.home).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "g4 first queued row must deliver exactly once after resume"
+    );
+    let diag = queue_r2_action_diag(&f, "act_g4_first_queued");
+    assert!(
+        diag.contains("state=confirmed"),
+        "g4 first queued row must confirm after resume: {diag}"
+    );
+}
+
+#[tokio::test]
+async fn queue_r2_g5_set_agent_precheck_matrix_no_queue_no_lock() {
+    let _serial = fixture_serial_guard().await;
+    let f = production_case(Case::RegisteredA).await;
+    let sid = f.session_id.clone();
+    let token = f.binding_token.clone();
+
+    // 1. 忙态切换模式：precheck 拒绝为 409 OC_ACTION_CONFLICT（账本落 not_sent / precheck_failed），不产生队列项。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 199}));
+    let view_busy = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (busy_st, busy_tx) = post_at_view(
+        &f,
+        &view_busy,
+        json!({
+            "actionId": "act_g5_agent_busy",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(busy_st, StatusCode::CONFLICT, "g5 busy HTTP: {busy_tx}");
+    assert_eq!(
+        json(&busy_tx)["reasonCode"],
+        "OC_ACTION_CONFLICT",
+        "g5 busy reason: {busy_tx}"
+    );
+    assert!(
+        queue_r2_action_diag(&f, "act_g5_agent_busy")
+            .contains("state=not_sent reason=precheck_failed"),
+        "g5 busy ledger state: {}",
+        queue_r2_action_diag(&f, "act_g5_agent_busy")
+    );
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "模式失败不得产生队列项"
+    );
+
+    // 2. 持续空闲但选择不存在/非 primary 的智能体：precheck 拒绝，零队列项。
+    *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 200, "idle": 205}));
+    let view_idle = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (bad_st, bad_tx) = post_at_view(
+        &f,
+        &view_idle,
+        json!({
+            "actionId": "act_g5_agent_unknown",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-missing"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(
+        bad_st == StatusCode::CONFLICT || bad_st == StatusCode::BAD_REQUEST,
+        "g5 unknown agent HTTP: {bad_st} {bad_tx}"
+    );
+    assert!(
+        queue_r2_action_diag(&f, "act_g5_agent_unknown")
+            .contains("state=not_sent reason=precheck_failed"),
+        "g5 unknown ledger state: {}",
+        queue_r2_action_diag(&f, "act_g5_agent_unknown")
+    );
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "非法智能体不得产生队列项"
+    );
+
+    // 3. 持续空闲且选择合法 primary 智能体：切换成功，且不锁住后续普通发送。
+    f.service
+        .state
+        .emit_agent_switch_record
+        .store(true, Ordering::SeqCst);
+    let view_ok = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (ok_st, ok_tx) = post_at_view(
+        &f,
+        &view_ok,
+        json!({
+            "actionId": "act_g5_agent_ok",
+            "sessionId": sid,
+            "bindingToken": token,
+            "operation": {"kind": "set_agent", "agent": "agent-b"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::OK, "g5 ok HTTP: {ok_tx}");
+    let ok_state = json(&ok_tx)["state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        matches!(ok_state.as_str(), "confirmed" | "settled"),
+        "g5 ok must settle or confirm (not just != not_sent): {ok_tx}"
+    );
+    assert_eq!(
+        product_outbox(&f).await["items"].as_array().unwrap().len(),
+        0,
+        "模式切换不得产生队列项"
+    );
+
+    let view_send = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+    let (agents_st, agents_tx) = call(&f.app, agents_request(&sid, &token)).await;
+    assert_eq!(agents_st, StatusCode::OK, "g5 agents HTTP: {agents_tx}");
+    assert_eq!(
+        json(&agents_tx)["current"].as_str(),
+        Some("agent-b"),
+        "g5 agents endpoint must reflect switched agent-b: {agents_tx}"
+    );
+    let (send_st, send_tx) = post_at_view(
+        &f,
+        &view_send,
+        send_body(&sid, &token, "act_g5_after_agent_send", "切模式后正常发送"),
+    )
+    .await;
+    assert_eq!(send_st, StatusCode::OK, "g5 send HTTP: {send_tx}");
+    assert_eq!(json(&send_tx)["state"], "confirmed", "g5 send: {send_tx}");
+    assert_eq!(
+        f.service.prompt_posts(),
+        1,
+        "g5 send must post exactly once"
+    );
+}
+
+#[tokio::test]
+async fn opencode_266_auto_dispatch_and_idle_prioritize_e2e() {
+    let _serial = fixture_serial_guard().await;
+
+    // 场景 A：OpenCode 2.6.6 真实 assistant（无 time.completed / finish）+ 独立 idle:succeeded
+    // 忙时入队 → 零上游 POST → 真实自然结束 → 后台 flush_outbox_scoped 自动派发到 confirmed。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 299}));
+        f.service.state.messages.lock().unwrap().push(json!({
+            "type": "user",
+            "id": "u_266_1",
+            "time": { "created": 300 },
+            "text": "第一轮"
+        }));
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_a_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pause failed: {tx}");
+
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (st, tx) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_266_a_msg", "2.6.6 自动续派"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "enqueue failed: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "{tx}");
+        assert_eq!(f.service.prompt_posts(), 0, "忙时暂停期间零 POST");
+
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_a_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resume failed: {tx}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(f.service.prompt_posts(), 0, "仍忙时不得派发");
+
+        // 模拟 OpenCode 2.6.6 真实自然结束：assistant 无 time.completed/finish + idle:succeeded
+        {
+            let mut msgs = f.service.state.messages.lock().unwrap();
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_1",
+                "time": { "created": 305 },
+                "text": "完成回复"
+            }));
+            msgs.push(json!({
+                "type": "idle",
+                "id": "i_266_1",
+                "time": { "created": 315 },
+                "outcome": "succeeded"
+            }));
+        }
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 300, "idle": 320}));
+        f.sources.collect(&f.home).await;
+
+        let settled = wait_action_state(
+            &f.app,
+            "act_266_a_msg",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(settled["nativeId"], "msg_act_266_a_msg");
+        assert_eq!(
+            f.service.prompt_posts(),
+            1,
+            "2.6.6 natural_end 后必须自动派发且仅 POST 1 次"
+        );
+    }
+
+    // 场景 B：前序同设备已放弃的 unconfirmed 行 + 回合中断后新回合完成：
+    // 排队消息保持 queued 并更新等待原因（覆盖 OC_ACTION_CONFLICT），
+    // 用户在空闲态点击「立即发送」（PrioritizeOutbox(Idle)）后应干净送达 confirmed。
+    {
+        let f = production_case(Case::RegisteredA).await;
+        let sid = f.session_id.clone();
+        let token = f.binding_token.clone();
+
+        *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 400, "idle": 420}));
+        {
+            let mut msgs = f.service.state.messages.lock().unwrap();
+            msgs.push(json!({
+                "type": "user",
+                "id": "u_266_b1",
+                "time": { "created": 400 },
+                "text": "中断回合"
+            }));
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_b1",
+                "time": { "created": 405 },
+                "interrupted": true
+            }));
+            msgs.push(json!({
+                "type": "user",
+                "id": "u_266_b2",
+                "time": { "created": 410 },
+                "text": "恢复回合"
+            }));
+            msgs.push(json!({
+                "type": "assistant",
+                "id": "a_266_b2",
+                "time": { "created": 415 },
+                "text": "已回复"
+            }));
+            msgs.push(json!({
+                "type": "idle",
+                "id": "i_266_b2",
+                "time": { "created": 418 },
+                "outcome": "succeeded"
+            }));
+        }
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_b_pause",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": true, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pause failed: {tx}");
+
+        let view = wait_view(&f.app, &f.home, &f.sources, &sid).await;
+        let (st, tx) = post_at_view(
+            &f,
+            &view,
+            send_body(&sid, &token, "act_266_b_target", "立即发送目标"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "enqueue failed: {tx}");
+        assert_eq!(json(&tx)["state"], "queued", "{tx}");
+
+        // 模拟瞬态 OC_ACTION_CONFLICT 原因码写入，并固定一个不匹配的 previous_turn_id
+        // 以确保后台 flush 保持 queued（尊重 P0-1，不自动派发）并将 OC_ACTION_CONFLICT 覆盖为 turn_end_unconfirmed；
+        // 同时写入同设备同 scope 的前序 user_abandoned unconfirmed 行，验证其不阻断立即发送。
+        f.state.store.with(|conn| {
+            let now = chrono::Utc::now().timestamp_millis();
+            let (dev_id, svc_id, rt_pid, rt_started, dir): (String, String, i64, i64, String) = conn
+                .query_row(
+                    "SELECT device_id, service_id, runtime_pid, runtime_started_at_ms, directory \
+                     FROM opencode_native_actions WHERE action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .expect("read target metadata");
+            let (target_seq, target_scope, target_route_ver): (i64, String, Option<i64>) = conn
+                .query_row(
+                    "SELECT o.seq, x.scope, x.route_version \
+                     FROM opencode_outbox o \
+                     JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id \
+                     WHERE o.action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("read target outbox/scope");
+            conn.execute(
+                "INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,reason_code,created_at,updated_at) \
+                 VALUES ('act_266_b_prev',?1,?2,?3,?4,?5,?6,'send','hash-prev','unconfirmed','user_abandoned',?7,?7)",
+                rusqlite::params![dev_id, sid, svc_id, rt_pid, rt_started, dir, now - 1000],
+            )
+            .expect("insert abandoned prev");
+            conn.execute(
+                "INSERT INTO opencode_outbox(seq,action_id,session_id,command_json,text_summary,attachment_count) \
+                 VALUES (?1,'act_266_b_prev',?2,NULL,'prev',0)",
+                rusqlite::params![target_seq - 1, sid],
+            )
+            .expect("insert abandoned prev outbox");
+            conn.execute(
+                "INSERT INTO opencode_windows_queue_actions(action_id,scope,route_version) VALUES ('act_266_b_prev',?1,?2)",
+                rusqlite::params![target_scope, target_route_ver],
+            )
+            .expect("insert abandoned prev scope");
+            conn.execute(
+                "UPDATE opencode_outbox SET previous_turn_id='busy:399', turn_terminal_evidence=NULL WHERE action_id='act_266_b_target'",
+                [],
+            )
+            .expect("set unmatched previous_turn_id");
+            conn.execute(
+                "UPDATE opencode_native_actions SET reason_code='OC_ACTION_CONFLICT' WHERE action_id='act_266_b_target'",
+                [],
+            )
+            .expect("set transient OC_ACTION_CONFLICT");
+        });
+        // 等待后台 flush 刷新等待原因（OC_ACTION_CONFLICT 应被真实原因覆盖）
+        let rev = product_outbox(&f).await["revision"]
+            .as_u64()
+            .expect("outbox revision");
+        let (st, tx) = post_action(
+            &f,
+            json!({
+                "actionId": "act_266_b_resume",
+                "sessionId": sid,
+                "bindingToken": token,
+                "operation": {"kind": "set_outbox_paused", "paused": false, "expectedRevision": rev}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resume failed: {tx}");
+        let mut reason_after_flush: Option<String>;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            f.sources.collect(&f.home).await;
+            reason_after_flush = f.state.store.with(|conn| {
+                conn.query_row(
+                    "SELECT reason_code FROM opencode_native_actions WHERE action_id='act_266_b_target'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("query reason_code")
+            });
+            if reason_after_flush.as_deref() != Some("OC_ACTION_CONFLICT")
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let diag: (String, Option<String>, Option<String>, Option<String>) =
+            f.state.store.with(|conn| {
+                conn.query_row(
+                    "SELECT a.state, a.reason_code, o.previous_turn_id, o.turn_terminal_evidence \
+                     FROM opencode_native_actions a JOIN opencode_outbox o ON o.action_id=a.action_id \
+                     WHERE a.action_id='act_266_b_target'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .expect("query diag")
+            });
+        assert_ne!(
+            reason_after_flush.as_deref(),
+            Some("OC_ACTION_CONFLICT"),
+            "flush_outbox_scoped must overwrite transient OC_ACTION_CONFLICT; diag={diag:?}"
+        );
+
+        let view_idle = wait_view_runtime_state(&f, &sid, "idle").await;
+        let cap_rev = view_idle["capabilityRevision"]
+            .as_str()
+            .expect("capabilityRevision")
+            .to_owned();
+        let row_rev = wait_outbox_row_revision(&f, "act_266_b_target").await;
+        let (p_st, p_tx) = call(
+            &f.app,
+            req_with_revisions(
+                COOKIE,
+                prioritize_outbox_body_with_state(
+                    &sid,
+                    &token,
+                    "act_266_b_prioritize",
+                    "act_266_b_target",
+                    "idle",
+                ),
+                Some(&cap_rev),
+                None,
+                Some(&row_rev),
+            ),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "idle prioritize HTTP failed: {p_tx}");
+        assert_eq!(
+            json(&p_tx)["state"],
+            "settled",
+            "idle prioritize control action must settle cleanly: {p_tx}"
+        );
+        let dispatched = wait_action_state(
+            &f.app,
+            "act_266_b_target",
+            "confirmed",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(dispatched["nativeId"], "msg_act_266_b_target");
+        assert_eq!(
+            f.service.prompt_posts(),
+            1,
+            "idle prioritize must POST exactly once"
+        );
+    }
 }

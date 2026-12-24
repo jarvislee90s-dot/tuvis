@@ -75,6 +75,11 @@ beforeEach(() => {
               (key) => [key, { allowed: true, evidence: "contract", reasonCode: null }]
             )
           ),
+          operationDecisions: Object.fromEntries(
+            ["send", "permission_once", "permission_reject", "stop_session", "set_agent"].map(
+              (key) => [key, { compatibility: "supported", allowed: true, reasonCode: null }]
+            )
+          ),
           messages: [],
           pending: [permission],
           inbox: [],

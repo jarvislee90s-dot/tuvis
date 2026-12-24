@@ -58,7 +58,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, CircleHelp, Plus, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
 import i18n from "@/i18n";
 import ComposerPrimaryAction from "./ComposerPrimaryAction";
 import { collapsedLabel, isProcessKind, type NativeProcessFold } from "./message-fold";
@@ -75,7 +75,8 @@ import { formatBytes } from "./board-logic";
 import { useMessageRenderers } from "./message-render";
 import useOpenCodeNative from "./useOpenCodeNative";
 import OpenCodeQuestionGroupCard from "./OpenCodeQuestionGroupCard";
-import OpenCodeNativeQueue, { SHOW_OPENCODE_STEER_CONTROLS } from "./OpenCodeNativeQueue";
+import OpenCodeNativeQueue, { type OutboxPauseControl } from "./OpenCodeNativeQueue";
+import { operationState } from "./opencodeOperationState";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import {
   ACTION_ANCHOR_CHANGED_EVENT,
@@ -91,6 +92,7 @@ import {
 } from "./opencodeActionAnchors";
 import { fetchOpenCodeSessionActions, type OpenCodeActionListEntry } from "./opencodeNativeApi";
 import {
+  abandonUnconfirmedOpenCodeAction,
   clientMessageIdOf,
   enterOpenCodeNative,
   fetchFrozenOpenCodePendingCount,
@@ -100,6 +102,7 @@ import {
   isAbortError,
   isConclusiveAction,
   isDefiniteRefusal,
+  isRevisionStaleError,
   BINDING_DEAD_RESELECT_CODES,
   isOwnershipRefusalCode,
   nativeErrorCode,
@@ -123,6 +126,7 @@ import {
   type DeliveryKind,
   type FormResultStatus,
   type InboxView,
+  type MacosAdmissionEvidence,
   type NativeFileView,
   type NativeAgentView,
   type NativeFormResult,
@@ -338,6 +342,70 @@ function WindowsAdmissionEvidenceBlock({ evidence }: { evidence: WindowsAdmissio
   );
 }
 
+/** macOS 归属与 Unix 服务桥只读取证摘要（脱敏：不含凭据、私有地址、PID 或原始请求）。 */
+function MacosAdmissionEvidenceBlock({ evidence }: { evidence: MacosAdmissionEvidence }) {
+  const label = i18n.t as unknown as (key: string, options?: Record<string, string>) => string;
+  const isBuildUnverified =
+    evidence.verificationState === "unverified" ||
+    evidence.reasonCode === "OC_GATE_SEMANTICS_UNPROVEN";
+  const isLiveWindowFailed =
+    evidence.verificationState === "failed" || evidence.observerState === "failed";
+  const isBridgeOnlyUnavailable =
+    evidence.bridgeState === "absent" || evidence.bridgeState === "unavailable";
+  const observerLabel =
+    evidence.observerState === "verified" || evidence.observerState === "ready"
+      ? label("mobile.openCodeNative.route.admissionEvidence.ready")
+      : evidence.observerState === "failed"
+        ? label("mobile.openCodeNative.route.macAdmissionEvidence.liveWindowFailed")
+        : label("mobile.openCodeNative.route.macAdmissionEvidence.stateUnknown");
+  const verificationLabel = isBuildUnverified
+    ? label("mobile.openCodeNative.route.macAdmissionEvidence.buildUnverified")
+    : isLiveWindowFailed
+      ? label("mobile.openCodeNative.route.macAdmissionEvidence.liveWindowFailed")
+      : evidence.verificationState === "verified"
+        ? label("mobile.openCodeNative.route.macAdmissionEvidence.stateVerified")
+        : evidence.verificationState === "pending"
+          ? label("mobile.openCodeNative.route.macAdmissionEvidence.statePending")
+          : label("mobile.openCodeNative.route.macAdmissionEvidence.stateUnknown");
+  const bridgeLabel = isBridgeOnlyUnavailable
+    ? label("mobile.openCodeNative.route.macAdmissionEvidence.bridgeOnlyUnavailable")
+    : evidence.bridgeState === "available" || evidence.bridgeState === "confirmed"
+      ? label("mobile.openCodeNative.route.macAdmissionEvidence.bridgeAvailable")
+      : label("mobile.openCodeNative.route.macAdmissionEvidence.stateUnknown");
+  return (
+    <div
+      data-testid="native-macos-admission-evidence"
+      className="mt-1.5 border-t border-[var(--bd)] pt-1.5"
+    >
+      <p className="font-medium text-[var(--tx)]">
+        {label("mobile.openCodeNative.route.macAdmissionEvidence.title")}
+      </p>
+      <p className="mt-0.5 text-[var(--mut)]">
+        {label("mobile.openCodeNative.route.macAdmissionEvidence.notAuthorization")}
+      </p>
+      <p className="mt-0.5">
+        {label("mobile.openCodeNative.route.macAdmissionEvidence.observer", {
+          state: observerLabel,
+        })}
+        {" · "}
+        {evidence.h02Applicable
+          ? label("mobile.openCodeNative.route.macAdmissionEvidence.h02Required")
+          : label("mobile.openCodeNative.route.macAdmissionEvidence.h02NotApplicable")}
+      </p>
+      <p className="mt-0.5">
+        {label("mobile.openCodeNative.route.macAdmissionEvidence.verification", {
+          state: verificationLabel,
+        })}
+      </p>
+      <p className="mt-0.5">
+        {label("mobile.openCodeNative.route.macAdmissionEvidence.bridge", {
+          state: bridgeLabel,
+        })}
+      </p>
+    </div>
+  );
+}
+
 /** 面板可复制的桌面重连命令：密码在桌面本机临时读取，不写入页面/数据库。 */
 function desktopReconnectCommand(view: PublicNativeView): string {
   return [
@@ -534,6 +602,9 @@ export interface OpenCodeNativePanelProps {
   onSnapshot?: (view: PublicNativeView) => void;
   showConversation?: boolean;
   processFold?: NativeProcessFold;
+  /** 本地「上传附件」偏好开关（默认 true，便于独立调用方/测试）。
+   *  关闭时仅禁止继续添加新附件，不取消在途上传、不删除已选附件。 */
+  attachmentsEnabled?: boolean;
   /** 后端下发的路由说明（send-info 的 interactionRouteReason，终端侧原文，不翻译） */
   routeReason?: string | null;
   allowLegacy?: boolean;
@@ -591,6 +662,7 @@ export default function OpenCodeNativePanel({
   onSnapshot,
   showConversation = true,
   processFold,
+  attachmentsEnabled = true,
   routeReason = null,
   allowLegacy = true,
   autoVerifyDelayMs = 15_000,
@@ -614,13 +686,17 @@ export default function OpenCodeNativePanel({
   const readBinding = view?.sessionId === sessionId ? view.bindingToken : null;
 
   const readBindingRef = useRef(readBinding);
+  const currentObjectRevRef = useRef<string | null>(view?.objectRevision ?? null);
   const readRouteVersion = view?.sessionId === sessionId ? view.routeVersion : undefined;
   const sessionIdRef = useRef(sessionId);
+  const windowIdentityRef = useRef(windowIdentity);
   // 影子 ref 一律在提交后同步（react-hooks/refs：渲染期禁写 ref）；消费方全部位于
   // effect / 事件回调（提交后时点），同步时点后移不改变其读取语义。
   useEffect(() => {
     readBindingRef.current = readBinding;
+    currentObjectRevRef.current = view?.objectRevision ?? null;
     sessionIdRef.current = sessionId;
+    windowIdentityRef.current = windowIdentity;
   });
   /** 退回旧输入区只报一次：认领被拒（`route:"legacy"`）或不可恢复错误。 */
   const declinedRef = useRef(false);
@@ -657,6 +733,7 @@ export default function OpenCodeNativePanel({
   /** 本地派发暂停态（权威源 = outbox 快照，由 OpenCodeNativeQueue 上报）。
    *  暂停期间可暂存本地消息。 */
   const [outboxPaused, setOutboxPaused] = useState(false);
+  const [outboxControl, setOutboxControl] = useState<OutboxPauseControl | null>(null);
   const [stopping, setStopping] = useState(false);
   type StopReceipt =
     | { kind: "interrupted" }
@@ -669,8 +746,49 @@ export default function OpenCodeNativePanel({
      *  （消除「停止失败」与锚行「不会重发」并存的初读矛盾）。 */
     | { kind: "verifiedNotSent" };
   const [stopReceipt, setStopReceipt] = useState<StopReceipt | null>(null);
+  const stopReceiptRef = useRef<StopReceipt | null>(null);
   const stopActionEpochRef = useRef(0);
   const stopReceiptActionRef = useRef<string | null>(null);
+  const stopReceiptObjectRevRef = useRef<string | null>(null);
+  const clearStopReceipt = useCallback(() => {
+    stopReceiptActionRef.current = null;
+    stopReceiptObjectRevRef.current = null;
+    stopReceiptRef.current = null;
+    setStopReceipt(null);
+  }, []);
+  const setStopReceiptWithRev = useCallback((next: StopReceipt, objectRev: string | null) => {
+    stopReceiptObjectRevRef.current = objectRev;
+    stopReceiptRef.current = next;
+    setStopReceipt(next);
+  }, []);
+  // 当停止回执已落地，且会话在新的 objectRevision 下进入 running 回合、同时已无未解决 stop 锚时，
+  // 清理上一回合残留的停止回执提示。
+  useEffect(() => {
+    if (stopReceipt === null) return;
+    if (view?.runtimeState !== "running") return;
+    const currentRev = view.objectRevision ?? null;
+    if (!currentRev || currentRev === stopReceiptObjectRevRef.current) return;
+    if (
+      hasUnresolvedAction(
+        sessionId,
+        "stop",
+        sessionId,
+        readBinding ?? view.bindingToken,
+        windowIdentity
+      )
+    )
+      return;
+    clearStopReceipt();
+  }, [
+    clearStopReceipt,
+    readBinding,
+    sessionId,
+    stopReceipt,
+    view?.bindingToken,
+    view?.objectRevision,
+    view?.runtimeState,
+    windowIdentity,
+  ]);
   const stoppingRef = useRef(false);
   const [agentView, setAgentView] = useState<NativeAgentView | null>(null);
   const [agentChoice, setAgentChoice] = useState("");
@@ -751,8 +869,6 @@ export default function OpenCodeNativePanel({
   /** 原生 inbox（排队/插队待消费项）**默认展开**：用户要求队列项默认以一行可见，
    *  不再藏在折叠入口后；展开状态仍纯本地。 */
   const [inboxOpen, setInboxOpen] = useState(true);
-  /** D（2026-11-22 用户口径）：附件提示改为「+」旁小问号按需展开（不再常驻一行说明）。 */
-  const [attachHintOpen, setAttachHintOpen] = useState(false);
   /** R5c：正在预览的原生附件（只含后端下发的受控 previewPath；无它不显示按钮）。 */
   const [attachmentPreview, setAttachmentPreview] = useState<{
     name: string;
@@ -862,6 +978,7 @@ export default function OpenCodeNativePanel({
     sessionId,
     binding: null as string | null,
     version: readRouteVersion,
+    windowIdentity,
   });
   /** 同一会话挂载后的**首次** null→已归属绑定的采纳（最多一次）。绑定落地前已
    *  发起的只读核对允许跨这唯一一次代际变化落地；真实换绑（A→B、A→B→A——即使
@@ -883,10 +1000,16 @@ export default function OpenCodeNativePanel({
   useLayoutEffect(() => {
     const previous = resultBindingRef.current;
     const bindingChanged = previous.sessionId !== sessionId || previous.binding !== readBinding;
+    const windowChanged = previous.windowIdentity !== windowIdentity;
+    if (windowChanged && !bindingChanged && previous.version === readRouteVersion) {
+      retractEpochRef.current += 1;
+    }
     if (bindingChanged || previous.version !== readRouteVersion) {
       sendBindingEpochRef.current += 1;
       stopActionEpochRef.current += 1;
       stopReceiptActionRef.current = null;
+      stopReceiptObjectRevRef.current = null;
+      stopReceiptRef.current = null;
       stoppingRef.current = false;
       setStopping(false);
       setStopReceipt(null);
@@ -982,8 +1105,13 @@ export default function OpenCodeNativePanel({
       setDeciding({});
       setDecisionVerifying(null);
     }
-    resultBindingRef.current = { sessionId, binding: readBinding, version: readRouteVersion };
-  }, [sessionId, readBinding, readRouteVersion]);
+    resultBindingRef.current = {
+      sessionId,
+      binding: readBinding,
+      version: readRouteVersion,
+      windowIdentity,
+    };
+  }, [sessionId, readBinding, readRouteVersion, windowIdentity]);
 
   useEffect(
     () => () => {
@@ -1019,6 +1147,7 @@ export default function OpenCodeNativePanel({
     retractAnchorBindingsRef.current.clear();
     setRetractAnchorBindingsView(new Map());
     sendEpochRef.current += 1; // 旧会话的在途回执作废
+    retractEpochRef.current += 1;
     // m-1：三个在途闸与对应展示态一起复位（只复位 sending 会在换会话后把
     // 「核对中…/撤回中…」永久挂在界面上，并且 ref 仍为 true 会挡住新会话的核对）
     sendingRef.current = false;
@@ -1217,7 +1346,13 @@ export default function OpenCodeNativePanel({
                 row.state === "not_accepted" ||
                 row.state === "unknown_confirmed" ||
                 (row.state === "not_sent" && Boolean(row.reasonCode));
-              if (terminal) concludedActionIds.current.add(row.actionId);
+              const locallyAbandoned =
+                (row.state === "unconfirmed" || row.state === "acknowledged") &&
+                row.reasonCode === "user_abandoned";
+              if (terminal || locallyAbandoned) {
+                removeConcludedAnchor(sessionId, row.actionId);
+                return false;
+              }
               return !concludedActionIds.current.has(row.actionId);
             });
             const previous =
@@ -1405,6 +1540,7 @@ export default function OpenCodeNativePanel({
   const bindingScope = JSON.stringify([sessionId, windowIdentity, readBinding, view?.routeVersion]);
   useLayoutEffect(() => {
     setOutboxPaused(false);
+    setOutboxControl(null);
   }, [bindingScope, view?.readCapabilities?.readOutbox]);
   const [bindingRefusal, setBindingRefusal] = useState<{ scope: string; code: string } | null>(
     null
@@ -1431,7 +1567,7 @@ export default function OpenCodeNativePanel({
   const [modeOpen, setModeOpen] = useState(false);
   useEffect(() => {
     if (!modeDialog.current) setModeOpen(false);
-  }, [agentView, agentViewApplicable]);
+  }, [agentView, agentViewApplicable, outboxControl]);
   const agentReadAllowedRef = useRef(agentViewApplicable);
   useLayoutEffect(() => {
     agentReadAllowedRef.current = agentViewApplicable;
@@ -1448,40 +1584,72 @@ export default function OpenCodeNativePanel({
       return;
     }
     let alive = true;
-    void fetchOpenCodeAgents(sessionId, undefined, readBinding, windowIdentity)
-      .then((next) => {
-        if (!alive || seq !== agentFetchSeqRef.current) return;
-        const pending = pendingAgentSwitchReadRef.current;
-        const settledRead =
-          pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current;
-        if (settledRead && next.current !== null) pendingAgentSwitchReadRef.current = null;
-        setAgentView(next);
-        setAgentReadStale(next.current === null);
-        const nextCurrent =
-          next.current ?? (settledRead ? pending.target : next.options[0]?.id) ?? "";
-        const previousCurrent = agentCurrentRef.current;
-        agentCurrentRef.current = next.current;
-        // 保留仍有效的未提交候选；新列表不含该候选时不得继续提交旧值。
-        setAgentChoice((prev) =>
-          settledRead ||
-          prev === "" ||
-          prev === previousCurrent ||
-          !next.options.some((option) => option.id === prev)
-            ? nextCurrent
-            : prev
-        );
-      })
-      .catch(() => {
-        if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
-        const pending = pendingAgentSwitchReadRef.current;
-        if (pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current) {
-          setAgentReadStale(true);
-        } else {
-          setAgentView(null);
-        }
-      });
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelaysMs = [300, 600, 1200];
+    const runFetch = (attempt: number) => {
+      void fetchOpenCodeAgents(sessionId, undefined, readBinding, windowIdentity)
+        .then((next) => {
+          if (!alive || seq !== agentFetchSeqRef.current) return;
+          const pending = pendingAgentSwitchReadRef.current;
+          const settledRead =
+            pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current;
+          if (settledRead && next.current !== null) pendingAgentSwitchReadRef.current = null;
+          setAgentView(next);
+          setAgentReadStale(next.current === null);
+          const nextCurrent =
+            next.current ?? (settledRead ? pending.target : next.options[0]?.id) ?? "";
+          const previousCurrent = agentCurrentRef.current;
+          agentCurrentRef.current = next.current;
+          if (
+            next.current !== null &&
+            (settledRead || (previousCurrent !== null && next.current !== previousCurrent))
+          ) {
+            setAgentError(false);
+            setAgentNotice(null);
+          }
+          // 保留仍有效的未提交候选；新列表不含该候选时不得继续提交旧值。
+          setAgentChoice((prev) =>
+            settledRead ||
+            prev === "" ||
+            prev === previousCurrent ||
+            !next.options.some((option) => option.id === prev)
+              ? nextCurrent
+              : prev
+          );
+        })
+        .catch((err: unknown) => {
+          if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current) return;
+          const status =
+            typeof err === "object" && err !== null && "status" in err
+              ? (err as { status?: unknown }).status
+              : undefined;
+          const code =
+            typeof err === "object" && err !== null && "code" in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          const transient = status === 503 || code === "OC_READ_BUSY";
+          if (transient && attempt < retryDelaysMs.length) {
+            // 瞬时 503 / OC_READ_BUSY：有限次退避重试，且期间保留已加载的 mode/model 视图，
+            // 避免空闲会话因一次瞬时锁忙丢失模式切换与模型名直到手动刷新。
+            retryTimer = setTimeout(() => {
+              if (!alive || seq !== agentFetchSeqRef.current || !agentReadAllowedRef.current)
+                return;
+              runFetch(attempt + 1);
+            }, retryDelaysMs[attempt]);
+            return;
+          }
+          const pending = pendingAgentSwitchReadRef.current;
+          if (pending?.binding === readBinding && pending.epoch === agentActionEpochRef.current) {
+            setAgentReadStale(true);
+          } else if (!transient) {
+            setAgentView(null);
+          }
+        });
+    };
+    runFetch(0);
     return () => {
       alive = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, [owned, readOnlyNative, sessionId, view, readBinding, agentViewApplicable, windowIdentity]);
   useEffect(() => {
@@ -1494,17 +1662,28 @@ export default function OpenCodeNativePanel({
       setAgentReadStale(true);
     }
   }, [readFailed, readBinding]);
-  const sendAllowed = owned && view !== null && view.capabilities.send?.allowed === true;
-  /** 附件入口（选文件/上传）可用态 = 公共写门 ∧ Send 操作能力（H：与发送入口同源）。
-   *  `bindingRequired=true` 时 `writeGateOpen=false` 仍整表只读；只有 Send 不准入时
-   *  仅禁用附件入口，不连带审批/答题/停止/模式等其它逐操作能力。 */
-  const attachmentEntryAllowed = writeGateOpen && sendAllowed;
+  const sendDecision = view?.operationDecisions?.send;
+  const sendState = operationState(sendDecision, owned && view !== null, writeGateOpen);
+  const sendAllowed = sendState === "enabled";
+  /** 附件入口（选文件/上传）可用态 = 附件独立子能力 ∧ 公共写门 ∧ 文字通道存在。
+   *  不支持/未知/不适用时隐藏；临时受阻时置灰。 */
+  const attachmentsDecision = view?.operationDecisions?.attachments;
+  const attachmentsState = operationState(
+    attachmentsDecision,
+    owned && view !== null && attachmentsEnabled && sendState !== "hidden",
+    writeGateOpen
+  );
+  const attachmentsAllowed = attachmentsState === "enabled";
+  const attachmentEntryAllowed = attachmentsAllowed;
   /** 2026-11-22 用户口径：运行中发送键**就地**变停止键（不再有常驻插队按钮，
    *  也不再有暂停框）。会话级停止能力/写门/未决动作单飞闸统一由下方 `stopAvailable`
    *  判定——渲染与点击共用同一个判据，避免出现「可见但点不动」的停止键。 */
-  const retractAllowed = owned && view !== null && view.capabilities.retract?.allowed === true;
+  const retractAllowed =
+    owned &&
+    view !== null &&
+    operationState(view.operationDecisions?.retract, true, true) === "enabled";
   /** 发送能力的受控原因词（H05：门码在此出现时必须走本地化文案，机器串不上屏）。 */
-  const sendReasonCode = view?.capabilities.send?.reasonCode ?? null;
+  const sendReasonCode = sendDecision?.reasonCode ?? view?.capabilities.send?.reasonCode ?? null;
   /** R3/H05 会话级绑定门的在场条件（原内联表达式提为单点）：门在场且原因是归属族时，
    *  发送阻断行不得重复解释同一事实——同一阻断同屏只允许一处说明。 */
   const bindingGateVisible =
@@ -1520,19 +1699,17 @@ export default function OpenCodeNativePanel({
     !owned ||
     (view?.routeReasonCode !== undefined && view?.routeReasonCode !== null) ||
     routeReason !== null ||
+    view?.windowsAdmissionEvidence != null ||
+    view?.macosAdmissionEvidence != null ||
     allowLegacy;
   /** 发送阻断行的文案（单点）：受控码先走本地化映射（含归属族门码专属短语）；
-   *  缺原因词 = 能力整键缺席 → 通用句；未收录的能力词原样展示（便于排障，不编文案）。 */
+   *  历史未登记（admissionRecorded=false）绝不作为拒绝或覆盖真实原因的依据。 */
   const sendBlockedCopy = (() => {
     if (view?.bindingRequired === false && sendReasonCode === "OC_INSTANCE_OWNERSHIP_UNVERIFIED") {
       const sendEvidence = view.windowsAdmissionEvidence?.operations?.find(
         (operation) => operation.operation === "send"
       );
-      if (
-        sendEvidence?.contractSupported &&
-        !sendEvidence.admissionRecorded &&
-        !sendEvidence.allowed
-      ) {
+      if (sendEvidence?.contractSupported && !sendEvidence.allowed) {
         return i18n.t("mobile.openCodeNative.composer.sendNotAdmitted");
       }
       return i18n.t("mobile.openCodeNative.composer.capabilityBlockedGeneric");
@@ -1551,9 +1728,10 @@ export default function OpenCodeNativePanel({
     : !sendAllowed && isOwnershipRefusalCode(sendReasonCode)
       ? sendReasonCode
       : null;
-  /** 整组答题能力（逐操作）：缺键 = 未判定 = 不可写（与后端 `require_capability`
+  /** 整组答题能力（逐操作）：缺键 = 未判定 = 不可写（与后端 `operationDecisions`
    *  同口径）；只禁用本操作，不因 routeReasonCode 连带锁死面板。 */
-  const answerAllowed = owned && view?.capabilities.answer_group?.allowed === true;
+  const answerAllowed =
+    owned && operationState(view?.operationDecisions?.answer_group, true, true) === "enabled";
   /** 整组答题**挂卡**判据：能力放行时挂可写卡；只读展示面（归属未证/旧契约只读）
    *  仍挂卡以保留题干、草稿与题进度，写入口由 `writeBlocked` 按能力锁住。
    *  R3 复审 F1：绑定阻断**不**在挂卡判据里——同一表单的题卡保持挂载（草稿与题进度
@@ -1630,9 +1808,11 @@ export default function OpenCodeNativePanel({
    *  `rejected`，于是锚还活着却既不算「未收敛」（发送键被放回）又被渲染门挡住
    *  （面板不可见）——正是 F2 要关掉的隐式重发路径。 */
   const unresolved = anchor !== null;
+  const hasAttachments = attachments.length > 0;
   const canSend =
     writeGateOpen &&
     sendAllowed &&
+    (!hasAttachments || attachmentsAllowed) &&
     !sending &&
     !stopping &&
     !uploading &&
@@ -1796,6 +1976,7 @@ export default function OpenCodeNativePanel({
   const handleSend = useCallback(
     async (delivery: DeliveryKind) => {
       if (!canSend || view === null || sendingRef.current || stoppingRef.current) return;
+      if (readyAttachmentRefs.length > 0 && !attachmentsAllowed) return;
       sendingRef.current = true;
       const frozenText = draft;
       // 点击即冻结本次提交引用（objectId 优先、path 回退）：发送在途新加的附件不属于本次意图。
@@ -1806,6 +1987,7 @@ export default function OpenCodeNativePanel({
       };
       const actionId = newNativeActionId();
       const actionBinding = view.bindingToken;
+      const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
       const bindingEpoch = sendBindingEpochRef.current;
       const abortController = new AbortController();
       sendAbortRef.current = abortController;
@@ -1866,9 +2048,18 @@ export default function OpenCodeNativePanel({
             },
           },
           undefined,
-          abortController.signal
+          abortController.signal,
+          windowIdentity,
+          frozenCapabilityRevision
         );
         if (sendEpochRef.current !== myEpoch) return; // 迟到回执：不覆盖新动作
+        if (
+          stopReceiptRef.current !== null &&
+          (stopReceiptRef.current.kind !== "unknown" ||
+            !hasUnresolvedAction(sessionId, "stop", sessionId, view.bindingToken, windowIdentity))
+        ) {
+          clearStopReceipt();
+        }
         if (
           readBindingRef.current !== actionBinding ||
           sendBindingEpochRef.current !== bindingEpoch
@@ -1902,8 +2093,14 @@ export default function OpenCodeNativePanel({
           setAnchor(null);
           // G4 patch7：拒绝码随槽留存——绑定死亡族（F5 实录：钉窗退出后重读重建
           // 不了绑定）据此挂「重新选择当前目标」入口；其余码不挂，文案不变。
-          setReceipt({ kind: "rejected", text: errorCopy(err), code });
-          recordBindingRefusal(code);
+          // 修订号陈旧（revision stale）不是绑定死亡，不得触发 bindingDeadReceipt 或锁 writeGateOpen。
+          const revisionStale = isRevisionStaleError(err);
+          setReceipt({ kind: "rejected", text: errorCopy(err), code: revisionStale ? null : code });
+          if (revisionStale) {
+            refresh();
+          } else {
+            recordBindingRefusal(code);
+          }
           return;
         }
         // 其余一律按**结局未知**（网络层异常、传输/服务/响应类 409、未收录码）：
@@ -1919,6 +2116,7 @@ export default function OpenCodeNativePanel({
     [
       attachments,
       canSend,
+      clearStopReceipt,
       draft,
       readyAttachmentRefs,
       recordBindingRefusal,
@@ -2032,16 +2230,21 @@ export default function OpenCodeNativePanel({
     setVerifyMissing(false);
     setVerifyErrorCode(null);
     setReceipt({ kind: "abandoned" });
-  }, [sessionId, windowIdentity]);
+    if (actionId) {
+      void abandonUnconfirmedOpenCodeAction(actionId)
+        .then(() => refresh())
+        .catch(() => undefined);
+    }
+  }, [refresh, sessionId, windowIdentity]);
 
   /** 撤回 + **读回**：`DELETE /inbox/{id}` 的 204 不是撤回证据（任务 0 已证），
    *  条目只有在那之后的读回里消失才算撤回。能力未放行时连尝试都不做（F4）。 */
   /** 插队（原生 PATCH）：把已在 OpenCode 队列里的 queue 项改成 steer，由上游在当前回合
    *  交付并打断。**只发一次 PATCH，不重发正文**；回执未知时只读核对、不自动重发。 */
   const handlePromote = useCallback(
-    async (itemId: string) => {
+    async (itemId: string, objectRevision?: string | null) => {
       if (view === null || !writeGateOpen) return;
-      if (view.capabilities.promote_inbox?.allowed !== true) return;
+      if (operationState(view.operationDecisions?.promote_inbox, true, true) !== "enabled") return;
       if (
         readActionAnchors(sessionId).some(
           (anchor) => anchor.kind === "retract" && anchor.targetId === itemId
@@ -2049,6 +2252,8 @@ export default function OpenCodeNativePanel({
       )
         return;
       const actionBinding = view.bindingToken;
+      const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
+      const frozenObjectRevision = objectRevision ?? undefined;
       const actionEpoch = retractEpochRef.current;
       const actionId = newNativeActionId();
       retractAnchorBindingsRef.current.set(actionId, actionBinding);
@@ -2062,12 +2267,19 @@ export default function OpenCodeNativePanel({
         return;
       }
       try {
-        const result = await submitOpenCodeAction({
-          actionId,
-          sessionId,
-          bindingToken: actionBinding,
-          operation: { kind: "promote_inbox", itemId },
-        });
+        const result = await submitOpenCodeAction(
+          {
+            actionId,
+            sessionId,
+            bindingToken: actionBinding,
+            operation: { kind: "promote_inbox", itemId },
+          },
+          undefined,
+          undefined,
+          windowIdentity,
+          frozenCapabilityRevision,
+          frozenObjectRevision
+        );
         // 已受理/已定案 ⇒ 无需保留核对锚；未知/派发中 ⇒ 保留锚，出口是只读核对。
         if (isConclusiveAction(result) || result.state === "acknowledged") {
           removeConcludedAnchor(sessionId, actionId);
@@ -2098,29 +2310,61 @@ export default function OpenCodeNativePanel({
     | { kind: "storageUnavailable" }
     | { kind: "skipped" };
 
+  type FrozenInboxTarget = {
+    bindingToken: string;
+    capabilityRevision?: string;
+    objectRevision?: string;
+    windowIdentity?: string;
+    epoch: number;
+  };
+
   const performInboxRetract = useCallback(
-    async (itemId: string): Promise<InboxRetractOutcome> => {
-      if (retractingRef.current || view === null || !retractAllowed || !writeGateOpen)
+    async (
+      itemId: string,
+      objectRevision?: string | null,
+      frozenTarget?: FrozenInboxTarget
+    ): Promise<InboxRetractOutcome> => {
+      if (retractingRef.current || !retractAllowed || !writeGateOpen) return { kind: "skipped" };
+      if (!frozenTarget && view === null) return { kind: "skipped" };
+      const actionBinding = frozenTarget ? frozenTarget.bindingToken : view!.bindingToken;
+      const actionWindowIdentity = frozenTarget ? frozenTarget.windowIdentity : windowIdentity;
+      const actionEpoch = frozenTarget ? frozenTarget.epoch : retractEpochRef.current;
+      if (
+        frozenTarget &&
+        (retractEpochRef.current !== actionEpoch ||
+          readBindingRef.current !== actionBinding ||
+          windowIdentityRef.current !== actionWindowIdentity)
+      ) {
         return { kind: "skipped" };
+      }
       if (
         readActionAnchors(sessionId).some(
           (anchor) =>
             anchor.kind === "retract" &&
             anchor.targetId === itemId &&
-            (retractAnchorBindingsRef.current.get(anchor.actionId) ?? view.bindingToken) ===
-              view.bindingToken
+            (retractAnchorBindingsRef.current.get(anchor.actionId) ?? actionBinding) ===
+              actionBinding
         )
       )
         return { kind: "skipped" };
       retractingRef.current = true;
       setRetractingId(itemId);
-      const actionBinding = view.bindingToken;
-      const actionEpoch = retractEpochRef.current;
+      const frozenCapabilityRevision = frozenTarget
+        ? frozenTarget.capabilityRevision
+        : (view!.capabilityRevision ?? undefined);
+      const frozenObjectRevision = frozenTarget
+        ? frozenTarget.objectRevision
+        : (objectRevision ?? undefined);
       const actionId = newNativeActionId();
       retractAnchorBindingsRef.current.set(actionId, actionBinding);
       setRetractAnchorBindingsView(new Map(retractAnchorBindingsRef.current));
       if (
-        !addActionAnchor(sessionId, { actionId, kind: "retract", targetId: itemId, windowIdentity })
+        !addActionAnchor(sessionId, {
+          actionId,
+          kind: "retract",
+          targetId: itemId,
+          windowIdentity: actionWindowIdentity,
+        })
       ) {
         retractAnchorBindingsRef.current.delete(actionId);
         setRetractAnchorBindingsView(new Map(retractAnchorBindingsRef.current));
@@ -2132,12 +2376,19 @@ export default function OpenCodeNativePanel({
       let result: ActionView | null = null;
       let refused = false;
       try {
-        result = await submitOpenCodeAction({
-          actionId,
-          sessionId,
-          bindingToken: actionBinding,
-          operation: { kind: "retract", itemId },
-        });
+        result = await submitOpenCodeAction(
+          {
+            actionId,
+            sessionId,
+            bindingToken: actionBinding,
+            operation: { kind: "retract", itemId },
+          },
+          undefined,
+          undefined,
+          actionWindowIdentity,
+          frozenCapabilityRevision,
+          frozenObjectRevision
+        );
         if (isConclusiveAction(result)) removeConcludedAnchor(sessionId, actionId);
       } catch (error) {
         if (
@@ -2150,14 +2401,22 @@ export default function OpenCodeNativePanel({
         }
       }
       try {
-        if (retractEpochRef.current === actionEpoch && readBindingRef.current === actionBinding) {
+        if (
+          retractEpochRef.current === actionEpoch &&
+          readBindingRef.current === actionBinding &&
+          windowIdentityRef.current === actionWindowIdentity
+        ) {
           const fresh = await fetchOpenCodeView(
             sessionId,
             undefined,
             actionBinding,
-            windowIdentity
+            actionWindowIdentity
           );
-          if (retractEpochRef.current === actionEpoch && readBindingRef.current === actionBinding) {
+          if (
+            retractEpochRef.current === actionEpoch &&
+            readBindingRef.current === actionBinding &&
+            windowIdentityRef.current === actionWindowIdentity
+          ) {
             const stillThere = fresh.inbox.some((item) => item.id === itemId);
             if (stillThere) {
               setRetractNotes((prev) => ({ ...prev, [itemId]: "stillThere" }));
@@ -2199,22 +2458,25 @@ export default function OpenCodeNativePanel({
   );
 
   const handleRetract = useCallback(
-    (itemId: string) => {
-      void performInboxRetract(itemId);
+    (itemId: string, objectRevision?: string | null) => {
+      void performInboxRetract(itemId, objectRevision);
     },
     [performInboxRetract]
   );
 
   /** 有界核对：撤回回执未知时最多再读 3 次（每次间隔 400ms），只读，不重发。 */
   const awaitRetractOutcome = useCallback(
-    async (actionId: string | null): Promise<InboxRetractOutcome> => {
+    async (actionId: string | null, isStale?: () => boolean): Promise<InboxRetractOutcome> => {
       if (actionId === null) return { kind: "unconfirmed", actionId: null };
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (isStale?.()) return { kind: "skipped" };
         await new Promise((resolve) => setTimeout(resolve, 400));
+        if (isStale?.()) return { kind: "skipped" };
         try {
           // 只读 verify（幂等）：撤回事件是异步到达的，普通 GET 不会触发后端
           // 证据收敛；这里必须走核对端点才能把迟到的 inbox_cancelled 收敛为 settled。
           const action = await verifyOpenCodeActionWithTimeout(actionId);
+          if (isStale?.()) return { kind: "skipped" };
           if (action.state === "settled" && action.reasonCode === "inbox_cancelled")
             return { kind: "cancelled" };
           if (action.state === "settled" && action.reasonCode === "delivered_before_retract")
@@ -2224,7 +2486,7 @@ export default function OpenCodeNativePanel({
           // 单次读失败不构成结论：继续有界重试，耗尽后如实按未确认处理。
         }
       }
-      return { kind: "unconfirmed", actionId };
+      return isStale?.() ? { kind: "skipped" } : { kind: "unconfirmed", actionId };
     },
     []
   );
@@ -2233,6 +2495,19 @@ export default function OpenCodeNativePanel({
    *  任何失败/未知/已被消费都**不覆盖草稿**、**不自动重发**。 */
   const handleInboxReEdit = useCallback(
     async (item: InboxView) => {
+      if (view === null || !retractAllowed || !writeGateOpen) return;
+      // 确认弹窗出现前冻结原项 ID、目标、正文、对象修订与草稿版本，禁止从刷新后的行补齐。
+      const frozenItemId = item.id;
+      const frozenText = item.text;
+      const frozenObjectRevision = item.objectRevision ?? null;
+      const frozenTarget: FrozenInboxTarget = {
+        bindingToken: view.bindingToken,
+        capabilityRevision: view.capabilityRevision ?? undefined,
+        objectRevision: frozenObjectRevision ?? undefined,
+        windowIdentity,
+        epoch: retractEpochRef.current,
+      };
+      const draftRevisionAtRequest = draftRevision.current;
       if (draft.trim() !== "") {
         const proceed = window.confirm(
           `${i18n.t("mobile.openCodeNative.outbox.reEditConfirmTitle")}\n${i18n.t(
@@ -2241,11 +2516,22 @@ export default function OpenCodeNativePanel({
         );
         if (!proceed) return;
       }
+      const isStale = () =>
+        retractEpochRef.current !== frozenTarget.epoch ||
+        readBindingRef.current !== frozenTarget.bindingToken ||
+        windowIdentityRef.current !== frozenTarget.windowIdentity;
+      if (isStale()) {
+        return;
+      }
       setReEditNotice(null);
-      const draftRevisionAtRequest = draftRevision.current;
-      const outcome = await performInboxRetract(item.id);
+      const outcome = await performInboxRetract(frozenItemId, frozenObjectRevision, frozenTarget);
       const finalOutcome =
-        outcome.kind === "unconfirmed" ? await awaitRetractOutcome(outcome.actionId) : outcome;
+        outcome.kind === "unconfirmed"
+          ? await awaitRetractOutcome(outcome.actionId, isStale)
+          : outcome;
+      if (isStale()) {
+        return;
+      }
       switch (finalOutcome.kind) {
         case "cancelled":
           // 等待期间用户又改了输入框：绝不覆盖新输入（提示草稿冲突）。
@@ -2254,7 +2540,7 @@ export default function OpenCodeNativePanel({
             return;
           }
           draftRevision.current += 1;
-          setDraft(item.text);
+          setDraft(frozenText);
           nativeInputRef.current?.focus();
           return;
         case "delivered":
@@ -2269,7 +2555,15 @@ export default function OpenCodeNativePanel({
           setReEditNotice(i18n.t("mobile.openCodeNative.outbox.reEditRetractFailed"));
       }
     },
-    [awaitRetractOutcome, draft, performInboxRetract]
+    [
+      awaitRetractOutcome,
+      draft,
+      performInboxRetract,
+      retractAllowed,
+      view,
+      windowIdentity,
+      writeGateOpen,
+    ]
   );
 
   /** 本地待发项的「重新编辑」：面板做防覆盖确认并提出回填函数（子组件不直接改父状态）。
@@ -2313,7 +2607,9 @@ export default function OpenCodeNativePanel({
       // 能力门（缺键 = 未判定 = 不放行）：判定就地进行，回调依赖表因此只含 view。
       // always 单独走 permission_always——后端只放行子集时它绝不能搭 once 的车。
       const capability = decisionCapability(decision);
-      if (view.capabilities[capability]?.allowed !== true) return;
+      if (decision === "always" && view.permissionRulesKnown !== true) return;
+      if (operationState(view.operationDecisions?.[capability], true, true) !== "enabled") return;
+      const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
       if (decidingRef.current.has(item.id)) return; // 同步单飞：连点只发一次
       decidingRef.current.add(item.id);
       const seq = (decisionSeqRef.current += 1);
@@ -2342,17 +2638,23 @@ export default function OpenCodeNativePanel({
       }
       rememberActionBinding(actionId, view.bindingToken);
       try {
-        const action = await submitOpenCodeAction({
-          actionId,
-          sessionId,
-          bindingToken: view.bindingToken,
-          operation: {
-            kind: "decide",
-            requestId: item.id,
-            contextToken: item.context_token,
-            decision,
+        const action = await submitOpenCodeAction(
+          {
+            actionId,
+            sessionId,
+            bindingToken: view.bindingToken,
+            operation: {
+              kind: "decide",
+              requestId: item.id,
+              contextToken: item.context_token,
+              decision,
+            },
           },
-        });
+          undefined,
+          undefined,
+          windowIdentity,
+          frozenCapabilityRevision
+        );
         if (decisionSeqByItemRef.current[item.id] !== seq) {
           if (isConclusiveAction(action)) removeConcludedAnchor(sessionId, actionId);
           return;
@@ -2592,22 +2894,28 @@ export default function OpenCodeNativePanel({
             stopReceiptActionRef.current === item.actionId
           ) {
             if (action.state === "settled") {
-              setStopReceipt({
-                kind: action.reasonCode === "already_idle" ? "idle" : "interrupted",
-              });
+              setStopReceiptWithRev(
+                {
+                  kind: action.reasonCode === "already_idle" ? "idle" : "interrupted",
+                },
+                currentObjectRevRef.current
+              );
             } else if (
               action.state === "unknown_confirmed" ||
               (action.state === "not_sent" && action.reasonCode === "unverifiable_generation")
             ) {
-              setStopReceipt({
-                kind: "error",
-                reason: i18n.t("mobile.openCodeNative.receipt.closedUnknown"),
-              });
+              setStopReceiptWithRev(
+                {
+                  kind: "error",
+                  reason: i18n.t("mobile.openCodeNative.receipt.closedUnknown"),
+                },
+                currentObjectRevRef.current
+              );
             } else if (
               (action.state === "not_sent" && action.reasonCode) ||
               action.state === "not_accepted"
             ) {
-              setStopReceipt({ kind: "verifiedNotSent" });
+              setStopReceiptWithRev({ kind: "verifiedNotSent" }, currentObjectRevRef.current);
             }
           }
           if (
@@ -2662,7 +2970,10 @@ export default function OpenCodeNativePanel({
           stopReceiptActionRef.current === item.actionId &&
           (action.reasonCode === "round_changed" || action.reasonCode === "readback_failed")
         ) {
-          setStopReceipt({ kind: "unknown", reasonCode: action.reasonCode });
+          setStopReceiptWithRev(
+            { kind: "unknown", reasonCode: action.reasonCode },
+            currentObjectRevRef.current
+          );
         }
         // 仍未确认：保留锚与行，允许再核对。
         // 新清单的证据优先于较早发出的单条核对。
@@ -2735,7 +3046,7 @@ export default function OpenCodeNativePanel({
         }
       }
     },
-    [refresh, sessionId, removeConcludedAnchor]
+    [refresh, sessionId, removeConcludedAnchor, setStopReceiptWithRev]
   );
 
   /** patch3 D2：「确认终态未知并解锁重选」（H13 证据 §10-D2 的用户出口）。
@@ -2756,6 +3067,11 @@ export default function OpenCodeNativePanel({
   }, [confirmUnknownAllowed]);
   const confirmUnknownBusyRef = useRef(false);
   const [confirmUnknownBusy, setConfirmUnknownBusy] = useState<string | null>(null);
+  const [abandonAnchorBusy, setAbandonAnchorBusy] = useState<string | null>(null);
+  const [abandonAnchorError, setAbandonAnchorError] = useState<{
+    actionId: string;
+    text: string;
+  } | null>(null);
   /** 确认出口的拒绝/失败短注：**按 actionId 归行**（多个出口并存时只挂发起那次的那行，
    *  不在所有行上复读同一句——单处如实呈现）。 */
   const [confirmUnknownError, setConfirmUnknownError] = useState<{
@@ -2828,6 +3144,73 @@ export default function OpenCodeNativePanel({
       });
     },
     [anchor, handleConfirmUnknown, refresh, sessionId, settle, windowIdentity]
+  );
+
+  /** 「未确认动作」行的放弃核对出口：先调用后端 abandon_unconfirmed，仅在明确收敛或 404 孤儿锚时清锚。 */
+  const handleAbandonAnchorRow = useCallback(
+    async (item: OpenCodeActionAnchor) => {
+      if (abandonAnchorBusy === item.actionId) return;
+      const mySessionEpoch = anchorSessionEpochRef.current;
+      setAbandonAnchorBusy(item.actionId);
+      setAbandonAnchorError((cur) => (cur?.actionId === item.actionId ? null : cur));
+      const clearLocalAnchor = () => {
+        removeConcludedAnchor(sessionId, item.actionId);
+        setAnchorRows((prev) =>
+          prev.sessionId === sessionId
+            ? { ...prev, rows: prev.rows.filter((row) => row.actionId !== item.actionId) }
+            : prev
+        );
+        setAnchorChecks((prev) => {
+          const next = { ...prev };
+          delete next[item.actionId];
+          return next;
+        });
+        setAbandonAnchorError((cur) => (cur?.actionId === item.actionId ? null : cur));
+        if (item.kind === "set_agent") {
+          setAgentError(false);
+          setAgentPendingProof(null);
+        }
+        if (
+          item.kind === "stop" &&
+          (stopReceiptActionRef.current === item.actionId || stopReceiptActionRef.current === null)
+        ) {
+          clearStopReceipt();
+        }
+        refresh();
+      };
+      try {
+        const result = await abandonUnconfirmedOpenCodeAction(item.actionId);
+        if (anchorSessionEpochRef.current !== mySessionEpoch) return;
+        const converged =
+          isConclusiveAction(result) ||
+          (result.state === "not_sent" && Boolean(result.reasonCode)) ||
+          ((result.state === "unconfirmed" || result.state === "acknowledged") &&
+            result.reasonCode === "user_abandoned");
+        if (converged) {
+          clearLocalAnchor();
+        } else {
+          setAbandonAnchorError({
+            actionId: item.actionId,
+            text: i18n.t("mobile.openCodeNative.unresolvedActions.abandonFailed"),
+          });
+        }
+      } catch (e) {
+        if (anchorSessionEpochRef.current !== mySessionEpoch) return;
+        if (e instanceof ApiError && e.status === 404) {
+          clearLocalAnchor();
+          return;
+        }
+        setAbandonAnchorError({
+          actionId: item.actionId,
+          text: i18n.t("mobile.openCodeNative.unresolvedActions.abandonFailed"),
+        });
+      } finally {
+        if (anchorSessionEpochRef.current === mySessionEpoch) {
+          setAbandonAnchorBusy((cur) => (cur === item.actionId ? null : cur));
+        }
+      }
+    },
+    [abandonAnchorBusy, clearStopReceipt, refresh, removeConcludedAnchor, sessionId]
   );
 
   /** 「未确认动作」行的确认出口：删锚行（账本保留归档态；若有队列可见面则如实归档）。 */
@@ -2971,6 +3354,7 @@ export default function OpenCodeNativePanel({
             bindingToken: readBinding,
             // 逐窗上下文：只透传本面板已有的窗口身份，不新造身份来源（undefined → 旧形态）
             windowIdentity,
+            capabilityRevision: view?.capabilityRevision ?? undefined,
           },
         })
           .then((res) => {
@@ -3022,7 +3406,14 @@ export default function OpenCodeNativePanel({
           });
       }
     },
-    [sessionId, attachmentEntryAllowed, readBinding, windowIdentity, frozenHostId]
+    [
+      sessionId,
+      attachmentEntryAllowed,
+      readBinding,
+      windowIdentity,
+      frozenHostId,
+      view?.capabilityRevision,
+    ]
   );
 
   const { renderBody } = useMessageRenderers({
@@ -3160,11 +3551,24 @@ export default function OpenCodeNativePanel({
    *  核对入口不能因为它是中间态而消失。 */
   const isHiddenInFlight = (item: OpenCodeRecoveryRow) =>
     item.kind === "set_agent" && isInFlightRow(item);
+  /** D25：活代际的 `acknowledged` 行一旦已从当前可读的 `view.inbox` 消失，就不得再隐藏，
+   *  否则会在账本侧静默阻断后续发送而用户无核对/放弃出口。`view === null` 或
+   *  `view.inboxUnavailable` 时无法判断，维持既有 fail-closed 隐藏口径。 */
+  const isAcknowledgedAbsentFromLiveInbox = (item: OpenCodeRecoveryRow) => {
+    const nativeId = item.ledger?.nativeId?.trim();
+    if (!isAcknowledgedSend(item) || !nativeId) return false;
+    return (
+      view !== null && !view.inboxUnavailable && !view.inbox.some((entry) => entry.id === nativeId)
+    );
+  };
   const unresolvedAnchorRows = actionAnchors.filter((item) => {
     if (item.actionId === lockedSendActionId) return false;
+    // 本地队列项（`queued`）仅在 `OpenCodeNativeQueue` 呈现，避免重复出现在「未确认动作」。
+    if (item.ledger?.state === "queued") return false;
     if (isHiddenInFlight(item)) return false;
     return (
       !isAcknowledgedSend(item) ||
+      isAcknowledgedAbsentFromLiveInbox(item) ||
       deadActionIds.has(item.actionId) ||
       (!!item.windowIdentity && !readActionListAllowed)
     );
@@ -3239,15 +3643,16 @@ export default function OpenCodeNativePanel({
     error === null &&
     (currentRefusal !== null || bindingDeadReceipt || deadAcknowledgedSends.length > 0);
 
-  const stopAvailable =
-    owned &&
-    view?.sessionId === sessionId &&
-    view.runtimeState === "running" &&
-    view.capabilities.stop_session?.allowed === true &&
-    writeGateOpen;
+  const stopState = operationState(
+    view?.operationDecisions?.stop_session,
+    owned && view?.sessionId === sessionId && view.runtimeState === "running",
+    writeGateOpen
+  );
+  const stopAvailable = stopState === "enabled";
   // 运行中有草稿仍可排队。上传中或失败的附件也占草稿位，避免误触停止。
   const hasDraft = draft.trim() !== "" || attachments.length > 0;
-  const stopInlineVisible = sending || stopping || (stopAvailable && !hasDraft);
+  // R7（P1-4）：仅不支持/未证/无运行回合时隐藏；已兼容且运行中但临时受阻时保留置灰按钮并给可见说明。
+  const stopInlineVisible = sending || stopping || (stopState !== "hidden" && !hasDraft);
 
   const stopCurrent = async () => {
     if (
@@ -3259,8 +3664,10 @@ export default function OpenCodeNativePanel({
       return;
     stoppingRef.current = true;
     setStopping(true);
-    setStopReceipt(null);
+    clearStopReceipt();
     const actionBinding = view.bindingToken;
+    const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
+    const frozenObjectRevision = view.objectRevision ?? undefined;
     const actionEpoch = stopActionEpochRef.current;
     const actionId = newNativeActionId();
     stopReceiptActionRef.current = actionId;
@@ -3269,10 +3676,13 @@ export default function OpenCodeNativePanel({
     ) {
       stoppingRef.current = false;
       setStopping(false);
-      setStopReceipt({
-        kind: "error",
-        reason: i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable"),
-      });
+      setStopReceiptWithRev(
+        {
+          kind: "error",
+          reason: i18n.t("mobile.openCodeNative.receipt.actionStorageUnavailable"),
+        },
+        frozenObjectRevision ?? null
+      );
       return;
     }
     rememberActionBinding(actionId, actionBinding);
@@ -3286,7 +3696,11 @@ export default function OpenCodeNativePanel({
         },
         // H5 预算对齐：停止等待 = 服务端统一预算 + 余量（OPENCODE_STOP_POST_TIMEOUT_MS）。
         // 预算内服务端必回正式回执；此处超时语义仍是「结果未知，不自动重发」。
-        OPENCODE_STOP_POST_TIMEOUT_MS
+        OPENCODE_STOP_POST_TIMEOUT_MS,
+        undefined,
+        windowIdentity,
+        frozenCapabilityRevision,
+        frozenObjectRevision
       );
       if (isConclusiveAction(result)) {
         removeConcludedAnchor(sessionId, actionId);
@@ -3294,20 +3708,29 @@ export default function OpenCodeNativePanel({
       if (stopActionEpochRef.current !== actionEpoch || readBindingRef.current !== actionBinding)
         return;
       if (result.state === "settled") {
-        setStopReceipt({
-          kind: result.reasonCode === "already_idle" ? "idle" : "interrupted",
-        });
+        setStopReceiptWithRev(
+          {
+            kind: result.reasonCode === "already_idle" ? "idle" : "interrupted",
+          },
+          frozenObjectRevision ?? null
+        );
       } else if (result.state === "not_sent" || result.state === "not_accepted") {
-        setStopReceipt({ kind: "error", reason: result.reasonCode ?? "" });
+        setStopReceiptWithRev(
+          { kind: "error", reason: result.reasonCode ?? "" },
+          frozenObjectRevision ?? null
+        );
         recordBindingRefusal(result.reasonCode ?? null);
       } else {
         // acknowledged / dispatching / unconfirmed：结果未确认。unconfirmed 的
         // 受控原因词（round_changed / readback_failed）带进回执槽，按「待核对」
         // 如实呈现——不把受控未知渲染成失败，也不宣称停止已生效。
-        setStopReceipt({
-          kind: "unknown",
-          reasonCode: result.state === "unconfirmed" ? (result.reasonCode ?? null) : null,
-        });
+        setStopReceiptWithRev(
+          {
+            kind: "unknown",
+            reasonCode: result.state === "unconfirmed" ? (result.reasonCode ?? null) : null,
+          },
+          frozenObjectRevision ?? null
+        );
       }
       refresh();
     } catch (err) {
@@ -3323,12 +3746,12 @@ export default function OpenCodeNativePanel({
       if (stopActionEpochRef.current !== actionEpoch || readBindingRef.current !== actionBinding)
         return;
       if (err instanceof ApiError && err.status !== null && err.status < 500) {
-        setStopReceipt({ kind: "error", reason: code ?? "" });
-        if (isDefiniteRefusal(code)) recordBindingRefusal(code);
+        setStopReceiptWithRev({ kind: "error", reason: code ?? "" }, frozenObjectRevision ?? null);
+        if (isDefiniteRefusal(code) && !isRevisionStaleError(err)) recordBindingRefusal(code);
         refresh();
       } else {
         // 写请求已发出但回执丢失：停止是幂等语义，但重复点击可能停到下一个回合，故只提示未知。
-        setStopReceipt({ kind: "unknown" });
+        setStopReceiptWithRev({ kind: "unknown" }, frozenObjectRevision ?? null);
       }
     } finally {
       if (stopActionEpochRef.current === actionEpoch) {
@@ -3588,7 +4011,7 @@ export default function OpenCodeNativePanel({
     )
       return;
     if (
-      view.capabilities.set_agent?.allowed !== true ||
+      operationState(view.operationDecisions?.set_agent, true, true) !== "enabled" ||
       !agentView?.options.some((option) => option.id === agentChoice)
     )
       return;
@@ -3599,6 +4022,7 @@ export default function OpenCodeNativePanel({
     setAgentPendingProof(null);
     setAgentReadStale(false);
     const actionBinding = view.bindingToken;
+    const frozenCapabilityRevision = view.capabilityRevision ?? undefined;
     const actionEpoch = agentActionEpochRef.current;
     const actionId = newNativeActionId();
     if (
@@ -3616,12 +4040,18 @@ export default function OpenCodeNativePanel({
     }
     rememberActionBinding(actionId, actionBinding);
     try {
-      const result = await submitOpenCodeAction({
-        actionId,
-        sessionId,
-        bindingToken: view.bindingToken,
-        operation: { kind: "set_agent", agent: agentChoice },
-      });
+      const result = await submitOpenCodeAction(
+        {
+          actionId,
+          sessionId,
+          bindingToken: view.bindingToken,
+          operation: { kind: "set_agent", agent: agentChoice },
+        },
+        undefined,
+        undefined,
+        windowIdentity,
+        frozenCapabilityRevision
+      );
       if (isConclusiveAction(result)) {
         removeConcludedAnchor(sessionId, actionId);
       }
@@ -3666,7 +4096,9 @@ export default function OpenCodeNativePanel({
       if (agentActionEpochRef.current !== actionEpoch || readBindingRef.current !== actionBinding)
         return;
       if (err instanceof ApiError && err.status !== null && err.status < 500) {
-        if (code === "OC_ACTION_CONFLICT") {
+        if (isRevisionStaleError(err)) {
+          refresh();
+        } else if (code === "OC_ACTION_CONFLICT") {
           // 「等当前回合结束再切换」是可执行的失败原因：放失败槽就地显示。
           setAgentNotice(i18n.t("mobile.openCodeNative.mode.modeBusy"));
         } else {
@@ -3914,6 +4346,9 @@ export default function OpenCodeNativePanel({
             {owned && view?.windowsAdmissionEvidence && (
               <WindowsAdmissionEvidenceBlock evidence={view.windowsAdmissionEvidence} />
             )}
+            {owned && view?.macosAdmissionEvidence && (
+              <MacosAdmissionEvidenceBlock evidence={view.macosAdmissionEvidence} />
+            )}
             {owned &&
               view?.readCapabilities?.reconnectCommand === true &&
               view?.serviceUrl !== undefined &&
@@ -3964,7 +4399,21 @@ export default function OpenCodeNativePanel({
                 </div>
               )}
             {view?.routeReasonCode && !readOnlyNative && (
-              <p>{i18n.t("mobile.openCodeNative.route.unclaimedReason")}</p>
+              <p>
+                {i18n.t(
+                  view.routeReasonCode === "OC_CONTRACT_MISSING" ||
+                    view.routeReasonCode === "OC_COMMAND_UNSUPPORTED" ||
+                    view.routeReasonCode === "OC_FORM_UNSUPPORTED" ||
+                    view.routeReasonCode === "OC_ANSWER_UNSUPPORTED"
+                    ? "mobile.openCodeNative.route.unclaimedReasonContract"
+                    : isOwnershipRefusalCode(view.routeReasonCode)
+                      ? "mobile.openCodeNative.route.unclaimedReasonOwnership"
+                      : view.routeReasonCode.toLowerCase().includes("legacy") ||
+                          view.routeReasonCode.toLowerCase().includes("pending")
+                        ? "mobile.openCodeNative.route.unclaimedReason"
+                        : "mobile.openCodeNative.route.unclaimedReasonGeneric"
+                )}
+              </p>
             )}
             {/* R3 能力告警/兼容详情也收进连接详情（默认收起），不再常驻主聊天页 */}
             <p
@@ -4050,6 +4499,14 @@ export default function OpenCodeNativePanel({
           >
             {stopCopy}
           </span>
+          <button
+            type="button"
+            data-testid="native-stop-dismiss"
+            onClick={clearStopReceipt}
+            className={SMALL_BUTTON}
+          >
+            {i18n.t("mobile.openCodeNative.unresolvedActions.dismissCheck")}
+          </button>
         </div>
       )}
       {agentViewApplicable &&
@@ -4062,7 +4519,8 @@ export default function OpenCodeNativePanel({
             </button>
           </div>
         )}
-      {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+      {((agentViewApplicable && agentView !== null && agentView.options.length > 0) ||
+        outboxControl?.paused === true) && (
         <div data-testid="native-mode" className="text-xs">
           <dialog
             ref={modeDialog}
@@ -4076,41 +4534,121 @@ export default function OpenCodeNativePanel({
               </header>
               <div className="session-options-identity break-all">{sessionId}</div>
               <div className="session-options-fields">
-                <span className="break-all">{currentMode}</span>
-                <select
-                  data-testid="native-mode-select"
-                  aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
-                  value={agentChoice}
-                  disabled={
-                    !owned ||
-                    view?.capabilities.set_agent?.allowed !== true ||
-                    !writeGateOpen ||
-                    agentSwitching ||
-                    sending ||
-                    stopping
-                  }
-                  onChange={(event) => setAgentChoice(event.target.value)}
-                  className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
-                >
-                  {agentView.options.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.name}
-                    </option>
-                  ))}
-                </select>
-                {agentView.model !== undefined && agentView.model !== null && (
-                  <span
-                    data-testid="native-model"
-                    data-provider={agentView.model.providerID}
-                    data-model={agentView.model.id}
-                    title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
-                    className="min-w-0 break-all text-[var(--mut)]"
-                  >
-                    {agentView.model.providerID} · {agentView.modelName ?? agentView.model.id} ·{" "}
-                    {i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
-                  </span>
+                {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+                  <>
+                    <span className="break-all">{currentMode}</span>
+                    <select
+                      data-testid="native-mode-select"
+                      aria-label={i18n.t("mobile.openCodeNative.mode.modeTitle")}
+                      value={agentChoice}
+                      disabled={
+                        !owned ||
+                        operationState(view?.operationDecisions?.set_agent, true, true) !==
+                          "enabled" ||
+                        !writeGateOpen ||
+                        agentSwitching ||
+                        sending ||
+                        stopping
+                      }
+                      onChange={(event) => setAgentChoice(event.target.value)}
+                      className="min-w-0 shrink rounded border border-[var(--bd)] bg-[var(--cd)] px-1 py-0.5"
+                    >
+                      {agentView.options.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.name}
+                        </option>
+                      ))}
+                    </select>
+                    {agentView.model !== undefined && agentView.model !== null && (
+                      <span
+                        data-testid="native-model"
+                        data-provider={agentView.model.providerID}
+                        data-model={agentView.model.id}
+                        title={i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                        className="min-w-0 break-all text-[var(--mut)]"
+                      >
+                        {agentView.model.providerID} · {agentView.modelName ?? agentView.model.id} ·{" "}
+                        {i18n.t("mobile.openCodeNative.mode.modelReadOnly")}
+                      </span>
+                    )}
+                    {modeOpen && modeReceipts}
+                  </>
                 )}
-                {modeOpen && modeReceipts}
+                {agentViewApplicable &&
+                  agentView !== null &&
+                  agentView.options.length > 0 &&
+                  view !== null &&
+                  hasUnresolvedAction(
+                    sessionId,
+                    "set_agent",
+                    sessionId,
+                    view.bindingToken,
+                    windowIdentity
+                  ) &&
+                  (() => {
+                    const blockedAnchor =
+                      actionAnchors.find((item) => item.kind === "set_agent") ??
+                      readWindowActionAnchors(sessionId, windowIdentity).find(
+                        (item) => item.kind === "set_agent"
+                      ) ??
+                      null;
+                    return (
+                      <div
+                        data-testid="native-mode-switch-blocked"
+                        role="status"
+                        className="mt-2 flex flex-col gap-1.5 border-t border-[var(--bd)] pt-2 text-xs text-[var(--tx)]"
+                      >
+                        <p>{i18n.t("mobile.openCodeNative.mode.switchBlockedByUnresolved")}</p>
+                        {blockedAnchor && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid="native-mode-blocked-verify"
+                              disabled={anchorVerifying === blockedAnchor.actionId}
+                              onClick={() => void handleAnchorVerify(blockedAnchor)}
+                              className={SMALL_BUTTON}
+                            >
+                              {anchorVerifying === blockedAnchor.actionId
+                                ? i18n.t("mobile.openCodeNative.unresolvedActions.verifying")
+                                : i18n.t("mobile.openCodeNative.unresolvedActions.verify")}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="native-mode-blocked-abandon"
+                              disabled={abandonAnchorBusy === blockedAnchor.actionId}
+                              onClick={() => void handleAbandonAnchorRow(blockedAnchor)}
+                              className={SMALL_BUTTON}
+                            >
+                              {abandonAnchorBusy === blockedAnchor.actionId
+                                ? i18n.t("mobile.openCodeNative.unresolvedActions.abandoning")
+                                : i18n.t("mobile.openCodeNative.unresolvedActions.abandon")}
+                            </button>
+                            {abandonAnchorError?.actionId === blockedAnchor.actionId && (
+                              <p role="status" className="w-full text-[var(--err)]">
+                                {abandonAnchorError.text}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                {outboxControl?.paused === true && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--bd)] pt-2">
+                    <button
+                      type="button"
+                      data-testid="session-options-outbox-pause"
+                      disabled={outboxControl.busy || !outboxControl.canResume}
+                      onClick={outboxControl.toggle}
+                      className="rounded-full bg-[var(--cd)] px-2.5 py-1 text-xs text-[var(--tx)] disabled:opacity-40"
+                    >
+                      {i18n.t("mobile.openCodeNative.outbox.resume")}
+                    </button>
+                    <span className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.openCodeNative.outbox.pausedInline")}
+                    </span>
+                  </div>
+                )}
               </div>
               <footer className="session-options-foot">
                 <button
@@ -4120,38 +4658,45 @@ export default function OpenCodeNativePanel({
                 >
                   {i18n.t("settings.close")}
                 </button>
-                <button
-                  type="button"
-                  data-testid="native-mode-switch"
-                  className="session-options-primary"
-                  disabled={
-                    !owned ||
-                    view?.capabilities.set_agent?.allowed !== true ||
-                    !writeGateOpen ||
-                    agentSwitching ||
-                    agentReadStale ||
-                    agentView.current === null ||
-                    (view !== null &&
-                      hasUnresolvedAction(
-                        sessionId,
-                        "set_agent",
-                        sessionId,
-                        view.bindingToken,
-                        windowIdentity
-                      )) ||
-                    sending ||
-                    stopping ||
-                    !agentView.options.some((option) => option.id === agentChoice) ||
-                    agentChoice === agentView.current
-                  }
-                  onClick={() => void switchAgent()}
-                >
-                  {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
-                </button>
+                {agentViewApplicable && agentView !== null && agentView.options.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="native-mode-switch"
+                    className="session-options-primary"
+                    disabled={
+                      !owned ||
+                      operationState(view?.operationDecisions?.set_agent, true, true) !==
+                        "enabled" ||
+                      !writeGateOpen ||
+                      agentSwitching ||
+                      agentReadStale ||
+                      agentView.current === null ||
+                      (view !== null &&
+                        hasUnresolvedAction(
+                          sessionId,
+                          "set_agent",
+                          sessionId,
+                          view.bindingToken,
+                          windowIdentity
+                        )) ||
+                      sending ||
+                      stopping ||
+                      !agentView.options.some((option) => option.id === agentChoice) ||
+                      agentChoice === agentView.current
+                    }
+                    onClick={() => void switchAgent()}
+                  >
+                    {i18n.t("mobile.openCodeNative.mode.modeSwitch")}
+                  </button>
+                )}
               </footer>
             </div>
           </dialog>
-          {!modeOpen && modeReceipts}
+          {!modeOpen &&
+            agentViewApplicable &&
+            agentView !== null &&
+            agentView.options.length > 0 &&
+            modeReceipts}
         </div>
       )}
 
@@ -4238,6 +4783,10 @@ export default function OpenCodeNativePanel({
           key={bindingScope}
           sessionId={sessionId}
           windowIdentity={windowIdentity}
+          capabilityRevision={view.capabilityRevision ?? undefined}
+          objectRevision={view.objectRevision ?? undefined}
+          runtimeState={view.runtimeState}
+          operationDecisions={view.operationDecisions}
           readBindingToken={readBinding}
           confirmUnknownAllowed={confirmUnknownAllowed}
           bindingToken={
@@ -4248,6 +4797,7 @@ export default function OpenCodeNativePanel({
           readFailed={readFailed || bindingRefused}
           onBindingRefusal={recordBindingRefusal}
           onPausedChange={(paused) => setOutboxPaused(paused)}
+          onOutboxControlChange={setOutboxControl}
           onEditDraft={makeLocalDraftCommit}
         />
       )}
@@ -4505,6 +5055,25 @@ export default function OpenCodeNativePanel({
                     ? i18n.t("mobile.openCodeNative.unresolvedActions.verifying")
                     : i18n.t("mobile.openCodeNative.unresolvedActions.verify")}
                 </button>
+                {!isHiddenInFlight(item) && (
+                  <button
+                    type="button"
+                    data-testid="native-action-abandon"
+                    data-action-id={item.actionId}
+                    disabled={abandonAnchorBusy === item.actionId}
+                    onClick={() => void handleAbandonAnchorRow(item)}
+                    className={`${SMALL_BUTTON} ml-2`}
+                  >
+                    {abandonAnchorBusy === item.actionId
+                      ? i18n.t("mobile.openCodeNative.unresolvedActions.abandoning")
+                      : i18n.t("mobile.openCodeNative.unresolvedActions.abandon")}
+                  </button>
+                )}
+                {abandonAnchorError?.actionId === item.actionId && (
+                  <p data-testid="native-action-abandon-error" role="status" className="mt-0.5">
+                    {abandonAnchorError.text}
+                  </p>
+                )}
                 {/* patch3 D2：确认终态未知并解锁重选（死代际行的用户出口；后端 fail-closed）。
                     在场判据 = 账本明确宣告 `runtimeDead === true`（未判定/活代际不提前出现）。 */}
                 {confirmUnknownAllowed && deadActionIds.has(item.actionId) && (
@@ -4593,6 +5162,7 @@ export default function OpenCodeNativePanel({
                     sessionId={sessionId}
                     bindingToken={view.bindingToken}
                     windowIdentity={windowIdentity}
+                    capabilityRevision={view.capabilityRevision ?? undefined}
                     form={p}
                     writeBlocked={
                       !writeGateOpen ||
@@ -4614,7 +5184,11 @@ export default function OpenCodeNativePanel({
                 <PendingFormRow
                   key={`form-${p.id}`}
                   item={p}
-                  blockedReason={view.capabilities.answer_group?.reasonCode ?? null}
+                  blockedReason={
+                    view.operationDecisions?.answer_group?.reasonCode ??
+                    view.capabilities.answer_group?.reasonCode ??
+                    null
+                  }
                 />
               )
             ) : (
@@ -4629,7 +5203,34 @@ export default function OpenCodeNativePanel({
                     ? DECISION_WORDS.filter(
                         (word) =>
                           p.decisions.includes(word) &&
-                          view.capabilities[decisionCapability(word)]?.allowed === true
+                          (word !== "always" || view.permissionRulesKnown === true) &&
+                          operationState(
+                            view.operationDecisions?.[decisionCapability(word)],
+                            true,
+                            true
+                          ) === "enabled"
+                      )
+                    : []
+                }
+                disabledDecisions={
+                  owned &&
+                  !readFailed &&
+                  !bindingRequired &&
+                  (!writeGateOpen ||
+                    view.permissionsUnavailable ||
+                    hasUnresolvedAction(
+                      sessionId,
+                      "decide",
+                      p.id,
+                      view.bindingToken,
+                      windowIdentity
+                    ))
+                    ? DECISION_WORDS.filter(
+                        (word) =>
+                          p.decisions.includes(word) &&
+                          (word !== "always" || view.permissionRulesKnown === true) &&
+                          view.operationDecisions?.[decisionCapability(word)]?.compatibility ===
+                            "supported"
                       )
                     : []
                 }
@@ -4682,16 +5283,28 @@ export default function OpenCodeNativePanel({
                     )
                   }
                   canPromote={
-                    item.delivery === "queue" &&
-                    owned &&
-                    writeGateOpen &&
-                    view.capabilities.promote_inbox?.allowed === true
+                    operationState(
+                      view.operationDecisions?.promote_inbox,
+                      item.delivery === "queue",
+                      owned && writeGateOpen
+                    ) === "enabled"
                   }
-                  retractBlockedReason={view.capabilities.retract?.reasonCode ?? null}
+                  showPromote={
+                    operationState(
+                      view.operationDecisions?.promote_inbox,
+                      item.delivery === "queue",
+                      owned && writeGateOpen
+                    ) !== "hidden"
+                  }
+                  retractBlockedReason={
+                    view.operationDecisions?.retract?.reasonCode ??
+                    view.capabilities.retract?.reasonCode ??
+                    null
+                  }
                   retracting={retractingId === item.id}
                   note={retractNotes[item.id] ?? null}
-                  onRetract={() => void handleRetract(item.id)}
-                  onPromote={() => void handlePromote(item.id)}
+                  onRetract={() => void handleRetract(item.id, item.objectRevision)}
+                  onPromote={() => void handlePromote(item.id, item.objectRevision)}
                   onReEdit={() => void handleInboxReEdit(item)}
                 />
               ))}
@@ -4934,6 +5547,7 @@ export default function OpenCodeNativePanel({
       )}
       {!sendAllowed &&
         view !== null &&
+        (sendDecision ? !sendDecision.allowed : view.capabilities.send?.allowed !== true) &&
         !sendBlockedDuplicatedByGate &&
         // 整表归属门在场时由门统一解释；公共归属已证但仅 Send 被拒时
         // （bindingRequired=false + routeReasonCode 仍带旧原因码）必须显示
@@ -4950,24 +5564,6 @@ export default function OpenCodeNativePanel({
       {unresolved && !sending && unresolvedActionId === null && (
         <p data-testid="native-send-locked" className={RECEIPT_NEUTRAL}>
           {i18n.t("mobile.openCodeNative.composer.lockedByUnresolved")}
-        </p>
-      )}
-      <button
-        type="button"
-        data-testid="native-attach-help"
-        aria-label={i18n.t("mobile.composer.attachHelpAria")}
-        aria-expanded={attachHintOpen}
-        onClick={() => setAttachHintOpen((open) => !open)}
-        className="shrink-0 rounded-full p-0.5 text-[10px] leading-none text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-      >
-        <CircleHelp size={16} />
-      </button>
-      {attachHintOpen && (
-        <p
-          data-testid="native-attach-hint"
-          className="mt-1 rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)]"
-        >
-          {i18n.t("mobile.openCodeNative.composer.attachHintNative")}
         </p>
       )}
       {outboxPaused && (
@@ -4989,36 +5585,42 @@ export default function OpenCodeNativePanel({
         className="composer-text block max-h-40 min-h-9 w-full resize-none rounded-2xl bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--tx)] outline-none"
       />
       <div className="composer-toolrow">
-        <button
-          type="button"
-          data-testid="native-attach"
-          aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
-          aria-expanded={attachHintOpen}
-          disabled={!attachmentEntryAllowed}
-          onClick={() => fileInputRef.current?.click()}
-          className="ui-button composer-attachment-button"
-        >
-          <Plus size={20} />
-        </button>
-        <input
-          ref={fileInputRef}
-          data-testid="native-file-input"
-          disabled={!attachmentEntryAllowed}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            const files = Array.from(e.target.files ?? []);
-            e.target.value = "";
-            if (files.length > 0) addFiles(files);
-          }}
-        />
-        {currentMode !== null && (
+        {attachmentsState !== "hidden" && (
+          <>
+            <button
+              type="button"
+              data-testid="native-attach"
+              aria-label={i18n.t("mobile.openCodeNative.composer.attach")}
+              disabled={!attachmentEntryAllowed}
+              onClick={() => fileInputRef.current?.click()}
+              className="ui-button composer-attachment-button"
+            >
+              <Plus size={20} />
+            </button>
+            <input
+              ref={fileInputRef}
+              data-testid="native-file-input"
+              disabled={!attachmentEntryAllowed}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (files.length > 0) addFiles(files);
+              }}
+            />
+          </>
+        )}
+        {(currentMode !== null || outboxControl?.paused === true) && (
           <button
             type="button"
             className="composer-summary"
+            data-testid="native-session-options-trigger"
             aria-haspopup="dialog"
-            aria-label={i18n.t("mobile.sessionOptions.summaryAria", { summary: modeSummary })}
+            aria-label={i18n.t("mobile.sessionOptions.summaryAria", {
+              summary: currentMode !== null ? modeSummary : i18n.t("mobile.sessionOptions.title"),
+            })}
             onClick={() => {
               modeDialog.current?.showModal();
               setModeOpen(true);
@@ -5026,37 +5628,56 @@ export default function OpenCodeNativePanel({
           >
             <SlidersHorizontal size={15} aria-hidden="true" />
             <span>
-              <span data-testid="native-mode-current">{modeLabel}</span>
-              {modelSummary && ` · ${modelSummary}`}
+              {currentMode !== null ? (
+                <>
+                  <span data-testid="native-mode-current">{modeLabel}</span>
+                  {modelSummary && ` · ${modelSummary}`}
+                </>
+              ) : (
+                <span>{i18n.t("mobile.sessionOptions.title")}</span>
+              )}
             </span>
             <ChevronDown size={15} aria-hidden="true" />
           </button>
         )}
-        <ComposerPrimaryAction
-          key={stopInlineVisible ? "stop" : "send"}
-          testId={stopInlineVisible ? "native-stop" : "native-send"}
-          action={
-            stopInlineVisible
-              ? { kind: "stop", enabled: !stopping }
-              : { kind: "send", enabled: canSend }
-          }
-          stopBusy={stopping}
-          paused={outboxPaused}
-          sendLabel={i18n.t(
-            outboxPaused
-              ? "mobile.openCodeNative.composer.holdDraft"
-              : "mobile.openCodeNative.composer.send"
-          )}
-          reasonText={
-            stopInlineVisible
-              ? i18n.t("mobile.openCodeNative.composer.stopInline")
-              : outboxPaused
-                ? i18n.t("mobile.openCodeNative.composer.pausedShort")
-                : null
-          }
-          onSend={() => void handleSend("queue")}
-          onStop={handleInlineStop}
-        />
+        {stopInlineVisible ? (
+          <ComposerPrimaryAction
+            key="stop"
+            testId="native-stop"
+            action={{ kind: "stop", enabled: sending || (stopAvailable && !stopping) }}
+            stopBusy={stopping}
+            paused={outboxPaused}
+            sendLabel={i18n.t(
+              outboxPaused
+                ? "mobile.openCodeNative.composer.holdDraft"
+                : "mobile.openCodeNative.composer.send"
+            )}
+            reasonText={
+              stopAvailable || sending || stopping
+                ? i18n.t("mobile.openCodeNative.composer.stopInline")
+                : i18n.t("mobile.openCodeNative.composer.stopBlocked")
+            }
+            onSend={() => void handleSend("queue")}
+            onStop={handleInlineStop}
+          />
+        ) : sendState === "hidden" ||
+          (view?.runtimeState === "running" && !hasDraft && stopState === "hidden") ? null : (
+          <ComposerPrimaryAction
+            key="send"
+            testId="native-send"
+            action={{ kind: "send", enabled: canSend }}
+            stopBusy={stopping}
+            paused={outboxPaused}
+            sendLabel={i18n.t(
+              outboxPaused
+                ? "mobile.openCodeNative.composer.holdDraft"
+                : "mobile.openCodeNative.composer.send"
+            )}
+            reasonText={outboxPaused ? i18n.t("mobile.openCodeNative.composer.pausedShort") : null}
+            onSend={() => void handleSend("queue")}
+            onStop={handleInlineStop}
+          />
+        )}
       </div>
       {attachmentPreview !== null && (
         <NativeAttachmentPreview
@@ -5320,6 +5941,7 @@ function PendingFormRow({
 function PendingPermissionRow({
   item,
   allowedDecisions,
+  disabledDecisions = [],
   bindingBlocked,
   readBlocked,
   deciding,
@@ -5330,6 +5952,8 @@ function PendingPermissionRow({
 }: {
   item: Extract<PendingView, { kind: "permission" }>;
   allowedDecisions: DecisionWord[];
+  /** R7（P1-4）：已兼容但当前临时受阻的审批决定词（渲染置灰按钮并给可见说明）。 */
+  disabledDecisions?: DecisionWord[];
   bindingBlocked: boolean;
   /** I2：服务读取失败期间决定按钮已被撤下（会话级原因在面板错误块，行内不冒认归因）。 */
   readBlocked: boolean;
@@ -5344,6 +5968,9 @@ function PendingPermissionRow({
     (note.kind === "submitted" || note.kind === "settled" || note.kind === "unknown");
   // 与 ApproveCard 同一红色 token（等待批准 = 红）
   const tone = toneTokens("approve");
+  const visibleDecisions = allowedDecisions.length > 0 ? allowedDecisions : disabledDecisions;
+  const decisionsTemporarilyDisabled =
+    allowedDecisions.length === 0 && disabledDecisions.length > 0;
 
   return (
     <InteractiveCard
@@ -5353,16 +5980,19 @@ function PendingPermissionRow({
       title={i18n.t("mobile.approve.waiting")}
       pulsing={!locked}
       actions={
-        allowedDecisions.length > 0 && !locked ? (
+        visibleDecisions.length > 0 && !locked ? (
           <div className="flex flex-wrap gap-1.5">
-            {allowedDecisions.map((word) => (
+            {visibleDecisions.map((word) => (
               <button
                 key={word}
                 type="button"
                 data-testid="native-decision"
                 data-decision={word}
-                disabled={deciding !== null}
-                onClick={() => onDecide(word)}
+                disabled={deciding !== null || decisionsTemporarilyDisabled}
+                onClick={() => {
+                  if (decisionsTemporarilyDisabled) return;
+                  onDecide(word);
+                }}
                 className={`approval-choice rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${tone.action}`}
               >
                 {deciding === word
@@ -5512,6 +6142,7 @@ function InboxRow({
   position,
   canRetract,
   canPromote,
+  showPromote = false,
   retractBlockedReason,
   retracting,
   note,
@@ -5525,6 +6156,7 @@ function InboxRow({
   canRetract: boolean;
   /** 插队（PATCH delivery=steer）：只对仍在排队的 queue 项开放。 */
   canPromote: boolean;
+  showPromote?: boolean;
   retractBlockedReason: string | null;
   retracting: boolean;
   note:
@@ -5563,12 +6195,15 @@ function InboxRow({
           {i18n.t("mobile.openCodeNative.outbox.lengthChars", { n: [...summary].length })}
         </span>
         {/* 插队只给仍在排队的 queue 项（steer/steering 行已是打断交付，不再插队）。 */}
-        {SHOW_OPENCODE_STEER_CONTROLS && canPromote && (
+        {showPromote && (
           <button
             type="button"
             data-testid={`inbox-promote-${item.id}`}
-            onClick={onPromote}
-            className="shrink-0 underline"
+            disabled={!canPromote}
+            onClick={() => {
+              if (canPromote) onPromote();
+            }}
+            className="shrink-0 underline disabled:opacity-50"
           >
             {i18n.t("mobile.openCodeNative.outbox.prioritize")}
           </button>

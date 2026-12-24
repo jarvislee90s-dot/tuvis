@@ -706,7 +706,7 @@ fn build_fixture_configured(
         store: store.clone(),
         host_source: Box::new(|| {
             json!({
-                "host": { "name": "window-only-fixture", "platform": "windows", "version": "0.0.0-test" },
+                "host": { "hostId": "fixture-host", "name": "window-only-fixture", "platform": "windows", "version": "0.0.0-test" },
                 "enabledTools": ["opencode"]
             })
         }),
@@ -798,7 +798,11 @@ fn cookie(id: &str) -> String {
     format!("mam_device={id}")
 }
 
-async fn post_create(f: &Fixture, device: &str, body: Value) -> (StatusCode, String) {
+async fn post_create(f: &Fixture, device: &str, mut body: Value) -> (StatusCode, String) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("expectedHostId".to_string())
+            .or_insert_with(|| json!("fixture-host"));
+    }
     let request = Request::builder()
         .method("POST")
         .uri("/m/api/v1/session-create")
@@ -1225,23 +1229,12 @@ fn managed_service_fixture() -> CreateManagedPin {
 
 /// 类型化视图仅驱动协调器测试，不代表生产 NativeHub::view 的真实链路。
 fn projected_first_message_fixture(sid: &str, text: &str) -> PublicNativeView {
-    PublicNativeView {
-        message_ids: Default::default(),
-        session_id: sid.into(),
-        model: None,
-        service_id: Some("fixture-managed-a".into()),
-        service_pid: Some(7100),
-        service_url: Some("http://127.0.0.1:1".into()),
-        directory: None,
-        binding_required: false,
-        desktop_bound: true,
-        binding_token: String::new(),
-        revision: 1,
-        complete: true,
-        partial_reason: None,
-        capabilities: Default::default(),
-        read_capabilities: Default::default(),
-        messages: vec![SessionMessage {
+    PublicNativeView::coordinator_test_fixture_with_messages(
+        sid,
+        "fixture-managed-a",
+        7100,
+        "http://127.0.0.1:1",
+        vec![SessionMessage {
             event_id: None,
             seq: 0,
             role: "user".into(),
@@ -1254,18 +1247,7 @@ fn projected_first_message_fixture(sid: &str, text: &str) -> PublicNativeView {
             media: Vec::new(),
             blocks: Vec::new(),
         }],
-        pending: Vec::new(),
-        pending_unavailable: None,
-        forms_unavailable: None,
-        permissions_unavailable: None,
-        inbox: Vec::new(),
-        runtime_state: "ready".into(),
-        permission_rules: Vec::new(),
-        permission_rules_known: true,
-        files: Default::default(),
-        tool_call_ids: Default::default(),
-        question_answers: Default::default(),
-    }
+    )
 }
 
 /// 未登记服务时不得把首句交给任何窗口；隔离 NativeHub 不读取真实登记文件。

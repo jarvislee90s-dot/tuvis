@@ -1138,4 +1138,27 @@ mod tests {
         entries.sort();
         assert_eq!(entries, ["bridge", "opencode.json"]);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn per_op_mac_installer_registers_a_directory_with_index_js() {
+        let _serial = install_test_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        let installer = BridgeInstall::production(&home, None);
+        let status = installer.install().unwrap();
+        assert!(status.plugin_installed && status.config_registered);
+        let paths = installer.paths();
+        let bytes = std::fs::read(installer.opencode_config()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = cfg["plugins"][0].as_str().unwrap();
+        let registered = tauri::Url::parse(entry).unwrap().to_file_path().unwrap();
+        assert_eq!(registered, paths.plugin_dir);
+        assert_eq!(paths.plugin_file, registered.join("index.js"));
+        assert_eq!(
+            std::fs::read(&paths.plugin_file).unwrap(),
+            PLUGIN_SOURCE.as_bytes()
+        );
+    }
 }

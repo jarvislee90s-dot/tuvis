@@ -1422,6 +1422,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         "opencode_native_actions",
         "opencode_native_claims",
         "opencode_native_routes",
+        "opencode_native_revocations",
         "opencode_rebind_evidence",
     ];
     let opencode_tables_bootstrap_safe = opencode_table_names.iter().all(|name| {
@@ -1476,7 +1477,16 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             session_id TEXT NOT NULL,
             command_json TEXT,
             text_summary TEXT NOT NULL,
-            attachment_count INTEGER NOT NULL
+            attachment_count INTEGER NOT NULL,
+            frozen_target_json TEXT,
+            frozen_scope TEXT,
+            frozen_route_version INTEGER,
+            frozen_contract_sha256 TEXT,
+            frozen_object_revision TEXT,
+            frozen_capability_revision TEXT,
+            previous_turn_id TEXT,
+            started_turn_id TEXT,
+            turn_terminal_evidence TEXT
         );
         -- OpenCode 专属索引不在这里建：既有表形状未验证前不做 DDL；由 migrate
         -- 的 OpenCode 专属故障域校验后创建。
@@ -1569,6 +1579,9 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- 回读 /api/permission/saved，命中同 action+resource 才可 settled。
             -- 非 always 动作与升级前旧行一律 NULL，不推断、不回填。
             permission_rule_json  TEXT,
+            -- T4（A04）逐操作修订号证据（可空；旧行不回填、不重放）。
+            capability_revision   TEXT,
+            object_revision       TEXT,
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );
@@ -1614,6 +1627,21 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             queued_frozen_json    TEXT NOT NULL,
             queued_frozen_sha256  TEXT NOT NULL,
             created_at            INTEGER NOT NULL
+        );
+        -- T5（A05–A08）持久反例撤销注册表：仅记录已确认的语义反例（operation）与
+        -- 更高优先级的身份反例（identity）。跨刷新/重启生效；不存答案、令牌或凭据。
+        -- 单次超时不得写入本表。
+        CREATE TABLE IF NOT EXISTS opencode_native_revocations (
+            scope_kind      TEXT NOT NULL CHECK (scope_kind IN ('operation', 'identity')),
+            platform        TEXT NOT NULL,
+            launch_form     TEXT NOT NULL,
+            tui_sha256      TEXT NOT NULL,
+            service_sha256  TEXT NOT NULL,
+            contract_sha256 TEXT NOT NULL DEFAULT '',
+            operation       TEXT NOT NULL DEFAULT '',
+            reason_code     TEXT NOT NULL,
+            created_at_ms   INTEGER NOT NULL,
+            PRIMARY KEY (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation)
         );
 "#,
         )?;

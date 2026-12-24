@@ -168,6 +168,9 @@ pub mod reason_words {
     pub const ALREADY_ANSWERED: &str = "already_answered";
     /// 整组答题在派发前已被桌面/他端取消（detail 官方状态 `cancelled`）：只读收敛。
     pub const ALREADY_CANCELLED: &str = "already_cancelled";
+    /// 用户在本设备显式放弃等待未确认动作（仅解除本设备后续发送屏障；不改变
+    /// `state = unconfirmed`，不代表未发送或已成功，跨设备仍硬阻断）。
+    pub const USER_ABANDONED: &str = "user_abandoned";
 }
 
 /// [`NativeActionStore::reserve`] 的结果
@@ -371,6 +374,18 @@ impl NativeActionStore {
         self.reserve_with_windows_binding(device_id, target, command, None, None)
     }
 
+    pub(crate) fn reserve_with_revisions(
+        &self,
+        device_id: &str,
+        target: &NativeTarget,
+        command: &NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
+    ) -> Result<ReserveOutcome, NativeError> {
+        self.reserve_with_windows_binding_and_revisions(
+            device_id, target, command, None, None, observed,
+        )
+    }
+
     fn reserve_with_windows_binding(
         &self,
         device_id: &str,
@@ -378,6 +393,20 @@ impl NativeActionStore {
         command: &NativeCommand,
         binding: Option<&str>,
         scope: Option<crate::database::dao::opencode_outbox::WindowsActionScope<'_>>,
+    ) -> Result<ReserveOutcome, NativeError> {
+        self.reserve_with_windows_binding_and_revisions(
+            device_id, target, command, binding, scope, None,
+        )
+    }
+
+    fn reserve_with_windows_binding_and_revisions(
+        &self,
+        device_id: &str,
+        target: &NativeTarget,
+        command: &NativeCommand,
+        binding: Option<&str>,
+        scope: Option<crate::database::dao::opencode_outbox::WindowsActionScope<'_>>,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ReserveOutcome, NativeError> {
         if command.session_id != target.session_id {
             return Err(NativeError::new(
@@ -398,15 +427,18 @@ impl NativeActionStore {
             occupancy_key: occupancy.as_deref(),
         };
         let now = now_ms();
+        let cap_rev = observed.and_then(|o| o.capability_revision.as_deref());
+        let obj_rev = observed.and_then(|o| o.object_revision.as_deref());
         let outcome = self.store.with(|conn| {
-            if scope.is_some() {
-                dao::reserve_scoped_conn(conn, &new, now, binding, scope)
-            } else if binding.is_some() {
-                dao::reserve_with_windows_binding_conn(conn, &new, now, binding)
-            } else {
-                dao::reserve_conn(conn, &new, now)
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
+            let outcome = dao::reserve_scoped_with_revisions_in_transaction(
+                &tx, &new, now, binding, scope, cap_rev, obj_rev,
+            )
+            .map_err(store_error)?;
+            if matches!(&outcome, ReserveDao::New) {
+                tx.commit().map_err(store_error)?;
             }
-            .map_err(store_error)
+            Ok(outcome)
         })?;
         Ok(match outcome {
             ReserveDao::New => ReserveOutcome::New,
@@ -553,6 +585,106 @@ impl NativeActionStore {
     pub fn route_state(&self, session_id: &str) -> Result<Option<String>, NativeError> {
         self.store
             .with(|conn| dao::route_state_conn(conn, session_id).map_err(store_error))
+    }
+
+    /// 持久化一条已确认的反例撤销记录（语义反例 `Operation` 或高优先级身份反例 `Identity`）。
+    /// 瞬态错误（超时/锁忙/传输失败）与缺必填键守卫由 `dao::record_revocation_conn` 统一执行。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_revocation(
+        &self,
+        scope: dao::RevocationScope,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+        operation: &str,
+        reason_code: &str,
+    ) -> Result<bool, NativeError> {
+        let now = now_ms();
+        self.store.with(|conn| {
+            dao::record_revocation_conn(
+                conn,
+                scope,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+                operation,
+                reason_code,
+                now,
+            )
+            .map_err(store_error)
+        })
+    }
+
+    /// 查询身份级反例撤销（高优先级；匹配 `(platform, launch_form, tui_sha256, service_sha256)`）。
+    #[cfg(test)]
+    pub(crate) fn identity_revoked(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+    ) -> Result<Option<dao::RevocationHit>, NativeError> {
+        self.store.with(|conn| {
+            dao::identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)
+                .map_err(store_error)
+        })
+    }
+
+    /// 查询指定操作是否命中持久撤销（先查身份级，再查操作级）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn lookup_revocation(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+        operation: &str,
+    ) -> Result<Option<dao::RevocationHit>, NativeError> {
+        self.store.with(|conn| {
+            dao::lookup_revocation_conn(
+                conn,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+                operation,
+            )
+            .map_err(store_error)
+        })
+    }
+
+    /// 非阻塞、同批一致地读取匹配的身份级与操作级持久撤销快照。
+    /// 返回 `Ok(None)` 表示设备库连接锁当前繁忙（**不是未撤销**）；调用方必须按
+    /// `OC_READ_BUSY` 或 fail-closed 处理，不得把锁忙当作写授权。
+    pub(crate) fn try_lookup_revocations_batch(
+        &self,
+        platform: &str,
+        launch_form: &str,
+        tui_sha256: &str,
+        service_sha256: &str,
+        contract_sha256: &str,
+    ) -> Result<Option<dao::RevocationSnapshot>, NativeError> {
+        match self.store.try_with(|conn| {
+            dao::lookup_revocations_batch_conn(
+                conn,
+                platform,
+                launch_form,
+                tui_sha256,
+                service_sha256,
+                contract_sha256,
+            )
+            .map_err(store_error)
+        }) {
+            None => Ok(None),
+            Some(Ok(snapshot)) => Ok(Some(snapshot)),
+            Some(Err(err)) => Err(err),
+        }
     }
 
     /// 该会话中「代际已不可核对」的动作条数（强制交回的预读；零副作用）。
@@ -724,9 +856,13 @@ enum Plan {
         /// **插队** = 原队列行的 `msg_<targetActionId>`（Task C：派发的是既有那一行，
         /// 不新造 id）。写阶段与回读定性共用本字段，二者不可能漂移。
         client_message_id: String,
-        /// 插队的目标队列行（`Some` = 本次派发是插队）：写成功后终态落在**那一行**
-        /// 自己身上，本控制动作收敛为 `settled` + `steered_interrupt`。
+        /// 插队的目标队列行（`Some` = 本次派发是插队/空闲立即发送）：写成功后终态落在
+        /// **那一行**自己身上，本控制动作收敛为 `settled`（仅 `delivery == Steer` 时带
+        /// `steered_interrupt`）。
         prioritize_target: Option<String>,
+        /// 忙时插队（`PrioritizeOutbox(Busy)`）在 plan 阶段捕获的原回合 `time.busy` 戳，
+        /// 用于在 claim 后、POST 前做与 `Stop` 同级别的回合稳定性复查。
+        planned_busy: Option<i64>,
     },
     /// 插队（原生 PATCH）：把既有 inbox queue 项改成 steer，由上游在当前回合交付。
     Promote {
@@ -1029,6 +1165,18 @@ impl NativeHub {
         command: NativeCommand,
         expected: Option<&NativeTarget>,
     ) -> Result<ActionView, NativeError> {
+        self.execute_pinned_with_revisions(actor, session, command, expected, None)
+            .await
+    }
+
+    pub(crate) async fn execute_pinned_with_revisions(
+        &self,
+        actor: &NativeActor,
+        session: &Session,
+        command: NativeCommand,
+        expected: Option<&NativeTarget>,
+        observed: Option<&super::types::ObservedRevisions>,
+    ) -> Result<ActionView, NativeError> {
         // **既有行幂等回执严格零持久化**（复审阻断项）：认证 + 原 owner + 原 SID
         // + 同意图指纹命中既有行（只读回显）或同 ID 冲突时，在**创建计时器之前**
         // 返回——timings 行、计时日志、预算读取一概不产生。这两类都不是一次新的
@@ -1078,6 +1226,7 @@ impl NativeHub {
                             expected,
                             None,
                             Some(permit),
+                            observed,
                             &mut read_only,
                         )
                         .await;
@@ -1104,6 +1253,7 @@ impl NativeHub {
                 expected,
                 None,
                 None,
+                observed,
                 &mut read_only,
             )
             .await;
@@ -1125,11 +1275,22 @@ impl NativeHub {
     /// 派发链内完成；Steer 与 Queue 共用同一条 prompt 契约，但首入站与派发前的两条
     /// 权威路径都额外要求**本地队列子准入**（Steer 独立登记），Queue `Send` 的登记
     /// 不会外溢放行插队/重绑。
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) async fn execute_windows_native_action(
         &self,
         actor: &NativeActor,
         command: NativeCommand,
+    ) -> Result<ActionView, NativeError> {
+        self.execute_windows_native_action_with_revisions(actor, command, None)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn execute_windows_native_action_with_revisions(
+        &self,
+        actor: &NativeActor,
+        command: NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ActionView, NativeError> {
         if !windows_action_entry_supported(&command.operation) {
             return Err(command_unsupported());
@@ -1234,6 +1395,7 @@ impl NativeHub {
                     None,
                     Some(snapshot),
                     Some(permit),
+                    observed,
                     &mut read_only,
                 )
                 .await
@@ -1768,6 +1930,7 @@ impl NativeHub {
         actor: &NativeActor,
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ReserveOutcome, RouteReserveWriteError> {
         let target = &snapshot.target;
         // 与重选/归还的写锁配对：认领期间不能换窗。
@@ -1864,7 +2027,7 @@ impl NativeHub {
             if pending != 0 {
                 return Err(RouteReserveWriteError::Invalid(route_not_owned()));
             }
-            let (route, _created) = self
+            let (route, route_created) = self
                 .claim_or_verify_window_route_in_tx(&tx, &seed, now)
                 .map_err(RouteReserveWriteError::Invalid)?;
             // 已核验路由必须正是本命令的会话与目标；任何错位都按受控拒绝整体回滚
@@ -1910,12 +2073,35 @@ impl NativeHub {
                 payload_sha256: &fingerprint,
                 occupancy_key: occupancy.as_deref(),
             };
-            let reserved = match dao::reserve_scoped_in_transaction(
+            // G4：全新未建路由窗口（视图曾下发 route_version=None 对应的能力修订）在首次
+            // 认领路由后才落定 route_version=Some(version)。仅当客户端上报的能力修订缺失
+            // 或恰好等于 route_version=None 的预期修订时，才升级为同口径的 route_version=Some(version)
+            // 冻结修订；若上报修订与当前窗口/服务/契约不符则原样保留，不放宽 F4 校验。
+            let observed_cap_rev = observed.and_then(|o| o.capability_revision.as_deref());
+            let effective_cap_rev: Option<String> = if route_created {
+                let listener_gen = self.http_bound_token();
+                let pre_route_rev =
+                    seed.capability_revision_for_route(&actor.device_id, listener_gen, None);
+                if observed_cap_rev.is_none() || observed_cap_rev == Some(pre_route_rev.as_str()) {
+                    Some(seed.capability_revision_for_route(
+                        &actor.device_id,
+                        listener_gen,
+                        Some(version),
+                    ))
+                } else {
+                    observed_cap_rev.map(ToOwned::to_owned)
+                }
+            } else {
+                observed_cap_rev.map(ToOwned::to_owned)
+            };
+            let reserved = match dao::reserve_scoped_with_revisions_in_transaction(
                 &tx,
                 &new,
                 now,
                 frozen.as_deref(),
                 Some((&scope, Some(version))),
+                effective_cap_rev.as_deref(),
+                observed.and_then(|o| o.object_revision.as_deref()),
             )
             .map_err(RouteReserveWriteError::store)?
             {
@@ -2208,6 +2394,7 @@ impl NativeHub {
         expected: Option<&NativeTarget>,
         supplied_snapshot: Option<DispatchSnapshot>,
         supplied_permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+        observed: Option<&super::types::ObservedRevisions>,
         read_only: &mut bool,
     ) -> Result<ActionView, NativeError> {
         // 纯本地安全操作（暂停本地派发 / 撤回尚未 claim 的本地项）不需要服务身份；
@@ -2427,6 +2614,7 @@ impl NativeHub {
                     &command,
                     delivery_epoch,
                     local_expected,
+                    observed,
                 )
                 .await;
         }
@@ -2435,6 +2623,46 @@ impl NativeHub {
         // 放在 reserve 之前是「零写」的必要条件：一旦 reserve 落行，就再也说不出
         // 「这次请求什么都没留下」。
         self.precheck_prioritize(actor, session, &command)?;
+        // T6（A10）：禁止未关联原本地队列行的直接 Send(Steer) 绕过队首与修订核验。
+        // 唯一合法插队路径是携带原动作 ID 的 PrioritizeOutbox；无既有 outbox 关联行
+        // 在 reserve 之前即拒绝（零动作行、零上游写）。
+        if matches!(
+            &command.operation,
+            NativeOperation::Send(send) if send.delivery == DeliveryKind::Steer
+        ) {
+            let directory = std::fs::canonicalize(&session.project_path)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&session.project_path))
+                .to_string_lossy()
+                .into_owned();
+            let has_outbox_row = self
+                .store()
+                .with(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM opencode_outbox o
+                            JOIN opencode_native_actions a
+                              ON a.action_id = o.action_id AND a.session_id = o.session_id
+                            WHERE o.action_id = ?1
+                              AND o.session_id = ?2
+                              AND a.device_id = ?3
+                              AND a.directory = ?4
+                              AND a.state = 'queued'
+                              AND o.command_json IS NOT NULL
+                        )",
+                        rusqlite::params![
+                            command.action_id,
+                            command.session_id,
+                            actor.device_id,
+                            directory,
+                        ],
+                        |r| r.get::<_, bool>(0),
+                    )
+                })
+                .map_err(store_error)?;
+            if !has_outbox_row {
+                return Err(command_unsupported());
+            }
+        }
         // 快照构建本身就是 R0 证据链的一次完整核验（登记 + 进程事实 + `/api/info`
         // pid/version/urls 交叉 + 会话 id/目录核对）；链不成立在此处失败，零动作行。
         let snapshot = {
@@ -2531,7 +2759,7 @@ impl NativeHub {
             // Database 计时段（网络等待不计入数据库段）。旧实现同样只对
             // `store.reserve` 计数据库段，这里保留该口径（合并后 DB 段很短）。
             let outcome = self
-                .claim_route_and_reserve_windows_action(actor, &snapshot, &command)
+                .claim_route_and_reserve_windows_action(actor, &snapshot, &command, observed)
                 .await;
             match outcome {
                 Ok(outcome) => Some(outcome),
@@ -2570,7 +2798,12 @@ impl NativeHub {
             Some(outcome) => outcome,
             None => {
                 let _db = timing.span(super::budget::Segment::Database);
-                store.reserve(&actor.device_id, &snapshot.target, &command)?
+                store.reserve_with_revisions(
+                    &actor.device_id,
+                    &snapshot.target,
+                    &command,
+                    observed,
+                )?
             }
         };
         match reserve_result {
@@ -2586,6 +2819,7 @@ impl NativeHub {
                         intent,
                         None,
                         delivery_epoch,
+                        observed.and_then(|o| o.outbox_row_revision.as_deref()),
                         timing,
                     )
                     .await
@@ -2608,6 +2842,7 @@ impl NativeHub {
                     intent,
                     None,
                     delivery_epoch,
+                    observed.and_then(|o| o.outbox_row_revision.as_deref()),
                     timing,
                 )
                 .await
@@ -2623,7 +2858,7 @@ impl NativeHub {
         command: &NativeCommand,
         delivery_epoch: u64,
     ) -> Result<ActionView, NativeError> {
-        self.execute_local_outbox_pinned(actor, session, command, delivery_epoch, None)
+        self.execute_local_outbox_pinned(actor, session, command, delivery_epoch, None, None)
             .await
     }
 
@@ -2635,6 +2870,7 @@ impl NativeHub {
         command: &NativeCommand,
         delivery_epoch: u64,
         expected: Option<&NativeTarget>,
+        observed: Option<&super::types::ObservedRevisions>,
     ) -> Result<ActionView, NativeError> {
         let store = self.action_store();
         let (target, reserved_route_version) = self.store().with(|conn| {
@@ -2851,8 +3087,16 @@ impl NativeHub {
                 payload_sha256: &fingerprint,
                 occupancy_key: occupancy.as_deref(),
             };
-            match dao::reserve_scoped_in_transaction(&tx, &new, now, None, None)
-                .map_err(store_error)?
+            match dao::reserve_scoped_with_revisions_in_transaction(
+                &tx,
+                &new,
+                now,
+                None,
+                None,
+                observed.and_then(|o| o.capability_revision.as_deref()),
+                observed.and_then(|o| o.object_revision.as_deref()),
+            )
+            .map_err(store_error)?
             {
                 ReserveDao::Hidden => {
                     return Err(NativeError::new(
@@ -3222,28 +3466,51 @@ impl NativeHub {
         let directory = directory.to_string_lossy().into_owned();
         for _ in 0..8 {
             let pending = self.store().with(|conn| {
-                use rusqlite::OptionalExtension;
+        use rusqlite::OptionalExtension;
                 // I1（统一队首规则 = 统一等待）：选取与最终派发共用同一队首定义——
                 // (session,directory) 内 `state IN ('queued','dispatching')` 的最早
                 // outbox 行，与 claim 的 FIFO 前序谓词同源（不再单设「跳过被拦队首」
                 // 过滤器，消除「选取跳过/派发算前序」双规则缝）。队首带换窗拒绝原因
                 // ⇒ 整队停止（下方臂），不越队首先发。
-                if let Some(scope) = scope {
+                // T6（A09）：同一读事务内同时取回队首与上一回合终态证据，消除分事务 TOCTOU。
+                let head = if let Some(scope) = scope {
                     // Windows 逐窗路径不再 JOIN 旧 SID 路由表：队首只按 outbox/账本/
                     // 作用域选择；路由完整键、active 与版本由最终 claim 事务的逐窗
                     // CAS 权威判定（不匹配即拒绝并给队首记换窗原因）。
-                    return conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code
+                    conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code
                         FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
                         JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
                         JOIN opencode_windows_queue_scopes t ON t.scope=x.scope
                         WHERE o.session_id=?1 AND a.directory=?2 AND t.scope=?3
                             AND a.state IN ('queued','dispatching') AND t.paused=0 ORDER BY o.seq LIMIT 1",
                         rusqlite::params![session.id,directory,scope], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))
-                        .optional().map_err(store_error);
+                        .optional().map_err(store_error)?
+                } else {
+                    conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE o.session_id=?1 AND a.directory=?2 AND a.state IN ('queued','dispatching') AND t.paused=0 AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq LIMIT 1", rusqlite::params![session.id,directory], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(store_error)?
+                };
+                match head {
+                    Some((action_id, json, head_state, head_reason)) => {
+                        let previous_turn = if head_state == "queued"
+                            && json.is_some()
+                            && !permanently_blocked_queued_reason(head_reason.as_deref())
+                        {
+                            crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                                conn,
+                                &session.id,
+                                &directory,
+                                &action_id,
+                                scope,
+                            )
+                            .map_err(store_error)?
+                        } else {
+                            super::outbox::PreviousTurn::Unknown
+                        };
+                        Ok(Some((action_id, json, head_state, head_reason, previous_turn)))
+                    }
+                    None => Ok(None),
                 }
-                conn.query_row("SELECT o.action_id,o.command_json,a.state,a.reason_code FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE o.session_id=?1 AND a.directory=?2 AND a.state IN ('queued','dispatching') AND t.paused=0 AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq LIMIT 1", rusqlite::params![session.id,directory], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(store_error)
             })?;
-            let Some((action_id, json, head_state, head_reason)) = pending else {
+            let Some((action_id, json, head_state, head_reason, previous_turn)) = pending else {
                 return Ok(());
             };
             // I1 统一队首臂 ①：队首在飞（dispatching 是 claim 的前序谓词之一）——
@@ -3261,6 +3528,11 @@ impl NativeHub {
             //（重选/重新确认 rebind_outbox 替换）。后续项同样等待（保序）；其余原因
             //（瞬时读失败等）的队首保留既有重试语义。
             if permanently_blocked_queued_reason(head_reason.as_deref()) {
+                return Ok(());
+            }
+            // T6/F5（A09）：被明确中断的队首永久停止，不再访问网络；其余状态仍先做只读观察，
+            // 再以核实的实时状态调用 auto_dispatchable。
+            if previous_turn == super::outbox::PreviousTurn::Interrupted {
                 return Ok(());
             }
             let row = self
@@ -3401,6 +3673,91 @@ impl NativeHub {
             }
             // token 含进程随机锚。仅在账本中的同实例/同目录已核对后刷新内存副本，绝不换代重绑。
             command.binding_token = snapshot.binding_token.clone();
+            // F5（A09）：只读观察当前会话回合与前序记录，持久化已核实的起跑关联/终态证据。
+            // `confirmed` 只证明消息送达，绝不直接推导 `natural_end`。
+            let session_turn = observe_live_turn(&snapshot).await;
+            self.record_outbox_turn_evidence(&action_id, &row, &snapshot, scope, &session_turn)?;
+            let (previous_turn, paused_now) = self.store().with(|conn| {
+                let previous_turn =
+                    crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                        conn,
+                        &session.id,
+                        &directory,
+                        &action_id,
+                        scope,
+                    )
+                    .map_err(store_error)?;
+                let paused_now: bool = if let Some(scope) = scope {
+                    conn.query_row(
+                        "SELECT paused FROM opencode_windows_queue_scopes WHERE scope=?1",
+                        [scope],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?
+                } else {
+                    conn.query_row(
+                        "SELECT paused FROM opencode_outbox_targets WHERE session_id=?1 AND directory=?2",
+                        rusqlite::params![session.id, directory],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?
+                };
+                Ok((previous_turn, paused_now))
+            })?;
+            let live_idle = matches!(session_turn, SessionTurnObservation::Idle { .. });
+            let live_pending_clear = snapshot_pending_clear(&snapshot);
+            let claim_open = self
+                .outbox_runtime()
+                .enabled
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .outbox_runtime()
+                    .epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == delivery_epoch;
+            if !super::outbox::auto_dispatchable(
+                previous_turn,
+                live_idle,
+                live_pending_clear,
+                paused_now,
+                claim_open,
+            ) {
+                // R7（P1-3）：根据真实阻塞条件记录等待原因，供前端如实提示，
+                // 避免连接正常时的回合等待或暂停被误报为「无法核对原实例」。
+                let wait_reason = if paused_now {
+                    Some("paused")
+                } else if !live_pending_clear {
+                    Some("OC_ACTION_CONFLICT")
+                } else if !claim_open {
+                    Some("OC_BINDING_STALE")
+                } else {
+                    match previous_turn {
+                        super::outbox::PreviousTurn::Active => Some("waiting_previous_turn_end"),
+                        super::outbox::PreviousTurn::Interrupted => {
+                            Some("previous_turn_unconfirmed")
+                        }
+                        super::outbox::PreviousTurn::Unknown => Some("turn_end_unconfirmed"),
+                        super::outbox::PreviousTurn::NaturalEnd
+                        | super::outbox::PreviousTurn::NoPreviousProven => {
+                            if !live_idle {
+                                Some("waiting_previous_turn_end")
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(reason) = wait_reason {
+                    let _ = self.store().with(|conn| {
+                        conn.execute(
+                            "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 \
+                             WHERE action_id=?1 AND state='queued' AND (reason_code IS NULL OR reason_code IN ('waiting_previous_turn_end', 'previous_turn_unconfirmed', 'turn_end_unconfirmed', 'paused', 'OC_READ_BUSY', 'OC_ACTION_CONFLICT'))",
+                            rusqlite::params![action_id, reason, now_ms()],
+                        )
+                    });
+                }
+                return Ok(());
+            }
             let intent = intent_of(&command)?;
             // H5：后台 flush 的派发同样带五段计时与统一预算（claim 闸共用）。
             let mut timing = super::budget::ActionTiming::start(
@@ -3417,6 +3774,7 @@ impl NativeHub {
                     intent,
                     Some(attachment_paths),
                     delivery_epoch,
+                    None,
                     &mut timing,
                 )
                 .await;
@@ -3587,6 +3945,74 @@ impl NativeHub {
     ///
     /// 出参为 `acknowledged`/`unconfirmed` 行附加 [`Self::with_runtime_dead`]
     /// 的行代际呈现面（M3）：核对没收敛的死代际行，回执当场告诉前端出口在场。
+    /// 收敛非在飞的裸 `not_sent(reason=NULL)` 孤儿行（D25）：
+    /// - 若仍在本进程 `active_in_flight()` 或 `prioritize_pair_in_flight()` 中，原样返回（不抢在飞协程）；
+    /// - 否则在账本事务内复核设备有效 + 属主 + 行仍为 `NotSent && reason_code.is_none()`，
+    ///   再次检查在飞集合后调用 `dao::apply_finish_conn` 写入终态墓碑并释放 `opencode_native_claims` 占用。
+    fn converge_orphan_not_sent(
+        &self,
+        device_id: &str,
+        action_id: &str,
+        reason: &str,
+    ) -> Result<ActionView, NativeError> {
+        let view = self.store().with(|conn| {
+            let now = now_ms();
+            let tx = conn.unchecked_transaction().map_err(store_error)?;
+            if !crate::remote::pairing::device_valid(&tx, device_id, now) {
+                return Err(NativeError::new(
+                    codes::OC_UNAUTHORIZED,
+                    "device is no longer paired",
+                ));
+            }
+            let current = dao::get_action_conn(&tx, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            if current.state != ActionState::NotSent
+                || current.reason_code.is_some()
+                || self.active_in_flight().iter().any(|id| id == action_id)
+                || self.prioritize_pair_in_flight(action_id)
+            {
+                return Ok(view_of(&current));
+            }
+            match dao::apply_finish_conn(
+                &tx,
+                action_id,
+                ActionState::NotSent,
+                None,
+                Some(reason),
+                now,
+            )
+            .map_err(store_error)?
+            {
+                FinishDao::Applied => {}
+                FinishDao::Illegal => {
+                    return Err(NativeError::new(
+                        action_codes::STATE,
+                        "native action state transition is not allowed",
+                    ))
+                }
+                FinishDao::NotFound => {
+                    return Err(NativeError::new(
+                        action_codes::NOT_FOUND,
+                        "native action not found",
+                    ))
+                }
+            }
+            let updated = dao::get_action_conn(&tx, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            tx.commit().map_err(store_error)?;
+            Ok(view_of(&updated))
+        })?;
+        self.with_runtime_dead(device_id, action_id, view)
+    }
+
     pub async fn verify(
         &self,
         device_id: &str,
@@ -3757,6 +4183,9 @@ impl NativeHub {
     ) -> Result<ActionView, NativeError> {
         // 无证据/不可核对的形态：不经上游，直接由受保护出口返回当前视图。
         let keep = || self.windows_action_exit(device_id, action_id, None, None, None);
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         if !matches!(
             row.state,
             ActionState::Dispatching | ActionState::Acknowledged | ActionState::Unconfirmed
@@ -3884,6 +4313,22 @@ impl NativeHub {
                 inbox_cancelled_for(snapshot, item_id),
             ),
             ("promote_inbox", Some(item_id)) => verify_promote_inbox(snapshot, item_id, current),
+            // R6（P1-2）：Windows 逐窗核对补齐 `rebind_outbox` 与 `prioritize_outbox` 分支，
+            // 避免回执丢失后原消息已送达而控制动作永久卡在 `unconfirmed` 锁死队列。
+            ("rebind_outbox", _) => verify_send(snapshot, action_id, current),
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, is_steer) = prioritize_request_key(raw_key);
+                let native_id = client_message_id_of(target);
+                if records_contain(&snapshot.records, &native_id) {
+                    Some(Outcome::terminal(
+                        ActionState::Settled,
+                        None,
+                        is_steer.then_some(reason_words::STEERED_INTERRUPT),
+                    ))
+                } else {
+                    converge_if_dispatching(current, reason_words::ID_ABSENT)
+                }
+            }
             ("stop_session", _) => with_device_check(
                 &device_check,
                 verify_stop(source, &snapshot.target, current, Some(&device_check)),
@@ -4087,6 +4532,9 @@ impl NativeHub {
         if in_flight_prioritize_pair(self, action_id) {
             return Ok(current);
         }
+        if current.state == ActionState::NotSent && current.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         if !matches!(
             current.state,
             ActionState::Dispatching | ActionState::Acknowledged | ActionState::Unconfirmed
@@ -4094,6 +4542,9 @@ impl NativeHub {
             return Ok(current);
         }
         let row = store.locate(device_id, action_id)?;
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(device_id, action_id, abandon_reasons::PRECHECK);
+        }
         // 只在「结果不明（含派发中被取消的 dispatching）」时回读；未派发与终态没有
         // 可证明的转移。
         if !matches!(
@@ -4143,16 +4594,17 @@ impl NativeHub {
         let current = row.state;
         let outcome = match (row.operation.as_str(), row.request_key.as_deref()) {
             ("send" | "rebind_outbox", _) => verify_send(&snapshot, action_id, current),
-            // 插队控制动作自己没有消息记录：它的证据是**原队列行那条消息**是否已入
-            // 正式记录（`msg_<target>`）。命中 ⇒ 插队确实投出去了（`settled` +
-            // `steered_interrupt`）；尚未命中 ⇒ 与 send 一致的 `dispatching` 收敛。
-            ("prioritize_outbox", Some(target)) => {
+            // 插队/空闲立即发送控制动作自己没有消息记录：它的证据是**原队列行那条消息**
+            // 是否已入正式记录（`msg_<target>`）。仅忙时 steer 携带 `steered_interrupt`；
+            // 空闲立即发送绝不误报为发生了打断。
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, is_steer) = prioritize_request_key(raw_key);
                 let native_id = client_message_id_of(target);
                 if records_contain(&snapshot.records, &native_id) {
                     Some(Outcome::terminal(
                         ActionState::Settled,
                         None,
-                        Some(reason_words::STEERED_INTERRUPT),
+                        is_steer.then_some(reason_words::STEERED_INTERRUPT),
                     ))
                 } else {
                     converge_if_dispatching(current, reason_words::ID_ABSENT)
@@ -4350,6 +4802,101 @@ impl NativeHub {
         self.with_runtime_dead(device_id, action_id, view)
     }
 
+    /// 用户在本设备显式「放弃等待」一个 `unconfirmed` 或 `acknowledged` 动作：
+    /// - 仅核验属主设备（`locate`）；非 `unconfirmed` / `acknowledged` 状态零写原样返回；
+    /// - 若为 `send` / `rebind_outbox`，先在锁外做一次只读回读；若命中正式消息 ID，
+    ///   在账本锁内（复核 `device_valid` + 属主 + 仍为 `unconfirmed` / `acknowledged`）收敛为 `confirmed`；
+    /// - 否则在账本锁内仅写入 `reason_code = reason_words::USER_ABANDONED`，绝不改写
+    ///   `state`、绝不重发；仅解除同设备后续发送屏障，跨设备仍硬阻断。
+    pub async fn abandon_unconfirmed(
+        &self,
+        device_id: &str,
+        action_id: &str,
+    ) -> Result<ActionView, NativeError> {
+        let store = self.action_store();
+        let row = store.locate(device_id, action_id)?;
+        if row.state == ActionState::NotSent && row.reason_code.is_none() {
+            return self.converge_orphan_not_sent(
+                device_id,
+                action_id,
+                reason_words::USER_ABANDONED,
+            );
+        }
+        if !matches!(
+            row.state,
+            ActionState::Unconfirmed | ActionState::Acknowledged
+        ) {
+            return Ok(view_of(&row));
+        }
+        let native_id = if matches!(row.operation.as_str(), "send" | "rebind_outbox") {
+            let session = session_card(&row.session_id, &row.directory);
+            self.read_back_original_message(&session, &row).await
+        } else {
+            None
+        };
+        let view = self.store().with(|conn| {
+            let now = now_ms();
+            if !crate::remote::pairing::device_valid(conn, device_id, now) {
+                return Err(NativeError::new(
+                    codes::OC_UNAUTHORIZED,
+                    "device is no longer paired",
+                ));
+            }
+            let current = dao::get_action_conn(conn, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            if !matches!(
+                current.state,
+                ActionState::Unconfirmed | ActionState::Acknowledged
+            ) {
+                return Ok(view_of(&current));
+            }
+            if let Some(nid) = native_id.as_deref() {
+                match dao::finish_action_conn(
+                    conn,
+                    action_id,
+                    ActionState::Confirmed,
+                    Some(nid),
+                    None,
+                    now,
+                )
+                .map_err(store_error)?
+                {
+                    FinishDao::Applied => {}
+                    FinishDao::Illegal => {
+                        return Err(NativeError::new(
+                            action_codes::STATE,
+                            "native action state transition is not allowed",
+                        ))
+                    }
+                    FinishDao::NotFound => {
+                        return Err(NativeError::new(
+                            action_codes::NOT_FOUND,
+                            "native action not found",
+                        ))
+                    }
+                }
+            } else {
+                conn.execute(
+                    "UPDATE opencode_native_actions SET reason_code=?2, updated_at=?3 WHERE action_id=?1 AND device_id=?4 AND state IN ('unconfirmed', 'acknowledged')",
+                    rusqlite::params![action_id, reason_words::USER_ABANDONED, now, device_id],
+                )
+                .map_err(store_error)?;
+            }
+            let updated = dao::get_action_conn(conn, action_id)
+                .map_err(store_error)?
+                .filter(|r| r.device_id == device_id)
+                .ok_or_else(|| {
+                    NativeError::new(action_codes::NOT_FOUND, "native action not found")
+                })?;
+            Ok(view_of(&updated))
+        })?;
+        self.with_runtime_dead(device_id, action_id, view)
+    }
+
     /// F12 项 2.4 的 read-back 原语：经**当前可达服务**（新代际）对原会话与规范目录
     /// 做只读投影，查找 `msg_<actionId>` 正式消息记录。证据三元组（原会话、规范目录、
     /// 消息 id 三者全等）任一不成立、服务不可达或读取失败 ⇒ `None`（保守：不伪造定案，
@@ -4421,7 +4968,8 @@ impl NativeHub {
         let session = session_card(&row.session_id, &row.directory);
         // 插队的关联 id 是**原行**的；send/rebind 是自己的。
         let native_id = match (row.operation.as_str(), row.request_key.as_deref()) {
-            ("prioritize_outbox", Some(target)) => {
+            ("prioritize_outbox", Some(raw_key)) => {
+                let (target, _) = prioritize_request_key(raw_key);
                 let witness = self.read_back_original_message(&session, row).await;
                 // `read_back_original_message` 用 `msg_<本行 id>`，对插队不适用——
                 // 直接按原行 id 做同一三元组回读。
@@ -4439,7 +4987,15 @@ impl NativeHub {
             return Ok(view_of(row));
         };
         let (state, reason) = if row.operation == "prioritize_outbox" {
-            (ActionState::Settled, Some(reason_words::STEERED_INTERRUPT))
+            let is_steer = row
+                .request_key
+                .as_deref()
+                .map(|key| prioritize_request_key(key).1)
+                .unwrap_or(true);
+            (
+                ActionState::Settled,
+                is_steer.then_some(reason_words::STEERED_INTERRUPT),
+            )
         } else {
             (ActionState::Confirmed, None)
         };
@@ -4736,8 +5292,10 @@ impl NativeHub {
         mut intent: Intent,
         frozen_paths: Option<Vec<String>>,
         delivery_epoch: u64,
+        observed_row_revision: Option<&str>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
+        use crate::database::dao::opencode_outbox as queue;
         use std::sync::atomic::Ordering;
         let _serial = if matches!(
             command.operation,
@@ -4771,44 +5329,67 @@ impl NativeHub {
         {
             return Ok(current);
         }
-        use crate::database::dao::opencode_outbox as queue;
         #[cfg(windows)]
         let windows_anchor = if snapshot.source_client.verified_peer().is_some() {
             let load = || {
                 let identity = self.windows_queue_identity(snapshot)?;
-                let (scope, _) = identity.scope().map_err(store_error)?;
+                let (scope, _) = identity.scope().map_err(claim_store_error)?;
                 let (_, version) = self
                     .store()
                     .with(|conn| queue::windows_action_scope(conn, &command.action_id))
-                    .map_err(store_error)?
+                    .map_err(claim_store_error)?
                     .filter(|(stored, version)| stored == &scope && version.is_some())
                     .ok_or_else(binding_stale)?;
                 Ok::<_, NativeError>((identity, scope, version))
             };
-            let anchor = match load() {
-                Ok(anchor) => anchor,
-                Err(error) => {
-                    // **写后复核 Busy 三态**（P2-0 第 4 项）：`windows_queue_identity`
-                    // 把「账本锁/读暂时不可用」折叠成 `source_changed`，但锁忙不是
-                    // 换代证据。先做一次有界只读重试；仍失败且账本锁拿不到 ⇒ Busy：
-                    // 保留原回执，按原 action ID 有界只读核对（零重投/零改派/零墓碑）。
-                    // 账本可读而复核仍不符 ⇒ Invalid：按既有受控拒绝收敛。
-                    match load() {
-                        Ok(anchor) => anchor,
-                        Err(_) => {
-                            if self.store().try_with(|_| ()).is_none() {
-                                return self
-                                    .post_write_busy_receipt(&actor.device_id, &command.action_id)
-                                    .await;
-                            }
-                            return resolve_dispatch_failure(
-                                store,
-                                &actor.device_id,
-                                &command.action_id,
-                                error,
-                            );
+            let mut last_error: Option<NativeError> = None;
+            let mut loaded = None;
+            for attempt in 0..4u8 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                match load() {
+                    Ok(anchor) => {
+                        loaded = Some(anchor);
+                        break;
+                    }
+                    Err(error) => {
+                        let busy = error.code == codes::OC_READ_BUSY
+                            || self.store().try_with(|_| ()).is_none();
+                        last_error = Some(error);
+                        if !busy {
+                            // **写后复核 Busy 三态**（P2-0 第 4 项）：`windows_queue_identity`
+                            // 把「账本锁/读暂时不可用」折叠成 `source_changed`，但锁忙不是
+                            // 换代证据。继续有界重试以区分瞬时锁忙与真实换代。
+                            continue;
                         }
                     }
+                }
+            }
+            let anchor = match loaded {
+                Some(anchor) => anchor,
+                None => {
+                    let error = last_error.unwrap_or_else(binding_stale);
+                    let busy = error.code == codes::OC_READ_BUSY
+                        || self.store().try_with(|_| ()).is_none();
+                    if busy {
+                        return self
+                            .post_write_busy_receipt(&actor.device_id, &command.action_id)
+                            .await;
+                    }
+                    let view = resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error.clone(),
+                    )?;
+                    if view.state == ActionState::NotSent && view.reason_code.is_none() {
+                        return Err(NativeError::new(
+                            codes::OC_READ_BUSY,
+                            "the native action store is temporarily unavailable",
+                        ));
+                    }
+                    return Ok(view);
                 }
             };
             Some(anchor)
@@ -5394,8 +5975,10 @@ impl NativeHub {
             ..
         } = &mut plan
         {
-            if *delivery != DeliveryKind::Queue {
-                // steer 是直接投递，不进入本地 FIFO；暂停/撤回只约束 queue。
+            if *delivery != DeliveryKind::Queue
+                || matches!(&command.operation, NativeOperation::PrioritizeOutbox(_))
+            {
+                // steer 与空闲立即发送（PrioritizeOutbox(Idle)）均直接派发既有行，不重新入本地 FIFO。
             } else {
                 let (send, rebind_source, rebind_paths) = match &command.operation {
                     NativeOperation::Send(send) => (send.clone(), None, None),
@@ -5539,6 +6122,13 @@ impl NativeHub {
                             );
                         }
                     }
+                    // F5（A09）：入队前只读观察当前真实会话回合（忙/空闲/未知），
+                    // 绝不再仅凭「无历史队列行」假定 `no_previous_proven`。
+                    let enqueue_turn = if current.state == ActionState::NotSent {
+                        observe_live_turn(snapshot).await
+                    } else {
+                        SessionTurnObservation::Unknown
+                    };
                     let enqueued = match self.store().with(|conn| {
                         if timing.exceeded(self) {
                             timing.mark_budget_refused();
@@ -5559,6 +6149,8 @@ impl NativeHub {
                         check_frozen_source(&tx)?;
                         // Windows verified 分支用与最终 claim 同一份完整窗期望入队；
                         // 其它平台/旧接口保持原 scoped 入队语义。
+                        let contract_digest = (!snapshot.contract_sha256.is_empty())
+                            .then_some(snapshot.contract_sha256.as_str());
                         #[cfg(windows)]
                         let enqueued = if let Some(guard) = windows_guard.as_ref() {
                             queue::enqueue_windows_frozen_capturing_evidence(
@@ -5569,6 +6161,7 @@ impl NativeHub {
                                 &send,
                                 rebind_source,
                                 &guard.expected,
+                                contract_digest,
                             )
                             .map_err(store_error)?
                             .0
@@ -5581,6 +6174,7 @@ impl NativeHub {
                                 rebind_source,
                                 expected_window.as_ref(),
                                 scoped,
+                                contract_digest,
                             )
                             .map_err(store_error)?
                         };
@@ -5593,6 +6187,7 @@ impl NativeHub {
                             rebind_source,
                             expected_window.as_ref(),
                             scoped,
+                            contract_digest,
                         )
                         .map_err(store_error)?;
                         // **Task 5a · 入队后提交前复核**：入队 UPDATE 与源行撤回
@@ -5602,6 +6197,101 @@ impl NativeHub {
                         // 有窗口 CAS 时精确版本与 pin 三元组全等；重绑的源行确已
                         // 变成带碑文的墓碑且载荷已清。任一不符 → Err 整体回滚。
                         if enqueued {
+                            // F5（A09）+ G1：入队事务内持久化真实前序回合证据。
+                            // 仅将同作用域内仍处于待派发/在途/未决态（queued/dispatching/unconfirmed/acknowledged）
+                            // 的前序队列行视为须等待的本地积压屏障；历史上已 confirmed / 终结的旧行不再锁住新动作。
+                            let enqueue_scope: Option<String> = if scoped {
+                                queue::windows_action_scope(&tx, &command.action_id)
+                                    .map_err(store_error)?
+                                    .map(|(scope, _)| scope)
+                            } else {
+                                None
+                            };
+                            let has_prior_row: bool = if let Some(scope) = enqueue_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_prev
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_windows_queue_actions x_prev
+                                          ON x_prev.action_id = o_prev.action_id AND x_prev.scope = ?3
+                                        JOIN opencode_native_actions a_cur ON a_cur.action_id = ?1
+                                        WHERE o_prev.action_id <> ?1
+                                          AND o_prev.session_id = a_cur.session_id
+                                          AND a_prev.directory = a_cur.directory
+                                          AND a_prev.reason_code IS NOT ?2
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?4 OR a_prev.reason_code IS NOT ?5)
+                                            )
+                                          )
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        queue::OUTBOX_RETRACTED,
+                                        scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_prev
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_native_actions a_cur ON a_cur.action_id = ?1
+                                        WHERE o_prev.action_id <> ?1
+                                          AND o_prev.session_id = a_cur.session_id
+                                          AND a_prev.directory = a_cur.directory
+                                          AND a_prev.reason_code IS NOT ?2
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching', 'acknowledged')
+                                            OR (
+                                              a_prev.state = 'unconfirmed'
+                                              AND (a_prev.device_id <> ?3 OR a_prev.reason_code IS NOT ?4)
+                                            )
+                                          )
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        queue::OUTBOX_RETRACTED,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(store_error)?
+                            };
+                            let (previous_turn_id, turn_terminal_evidence) = match &enqueue_turn {
+                                // R1（P0-1）：只要入队时观察到正在运行的回合（如桌面启动的回合乙），
+                                // 必须记录该回合的 `previous_turn_id` 与初始 `"active"` 状态，
+                                // 绝不得因为存在历史队列行而丢失本行实际等待的回合。
+                                SessionTurnObservation::Busy { turn_id, .. } => (
+                                    Some(turn_id.clone()),
+                                    Some("active".to_owned()),
+                                ),
+                                SessionTurnObservation::Idle { .. } => (
+                                    None,
+                                    (!has_prior_row).then(|| "no_previous_proven".to_owned()),
+                                ),
+                                SessionTurnObservation::Unknown => (None, None),
+                            };
+                            queue::set_turn_evidence_conn(
+                                &tx,
+                                &command.action_id,
+                                &queue::OutboxTurnEvidence {
+                                    previous_turn_id,
+                                    started_turn_id: None,
+                                    turn_terminal_evidence,
+                                },
+                            )
+                            .map_err(store_error)?;
                             // 出站运行时也必须仍是本次捕获的代次（等待期间 stop/重建
                             // 会让 epoch 前进）；否则提交前整体回滚。
                             if !self.outbox_runtime().enabled.load(Ordering::SeqCst)
@@ -5881,6 +6571,18 @@ impl NativeHub {
             }
         }
         if matches!(plan, Plan::LocalOutbox) {
+            if depends_on_pending(&command.operation) {
+                #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+                self.pass_dispatch_final_pending_hold().await;
+                if let Err(error) = self.reread_dispatch_pending(snapshot).await {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
+            }
             let result = self.store().with(|conn| {
                 if !local_only && timing.exceeded(self) {
                     timing.mark_budget_refused();
@@ -6131,6 +6833,52 @@ impl NativeHub {
                 );
             }
         }
+        // F5（A09）：在进入 claim 数据库事务之前，异步只读核实待发队列行所需的当前会话回合与 pending 事实。
+        let live_outbox_turn = if matches!(
+            command.operation,
+            NativeOperation::Send(_) | NativeOperation::RebindOutbox(_)
+        ) {
+            Some(observe_live_turn(snapshot).await)
+        } else {
+            None
+        };
+        let live_pending_clear = snapshot_pending_clear(snapshot);
+        // 最终 claim 前再核一次持久反例撤销表（覆盖后台 flush/出队与预留后撤销）；
+        // 命中撤销或读库失败一律 fail-closed 拒绝，零写出。
+        #[cfg(windows)]
+        if snapshot.source_client.verified_peer().is_some() {
+            if let Ok(cap) = windows_action_capability(&command.operation) {
+                if let Err(error) = self.check_windows_snapshot_revocation(snapshot, cap).await {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Err(error) = self.check_macos_bridge_conflict(&snapshot.target).await {
+                return resolve_dispatch_failure(
+                    store,
+                    &actor.device_id,
+                    &command.action_id,
+                    error,
+                );
+            }
+            if let Ok(cap) = windows_action_capability(&command.operation) {
+                if let Err(error) = self.check_macos_snapshot_revocation(&source, snapshot, cap) {
+                    return resolve_dispatch_failure(
+                        store,
+                        &actor.device_id,
+                        &command.action_id,
+                        error,
+                    );
+                }
+            }
+        }
         // 与既有重选/归还的写锁配对。按窗口终验和业务发包期间，不能改变已选路由。
         #[cfg(windows)]
         let route_read_permit = {
@@ -6143,6 +6891,16 @@ impl NativeHub {
                 );
             }
             self.legacy_lock(&command.session_id).read_owned().await
+        };
+        #[cfg(windows)]
+        let dispatched_contract_sha256 = verified_contract.clone();
+        #[cfg(not(windows))]
+        let dispatched_contract_sha256: Option<String> = if !snapshot.contract_sha256.is_empty() {
+            Some(snapshot.contract_sha256.clone())
+        } else if !source.contract_sha256.is_empty() {
+            Some(source.contract_sha256.clone())
+        } else {
+            None
         };
         #[cfg(windows)]
         let prepared = {
@@ -6417,6 +7175,8 @@ impl NativeHub {
                 check_frozen_source(&tx)?;
                 // Windows verified 分支与最终 claim 共用同一完整窗期望；其它平台
                 // /旧接口保持原 scoped 入队捕获证据的语义。
+                let contract_digest = (!snapshot.contract_sha256.is_empty())
+                    .then_some(snapshot.contract_sha256.as_str());
                 #[cfg(windows)]
                 let (enqueued, captured) = if let Some(guard) = windows_guard.as_ref() {
                     queue::enqueue_windows_frozen_capturing_evidence(
@@ -6429,6 +7189,7 @@ impl NativeHub {
                         send,
                         Some(*source_id),
                         &guard.expected,
+                        contract_digest,
                     )
                     .map_err(claim_store_error)?
                 } else {
@@ -6440,6 +7201,7 @@ impl NativeHub {
                         Some(*source_id),
                         expected_window.as_ref(),
                         scoped,
+                        contract_digest,
                     )
                     .map_err(claim_store_error)?
                 };
@@ -6452,6 +7214,7 @@ impl NativeHub {
                     Some(*source_id),
                     expected_window.as_ref(),
                     scoped,
+                    contract_digest,
                 )
                 .map_err(claim_store_error)?;
                 if !enqueued {
@@ -6662,6 +7425,220 @@ impl NativeHub {
                 if scoped {
                     check_scoped(&tx)?;
                 }
+                // T6（A09）：claim 事务内权威复核上一回合终态证据，杜绝 flush_outbox_scoped
+                // 预检与最终 claim 之间的 TOCTOU；缺证据/中断/未关联起跑一律回滚整个事务。
+                if prioritize_target_action_id(&command.operation).is_none() {
+                    let has_outbox_row: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM opencode_outbox WHERE action_id=?1 AND session_id=?2)",
+                            rusqlite::params![command.action_id, command.session_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(claim_store_error)?;
+                    if has_outbox_row {
+                        let outbox_scope: Option<String> = if scoped {
+                            queue::windows_action_scope(&tx, &command.action_id)
+                                .map_err(claim_store_error)?
+                                .map(|(scope, _)| scope)
+                        } else {
+                            None
+                        };
+                        let previous_turn = queue::previous_turn_state_in_transaction(
+                            &tx,
+                            &command.session_id,
+                            &snapshot.target.directory.to_string_lossy(),
+                            &command.action_id,
+                            outbox_scope.as_deref(),
+                        )
+                        .map_err(claim_store_error)?;
+                        let paused_now: bool = if let Some(scope) = outbox_scope.as_deref() {
+                            tx.query_row(
+                                "SELECT paused FROM opencode_windows_queue_scopes WHERE scope=?1",
+                                [scope],
+                                |r| r.get(0),
+                            )
+                            .map_err(claim_store_error)?
+                        } else {
+                            tx.query_row(
+                                "SELECT paused FROM opencode_outbox_targets WHERE session_id=?1 AND directory=?2",
+                                rusqlite::params![
+                                    command.session_id,
+                                    snapshot.target.directory.to_string_lossy(),
+                                ],
+                                |r| r.get(0),
+                            )
+                            .map_err(claim_store_error)?
+                        };
+                        let live_idle = matches!(
+                            live_outbox_turn,
+                            Some(SessionTurnObservation::Idle { .. })
+                        );
+                        let claim_open = self.outbox_runtime().enabled.load(Ordering::SeqCst)
+                            && self.outbox_runtime().epoch.load(Ordering::SeqCst) == delivery_epoch;
+                        // R4（P0-4）：独立硬门禁——同目标（含跨设备）存在任何未决写/控制动作
+                        // （dispatching/unconfirmed/acknowledged）时，一律拒绝，绝不落入
+                        // `direct_native_queue` 或 `auto_dispatchable` 分支被绕过。
+                        let has_unresolved_target_barrier: bool = {
+                            let dir = snapshot.target.directory.to_string_lossy();
+                            if let Some(scope) = outbox_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        JOIN opencode_windows_queue_actions x_other
+                                          ON x_other.action_id = a_other.action_id AND x_other.scope = ?4
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND (
+                                            a_other.state = 'dispatching'
+                                            OR (
+                                              a_other.state IN ('acknowledged', 'unconfirmed')
+                                              AND (a_other.device_id <> ?5 OR a_other.reason_code IS NOT ?6)
+                                            )
+                                          )
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_native_actions a_other
+                                        WHERE a_other.action_id <> ?1
+                                          AND a_other.session_id = ?2
+                                          AND a_other.directory = ?3
+                                          AND (
+                                            a_other.state = 'dispatching'
+                                            OR (
+                                              a_other.state IN ('acknowledged', 'unconfirmed')
+                                              AND (a_other.device_id <> ?4 OR a_other.reason_code IS NOT ?5)
+                                            )
+                                          )
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a_other.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            }
+                        };
+                        if has_unresolved_target_barrier {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "another unresolved action is in flight for this target",
+                            ));
+                        }
+                        // D24（2026-12-23 修订）：仅在会话实时空闲（`live_idle`）、无 pending
+                        // 审批/待答、未暂停、同作用域无本地积压屏障时直发 OpenCode；忙时（Busy）
+                        // 与未知态（Unknown/None）的新 `Send` 一律留兔维斯本地 `queued` 队列，零上游写。
+                        let direct_native_queue = current.state == ActionState::NotSent
+                            && matches!(command.operation, NativeOperation::Send(_))
+                            && !paused_now
+                            && claim_open
+                            && live_pending_clear
+                            && live_idle;
+                        let has_prior_row: bool = if direct_native_queue {
+                            let dir = snapshot.target.directory.to_string_lossy();
+                            if let Some(scope) = outbox_scope.as_deref() {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_cur
+                                        JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        JOIN opencode_windows_queue_actions x_prev
+                                          ON x_prev.action_id = o_prev.action_id AND x_prev.scope = ?5
+                                        WHERE o_cur.action_id = ?1
+                                          AND o_cur.session_id = ?2
+                                          AND o_prev.session_id = ?2
+                                          AND a_prev.directory = ?3
+                                          AND a_prev.reason_code IS NOT ?4
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching')
+                                            OR (
+                                              a_prev.state IN ('acknowledged', 'unconfirmed')
+                                              AND (a_prev.device_id <> ?6 OR a_prev.reason_code IS NOT ?7)
+                                            )
+                                          )
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        queue::OUTBOX_RETRACTED,
+                                        scope,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            } else {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM opencode_outbox o_cur
+                                        JOIN opencode_outbox o_prev ON o_prev.seq < o_cur.seq
+                                        JOIN opencode_native_actions a_prev
+                                          ON a_prev.action_id = o_prev.action_id AND a_prev.session_id = o_prev.session_id
+                                        WHERE o_cur.action_id = ?1
+                                          AND o_cur.session_id = ?2
+                                          AND o_prev.session_id = ?2
+                                          AND a_prev.directory = ?3
+                                          AND a_prev.reason_code IS NOT ?4
+                                          AND (
+                                            a_prev.state IN ('queued', 'dispatching')
+                                            OR (
+                                              a_prev.state IN ('acknowledged', 'unconfirmed')
+                                              AND (a_prev.device_id <> ?5 OR a_prev.reason_code IS NOT ?6)
+                                            )
+                                          )
+                                          AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o_prev.action_id)
+                                    )",
+                                    rusqlite::params![
+                                        command.action_id,
+                                        command.session_id,
+                                        dir.as_ref(),
+                                        queue::OUTBOX_RETRACTED,
+                                        actor.device_id,
+                                        reason_words::USER_ABANDONED,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                                .map_err(claim_store_error)?
+                            }
+                        } else {
+                            true
+                        };
+                        if !(direct_native_queue && !has_prior_row)
+                            && !super::outbox::auto_dispatchable(
+                                previous_turn,
+                                live_idle,
+                                live_pending_clear,
+                                paused_now,
+                                claim_open,
+                            )
+                        {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "previous turn terminal evidence missing or interrupted",
+                            ));
+                        }
+                    }
+                }
             }
             // **Task C（插队）· 同一事务内提升目标队列行**：本控制动作取得写权的同时，
             // 把**既有那一行**从 `queued` 提升为 `dispatching`（清冻结载荷、修订 +1）。
@@ -6671,7 +7648,22 @@ impl NativeHub {
             // 回滚 = 零写：本控制动作自己也不留行（调用方按既有语义定案拒绝）。
             if claimed {
                 if let Some(target) = prioritize_target_action_id(&command.operation) {
-                    let promoted = queue::claim_scoped_prioritized_in_transaction(
+                    let (expected_cap, _control_turn_obj) =
+                        dao::get_revisions_conn(&tx, &command.action_id)
+                            .map_err(claim_store_error)?
+                            .unwrap_or((None, None));
+                    let Some(expected_cap) = expected_cap.filter(|s| !s.is_empty()) else {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "missing capability revision for prioritize claim",
+                        ));
+                    };
+                    // G3：三种修订各自独立校验：
+                    // - `capability_revision`（控制动作冻结）核对目标行 `frozen.capability_revision`；
+                    // - `object_revision`（当前忙碌回合修订）只在入口/忙时核对观察回合，不传给队列行
+                    //   的 `frozen.object_revision` 比较（原行通常为 None 或旧回合）；
+                    // - `outbox_row_revision` 传入事务并按与视图/API 完全相同的规则重算目标行修订比对。
+                    let promoted = queue::claim_scoped_prioritized_with_row_revision_in_transaction(
                         &tx,
                         &actor.device_id,
                         &command.session_id,
@@ -6680,10 +7672,14 @@ impl NativeHub {
                         &store.epoch,
                         now_ms(),
                         scoped,
+                        Some(expected_cap.as_str()),
+                        None,
+                        observed_row_revision,
+                        true,
                     )
                     .map_err(claim_store_error)?;
                     if !promoted {
-                        // 回滚整个事务（含本动作自己的 claim）：目标已不在队列。
+                        // 回滚整个事务（含本动作自己的 claim）：目标已不在队列或修订已变化。
                         return Err(NativeError::new(
                             action_codes::CONFLICT,
                             "native action conflicts with a live one",
@@ -6864,6 +7860,89 @@ impl NativeHub {
                 )
                 .await;
         }
+        // **R3（P0-3）忙时插队 & 空闲直发**：claim 已提交，但发 POST 之前必须做与
+        // Stop 同级别的实时回合复查，防止「A 已结束/已切到 B」时误 steer 新回合。
+        if let Plan::Send {
+            delivery,
+            prioritize_target: Some(_),
+            planned_busy,
+            ..
+        } = &plan
+        {
+            match (delivery, *planned_busy) {
+                (DeliveryKind::Steer, expected_busy) => {
+                    match stop_round_state(&source.client, &snapshot.target, expected_busy).await {
+                        StopRound::Current => {}
+                        StopRound::Idle => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ALREADY_IDLE.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Changed => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ROUND_CHANGED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Unreadable => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::READBACK_FAILED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                (DeliveryKind::Queue, None) => {
+                    match stop_round_state(&source.client, &snapshot.target, None).await {
+                        StopRound::Idle => {}
+                        StopRound::Current | StopRound::Changed => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::ROUND_CHANGED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                        StopRound::Unreadable => {
+                            return self
+                                .finish_quietly(
+                                    actor,
+                                    Outcome::unconfirmed(Some(
+                                        reason_words::READBACK_FAILED.to_string(),
+                                    )),
+                                    &command.action_id,
+                                    timing,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         // **附件最终内容自证（Windows）**：最后一次 await 之后（本分支至此零 await）、
         // native POST 之前，对已持有句柄重读摘要与文件身份。句柄以 `FILE_SHARE_READ`
         // 打开期间不可被写/删/改名，因此「校验证据 == 本次出网内容」在此得到最终确认；
@@ -6924,8 +8003,17 @@ impl NativeHub {
                 .finish_dispatch_budget_cutoff(actor, &command, timing)
                 .await;
         }
-        self.settle(actor, &source, snapshot, &command, &plan, reply, timing)
-            .await
+        self.settle(
+            actor,
+            &source,
+            snapshot,
+            &command,
+            &plan,
+            dispatched_contract_sha256.as_deref(),
+            reply,
+            timing,
+        )
+        .await
     }
 
     /// **claim 事务提交前的通用授权锚点复核**（普通 Send 即时认领与重绑共用）：
@@ -7383,27 +8471,88 @@ impl NativeHub {
                 if !session_activity_for_write(&state, &snapshot.target.session_id)? {
                     return Ok(Plan::StopAlreadyIdle);
                 }
+                // R3（P0-3）：核对用户在页面上观察并提交的 `object_revision` 与当前实时回合。
+                // 仅比对缓存 `observed_revisions_for` 无法防止「A 已结束、上游已进 B、旧页未刷新」。
+                let observed_obj = self
+                    .store()
+                    .with(|conn| dao::get_revisions_conn(conn, &command.action_id))
+                    .map_err(store_error)?
+                    .and_then(|(_, obj)| obj);
+                if let Some(expected_obj) = observed_obj.as_deref() {
+                    let live_turn_id = latest_message_turn_id(&snapshot.records);
+                    let live_obj = super::types::compute_busy_turn_object_revision(
+                        &snapshot.target.session_id,
+                        "running",
+                        live_turn_id,
+                    );
+                    if live_obj.as_deref() != Some(expected_obj) {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "the active turn changed before stop; refresh before retrying",
+                        ));
+                    }
+                }
                 // 记录原回合标识：写阶段必须在 claim/POST 前再确认它没有变化。
                 Ok(Plan::Stop {
                     busy: session_busy_stamp(&state),
                 })
             }
             NativeOperation::SetAgent(payload) => {
-                require_capability(snapshot, NativeOperationId::SetAgent)?;
+                // G5：保留原有终态兼容性（not_sent / precheck_failed），同时记录脱敏的失败阶段与
+                // 稳定原因码（仅匿名动作代号、阶段、原因码与计数；不输出正文/答案/凭据/路径/私网地址/令牌）。
+                if let Err(err) = require_capability(snapshot, NativeOperationId::SetAgent) {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=capability code={}",
+                        command.action_id,
+                        err.code
+                    );
+                    return Err(err);
+                }
                 if !is_agent_id(&payload.agent) {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=invalid_agent_id code={}",
+                        command.action_id,
+                        codes::OC_ACTION_INVALID
+                    );
                     return Err(action_invalid());
                 }
                 // 只允许空闲切换：读会话权威 time.busy/time.idle；读不到或正在执行
                 // 一律拒绝（零原生写），不在忙时并发切换。
                 let session_path =
                     format!("/api/session/{}", segment(&snapshot.target.session_id)?);
-                let state = source.client.read_json(&session_path, &[]).await?;
+                let state = match source.client.read_json(&session_path, &[]).await {
+                    Ok(state) => state,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=session_read code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
                 // SetAgent 仅空闲且受支持；缺少权威活动时间时保持未知并拒绝。
-                if session_activity_for_write(&state, &snapshot.target.session_id)? {
+                let busy = match session_activity_for_write(&state, &snapshot.target.session_id) {
+                    Ok(busy) => busy,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=activity_check code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
+                if busy {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=activity_busy code={}",
+                        command.action_id,
+                        action_codes::CONFLICT
+                    );
                     return Err(session_busy());
                 }
                 // 目标必须来自本实例当前 primary 选项；不用显示名/任意字符串。
-                let agents = source
+                let agents = match source
                     .client
                     .read_json(
                         "/api/agent",
@@ -7412,18 +8561,47 @@ impl NativeHub {
                             snapshot.target.directory.to_string_lossy().into_owned(),
                         )],
                     )
-                    .await?;
-                let valid = agents
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
-                                && item.get("mode").and_then(Value::as_str) == Some("primary")
-                                && item.get("hidden").and_then(Value::as_bool) != Some(true)
-                        })
-                    });
+                    .await
+                {
+                    Ok(agents) => agents,
+                    Err(err) => {
+                        log::warn!(
+                            "opencode set_agent precheck failed action={} stage=agent_list_read code={}",
+                            command.action_id,
+                            err.code
+                        );
+                        return Err(err);
+                    }
+                };
+                let items = agents.get("data").and_then(Value::as_array);
+                let agent_count = items.map_or(0, Vec::len);
+                let primary_count = items.map_or(0, |list| {
+                    list.iter()
+                        .filter(|item| item.get("mode").and_then(Value::as_str) == Some("primary"))
+                        .count()
+                });
+                let hidden_match = items.is_some_and(|list| {
+                    list.iter().any(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
+                            && item.get("hidden").and_then(Value::as_bool) == Some(true)
+                    })
+                });
+                let valid = items.is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(payload.agent.as_str())
+                            && item.get("mode").and_then(Value::as_str) == Some("primary")
+                            && item.get("hidden").and_then(Value::as_bool) != Some(true)
+                    })
+                });
                 if !valid {
+                    log::warn!(
+                        "opencode set_agent precheck failed action={} stage=agent_not_allowed code={} agent_count={} primary_count={} hidden_match={}",
+                        command.action_id,
+                        codes::OC_COMMAND_UNSUPPORTED,
+                        agent_count,
+                        primary_count,
+                        hidden_match
+                    );
                     return Err(command_unsupported());
                 }
                 // 切换前消息流水位：结算只认水位之后出现的「下一回合 agent」事实。
@@ -7435,28 +8613,82 @@ impl NativeHub {
             NativeOperation::RebindOutbox(_) => {
                 require_capability(snapshot, NativeOperationId::Send)?;
                 let frozen = self.rebind_payload(command)?;
+                if frozen.send.delivery == DeliveryKind::Steer && !snapshot.contract_steer {
+                    return Err(command_unsupported());
+                }
+                if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
+                    return Err(attachment_refused());
+                }
                 Ok(Plan::Send {
                     text: frozen.send.text,
                     files: verified_attachments(&snapshot.target, &frozen.attachment_paths)?,
                     delivery: frozen.send.delivery,
                     client_message_id: client_message_id_of(&command.action_id),
                     prioritize_target: None,
+                    planned_busy: None,
                 })
             }
-            NativeOperation::PrioritizeOutbox(source) => {
-                // 插队 = 「把既有队列行提前派发」：能力仍是 send（同一条 POST /prompt）。
+            NativeOperation::PrioritizeOutbox(payload) => {
+                // G3 + R3（P0-3）：分流空闲立即发送（Queue，无打断/无 steer）与运行中插队
+                // （Steer，需 contract_steer），两者均实时核对会话状态与用户观察的回合身份。
                 require_capability(snapshot, NativeOperationId::Send)?;
+                let idle_send = matches!(
+                    payload.expected_state,
+                    Some(super::types::OutboxPrioritizeState::Idle)
+                );
+                let session_path =
+                    format!("/api/session/{}", segment(&snapshot.target.session_id)?);
+                let state = source.client.read_json(&session_path, &[]).await?;
+                let live_busy = session_activity_for_write(&state, &snapshot.target.session_id)?;
+                let (delivery, planned_busy) = if idle_send {
+                    if live_busy {
+                        return Err(session_busy());
+                    }
+                    (DeliveryKind::Queue, None)
+                } else {
+                    if !snapshot.contract_steer {
+                        return Err(command_unsupported());
+                    }
+                    if !live_busy {
+                        return Err(NativeError::new(
+                            action_codes::CONFLICT,
+                            "the session is no longer busy; prioritize steer cancelled",
+                        ));
+                    }
+                    let observed_obj = self
+                        .store()
+                        .with(|conn| dao::get_revisions_conn(conn, &command.action_id))
+                        .map_err(store_error)?
+                        .and_then(|(_, obj)| obj);
+                    if let Some(expected_obj) = observed_obj.as_deref() {
+                        let live_turn_id = latest_message_turn_id(&snapshot.records);
+                        let live_obj = super::types::compute_busy_turn_object_revision(
+                            &snapshot.target.session_id,
+                            "running",
+                            live_turn_id,
+                        );
+                        if live_obj.as_deref() != Some(expected_obj) {
+                            return Err(NativeError::new(
+                                action_codes::CONFLICT,
+                                "the active turn changed before steer; refresh before retrying",
+                            ));
+                        }
+                    }
+                    (DeliveryKind::Steer, session_busy_stamp(&state))
+                };
                 let frozen = self.frozen_outbox_row(command)?;
+                if !frozen.attachment_paths.is_empty() && !snapshot.contract_attachments {
+                    return Err(attachment_refused());
+                }
                 Ok(Plan::Send {
                     text: frozen.send.text,
                     // 附件用原行冻结的只读副本；不改、不重新冻结。
                     files: verified_attachments(&snapshot.target, &frozen.attachment_paths)?,
-                    // Task C：唯一被允许的改动——投递方式 queue → steer。OpenCode 的
-                    // steer 自带打断当前回合，因此**不**先调 stop_session。
-                    delivery: DeliveryKind::Steer,
+                    delivery,
                     // 关联 id 必须是原行的：这条消息就是原队列行本身，不是新消息。
-                    client_message_id: client_message_id_of(&source.target_action_id),
-                    prioritize_target: Some(source.target_action_id.clone()),
+                    client_message_id: client_message_id_of(&payload.target_action_id),
+                    prioritize_target: Some(payload.target_action_id.clone()),
+                    planned_busy,
                 })
             }
             NativeOperation::Send(payload) => {
@@ -7480,6 +8712,7 @@ impl NativeHub {
                     delivery: payload.delivery,
                     client_message_id: client_message_id_of(&command.action_id),
                     prioritize_target: None,
+                    planned_busy: None,
                 })
             }
             NativeOperation::Answer(payload) => {
@@ -7955,6 +9188,66 @@ impl NativeHub {
     /// 逐项相同：换代际后旧绑定失效，新代际的空 pending / 空 inbox / 空消息列表不能
     /// 证明旧写入的结果（计划审查重点 #2）——那种回读一律按失败处理，只记 `Unconfirmed`。
     /// 表单的权威状态仍走 detail 端点（列表不携带 `state.status`）。
+    /// 按服务端已核实的身份与契约摘要写入持久撤销。
+    /// * 缺任一必填摘要或读取契约失败时放弃写入（绝不写空键或凭猜测撤销）；
+    /// * 瞬态错误由 `dao::record_revocation_conn` 再次兜底拒绝。
+    async fn record_verified_revocation(
+        &self,
+        source: &Source,
+        snapshot: &DispatchSnapshot,
+        dispatched_contract_sha256: Option<&str>,
+        scope: dao::RevocationScope,
+        operation: &str,
+        reason_code: &str,
+    ) {
+        #[cfg(windows)]
+        {
+            if source.client.verified_peer().is_some() {
+                if let Err(err) = self
+                    .record_verified_windows_revocation(
+                        source,
+                        snapshot,
+                        dispatched_contract_sha256,
+                        scope,
+                        operation,
+                        reason_code,
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "opencode native revocation write skipped: scope={} op={} reason={} err={}",
+                        scope.as_str(),
+                        operation,
+                        reason_code,
+                        err.code
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Err(err) = self
+                .record_verified_macos_revocation(
+                    source,
+                    snapshot,
+                    dispatched_contract_sha256,
+                    scope,
+                    operation,
+                    reason_code,
+                )
+                .await
+            {
+                log::warn!(
+                    "opencode native revocation write skipped: scope={} op={} reason={} err={}",
+                    scope.as_str(),
+                    operation,
+                    reason_code,
+                    err.code
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
@@ -7963,6 +9256,7 @@ impl NativeHub {
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
         plan: &Plan,
+        dispatched_contract_sha256: Option<&str>,
         reply: Result<NativeWriteReply, NativeError>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
@@ -8039,11 +9333,25 @@ impl NativeHub {
                             // 才落 settled；新回合戳（含已结束的新回合）归因不成立；
                             // 仍忙/读不到都维持受控未知。
                             Some(true) => match round_end {
-                                StopRoundEnd::Ended => Outcome::terminal(
-                                    ActionState::Settled,
-                                    None,
-                                    Some("interrupted"),
-                                ),
+                                StopRoundEnd::Ended => {
+                                    // F5（A09）：手动中断已确认终止原回合，按原目标+原代次记录 interrupted，
+                                    // 阻断后继本地队列行自动续派。
+                                    let _ = self.store().with(|conn| {
+                                        crate::database::dao::opencode_outbox::record_active_turn_interrupted_for_target_conn(
+                                            conn,
+                                            &snapshot.target.session_id,
+                                            &snapshot.target.directory.to_string_lossy(),
+                                            &snapshot.target.runtime.service_id,
+                                            i64::from(snapshot.target.runtime.pid),
+                                            snapshot.target.runtime.started_at_ms,
+                                        )
+                                    });
+                                    Outcome::terminal(
+                                        ActionState::Settled,
+                                        None,
+                                        Some("interrupted"),
+                                    )
+                                }
                                 StopRoundEnd::Replaced => Outcome::unconfirmed(Some(
                                     reason_words::ROUND_CHANGED.to_string(),
                                 )),
@@ -8086,6 +9394,8 @@ impl NativeHub {
                     source,
                     snapshot,
                     command,
+                    plan,
+                    dispatched_contract_sha256,
                     target,
                     client_message_id,
                     reply,
@@ -8094,9 +9404,24 @@ impl NativeHub {
                 .await;
         }
         let outcome = match reply {
-            // 写调用本身失败：服务端是否收到不可知 —— 只记未知，绝不重试。
+            // 写调用本身失败：服务端是否收到不可知 —— 只记未知，绝不重试，绝不写永久撤销。
             Err(err) => Outcome::unconfirmed(Some(err.code)),
             Ok(reply) => {
+                // 正式应答反例检查：仅在 2xx 显式回显矛盾 ID 或错认 sessionID 时，
+                // 按派发时刻已核实身份/契约摘要写入持久撤销。瞬态超时/空列表/无 ACK/非 2xx 预期拒绝绝不撤销。
+                if let Some((scope, op, reason_code)) =
+                    proven_reply_counterexample(plan, &snapshot.target.session_id, &reply)
+                {
+                    self.record_verified_revocation(
+                        source,
+                        snapshot,
+                        dispatched_contract_sha256,
+                        scope,
+                        op,
+                        reason_code,
+                    )
+                    .await;
+                }
                 let directory = snapshot.target.directory.to_string_lossy().into_owned();
                 let card = session_card(&snapshot.target.session_id, &directory);
                 let Ok(fresh) = self.dispatch_readback(snapshot, &card).await else {
@@ -8203,15 +9528,32 @@ impl NativeHub {
         source: &Source,
         snapshot: &DispatchSnapshot,
         command: &NativeCommand,
+        plan: &Plan,
+        dispatched_contract_sha256: Option<&str>,
         target: &str,
         client_message_id: &str,
         reply: Result<NativeWriteReply, NativeError>,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
-        // 写调用本身失败：服务端是否收到不可知 —— 原行只记未知，绝不重试。
+        // 写调用本身失败：服务端是否收到不可知 —— 原行只记未知，绝不重试，绝不写永久撤销。
         let outcome = match reply {
             Err(err) => Outcome::unconfirmed(Some(err.code)),
             Ok(reply) => {
+                // 与 settle 对齐：仅在 2xx 显式回显矛盾 ID 或错认 sessionID 时，
+                // 按派发时刻已核实身份/契约摘要写入持久撤销。
+                if let Some((scope, op, reason_code)) =
+                    proven_reply_counterexample(plan, &snapshot.target.session_id, &reply)
+                {
+                    self.record_verified_revocation(
+                        source,
+                        snapshot,
+                        dispatched_contract_sha256,
+                        scope,
+                        op,
+                        reason_code,
+                    )
+                    .await;
+                }
                 let directory = snapshot.target.directory.to_string_lossy().into_owned();
                 let card = session_card(&snapshot.target.session_id, &directory);
                 let Ok(fresh) = self.dispatch_readback(snapshot, &card).await else {
@@ -8233,8 +9575,23 @@ impl NativeHub {
                 }
             }
         };
-        self.finish_prioritized_rows(actor, command.action_id.as_str(), target, outcome, timing)
-            .await
+        let steered = !matches!(
+            &command.operation,
+            NativeOperation::PrioritizeOutbox(p)
+                if matches!(
+                    p.expected_state,
+                    Some(super::types::OutboxPrioritizeState::Idle)
+                )
+        );
+        self.finish_prioritized_rows_mode(
+            actor,
+            command.action_id.as_str(),
+            target,
+            outcome,
+            steered,
+            timing,
+        )
+        .await
     }
 
     async fn dispatch_readback(
@@ -8255,7 +9612,7 @@ impl NativeHub {
     ///
     /// 控制动作的结论**跟随原行的证据**（不冒充）：
     /// * 原行 `confirmed`/`acknowledged` ⇒ 插队确实被原生受理 ⇒ `settled` +
-    ///   [`reason_words::STEERED_INTERRUPT`]（用户可判定的「会打断」信号）。
+    ///   [`reason_words::STEERED_INTERRUPT`]（仅忙时 steer 携带；空闲立即发送无打断）。
     /// * 原行仍是未知（`unconfirmed`）⇒ 控制动作同样 `unconfirmed` + 同一理由码：
     ///   只收到受理/根本没读到回执时，不得声称插队已生效。核对出口在原行上。
     async fn finish_prioritized_rows(
@@ -8266,6 +9623,26 @@ impl NativeHub {
         target_outcome: Outcome,
         timing: &mut super::budget::ActionTiming,
     ) -> Result<ActionView, NativeError> {
+        self.finish_prioritized_rows_mode(
+            actor,
+            control_action_id,
+            target,
+            target_outcome,
+            true,
+            timing,
+        )
+        .await
+    }
+
+    async fn finish_prioritized_rows_mode(
+        &self,
+        actor: &NativeActor,
+        control_action_id: &str,
+        target: &str,
+        target_outcome: Outcome,
+        steered: bool,
+        timing: &mut super::budget::ActionTiming,
+    ) -> Result<ActionView, NativeError> {
         let store = self.action_store();
         let control = if matches!(
             target_outcome.state,
@@ -8274,7 +9651,7 @@ impl NativeHub {
             Outcome::terminal(
                 ActionState::Settled,
                 None,
-                Some(reason_words::STEERED_INTERRUPT),
+                steered.then_some(reason_words::STEERED_INTERRUPT),
             )
         } else {
             Outcome::unconfirmed(
@@ -8595,11 +9972,12 @@ fn depends_on_pending(operation: &NativeOperation) -> bool {
         NativeOperation::Send(_)
             | NativeOperation::RebindOutbox(_)
             | NativeOperation::PrioritizeOutbox(_)
-    )
+    ) || matches!(operation, NativeOperation::SetOutboxPaused(p) if !p.paused)
 }
 
-/// 依赖 pending 的写操作（Send / 重绑 / 插队）不得把「列表读失败」当成空表。
-/// 预留前与最终派发前共用本守卫：任一列表不可用 ⇒ 用原受控码拒绝。
+/// 依赖 pending 的写操作（Send / 重绑 / 插队 / 恢复队列）不得把「列表读失败」当成空表，
+/// 也不得在存在可读的阻塞待答表单/待批权限时放行新派发。
+/// 预留前与最终派发前共用本守卫：任一列表不可用 ⇒ 用原受控码拒绝；存在阻塞 pending ⇒ 409 拒绝。
 fn pending_write_guard(
     snapshot: &DispatchSnapshot,
     operation: &NativeOperation,
@@ -8616,7 +9994,20 @@ fn pending_write_guard(
             code,
             "pending native state could not be read before dispatch",
         )),
-        None => Ok(()),
+        None => {
+            if snapshot.pending.iter().any(|item| {
+                matches!(
+                    item,
+                    PendingView::Form { .. } | PendingView::Permission { .. }
+                )
+            }) {
+                return Err(NativeError::new(
+                    action_codes::STATE,
+                    "pending native form or permission blocks this operation before dispatch",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -9213,6 +10604,139 @@ pub(super) fn session_card(session_id: &str, directory: &str) -> Session {
     }
 }
 
+fn non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// 判断 JSON 对象是否**无歧义地**表示一条原生消息对象（避免把包装/信封/会话对象的 `id` 误判为消息 ID）。
+fn is_unambiguous_message_object(obj: &Value) -> bool {
+    obj.is_object()
+        && (obj.get("parts").is_some_and(Value::is_array)
+            || obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| !role.is_empty())
+            || matches!(
+                obj.get("type")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str),
+                Some("message")
+            ))
+}
+
+/// 判断 JSON 对象是否**无歧义地**表示一条 inbox 队列项对象。
+fn is_unambiguous_inbox_item_object(obj: &Value) -> bool {
+    obj.is_object()
+        && (obj
+            .get("delivery")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.is_empty())
+            || matches!(
+                obj.get("type")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str),
+                Some("inbox" | "inbox_item")
+            )
+            || (obj.get("parts").is_some_and(Value::is_array)
+                && matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("queued" | "steered" | "cancelled" | "promoted")
+                )))
+}
+
+/// 从已核实的服务端正式应答中识别**可确定的行为矛盾/身份错认**反例。
+///
+/// 严格边界：
+/// * 仅在 `2xx` 应答显式回显了无歧义实体字段的矛盾非空 ID 或错认的非空 `sessionID` 时触发；
+/// * 任意包装/信封/会话对象上的裸 `id` 不得触发永久撤销；
+/// * 超时、网络错误、设备库忙、空列表、缺少 ACK、非 2xx 预期拒绝一律返回 `None`，
+///   绝不制造永久撤销。
+fn proven_reply_counterexample(
+    plan: &Plan,
+    expected_session_id: &str,
+    reply: &NativeWriteReply,
+) -> Option<(dao::RevocationScope, &'static str, &'static str)> {
+    if !(200..300).contains(&reply.status) {
+        return None;
+    }
+    let body = reply.body.as_ref()?;
+    let root = body
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(body);
+
+    // 身份反例（最高优先级）：2xx 正式应答显式声明了不同的非空 sessionID。
+    if let Some(actual_session_id) = non_empty_str(root, &["sessionID", "sessionId"]) {
+        if actual_session_id != expected_session_id {
+            return Some((
+                dao::RevocationScope::Identity,
+                "",
+                codes::OC_SESSION_MISMATCH,
+            ));
+        }
+    }
+
+    // 操作反例：仅检查无歧义的实体 ID 字段。
+    match plan {
+        Plan::Send {
+            client_message_id, ..
+        } => {
+            let echoed = non_empty_str(root, &["messageID", "messageId"])
+                .or_else(|| {
+                    root.get("info").filter(|v| v.is_object()).and_then(|info| {
+                        non_empty_str(info, &["messageID", "messageId"]).or_else(|| {
+                            is_unambiguous_message_object(info)
+                                .then(|| non_empty_str(info, &["id"]))
+                                .flatten()
+                        })
+                    })
+                })
+                .or_else(|| {
+                    is_unambiguous_message_object(root)
+                        .then(|| non_empty_str(root, &["id"]))
+                        .flatten()
+                });
+            if let Some(echoed_id) = echoed {
+                if echoed_id != client_message_id {
+                    return Some((
+                        dao::RevocationScope::Operation,
+                        super::types::NativeOperationId::Send.as_str(),
+                        codes::OC_CONTRACT_ID_UNSUPPORTED,
+                    ));
+                }
+            }
+        }
+        Plan::Promote { item_id } => {
+            let echoed = non_empty_str(root, &["inboxID", "inboxId"])
+                .or_else(|| {
+                    root.get("item")
+                        .filter(|v| is_unambiguous_inbox_item_object(v))
+                        .and_then(|item| non_empty_str(item, &["inboxID", "inboxId", "id"]))
+                })
+                .or_else(|| {
+                    is_unambiguous_inbox_item_object(root)
+                        .then(|| non_empty_str(root, &["id"]))
+                        .flatten()
+                });
+            if let Some(echoed_id) = echoed {
+                if echoed_id != item_id {
+                    return Some((
+                        dao::RevocationScope::Operation,
+                        super::types::NativeOperationId::PromoteInbox.as_str(),
+                        codes::OC_CONTRACT_ID_UNSUPPORTED,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// send 的回读定性（读自写之后的新鲜投影）：只有精确原生 message id 出现在消息列表
 /// 才算 `Confirmed`。
 ///
@@ -9450,6 +10974,22 @@ fn session_busy_stamp(value: &Value) -> Option<i64> {
         .unwrap_or(value)
         .pointer("/time/busy")
         .and_then(Value::as_i64)
+}
+
+/// 与 `projection::busy_turn_id` 同口径：仅取最后一条**消息记录**（排除 `idle`、
+/// `agent-switched` 等非消息状态记录）的 `id`，确保实时复算的 `objectRevision`
+/// 与视图层发布的 `turn_object_revision` 完全一致。
+fn latest_message_turn_id(records: &[Value]) -> Option<&str> {
+    records.iter().rev().find_map(|item| {
+        if matches!(record_role(item), Some("user" | "assistant")) {
+            item.get("id")
+                .or_else(|| item.pointer("/info/id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        }
+    })
 }
 
 /// 停止前的有界重读：最多 2 次、间隔 40ms，只读会话 `time.*`。
@@ -9756,14 +11296,24 @@ fn verify_send(
             None,
         ));
     }
-    if snapshot.inbox.iter().any(|item| item.id == native_id)
-        && current != ActionState::Acknowledged
+    if snapshot.inbox.iter().any(|item| item.id == native_id) {
+        return if current != ActionState::Acknowledged {
+            Some(Outcome::terminal(
+                ActionState::Acknowledged,
+                Some(native_id),
+                None,
+            ))
+        } else {
+            None
+        };
+    }
+    if current == ActionState::Acknowledged
+        && snapshot.inbox_unavailable.is_none()
+        && snapshot.messages_unavailable.is_none()
     {
-        return Some(Outcome::terminal(
-            ActionState::Acknowledged,
-            Some(native_id),
-            None,
-        ));
+        return Some(Outcome::unconfirmed(Some(
+            reason_words::ID_ABSENT.to_string(),
+        )));
     }
     converge_if_dispatching(current, reason_words::ID_ABSENT)
 }
@@ -10448,6 +11998,948 @@ fn session_busy_from_times(busy: Option<i64>, idle: Option<i64>) -> bool {
     busy.is_some() && idle.is_none_or(|idle| busy.is_some_and(|busy| busy > idle))
 }
 
+/// F5（A09）：实时读取的会话回合状态。缺失或畸形一律归入 `Unknown`，绝不当作空闲。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionTurnObservation {
+    Idle {
+        busy: Option<i64>,
+        idle: Option<i64>,
+    },
+    Busy {
+        turn_id: String,
+        busy: i64,
+    },
+    Unknown,
+}
+
+fn observe_session_turn(value: &Value, session_id: &str) -> SessionTurnObservation {
+    let root = value.get("data").unwrap_or(value);
+    if root.get("id").and_then(Value::as_str) != Some(session_id) {
+        return SessionTurnObservation::Unknown;
+    }
+    let Some(time) = root.get("time").and_then(Value::as_object) else {
+        return SessionTurnObservation::Unknown;
+    };
+    let read_time = |key: &str| -> Result<Option<i64>, ()> {
+        match time.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_i64().map(Some).ok_or(()),
+        }
+    };
+    let (Ok(busy), Ok(idle)) = (read_time("busy"), read_time("idle")) else {
+        return SessionTurnObservation::Unknown;
+    };
+    if busy.is_none() && idle.is_none() {
+        return SessionTurnObservation::Unknown;
+    }
+    if session_busy_from_times(busy, idle) {
+        if let Some(busy_ts) = busy {
+            return SessionTurnObservation::Busy {
+                turn_id: format!("busy:{busy_ts}"),
+                busy: busy_ts,
+            };
+        }
+        return SessionTurnObservation::Unknown;
+    }
+    SessionTurnObservation::Idle { busy, idle }
+}
+
+async fn observe_live_turn(snapshot: &DispatchSnapshot) -> SessionTurnObservation {
+    let Ok(session_seg) = segment(&snapshot.target.session_id) else {
+        return SessionTurnObservation::Unknown;
+    };
+    let path = format!("/api/session/{session_seg}");
+    match snapshot.source_client.read_json(&path, &[]).await {
+        Ok(value) => observe_session_turn(&value, &snapshot.target.session_id),
+        Err(_) => SessionTurnObservation::Unknown,
+    }
+}
+
+fn snapshot_pending_clear(snapshot: &DispatchSnapshot) -> bool {
+    snapshot.pending.is_empty()
+        && snapshot.forms_unavailable.is_none()
+        && snapshot.permissions_unavailable.is_none()
+        && snapshot.permissions_trusted
+}
+
+fn record_role(item: &Value) -> Option<&str> {
+    item.get("type")
+        .or_else(|| item.get("role"))
+        .or_else(|| item.pointer("/info/role"))
+        .and_then(Value::as_str)
+}
+
+fn explicit_parent_link(item: &Value) -> Option<&str> {
+    item.get("parentID")
+        .or_else(|| item.get("parent_id"))
+        .or_else(|| item.get("replyTo"))
+        .or_else(|| item.pointer("/info/parentID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn explicit_turn_link(item: &Value) -> Option<&str> {
+    item.get("turnID")
+        .or_else(|| item.get("turn_id"))
+        .or_else(|| item.pointer("/info/turnID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn record_has_non_null_error(item: &Value) -> bool {
+    let err = item.get("error").or_else(|| item.pointer("/info/error"));
+    match err {
+        Some(Value::Object(_)) => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+fn is_record_interrupted(item: &Value) -> bool {
+    item.get("interrupted").and_then(Value::as_bool) == Some(true)
+        || item.pointer("/info/interrupted").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            item.get("finish")
+                .or_else(|| item.pointer("/info/finish"))
+                .and_then(Value::as_str),
+            Some("abort" | "aborted" | "interrupted" | "error" | "cancelled" | "canceled")
+        )
+        || record_has_non_null_error(item)
+        || (record_role(item) == Some("idle")
+            && matches!(
+                item.get("outcome")
+                    .or_else(|| item.pointer("/info/outcome"))
+                    .and_then(Value::as_str),
+                Some("interrupted" | "aborted" | "failed" | "error")
+            ))
+}
+
+fn assistant_completed(item: &Value) -> bool {
+    item.pointer("/time/completed")
+        .or_else(|| item.pointer("/info/time/completed"))
+        .and_then(Value::as_i64)
+        .is_some()
+        || matches!(
+            item.get("finish")
+                .or_else(|| item.pointer("/info/finish"))
+                .and_then(Value::as_str),
+            Some("stop" | "end_turn")
+        )
+}
+
+/// OpenCode 2.6.6 真实结构中 `assistant` 记录可能省略 `time.completed` 与 `finish`，
+/// 回合结束由后续独立 `idle:succeeded` 表达。仅在已满足 `assistant_completed` 或
+/// （无显式 `finish`、无显式 `error`、未命中中断/失败特征）时，允许该 `assistant`
+/// 参与 `idle:succeeded` 段终态配对。
+fn assistant_segment_eligible_for_idle(item: &Value) -> bool {
+    if assistant_completed(item) {
+        return true;
+    }
+    let has_finish = matches!(
+        item.get("finish").or_else(|| item.pointer("/info/finish")),
+        Some(v) if !v.is_null()
+    );
+    let has_error = matches!(
+        item.get("error").or_else(|| item.pointer("/info/error")),
+        Some(v) if !v.is_null()
+    );
+    !has_finish && !has_error && !is_record_interrupted(item)
+}
+
+fn assistant_links_match_expected(
+    item: &Value,
+    expected_user_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+) -> bool {
+    let parent = explicit_parent_link(item);
+    let turn = explicit_turn_link(item);
+    if parent.is_none() && turn.is_none() {
+        return true;
+    }
+    let parent_ok = match parent {
+        Some(p) => expected_user_id == Some(p),
+        None => true,
+    };
+    let turn_ok = match turn {
+        Some(t) => expected_turn_id == Some(t) || expected_user_id == Some(t),
+        None => true,
+    };
+    parent_ok && turn_ok
+}
+
+fn evaluate_segment_terminal(
+    segment: &[Value],
+    session_turn: &SessionTurnObservation,
+    min_idle_created: Option<i64>,
+    expected_user_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+) -> Option<&'static str> {
+    // 任一记录显式携带中断/失败证据，绝不可被助手 completed 误判为 natural_end。
+    if segment.iter().any(is_record_interrupted) {
+        return Some("interrupted");
+    }
+    let mut last_completed_assistant_idx: Option<usize> = None;
+    let mut last_succeeded_idle_idx: Option<usize> = None;
+    for (idx, item) in segment.iter().enumerate() {
+        match record_role(item) {
+            Some("assistant") => {
+                // 段内助手若显式指向其它消息/回合，视为多归属歧义，保持 Unknown；
+                // 若显式指向本段 user/turn（合法 parentID/turnID），允许正常归属。
+                if !assistant_links_match_expected(item, expected_user_id, expected_turn_id) {
+                    return None;
+                }
+                if assistant_segment_eligible_for_idle(item) {
+                    last_completed_assistant_idx = Some(idx);
+                }
+            }
+            Some("idle") => {
+                let outcome = item
+                    .get("outcome")
+                    .or_else(|| item.pointer("/info/outcome"))
+                    .and_then(Value::as_str);
+                if outcome == Some("succeeded") {
+                    if let Some(min_ts) = min_idle_created {
+                        let created = item
+                            .pointer("/time/created")
+                            .or_else(|| item.pointer("/info/time/created"))
+                            .and_then(Value::as_i64);
+                        if !created.is_some_and(|ts| ts >= min_ts) {
+                            return None;
+                        }
+                    }
+                    last_succeeded_idle_idx = Some(idx);
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(ast_idx), Some(idle_idx)) = (last_completed_assistant_idx, last_succeeded_idle_idx)
+    {
+        if idle_idx > ast_idx {
+            return if matches!(session_turn, SessionTurnObservation::Idle { .. }) {
+                Some("natural_end")
+            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+                Some("active")
+            } else {
+                None
+            };
+        }
+    }
+    if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+        Some("active")
+    } else {
+        None
+    }
+}
+
+/// G2（A09）+ R2：针对 busy 入队时记录了 `previous_turn_id = "busy:<ts>"`、且尚未绑定
+/// `started_turn_id` 的队首行，仅在同目标/代次、消息序列完整、且当前 `session_turn`
+/// 为同一 `<ts>` 对应的 `Idle` 时，核对最后一条正式用户消息之后的完整回合段。
+fn previous_turn_terminal_from_records(
+    records: &[Value],
+    messages_complete: bool,
+    expected_previous_turn_id: &str,
+    session_turn: &SessionTurnObservation,
+) -> Option<&'static str> {
+    if !messages_complete {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=incomplete_messages expected={}",
+            expected_previous_turn_id
+        );
+        return None;
+    }
+    let expected_busy = expected_previous_turn_id
+        .strip_prefix("busy:")
+        .and_then(|s| s.parse::<i64>().ok())?;
+    let current_busy = match session_turn {
+        SessionTurnObservation::Idle {
+            busy: Some(busy_ts),
+            ..
+        } => *busy_ts,
+        _ => {
+            log::debug!(
+                "previous_turn_terminal_from_records: None reason=not_idle_with_busy expected={}",
+                expected_previous_turn_id
+            );
+            return None;
+        }
+    };
+    if current_busy != expected_busy {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=busy_mismatch expected={} current={}",
+            expected_busy,
+            current_busy
+        );
+        return None;
+    }
+    let last_user_idx = records
+        .iter()
+        .rposition(|item| record_role(item) == Some("user"))?;
+    let user_record = &records[last_user_idx];
+    let expected_user_id = user_record
+        .get("id")
+        .or_else(|| user_record.pointer("/info/id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let expected_turn_id = user_record
+        .get("turn_id")
+        .or_else(|| user_record.get("turnId"))
+        .or_else(|| user_record.pointer("/info/turnID"))
+        .or_else(|| user_record.pointer("/info/turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(expected_user_id);
+    let segment = &records[last_user_idx + 1..];
+    let result = evaluate_segment_terminal(
+        segment,
+        session_turn,
+        Some(expected_busy),
+        expected_user_id,
+        expected_turn_id,
+    );
+    if result.is_none() {
+        log::debug!(
+            "previous_turn_terminal_from_records: None reason=segment_not_terminal expected={}",
+            expected_previous_turn_id
+        );
+    }
+    result
+}
+
+/// F5（A09）+ G2 + R2：从正式消息列表提取指定 `native_id` 的起跑回合与终态证据。
+/// 统一带 `parentID`/`turnID` 与无 `parentID` 两种记录形态：
+/// - 显式失败/中断证据（含独立 `idle.failed`/`idle.interrupted`）始终优先阻止 `natural_end`；
+/// - 缺失 `messages_complete` 时绝不推导 `natural_end`；
+/// - 仅在记录完整、归属无冲突且当前 `SessionTurnObservation::Idle` 时判定 `natural_end`。
+fn turn_evidence_for_record(
+    records: &[Value],
+    native_id: &str,
+    session_turn: &SessionTurnObservation,
+    messages_complete: bool,
+) -> Option<(String, Option<&'static str>)> {
+    let mut matching_user_indices = records.iter().enumerate().filter_map(|(idx, item)| {
+        let is_match = item.get("id").and_then(Value::as_str) == Some(native_id)
+            || item.pointer("/info/id").and_then(Value::as_str) == Some(native_id);
+        is_match.then_some(idx)
+    });
+    let user_idx = matching_user_indices.next()?;
+    let user_record = &records[user_idx];
+    let started_turn_id = user_record
+        .get("turn_id")
+        .or_else(|| user_record.get("turnId"))
+        .or_else(|| user_record.pointer("/info/turnID"))
+        .or_else(|| user_record.pointer("/info/turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(native_id)
+        .to_owned();
+    // 同一 native_id 出现多次属于多归属歧义，保持 Unknown。
+    if matching_user_indices.next().is_some() {
+        return Some((started_turn_id, None));
+    }
+    let rest = &records[user_idx + 1..];
+    let seg_len = rest
+        .iter()
+        .position(|item| record_role(item) == Some("user"))
+        .unwrap_or(rest.len());
+    let segment = &rest[..seg_len];
+
+    let linked_replies: Vec<&Value> = records
+        .iter()
+        .filter(|item| {
+            if record_role(item) != Some("assistant") {
+                return false;
+            }
+            let parent = explicit_parent_link(item);
+            let turn = explicit_turn_link(item);
+            parent == Some(native_id) || turn == Some(started_turn_id.as_str())
+        })
+        .collect();
+    // R2：无论是带 parentID 还是无 parentID，只要段内或显式关联回复出现中断/失败证据，
+    // 必须立即返回 interrupted。
+    if linked_replies
+        .iter()
+        .any(|reply| is_record_interrupted(reply))
+        || segment.iter().any(is_record_interrupted)
+    {
+        return Some((started_turn_id, Some("interrupted")));
+    }
+    if !messages_complete {
+        let terminal = if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+            Some("active")
+        } else {
+            None
+        };
+        return Some((started_turn_id, terminal));
+    }
+    let segment_has_idle = segment.iter().any(|item| record_role(item) == Some("idle"));
+    if segment_has_idle {
+        let terminal = evaluate_segment_terminal(
+            segment,
+            session_turn,
+            None,
+            Some(native_id),
+            Some(started_turn_id.as_str()),
+        );
+        return Some((started_turn_id, terminal));
+    }
+    // 兼容不发射独立 `idle` 记录但携带显式 `parentID`/`turnID` 的旧版结构：
+    // 仅当段内无冲突 `idle`/中断、列表完整、关联助手已完成且当前实时空闲时判定 natural_end。
+    if !linked_replies.is_empty() {
+        let terminal = if let Some(reply) = linked_replies.last().copied() {
+            if assistant_completed(reply)
+                && matches!(session_turn, SessionTurnObservation::Idle { .. })
+            {
+                Some("natural_end")
+            } else if matches!(session_turn, SessionTurnObservation::Busy { .. }) {
+                Some("active")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Some((started_turn_id, terminal));
+    }
+    let terminal = evaluate_segment_terminal(
+        segment,
+        session_turn,
+        None,
+        Some(native_id),
+        Some(started_turn_id.as_str()),
+    );
+    Some((started_turn_id, terminal))
+}
+
+impl NativeHub {
+    /// F5（A09）+ G2：基于已核实的同目标会话快照，将观察到的起跑回合关联与终态证据持久化。
+    fn record_outbox_turn_evidence(
+        &self,
+        head_action_id: &str,
+        head_row: &dao::ActionRow,
+        snapshot: &DispatchSnapshot,
+        scope: Option<&str>,
+        session_turn: &SessionTurnObservation,
+    ) -> Result<(), NativeError> {
+        use crate::database::dao::opencode_outbox as queue;
+        use rusqlite::OptionalExtension;
+        self.store().with(|conn| {
+            type OutboxRowMeta = (i64, Option<String>, Option<String>, Option<String>);
+            let current_meta: Option<OutboxRowMeta> = conn
+                .query_row(
+                    "SELECT seq, previous_turn_id, started_turn_id, turn_terminal_evidence \
+                     FROM opencode_outbox WHERE action_id=?1 AND session_id=?2",
+                    rusqlite::params![head_action_id, head_row.session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(store_error)?;
+            let Some((current_seq, own_prev_turn_id, own_started_turn_id, own_terminal)) =
+                current_meta
+            else {
+                return Ok(());
+            };
+            let prev: Option<(String, String, String, String, i64, i64)> = if let Some(scope) = scope {
+                conn.query_row(
+                    "SELECT o.action_id, o.session_id, a.directory, a.service_id, a.runtime_pid, a.runtime_started_at_ms \
+                     FROM opencode_outbox o \
+                     JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id \
+                     JOIN opencode_windows_queue_actions x ON x.action_id = o.action_id \
+                     WHERE o.session_id = ?1 AND a.directory = ?2 AND x.scope = ?3 \
+                       AND o.seq < ?4 \
+                       AND a.state <> 'not_sent' \
+                       AND a.reason_code IS NOT ?5 \
+                       AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?6 AND a.reason_code IS ?7) \
+                     ORDER BY o.seq DESC LIMIT 1",
+                    rusqlite::params![
+                        head_row.session_id,
+                        head_row.directory,
+                        scope,
+                        current_seq,
+                        queue::OUTBOX_RETRACTED,
+                        head_row.device_id,
+                        reason_words::USER_ABANDONED,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_error)?
+            } else {
+                conn.query_row(
+                    "SELECT o.action_id, o.session_id, a.directory, a.service_id, a.runtime_pid, a.runtime_started_at_ms \
+                     FROM opencode_outbox o \
+                     JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id \
+                     WHERE o.session_id = ?1 AND a.directory = ?2 \
+                       AND o.seq < ?3 \
+                       AND a.state <> 'not_sent' \
+                       AND a.reason_code IS NOT ?4 \
+                       AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?5 AND a.reason_code IS ?6) \
+                       AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = o.action_id) \
+                     ORDER BY o.seq DESC LIMIT 1",
+                    rusqlite::params![
+                        head_row.session_id,
+                        head_row.directory,
+                        current_seq,
+                        queue::OUTBOX_RETRACTED,
+                        head_row.device_id,
+                        reason_words::USER_ABANDONED,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_error)?
+            };
+            if let Some((prev_id, prev_sid, prev_dir, prev_svc, prev_pid, prev_started)) = prev {
+                let native_id = client_message_id_of(&prev_id);
+                if let Some((started_turn_id, terminal)) = turn_evidence_for_record(
+                    &snapshot.records,
+                    &native_id,
+                    session_turn,
+                    snapshot.complete,
+                ) {
+                    queue::bind_started_turn_for_row_conn(
+                        conn,
+                        &prev_id,
+                        &prev_sid,
+                        &prev_dir,
+                        &prev_svc,
+                        prev_pid,
+                        prev_started,
+                        &started_turn_id,
+                        terminal,
+                    )
+                    .map_err(store_error)?;
+                    if let Some(term @ ("natural_end" | "interrupted")) = terminal {
+                        queue::record_turn_terminal_for_row_conn(
+                            conn,
+                            &prev_id,
+                            &prev_sid,
+                            &prev_dir,
+                            &prev_svc,
+                            prev_pid,
+                            prev_started,
+                            &started_turn_id,
+                            term,
+                        )
+                        .map_err(store_error)?;
+                    }
+                }
+            }
+            // R1（P0-1）：不再与 `if let Some(prev)` 互斥。即使存在更早的历史队列行，
+            // 只要当前待发项自己记录了等待的独立回合（`previous_turn_id`，如桌面回合乙），
+            // 也必须依据同目标正式记录把该回合的终态（`interrupted` / `natural_end`）
+            // 真实落库到当前行上，避免被更早历史消息的 `natural_end` 掩盖。
+            if own_started_turn_id.is_none()
+                && matches!(own_terminal.as_deref(), None | Some("active"))
+            {
+                if let Some(expected_prev_turn_id) = own_prev_turn_id.as_deref() {
+                    if let Some(term @ ("natural_end" | "interrupted")) =
+                        previous_turn_terminal_from_records(
+                            &snapshot.records,
+                            snapshot.complete,
+                            expected_prev_turn_id,
+                            session_turn,
+                        )
+                    {
+                        queue::record_previous_turn_terminal_for_queued_row_conn(
+                            conn,
+                            head_action_id,
+                            &head_row.session_id,
+                            &head_row.directory,
+                            &head_row.service_id,
+                            head_row.runtime_pid,
+                            head_row.runtime_started_at_ms,
+                            expected_prev_turn_id,
+                            term,
+                        )
+                        .map_err(store_error)?;
+                    }
+                }
+            }
+            // 无前序队列行且缺少与原回合匹配的完整终态证据时保持 active/Unknown。
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod turn_evidence_g2_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn user_rec(id: &str) -> Value {
+        json!({ "id": id, "type": "user", "text": "hi" })
+    }
+
+    fn ast_completed(id: &str, created: i64) -> Value {
+        json!({
+            "id": id,
+            "type": "assistant",
+            "time": { "created": created, "completed": created + 10 },
+            "finish": "stop"
+        })
+    }
+
+    fn idle_rec(id: &str, created: i64, outcome: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "idle",
+            "time": { "created": created },
+            "outcome": outcome
+        })
+    }
+
+    #[test]
+    fn no_parent_id_requires_complete_messages_and_assistant_before_idle_succeeded() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        let recs = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        // 完整序列 + 助手完成 + 独立 idle:succeeded -> natural_end
+        assert_eq!(
+            turn_evidence_for_record(&recs, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+        // 缺页 -> None
+        assert_eq!(
+            turn_evidence_for_record(&recs, "u1", &idle_turn, false),
+            Some(("u1".to_owned(), None))
+        );
+        // 仅 idle:succeeded 无助手完成 -> None
+        let idle_only = vec![user_rec("u1"), idle_rec("i1", 316, "succeeded")];
+        assert_eq!(
+            turn_evidence_for_record(&idle_only, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+        // 助手 completed 但 idle:failed -> interrupted
+        let failed = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+        // 段内助手带显式 parentID 指向其它回合 -> 歧义返回 None
+        let other_link = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_other",
+                "type": "assistant",
+                "parentID": "u_other",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&other_link, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+        // 重复 user native_id -> 多归属歧义返回 None
+        let dup_user = vec![
+            user_rec("u1"),
+            ast_completed("a1", 305),
+            idle_rec("i1", 316, "succeeded"),
+            user_rec("u1"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&dup_user, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn opencode_266_assistant_without_completed_field_plus_idle_succeeded_is_natural_end() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        // OpenCode 2.6.6 真实形状：assistant 仅含 time.created / text，无 time.completed 与 finish，
+        // 随后紧跟独立 idle:succeeded。
+        let recs_266 = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_266",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "text": "完成"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_266, true, "busy:300", &idle_turn),
+            Some("natural_end")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_266, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+
+        // idle:failed 仍必须 fail-closed 为 interrupted（不得误判 natural_end）
+        let recs_idle_failed = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_266",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "text": "部分输出"
+            }),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_idle_failed, true, "busy:300", &idle_turn),
+            Some("interrupted")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_idle_failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+
+        // assistant 携带非空 error（即使非 MessageAbortedError）-> interrupted
+        let recs_err = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_err",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "error": { "name": "ProviderError", "message": "boom" }
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_err, true, "busy:300", &idle_turn),
+            Some("interrupted")
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_err, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+
+        // assistant 携带显式非终态 finish="tool-calls" -> 不得凭 idle:succeeded 判定 natural_end
+        let recs_tool_calls = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_tc",
+                "type": "assistant",
+                "time": { "created": 305 },
+                "finish": "tool-calls"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_tool_calls, true, "busy:300", &idle_turn),
+            None
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_tool_calls, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+
+        // 仅 idle:succeeded 无任何 assistant -> 仍 fail-closed 返回 None
+        let idle_only = vec![user_rec("u1"), idle_rec("i1", 316, "succeeded")];
+        assert_eq!(
+            previous_turn_terminal_from_records(&idle_only, true, "busy:300", &idle_turn),
+            None
+        );
+        assert_eq!(
+            turn_evidence_for_record(&idle_only, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+
+        // 传统无 idle 回退：缺 time.completed/finish 仍必须 fail-closed（不得放宽）
+        let no_idle_parent = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a_legacy",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305 }
+            }),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&no_idle_parent, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn previous_turn_terminal_rejects_mismatched_busy_ts_and_incomplete_pages() {
+        let recs = vec![
+            user_rec("origin"),
+            ast_completed("a0", 305),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        let idle_300 = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:300", &idle_300),
+            Some("natural_end")
+        );
+        // 缺页 -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, false, "busy:300", &idle_300),
+            None
+        );
+        // 回合号不匹配 -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:999", &idle_300),
+            None
+        );
+        // 仍忙 -> None
+        let busy_300 = SessionTurnObservation::Busy {
+            turn_id: "busy:300".to_owned(),
+            busy: 300,
+        };
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs, true, "busy:300", &busy_300),
+            None
+        );
+        // 旧 idle 时间戳早于 busy_ts -> None
+        assert_eq!(
+            previous_turn_terminal_from_records(
+                &recs,
+                true,
+                "busy:400",
+                &SessionTurnObservation::Idle {
+                    busy: Some(400),
+                    idle: Some(420),
+                }
+            ),
+            None
+        );
+        // G4 加固：idle 缺少 time.created 且存在 min_idle_created 时必须 fail-closed 返回 None。
+        let recs_no_idle_ts = vec![
+            user_rec("origin"),
+            ast_completed("a0", 305),
+            json!({
+                "id": "i0",
+                "type": "idle",
+                "outcome": "succeeded",
+            }),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(&recs_no_idle_ts, true, "busy:300", &idle_300),
+            None
+        );
+    }
+
+    #[test]
+    fn r2_parent_id_respects_idle_failed_incomplete_pages_and_matching_previous_turn() {
+        let idle_turn = SessionTurnObservation::Idle {
+            busy: Some(300),
+            idle: Some(320),
+        };
+        // 用例 A：带 parentID + assistant.completed + 独立 idle:failed -> 必须返回 interrupted。
+        let recs_parent_failed = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a1",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "failed"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_failed, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("interrupted")))
+        );
+        // 用例 B：带 parentID + messages_complete == false -> 不得判定 natural_end（无中断时返回 None）。
+        let recs_parent_ok = vec![
+            user_rec("u1"),
+            json!({
+                "id": "a1",
+                "type": "assistant",
+                "parentID": "u1",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i1", 316, "succeeded"),
+        ];
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_ok, "u1", &idle_turn, false),
+            Some(("u1".to_owned(), None))
+        );
+        assert_eq!(
+            turn_evidence_for_record(&recs_parent_ok, "u1", &idle_turn, true),
+            Some(("u1".to_owned(), Some("natural_end")))
+        );
+        // 用例 C：previous_turn_terminal_from_records 遇到指向当前 last_user 的合法 parentID -> natural_end；
+        // 指向其它 user 的 parentID -> None。
+        let recs_prev_parent_match = vec![
+            user_rec("origin"),
+            json!({
+                "id": "a0",
+                "type": "assistant",
+                "parentID": "origin",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(
+                &recs_prev_parent_match,
+                true,
+                "busy:300",
+                &idle_turn
+            ),
+            Some("natural_end")
+        );
+        let recs_prev_parent_mismatch = vec![
+            user_rec("origin"),
+            json!({
+                "id": "a0",
+                "type": "assistant",
+                "parentID": "other_user",
+                "time": { "created": 305, "completed": 315 },
+                "finish": "stop"
+            }),
+            idle_rec("i0", 316, "succeeded"),
+        ];
+        assert_eq!(
+            previous_turn_terminal_from_records(
+                &recs_prev_parent_mismatch,
+                true,
+                "busy:300",
+                &idle_turn
+            ),
+            None
+        );
+    }
+}
+
 fn session_busy() -> NativeError {
     NativeError::new(
         action_codes::CONFLICT,
@@ -10666,60 +13158,80 @@ fn resolve_dispatch_failure(
     action_id: &str,
     error: NativeError,
 ) -> Result<ActionView, NativeError> {
-    let result = store.store.with(|conn| {
-        let tx = conn.unchecked_transaction().map_err(store_error)?;
-        let row = dao::get_action_conn(&tx, action_id)
-            .map_err(store_error)?
-            .filter(|row| row.device_id == device_id)
-            .ok_or_else(|| NativeError::new(action_codes::NOT_FOUND, "native action not found"))?;
-        let view = match row.state {
-            ActionState::Queued => {
-                crate::database::dao::opencode_outbox::set_queued_reason_in_transaction(
-                    &tx,
-                    action_id,
-                    Some(&error.code),
-                    now_ms(),
-                )
-                .map_err(store_error)?;
-                Some(view_of(
-                    &dao::get_action_conn(&tx, action_id)
-                        .map_err(store_error)?
-                        .ok_or_else(action_invalid)?,
-                ))
-            }
-            ActionState::NotSent if row.reason_code.is_none() => {
-                // 2026-12-06 修复：claim 事务未提交、零 HTTP 发包的失败绝不能留下
-                // `not_sent(reason=NULL)` 永久锁死审批按钮。即使 error.code 是
-                // STORE_FAILED 也要尝试写确定收敛的墓碑：上面的 `row` 已确认本行仍是
-                // not_sent 且无理由，finish(NotSent, reason) 按既有 DAO 语义删除
-                // opencode_native_claims 占用。墓碑写入本身失败（锁仍忙/存储真故障）
-                // 时返回**原错误**（不是新的 store_error）——行尚未落任何新状态、
-                // dispatch_epoch 未推进，下一次同 ID 重试由 existing_command_outcome
-                // 的「零发包 + 未认领」条件放行，绝不留下不可恢复的锁死。
-                match dao::apply_finish_conn(
-                    &tx,
-                    action_id,
-                    ActionState::NotSent,
-                    None,
-                    Some(abandon_reason(&error.code)),
-                    now_ms(),
-                ) {
-                    Ok(FinishDao::Applied) => None,
-                    Ok(_) => return Err(action_invalid()),
-                    Err(write_error) => {
-                        log::error!("opencode native tombstone write failed: {write_error}");
-                        return Err(error.clone());
+    enum Step {
+        View(ActionView),
+        NotFound,
+        Tombstoned,
+        Invalid,
+    }
+    let mut attempt = 0u8;
+    loop {
+        let step: Result<Step, rusqlite::Error> = store.store.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let row = match dao::get_action_conn(&tx, action_id)? {
+                Some(row) if row.device_id == device_id => row,
+                _ => return Ok(Step::NotFound),
+            };
+            let outcome = match row.state {
+                ActionState::Queued => {
+                    crate::database::dao::opencode_outbox::set_queued_reason_in_transaction(
+                        &tx,
+                        action_id,
+                        Some(&error.code),
+                        now_ms(),
+                    )?;
+                    match dao::get_action_conn(&tx, action_id)? {
+                        Some(updated) => Step::View(view_of(&updated)),
+                        None => Step::Invalid,
                     }
                 }
+                ActionState::NotSent if row.reason_code.is_none() => {
+                    // 2026-12-06 修复：claim 事务未提交、零 HTTP 发包的失败绝不能留下
+                    // `not_sent(reason=NULL)` 永久锁死审批按钮。墓碑写入遇 SQLITE_BUSY
+                    // 做有界短重试（最多 3 次 × 30ms）；仍失败时返回原错误。
+                    match dao::apply_finish_conn(
+                        &tx,
+                        action_id,
+                        ActionState::NotSent,
+                        None,
+                        Some(abandon_reason(&error.code)),
+                        now_ms(),
+                    )? {
+                        FinishDao::Applied => Step::Tombstoned,
+                        FinishDao::Illegal | FinishDao::NotFound => Step::Invalid,
+                    }
+                }
+                _ => Step::View(view_of(&row)),
+            };
+            if matches!(outcome, Step::Invalid) {
+                return Ok(outcome);
             }
-            _ => Some(view_of(&row)),
-        };
-        tx.commit().map_err(store_error)?;
-        Ok(view)
-    })?;
-    match result {
-        Some(view) => Ok(view),
-        None => Err(error),
+            tx.commit()?;
+            Ok(outcome)
+        });
+        match step {
+            Ok(Step::View(view)) => return Ok(view),
+            Ok(Step::NotFound) => {
+                return Err(NativeError::new(
+                    action_codes::NOT_FOUND,
+                    "native action not found",
+                ))
+            }
+            Ok(Step::Tombstoned) => return Err(error),
+            Ok(Step::Invalid) => return Err(action_invalid()),
+            Err(busy_err) if store_busy(&busy_err) && attempt < 3 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(write_err) => {
+                log::error!("opencode native tombstone write failed: {write_err}");
+                return Err(if store_busy(&write_err) {
+                    error
+                } else {
+                    store_error(write_err)
+                });
+            }
+        }
     }
 }
 
@@ -10960,7 +13472,6 @@ fn windows_frozen_queue_send_supported(
 /// `Send`。审批（once/always/reject）等有独立操作 ID 的形态照常映射；
 /// `always` 的放行不只看本映射：`PermissionAlways` 还须契约能力与 Windows 逐操作
 /// 准入同时成立（未登记即 fail-closed），写后再经 `/api/permission/saved` 回读。
-#[cfg(windows)]
 fn windows_action_capability(
     operation: &NativeOperation,
 ) -> Result<NativeOperationId, NativeError> {
@@ -11009,7 +13520,14 @@ fn windows_local_queue_form(operation: &NativeOperation) -> Option<WindowsLocalQ
         NativeOperation::Send(send) if send.delivery == DeliveryKind::Steer => {
             Some(WindowsLocalQueueForm::Steer)
         }
-        NativeOperation::PrioritizeOutbox(_) => Some(WindowsLocalQueueForm::Prioritize),
+        NativeOperation::PrioritizeOutbox(p)
+            if !matches!(
+                p.expected_state,
+                Some(super::types::OutboxPrioritizeState::Idle)
+            ) =>
+        {
+            Some(WindowsLocalQueueForm::Prioritize)
+        }
         NativeOperation::RebindOutbox(_) => Some(WindowsLocalQueueForm::Rebind),
         _ => None,
     }
@@ -11091,9 +13609,18 @@ fn request_key_of(op: &NativeOperation) -> Option<String> {
     Some(match op {
         NativeOperation::SetOutboxPaused(_) => return None,
         // 插队的「目标」也是账本上的既有队列行；指纹只含目标 id（无正文字段）。
-        NativeOperation::RetractOutbox(p)
-        | NativeOperation::RebindOutbox(p)
-        | NativeOperation::PrioritizeOutbox(p) => p.target_action_id.clone(),
+        NativeOperation::RetractOutbox(p) | NativeOperation::RebindOutbox(p) => {
+            p.target_action_id.clone()
+        }
+        NativeOperation::PrioritizeOutbox(p) => {
+            // R6（P1-2）：持久化执行意图（idle=空闲普通直发 / busy=忙时插队 steer），
+            // 供丢回执核对区分是否携带 `steered_interrupt`；老格式无后缀行默认按 steer 兼容。
+            let mode = match p.expected_state {
+                Some(super::types::OutboxPrioritizeState::Idle) => "idle",
+                Some(super::types::OutboxPrioritizeState::Busy) | None => "busy",
+            };
+            format!("{}|{mode}", p.target_action_id)
+        }
         NativeOperation::Send(_) => return None,
         NativeOperation::PromoteInbox(p) => p.item_id.clone(),
         NativeOperation::Answer(p) => p.form_id.clone(),
@@ -11113,6 +13640,17 @@ fn decide_request_key(key: &str) -> (&str, Option<&str>) {
             (request_id, Some(decision))
         }
         _ => (key, None),
+    }
+}
+
+/// 队列提升/插队请求键 → `(target_action_id, is_steer)`。
+/// 无后缀老格式行默认 `is_steer = true`（向后兼容原 steer 语义）；
+/// `|idle` 明确表示空闲立即发送，核对收敛时绝不误报 `steered_interrupt`。
+fn prioritize_request_key(key: &str) -> (&str, bool) {
+    match key.rsplit_once('|') {
+        Some((target, "idle")) => (target, false),
+        Some((target, "busy")) => (target, true),
+        _ => (key, true),
     }
 }
 
@@ -11159,8 +13697,15 @@ pub fn payload_sha256(command: &NativeCommand) -> String {
         NativeOperation::RetractOutbox(p) | NativeOperation::RebindOutbox(p) => {
             feed(&mut h, p.target_action_id.as_bytes())
         }
-        // 插队的意图 = 「把这一行提前派发」；正文不在载荷里，也不参与指纹。
-        NativeOperation::PrioritizeOutbox(p) => feed(&mut h, p.target_action_id.as_bytes()),
+        // 插队/空闲立即发送的意图：正文不在载荷里，但预期状态（idle/busy）参与指纹防止碰撞。
+        NativeOperation::PrioritizeOutbox(p) => {
+            feed(&mut h, p.target_action_id.as_bytes());
+            h.update([match p.expected_state {
+                None => 0u8,
+                Some(super::types::OutboxPrioritizeState::Idle) => 1u8,
+                Some(super::types::OutboxPrioritizeState::Busy) => 2u8,
+            }]);
+        }
         // 原生插队 = 「把这一既有 inbox 项改成 steer」；同样只含目标 id。
         NativeOperation::PromoteInbox(p) => feed(&mut h, p.item_id.as_bytes()),
         NativeOperation::Send(p) => {
@@ -11411,7 +13956,12 @@ mod tests {
             &[]
         ));
         assert!(!windows_frozen_queue_send_supported(
-            &NativeOperation::PrioritizeOutbox(target()),
+            &NativeOperation::PrioritizeOutbox(
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
+                    target_action_id: target().target_action_id,
+                    expected_state: None,
+                },
+            ),
             &queue_send,
             &[]
         ));
@@ -11606,8 +14156,9 @@ mod tests {
     #[test]
     fn windows_action_entry_accepts_prioritize_shape_with_prioritize_form() {
         let op = NativeOperation::PrioritizeOutbox(
-            crate::services::opencode_native::types::OutboxRetractPayload {
+            crate::services::opencode_native::types::OutboxPrioritizePayload {
                 target_action_id: "act_1".into(),
+                expected_state: None,
             },
         );
         assert!(windows_action_entry_supported(&op));
@@ -12074,7 +14625,7 @@ mod tests {
                 delete_status: 204,
                 agent: "build".to_string(),
                 busy: None,
-                idle: None,
+                idle: Some(1_793_289_224_800),
                 probe: None,
             }
         }
@@ -12996,7 +15547,12 @@ mod tests {
                 client_message_id: "msg_x".into(),
             }),
             NativeOperation::RebindOutbox(target()),
-            NativeOperation::PrioritizeOutbox(target()),
+            NativeOperation::PrioritizeOutbox(
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
+                    target_action_id: target().target_action_id,
+                    expected_state: None,
+                },
+            ),
         ];
         // 第一层：形态可达（不再被 Queue Send 的旧入口误拒），能力映射统一为 Send。
         let expected_forms = [
@@ -13100,6 +15656,9 @@ mod tests {
                 directory: directory.canonicalize().expect("测试项目目录"),
             },
             capabilities: Default::default(),
+            contract_attachments: false,
+            contract_steer: false,
+            contract_sha256: String::new(),
             binding_token: "local-form-binding".into(),
             records: Vec::new(),
             complete: true,
@@ -13107,6 +15666,9 @@ mod tests {
             permissions_trusted: false,
             forms_unavailable: None,
             permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
             inbox: Vec::new(),
         }
     }
@@ -13926,6 +16488,7 @@ mod tests {
                 intent,
                 None,
                 epoch,
+                None,
                 &mut timing,
             )
             .await;
@@ -14364,7 +16927,8 @@ mod tests {
         assert_eq!(rig.peer.non_get(), 0);
     }
 
-    /// steer 是直接投递：不进本地 FIFO，body.delivery 必须是 steer，且只写一次。
+    /// T6（A10）：未关联原本地队列行的直接 `Send(Steer)` 必须被拒绝（零账本、零排队、零上游写）。
+    /// 唯一合法插队路径是携带原动作 ID 的 `PrioritizeOutbox`。
     #[cfg(not(windows))]
     #[tokio::test]
     async fn steer_delivery_is_direct_and_confirmed() {
@@ -14376,23 +16940,15 @@ mod tests {
         if let NativeOperation::Send(payload) = &mut command.operation {
             payload.delivery = DeliveryKind::Steer;
         }
-        let view = rig
+        let error = rig
             .hub
             .execute(&actor(), &rig.card, command)
             .await
-            .expect("steer 必须放行");
-        assert_eq!(view.state, ActionState::Confirmed);
-        let posted = rig
-            .peer
-            .log()
-            .into_iter()
-            .find(|request| request.path() == format!("/api/session/{SESSION_ID}/prompt"))
-            .expect("必须有 prompt POST");
-        assert_eq!(
-            posted.body.expect("prompt body")["delivery"],
-            json!("steer")
-        );
-        assert_eq!(rig.peer.prompt_posts(), 1, "steer 只允许一次派发");
+            .expect_err("未关联队列行的直接 Send(Steer) 必须按 T6/A10 拒绝");
+        assert_eq!(error.code, codes::OC_COMMAND_UNSUPPORTED);
+        assert_eq!(ledger_rows(&rig), 0, "预留前拒绝不得落账");
+        assert_eq!(inject_queue_rows(&rig), 0, "预留前拒绝不得入队");
+        assert_eq!(rig.peer.non_get(), 0, "预留前拒绝零非 GET 写");
     }
 
     /// **插队双行结算的原子性**：`finish_prioritized_rows` 先落原行、再落控制动作。
@@ -15648,19 +18204,24 @@ mod tests {
         assert_eq!(view.reason_code.as_deref(), Some("write_refused"));
         assert_eq!(rig.peer.prompt_posts(), 1);
 
-        rig.peer.set(|world| world.prompt = PromptMode::BadRequest);
-        let view = rig
+        // P0-4/D24：409 留下 Unconfirmed 后同会话下一条发送会排队；400 拒绝在独立会话验证。
+        let mut world2 = World::new();
+        world2.prompt = PromptMode::BadRequest;
+        let rig2 = boot(world2).await;
+        claim_route(&rig2);
+        let binding2 = current_binding(&rig2).await;
+        let view = rig2
             .hub
             .execute(
                 &actor(),
-                &rig.card,
-                send_cmd("act_bad_request", &binding, "坏请求"),
+                &rig2.card,
+                send_cmd("act_bad_request", &binding2, "坏请求"),
             )
             .await
             .expect("400 不是错误");
         assert_eq!(view.state, ActionState::Unconfirmed);
         assert_eq!(view.reason_code.as_deref(), Some("write_refused"));
-        assert_eq!(rig.peer.prompt_posts(), 2, "每个动作各一次，绝不重试");
+        assert_eq!(rig2.peer.prompt_posts(), 1, "每个动作各一次，绝不重试");
     }
 
     /// I-1：写之后换代际（同端口服务重启），新代际的空 pending / 空 inbox / 空消息列表
@@ -17969,6 +20530,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -18094,6 +20656,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -18791,6 +21354,7 @@ mod tests {
                 intent,
                 None,
                 0,
+                None,
                 &mut timing,
             )
             .await
@@ -18916,6 +21480,16 @@ mod tests {
         action_id: &str,
         text: &str,
     ) -> super::super::outbox::FrozenSend {
+        seed_queued_outbox_row_with_cap(rig, action_id, text, None, None)
+    }
+
+    fn seed_queued_outbox_row_with_cap(
+        rig: &Rig,
+        action_id: &str,
+        text: &str,
+        capability_revision: Option<&str>,
+        turn_terminal_evidence: Option<&str>,
+    ) -> super::super::outbox::FrozenSend {
         let command = send_cmd(action_id, "binding", text);
         rig.hub
             .action_store()
@@ -18926,6 +21500,13 @@ mod tests {
         };
         let frozen_send = send.clone();
         rig.hub.store().with(|conn| {
+            if let Some(cap) = capability_revision {
+                conn.execute(
+                    "UPDATE opencode_native_actions SET capability_revision = ?2 WHERE action_id = ?1",
+                    rusqlite::params![action_id, cap],
+                )
+                .unwrap();
+            }
             assert!(
                 crate::database::dao::opencode_outbox::enqueue_frozen_conn(
                     conn,
@@ -18938,6 +21519,13 @@ mod tests {
                 .unwrap(),
                 "前置：queued 行必须入队成功"
             );
+            if let Some(ev) = turn_terminal_evidence {
+                conn.execute(
+                    "UPDATE opencode_outbox SET turn_terminal_evidence = ?2 WHERE action_id = ?1",
+                    rusqlite::params![action_id, ev],
+                )
+                .unwrap();
+            }
         });
         super::super::outbox::FrozenSend {
             command,
@@ -18952,8 +21540,9 @@ mod tests {
             session_id: SESSION_ID.to_string(),
             binding_token: binding.to_string(),
             operation: NativeOperation::PrioritizeOutbox(
-                crate::services::opencode_native::types::OutboxRetractPayload {
+                crate::services::opencode_native::types::OutboxPrioritizePayload {
                     target_action_id: target_action_id.to_string(),
+                    expected_state: None,
                 },
             ),
         }
@@ -18965,21 +21554,47 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn prioritize_outbox_dispatches_existing_row_once() {
-        let world = World::new();
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let rig = boot(world).await;
         claim_route(&rig);
         let binding = current_binding(&rig).await;
+        let view = rig.hub.view(&rig.card).await.expect("首轮投影");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
         // 两行排队：插队行是**后**排的那条（越队必须成立）。
-        let head = seed_queued_outbox_row(&rig, "act_prioritize_head", "排在前面");
-        let target = seed_queued_outbox_row(&rig, "act_prioritize_target", "插队这一条");
+        let head = seed_queued_outbox_row_with_cap(
+            &rig,
+            "act_prioritize_head",
+            "排在前面",
+            Some(&cap_rev),
+            Some("no_previous_proven"),
+        );
+        let target = seed_queued_outbox_row_with_cap(
+            &rig,
+            "act_prioritize_target",
+            "插队这一条",
+            Some(&cap_rev),
+            None,
+        );
         assert_eq!(rig.peer.prompt_posts(), 0, "前置：入队不派发");
 
         let receipt = rig
             .hub
-            .execute(
+            .execute_pinned_with_revisions(
                 &actor(),
                 &rig.card,
                 prioritize_cmd("act_prioritize_now", &binding, "act_prioritize_target"),
+                None,
+                Some(&observed),
             )
             .await
             .expect("插队必须放行");
@@ -19057,6 +21672,11 @@ mod tests {
                 revision,
             )
             .unwrap();
+        });
+        // 上游回合结束后回到 idle，剩余队首才能由后台循环派发。
+        rig.peer.set(|w| {
+            w.busy = None;
+            w.idle = Some(1_793_289_224_800);
         });
         rig.hub.flush_outbox(&rig.card).await.unwrap();
         rig.hub.flush_outbox(&rig.card).await.unwrap();
@@ -19565,6 +22185,7 @@ mod tests {
                 intent,
                 None,
                 epoch,
+                None,
                 &mut timing,
             )
             .await;
@@ -21407,6 +24028,11 @@ mod tests {
                 None,
             )
             .unwrap());
+            conn.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'ownership_queued'",
+                [],
+            )
+            .unwrap();
         });
         let result = rig.hub.flush_outbox(&rig.card).await;
         assert_eq!(rig.peer.non_get(), 0, "归属未证不得向服务写入");
@@ -21459,8 +24085,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn changed_window_selection_does_not_retarget_action() {
-        let mut world = World::new();
-        world.forms = vec![form_entry()];
+        let world = World::new();
         // 协调器隔离测试：注入绕过身份门，不证明生产归属或真实桌面切换。
         let rig = boot_r2(world, true, false).await;
         claim_route_verified(&rig);
@@ -21487,6 +24112,8 @@ mod tests {
             .expect("已验证目标在暂停期只入队");
         assert_eq!(queued.state, ActionState::Queued);
         assert_eq!(rig.peer.prompt_posts(), 0);
+        // 入队后再出现待答表单（避免 P0-4 在入队前因 pending_write_guard 拦截）。
+        rig.peer.set(|w| w.forms = vec![form_entry()]);
         // 桌面切到 B：B 的卡片投影并认领（hub 可见的「B 成为当前窗口」类比；
         // R0 已证 hub 观察不到桌面窗口本身，任何以「当前窗口」重定向目标的实现都会在此翻车）。
         let (_, claim_b) = rig
@@ -21500,8 +24127,14 @@ mod tests {
         assert_eq!(row.state, ActionState::Queued);
         let a_view = rig.hub.view(&rig.card).await.expect("A 投影");
         assert_eq!(a_view.pending.len(), 1, "A 的待答仍在 A");
-        // 恢复 A 的队列派发：必须仍写 A，绝不写 B。
+        // 待答已处理完毕后恢复 A 的队列派发（仍受 P0-4 与 T6/A09 约束）：必须仍写 A，绝不写 B。
+        rig.peer.set(|w| w.forms.clear());
         rig.hub.store().with(|c| {
+            c.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'act_r2_stay'",
+                [],
+            )
+            .unwrap();
             let (revision, _) = crate::database::dao::opencode_outbox::target_state_conn(
                 c,
                 SESSION_ID,
@@ -23316,6 +25949,13 @@ mod tests {
         // 冻结队列行（Windows 上 G1 的合成窗口无法通过真实连接核验）。
         let rig = boot(World::new()).await;
         let _binding = seed_queued_outbox_offline(&rig, "act_i1b").await;
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "UPDATE opencode_outbox SET turn_terminal_evidence = 'no_previous_proven' WHERE action_id = 'act_i1b'",
+                [],
+            )
+            .unwrap();
+        });
         let (task, frozen_before) = i1_rejection_lands_between_pick_and_lock(&rig, "act_i1b").await;
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
@@ -24141,23 +26781,37 @@ mod tests {
             "归档行保持终态"
         );
 
-        // 变体 2：已受理插队（steer）项（换代后原进程退出可证）。
+        // 变体 2：已受理插队（steer）项（经合法 T6/A10 PrioritizeOutbox 路径；换代后原进程退出可证）。
         let mode2 = Arc::new(FactMode::new(0));
         let mut world2 = World::new();
         world2.prompt = PromptMode::QueuedThenDropped;
+        world2.busy = Some(1_793_289_224_800);
+        world2.idle = None;
         // G3 收紧迁移：mode 2 的死亡经三形态缝表达为 NoSuchProcess。
         let (fact2, generation2) = switchable_facts(Arc::clone(&mode2));
         let rig2 = boot_with_facts(world2, fact2, generation2).await;
         claim_route(&rig2);
         let binding2 = current_binding(&rig2).await;
-        let mut steer = send_cmd("act_f12i2", &binding2, "插队项");
-        let NativeOperation::Send(send) = &mut steer.operation else {
-            unreachable!();
+        let view_meta2 = rig2.hub.view(&rig2.card).await.expect("首轮投影");
+        let cap_rev2 = view_meta2
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_2".to_string());
+        let observed2 = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev2.clone()),
+            object_revision: view_meta2.object_revision.clone(),
+            outbox_row_revision: None,
         };
-        send.delivery = DeliveryKind::Steer;
+        seed_queued_outbox_row_with_cap(&rig2, "act_f12i2", "插队项", Some(&cap_rev2), None);
         let view2 = rig2
             .hub
-            .execute(&actor(), &rig2.card, steer)
+            .execute_pinned_with_revisions(
+                &actor(),
+                &rig2.card,
+                prioritize_cmd("act_f12i2_steer", &binding2, "act_f12i2"),
+                None,
+                Some(&observed2),
+            )
             .await
             .expect("丢响应是未知结果");
         assert_eq!(view2.state, ActionState::Unconfirmed);
@@ -24172,6 +26826,16 @@ mod tests {
             .await
             .expect("死亡代际放行归档");
         assert_eq!(archived2.state, ActionState::UnknownConfirmed);
+        let control2 = rig2.hub.action(DEVICE_ID, "act_f12i2_steer").await.unwrap();
+        if matches!(
+            control2.state,
+            ActionState::Unconfirmed | ActionState::Acknowledged
+        ) {
+            rig2.hub
+                .confirm_unknown(DEVICE_ID, "act_f12i2_steer")
+                .await
+                .expect("死亡代际放行控制行归档");
+        }
         let new_target2 = NativeTarget {
             runtime: rig2.hub.current_runtime().expect("新代际可发现"),
             session_id: SESSION_ID.into(),
@@ -24186,7 +26850,12 @@ mod tests {
         );
         assert_eq!(rig2.peer.prompt_posts(), 1, "归档→重选零新投递");
         let outbox2 = rig2.hub.outbox_view(&rig2.card).unwrap();
-        assert_eq!(outbox2.items.len(), 0, "插队项不进本地 FIFO（outbox 零行）");
+        assert_eq!(outbox2.items.len(), 1, "T6/A10 合法插队关联原 outbox 行");
+        assert_eq!(
+            rig2.hub.action(DEVICE_ID, "act_f12i2").await.unwrap().state,
+            ActionState::UnknownConfirmed,
+            "归档行保持终态"
+        );
     }
 
     /// F12 RED j：归档证据分流——经当前可达服务对原会话+规范目录 read-back 查到
@@ -25068,8 +27737,11 @@ mod tests {
         const CONTROL_ID: &str = "act_task5_prioritize_control";
         const TARGET_ID: &str = "act_task5_prioritize_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db_path, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -25085,7 +27757,17 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        let target_row = seed_queued_outbox_row(&rig, TARGET_ID, "插队原队列项");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        let target_row =
+            seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "插队原队列项", Some(&cap_rev), None);
         assert_eq!(
             target_row.command.action_id, TARGET_ID,
             "原动作 ID 必须原样入队"
@@ -25096,10 +27778,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -25253,8 +27937,11 @@ mod tests {
         const CONTROL_ID: &str = "act_task5_prioritize_control";
         const TARGET_ID: &str = "act_task5_prioritize_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db_path, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -25270,7 +27957,17 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        let target_row = seed_queued_outbox_row(&rig, TARGET_ID, "插队原队列项");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        let target_row =
+            seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "插队原队列项", Some(&cap_rev), None);
         assert_eq!(
             target_row.command.action_id, TARGET_ID,
             "原动作 ID 必须原样入队"
@@ -25281,10 +27978,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -25469,8 +28168,11 @@ mod tests {
         const CONTROL_ID: &str = "act_t5_boundary_control";
         const TARGET_ID: &str = "act_t5_boundary_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -25485,7 +28187,16 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        seed_queued_outbox_row(&rig, TARGET_ID, "边界用例");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "边界用例", Some(&cap_rev), None);
 
         // 提交前：不得有任何 pair 登记。
         assert!(
@@ -25500,10 +28211,12 @@ mod tests {
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -25546,8 +28259,11 @@ mod tests {
         const CONTROL_ID: &str = "act_t5_guard_send_control";
         const TARGET_ID: &str = "act_t5_guard_send_target";
 
+        let mut world = World::new();
+        world.busy = Some(1_793_289_224_800);
+        world.idle = None;
         let (rig, _db, _dispatch, _timing, _claim_hold, post_commit) = ib_boot(
-            World::new(),
+            world,
             std::time::Duration::from_secs(5),
             false,
             false,
@@ -25562,16 +28278,27 @@ mod tests {
             .expect("建立路由");
         assert!(claim.owned);
         let binding = view.binding_token;
-        seed_queued_outbox_row(&rig, TARGET_ID, "send 族插队");
+        let cap_rev = view
+            .capability_revision
+            .clone()
+            .unwrap_or_else(|| "cap_test_rev_1".to_string());
+        let observed = super::super::types::ObservedRevisions {
+            capability_revision: Some(cap_rev.clone()),
+            object_revision: view.object_revision.clone(),
+            outbox_row_revision: None,
+        };
+        seed_queued_outbox_row_with_cap(&rig, TARGET_ID, "send 族插队", Some(&cap_rev), None);
         assert_eq!(rig.peer.prompt_posts(), 0, "前置：入队零派发");
 
         let hub = Arc::clone(&rig.hub);
         let card = rig.card.clone();
         let task = tokio::spawn(async move {
-            hub.execute(
+            hub.execute_pinned_with_revisions(
                 &actor(),
                 &card,
                 prioritize_cmd(CONTROL_ID, &binding, TARGET_ID),
+                None,
+                Some(&observed),
             )
             .await
         });
@@ -26102,5 +28829,812 @@ mod tests {
         );
         he_dump_timing(&rig, "act_he_m5", "m5_storm").await;
         assert_eq!(he_interrupt_posts(&rig), 1, "风暴中恰一次原生写");
+    }
+
+    fn open_revocation_store(db: &std::path::Path, epoch: &str) -> NativeActionStore {
+        let conn = crate::database::connection::open_and_init_once(
+            db,
+            true,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|e| format!("open_and_init_once failed: {e}"))
+        .expect("open_and_init_once");
+        NativeActionStore::open_without_recovery(
+            DeviceStore::Owned(Arc::new(std::sync::Mutex::new(conn))),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn revocation_per_op_disables_only_matching_operation_and_survives_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+
+        let recorded = store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-a",
+                "svc-a",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("record op revocation");
+        assert!(recorded);
+
+        // 重启：重新打开新连接 + 新 store，撤销必须仍生效。
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+        let hit = store2
+            .lookup_revocation("windows", "managed", "tui-a", "svc-a", "contract-1", "send")
+            .expect("lookup")
+            .expect("send must stay revoked after restart");
+        assert_eq!(hit.scope, dao::RevocationScope::Operation);
+        assert_eq!(hit.reason_code, "OC_CONTRACT_ID_UNSUPPORTED");
+
+        // 同构建组合下的其它操作与其它契约摘要不受影响。
+        assert!(store2
+            .lookup_revocation(
+                "windows",
+                "managed",
+                "tui-a",
+                "svc-a",
+                "contract-1",
+                "stop_session"
+            )
+            .expect("lookup other op")
+            .is_none());
+        assert!(store2
+            .lookup_revocation("windows", "managed", "tui-a", "svc-a", "contract-2", "send")
+            .expect("lookup other contract")
+            .is_none());
+        assert!(store2
+            .identity_revoked("windows", "managed", "tui-a", "svc-a")
+            .expect("identity lookup")
+            .is_none());
+    }
+
+    #[test]
+    fn revocation_identity_overrides_all_operations_and_preserves_other_combos_and_readback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-id.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+
+        // 预先写入一条既有动作记录，验证身份撤销后只读核对仍可读取。
+        let target = NativeTarget {
+            runtime: RuntimeKey {
+                service_id: "svc-id-1".to_string(),
+                pid: 4242,
+                started_at_ms: 1_000,
+            },
+            session_id: "ses-ro".to_string(),
+            directory: std::path::PathBuf::from("C:\\work"),
+        };
+        let cmd = NativeCommand {
+            action_id: "act_ro_existing".to_string(),
+            session_id: "ses-ro".to_string(),
+            binding_token: "bind".to_string(),
+            operation: NativeOperation::StopSession(StopSessionPayload {}),
+        };
+        assert!(matches!(
+            store1.reserve("dev-1", &target, &cmd).expect("reserve"),
+            ReserveOutcome::New
+        ));
+
+        // 先记操作级，再记更高优先级的身份级反例。
+        store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("record op");
+        store1
+            .record_revocation(
+                dao::RevocationScope::Identity,
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-ignored",
+                "send",
+                "OC_GATE_SEMANTICS_UNPROVEN",
+            )
+            .expect("record identity");
+
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+
+        // 身份撤销优先级高于操作级，且覆盖所有契约与所有操作。
+        let hit_send = store2
+            .lookup_revocation("windows", "managed", "tui-x", "svc-x", "contract-1", "send")
+            .expect("lookup send")
+            .expect("must hit identity revocation");
+        assert_eq!(hit_send.scope, dao::RevocationScope::Identity);
+        assert_eq!(hit_send.reason_code, "OC_GATE_SEMANTICS_UNPROVEN");
+
+        let hit_other = store2
+            .lookup_revocation(
+                "windows",
+                "managed",
+                "tui-x",
+                "svc-x",
+                "contract-99",
+                "answer_group",
+            )
+            .expect("lookup other")
+            .expect("must hit identity revocation for all ops/contracts");
+        assert_eq!(hit_other.scope, dao::RevocationScope::Identity);
+
+        // 独立构建组合不受影响。
+        assert!(store2
+            .lookup_revocation("windows", "managed", "tui-y", "svc-y", "contract-1", "send")
+            .expect("lookup independent combo")
+            .is_none());
+
+        // 既有动作仍可只读核对。
+        let existing = store2
+            .read("dev-1", "act_ro_existing")
+            .expect("read existing action after identity revocation");
+        assert_eq!(existing.action_id, "act_ro_existing");
+    }
+
+    #[test]
+    fn revocation_single_timeout_does_not_record_revocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-timeout.db");
+        let store = open_revocation_store(&db, "epoch-1");
+        for transient in [
+            "",
+            codes::OC_TRANSPORT_TIMEOUT,
+            codes::OC_READ_BUSY,
+            codes::OC_TRANSPORT_FAILED,
+        ] {
+            let recorded = store
+                .record_revocation(
+                    dao::RevocationScope::Operation,
+                    "windows",
+                    "managed",
+                    "tui-t",
+                    "svc-t",
+                    "contract-1",
+                    "send",
+                    transient,
+                )
+                .expect("transient/empty reason must not error");
+            assert!(
+                !recorded,
+                "reason_code={transient:?} must never persist revocation"
+            );
+        }
+        // 必填字段为空时同样拒绝写入。
+        assert!(!store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "contract-1",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("empty platform"));
+        assert!(!store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "",
+                "send",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("empty contract for op revocation"));
+        assert!(!store
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-t",
+                "svc-t",
+                "contract-1",
+                "",
+                "OC_CONTRACT_ID_UNSUPPORTED",
+            )
+            .expect("empty operation for op revocation"));
+        assert!(store
+            .lookup_revocation("windows", "managed", "tui-t", "svc-t", "contract-1", "send")
+            .expect("lookup")
+            .is_none());
+    }
+
+    #[test]
+    fn rework_proven_reply_counterexample_classifies_only_explicit_contradictions() {
+        let send_plan = Plan::Send {
+            text: "hello".to_string(),
+            files: Vec::new(),
+            delivery: DeliveryKind::Queue,
+            client_message_id: "msg_expected_1".to_string(),
+            prioritize_target: None,
+            planned_busy: None,
+        };
+        let promote_plan = Plan::Promote {
+            item_id: "item_expected_1".to_string(),
+        };
+
+        // 正例：2xx send 显式回显了不同的 messageID -> 操作级反例撤销。
+        let mismatch_send = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &mismatch_send),
+            Some((
+                dao::RevocationScope::Operation,
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            ))
+        );
+
+        // 正例：2xx send 显式回显了无歧义消息对象且 id 不符 -> 操作级反例撤销。
+        let mismatch_send_msg = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({
+                "info": { "id": "msg_other_9", "role": "user", "parts": [] }
+            })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &mismatch_send_msg),
+            Some((
+                dao::RevocationScope::Operation,
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            ))
+        );
+
+        // 正例：2xx data.sessionID 错认（优先级高于操作级 id 不符）-> 身份级反例撤销。
+        let wrong_session = NativeWriteReply {
+            status: 200,
+            body: Some(serde_json::json!({
+                "data": { "sessionID": "ses-other", "messageID": "msg_other_9" }
+            })),
+        };
+        assert_eq!(
+            proven_reply_counterexample(&send_plan, "ses-1", &wrong_session),
+            Some((
+                dao::RevocationScope::Identity,
+                "",
+                codes::OC_SESSION_MISMATCH,
+            ))
+        );
+
+        // 正例：2xx promote 显式回显了不同的 inboxID 或无歧义 inbox item -> 操作级反例撤销。
+        for mismatch_promote in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "inboxID": "item_other_2" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "item_other_2", "delivery": "steer" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&promote_plan, "ses-1", &mismatch_promote),
+                Some((
+                    dao::RevocationScope::Operation,
+                    "promote_inbox",
+                    codes::OC_CONTRACT_ID_UNSUPPORTED,
+                ))
+            );
+        }
+
+        // 反例：promote 遇到 messageID 或裸 id 包装对象不得误触发撤销。
+        for non_revoking_promote in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "messageID": "item_other_2" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "req_envelope_1" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&promote_plan, "ses-1", &non_revoking_promote),
+                None,
+                "must not revoke promote for {non_revoking_promote:?}"
+            );
+        }
+
+        // 反例：匹配回显、任意包装/信封/会话对象的裸 id、缺失 ACK（无 body / 空字段）、预期拒绝（400/403/409/500/503）绝不撤销。
+        for non_revoking in [
+            NativeWriteReply {
+                status: 200,
+                body: Some(
+                    serde_json::json!({ "sessionID": "ses-1", "messageID": "msg_expected_1" }),
+                ),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "id": "req_envelope_9" })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "info": { "id": "wrapper_9" } })),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: None,
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({})),
+            },
+            NativeWriteReply {
+                status: 200,
+                body: Some(serde_json::json!({ "sessionID": "", "messageID": "" })),
+            },
+            NativeWriteReply {
+                status: 400,
+                body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
+            },
+            NativeWriteReply {
+                status: 403,
+                body: Some(serde_json::json!({ "sessionID": "ses-other" })),
+            },
+            NativeWriteReply {
+                status: 409,
+                body: Some(serde_json::json!({ "messageID": "msg_other_9" })),
+            },
+            NativeWriteReply {
+                status: 503,
+                body: Some(serde_json::json!({ "sessionID": "ses-other" })),
+            },
+        ] {
+            assert_eq!(
+                proven_reply_counterexample(&send_plan, "ses-1", &non_revoking),
+                None,
+                "must not revoke for {non_revoking:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rework_try_lookup_revocations_batch_respects_busy_and_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("revocations-batch.db");
+        let store1 = open_revocation_store(&db, "epoch-1");
+        assert!(store1
+            .record_revocation(
+                dao::RevocationScope::Operation,
+                "windows",
+                "managed",
+                "tui-b1",
+                "svc-b1",
+                "contract-b1",
+                "send",
+                codes::OC_CONTRACT_ID_UNSUPPORTED,
+            )
+            .expect("record op revocation"));
+
+        let snap = store1
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("batch lookup ok")
+            .expect("batch lookup must succeed when unlocked");
+        assert_eq!(
+            snap.hit_for("send").map(|h| h.reason_code.as_str()),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+        assert!(snap.hit_for("stop_session").is_none());
+
+        // 真实占住设备库锁：try_lookup_revocations_batch 必须立即返回 Ok(None)（Busy，不是未撤销）。
+        let shared = store1.store.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            shared.with(|_| {
+                locked_tx.send(()).expect("signal locked");
+                release_rx.recv().expect("wait release");
+            });
+        });
+        locked_rx.recv().expect("wait locked");
+        let busy = store1
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("busy must not be sqlite error");
+        assert!(busy.is_none(), "locked store must return Ok(None) (Busy)");
+        release_tx.send(()).expect("release lock");
+        holder.join().expect("holder thread join");
+
+        // 重启后同组合仍被撤销，其它组合不受影响。
+        drop(store1);
+        let store2 = open_revocation_store(&db, "epoch-2");
+        let after_restart = store2
+            .try_lookup_revocations_batch("windows", "managed", "tui-b1", "svc-b1", "contract-b1")
+            .expect("after restart lookup")
+            .expect("after restart unlocked");
+        assert_eq!(
+            after_restart
+                .hit_for("send")
+                .map(|h| h.reason_code.as_str()),
+            Some(codes::OC_CONTRACT_ID_UNSUPPORTED)
+        );
+        let other = store2
+            .try_lookup_revocations_batch("windows", "managed", "tui-b2", "svc-b2", "contract-b1")
+            .expect("other combo lookup")
+            .expect("other combo unlocked");
+        assert!(other.hit_for("send").is_none());
+    }
+
+    #[tokio::test]
+    async fn abandon_unconfirmed_marks_user_abandoned_and_keeps_cross_device_barrier() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        let seed_unconfirmed = |action_id: &str, device: &str, reason: Option<&str>| {
+            rig.hub.store().with(|conn| {
+                conn.execute(
+                    "INSERT INTO opencode_native_actions \
+                     (action_id, device_id, session_id, service_id, runtime_pid, \
+                      runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                      reason_code, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'retract', 'sha', 'unconfirmed', ?8, 1, 1)",
+                    rusqlite::params![
+                        action_id,
+                        device,
+                        SESSION_ID,
+                        SERVICE_ID,
+                        i64::from(PID),
+                        STARTED_AT_MS,
+                        dir,
+                        reason,
+                    ],
+                )
+                .expect("seed unconfirmed action");
+            });
+        };
+
+        // 1. 同设备 unconfirmed 调用 abandon_unconfirmed：state 保持 unconfirmed，reason_code = user_abandoned
+        seed_unconfirmed("act_self_unc", DEVICE_ID, None);
+        let abandoned = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_self_unc")
+            .await
+            .expect("abandon_unconfirmed must succeed for owner");
+        assert_eq!(abandoned.state, ActionState::Unconfirmed);
+        assert_eq!(
+            abandoned.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+
+        // 2. 异设备调用 abandon_unconfirmed 返回 OC_ACTION_NOT_FOUND（不泄露存在性）
+        let other_err = rig
+            .hub
+            .abandon_unconfirmed("dev-other", "act_self_unc")
+            .await
+            .expect_err("other device must be rejected");
+        assert_eq!(other_err.code, action_codes::NOT_FOUND);
+
+        // 3. 验证屏障 SQL 语义：
+        //    - 本设备已标记 user_abandoned 的 unconfirmed 不再阻塞本设备
+        //    - 本设备未放弃的 unconfirmed 仍阻塞本设备
+        //    - 异设备即使带 user_abandoned 的 unconfirmed 仍硬阻塞
+        let barrier_for = |actor_device: &str, cur_action: &str| -> bool {
+            rig.hub.store().with(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM opencode_native_actions a_other
+                        WHERE a_other.action_id <> ?1
+                          AND a_other.session_id = ?2
+                          AND a_other.directory = ?3
+                          AND (
+                            a_other.state IN ('dispatching', 'acknowledged')
+                            OR (
+                              a_other.state = 'unconfirmed'
+                              AND (a_other.device_id <> ?4 OR a_other.reason_code IS NOT ?5)
+                            )
+                          )
+                    )",
+                    rusqlite::params![
+                        cur_action,
+                        SESSION_ID,
+                        dir,
+                        actor_device,
+                        reason_words::USER_ABANDONED,
+                    ],
+                    |r| r.get(0),
+                )
+                .expect("query barrier")
+            })
+        };
+        assert!(
+            !barrier_for(DEVICE_ID, "act_next"),
+            "self abandoned unconfirmed must not block same device"
+        );
+        assert!(
+            barrier_for("dev-other", "act_next"),
+            "other device's abandoned unconfirmed must still hard-block"
+        );
+
+        // 本设备存在未放弃的 unconfirmed → 仍硬阻塞
+        seed_unconfirmed("act_self_active_unc", DEVICE_ID, None);
+        assert!(
+            barrier_for(DEVICE_ID, "act_next"),
+            "self non-abandoned unconfirmed must still block same device"
+        );
+
+        // 4. confirm_unknown 对活代际仍返回 OC_ACTION_STATE（契约未破坏）
+        let err = rig
+            .hub
+            .confirm_unknown(DEVICE_ID, "act_self_unc")
+            .await
+            .expect_err("confirm_unknown on live generation must still fail");
+        assert_eq!(err.code, action_codes::STATE);
+    }
+
+    #[tokio::test]
+    async fn verify_converges_idle_orphan_not_sent_and_releases_claim() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  reason_code, created_at, updated_at) \
+                 VALUES ('act_orphan_set_agent', ?1, ?2, ?3, ?4, ?5, ?6, 'set_agent', 'sha', 'not_sent', NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                ],
+            )
+            .expect("seed orphan not_sent action");
+            conn.execute(
+                "INSERT INTO opencode_native_claims \
+                 (occupancy_key, action_id, session_id, created_at, updated_at) \
+                 VALUES ('occ_orphan_set_agent', 'act_orphan_set_agent', ?1, 1, 1)",
+                rusqlite::params![SESSION_ID],
+            )
+            .expect("seed claim");
+        });
+
+        let verified = rig
+            .hub
+            .verify(DEVICE_ID, "act_orphan_set_agent")
+            .await
+            .expect("verify orphan not_sent must succeed");
+        assert_eq!(verified.state, ActionState::NotSent);
+        assert_eq!(
+            verified.reason_code.as_deref(),
+            Some(abandon_reasons::PRECHECK)
+        );
+        let remaining_claims: i64 = rig.hub.store().with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM opencode_native_claims WHERE action_id = 'act_orphan_set_agent'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count claims")
+        });
+        assert_eq!(remaining_claims, 0, "claim must be released on convergence");
+    }
+
+    #[tokio::test]
+    async fn verify_does_not_steal_in_flight_orphan_not_sent() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  reason_code, created_at, updated_at) \
+                 VALUES ('act_inflight_orphan', ?1, ?2, ?3, ?4, ?5, ?6, 'set_agent', 'sha', 'not_sent', NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                ],
+            )
+            .expect("seed orphan not_sent action");
+        });
+        let _guard = rig.hub.begin_in_flight("act_inflight_orphan");
+
+        let verified = rig
+            .hub
+            .verify(DEVICE_ID, "act_inflight_orphan")
+            .await
+            .expect("verify in-flight orphan must return current view");
+        assert_eq!(verified.state, ActionState::NotSent);
+        assert_eq!(verified.reason_code, None);
+    }
+
+    #[tokio::test]
+    async fn abandon_unconfirmed_converges_orphan_not_sent_and_marks_set_agent_stop() {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+        rig.hub.store().with(|conn| {
+            for (id, op, state) in [
+                ("act_abandon_orphan", "set_agent", "not_sent"),
+                ("act_abandon_set_agent_unc", "set_agent", "unconfirmed"),
+                ("act_abandon_stop_unc", "stop", "unconfirmed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO opencode_native_actions \
+                     (action_id, device_id, session_id, service_id, runtime_pid, \
+                      runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                      reason_code, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sha', ?9, NULL, 1, 1)",
+                    rusqlite::params![
+                        id,
+                        DEVICE_ID,
+                        SESSION_ID,
+                        SERVICE_ID,
+                        i64::from(PID),
+                        STARTED_AT_MS,
+                        dir,
+                        op,
+                        state,
+                    ],
+                )
+                .expect("seed action");
+            }
+            conn.execute(
+                "INSERT INTO opencode_native_claims \
+                 (occupancy_key, action_id, session_id, created_at, updated_at) \
+                 VALUES ('occ_abandon_orphan', 'act_abandon_orphan', ?1, 1, 1)",
+                rusqlite::params![SESSION_ID],
+            )
+            .expect("seed orphan claim");
+        });
+
+        let orphan = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_abandon_orphan")
+            .await
+            .expect("abandon orphan not_sent must succeed");
+        assert_eq!(orphan.state, ActionState::NotSent);
+        assert_eq!(
+            orphan.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+        let remaining_claims: i64 = rig.hub.store().with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM opencode_native_claims WHERE action_id = 'act_abandon_orphan'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count claims")
+        });
+        assert_eq!(remaining_claims, 0, "claim must be released on abandon");
+
+        for id in ["act_abandon_set_agent_unc", "act_abandon_stop_unc"] {
+            let res = rig
+                .hub
+                .abandon_unconfirmed(DEVICE_ID, id)
+                .await
+                .expect("abandon unconfirmed must succeed");
+            assert_eq!(res.state, ActionState::Unconfirmed);
+            assert_eq!(
+                res.reason_code.as_deref(),
+                Some(reason_words::USER_ABANDONED)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_send_converges_absent_acknowledged_and_abandon_acknowledged_unblocks_same_device(
+    ) {
+        let rig = boot(World::new()).await;
+        let dir = rig.project.to_string_lossy().to_string();
+
+        #[cfg(windows)]
+        {
+            // 1. verify_send: Acknowledged 且不在 records/inbox，双列表可读 ⇒ Unconfirmed(native_id_absent)
+            let mut snapshot = windows_test_dispatch_snapshot(&rig.project);
+            let outcome = verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged)
+                .expect("absent acknowledged with readable lists must converge");
+            assert_eq!(outcome.state, ActionState::Unconfirmed);
+            assert_eq!(outcome.reason.as_deref(), Some(reason_words::ID_ABSENT));
+
+            // 2. inbox 不可读 ⇒ 保持现状（None）
+            snapshot.inbox_unavailable = Some("timeout".into());
+            assert!(
+                verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged).is_none(),
+                "unreadable inbox must keep acknowledged"
+            );
+
+            // 3. 仍在 inbox ⇒ 保持现状（None）
+            snapshot.inbox_unavailable = None;
+            snapshot.inbox = vec![crate::services::opencode_native::types::InboxView {
+                id: client_message_id_of("act_ack_gone"),
+                text: "queued".into(),
+                delivery: DeliveryKind::Queue,
+                state: "waiting".into(),
+                object_revision: None,
+            }];
+            assert!(
+                verify_send(&snapshot, "act_ack_gone", ActionState::Acknowledged).is_none(),
+                "acknowledged still present in inbox must stay acknowledged"
+            );
+        }
+
+        // 4. abandon_unconfirmed 兼容 Acknowledged：读不到原消息时仅写 reason_code=user_abandoned，
+        //    不改 state，解除本设备屏障但保留跨设备硬阻断。
+        rig.hub.store().with(|conn| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, \
+                  runtime_started_at_ms, directory, operation, payload_sha256, state, \
+                  native_id, reason_code, created_at, updated_at) \
+                 VALUES ('act_ack_abn', ?1, ?2, ?3, ?4, ?5, ?6, 'send', 'sha', 'acknowledged', ?7, NULL, 1, 1)",
+                rusqlite::params![
+                    DEVICE_ID,
+                    SESSION_ID,
+                    SERVICE_ID,
+                    i64::from(PID),
+                    STARTED_AT_MS,
+                    dir,
+                    client_message_id_of("act_ack_abn"),
+                ],
+            )
+            .expect("seed acknowledged action");
+        });
+        let abandoned = rig
+            .hub
+            .abandon_unconfirmed(DEVICE_ID, "act_ack_abn")
+            .await
+            .expect("abandon_unconfirmed must support acknowledged");
+        assert_eq!(abandoned.state, ActionState::Acknowledged);
+        assert_eq!(
+            abandoned.reason_code.as_deref(),
+            Some(reason_words::USER_ABANDONED)
+        );
+        let barrier_for = |actor_device: &str| -> bool {
+            rig.hub.store().with(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM opencode_native_actions a_other
+                        WHERE a_other.action_id <> 'act_next'
+                          AND a_other.session_id = ?1
+                          AND a_other.directory = ?2
+                          AND (
+                            a_other.state = 'dispatching'
+                            OR (
+                              a_other.state IN ('acknowledged', 'unconfirmed')
+                              AND (a_other.device_id <> ?3 OR a_other.reason_code IS NOT ?4)
+                            )
+                          )
+                    )",
+                    rusqlite::params![SESSION_ID, dir, actor_device, reason_words::USER_ABANDONED,],
+                    |r| r.get(0),
+                )
+                .expect("query barrier")
+            })
+        };
+        assert!(
+            !barrier_for(DEVICE_ID),
+            "same-device user_abandoned acknowledged must not block same device"
+        );
+        assert!(
+            barrier_for("dev-other"),
+            "cross-device user_abandoned acknowledged must still hard-block"
+        );
     }
 }

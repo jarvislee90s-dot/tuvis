@@ -92,6 +92,27 @@ beforeEach(() => {
             permission_once: capability(!rejected),
             permission_reject: capability(!rejected),
           },
+          operationDecisions: {
+            send: {
+              compatibility: "supported",
+              allowed: !rejected && mode !== "send-not-admitted" && mode !== "send-no-evidence",
+              reasonCode:
+                rejected || mode === "send-not-admitted" || mode === "send-no-evidence"
+                  ? ownership
+                  : null,
+            },
+            answer_group: {
+              compatibility: "supported",
+              allowed: !rejected && mode !== "unsupported" && mode !== "legacy-partial",
+              reasonCode: rejected
+                ? ownership
+                : mode === "unsupported" || mode === "legacy-partial"
+                  ? "OC_CAPABILITY_MISSING"
+                  : null,
+            },
+            permission_once: { compatibility: "supported", allowed: !rejected, reasonCode: null },
+            permission_reject: { compatibility: "supported", allowed: !rejected, reasonCode: null },
+          },
           messages: [],
           inbox: [],
           runtimeState: "ready",
@@ -178,7 +199,11 @@ describe("OpenCode 归属与能力的展示", () => {
     const row = screen.getByTestId("native-pending-permission");
     expect(screen.getByTestId("native-unresolved-actions")).toHaveTextContent(/待核对|未确认|未知/);
     expect(screen.getByTestId("native-action-verify")).toBeEnabled();
-    expect(within(row).queryByTestId("native-decision")).not.toBeInTheDocument();
+    const decisionButtons = within(row).getAllByTestId("native-decision");
+    expect(decisionButtons.length).toBeGreaterThan(0);
+    for (const button of decisionButtons) {
+      expect(button).toBeDisabled();
+    }
     expect(within(row).queryByTestId("native-pending-permission-readonly")).not.toBeInTheDocument();
   });
 
