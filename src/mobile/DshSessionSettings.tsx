@@ -1,7 +1,7 @@
 import { Dialog } from "radix-ui";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { useAppTranslation } from "@/hooks/use-app-translation";
+import { useTranslation } from "react-i18next";
 import { newActionId } from "./codexIpcApi";
 import type { DshModelSummary } from "./api";
 
@@ -55,7 +55,7 @@ export default function DshSessionSettings({
   running,
   history,
 }: Props) {
-  const { t } = useAppTranslation();
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<Settings | null>(null);
   const [valid, setValid] = useState(false);

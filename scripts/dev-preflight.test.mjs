@@ -287,7 +287,7 @@ describe("普通启动参数矩阵（P0-3）", () => {
     );
   }
 
-  it("普通 dev 顺序构建手机资源和当前 checkout 的监听器，不启动桌面", async () => {
+  it("普通 dev 构建手机资源、监听器，双端另构建专用审批程序，不登记或启动", async () => {
     for (const platform of ["win32", "darwin", "linux"]) {
       forcePlatform(platform);
       await runDefaultEntryForTest();
@@ -311,8 +311,9 @@ describe("普通启动参数矩阵（P0-3）", () => {
               "src-tauri/Cargo.toml",
               "--bin",
               "tuvis-hook-listener",
+              ...(platform === "linux" ? [] : ["--bin", "tuvis-agy-approval"]),
               "--features",
-              "hook-listener",
+              platform === "linux" ? "hook-listener" : "hook-listener,agy-approval-helper",
             ],
           ],
         ]

@@ -452,6 +452,8 @@ export function normalDevLaunchPlan(platform = process.platform) {
         ? "hook-listener,codex-ordinary-native-dev"
         : "hook-listener";
   const argv = ["exec", "tauri", "dev", "--features", features];
+  // 专用程序只随双端开发预构建，不启用审批、不安装钩子，也不改变桌面特性。
+  const approval = platform === "darwin" || platform === "win32";
   // Task 5 Step 6：Windows 普通入口启用**进程局部** runner overlay，让 Tauri
   // 派生的 cargo 经 `cmd.exe /c <垫片> run <flags>` 落到 `.tmp-cargo-lock/run.sh`
   // （同一串行锁）。非 Windows 不注入（无 Windows 垫片，也不需要该锁）。
@@ -476,8 +478,9 @@ export function normalDevLaunchPlan(platform = process.platform) {
           "src-tauri/Cargo.toml",
           "--bin",
           "tuvis-hook-listener",
+          ...(approval ? ["--bin", "tuvis-agy-approval"] : []),
           "--features",
-          "hook-listener",
+          approval ? "hook-listener,agy-approval-helper" : "hook-listener",
         ],
         shell: false,
       },

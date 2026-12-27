@@ -5,12 +5,16 @@ use tauri::Emitter;
 
 #[tauri::command]
 pub fn get_setting(key: String) -> Option<String> {
+    if key == "antigravity.approval.v1" {
+        return None;
+    }
     crate::database::get_setting(&key)
 }
 
 #[tauri::command]
 pub fn set_setting(key: String, value: String) -> Result<(), String> {
-    if key == crate::services::antigravity_control::config::KEY {
+    if key == crate::services::antigravity_control::config::KEY || key == "antigravity.approval.v1"
+    {
         return Err("reserved".into());
     }
     use crate::services::opencode_native::policy::{
@@ -361,7 +365,7 @@ pub(crate) struct AntigravitySignalState {
 }
 
 /// Antigravity 信号通道安装结果（分项如实上报，不强行覆盖非托管第三方配置或损坏文件）。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravitySignalInstallReport {
     pub hook_state: String,
@@ -424,12 +428,25 @@ pub(crate) fn install_antigravity_signal_channels_in(
     )
 }
 
-fn install_antigravity_signal_channels_with_writer(
+pub(crate) fn install_antigravity_signal_channels_with_writer(
     home: &std::path::Path,
     helper_path: &std::path::Path,
     is_windows: bool,
     write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
 ) -> AntigravitySignalInstallReport {
+    install_antigravity_signal_channels_with_snapshot(home, helper_path, is_windows, write).0
+}
+
+/// 安装信号通道并返回状态行安装锁内确定的「实际写入前后值」（仅在本次真实改变时 Some）。
+pub(crate) fn install_antigravity_signal_channels_with_snapshot(
+    home: &std::path::Path,
+    helper_path: &std::path::Path,
+    is_windows: bool,
+    write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
+) -> (
+    AntigravitySignalInstallReport,
+    Option<(Option<serde_json::Value>, serde_json::Value)>,
+) {
     let hooks_cfg = crate::monitor::hooks::antigravity_hooks_config_path(home);
     let (hook_outcome, hook_error) = match crate::monitor::hooks::register_antigravity_hooks_in_file(
         &hooks_cfg,
@@ -442,36 +459,43 @@ fn install_antigravity_signal_channels_with_writer(
     };
 
     let statusline_cfg = crate::monitor::antigravity::statusline::statusline_config_path(home);
+    let mut changed = None;
     let (statusline_outcome, statusline_error) =
-        match crate::monitor::antigravity::statusline::install_statusline_with_writer(
+        match crate::monitor::antigravity::statusline::install_statusline_with_writer_snapshot(
             &statusline_cfg,
             helper_path,
             is_windows,
             write,
         ) {
-            Ok(crate::monitor::antigravity::statusline::StatusLineInstallOutcome::Installed) => {
-                ("installed".to_string(), None)
+            Ok(snapshot) => {
+                changed = snapshot.changed;
+                match snapshot.outcome {
+                    crate::monitor::antigravity::statusline::StatusLineInstallOutcome::Installed => {
+                        ("installed".to_string(), None)
+                    }
+                    crate::monitor::antigravity::statusline::StatusLineInstallOutcome::AlreadyManaged { .. } => {
+                        ("alreadyManaged".to_string(), None)
+                    }
+                    crate::monitor::antigravity::statusline::StatusLineInstallOutcome::SkippedUserCustom => {
+                        ("skippedUserCustom".to_string(), None)
+                    }
+                }
             }
-            Ok(
-                crate::monitor::antigravity::statusline::StatusLineInstallOutcome::AlreadyManaged {
-                    ..
-                },
-            ) => ("alreadyManaged".to_string(), None),
-            Ok(
-                crate::monitor::antigravity::statusline::StatusLineInstallOutcome::SkippedUserCustom,
-            ) => ("skippedUserCustom".to_string(), None),
             Err(err) => ("failed".to_string(), Some(err)),
         };
 
     let after = inspect_antigravity_signal_health(home, helper_path);
-    AntigravitySignalInstallReport {
-        hook_state: after.hook_state.to_string(),
-        statusline_state: after.statusline_state.to_string(),
-        hook_outcome,
-        statusline_outcome,
-        hook_error,
-        statusline_error,
-    }
+    (
+        AntigravitySignalInstallReport {
+            hook_state: after.hook_state.to_string(),
+            statusline_state: after.statusline_state.to_string(),
+            hook_outcome,
+            statusline_outcome,
+            hook_error,
+            statusline_error,
+        },
+        changed,
+    )
 }
 
 /// 安全卸载 Antigravity Hook 与 CLI `statusLine`（仅移除归属 Tuvis 且内容匹配的条目）。
@@ -487,7 +511,7 @@ pub(crate) fn uninstall_antigravity_signal_channels_in(
     )
 }
 
-fn uninstall_antigravity_signal_channels_with_writer(
+pub(crate) fn uninstall_antigravity_signal_channels_with_writer(
     home: &std::path::Path,
     helper_path: &std::path::Path,
     write: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,

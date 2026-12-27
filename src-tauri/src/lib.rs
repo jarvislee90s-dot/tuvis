@@ -1,3 +1,7 @@
+#[cfg(any(target_os = "macos", windows))]
+pub use services::antigravity_control::transport::dispatch_supervisor;
+#[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+pub use services::antigravity_control::transport::shadow_owner;
 pub mod adapter;
 pub mod candidate_guard;
 pub mod commands;
@@ -8,7 +12,195 @@ pub mod inject;
 pub mod linker;
 pub mod monitor;
 pub mod plugins;
+#[cfg(all(windows, debug_assertions, feature = "agy-r6-windows-flow"))]
+pub mod r6_windows_flow;
 pub mod remote;
+#[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+pub use remote::r6_harness;
+/// 只给隔离集成进程提供正常配置、主实例启动和桌面读侧，不开放远程命令。
+#[cfg(all(
+    feature = "agy-r6-harness",
+    debug_assertions,
+    any(target_os = "macos", windows)
+))]
+pub mod r6_install {
+    use crate::{
+        database::connection::{app_data_home, DB},
+        monitor::{hook_listener, hooks},
+        services::{antigravity_cli_setup as setup, antigravity_control::config},
+    };
+    use std::path::Path;
+
+    pub fn checked_root(home: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        if dirs::home_dir().as_deref() != Some(home) {
+            return false;
+        }
+        // Windows 的 Known Folder 不随 USERPROFILE 变化。仅本测试实例传入隔离的目录事实。
+        #[cfg(windows)]
+        if !dirs::home_dir().is_some_and(|system| system != home) {
+            return false;
+        }
+        home.file_name().is_some_and(|s| s == "home")
+            && home
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|s| s.to_string_lossy().starts_with("agy-r6-install-"))
+            && home == app_data_home()
+            && hook_listener::default_events_dir() == home.join(".tuvis/events")
+            && std::env::current_dir().is_ok_and(|d| d == home)
+            && ["HOME", "TUVIS_HOME", "USERPROFILE", "CFFIXED_USER_HOME"]
+                .iter()
+                .all(|key| std::env::var_os(key).as_deref() == Some(home.as_os_str()))
+            && std::env::var_os("GEMINI_HOME").as_deref() == Some(home.join(".gemini").as_os_str())
+    }
+
+    pub fn configure(home: &Path) {
+        assert!(checked_root(home));
+        assert_eq!(
+            DB.lock().unwrap().path().map(Path::new),
+            Some(home.join(".tuvis/tuvis.db").as_path())
+        );
+        let helper = hooks::antigravity_hook_listener_path(home);
+        let result = setup::configure_in_with_intent(
+            home,
+            &helper,
+            cfg!(windows),
+            |_, _| Err("disabled"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(result.statusline, "managed");
+        assert_ne!(result.statusline_snapshot, "failed");
+    }
+
+    pub fn try_configure(home: &Path) -> bool {
+        assert!(checked_root(home));
+        let helper = hooks::antigravity_hook_listener_path(home);
+        let mut committed = false;
+        let _ = setup::configure_in_with_intent(
+            home,
+            &helper,
+            cfg!(windows),
+            |_, _| Err("disabled"),
+            |v| {
+                setup::write_takeover_enabled(&DB.lock().unwrap(), v)
+                    .map_err(|_| "storage".to_owned())?;
+                committed = v;
+                Ok(())
+            },
+        );
+        committed
+    }
+
+    pub fn try_repair(home: &Path, edit: bool) -> (bool, bool) {
+        assert!(checked_root(home));
+        let helper = hooks::antigravity_hook_listener_path(home);
+        let mut committed = false;
+        let out = crate::commands::antigravity::repair_antigravity_cli_config_core(
+            home,
+            &helper,
+            true,
+            |_, _| Err("disabled"),
+            Path::to_owned,
+            config::write_statusline,
+            |path, before, written| {
+                if edit {
+                    std::fs::write(
+                        home.join(".gemini/antigravity-cli/settings.json"),
+                        br#"{"sharedServer":"attach","statusLine":{"command":"user"}}"#,
+                    )
+                    .unwrap();
+                    return false;
+                }
+                setup::record_statusline_snapshot(path, before, written)
+            },
+            |v| {
+                setup::write_takeover_enabled(&DB.lock().unwrap(), v)
+                    .map_err(|_| "storage".to_owned())?;
+                committed = v;
+                Ok(())
+            },
+        );
+        (out.is_ok_and(|r| r.repaired), committed)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn facts_epoch(home: &Path) -> Option<u64> {
+        assert!(checked_root(home));
+        crate::commands::antigravity::install_epoch_for_test().unwrap()
+    }
+
+    pub fn wrong_root(home: &Path) {
+        assert_eq!(std::env::current_dir().unwrap(), home);
+        assert_eq!(app_data_home(), home.join("split"));
+        assert!(!home.join("split").exists());
+        setup::startup_observer(home);
+        assert!(!home.join("split").exists());
+    }
+
+    pub fn restore(home: &Path, race: bool) -> bool {
+        assert!(checked_root(home));
+        let helper = hooks::antigravity_hook_listener_path(home);
+        crate::commands::antigravity::restore_antigravity_cli_config_core(
+            home,
+            &helper,
+            || Err("disabled"),
+            |_| Err("disabled"),
+            |key| {
+                let conn = crate::database::connection::DB
+                    .lock()
+                    .map_err(|_| "storage")?;
+                crate::database::dao::settings::try_get_setting_conn(&conn, key)
+                    .map_err(|_| "storage")
+            },
+            |key, raw| {
+                DB.lock()
+                    .unwrap()
+                    .execute("DELETE FROM settings WHERE key=?1 AND value=?2", (key, raw))
+                    .unwrap();
+                if race {
+                    let events = hook_listener::default_events_dir();
+                    let mut newer = hook_listener::install_record::load(&events).unwrap();
+                    newer.epoch ^= 2;
+                    newer.install_id = "replacement".into();
+                    hook_listener::install_record::save(&events, &newer).unwrap();
+                }
+            },
+            || Ok(()),
+            || Ok(()),
+            || {},
+        )
+        .is_ok_and(|r| r.statusline_outcome == "removed")
+    }
+
+    pub fn missing_window(home: &Path, root: &str, born: i64) -> String {
+        assert!(checked_root(home));
+        format!(
+            "{:?}",
+            crate::services::antigravity_remote::missing_window_observation(home, root, Some(born))
+        )
+    }
+
+    pub fn startup(home: &Path) {
+        assert!(checked_root(home));
+        assert!(crate::database::dao::antigravity_control::start_global(&DB).unwrap());
+        setup::startup_observer(home);
+    }
+
+    pub fn stage(sid: &str) -> Option<String> {
+        assert_eq!(config::control_epoch(), 0);
+        crate::commands::antigravity::sid_window_stage(sid)
+    }
+
+    pub fn window(home: &Path, born_ms: Option<i64>, completed: bool) -> String {
+        format!(
+            "{:?}",
+            setup::observer_window_state(home, born_ms, completed, true)
+        )
+    }
+}
+
 pub mod services;
 pub mod session;
 pub mod window;
@@ -749,6 +941,9 @@ pub fn run() {
                     Ok(false) => log::warn!("Antigravity 控制恢复失败，已隔离待恢复记录"),
                     Err(_) => log::warn!("Antigravity 控制恢复屏障未确认，本次启动保持关闭"),
                 }
+                if let Some(home) = dirs::home_dir() {
+                    services::antigravity_cli_setup::startup_observer(&home);
+                }
                 dispatch_startup_if_primary(true, &database::connection::DB, |repo_recovery_ok| {
                     std::thread::spawn(move || {
                         run_startup_background_maintenance(repo_recovery_ok);
@@ -1056,8 +1251,20 @@ pub fn run() {
         commands::antigravity::list_agy_cli_windows,
         commands::antigravity::check_agy_cli_connection,
         commands::antigravity::diagnose_agy_cli_connection,
+        commands::antigravity::read_antigravity_cli_setup,
+        commands::antigravity::recheck_antigravity_service,
+        commands::antigravity::configure_antigravity_cli,
+        commands::antigravity::repair_antigravity_cli_config,
+        commands::antigravity::restore_antigravity_cli_config,
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        commands::antigravity::approval::read_antigravity_approval,
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        commands::antigravity::approval::change_antigravity_approval,
+        commands::antigravity::read_antigravity_dev_test,
+        commands::antigravity::set_antigravity_dev_test,
         commands::antigravity::change_agy_cli_target,
         commands::antigravity::change_antigravity_target,
+        commands::antigravity::open_antigravity_official,
         commands::antigravity::refresh_antigravity_quota,
         commands::antigravity::list_antigravity_projects,
         commands::antigravity::select_antigravity_project,
@@ -2376,3 +2583,9 @@ mod nq_task1_startup_split_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests_r4_wp3;
+
+#[cfg(test)]
+mod tests_r5;

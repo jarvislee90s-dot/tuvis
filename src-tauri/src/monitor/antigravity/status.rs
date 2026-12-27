@@ -70,7 +70,7 @@ pub struct EvaluatedStatus {
     pub evidence_ts: Option<i64>,
 }
 
-pub(super) fn abnormal_reason(reason: Option<&str>) -> Option<&'static str> {
+pub(crate) fn abnormal_reason(reason: Option<&str>) -> Option<&'static str> {
     match reason {
         Some("ERROR" | "FAILED" | "error") => Some("stop_error"),
         Some(
@@ -157,10 +157,21 @@ pub(crate) fn evaluate_with_step(
     // 已更新的 IDLE 与旧 working 互相矛盾，不能靠无新帧持续宣称运行。
     let valid_sl = valid_sl.filter(|sl| {
         !summary.is_some_and(|rec| {
-            rec.updated_at.is_some_and(|ts| ts > sl.ts)
-                && (rec.killed == Some(true)
-                    || (summary_state_is_explicitly_idle_or_killed(rec)
-                        && sl.status.as_deref() != Some("reviewing")))
+            // 晚到的同回合 IDLE 可印证已有空闲帧。新输入和终止优先于旧帧，
+            // 仅摘要本身不能把未知变为空闲，也不擦掉工具待确认和子任务。
+            let later = rec.updated_at.is_some_and(|ts| ts > sl.ts);
+            let compatible = rec.conversation_id == sl.conversation_id
+                && rec.last_user_input_ts.is_none_or(|ts| ts <= sl.ts)
+                && sl.generation_ts == Some(input.host_generation_ts);
+            rec.last_user_input_ts.is_some_and(|ts| ts > sl.ts)
+                || (later
+                    && (rec.killed == Some(true)
+                        || (summary_state_is_explicitly_idle_or_killed(rec)
+                            && sl.status.as_deref() != Some("reviewing")
+                            && !matches!(sl.status.as_deref(),Some("idle") if compatible)
+                            && sl.tool_confirmation_pending != Some(true)
+                            && sl.has_running_subagent != Some(true)
+                            && !sl.task_count.is_some_and(|n| n > 0))))
         })
     });
     let sl_state = valid_sl
@@ -176,7 +187,8 @@ pub(crate) fn evaluate_with_step(
     // 已完成的工具回执和后续回合优先于旧步骤。待办只使用原工具真实对象标识。
     let step = step.filter(|step| {
         (input.host_generation_ts..=input.now_ts).contains(&step.ts)
-            && super::discovery::in_board_window(step.ts, input.now_ts)
+            // 原生库步骤已在按根定向查询时限定预算。重复过滤会遗漏长静默活窗上的待办。
+            && (step.native || super::discovery::in_board_window(step.ts, input.now_ts))
             && last_hook.is_none_or(|ev| {
                 if ev.event == "PostToolUse"
                     && (ev.step_idx == Some(step.idx)
@@ -347,7 +359,7 @@ pub(crate) fn evaluate_with_step(
     if let Some(ts) = summary_ts {
         if summary.is_some_and(summary_state_is_running)
             && last_hook.is_none_or(|ev| ev.ts < ts)
-            && valid_sl.is_none_or(|sl| sl.ts < ts)
+            && valid_sl.is_none_or(|sl| sl.ts <= ts)
         {
             return processing("summary_running", ts);
         }

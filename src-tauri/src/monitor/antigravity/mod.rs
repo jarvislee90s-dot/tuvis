@@ -6,6 +6,7 @@
 
 pub(crate) mod current;
 pub mod discovery;
+pub(crate) mod legacy_events;
 pub mod status;
 pub mod statusline;
 pub(crate) mod summary;

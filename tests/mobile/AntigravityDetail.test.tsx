@@ -3,6 +3,7 @@ import { afterEach, afterAll, beforeAll, it, expect, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
 import type { Session } from "@/types/session";
 import { pinZhNavigator } from "./pinZhNavigator";
+import { prefix as markerPrefix, remember, recall } from "@/mobile/antigravity/markers";
 
 let unpin: () => void;
 beforeAll(async () => {
@@ -47,9 +48,29 @@ function response(extra = {}, hostId = "host") {
     messages: [{ seq: 1, role: "assistant", kind: "assistant", content: "Transcript", ts: null }],
   });
 }
-function install() {
+async function openListedFile(path = "/tmp/result.md") {
+  const entry =
+    screen.queryByTestId("file-panel-button") ?? (await screen.findByTestId("file-panel-button"));
+  fireEvent.click(entry);
+  const name = path.split("/").pop()!;
+  const matcher = new RegExp(name.replace(/\./g, "\\."));
+  fireEvent.click(
+    screen.queryByRole("button", { name: matcher }) ??
+      (await screen.findByRole("button", { name: matcher }))
+  );
+}
+function install(officialLookup?: (input: string, init?: RequestInit) => Promise<Response>) {
+  // FilePanel 挂载时会读取 /channel（纯装饰）；由全局包装直接应答，不经过测试 spy，
+  // 因此不占用按顺序排队的响应，也不计入 fetch.mock.calls 的顺序索引。
   const fetch = vi.fn(async (_input: string, _init?: RequestInit) => response());
-  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+    String(input).includes("/channel")
+      ? Promise.resolve(Response.json({ via: "lan", limited: false }))
+      : String(input).includes("/antigravity/official")
+        ? (officialLookup?.(input, init) ??
+          Promise.resolve(Response.json({ hostId: "host", officialUrl: url })))
+        : fetch(input, init)
+  );
   const blank = {
     opener: window as Window | null,
     document: document.implementation.createHTMLDocument(),
@@ -83,7 +104,7 @@ it("only reads guarded content, paginates and rechecks before opening", async ()
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(
     screen.getAllByRole("button").map((b) => b.textContent || b.getAttribute("aria-label"))
-  ).toEqual(["返回", "打开官方实例", "加载更早消息", "复制: Transcript"]);
+  ).toEqual(["返回", "文件面板", "打开官方实例", "加载更早消息", "复制: Transcript"]);
   expect(open).not.toHaveBeenCalled();
   fireEvent.click(screen.getByTestId("load-more"));
   await waitFor(() => expect(fetch.mock.calls[1][0]).toContain("limit=400"));
@@ -141,11 +162,19 @@ it("keeps CLI summary and ignores late App responses", async () => {
   const view = render(detail());
   view.rerender(detail({ form: "cli" }));
   await screen.findByText(/CLI 目前/);
-  expect(screen.getByText(/当前窗口可能不提供此入口/)).toBeInTheDocument();
+  // R3 Task 23：无实际入口的 CLI 官方远控长期占位提示已删除。
+  expect(screen.queryByText(/当前窗口可能不提供此入口/)).toBeNull();
   await act(async () => resolve(response()));
   expect(screen.getByText("Summary")).toBeInTheDocument();
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
+    "返回",
+    "文件面板",
+  ]);
+  const details = screen.getByTestId("agy-trace");
+  expect(details).not.toHaveAttribute("open");
+  fireEvent.click(screen.getByText("诊断详情"));
+  expect(screen.getByRole("button", { name: /^复制脱敏诊断摘要: [a-f0-9]{8}$/ })).toBeVisible();
 });
 it.each([
   [{ reason: "cli_unavailable", capabilities: { read: false }, pending: false }, "unverified"],
@@ -162,8 +191,13 @@ it.each([
       expect(screen.getByTestId("agy-send-unavailable")).toHaveAttribute("data-reason", reason)
     );
     expect(!!screen.queryByText("Transcript")).toBe(meta.reason === "recorded");
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+    if (meta.reason === "recorded") {
+      expect(screen.getByRole("textbox", { name: "消息草稿" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    } else {
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+    }
     expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
   }
 );
@@ -199,7 +233,8 @@ it("reports a verified busy control state without enabling the CLI composer", as
   );
   expect(screen.getByTestId("agy-send-unavailable")).toHaveTextContent("请等待当前回合结束");
   expect(screen.getByText("Transcript")).toBeVisible();
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByRole("textbox", { name: "消息草稿" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   expect(fetch.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
 });
 
@@ -223,12 +258,13 @@ it.each([
   await screen.findByText(/身份已失效/);
   expect(screen.queryByText("Transcript")).toBeNull();
 });
-it("reports unknown instance without links or transcript", async () => {
+it("reports unknown instance without transcript but keeps the host-level official link", async () => {
   install().fetch.mockResolvedValueOnce(response({ reason: "ambiguous_instance" }));
   render(detail());
   await screen.findByText(/无法确认原实例/);
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
+  // R3 Task 22：实例歧义不影响已保存的 App 官方网页入口。
+  expect(screen.getByText("打开官方实例")).toBeVisible();
 });
 it("does not follow a replacement target on click", async () => {
   const { fetch, blank, click } = install();
@@ -276,8 +312,7 @@ it("opens a file listed in the guarded page", async () => {
     .mockResolvedValueOnce(Response.json(body))
     .mockResolvedValueOnce(Response.json({ content: "preview", mime: "text/markdown", size: 7 }));
   render(detail());
-  fireEvent.click(await screen.findByText(/文件面板/));
-  fireEvent.click(screen.getByText("/tmp/result.md"));
+  await openListedFile();
   await waitFor(() => expect(fetch.mock.calls[1][0]).toContain("/file?"));
   const query = new URL(fetch.mock.calls[1][0], location.origin).searchParams;
   expect(Object.fromEntries(query)).toMatchObject({
@@ -292,7 +327,8 @@ it("opens a file listed in the guarded page", async () => {
   await screen.findByText(/身份已失效/);
   expect(screen.queryByText("preview")).toBeNull();
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
+  // 身份失效后，等主机级独立读取成功再展示入口。
+  expect(await screen.findByText("打开官方实例")).toBeVisible();
 });
 it.each(["app", "cli"] as const)(
   "stops %s pagination at 1000 and preserves the expanded step",
@@ -333,8 +369,9 @@ it("lets an 11s read finish before scheduling another and aborts a stalled refre
   await act(() => vi.advanceTimersByTimeAsync(30000));
   expect(fetch.mock.calls[1][1]?.signal?.aborted).toBe(true);
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
   expect(screen.getByText(/无法读取正文/)).toBeInTheDocument();
+  // R3 Task 22：读取失败不清除主机级 App 官方入口。
+  expect(screen.getByText("打开官方实例")).toBeVisible();
 });
 it.each([403, 409])("a late %i during official revalidation cancels navigation", async (status) => {
   const { fetch, blank, click } = install();
@@ -356,7 +393,8 @@ it.each([403, 409])("a late %i during official revalidation cancels navigation",
   expect(blank.close).toHaveBeenCalled();
   expect(click).not.toHaveBeenCalled();
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
+  // 身份失效后仍保留主机级 App 官方入口（Task 22）。
+  expect(screen.getByText("打开官方实例")).toBeVisible();
   expect(fetch.mock.calls[2][1]?.signal?.aborted).toBe(true);
 });
 it("clears the page and cancels an outstanding popup when offline or detached", async () => {
@@ -368,14 +406,15 @@ it("clears the page and cancels an outstanding popup when offline or detached", 
   fireEvent(window, new Event("offline"));
   expect(blank.close).toHaveBeenCalled();
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
+  // R3 Task 22：离线/窗口退出后主机级 App 官方入口仍保留。
+  await waitFor(() => expect(screen.getByText("打开官方实例")).toBeVisible());
   fireEvent(window, new Event("online"));
   await screen.findByText("Transcript");
   view.rerender(
     <SessionDetail session={session} windowDetached expectedHostId="host" onBack={() => {}} />
   );
   expect(screen.queryByText("Transcript")).toBeNull();
-  expect(screen.queryByText("打开官方实例")).toBeNull();
+  expect(screen.getByText("打开官方实例")).toBeVisible();
   expect(screen.getByText(/身份已失效/)).toBeInTheDocument();
 });
 it("starts at the latest message and keeps the anchor while paging and polling", async () => {
@@ -429,8 +468,7 @@ it.each([403, 409])("clears CLI content when preview fails with %i", async (stat
     .mockResolvedValueOnce(Response.json(body))
     .mockResolvedValueOnce(new Response(null, { status }));
   render(detail({ form: "cli" }));
-  fireEvent.click(await screen.findByText(/文件面板/));
-  fireEvent.click(screen.getByText("/tmp/result.md"));
+  await openListedFile();
   await screen.findByText(/身份已失效/);
   expect(screen.queryByText("Transcript")).toBeNull();
 });
@@ -467,8 +505,7 @@ it.each(["page", "preview"])(
       />
     );
     const openFile = async () => {
-      fireEvent.click(await screen.findByText(/文件面板/));
-      fireEvent.click(screen.getByText("/tmp/result.md"));
+      await openListedFile();
     };
     const view = render(cli("host"));
     await screen.findByText("Transcript");
@@ -522,8 +559,7 @@ async function openPreviewFailure(form: "cli" | "app", failure: Response) {
   body.files = [{ path: "/tmp/result.md" }];
   fetch.mockResolvedValueOnce(Response.json(body)).mockResolvedValueOnce(failure);
   render(detail({ form }));
-  fireEvent.click(await screen.findByText(/文件面板/));
-  fireEvent.click(screen.getByText("/tmp/result.md"));
+  await openListedFile();
   return fetch;
 }
 
@@ -549,7 +585,9 @@ it.each(["app", "cli"] as const)(
       await openPreviewFailure(form, Response.json({ error }, { status: 403 }));
       await screen.findByText(/身份已失效/);
       expect(screen.queryByText("Transcript")).toBeNull();
-      expect(screen.queryByText("打开官方实例")).toBeNull();
+      // 仅 App 等待主机级入口独立核验，CLI 仍不允许出现。
+      if (form === "app") expect(await screen.findByText("打开官方实例")).toBeVisible();
+      else expect(screen.queryByText("打开官方实例")).toBeNull();
       cleanup();
     }
   }
@@ -566,8 +604,7 @@ it("rechecks CLI content after preview 409 without restoring preview", async () 
     .mockResolvedValueOnce(Response.json(body));
   render(detail({ form: "cli" }));
   await act(() => vi.advanceTimersByTimeAsync(0));
-  fireEvent.click(screen.getByText(/文件面板/));
-  fireEvent.click(screen.getByText("/tmp/result.md"));
+  await openListedFile();
   await act(() => vi.advanceTimersByTimeAsync(0));
   expect(screen.getByText(/身份已失效/)).toBeVisible();
   await act(() => vi.advanceTimersByTimeAsync(10000));
@@ -583,7 +620,8 @@ it.each([undefined, url + "?p=c%2Fsid", "https://example.org/"])(
     fetch.mockImplementation(async () => response({ form: "cli", cliOfficialUrl }));
     render(detail({ form: "cli" }));
     await screen.findByText("Transcript");
-    expect(screen.getByText(/当前窗口可能不提供此入口/)).toBeVisible();
+    // R3 Task 23：CLI 不展示无实际入口的官方远控占位提示。
+    expect(screen.queryByText(/当前窗口可能不提供此入口/)).toBeNull();
     expect(screen.queryByText(/打开官方实例|打开此对话/)).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
     fireEvent.focus(window);
@@ -616,9 +654,37 @@ it.each([{}, { binding: "forged" }, { hostId: "wrong" }, { allowed: ["send"] }, 
     render(detail({ form: "cli", status: "idle" }));
     await screen.findByText("Transcript");
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "消息草稿" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   }
 );
+
+it("agy_r3 host-level official link opens on a detached App page via /antigravity/official", async () => {
+  const { fetch, blank, click } = install();
+  const officialPaths: string[] = [];
+  vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+    if (String(input).includes("/antigravity/official")) {
+      officialPaths.push(String(input));
+      return Promise.resolve(Response.json({ hostId: "host", officialUrl: url }));
+    }
+    if (String(input).includes("/channel"))
+      return Promise.resolve(Response.json({ via: "lan", limited: false }));
+    return fetch(input, init);
+  });
+  const view = render(detail());
+  await screen.findByText("Transcript");
+  view.rerender(
+    <SessionDetail session={session} windowDetached expectedHostId="host" onBack={() => {}} />
+  );
+  const button = await screen.findByText("打开官方实例");
+  click.mockClear();
+  officialPaths.length = 0;
+  fireEvent.click(button);
+  await waitFor(() => expect(officialPaths.length).toBeGreaterThan(0));
+  await waitFor(() => expect(click).toHaveBeenCalled());
+  expect(blank.close).not.toHaveBeenCalled();
+  expect(blank.document.querySelector("a")?.getAttribute("href")).toBe(url);
+});
 
 it("agy_p4_t15 waits for a fresh binding after delivery before sending the next draft", async () => {
   const { fetch } = install();
@@ -667,19 +733,20 @@ it("agy_p4_t15 waits for a fresh binding after delivery before sending the next 
     .mockResolvedValueOnce(body())
     .mockResolvedValueOnce(Response.json(control));
   render(detail({ form: "cli", status: "idle" }));
-  const box = await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: "first" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   fireEvent.change(box, { target: { value: "second" } });
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(5));
-  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+  expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   await act(async () => release());
   fireEvent.click(await screen.findByRole("button", { name: "发送" }));
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(8));
   expect(bindings).toEqual(["first", "second"]);
 });
 
-it("agy_p4_t22 keeps app draft and sends zero POST when opening official page", async () => {
+it("agy_p4_t22 App stays read-only with a legacy reply grant before and after official navigation", async () => {
   const { fetch, open, blank, click } = install();
   fetch.mockImplementation(async (path: string) => {
     if (path.includes("/session-messages"))
@@ -707,13 +774,13 @@ it("agy_p4_t22 keeps app draft and sends zero POST when opening official page", 
     throw Error("unexpected: " + path);
   });
   render(detail({ status: "idle" }));
-  const box = await screen.findByRole("textbox");
-  fireEvent.change(box, { target: { value: "unsent official handoff draft" } });
+  await screen.findByText("Transcript");
+  expect(screen.queryByRole("textbox")).toBeNull();
   fireEvent.click(screen.getByText("打开官方实例"));
   expect(open).toHaveBeenCalledWith("about:blank", "_blank");
   expect(blank.opener).toBeNull();
   await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
-  expect(screen.getByRole("textbox")).toHaveValue("unsent official handoff draft");
+  expect(screen.queryByRole("textbox")).toBeNull();
   fireEvent.focus(window);
   await waitFor(() =>
     expect(
@@ -721,7 +788,7 @@ it("agy_p4_t22 keeps app draft and sends zero POST when opening official page", 
     ).toBeGreaterThanOrEqual(3)
   );
   expect(fetch.mock.calls.filter(([, init]) => (init?.method ?? "GET") === "POST")).toHaveLength(0);
-  expect(screen.getByRole("textbox")).toHaveValue("unsent official handoff draft");
+  expect(screen.queryByRole("textbox")).toBeNull();
 });
 
 it("agy_p4_t30_copy distinguishes unknown outcomes from accepted and not sent in both languages", async () => {
@@ -748,3 +815,804 @@ it("agy_p4_t30_copy distinguishes unknown outcomes from accepted and not sent in
     unknown: "结果未知，请核对结果，勿重复提交",
   });
 });
+
+it("agy_r2 uses the generic file panel when the App page carries file information", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [
+    {
+      path: "/tmp/result.md",
+      lastSeq: 1,
+      lastTs: null,
+      hits: 1,
+      modified: false,
+      origin: "tool_read",
+    },
+  ];
+  fetch.mockImplementation(async (path: string) => {
+    if (path.includes("/session-messages")) return Response.json(body);
+    if (path.includes("/file?"))
+      return Response.json({ content: "preview", mime: "text/markdown", size: 7 });
+    return Response.json({});
+  });
+  render(detail());
+  await screen.findByText("Transcript");
+  const entry =
+    screen.queryByTestId("file-panel-button") ??
+    screen.queryByRole("button", { name: /文件面板|file panel/i });
+  expect(entry, "generic file panel entry button must exist").not.toBeNull();
+  fireEvent.click(entry!);
+  expect(screen.getByTestId("file-panel")).toBeInTheDocument();
+  expect(screen.getByTestId("file-scope-select")).toBeInTheDocument();
+  expect(screen.getByTestId("file-origin-select")).toBeInTheDocument();
+  expect(screen.getByTestId("file-kind-select")).toBeInTheDocument();
+  const row = screen.getByRole("button", { name: /result\.md/ });
+  expect(row).toBeVisible();
+  fireEvent.click(row);
+  await waitFor(() =>
+    expect(fetch.mock.calls.some(([path]) => String(path).includes("/file?"))).toBe(true)
+  );
+});
+
+it("agy_r2_t06_same_filename_in_two_sessions_shows_own_content_without_cross_display", async () => {
+  // 同项目两个会话使用同名不同内容的文件，分别打开后内容正确，交叉显示次数为零。
+  const bySession: Record<string, { content: string }> = {
+    sid: { content: "content-of-session-A" },
+    "sid-2": { content: "content-of-session-B" },
+  };
+  const bodies: Record<string, unknown> = {};
+  for (const id of Object.keys(bySession)) {
+    bodies[id] = {
+      hostId: "host",
+      antigravity: {
+        sessionId: id,
+        form: id === "sid" ? "app" : "cli",
+        reason: "recorded",
+        pending: false,
+        capabilities: { read: true },
+      },
+      truncated: false,
+      messages: [
+        { seq: 1, role: "assistant", kind: "assistant", content: `Transcript-${id}`, ts: null },
+      ],
+      files: [
+        {
+          path: "/project/shared.md",
+          lastSeq: 1,
+          lastTs: null,
+          hits: 1,
+          modified: false,
+          origin: "tool_write",
+        },
+      ],
+    };
+  }
+  const fetch = vi.fn(async (path: string) => {
+    if (path.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    const sid = new URL(path, "http://x").searchParams.get("session_id");
+    if (path.includes("/session-messages")) return Response.json(bodies[sid ?? "sid"]);
+    if (path.includes("/file?")) {
+      const fileSid = new URL(path, "http://x").searchParams.get("session_id") ?? "sid";
+      return Response.json({
+        content: bySession[fileSid].content,
+        mime: "text/markdown",
+        size: 10,
+      });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal("fetch", fetch);
+  const view = render(detail());
+  await screen.findByText("Transcript-sid");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /shared\.md/ }));
+  await screen.findByText("content-of-session-A");
+  expect(screen.queryByText("content-of-session-B")).toBeNull();
+  // 切到另一个会话（同文件名）：只显示自己的内容，不残留上一会话。
+  view.rerender(detail({ id: "sid-2", form: "cli" }));
+  await screen.findByText("Transcript-sid-2");
+  expect(screen.queryByText("content-of-session-A")).toBeNull();
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /shared\.md/ }));
+  await screen.findByText("content-of-session-B");
+  expect(screen.queryByText("content-of-session-A")).toBeNull();
+  const fileCalls = fetch.mock.calls.filter(([p]) => String(p).includes("/file?"));
+  expect(fileCalls.some(([p]) => String(p).includes("session_id=sid&"))).toBe(true);
+  expect(fileCalls.some(([p]) => String(p).includes("session_id=sid-2&"))).toBe(true);
+  // App 与 CLI 同名会话文件根不混用：CLI 会话 id 不同，请求带自己的 session_id。
+  const cliFetch = fetch.mock.calls.filter(([p]) => String(p).includes("session_id=sid-2"));
+  expect(cliFetch.length).toBeGreaterThan(0);
+});
+
+it("agy_r2 keeps the 200-scope file set and truncation when loading earlier messages", async () => {
+  const { fetch } = install();
+  const first = await response().json();
+  first.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  first.truncated = true;
+  const second = await response().json();
+  second.files = [
+    { path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false },
+    { path: "/tmp/later.md", lastSeq: 2, hits: 1, modified: false },
+  ];
+  second.truncated = true;
+  fetch.mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(second));
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("load-more"));
+  await waitFor(() =>
+    expect(fetch.mock.calls.some(([p]) => String(p).includes("limit=400"))).toBe(true)
+  );
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  expect(await screen.findByRole("button", { name: /initial\.md/ })).toBeVisible();
+  // 正文翻页返回的 400 档文件不得覆盖 200 档首屏文件集。
+  expect(screen.queryByRole("button", { name: /later\.md/ })).toBeNull();
+  expect(screen.getByTestId("file-scope-select")).toHaveValue("200");
+});
+
+it("agy_r2 file scope 403 clears old content and closes panel", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  await screen.findByRole("button", { name: /initial\.md/ });
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
+  await waitFor(() =>
+    expect(
+      fetch.mock.calls.some(
+        ([p]) => String(p).includes("/session-files/guarded") && String(p).includes("limit=500")
+      )
+    ).toBe(true)
+  );
+  await screen.findByText(/身份已失效/);
+  expect(screen.queryByText("Transcript")).toBeNull();
+  expect(screen.queryByTestId("file-panel")).toBeNull();
+  expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+});
+
+it("agy_r2 file scope unreadable response clears all file scopes and closes preview", async () => {
+  const body = await response().json();
+  body.messages[0].content = "[Report](report.md)";
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  let releasePreview!: (r: Response) => void;
+  const scopeReleases: Array<(r: Response) => void> = [];
+  const fetch = vi.fn((input: string) => {
+    const url = String(input);
+    if (url.includes("/channel"))
+      return Promise.resolve(Response.json({ via: "lan", limited: false }));
+    if (url.includes("/session-messages")) return Promise.resolve(Response.json(body));
+    if (url.includes("/file?"))
+      return new Promise<Response>((resolve) => (releasePreview = resolve));
+    if (url.includes("/session-files/guarded") && url.includes("limit=500"))
+      return new Promise<Response>((resolve) => scopeReleases.push(resolve));
+    return Promise.resolve(Response.json({ files: [], truncated: false }));
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(detail());
+  await screen.findByText("Report");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
+  await waitFor(() => expect(scopeReleases.length).toBeGreaterThan(0));
+  // 通过正文链接打开预览（预览挂载、500 档请求仍在途），随后返回不可读。
+  fireEvent.click(screen.getByText("Report"));
+  await waitFor(() => expect(screen.queryByTestId("sheet-content")).not.toBeNull());
+  await waitFor(() =>
+    expect(fetch.mock.calls.some(([p]) => String(p).includes("/file?"))).toBe(true)
+  );
+  // 打开预览后最新 500 请求仍在途；释放该请求的不可读响应。
+  scopeReleases[scopeReleases.length - 1](
+    Response.json({
+      hostId: "host",
+      antigravity: {
+        sessionId: "sid",
+        form: "app",
+        reason: "cli_unavailable",
+        pending: false,
+        capabilities: { read: false },
+      },
+      files: [],
+      truncated: false,
+    })
+  );
+  await waitFor(() => expect(screen.queryByTestId("sheet-content")).toBeNull());
+  releasePreview(Response.json({ content: "late", mime: "text/markdown", size: 4 }));
+  await act(async () => {});
+  expect(screen.queryByText("late")).toBeNull();
+  // 500 档也不显示持续加载；切回 200 不得残留旧文件。
+  expect(screen.queryByText("加载中…")).toBeNull();
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "200" } });
+  expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+  expect(screen.queryByText("加载中…")).toBeNull();
+});
+
+it("agy_r2 non-empty file 403 keeps global markers while clearing current detail", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(Response.json({ error: "candidate_scope_denied" }, { status: 403 }));
+  const marker = markerPrefix + "scope-sentinel";
+  remember(marker, "action-1");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  await screen.findByRole("button", { name: /initial\.md/ });
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
+  await waitFor(() =>
+    expect(
+      fetch.mock.calls.some(
+        ([p]) => String(p).includes("/session-files/guarded") && String(p).includes("limit=500")
+      )
+    ).toBe(true)
+  );
+  await screen.findByText(/身份已失效/);
+  expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+  // 非空 403 不是配对撤权：动作标记必须保留（清空会由空体 403 覆盖）。
+  expect(recall(marker)).toBe("action-1");
+});
+
+it("agy_r2 empty file 403 clears global markers as pairing revocation", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  const marker = markerPrefix + "scope-sentinel-empty";
+  remember(marker, "action-2");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  await screen.findByRole("button", { name: /initial\.md/ });
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
+  await screen.findByText(/身份已失效/);
+  expect(recall(marker)).toBeUndefined();
+});
+
+it("agy_r2 late message poll cannot restore cache after file unreadable", async () => {
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  let messageCalls = 0;
+  let releaseLate!: (r: Response) => void;
+  let releaseScope!: (r: Response) => void;
+  const fetch = vi.fn((input: string) => {
+    const url = String(input);
+    if (url.includes("/channel"))
+      return Promise.resolve(Response.json({ via: "lan", limited: false }));
+    if (url.includes("/session-messages")) {
+      messageCalls += 1;
+      if (messageCalls === 1) return Promise.resolve(Response.json(body));
+      return new Promise<Response>((resolve) => (releaseLate = resolve));
+    }
+    if (url.includes("/session-files/guarded") && url.includes("limit=500"))
+      return new Promise<Response>((resolve) => (releaseScope = resolve));
+    return Promise.resolve(Response.json({ files: [], truncated: false }));
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  await screen.findByRole("button", { name: /initial\.md/ });
+  // 先发正文刷新（在途），再让文件档位返回不可读，最后释放迟到正文。
+  fireEvent.focus(window);
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
+  await waitFor(() => expect(releaseLate).toBeDefined());
+  await waitFor(() => expect(releaseScope).toBeDefined());
+  releaseScope(
+    Response.json({
+      hostId: "host",
+      antigravity: {
+        sessionId: "sid",
+        form: "app",
+        reason: "cli_unavailable",
+        pending: false,
+        capabilities: { read: false },
+      },
+      files: [],
+      truncated: false,
+    })
+  );
+  // 等待不可读被处理：500 档不再显示加载态且旧文件消失。
+  await waitFor(() => {
+    expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+    expect(screen.queryByText("加载中…")).toBeNull();
+  });
+  releaseLate(Response.json(body));
+  await act(async () => {});
+  expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+  // 旧正文若恢复的是 200 档缓存，切回 200 也不得出现。
+  fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "200" } });
+  expect(screen.queryByRole("button", { name: /initial\.md/ })).toBeNull();
+  expect(screen.queryByText("加载中…")).toBeNull();
+});
+
+it("agy_r3 503 after first load preserves verified content instead of clearing", async () => {
+  const { fetch } = install();
+  let calls = 0;
+  fetch.mockImplementation(async (input: string) => {
+    if (String(input).includes("/channel")) return Response.json({ via: "lan", limited: false });
+    calls += 1;
+    if (calls === 1) return response();
+    return new Response(null, { status: 503 });
+  });
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.focus(window);
+  await act(async () => {});
+  // 503 不当作目标丢失：已核实正文与官方入口保留，不出现错误态。
+  expect(screen.getByText("Transcript")).toBeVisible();
+  expect(screen.getByText("打开官方实例")).toBeVisible();
+  expect(screen.queryByText(/无法读取正文/)).toBeNull();
+});
+
+it("agy_r2 non-JSON non-empty preview 403 keeps global markers", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(new Response("<html>proxy forbidden</html>", { status: 403 }));
+  const marker = markerPrefix + "scope-sentinel-preview";
+  remember(marker, "action-3");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /initial\.md/ }));
+  await screen.findByText(/身份已失效/);
+  // 非空但非 JSON 的 403 不是配对撤权：动作标记必须保留。
+  expect(recall(marker)).toBe("action-3");
+});
+
+it("agy_r2 empty preview 403 clears global markers", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  const marker = markerPrefix + "scope-sentinel-preview-empty";
+  remember(marker, "action-4");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /initial\.md/ }));
+  await screen.findByText(/身份已失效/);
+  expect(recall(marker)).toBeUndefined();
+});
+
+it("agy_r2 preview 403 body read failure keeps global markers", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch.mockResolvedValueOnce(Response.json(body)).mockResolvedValueOnce({
+    ok: false,
+    status: 403,
+    headers: new Headers(),
+    text: () => Promise.reject(new Error("stream aborted")),
+  } as unknown as Response);
+  const marker = markerPrefix + "scope-sentinel-read-fail";
+  remember(marker, "action-5");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /initial\.md/ }));
+  await screen.findByText(/身份已失效/);
+  expect(recall(marker)).toBe("action-5");
+});
+
+it("agy_r2 preview JSON null 403 keeps global markers", async () => {
+  const { fetch } = install();
+  const body = await response().json();
+  body.files = [{ path: "/tmp/initial.md", lastSeq: 1, hits: 1, modified: false }];
+  fetch
+    .mockResolvedValueOnce(Response.json(body))
+    .mockResolvedValueOnce(new Response("null", { status: 403 }));
+  const marker = markerPrefix + "scope-sentinel-null";
+  remember(marker, "action-6");
+  render(detail());
+  await screen.findByText("Transcript");
+  fireEvent.click(screen.getByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /initial\.md/ }));
+  await screen.findByText(/身份已失效/);
+  expect(recall(marker)).toBe("action-6");
+});
+
+it.each(["valid", "other_host", "revoked", "invalid_url"] as const)(
+  "agy_r6_official_recheck_409_%s",
+  async (kind) => {
+    let release!: (r: Response) => void;
+    const lookup = vi.fn(
+      (_input: string, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        })
+    );
+    const { fetch } = install(lookup);
+    const page = await response().json();
+    page.files = [{ path: "/tmp/result.md" }];
+    fetch
+      .mockResolvedValueOnce(Response.json(page))
+      .mockResolvedValueOnce(Response.json({ content: "preview", mime: "text/markdown", size: 7 }))
+      .mockResolvedValueOnce(new Response(null, { status: 409 }));
+    render(detail());
+    await openListedFile();
+    expect(await screen.findByText("preview")).toBeVisible();
+    expect(screen.getByText("打开官方实例")).toBeVisible();
+    fireEvent.focus(window);
+    await screen.findByText(/身份已失效/);
+    await waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    const [input, init] = lookup.mock.calls[0];
+    expect(new URL(input, location.origin).searchParams.get("expected_host_id")).toBe("host");
+    expect(init?.method ?? "GET").toBe("GET");
+    expect(screen.queryByText("打开官方实例")).toBeNull();
+    expect(screen.queryByText("preview")).toBeNull();
+    const key = "tuvis.agy.official.host";
+    expect(sessionStorage.getItem(key)).toBeNull();
+    const next = "https://antigravity.google.com/r/rechecked";
+    await act(async () =>
+      release(
+        kind === "revoked"
+          ? new Response(null, { status: 403 })
+          : Response.json({
+              hostId: kind === "other_host" ? "foreign" : "host",
+              officialUrl: kind === "invalid_url" ? "https://example.invalid/r/foreign" : next,
+            })
+      )
+    );
+    if (kind === "valid") expect(await screen.findByText("打开官方实例")).toBeVisible();
+    else expect(screen.queryByText("打开官方实例")).toBeNull();
+    expect(sessionStorage.getItem(key)).toBe(kind === "valid" ? next : null);
+    expect(screen.queryByText("Transcript")).toBeNull();
+  }
+);
+
+it.each(["send", "approve"])(
+  "agy_r6_t07_f1 App ignores a legacy %s ticket while preserving official navigation",
+  async (kind) => {
+    const { fetch, click } = install();
+    const control = {
+      hostId: "host",
+      sessionId: "sid",
+      form: "app",
+      phase: "unknown",
+      allowed: [],
+      reason: "antigravity_read_only",
+    };
+    fetch.mockImplementation(async (path, init) => {
+      if (init?.method === "POST") return Response.json({});
+      if (path.includes("/session-messages")) return response({ control, pending: false });
+      return Response.json({
+        ...control,
+        reason: undefined,
+        viewId: "legacy",
+        turn: "t",
+        binding: "app-token",
+        phase: kind === "send" ? "idle" : "blocked",
+        allowed: [kind],
+        pending:
+          kind === "approve"
+            ? {
+                turn: "t",
+                revision: "v",
+                type: "permission",
+                summary: "legacy permission",
+                id: "p",
+                choices: ["approve"],
+                questions: [],
+              }
+            : undefined,
+      });
+    });
+    render(detail({ status: "idle" }));
+    await screen.findByText("Transcript");
+    await act(async () => {});
+    const editor = screen.queryByRole("textbox");
+    if (editor) {
+      fireEvent.change(editor, { target: { value: "legacy" } });
+      const send = screen.queryByRole("button", { name: "发送" });
+      if (send) fireEvent.click(send);
+    }
+    expect.soft(editor).toBeNull();
+    expect.soft(screen.queryByText("legacy permission")).toBeNull();
+    fireEvent.click(screen.getByText("打开官方实例"));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(0);
+  }
+);
+
+it("agy_r6_t07_f1 App restores a historical receipt with GET only", async () => {
+  const { fetch } = install();
+  const key = markerPrefix + JSON.stringify(["host", "sid", "app", "send", "old-view"]);
+  const id = "11111111-2222-4333-8444-555555555555";
+  remember(key, id);
+  try {
+    fetch.mockImplementation(async (path) => {
+      if (path.includes("/session-messages")) return response({ pending: false });
+      if (path.includes("/antigravity/receipt?"))
+        return Response.json({ hostId: "host", sessionId: "sid", actionId: id, state: "unknown" });
+      throw Error("unexpected " + path);
+    });
+    render(detail({ status: "idle" }));
+    await screen.findByText("Transcript");
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls.some(
+          ([path]) => path.includes("/antigravity/receipt?") && path.includes(id)
+        )
+      ).toBe(true)
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByTestId("agy-confirm-not-observed")).toBeNull();
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(0);
+  } finally {
+    remember(key);
+  }
+});
+
+it.each(["send", "approve"])(
+  "agy_r6_t07_f2 outer takeover denial revokes %s until a fresh view",
+  async (kind) => {
+    const { fetch } = install();
+    const control = {
+      hostId: "host",
+      sessionId: "sid",
+      form: "cli",
+      phase: "unknown",
+      allowed: [],
+      reason: "antigravity_read_only",
+    };
+    const grant = (ticket: string) =>
+      Response.json({
+        ...control,
+        reason: undefined,
+        viewId: "v",
+        turn: "t",
+        binding: (kind === "send" ? "s-" : "d-") + ticket,
+        allowed: [kind],
+        phase: kind === "send" ? "idle" : "blocked",
+        pending:
+          kind === "send"
+            ? undefined
+            : {
+                id: "req",
+                revision: "r",
+                turn: "t",
+                summary: "check",
+                choices: ["approve"],
+                type: "permission",
+                questions: [],
+              },
+      });
+    let disabled = false,
+      reads = 0,
+      views = 0;
+    const release: Array<() => void> = [];
+    fetch.mockImplementation(async (path, init) => {
+      if (init?.method === "POST") return Response.json({});
+      if (path.includes("session-messages")) {
+        const generationRef = "g" + ++reads;
+        const send = disabled
+          ? {
+              availability: "blocked",
+              reasonCode: "takeover_disabled",
+              recovery: "setup",
+              generationRef,
+            }
+          : {
+              availability: "needs_check",
+              reasonCode: "check_required",
+              recovery: "recheck",
+              generationRef,
+            };
+        const body = await response({
+          form: "cli",
+          pending: false,
+          control,
+          operationStatus: { send },
+        }).json();
+        body.messages[0].content = "body-" + reads;
+        return Response.json(body);
+      }
+      if (++views === 1) return grant("original");
+      return new Promise<Response>((resolve) => release.push(() => resolve(grant("renewed"))));
+    });
+    render(detail({ form: "cli", status: "idle" }));
+    const button = () =>
+      screen.queryByRole("button", { name: kind === "send" ? "发送" : "允许一次" });
+    if (kind === "send") {
+      await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+      const editor = screen.getByRole("textbox");
+      fireEvent.change(editor, { target: { value: "local" } });
+    }
+    await waitFor(() => expect(button()).toBeEnabled());
+    const refresh = async () => {
+      const next = reads + 1;
+      fireEvent.click(screen.getByTestId("load-more"));
+      await screen.findByText("body-" + next);
+    };
+    await refresh();
+    expect(views).toBe(1);
+    expect(button()).toBeEnabled();
+    disabled = true;
+    await refresh();
+    if (kind === "send") expect.soft(button()).toBeDisabled();
+    else expect.soft(button()).toBeNull();
+    await act(async () => {
+      release.splice(0).forEach((resolve) => resolve());
+    });
+    if (kind === "send") expect.soft(button()).toBeDisabled();
+    else expect.soft(button()).toBeNull();
+    disabled = false;
+    await refresh();
+    if (kind === "send") expect.soft(button()).toBeDisabled();
+    else expect.soft(button()).toBeNull();
+    expect.soft(release.length).toBeGreaterThan(0);
+    await act(async () => {
+      release.splice(0).forEach((resolve) => resolve());
+    });
+    await waitFor(() => expect(button()).toBeEnabled());
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(0);
+  }
+);
+
+it.each([
+  ["send", "a-old", "old-turn"],
+  ["send", "d-old", "old-turn"],
+  ["send", "opaque", {}],
+  ["approve", "a-ticket", "old-turn"],
+])(
+  "agy_r6_t07_f2 rejects mismatched %s ticket %s before a product POST",
+  async (kind, binding, turn) => {
+    const { fetch } = install();
+    const control = {
+      hostId: "host",
+      sessionId: "sid",
+      form: "cli",
+      phase: "unknown",
+      allowed: [],
+      reason: "antigravity_read_only",
+    };
+    fetch.mockImplementation(async (path, init) => {
+      if (path.includes("session-messages"))
+        return response({ form: "cli", pending: false, control });
+      if (init?.method === "POST") return Response.json({});
+      const approval = kind === "approve";
+      return Response.json({
+        ...control,
+        reason: undefined,
+        viewId: "v",
+        turn,
+        binding,
+        allowed: [kind],
+        phase: approval ? "blocked" : "idle",
+        ...(approval
+          ? {
+              operationStatus: {
+                approve: {
+                  availability: "ready",
+                  reasonCode: "ready",
+                  recovery: "none",
+                  generationRef: "g1",
+                },
+              },
+              pending: {
+                id: "request",
+                revision: "r",
+                turn,
+                summary: "check",
+                choices: ["approve"],
+                type: "permission",
+                questions: [],
+              },
+            }
+          : {}),
+      });
+    });
+    render(detail({ form: "cli", status: "idle" }));
+    await screen.findByText("Transcript");
+    await waitFor(() =>
+      expect(fetch.mock.calls.some(([path]) => path.includes("/antigravity/view?"))).toBe(true)
+    );
+    await act(async () => {});
+    const box = screen.queryByRole("textbox");
+    if (box) fireEvent.change(box, { target: { value: "only local" } });
+    const action = screen.queryByRole("button", { name: kind === "approve" ? "允许一次" : "发送" });
+    if (action)
+      await act(async () => {
+        fireEvent.click(action);
+      });
+    if (kind === "send") expect(action).toBeDisabled();
+    else expect(action).toBeNull();
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(0);
+  }
+);
+
+it.each(["old", "missing", "restart", "read"] as const)(
+  "agy_r6_pc paired CLI detail with %s server response",
+  async (mode) => {
+    const { fetch } = install();
+    const control = {
+      hostId: "host",
+      sessionId: "sid",
+      form: "cli",
+      phase: "unknown",
+      allowed: [],
+      reason: "antigravity_read_only",
+    };
+    fetch.mockImplementation(async (path, init) => {
+      if (path.includes("session-messages"))
+        return response({ form: "cli", pending: false, control });
+      if (init?.method === "POST")
+        return Response.json({
+          hostId: "host",
+          sessionId: "sid",
+          actionId: JSON.parse(String(init.body)).actionId,
+          state: "accepted",
+        });
+      if (mode !== "read")
+        return Response.json({
+          ...control,
+          preToolReason:
+            mode === "old"
+              ? undefined
+              : mode === "missing"
+                ? "approval_record_missing"
+                : "approval_test_restart_required",
+        });
+      return Response.json({
+        ...control,
+        viewId: "v",
+        turn: "t",
+        binding: "d-pretool-read.sig",
+        phase: "blocked",
+        sendState: "window_busy",
+        reason: "decision_pending",
+        checkScope: "a".repeat(64),
+        allowed: ["approve"],
+        operationStatus: {
+          approve: {
+            availability: "ready",
+            reasonCode: "ready",
+            recovery: "none",
+            generationRef: "g",
+          },
+        },
+        preToolFile: { fileName: "demo.txt", startLine: 1, endLine: 2, byteOffset: null },
+        preToolRemainingMs: 20000,
+        pending: {
+          turn: "t",
+          id: "item",
+          revision: "rev",
+          type: "preToolReadFile",
+          summary: "read_file",
+          choices: ["approve"],
+          questions: [],
+        },
+      });
+    });
+    render(detail({ form: "cli", status: "processing" }));
+    await screen.findByText("Transcript");
+    await waitFor(() =>
+      expect(fetch.mock.calls.some(([path]) => path.includes("/antigravity/view?"))).toBe(true)
+    );
+    await act(async () => {});
+    if (mode === "restart")
+      expect(await screen.findByText(/请使用启用后新开的测试服务/)).toBeTruthy();
+    if (mode === "missing") expect(await screen.findByText(/缺少与本次读取匹配/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "拒绝" })).toBeNull();
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(0);
+    if (mode !== "read") {
+      expect(screen.queryByRole("button", { name: "允许一次" })).toBeNull();
+      return;
+    }
+    expect(await screen.findByText("demo.txt")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "允许一次" }));
+    expect(await screen.findByText(/已转交，原工具尚未确认结果/)).toBeTruthy();
+    expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(1);
+  }
+);

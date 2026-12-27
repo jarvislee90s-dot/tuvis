@@ -1,5 +1,6 @@
 // Services 统一入口 - 业务逻辑按功能域拆分到子目录
 
+pub mod antigravity_cli_setup;
 pub(crate) mod antigravity_control;
 pub mod antigravity_quota;
 pub mod antigravity_remote;

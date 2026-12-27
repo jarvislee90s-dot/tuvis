@@ -229,12 +229,11 @@ pub(crate) fn digest(
             },
             _ => continue,
         };
-        let Some(body) = transcript::visible_text(&row) else {
-            continue;
-        };
-        messages.insert(idx, &row, (role, body), 4096);
+        // 不可展示的修订也要覆盖同一消息的旧版本。归并完成后再找最后一条可见消息。
+        let preview = transcript::visible_text(&row).map(|body| (role, body));
+        messages.insert(idx, &row, preview, 4096);
     }
-    if let Some((role, body)) = messages.into_values().next_back() {
+    if let Some((role, body)) = messages.into_values().flatten().next_back() {
         let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut chars = compact.chars();
         let mut message: String = chars.by_ref().take(PREVIEW_CHARS).collect();
@@ -296,9 +295,7 @@ fn db_step(idx: u64, status: &str, kind: &str, meta: &[u8], root: &str) -> Optio
     })
 }
 
-/// 当前步骤在 transcript 完整落盘前可能已经进入等待。按已绑定根直达单会话库，
-/// 查询最近 16 步，到最近一次用户输入为止。绝不解析参数、错误正文或工具返回。
-pub(crate) fn latest_step(root_dir: &Path, root: &str, start: i64, now: i64) -> Option<Step> {
+fn open_steps(root_dir: &Path, root: &str) -> Option<Connection> {
     if !crate::monitor::hook_listener::session_id_allowed(root) {
         return None;
     }
@@ -322,6 +319,91 @@ pub(crate) fn latest_step(root_dir: &Path, root: &str, start: i64, now: i64) -> 
     )
     .ok()?;
     conn.busy_timeout(Duration::ZERO).ok()?;
+    Some(conn)
+}
+
+/// 决定需要正在执行的同一步。看板可回看早先待办，这里不跳过后续步骤或回退历史。
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) fn active_read_step(
+    root_dir: &Path,
+    root: &str,
+    input: (u64, i64),
+) -> Result<Step, &'static str> {
+    const MISSING: &str = "approval_step_missing";
+    let conn = open_steps(root_dir, root).ok_or(MISSING)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT idx,step_type,status,CASE WHEN length(metadata)<=65536 THEN metadata END
+        FROM steps ORDER BY idx DESC LIMIT 16",
+        )
+        .map_err(|_| MISSING)?;
+    let mut rows = stmt.query([]).map_err(|_| MISSING)?;
+    let mut active = None;
+    while let Some(row) = rows.next().map_err(|_| MISSING)? {
+        let parse = || {
+            let kind = sql_value(row.get_ref(1).ok()?)?;
+            let idx = u64::try_from(row.get::<_, i64>(0).ok()?).ok()?;
+            let status = sql_value(row.get_ref(2).ok()?)?;
+            let bytes = row.get_ref(3).ok()?.as_blob().ok()?;
+            let metadata = Message::parse(bytes)?;
+            if metadata.has(20) {
+                let origin = metadata.sub(20)?;
+                if origin.has(4) && ![b"".as_slice(), root.as_bytes()].contains(&origin.bytes(4)?) {
+                    return None;
+                }
+            }
+            let step = db_step(idx, &status, &kind, bytes, root)?;
+            // 工具身份取自独立名称。数字步骤码只作排异，不凭假定编号授予读取资格。
+            let kind = kind.strip_prefix("CORTEX_STEP_TYPE_").unwrap_or(&kind);
+            let compatible = kind == "READ_FILE"
+                || kind
+                    .parse::<u32>()
+                    .is_ok_and(|n| !matches!(n, 0 | 5 | 14 | 21 | 38 | 90 | 101 | 138));
+            let read = compatible
+                && metadata.sub(4).and_then(|tool| tool.bytes(2)) == Some(b"read_file".as_slice());
+            Some((step, read))
+        };
+        let (step, read) = parse().ok_or(MISSING)?;
+        if step.user_input {
+            if step.state != State::Done || (step.idx, step.ts) != input {
+                return Err("approval_turn_changed");
+            }
+            return active.ok_or(MISSING);
+        }
+        if active.is_none() {
+            if step.state != State::Running {
+                return Err("approval_step_ended");
+            }
+            if !read
+                || step.call_id.is_none()
+                || step.idx <= input.0
+                || step.ts < input.1
+                || step.ts > chrono::Utc::now().timestamp()
+            {
+                return Err(MISSING);
+            }
+            active = Some(step);
+        } else if step.idx <= input.0 || step.state != State::Done || step.call_id.is_some() {
+            return Err("approval_turn_changed");
+        }
+    }
+    Err(MISSING)
+}
+
+/// 当前步骤在 transcript 完整落盘前可能已经进入等待。按已绑定根直达单会话库，
+/// 查询最近 16 步，到最近一次用户输入为止。绝不解析参数、错误正文或工具返回。
+pub(crate) fn latest_step(root_dir: &Path, root: &str, start: i64, now: i64) -> Option<Step> {
+    latest_step_for_root(root_dir, root, start, now, false)
+}
+
+pub(crate) fn latest_step_for_root(
+    root_dir: &Path,
+    root: &str,
+    start: i64,
+    now: i64,
+    live_view: bool,
+) -> Option<Step> {
+    let conn = open_steps(root_dir, root)?;
     let mut stmt = conn
         .prepare(
             "SELECT idx,step_type,status,CASE WHEN length(metadata)<=65536 THEN metadata END
@@ -347,7 +429,10 @@ pub(crate) fn latest_step(root_dir: &Path, root: &str, start: i64, now: i64) -> 
             row.get_ref(3).ok()?.as_blob().ok()?,
             root,
         )?;
-        if step.ts < start || step.ts > now || !super::discovery::in_board_window(step.ts, now) {
+        if step.ts < start
+            || step.ts > now
+            || (!live_view && !super::discovery::in_board_window(step.ts, now))
+        {
             break;
         }
         if step.state.pending() {
@@ -374,6 +459,31 @@ mod tests {
 
     fn meta(ts: u8) -> Vec<u8> {
         vec![10, 2, 8, ts]
+    }
+
+    #[test]
+    fn agy_r6_t09_02_literal_xml_revision_hides_stale_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("transcript.jsonl");
+        let earlier =
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","content":"safe"});
+        let old = json!({"step_index":1,"message_id":"same","type":"USER_INPUT",
+            "status":"DONE","content":"stale <image path=\"/demo/stale.png\">"});
+        let system = json!({"step_index":2,"message_id":"same","type":"USER_INPUT",
+            "source":"SYSTEM","status":"DONE","content":"hidden"});
+        for (case, new) in
+            std::iter::once(("system", system)).chain(transcript::malformed_user_rows())
+        {
+            fs::write(&path, format!("{old}\n{new}\n")).unwrap();
+            let read = || {
+                digest(home.path(), &path, "r", ProcessForm::App)
+                    .unwrap()
+                    .message
+            };
+            assert_eq!(read(), None, "{case}");
+            fs::write(&path, format!("{earlier}\n{old}\n{new}\n")).unwrap();
+            assert_eq!(read(), Some(("assistant".into(), "safe".into())), "{case}");
+        }
     }
 
     #[test]

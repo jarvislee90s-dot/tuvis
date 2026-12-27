@@ -351,7 +351,7 @@ it("保留脱离窗口的详情，仅在显式重选且精确窗口出现后切�
   act(() => controls.board.onSessionsChanged([other, target]));
   expect(screen.getByTestId("detail")).toHaveTextContent("new:false");
 });
-it("窄屏从仅详情切到 Antigravity 时只显示对话栏，失联撤去等待态", async () => {
+it("窄屏切到 Antigravity 沿用通用布局组合，失联撤去等待态", async () => {
   vi.stubGlobal("innerWidth", 375);
   render(<App />);
   await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
@@ -365,12 +365,12 @@ it("窄屏从仅详情切到 Antigravity 时只显示对话栏，失联撤去等
   expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "c");
   const row = { id: "agy", agentType: "antigravity", form: "cli", pid: 88, status: "waiting" };
   act(() => controls.board.onOpenSession(row));
-  expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "b");
+  // R3 Task 17：Antigravity 不再被单独裁剪到对话栏，沿用同一布局组合（仍为仅详情）。
+  expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "c");
   expect(screen.getByTestId("workspace-pane-session")).toBeVisible();
-  expect(screen.queryByTestId("process-toggle")).toBeNull();
-  expect(screen.queryByTestId("waiting-hint")).toBeNull();
+  // 通用布局菜单仍包含仅详情（不再按工具排除）。
   fireEvent.click(screen.getByTestId("layout-control"));
-  expect(screen.queryByTestId("layout-option-c")).toBeNull();
+  expect(screen.getByTestId("layout-option-c")).toBeTruthy();
   act(() => controls.board.onSessionsChanged([]));
   expect(screen.getByTestId("workspace-status-dot").className).toContain("--mut");
   expect(screen.getByTestId("workspace-status-dot")).not.toHaveClass("animate-pulse");

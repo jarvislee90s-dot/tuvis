@@ -23,6 +23,11 @@ name = "dsh-g1-driver"
 path = "examples/dsh-g1-driver.rs"
 
 [features]
+agy-r6-harness = []
+# Windows 独立影子联调。只在 debug 测试映像运行，不改变默认资格。
+agy-r6-windows-flow = ["agy-r6-harness"]
+# 仅供双端开发预构建，普通监听器和发行特性不依赖它。
+agy-approval-helper = []
 dsh-test-probes = []
 # helper bin 的构建门（默认关）：额外 bin 在 macOS universal 打包下会必然失败
 # （打包器要求额外 bin 存在于 universal 目录，2026-09-14 v0.4.0 tag 构建实证），
@@ -134,6 +139,32 @@ required-features = ["native-queue-reader-tests"]
 [[test]]
 name = "opencode_native_windows"
 required-features = ["opencode-coordinator-tests"]
+
+[[test]]
+name = "agy_r6_flow"
+path = "tests/agy_r6_flow.rs"
+required-features = ["agy-r6-harness", "hook-listener"]
+
+[[test]]
+name = "agy_r6_flow_windows"
+path = "tests/agy_r6_flow_windows.rs"
+required-features = ["agy-r6-harness"]
+
+[[test]]
+name = "agy_r6_pretool"
+path = "tests/agy_r6_pretool.rs"
+harness = false
+required-features = ["agy-r6-harness", "hook-listener", "agy-approval-helper"]
+
+[[test]]
+name = "agy_approval_bridge"
+path = "tests/agy_approval_bridge.rs"
+required-features = ["agy-approval-helper"]
+
+[[bin]]
+name = "tuvis-agy-approval"
+path = "src/bin/tuvis-agy-approval.rs"
+required-features = ["agy-approval-helper"]
 
 [[bin]]
 name = "tuvis"
@@ -293,7 +324,7 @@ junction = "2.1"
 # Win32_UI_Input_KeyboardAndMouse（M9R：VkKeyScanW/MapVirtualKeyW 真实键位布局）；
 # Win32_UI_WindowsAndMessaging：win32（窗口枚举）/ tuvis-marker（跳转 marker）/
 # deep_link（深链）
-windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Security_Credentials", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Packaging_Appx"] }
+windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_RestartManager", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Power", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Security_Credentials", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Packaging_Appx"] }
 
 # windows::core::implement 宏展开引用 ::windows_core 绝对路径（事件 handler 实现
 # 必需）；与 windows 0.62.2 同链路，仅使 crate 名可直接寻址，不改版本。

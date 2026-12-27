@@ -14,7 +14,7 @@ import InteractiveCard from "./InteractiveCard";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useAppTranslation } from "@/hooks/use-app-translation";
+import { useTranslation } from "react-i18next";
 import QuestionChoiceRow from "./QuestionChoiceRow";
 import type { DshQuestionAnswerItem, DshQuestionGroup } from "./api";
 
@@ -57,7 +57,7 @@ export default function DshQuestionGroupCard({
   loadDraft,
   saveDraft,
 }: DshQuestionGroupCardProps) {
-  const { t } = useAppTranslation();
+  const { t } = useTranslation();
   const questions = group.questions;
   const [index, setIndex] = useState(0);
   const [freeQuestion, setFreeQuestion] = useState<string | null>(null);

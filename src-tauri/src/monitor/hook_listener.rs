@@ -87,6 +87,12 @@
 //! rename 原子完成，文件名 sid 白名单防注入，并发 helper（不同 pid）互不踩。
 
 use serde_json::json;
+#[path = "hook_listener/cli_root.rs"]
+pub mod cli_root;
+#[path = "hook_listener/install_record.rs"]
+pub mod install_record;
+#[path = "hook_listener/legacy_events.rs"]
+pub(crate) mod legacy_events;
 #[path = "hook_listener/view.rs"]
 pub mod view;
 
@@ -488,11 +494,16 @@ pub fn write_event_file(
     parsed: &ParsedHook,
     ts: i64,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(events_dir)?;
+    let agy = parsed.conversation_id.is_some() || parsed.root_conversation_id.is_some();
+    if agy && !session_id_allowed(&parsed.session_id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    if !agy {
+        std::fs::create_dir_all(events_dir)?;
+    }
     // B4 收口：清除族事件额外落独立 spool（不覆盖、消费后删）。这是「保留 Clear」
     // 的载体——主事件文件仍按原语义覆盖写（Mark 兼容不变）。spool 写失败不阻断
     // 主事件文件（红线 1：错误路径静默，且旧路径行为零回归）。
-    let agy = parsed.conversation_id.is_some() || parsed.root_conversation_id.is_some();
     if !agy && is_clear_family(&parsed.event_name) {
         let _ = write_clear_spool(events_dir, parsed, ts);
     }
@@ -512,6 +523,9 @@ pub fn write_event_file(
     };
     let tmp = events_dir.join(format!("{name}.{}.tmp", std::process::id()));
     let dst = events_dir.join(format!("{name}.json"));
+    if agy {
+        return legacy_events::publish(&tmp, &dst, body.as_bytes());
+    }
     std::fs::write(&tmp, body.as_bytes())?;
     match std::fs::rename(&tmp, &dst) {
         Ok(()) => Ok(()),
@@ -777,7 +791,6 @@ pub fn write_statusline_file(
             "invalid conversation_id",
         ));
     }
-    std::fs::create_dir_all(events_dir)?;
     let body = statusline_body(parsed, ts);
     let seq = STATUSLINE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
@@ -789,14 +802,8 @@ pub fn write_statusline_file(
         "{STATUSLINE_FILE_PREFIX}{}.{pid}.{seq}.tmp",
         parsed.conversation_id
     ));
-    std::fs::write(&tmp, body.as_bytes())?;
-    match std::fs::rename(&tmp, &dst) {
-        Ok(()) => Ok(dst),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    legacy_events::publish(&tmp, &dst, body.as_bytes())?;
+    Ok(dst)
 }
 
 /// 应用数据主目录（与 `database/connection.rs::app_data_home` 同口径——helper 独立

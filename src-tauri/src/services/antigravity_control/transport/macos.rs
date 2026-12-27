@@ -6,11 +6,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) struct Prepared {
+    master: File,
+    cmd: Command,
+}
 pub(super) struct Client {
+    started_at: Instant,
+    stop_requested: bool,
+    verified_image: Option<(
+        std::path::PathBuf,
+        crate::services::antigravity_quota::ProgramStamp,
+    )>,
     master: Option<File>,
     child: Child,
     owned: Option<super::ProcessKey>,
     registration: Option<crate::adapter::antigravity::launch::DeliveryGuard>,
+    permit: Option<super::Permit>,
+    confirmed_exit: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    forced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     faults: Option<Faults>,
 }
@@ -30,16 +43,19 @@ impl Faults {
 }
 
 impl Client {
+    #[cfg(test)]
     pub(super) fn register(
         &mut self,
         guard: crate::adapter::antigravity::launch::DeliveryGuard,
         born: Option<u64>,
+        permit: super::Permit,
     ) {
         self.owned = born.map(|born| super::ProcessKey {
             pid: self.pid(),
             born,
         });
-        self.registration = Some(guard)
+        self.registration = Some(guard);
+        self.permit = Some(permit);
     }
     #[cfg(test)]
     pub(super) fn fixture_state(&mut self) -> &'static str {
@@ -67,17 +83,40 @@ impl Client {
             wait: true,
         });
     }
-    fn poll(&mut self) -> io::Result<bool> {
+    pub(super) fn poll(&mut self) -> io::Result<bool> {
         #[cfg(test)]
         if let Some(f) = self.faults.as_mut().filter(|f| f.wait) {
             f.wait = false;
             f.pause("wait");
             return Err(io::ErrorKind::Interrupted.into());
         }
-        match &mut self.registration {
-            Some(guard) => guard.poll_child(&mut self.child),
-            None => self.child.try_wait().map(|s| s.is_some()),
+        let exited = match self.child.try_wait() {
+            Ok(Some(_)) => {
+                if let Ok(mut slot) = self.confirmed_exit.lock() {
+                    if slot.is_none() {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                // R5 C1：ECHILD 表示失去等待归属，不是退出证据；不得据此记录已退出。
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if exited {
+            if let Some(guard) = self.registration.as_mut() {
+                let _ = guard.poll_child(&mut self.child);
+            }
+            return Ok(true);
         }
+        // 仍在运行：通过登记守卫核对/迁移 PID 出生登记。
+        if let Some(guard) = self.registration.as_mut() {
+            guard.poll_child(&mut self.child)?;
+        }
+        Ok(false)
     }
     fn terminate(&mut self) -> io::Result<()> {
         #[cfg(test)]
@@ -87,6 +126,14 @@ impl Client {
         }
         if let Some(owned) = self.owned {
             let current = super::view::process(self.pid()).ok_or(io::ErrorKind::WouldBlock)?;
+            if let Some((path, stamp)) = &self.verified_image {
+                if current.exe != *path
+                    || !crate::services::antigravity_quota::VerifiedCli::pin(path.clone())
+                        .is_ok_and(|cli| cli.stamp == *stamp)
+                {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
             if !super::may_reap(
                 Some(owned),
                 super::ProcessKey {
@@ -100,10 +147,48 @@ impl Client {
         }
         // 缺出生值时仅凭刚刚 try_wait 确认仍在且独占的原始 Child 回收。
         // 不从进程表恢复任何对象，ECHILD 在上层直接终止回收。
-        self.child.kill()
+        self.stop_requested = true;
+        let result = self.child.kill();
+        if result.is_ok() {
+            self.forced
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
     }
 
-    pub(super) fn spawn(mut cmd: Command) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(super) fn spawn(cmd: Command) -> io::Result<Self> {
+        Prepared::new(cmd)?.spawn()
+    }
+    pub(super) fn started_at(&self) -> Instant {
+        self.started_at
+    }
+    pub(super) fn verified_birth(&mut self, cli: &super::VerifiedCli) -> Option<u64> {
+        let process = super::view::process(self.pid())?;
+        if process.exe != cli.path || !cli.still_current() {
+            return None;
+        }
+        self.verified_image = Some((cli.path.clone(), cli.stamp));
+        Some(process.born)
+    }
+    pub(super) fn stop_once(&mut self) -> io::Result<()> {
+        if self.stop_requested
+            || self.started_at.elapsed() >= Duration::from_secs(30)
+            || self.poll()?
+        {
+            return Ok(());
+        }
+        self.terminate()
+    }
+    pub(super) fn bind_birth(&mut self, born: Option<u64>) {
+        self.owned = born.map(|born| super::ProcessKey {
+            pid: self.pid(),
+            born,
+        });
+    }
+}
+impl Prepared {
+    pub(super) fn new(mut cmd: Command) -> io::Result<Self> {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: openpty 成功才接管两个全新描述符，不申请设备名称。
         let (master, slave) = unsafe {
@@ -138,17 +223,50 @@ impl Client {
                 Ok(())
             });
         }
-        Ok(Self {
+        Ok(Self { master, cmd })
+    }
+    pub(super) fn spawn(self) -> io::Result<Client> {
+        let Self { master, mut cmd } = self;
+        let started_at = Instant::now();
+        Ok(Client {
             master: Some(master),
+            started_at,
+            stop_requested: false,
+            verified_image: None,
             child: cmd.spawn()?,
             registration: None,
+            permit: None,
             owned: None,
+            confirmed_exit: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            forced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             faults: None,
         })
     }
+}
+impl Client {
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
+    }
+    /// 由原始子进程句柄确认已退出（try_wait 成功返回状态），不依赖 PTY EOF/读错误。
+    /// 直接使用 Child::try_wait，不把登记清理的 ECHILD 折叠当作已取得退出状态。
+    #[cfg(test)]
+    pub(super) fn confirmed_arc(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>> {
+        self.confirmed_exit.clone()
+    }
+
+    pub(super) fn confirmed_exit(&self) -> Option<std::time::Instant> {
+        self.confirmed_exit.lock().ok().and_then(|g| *g)
+    }
+    pub(super) fn forced_arc(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.forced.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
     pub(super) fn pump(&mut self) -> bool {
         if !matches!(self.poll(), Ok(false)) {
@@ -178,25 +296,46 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         drop(self.master.take());
-        let deadline = Instant::now()
+        let deadline = self.started_at
             + if cfg!(test) {
                 Duration::from_millis(120)
             } else {
                 Duration::from_secs(4)
             };
-        let mut signalled = false;
+        let mut signalled = self.stop_requested;
         // 仅在后台等待。每次发信号前先由原始 Child 确认仍未退出。
-        // ECHILD 表示已失去归属，其余等待异常只重试，不据错误猜测 PID。
+        // ECHILD/失去等待归属：保留登记与 Permit 交由后台按精确出生核实，绝不提前归还许可。
         loop {
             match self.poll() {
                 Ok(true) => return,
-                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return,
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    self.park_orphan();
+                    return;
+                }
                 Ok(false) if !signalled && Instant::now() >= deadline => {
-                    signalled = self.terminate().is_ok();
+                    let _ = self.stop_once();
+                    signalled = self.stop_requested;
                 }
                 _ => (),
             }
+            if Instant::now() >= self.started_at + Duration::from_secs(30) {
+                // 主动终止后长时间仍未取得退出结论：交由后台精确核实，不无限持有线程。
+                self.park_orphan();
+                return;
+            }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Client {
+    fn park_orphan(&mut self) {
+        let permit = self.permit.take();
+        let registration = self.registration.take();
+        let pid = self.child.id();
+        let born = self.owned.map(|k| k.born).unwrap_or(0);
+        if let Some(permit) = permit {
+            super::park_lost_ownership(permit, registration, pid, born);
         }
     }
 }

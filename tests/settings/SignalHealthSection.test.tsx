@@ -245,10 +245,10 @@ describe("SignalHealthSection 未注册原因细分（1A）", () => {
   });
 });
 
-// Antigravity P2 任务 7：Hook 与 CLI statusLine 分项健康状态；
-// 非托管第三方 statusLine / 损坏 JSON 如实提示且不提供强行覆盖按钮
-describe("SignalHealthSection Antigravity 分项健康状态（P2 任务 7）", () => {
-  it("正常已注册 → 同时展示 Hook 与 statusLine 分项状态", async () => {
+// Antigravity P2 任务 7：Hook 与 CLI statusLine 分项健康状态已按 R3 Task 20 收口到
+// 远程设置中的单一 CLI 接管开关；信号矩阵不再展示 Antigravity 的技术状态或第二套安装/卸载按钮。
+describe("SignalHealthSection Antigravity 分项已收口（R3 Task 20）", () => {
+  it("Antigravity 行不展示 Hook/状态行技术状态或第二套安装卸载按钮", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "hook_signal_health") {
         return [
@@ -259,272 +259,19 @@ describe("SignalHealthSection Antigravity 分项健康状态（P2 任务 7）", 
             hasActiveSessions: false,
             lastEventAt: null,
             unregisteredReason: null,
-            hookState: "managed",
-            statuslineState: "managed",
-          },
-        ];
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    expect(await screen.findByText("Antigravity")).toBeTruthy();
-    expect(screen.getByTestId("agy-hook-state").textContent).toContain("Managed");
-    expect(screen.getByTestId("agy-statusline-state").textContent).toContain("Managed");
-    expect(screen.queryByTestId("agy-signal-install")).toBeNull();
-  });
-
-  it("存在用户自定义 statusLine → 如实提示不覆盖，不提供强行覆盖", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: true,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "managed",
-            statuslineState: "userCustom",
-          },
-        ];
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    expect(await screen.findByText("Antigravity")).toBeTruthy();
-    expect(screen.getByTestId("agy-statusline-state").textContent).toContain(
-      "Custom (kept untouched)"
-    );
-    expect(screen.queryByTestId("agy-signal-install")).toBeNull();
-  });
-
-  it("hooks.json 损坏（invalidJson）→ 如实提示损坏且不提供覆盖安装按钮", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: false,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "invalidJson",
-            statuslineState: "invalidJson",
-          },
-        ];
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    expect(await screen.findByText("Antigravity")).toBeTruthy();
-    expect(screen.getByTestId("agy-hook-state").textContent).toContain("Invalid JSON");
-    expect(screen.getByTestId("agy-statusline-state").textContent).toContain("Invalid JSON");
-    expect(screen.queryByTestId("agy-signal-install")).toBeNull();
-  });
-
-  it("通道缺失（missing）→ 展示安装按钮，点击调用 install_antigravity_signal_channels 并刷新", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: false,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
             hookState: "missing",
             statuslineState: "missing",
           },
         ];
       }
-      if (cmd === "install_antigravity_signal_channels") {
-        return {
-          hookState: "managed",
-          statuslineState: "managed",
-        };
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    const btn = await screen.findByTestId("agy-signal-install");
-    fireEvent.click(btn);
-    await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith("install_antigravity_signal_channels")
-    );
-    await waitFor(() => expect(healthCalls()).toBe(2));
-  });
-
-  it("hookOutcome=failed 时绝不弹 toast.success 且展示失败原因（Major 1）", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: false,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "missing",
-            statuslineState: "missing",
-          },
-        ];
-      }
-      if (cmd === "install_antigravity_signal_channels") {
-        return {
-          hookState: "missing",
-          statuslineState: "managed",
-          hookOutcome: "failed",
-          statuslineOutcome: "installed",
-          hookError: "HOOKS_WRITE_FAIL: permission denied",
-        };
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    fireEvent.click(await screen.findByTestId("agy-signal-install"));
-    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledTimes(1));
-    expect(toastErrorMock.mock.calls[0][0]).toContain("HOOKS_WRITE_FAIL: permission denied");
-    expect(toastSuccessMock).not.toHaveBeenCalled();
-  });
-
-  it("statuslineOutcome=skippedUserCustom 时明确提示保留了用户自定义状态行（Major 1）", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: false,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "missing",
-            statuslineState: "userCustom",
-          },
-        ];
-      }
-      if (cmd === "install_antigravity_signal_channels") {
-        return {
-          hookState: "managed",
-          statuslineState: "userCustom",
-          hookOutcome: "installed",
-          statuslineOutcome: "skippedUserCustom",
-        };
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    // Minor 1：hookState === missing && statuslineState === userCustom 允许安全补装 Hook
-    const btn = await screen.findByTestId("agy-signal-install");
-    fireEvent.click(btn);
-    await waitFor(() => expect(toastInfoMock).toHaveBeenCalledTimes(1));
-    expect(toastInfoMock.mock.calls[0][0]).toContain("kept your custom statusLine");
-    expect(toastSuccessMock).not.toHaveBeenCalled();
-  });
-
-  it("hookState=unmanaged 且 statuslineState=userCustom → 不提供强行覆盖安装按钮", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: false,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "unmanaged",
-            statuslineState: "userCustom",
-          },
-        ];
-      }
       return null;
     });
     render(<SignalHealthSection />);
     expect(await screen.findByText("Antigravity")).toBeTruthy();
-    expect(screen.getByTestId("agy-hook-state").textContent).toContain("Unmanaged");
-    expect(screen.getByTestId("agy-statusline-state").textContent).toContain(
-      "Custom (kept untouched)"
-    );
+    expect(screen.queryByTestId("agy-hook-state")).toBeNull();
+    expect(screen.queryByTestId("agy-statusline-state")).toBeNull();
     expect(screen.queryByTestId("agy-signal-install")).toBeNull();
     expect(screen.queryByTestId("agy-signal-uninstall")).toBeNull();
-  });
-
-  it("hookState=unmanaged 且 statuslineState=managed → 允许安全补装并展示卸载按钮", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: true,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "unmanaged",
-            statuslineState: "managed",
-          },
-        ];
-      }
-      if (cmd === "uninstall_antigravity_signal_channels") {
-        return {
-          hookRemoved: 0,
-          statuslineRemoved: true,
-          hookState: "unmanaged",
-          statuslineState: "missing",
-        };
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    expect(await screen.findByTestId("agy-signal-install")).toBeTruthy();
-    const uninstallBtn = screen.getByTestId("agy-signal-uninstall");
-    fireEvent.click(uninstallBtn);
-    await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith("uninstall_antigravity_signal_channels")
-    );
-    await waitFor(() => expect(healthCalls()).toBe(2));
-    expect(toastSuccessMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("已托管（managed）→ 展示卸载按钮，点击调用 uninstall_antigravity_signal_channels 并刷新", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "hook_signal_health") {
-        return [
-          {
-            toolId: "antigravity",
-            label: "Antigravity",
-            registered: true,
-            hasActiveSessions: false,
-            lastEventAt: null,
-            unregisteredReason: null,
-            hookState: "managed",
-            statuslineState: "managed",
-          },
-        ];
-      }
-      if (cmd === "uninstall_antigravity_signal_channels") {
-        return {
-          hookRemoved: 4,
-          statuslineRemoved: true,
-          hookState: "missing",
-          statuslineState: "missing",
-        };
-      }
-      return null;
-    });
-    render(<SignalHealthSection />);
-    const btn = await screen.findByTestId("agy-signal-uninstall");
-    fireEvent.click(btn);
-    await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith("uninstall_antigravity_signal_channels")
-    );
-    await waitFor(() => expect(healthCalls()).toBe(2));
-    expect(toastSuccessMock).toHaveBeenCalledTimes(1);
   });
 });
 

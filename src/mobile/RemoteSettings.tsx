@@ -13,6 +13,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import i18n from "@/i18n";
 import { ApiError, currentConfirmedHostId, fetchUiConfig, saveUiConfig } from "./api";
+import { MessageActionRow } from "./MessageActionRow";
 import { TOOL_BRAND_COLORS, TOOL_BRAND_COLORS_DARK } from "./board-logic";
 import {
   REMOTE_TEXT_SIZES,
@@ -34,6 +35,9 @@ import {
 } from "./remote-appearance";
 import {
   currentRemotePreferences,
+  type MessageReadingPreferences,
+  MESSAGE_TIMES,
+  MESSAGE_TIME_RANGES,
   subscribeRemotePreferences,
   updateRemotePreferences,
 } from "./remote-preferences";
@@ -129,7 +133,24 @@ function ChoiceGroup<T extends string | number>(props: {
   );
 }
 
-function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
+function LivePreview({
+  draft,
+  reading,
+}: {
+  draft: RemoteAppearanceSnapshot;
+  reading: MessageReadingPreferences;
+}) {
+  // 预览各有一条静态样例，两个频率下它们都是各自末条。
+  const previewActions = (side: "user" | "assistant", copyText: string) => (
+    <MessageActionRow
+      side={side}
+      copyText={copyText}
+      timestampMs={new Date(2026, 9, 1, 10, side === "user" ? 15 : 16).getTime()}
+      showTime={reading.messageTime === "both" || reading.messageTime === side}
+      showRole={reading.showMessageRole}
+      label={i18n.t("mobile.msgRender.copy")}
+    />
+  );
   const mode = resolveRemoteTheme(draft);
   const readScale = fontScaleFromTextSize(draft.textSize);
   return (
@@ -188,6 +209,7 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
               >
                 {i18n.t("mobile.remoteSettings.previewQuestion")}
               </p>
+              {previewActions("user", i18n.t("mobile.remoteSettings.previewQuestion"))}
               <details data-testid="preview-tool" className="remote-preview-tool" open>
                 <summary data-testid="preview-tool-summary" className="fold-row-minimal">
                   <ChevronRight size={13} aria-hidden="true" className="remote-preview-chevron" />
@@ -202,6 +224,7 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
               <p data-testid="preview-assistant-text" className="text-sm">
                 {i18n.t("mobile.remoteSettings.previewAnswer")}
               </p>
+              {previewActions("assistant", i18n.t("mobile.remoteSettings.previewAnswer"))}
             </div>
             <div data-testid="preview-composer" className="remote-preview-composer">
               <span>{i18n.t("mobile.remoteSettings.previewInput")}</span>
@@ -414,6 +437,50 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
           </div>
         </Section>
 
+        <Section title={i18n.t("mobile.remoteSettings.readingTitle")}>
+          <div className="remote-settings-basic-grid">
+            <ChoiceGroup
+              label={i18n.t("mobile.remoteSettings.messageTime")}
+              values={MESSAGE_TIMES}
+              selected={preferences.messageTime}
+              labelFor={(value) => i18n.t(`mobile.remoteSettings.messageTimes.${value}`)}
+              testId={(value) => `message-time-${value}`}
+              onSelect={(messageTime) => updateRemotePreferences({ messageTime })}
+            />
+            <ChoiceGroup
+              label={i18n.t("mobile.remoteSettings.messageTimeRange")}
+              values={MESSAGE_TIME_RANGES}
+              selected={preferences.messageTimeRange}
+              labelFor={(value) => i18n.t(`mobile.remoteSettings.messageTimeRanges.${value}`)}
+              testId={(value) => `message-range-${value}`}
+              onSelect={(messageTimeRange) => updateRemotePreferences({ messageTimeRange })}
+            />
+            <div className="remote-settings-toggle-row">
+              <span className="text-sm font-medium">
+                {i18n.t("mobile.remoteSettings.showMessageRole")}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-label={i18n.t("mobile.remoteSettings.showMessageRole")}
+                aria-checked={preferences.showMessageRole}
+                data-testid="message-role-toggle"
+                onClick={() =>
+                  updateRemotePreferences({ showMessageRole: !preferences.showMessageRole })
+                }
+                className="ui-switch"
+              >
+                <span className="ui-switch-track" aria-hidden="true">
+                  <span className="ui-switch-knob" />
+                </span>
+              </button>
+            </div>
+          </div>
+          <p className="mt-1 text-xs text-[var(--mut)]">
+            {i18n.t("mobile.remoteSettings.readingScope")}
+          </p>
+        </Section>
+
         <Section title={i18n.t("mobile.remoteSettings.appearanceTitle")}>
           <div className="remote-settings-appearance-grid">
             <ChoiceGroup
@@ -489,7 +556,7 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
           />
         </Section>
 
-        <LivePreview draft={draft} />
+        <LivePreview draft={draft} reading={preferences} />
 
         <section
           data-testid="appearance-save-bar"

@@ -41,8 +41,19 @@ export function PreviousDecisions({
   const { hostId, sessionId, pending } = view;
   const physical = view.viewId ?? view.outbox?.viewId ?? "";
   const namespace = checkNamespace(hostId, sessionId, physical);
-  const limited = useSyncExternalStore(subscribeMarkers, () =>
-    limitedStorage(hostId, sessionId, view.form, physical, namespace)
+  const limited = useSyncExternalStore(
+    subscribeMarkers,
+    () =>
+      limitedStorage(hostId, sessionId, view.form, physical, namespace) ||
+      (view.form === "cli" &&
+        !!view.checkScope &&
+        limitedStorage(
+          hostId,
+          sessionId,
+          view.form,
+          physical,
+          checkNamespace(hostId, sessionId, "pretool-" + view.checkScope)
+        ))
   );
   const visible = new Set<string>();
   if (pending) visible.add(pendingScopeKey(epoch, view, pending));
@@ -123,7 +134,11 @@ function Previous({
 }) {
   const [jump, setJump] = useState(() => readPendingSlot(slot)?.message);
   const request = useRef<AbortController | null>(null);
-  const [state, setState] = useState<Receipt["state"]>("unknown");
+  const preTool =
+    (kind === "approve" || kind === "reject") && /^pretool-[a-f0-9]{64}$/.test(JSON.parse(slot)[3]);
+  const [state, setState] = useState<Receipt["state"]>(
+    preTool && readPendingSlot(slot)?.state === "accepted" ? "accepted" : "unknown"
+  );
   useEffect(() => () => request.current?.abort(), []);
   async function check() {
     if (request.current || epoch !== currentPairingEpoch()) return;
@@ -149,6 +164,10 @@ function Previous({
         const current = readPendingSlot(slot);
         setState(current?.state ?? "unknown");
         if (current && !current.actionId) refresh?.();
+        return;
+      }
+      if (preTool && !["accepted", "unknown", "checking", "notSent"].includes(receipt.state)) {
+        setState("unknown");
         return;
       }
       if (
@@ -190,7 +209,11 @@ function Previous({
       {operation} · <bdi>{actionId.slice(-8)}</bdi> ·{" "}
       {jump
         ? i18n.t("mobile.antigravity.outbox." + jump)
-        : i18n.t("mobile.antigravity.pendingCard.state." + state)}{" "}
+        : preTool && state === "accepted"
+          ? i18n.t("mobile.antigravity.pendingCard.forwarded")
+          : preTool && state === "notSent"
+            ? i18n.t("mobile.antigravity.pendingCard.notForwarded")
+            : i18n.t("mobile.antigravity.pendingCard.state." + state)}{" "}
       {state !== "applied" && state !== "notSent" && (
         <button
           className="min-h-10 px-2"

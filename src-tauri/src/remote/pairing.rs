@@ -188,6 +188,10 @@ fn persist_device_inner(
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
 
+    if clear_language {
+        // 正常登录持久化的外层已持启动门；屏障落地后只让本设备的旧交接失效。
+        crate::services::antigravity_control::transport::invalidate_device_pending(&device);
+    }
     #[cfg(test)]
     after_commit_probe(conn, "rotate");
     let exact_grant = |c: &rusqlite::Connection| -> rusqlite::Result<()> {

@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS agy_actions(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agy_active_send
  ON agy_actions(host,scope) WHERE kind='send'
- AND phase IN ('reserved','dispatching','accepted','unknown');
+ AND phase IN ('reserved','dispatching','accepted');
 CREATE TABLE IF NOT EXISTS agy_http_actions(
  device TEXT NOT NULL, host TEXT NOT NULL, action TEXT NOT NULL,
  request_digest TEXT NOT NULL, token_digest TEXT NOT NULL, pairing INTEGER NOT NULL,

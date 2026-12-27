@@ -111,6 +111,7 @@ export function CopyButton({
   context,
   className,
   showOriginalOnFailure = false,
+  failureBelow = false,
   variant = "default",
 }: {
   text: string;
@@ -118,6 +119,8 @@ export function CopyButton({
   context?: string;
   className?: string;
   showOriginalOnFailure?: boolean;
+  /** 仅消息操作行启用。让按键和失败提示分别参加外层布局，提示独占下方一行。 */
+  failureBelow?: boolean;
   variant?: "default" | "ghost";
 }) {
   const [state, setState] = useState<CopyState>("idle");
@@ -170,9 +173,11 @@ export function CopyButton({
 
   return (
     <span
-      className={`inline-flex min-w-0 flex-wrap items-center justify-end gap-1.5 ${
-        className ?? ""
-      }`}
+      className={
+        failureBelow
+          ? "contents"
+          : `inline-flex min-w-0 flex-wrap items-center justify-end gap-1.5 ${className ?? ""}`
+      }
     >
       <button
         type="button"
@@ -203,7 +208,7 @@ export function CopyButton({
           <span
             role="alert"
             data-testid="copy-failed"
-            className="status-danger text-[length:var(--read-meta,12px)]"
+            className={`status-danger text-[length:var(--read-meta,12px)] ${failureBelow ? "order-last min-w-0 basis-full leading-normal [overflow-wrap:anywhere] whitespace-normal" : ""}`}
           >
             {i18n.t("mobile.msgRender.copyFailed")}
           </span>

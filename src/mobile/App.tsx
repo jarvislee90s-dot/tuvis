@@ -988,7 +988,7 @@ export default function App() {
    *  「仅详情”（丙）承接独立阅读与返回，不再有全屏层。 */
   const handleWorkspaceBack = useCallback(() => {
     closeLayoutMenu(false);
-    if (!antigravity && layoutState.layout === "c") {
+    if (layoutState.layout === "c") {
       setLayoutState((prev) => {
         const returned = prev.readingReturn;
         if (returned === null) {
@@ -1006,7 +1006,7 @@ export default function App() {
       return;
     }
     onBackToBoard();
-  }, [antigravity, closeLayoutMenu, layoutState.layout, onBackToBoard]);
+  }, [closeLayoutMenu, layoutState.layout, onBackToBoard]);
   // T09：系统 Back（Android/PWA）在窄屏接统一返回路径：丙→乙→甲。
   // 组件全程常驻挂载，切布局不重建会话/阅读位置/草稿/预览片段。
   useEffect(() => {
@@ -1034,13 +1034,8 @@ export default function App() {
   // 容器实际可用宽度不足时逐级呈现降档（不写回手选状态），恢复后手选组合自动回来。
   // 内部拖动不改外层档位；界面百分比变化不再用固定 8px 抵消。
   const paneMetrics = useMemo(() => workspacePaneMetrics(rootFontPx), [rootFontPx]);
-  // 只读文件在对话栏内预览，不占用独立详情栏；保留其他工具的手选布局。
-  const requestedLayout =
-    antigravity && layoutIncludes(layoutState.layout, "c")
-      ? layoutState.layout === "abc"
-        ? "ab"
-        : "b"
-      : layoutState.layout;
+  // Antigravity 与其它工具共用同一工作区组合（含详情栏丙）；不再单独裁剪。
+  const requestedLayout = layoutState.layout;
   const boardTierForRange: 2 | 3 = requestedLayout === "abc" ? 3 : 2;
   const boardRange = boardPaneWidthRange(workspaceWidth, boardTierForRange, paneMetrics);
   const effectiveLayout = downgradeLayoutForSpace(requestedLayout, workspaceWidth, paneMetrics);
@@ -1078,7 +1073,6 @@ export default function App() {
   // 乙隐藏时的注意力：等待批准/答题，或对话发送区上报的阻断/失败/结果未知。
   // 注意入口本身无条件存在（顶栏 chat 钮）；这里只决定是否强调 + 横幅说明。
   const attentionActive =
-    !antigravity &&
     bHidden &&
     selected !== null &&
     ((!windowUnknown && selected.status === "waiting") || conversationAttention);
@@ -1237,47 +1231,45 @@ export default function App() {
                         : "absolute top-full right-0 mt-1 w-[min(17rem,calc(100vw-1.5rem))]"
                     }`}
                   >
-                    {options
-                      .filter((option) => !antigravity || !layoutIncludes(option.layout, "c"))
-                      .map((option) => {
-                        const pressed = option.layout === effectiveLayout;
-                        return (
-                          <button
-                            key={option.layout}
-                            type="button"
-                            data-testid={`layout-option-${option.layout}`}
-                            aria-pressed={pressed}
-                            disabled={!option.available}
-                            onClick={() => chooseLayout(option.layout)}
-                            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                              pressed
-                                ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                                : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                            } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                          >
-                            <span className="min-w-0 flex-1 truncate">
-                              {layoutLabel(option.layout)}
+                    {options.map((option) => {
+                      const pressed = option.layout === effectiveLayout;
+                      return (
+                        <button
+                          key={option.layout}
+                          type="button"
+                          data-testid={`layout-option-${option.layout}`}
+                          aria-pressed={pressed}
+                          disabled={!option.available}
+                          onClick={() => chooseLayout(option.layout)}
+                          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                            pressed
+                              ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                              : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                          } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            {layoutLabel(option.layout)}
+                          </span>
+                          {option.reason !== null && (
+                            <span
+                              data-testid={`layout-reason-${option.layout}`}
+                              className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
+                            >
+                              {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
                             </span>
-                            {option.reason !== null && (
-                              <span
-                                data-testid={`layout-reason-${option.layout}`}
-                                className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                              >
-                                {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
-                              </span>
-                            )}
-                            {pressed && <Check size={13} aria-hidden="true" />}
-                            <LayoutThumbnail layout={option.layout} />
-                          </button>
-                        );
-                      })}
+                          )}
+                          {pressed && <Check size={13} aria-hidden="true" />}
+                          <LayoutThumbnail layout={option.layout} />
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
               {/* C11：过程是直达快捷键（仅对话可见时出现）：点击直接展开/收起当前可见
                 来源的过程；没有可折叠内容时禁用并给可读原因。审批/待答卡和最终回复
                 不在过程段内。 */}
-              {!antigravity && layoutIncludes(effectiveLayout, "b") && hasSelection && (
+              {layoutIncludes(effectiveLayout, "b") && hasSelection && (
                 <button
                   type="button"
                   data-testid="process-toggle"

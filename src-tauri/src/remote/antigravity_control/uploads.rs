@@ -410,6 +410,7 @@ pub(super) fn refs(
     ids.iter().map(|id|c.query_row("SELECT path,size,is_image,folder_key,file_key,dir_key,fingerprint,expires_ms FROM agy_uploads WHERE object_id=?1 AND device=?2 AND host=?3 AND scope=?4 AND view_stamp=?5 AND owner_action IS ?6",
  params![id,t.device,t.host,scope,stamp,owner],|r|Ok(FileRef{id:id.clone(),path:r.get(0)?,size:r.get::<_,u32>(1)? as usize,image:r.get(2)?,folder:r.get(3)?,file:r.get(4)?,dirs:r.get(5)?,hash:r.get(6)?,expires:r.get(7)?}))).collect()
 }
+#[derive(Clone)]
 pub(super) struct Delivery {
     pub files: Vec<FileRef>,
     pub body: String,

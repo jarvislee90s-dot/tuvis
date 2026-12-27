@@ -4,16 +4,31 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
 
 static MANAGED: Mutex<Option<std::sync::Weak<Runtime>>> = Mutex::new(None);
+// 消息票仅驻留当前进程。授权替换在启动门与写库锁内推进代际，避免 A→B→A 复活；
+// 不清决定票、原动作登记或已可能投递的临时端。
+static DEV_GRANT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) fn dev_grant_epoch() -> u64 {
+    DEV_GRANT_EPOCH.load(Ordering::Acquire)
+}
+pub(crate) fn advance_dev_grant() {
+    crate::services::antigravity_control::transport::invalidate_pending(None);
+    DEV_GRANT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn shutdown() {
-    EXITING.store(true, Ordering::Release);
+    {
+        let _gate = crate::services::antigravity_control::transport::lock_launch_gate();
+        EXITING.store(true, Ordering::Release);
+        crate::services::antigravity_control::transport::invalidate_pending(None);
+    }
     let current = MANAGED
         .lock()
         .ok()
@@ -44,7 +59,10 @@ pub(crate) async fn stop_owner(owner: tokio::task::Id) {
         .and_then(|slot| slot.as_ref()?.upgrade());
     if let Some(rt) = current.filter(|r| r.owner == Some(owner)) {
         let _ = tokio::task::spawn_blocking(move || {
+            // 监听退役与最终启动串行：启动门在外，监听槽/DB 在内；已创建客户端在门外回收。
+            let launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
             rt.close();
+            drop(launch_gate);
             if !crate::services::antigravity_control::transport::cancel_owned(
                 Some(rt.epoch),
                 None,
@@ -93,6 +111,7 @@ impl Drop for Listener {
 }
 
 struct MessageTicket {
+    dev_grant_epoch: u64,
     expiry: Instant,
     session: String,
     target: Target,
@@ -101,10 +120,52 @@ struct MessageTicket {
     generation: i64,
     // 仅普通消息视图可授予；管理票和内部认领票不能借临界状态变化取得新增资格。
     can_add: bool,
+    /// 是否曾获得直发资格（`sendState=ready`）。非 ready 的视图票据不得凭窗口转闲升级为直发。
+    direct_send: bool,
 }
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestProbe {
+    missed: std::sync::atomic::AtomicUsize,
+    effect_entered: std::sync::atomic::AtomicUsize,
+    follower_entered: std::sync::atomic::AtomicUsize,
+}
+#[cfg(test)]
+impl TestProbe {
+    pub(crate) fn reset(&self) {
+        self.missed.store(0, Ordering::SeqCst);
+        self.effect_entered.store(0, Ordering::SeqCst);
+        self.follower_entered.store(0, Ordering::SeqCst);
+    }
+    pub(crate) fn note_missed(&self) {
+        self.missed.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn note_effect(&self) {
+        self.effect_entered.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn note_follower(&self) {
+        self.follower_entered.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn missed(&self) -> usize {
+        self.missed.load(Ordering::SeqCst)
+    }
+    pub(crate) fn effect_entered(&self) -> usize {
+        self.effect_entered.load(Ordering::SeqCst)
+    }
+    pub(crate) fn follower_entered(&self) -> usize {
+        self.follower_entered.load(Ordering::SeqCst)
+    }
+}
+
+type InflightActions = HashMap<(String, String, String), Arc<(Mutex<FlightState>, Condvar)>>;
 
 pub(crate) struct Runtime {
     signal: tokio::sync::Notify,
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    pub(in crate::remote) pretool: super::pretool::Hub,
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    pretool_tickets: Mutex<HashMap<String, (String, super::pretool::Review)>>,
     pub epoch: u64,
     owner: Option<tokio::task::Id>,
     open: AtomicBool,
@@ -128,6 +189,8 @@ pub(crate) struct Runtime {
     decision_tickets: Mutex<HashMap<String, (Instant, String, DecisionTicket)>>,
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     upload_rates: Mutex<HashMap<String, (Instant, u32)>>,
+    // 同设备/主机/动作 ID 的短时在途登记归并；等待者不占数据库或启动门。
+    inflight_actions: Mutex<InflightActions>,
     #[cfg(test)]
     pub after_view: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -142,6 +205,8 @@ pub(crate) struct Runtime {
     pub mode_fixture: Option<Arc<ModeFixture>>,
     #[cfg(test)]
     pub upload_writes: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pub(crate) test_probe: TestProbe,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,10 +434,129 @@ pub(super) fn issued_for(token: &str, actor: &str, host: &str, sid: &str, paired
         .verify_slice(&bytes)
         .is_ok()
 }
+#[derive(Default)]
+pub(super) struct FlightState {
+    done: bool,
+    registered: bool,
+}
+pub(super) enum FollowerState {
+    Registered,
+    Waited,
+    Pending,
+}
+pub(super) enum ActionFlightEntry {
+    Leader(ActionFlight),
+    /// 跟随者仅取得等待句柄；不得持数据库/启动门，也不得晋升为执行者。
+    Follower(ActionFollower),
+}
+
+pub(super) struct ActionFollower {
+    flight: Arc<(Mutex<FlightState>, Condvar)>,
+}
+impl ActionFollower {
+    /// 单次短等观察首个请求是否已登记、已结束，或仍待处理。
+    pub(super) fn poll(&self, timeout: Duration) -> FollowerState {
+        let mut state = self
+            .flight
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.registered {
+            return FollowerState::Registered;
+        }
+        if state.done {
+            return FollowerState::Waited;
+        }
+        if timeout.is_zero() {
+            return FollowerState::Pending;
+        }
+        let next = match self.flight.1.wait_timeout(state, timeout) {
+            Ok((next, _)) => next,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        state = next;
+        if state.registered {
+            FollowerState::Registered
+        } else if state.done {
+            FollowerState::Waited
+        } else {
+            FollowerState::Pending
+        }
+    }
+}
+
+/// 首个请求持有唯一登记权；登记后立即唤醒跟随者仅做只读核对，Drop 时唤醒剩余等待者。
+/// 跟随者不持有数据库连接或启动门。
+pub(super) struct ActionFlight {
+    rt: Arc<Runtime>,
+    key: (String, String, String),
+    flight: Arc<(Mutex<FlightState>, Condvar)>,
+}
+
+impl ActionFlight {
+    /// 原动作登记事务已提交（或已存在原动作）后唤醒跟随者，不等待后续执行完成。
+    pub(super) fn registered(&self) {
+        let mut state = self
+            .flight
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.registered {
+            state.registered = true;
+            self.flight.1.notify_all();
+        }
+    }
+}
+
+impl Drop for ActionFlight {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.rt.inflight_actions.lock() {
+            if map
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            {
+                map.remove(&self.key);
+            }
+        }
+        let mut state = self
+            .flight
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.done = true;
+        self.flight.1.notify_all();
+    }
+}
+
+pub(super) fn enter_action(rt: &Arc<Runtime>, key: (String, String, String)) -> ActionFlightEntry {
+    let mut map = match rt.inflight_actions.lock() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(flight) = map.get(&key).cloned() {
+        drop(map);
+        #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+        crate::r6_harness::flow::flight_waiter_entered();
+        return ActionFlightEntry::Follower(ActionFollower { flight });
+    }
+    let flight = Arc::new((Mutex::new(FlightState::default()), Condvar::new()));
+    map.insert(key.clone(), flight.clone());
+    drop(map);
+    ActionFlightEntry::Leader(ActionFlight {
+        rt: Arc::clone(rt),
+        key,
+        flight,
+    })
+}
+
 impl Runtime {
     pub(crate) fn new() -> Self {
         Self {
             signal: Default::default(),
+            #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+            pretool: Default::default(),
+            #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+            pretool_tickets: Default::default(),
             owner: None,
             epoch: rand::random::<u64>().max(1),
             open: AtomicBool::new(true),
@@ -385,6 +569,7 @@ impl Runtime {
             decision_tickets: Mutex::default(),
             rates: Mutex::default(),
             upload_rates: Mutex::default(),
+            inflight_actions: Mutex::default(),
             #[cfg(windows)]
             control: None,
             #[cfg(test)]
@@ -401,14 +586,31 @@ impl Runtime {
             mode_fixture: None,
             #[cfg(test)]
             upload_writes: Default::default(),
+            #[cfg(test)]
+            test_probe: Default::default(),
         }
     }
+    /// 与登记事务共用短同步边界：调用方持有时，登记不会在签票/读取资格之间插入。
+    pub(super) fn registration_boundary(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, StatusCode> {
+        let guard = self.acceptance.lock().map_err(|_| BUSY)?;
+        self.current()?;
+        Ok(guard)
+    }
+
     pub(super) fn invalidate_tickets(&self, device: Option<&str>) {
+        // 与最终启动边界串行：撤权先取启动门（可重入，避免复核路径自锁），再清票据并回收。
+        let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
         if let Ok(mut tickets) = self.tickets.lock() {
             tickets.retain(|_, v| device.is_some_and(|id| id != v.target.device));
         }
         if let Ok(mut tickets) = self.app_tickets.lock() {
             tickets.retain(|_, (_, _, v)| device.is_some_and(|id| id != v.device));
+        }
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        if let Ok(mut tickets) = self.pretool_tickets.lock() {
+            tickets.retain(|_, (owner, _)| device.is_some_and(|id| id != owner));
         }
         if let Ok(mut tickets) = self.decision_tickets.lock() {
             tickets.retain(|_, (_, _, v)| device.is_some_and(|id| id != v.device));
@@ -432,6 +634,11 @@ impl Runtime {
         }
         grants.insert(token.into(), (epoch, now + Duration::from_secs(90)));
         Ok(())
+    }
+    pub(super) fn launch_expiry(&self, token: &str) -> Option<Instant> {
+        let expiry = self.tickets.lock().ok()?.get(token)?.expiry;
+        let tool = self.tool_grants.lock().ok()?.get(token)?.1;
+        Some(expiry.min(tool))
     }
     pub(super) fn tool_granted(
         &self,
@@ -474,6 +681,7 @@ impl Runtime {
     }
     // 只有未进入回调的库互斥争用、或监听绑定事务回滚后的 SQLite busy 可以重新尝试。
     fn try_bind(&self, store: &pairing::DeviceStore) -> Result<BindState, ()> {
+        let _gate = crate::services::antigravity_control::transport::lock_launch_gate();
         let mut missed = false;
         let result = self.accept_turn(store, &mut missed, |c| {
             if let Some(bound) = self.store.get() {
@@ -510,11 +718,15 @@ impl Runtime {
         if epoch != self.epoch {
             return;
         }
+        // 与最终启动串行：退役监听代际先取启动门（可重入），再关闭接受资格。
+        let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
         let guard = self.acceptance.lock().unwrap_or_else(|e| e.into_inner());
         if !self.open.swap(false, Ordering::AcqRel) {
             return;
         }
         drop(guard);
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        self.pretool.stop();
         if self.owner.is_some() {
             crate::services::antigravity_control::transport::cancel_owned(
                 Some(epoch),
@@ -696,8 +908,25 @@ impl Runtime {
         generation: i64,
         can_add: bool,
     ) -> Result<String, StatusCode> {
+        self.issue_scoped_message_ticket(sid, t, queue, attach, generation, can_add, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn issue_scoped_message_ticket(
+        &self,
+        sid: &str,
+        t: Target,
+        queue: bool,
+        attach: bool,
+        generation: i64,
+        can_add: bool,
+        direct_send: bool,
+    ) -> Result<String, StatusCode> {
+        let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
         let mut tickets = self.tickets.lock().map_err(|_| BUSY)?;
-        tickets.retain(|_, ticket| ticket.expiry > Instant::now());
+        tickets.retain(|_, ticket| {
+            ticket.dev_grant_epoch == dev_grant_epoch() && ticket.expiry > Instant::now()
+        });
         if tickets.len() >= 1024 {
             return Err(BUSY);
         }
@@ -713,6 +942,7 @@ impl Runtime {
         tickets.insert(
             token.clone(),
             MessageTicket {
+                dev_grant_epoch: dev_grant_epoch(),
                 expiry: Instant::now() + Duration::from_secs(90),
                 session: sid.into(),
                 target: t,
@@ -720,11 +950,15 @@ impl Runtime {
                 resume_revision: None,
                 generation,
                 can_add,
+                direct_send,
             },
         );
         Ok(token)
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(feature = "agy-r6-harness", debug_assertions, target_os = "macos")
+    ))]
     pub(crate) fn expire_for_test(&self, token: &str) {
         self.tickets.lock().unwrap().get_mut(token).unwrap().expiry = Instant::now();
     }
@@ -744,11 +978,35 @@ impl Runtime {
     pub(super) fn ticket(&self, sid: &str, token: &str) -> Result<Target, StatusCode> {
         self.ticket_for(sid, token, false)
     }
+    pub(super) fn deny_direct_send(&self, token: &str) {
+        if let Ok(mut m) = self.tickets.lock() {
+            if let Some(t) = m.get_mut(token) {
+                t.direct_send = false;
+            }
+        }
+    }
+
+    pub(super) fn can_direct_send(&self, token: &str) -> bool {
+        self.tickets
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(token).map(|t| {
+                    t.dev_grant_epoch == dev_grant_epoch()
+                        && t.expiry > Instant::now()
+                        && t.direct_send
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub(super) fn can_add_message(&self, token: &str) -> bool {
         self.tickets.lock().ok().is_some_and(|tickets| {
-            tickets
-                .get(token)
-                .is_some_and(|ticket| ticket.can_add && ticket.expiry > Instant::now())
+            tickets.get(token).is_some_and(|ticket| {
+                ticket.dev_grant_epoch == dev_grant_epoch()
+                    && ticket.can_add
+                    && ticket.expiry > Instant::now()
+            })
         })
     }
 
@@ -796,7 +1054,11 @@ impl Runtime {
             .lock()
             .map_err(|_| BUSY)?
             .get(token)
-            .filter(|ticket| ticket.expiry > Instant::now() && ticket.session == sid)
+            .filter(|ticket| {
+                ticket.dev_grant_epoch == dev_grant_epoch()
+                    && ticket.expiry > Instant::now()
+                    && ticket.session == sid
+            })
             .map(|ticket| {
                 if !attach || ticket.attach {
                     Ok(ticket.target.clone())
@@ -858,6 +1120,51 @@ impl Runtime {
             .ok_or(STALE)
     }
 
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    pub(super) fn issue_pretool(
+        &self,
+        actor: &str,
+        host: &str,
+        sid: &str,
+        review: super::pretool::Review,
+    ) -> Result<String, StatusCode> {
+        self.current()?;
+        let mut tickets = self.pretool_tickets.lock().map_err(|_| BUSY)?;
+        let now = Instant::now();
+        tickets.retain(|_, (_, r)| r.expires_at > now);
+        if review.expires_at <= now {
+            return Err(STALE);
+        }
+        if tickets.len() >= 1024 {
+            return Err(BUSY);
+        }
+        let nonce = format!(
+            "d-pretool-{}",
+            URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>())
+        );
+        let tag = origin_tag(actor, host, sid, review.pairing, &nonce)
+            .finalize()
+            .into_bytes();
+        let token = format!("{nonce}.{}", URL_SAFE_NO_PAD.encode(tag));
+        tickets.insert(token.clone(), (actor.into(), review));
+        Ok(token)
+    }
+
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    pub(super) fn pretool_review(
+        &self,
+        token: &str,
+    ) -> Result<Option<super::pretool::Review>, StatusCode> {
+        self.current()?;
+        Ok(self
+            .pretool_tickets
+            .lock()
+            .map_err(|_| BUSY)?
+            .get(token)
+            .filter(|(_, r)| r.expires_at > Instant::now())
+            .map(|(_, r)| r.clone()))
+    }
+
     pub(super) fn issue_decision_view(
         &self,
         sid: &str,
@@ -892,7 +1199,11 @@ impl Runtime {
             .lock()
             .map_err(|_| BUSY)?
             .get(token)
-            .filter(|ticket| ticket.expiry > Instant::now() && ticket.session == sid)
+            .filter(|ticket| {
+                ticket.dev_grant_epoch == dev_grant_epoch()
+                    && ticket.expiry > Instant::now()
+                    && ticket.session == sid
+            })
             .map(|ticket| ticket.expiry)
             .ok_or(STALE)?;
         let mut tickets = self.decision_tickets.lock().map_err(|_| BUSY)?;
@@ -1074,6 +1385,10 @@ impl Listener {
                 return None;
             }
             *current = Some(Arc::downgrade(&self.0));
+        }
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        if bound && self.0.owner.is_some() && matches!(state.store, pairing::DeviceStore::Global) {
+            super::pretool::start(&state, &self.0);
         }
         if !dispatch::has_provider(&self.0) {
             return None;

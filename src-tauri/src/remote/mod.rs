@@ -9,6 +9,9 @@ pub mod attachment_fixtures;
 pub mod attachments;
 pub mod candidate_read_scope;
 pub mod codex_adapt;
+#[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+#[path = "../r6_harness.rs"]
+pub mod r6_harness;
 // Windows Codex App 纯文本新动作路由策略（M2 dev 原生优先）：纯判定，不读 SQLite、
 // 不启动 reader、不找 PID。GET/POST 共用同一判定，避免两处各写一套排序。
 pub mod codex_app_text_route;
@@ -1738,6 +1741,14 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // NQ 候选（Task 1）：A 专用源优先，绝不启动通用历史扫描；普通实例仍读扫描
         // 总线成功快照，候选读取范围生效时按批准会话白名单过滤。
         session_source: Box::new(|| {
+            #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+            if let Some(board) = r6_harness::pretool::browser_board() {
+                return board.data;
+            }
+            #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+            if r6_harness::browser::active() {
+                return r6_harness::browser::board().data;
+            }
             if let Some(resp) = nq_a_session_source() {
                 return resp;
             }
@@ -1745,9 +1756,23 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
             scope_filter_sessions(snap)
         }),
         // 看板与 SSE 首帧同源：行、冻结创建身份和版本从同一份 Arc 取出。
-        board_snapshot_source: Some(Box::new(crate::adapter::scan_bus::current_board_snapshot)),
+        board_snapshot_source: Some(Box::new(|| {
+            #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+            if let Some(board) = r6_harness::pretool::browser_board() {
+                return board;
+            }
+            #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+            if r6_harness::browser::active() {
+                return r6_harness::browser::board();
+            }
+            crate::adapter::scan_bus::current_board_snapshot()
+        })),
         // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）。
         fresh_session_snapshot: Box::new(|mode| {
+            #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+            if let Some(snap) = r6_harness::snapshot() {
+                return snap;
+            }
             if let Some(resp) = nq_a_session_source() {
                 let snap = crate::adapter::scan_bus::current_snapshot_or_arc();
                 let mut out = crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap);
@@ -4472,7 +4497,10 @@ fn prepare_stop(
             }
         },
         move || {
+            // 停机吊销同样与 Antigravity 最终启动串行（启动门在外、DB 在内）。
+            let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
             let _ = st_store.revoke_all_gated(); // 吊销失败仅忽略，不阻断停机
+            crate::remote::antigravity_control::runtime::invalidate(None);
         },
         stop_channels,
         // M4 T3：电源锁随远程关闭释放（caffeinate kill / 执行状态清除 + 磁盘代设还原）
@@ -4594,11 +4622,16 @@ async fn stop_server(revoke: bool, revision: u64) -> Result<bool, String> {
         tokio::pin!(changed);
         changed.as_mut().enable();
         let claim = {
+            // 摘槽即撤销监听资格：与 Antigravity 最终启动边界串行（门在槽外，await 前释放）。
+            let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
             let mut slot = SERVER_HANDLE.lock().unwrap();
             if SERVER_INTENT_REVISION.load(SeqCst) != revision {
                 return Ok(false);
             }
-            ListenerReleaseClaim::begin(&slot).map(|release| (slot.take(), release))
+            ListenerReleaseClaim::begin(&slot).map(|release| {
+                crate::services::antigravity_control::transport::invalidate_pending(None);
+                (slot.take(), release)
+            })
         };
         match claim {
             Ok(claim) => break claim,
@@ -4607,10 +4640,13 @@ async fn stop_server(revoke: bool, revision: u64) -> Result<bool, String> {
     };
     #[cfg(not(windows))]
     let handle = {
+        // 摘槽即撤销监听资格：与 Antigravity 最终启动边界串行（门在槽外，await 前释放）。
+        let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
         let mut slot = SERVER_HANDLE.lock().unwrap();
         if SERVER_INTENT_REVISION.load(SeqCst) != revision {
             return Ok(false);
         }
+        crate::services::antigravity_control::transport::invalidate_pending(None);
         slot.take()
     };
     // 后台隧道启动尚未与本代清理共用认领边界，这里只排空监听。
@@ -4705,6 +4741,8 @@ async fn stop_server_hot_restart_with_disabled(
     allow_disabled: bool,
 ) -> Result<bool, String> {
     let (handle, release) = {
+        // 热重启摘槽与普通关闭一致：持启动门再取槽（门在槽外，await 前释放）。
+        let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
         let mut handle = SERVER_HANDLE.lock().unwrap();
         if SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst) != expected_revision
             || (!allow_disabled && expected_revision != 0 && expected_revision & 1 == 0)
@@ -4731,6 +4769,7 @@ async fn stop_server_hot_restart_with_disabled(
         let release = ListenerReleaseClaim::begin(&handle)?;
         #[cfg(not(windows))]
         let release = ();
+        crate::services::antigravity_control::transport::invalidate_pending(None);
         (handle.take(), release)
     };
     #[cfg(windows)]
@@ -5774,7 +5813,7 @@ fn host_payload(
 
 /// /m/api/v1/host 移动端装配（api.rs handler 直调）：host 部分与 remote_status 同源
 /// （P8 数据同源红线：禁止复制聚合逻辑），状态键（enabled/bind/…）移动端不需要，不返回
-fn host_info() -> serde_json::Value {
+pub(crate) fn host_info() -> serde_json::Value {
     host_payload(
         || crate::database::dao::settings::get_setting(KEY_HOST_NAME),
         crate::database::dao::agent_tool::enabled_tool_ids,
@@ -5789,6 +5828,10 @@ fn host_info() -> serde_json::Value {
 /// 可解析，唯一权威），与 session-create 工具门同一函数——两道门不会漂移出
 /// 不同答案。
 fn installed_create_tools() -> Vec<String> {
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    if r6_harness::active() {
+        return Vec::new();
+    }
     crate::inject::create::CREATE_TOOLS
         .iter()
         .filter(|&&t| match t {
@@ -5867,6 +5910,8 @@ pub fn remote_revoke_device(id: String) -> Result<(), String> {
             crate::services::codex_question_skip::live::LiveFactKey::Device(id.clone()),
         )
         .ok();
+    // 设备吊销与最终启动串行：先取启动门再写库与清票。
+    let _launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
     let result = STATE.store.revoke_device_gated(&id);
     if let Some(update) = update {
         let observed = match &result {
@@ -5903,6 +5948,8 @@ fn revoke_all_and_disconnect() -> Result<(usize, usize), String> {
     use crate::services::codex_question_skip::live::{
         LiveFact as QSLiveFact, LiveFactKey as QSLiveFactKey, LiveRefusal as QSLiveRefusal,
     };
+    // 与 Antigravity 最终启动串行：启动门在外、DB 在内；批量吊销/重置/改 PIN 都走这里。
+    let launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
     let device_ids: Vec<String> = STATE
         .store
         .with(|c| {
@@ -5925,6 +5972,7 @@ fn revoke_all_and_disconnect() -> Result<(usize, usize), String> {
         .collect();
     let result = STATE.store.revoke_all_gated();
     antigravity_control::runtime::invalidate(None);
+    drop(launch_gate);
     let revoked_ok = result.is_ok();
     for update in tickets {
         let observed = if revoked_ok {

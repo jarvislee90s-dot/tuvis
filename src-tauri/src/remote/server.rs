@@ -2628,6 +2628,9 @@ pub fn mac_p1_fixture_router(
         .route("/m/p1-fixture", get(|| async {
             axum::response::Html(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Mac P1 合成夹具</title><h1>Mac P1 合成夹具</h1><p>先在此浏览器打开 <a href="/m/">Tuvis 配对页</a> 完成配对。</p><button id="advance">给合成 A 增加一条落盘回复</button><p id="status" role="status"></p><script>document.getElementById('advance').onclick=async()=>{const r=await fetch('/m/api/v1/fixture/advance',{method:'POST'});document.getElementById('status').textContent=r.ok?'合成 A 已更新。在手机刷新 A。':'更新失败，请先完成配对。'}</script></html>"#)
         }))
+        .layer(axum::Extension(Arc::new(
+            super::antigravity_control::runtime::Runtime::new(),
+        )))
         .layer(axum::middleware::from_fn(mac_p1_fixture_cookie))
         .with_state(state)
 }
@@ -2677,6 +2680,7 @@ async fn mac_p1_fixture_cookie(
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 async fn mac_p1_fixture_upload(
+    runtime: axum::Extension<Arc<super::antigravity_control::runtime::Runtime>>,
     axum::extract::State(state): axum::extract::State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
     raw: axum::extract::RawQuery,
@@ -2686,7 +2690,16 @@ async fn mac_p1_fixture_upload(
     if query.get("interaction_route").map(String::as_str) != Some("codex_desktop_staging") {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
-    api::session_attachment(axum::extract::State(state), None, headers, raw, query, body).await
+    api::session_attachment(
+        runtime,
+        axum::extract::State(state),
+        None,
+        headers,
+        raw,
+        query,
+        body,
+    )
+    .await
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -4511,6 +4524,8 @@ pub(crate) mod tests {
     mod antigravity_control;
     #[path = "antigravity_readonly.rs"]
     mod antigravity_readonly;
+    #[path = "tests_r4_wp2.rs"]
+    mod tests_r4_wp2;
 
     // Keep fixtures on the production router assembly; inject only their own
     // inactive or synthetic runtime, never a production provider override.

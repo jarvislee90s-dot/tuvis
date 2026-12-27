@@ -143,6 +143,15 @@ async fn agy_p4_t23_independent_approval_without_send() {
     let binding = view["binding"].as_str().unwrap().to_owned();
     assert!(binding.starts_with("d-"));
 
+    assert_eq!(view["operationStatus"]["approve"]["availability"], "ready");
+    assert_eq!(view["operationStatus"]["reject"]["availability"], "blocked");
+    assert_ne!(view["operationStatus"]["send"]["availability"], "ready");
+    for (id, revision) in [("another", "r1"), ("req-A", "r2")] {
+        let body = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"binding":binding,
+            "actionId":format!("wrong-{id}"),"kind":"approve","turn":"t1","id":id,"revision":revision});
+        assert_eq!(post_json(&app, POST, &cookie, &body).await.0, 409);
+        assert_eq!(pf.write_count.load(Ordering::SeqCst), 0);
+    }
     // Reject 未获独立授权 → 拒绝且零效果
     let (rej_status, _) = post_json(
         &app,
@@ -1311,6 +1320,9 @@ async fn agy_p4_t23_shared_pending_blocks_old_send_and_queue() {
 
 #[tokio::test]
 async fn agy_p4_t25_shared_foreign_mode_not_attached() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let (scope, view_id, turn) = shared_identity(&h).await;
     let mut rt = shared_runtime(&h);
@@ -1928,6 +1940,9 @@ async fn agy_p4_t23_f4_unknown_is_preserved() {
 
 #[tokio::test]
 async fn agy_p4_t23_f4_unowned_or_unobserved_ticket_is_not_registered() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut h = Harness::new();
     let send = h.action().await;
     let other = paired_cookie(&h.state, "other-f4");
@@ -2081,4 +2096,21 @@ async fn agy_p4_t28_r5_pending_hides_management() {
         Some(make_pending_permission(&pf.turn, "r", "v", vec!["approve"]));
     let v = h.call(VIEW, None, 200).await;
     assert_eq!(v["allowed"], json!(["approve"]), "{v}");
+}
+
+#[tokio::test]
+async fn agy_r6_t07_04_queue_ticket_cannot_become_direct() {
+    let h = Harness::new();
+    *h.fixture().queue.lock().unwrap() = true;
+    *h.busy.lock().unwrap() = true;
+    let busy = h.call(VIEW, None, 200).await;
+    assert_eq!(busy["allowed"], json!(["queue"]));
+    assert!(busy["binding"].as_str().unwrap().starts_with("q-"));
+    assert_eq!(busy["operationStatus"]["queue"]["availability"], "ready");
+    assert_ne!(busy["operationStatus"]["send"]["availability"], "ready");
+    *h.busy.lock().unwrap() = false;
+    let body = send_from(&busy);
+    h.call(POST, Some(&body.to_string()), 409).await;
+    assert_eq!(h.count(), 0);
+    assert_eq!(h.call(GET, None, 200).await["state"], "notSent");
 }

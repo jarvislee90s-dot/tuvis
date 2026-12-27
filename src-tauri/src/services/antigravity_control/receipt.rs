@@ -1,21 +1,37 @@
 //! 只读核销。正式关联只能由已核实的同实例适配器提供，不能从请求或正文推断。
-use crate::{
-    database::dao::antigravity_control::{
-        digest, phase, settle_tx, unknown_tx, ActionKey, ReceiptReason,
-    },
-    monitor::antigravity::transcript,
-    session::ProcessForm,
-};
+use super::trace::{Outcome as TraceOutcome, Trace};
+pub(crate) use crate::database::dao::antigravity_control::ReceiptReason;
+use crate::database::dao::antigravity_control::{digest, phase, settle_tx, unknown_tx, ActionKey};
+use crate::{monitor::antigravity::transcript, session::ProcessForm};
 use rusqlite::{params, Connection, Result, Transaction, TransactionBehavior};
 use std::{io::Read, path::Path};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     NotSent,
+    /// 已证明尚未创建客户端，但首次 notSent 结算因暂态存储故障失败并已交给监督队列重试。
+    /// 上层不得把它当作“可能已启动”写 unknown 或抢占原 Fresh 责任。
+    Settling,
     Accepted,
     Applied,
     Unknown,
 }
+/// 正文没有唯一原生动作 ID，分类结果不包含 applied。
+#[derive(Debug, PartialEq, Eq)]
+enum MatchResult {
+    Checking,
+    Observed,
+    Unknown,
+}
+fn classify_match(matches: usize, valid: bool, ambiguous: bool, expired: bool) -> MatchResult {
+    match matches {
+        _ if !valid || ambiguous || expired => MatchResult::Unknown,
+        0 => MatchResult::Checking,
+        1 => MatchResult::Observed,
+        _ => MatchResult::Unknown,
+    }
+}
+
 pub(crate) fn classify_receipt(
     attempted: bool,
     accepted: bool,
@@ -51,7 +67,7 @@ pub(crate) fn owner(key: ActionKey<'_>, t: &Target<'_>) -> String {
 }
 
 const LIMIT: u64 = 8 * 1024 * 1024;
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 struct Stamp {
     identity: String,
     len: u64,
@@ -126,7 +142,97 @@ fn stamp(f: &std::fs::File, expected: &Path) -> Option<Stamp> {
     })
 }
 
-fn read(t: &Target<'_>) -> Option<(String, String)> {
+fn digest_bytes(domain: &str, fields: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in ["tuvis.agy.v1", domain]
+        .into_iter()
+        .map(|s| s.as_bytes().to_vec())
+        .chain(fields.iter().map(|f| f.to_vec()))
+    {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(&part);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadFail {
+    Changed,
+    Invalid,
+}
+
+fn read_bytes(t: &Target<'_>) -> Result<(String, Vec<u8>), ReadFail> {
+    use crate::monitor::jsonl::open_nofollow_under;
+    use std::io::Read;
+    let path = transcript::file(t.dir, t.root)
+        .map_err(|_| ReadFail::Invalid)?
+        .ok_or(ReadFail::Invalid)?;
+    let expected = t
+        .dir
+        .canonicalize()
+        .map_err(|_| ReadFail::Invalid)?
+        .join(path.strip_prefix(t.dir).map_err(|_| ReadFail::Invalid)?);
+    let f = open_nofollow_under(t.dir, &path).map_err(|_| ReadFail::Invalid)?;
+    let before = stamp(&f, &expected).ok_or(ReadFail::Invalid)?;
+    if before.len > LIMIT {
+        return Err(ReadFail::Invalid);
+    }
+    let mut bytes = Vec::new();
+    (&f).take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadFail::Changed)?;
+    let reopened_stamp = open_nofollow_under(t.dir, &path)
+        .ok()
+        .and_then(|f2| stamp(&f2, &expected));
+    let changed = bytes.len() as u64 != before.len
+        || stamp(&f, &expected) != Some(before.clone())
+        || transcript::file(t.dir, t.root).ok().flatten() != Some(path.clone())
+        || reopened_stamp != Some(before.clone());
+    if changed {
+        return Err(ReadFail::Changed);
+    }
+    let form = match t.form {
+        ProcessForm::App => "app",
+        ProcessForm::Cli => "cli",
+    };
+    Ok((
+        digest(
+            "file",
+            &[
+                expected.to_str().ok_or(ReadFail::Invalid)?,
+                &before.identity,
+                form,
+            ],
+        ),
+        bytes,
+    ))
+}
+
+/// 跨进程复核只比较受信路径重新打开后的文件元数据，不重读正式记录。
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn revision(home: &Path, path: &Path) -> Option<String> {
+    let file = crate::monitor::jsonl::open_nofollow_under(home, path).ok()?;
+    let data = stamp(&file, &path.canonicalize().ok()?)?;
+    Some(digest(
+        "client-revision",
+        &[&serde_json::to_string(&data).ok()?],
+    ))
+}
+
+struct PinnedRecord {
+    file: std::fs::File,
+    stamp: Stamp,
+    expected: std::path::PathBuf,
+    path: std::path::PathBuf,
+    form: ProcessForm,
+}
+
+pub(super) fn read(t: &Target<'_>) -> Option<(String, String)> {
+    read_pinned(t).map(|(id, text, _)| (id, text))
+}
+
+fn read_pinned(t: &Target<'_>) -> Option<(String, String, PinnedRecord)> {
     use crate::monitor::jsonl::open_nofollow_under;
     let path = transcript::file(t.dir, t.root).ok()??;
     let expected = t
@@ -155,6 +261,13 @@ fn read(t: &Target<'_>) -> Option<(String, String)> {
     Some((
         digest("file", &[expected.to_str()?, &before.identity, form]),
         text,
+        PinnedRecord {
+            file: f,
+            stamp: before,
+            expected,
+            path,
+            form: t.form,
+        },
     ))
 }
 
@@ -215,6 +328,14 @@ fn rows(t: &Target<'_>, text: &str, offset: usize, links: &[Link]) -> Option<()>
 /// 只在 SQL 操作期间借连接，文件 I/O 和设备复核在锁外执行。
 pub(crate) trait Store {
     fn with_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> R;
+    /// 非阻塞尝试借库；DeviceStore 连接互斥被占用时返回 Ok(None)，绝不等待。
+    fn try_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> Result<Option<R>, ()> {
+        Ok(Some(self.with_db(f)))
+    }
+    /// 生产/内存设备库可在后台重新取得同一连接；临时单连接测试不提供重试句柄。
+    fn retry_store(&self) -> Option<crate::remote::pairing::DeviceStore> {
+        None
+    }
 }
 impl Store for Connection {
     fn with_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
@@ -224,6 +345,12 @@ impl Store for Connection {
 impl Store for crate::remote::pairing::DeviceStore {
     fn with_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
         self.with(f)
+    }
+    fn try_db<R>(&self, f: impl FnOnce(&Connection) -> R) -> Result<Option<R>, ()> {
+        self.try_available(f)
+    }
+    fn retry_store(&self) -> Option<crate::remote::pairing::DeviceStore> {
+        Some(self.clone())
     }
 }
 
@@ -238,13 +365,70 @@ pub(crate) fn begin_if(
     awaiting_submit: bool,
     check: impl FnOnce(&Transaction<'_>) -> Result<bool>,
 ) -> Result<bool> {
-    let Some((id, text)) = read(t) else {
+    let Some(watermark) = prepare_watermark(t) else {
         return Ok(false);
     };
-    if rows(t, &text, 0, &[]).is_none() {
-        return Ok(false);
+    begin_prepared_if(store, key, t, &watermark, awaiting_submit, check)
+}
+
+/// 水位预读固定原句柄。正文解析和前缀摘要全部在启动门与数据库事务外完成。
+pub(crate) struct Watermark {
+    pin: PinnedRecord,
+    identity: String,
+    prefix: String,
+}
+
+pub(crate) fn prepare_watermark(t: &Target<'_>) -> Option<Watermark> {
+    let (identity, text, pin) = read_pinned(t)?;
+    let rec = transcript::normalize_jsonl(
+        text.as_bytes(),
+        0,
+        transcript::RecordScope {
+            root: t.root,
+            form: t.form,
+        },
+        transcript::ScanLimits::default(),
+    )
+    .ok()?;
+    if rec.partial_tail {
+        return None;
     }
     let prefix = digest("prefix", &[&text]);
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    crate::r6_harness::watermark_prepared();
+    Some(Watermark {
+        pin,
+        identity,
+        prefix,
+    })
+}
+
+impl Watermark {
+    /// 门内仅校验原句柄及同路径重新打开的文件身份、长度和修订；不再读取 JSONL。
+    pub(crate) fn current(&self, t: &Target<'_>) -> bool {
+        let pin = &self.pin;
+        pin.form == t.form
+            && transcript::file(t.dir, t.root).ok().flatten().as_ref() == Some(&pin.path)
+            && stamp(&pin.file, &pin.expected).as_ref() == Some(&pin.stamp)
+            && crate::monitor::jsonl::open_nofollow_under(t.dir, &pin.path)
+                .ok()
+                .and_then(|f| stamp(&f, &pin.expected))
+                .as_ref()
+                == Some(&pin.stamp)
+    }
+}
+
+pub(crate) fn begin_prepared_if(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    t: &Target<'_>,
+    watermark: &Watermark,
+    awaiting_submit: bool,
+    check: impl FnOnce(&Transaction<'_>) -> Result<bool>,
+) -> Result<bool> {
+    if !watermark.current(t) {
+        return Ok(false);
+    }
     store.with_db(|c| {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         if !check(&tx)? {
@@ -261,9 +445,9 @@ pub(crate) fn begin_if(
                 key.2,
                 t.scope,
                 t.view,
-                id,
-                text.len() as i64,
-                prefix
+                watermark.identity,
+                watermark.pin.stamp.len as i64,
+                watermark.prefix
             ],
         )?;
         if inserted != 1 || !settle_tx(&tx, key, "reserved", "dispatching", None)? {
@@ -376,6 +560,431 @@ pub(crate) fn reconcile(
         Ok(result)
     })
 }
+/// 开发实测回读：只核对原动作、目标与正式记录，不产生任何重发。
+/// 本次证据是否确认「已观察到原会话更新」；与账本当前阶段分开，避免旧 observed 触发放闸。
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedOutcome {
+    pub phase: String,
+    pub confirmed: bool,
+}
+
+/// query 与后台 worker 共用原动作单飞核对（WP3 Task 10）：同动作同时至多一次完整回读，
+/// 并发 GET 复用已登记进行态（checking）不重发完整检查。
+static RECONCILE_SINGLEFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) struct ReconcileFlightGuard {
+    key: (String, String, String),
+}
+
+impl Drop for ReconcileFlightGuard {
+    fn drop(&mut self) {
+        if let Some(set) = RECONCILE_SINGLEFLIGHT.get() {
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+    }
+}
+
+pub(crate) fn reconcile_singleflight_claim(
+    key: &(String, String, String),
+) -> Option<ReconcileFlightGuard> {
+    let set = RECONCILE_SINGLEFLIGHT
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = match set.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if guard.insert(key.clone()) {
+        Some(ReconcileFlightGuard { key: key.clone() })
+    } else {
+        None
+    }
+}
+
+/// 独立复核原窗有效后才区分同根竞争。其他窗口缺帧只能否决新写。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ownership {
+    Valid,
+    Competing,
+    Invalid,
+}
+impl From<bool> for Ownership {
+    fn from(valid: bool) -> Self {
+        if valid {
+            Self::Valid
+        } else {
+            Self::Invalid
+        }
+    }
+}
+
+pub(crate) fn reconcile_observed<O: Into<Ownership>>(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    t: &Target<'_>,
+    body_digest: &str,
+    expired: bool,
+    current: impl FnMut() -> O,
+) -> Result<String, rusqlite::Error> {
+    Ok(reconcile_observed_evidence(store, key, t, body_digest, expired, current)?.phase)
+}
+
+pub(crate) fn reconcile_observed_evidence<O: Into<Ownership>>(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    t: &Target<'_>,
+    body_digest: &str,
+    expired: bool,
+    current: impl FnMut() -> O,
+) -> Result<ObservedOutcome, rusqlite::Error> {
+    let flight_key = (key.0.to_owned(), key.1.to_owned(), key.2.to_owned());
+    let Some(guard) = reconcile_singleflight_claim(&flight_key) else {
+        return Ok(ObservedOutcome {
+            phase: store.with_db(|c| readable_phase(c, key))?,
+            confirmed: false,
+        });
+    };
+    reconcile_in_flight(&guard, store, t, body_digest, expired, current)
+}
+
+pub(crate) fn reconcile_in_flight<O: Into<Ownership>>(
+    guard: &ReconcileFlightGuard,
+    store: &impl Store,
+    t: &Target<'_>,
+    body_digest: &str,
+    expired: bool,
+    mut current: impl FnMut() -> O,
+) -> Result<ObservedOutcome, rusqlite::Error> {
+    let key = (
+        guard.key.0.as_str(),
+        guard.key.1.as_str(),
+        guard.key.2.as_str(),
+    );
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    crate::r6_harness::flow::receipt_barrier();
+    // 以真实阶段判断是否可核对：awaitingSubmit 只是对外 reading 映射，不能被误判为
+    // 不可核对的 checking 而跳过观察结算。
+    let from = store.with_db(|c| phase(c, key))?;
+    if !matches!(
+        from.as_str(),
+        "dispatching" | "accepted" | "unknown" | "observed"
+    ) {
+        let phase = store.with_db(|c| readable_phase(c, key))?;
+        return Ok(ObservedOutcome {
+            phase,
+            confirmed: false,
+        });
+    }
+    let (id, len, prefix, scope, view): (String, u32, String, String, String) =
+        store.with_db(|c| {
+            c.query_row(
+                "SELECT identity,bytes,prefix,scope,view
+                 FROM agy_watermarks JOIN agy_actions USING(device,host,action)
+                 WHERE device=?1 AND host=?2 AND action=?3",
+                key,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+    let len = len as usize;
+    let before = if scope == t.scope && view == t.view {
+        current().into()
+    } else {
+        Ownership::Invalid
+    };
+    let target_before = before != Ownership::Invalid;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Evidence {
+        Verified { matches: usize, partial_tail: bool },
+        Retryable,
+        Invalid(ReceiptReason),
+    }
+    let trace = Trace::current();
+    let scan = trace.begin("D1.01");
+    let evidence = {
+        let snapshot = if target_before {
+            match read_bytes(t) {
+                Ok(v) => Some(Ok(v)),
+                Err(ReadFail::Changed) => Some(Err(())),
+                Err(ReadFail::Invalid) => None,
+            }
+        } else {
+            None
+        };
+        match snapshot {
+            Some(Ok((actual, bytes)))
+                if actual == id
+                    && bytes
+                        .get(..len)
+                        .is_some_and(|p| digest_bytes("prefix", &[p]) == prefix) =>
+            {
+                match crate::monitor::antigravity::transcript::normalize_jsonl(
+                    &bytes,
+                    0,
+                    crate::monitor::antigravity::transcript::RecordScope {
+                        root: t.root,
+                        form: t.form,
+                    },
+                    crate::monitor::antigravity::transcript::ScanLimits::default(),
+                ) {
+                    Ok(rec) => {
+                        match crate::monitor::antigravity::transcript::new_completed_inputs(
+                            &rec, len as u64,
+                        ) {
+                            Ok(inputs) => {
+                                let m = inputs
+                                    .iter()
+                                    .filter(|i| {
+                                        i.content.as_deref().is_some_and(|body| {
+                                            digest("dev-body", &[body]) == *body_digest
+                                        })
+                                    })
+                                    .count();
+                                Evidence::Verified {
+                                    matches: m,
+                                    partial_tail: rec.partial_tail,
+                                }
+                            }
+                            Err(_) => Evidence::Invalid(ReceiptReason::RecordInvalid),
+                        }
+                    }
+                    Err(crate::monitor::antigravity::transcript::RecordError::BudgetExceeded) => {
+                        Evidence::Invalid(ReceiptReason::RecordInvalid)
+                    }
+                    Err(_) => Evidence::Invalid(ReceiptReason::RecordInvalid),
+                }
+            }
+            Some(Err(())) => Evidence::Retryable,
+            _ => Evidence::Invalid(ReceiptReason::ReferenceConflict),
+        }
+    };
+    match evidence {
+        Evidence::Verified {
+            partial_tail: false,
+            ..
+        } => scan.ok(),
+        Evidence::Verified {
+            partial_tail: true, ..
+        }
+        | Evidence::Retryable => scan.end(TraceOutcome::Unknown, "partial_tail"),
+        Evidence::Invalid(_) => scan.end(TraceOutcome::Blocked, "record_untrusted"),
+    }
+    let classify = trace.begin("D1.02");
+    let after = if target_before {
+        current().into()
+    } else {
+        Ownership::Invalid
+    };
+    let target_valid = target_before && after != Ownership::Invalid;
+    let competing = before == Ownership::Competing || after == Ownership::Competing;
+    // 归一化已排除尾部半行。它不能抹去完整行已证明的冲突，也不能参与正向认领。
+    let conflict = matches!(
+        evidence,
+        Evidence::Verified { matches, .. } if matches > 1 || (matches > 0 && competing)
+    );
+    let outcome = match evidence {
+        Evidence::Verified {
+            partial_tail: true, ..
+        }
+        | Evidence::Retryable
+            if target_valid && !conflict =>
+        {
+            MatchResult::Checking
+        }
+        Evidence::Verified { matches, .. } => {
+            classify_match(matches, target_valid, conflict, expired)
+        }
+        Evidence::Invalid(_) => classify_match(0, target_valid, true, expired),
+        Evidence::Retryable => MatchResult::Unknown,
+    };
+    let confirmed = outcome == MatchResult::Observed;
+    match outcome {
+        MatchResult::Observed => classify.ok(),
+        MatchResult::Checking => classify.end(TraceOutcome::Unknown, "no_match"),
+        MatchResult::Unknown if !target_valid => {
+            classify.end(TraceOutcome::Blocked, "target_changed")
+        }
+        MatchResult::Unknown => classify.end(TraceOutcome::Unknown, "ambiguous"),
+    }
+    store.with_db(|c| {
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        // 事务内按真实阶段结算（awaitingSubmit 只是对外 reading 映射，不能作为更新条件）。
+        let actual = phase(&tx, key)?;
+        if !matches!(
+            actual.as_str(),
+            "dispatching" | "accepted" | "unknown" | "observed"
+        ) {
+            let result = readable_phase(&tx, key)?;
+            tx.commit()?;
+            return Ok(ObservedOutcome {
+                phase: result,
+                confirmed: false,
+            });
+        }
+        // 人工结算和确证的冲突都不可被迟到读改写。普通超时允许以后只读补证。
+        let frozen: bool = tx.query_row(
+            "SELECT coalesce(reason IN ('manualNotObserved','manualConfirm','evidence_conflict'),0)
+             FROM agy_actions WHERE device=?1 AND host=?2 AND action=?3",
+            key,
+            |r| r.get(0),
+        )?;
+        if frozen || conflict {
+            if !frozen && conflict {
+                use crate::database::dao::antigravity_control as ledger;
+                if actual == "unknown" {
+                    ledger::checked(tx.execute(
+                        "UPDATE agy_actions SET reason='evidence_conflict'
+                        WHERE device=?1 AND host=?2 AND action=?3 AND phase='unknown'",
+                        key,
+                    )?)?;
+                    ledger::audit_with_reason(
+                        &tx,
+                        key,
+                        "unknown",
+                        chrono::Utc::now().timestamp_millis(),
+                        Some("evidence_conflict"),
+                    )?;
+                } else if !ledger::settle_with_reason(
+                    &tx,
+                    key,
+                    &actual,
+                    "unknown",
+                    None,
+                    Some("evidence_conflict"),
+                )? {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+            let phase = readable_phase(&tx, key)?;
+            tx.commit()?;
+            return Ok(ObservedOutcome {
+                phase,
+                confirmed: false,
+            });
+        }
+        match outcome {
+            // 只读核对确认原会话出现正式输入：dispatching/accepted 结算为 observed；
+            // 已 unknown 的动作（如重启恢复后尚未核对）也可凭本次有效证据回到 observed，
+            // 由用户人工确认，不自动重发、不冒充 applied。
+            MatchResult::Observed
+                if matches!(actual.as_str(), "dispatching" | "accepted" | "unknown") =>
+            {
+                let _ = settle_tx(&tx, key, &actual, "observed", None)?;
+            }
+            MatchResult::Checking => {
+                // 尚无正式记录证据：保持 checking（dispatching）/ unknown / observed，不写 accepted。
+            }
+            MatchResult::Observed => {}
+            MatchResult::Unknown => {
+                let carried = match &evidence {
+                    Evidence::Invalid(r) => Some(*r),
+                    _ => None,
+                };
+                let reason = if !target_valid {
+                    ReceiptReason::TargetInvalid
+                } else if let Some(r) = carried {
+                    r
+                } else if expired {
+                    ReceiptReason::ReceiptTimeout
+                } else {
+                    ReceiptReason::ReferenceConflict
+                };
+                // 已取得 observed 业务证据时，短暂目标/读取失败不得降级抹去证据；
+                // 仅未观察到的 dispatching/accepted 在超时或无效时进入 unknown。
+                if matches!(actual.as_str(), "dispatching" | "accepted") {
+                    let _ = unknown_tx(&tx, key, &actual, reason)?;
+                }
+            }
+        }
+        let result = readable_phase(&tx, key)?;
+        tx.commit()?;
+        Ok(ObservedOutcome {
+            phase: result,
+            confirmed,
+        })
+    })
+}
+
+/// 本次证据确认 observed 后，在事务内复核原动作阶段仍为 observed/applied 并按所有者释放闸。
+/// 并发查询已把动作降级为 unknown 时返回 false，不释放等待闸。
+pub(crate) fn finalize_observed_release(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    device: &str,
+    host: &str,
+    action: &str,
+) -> Result<bool, rusqlite::Error> {
+    store.with_db(|c| {
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        let actual = phase(&tx, key)?;
+        if !matches!(actual.as_str(), "observed" | "applied") {
+            tx.commit()?;
+            return Ok(false);
+        }
+        crate::remote::antigravity_control::outbox::release_waiting(&tx, device, host, action)?;
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+/// 最终结算：按数据库真实阶段（不把 awaitingSubmit 折叠为 checking）将未观察到
+/// 正式输入的未确认动作统一降为 unknown；已 observed 的业务证据保留不降级。
+pub(crate) fn finalize_unknown(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    reason: ReceiptReason,
+) -> Result<String, rusqlite::Error> {
+    store.with_db(|c| {
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        let from = phase(&tx, key)?;
+        // 已 observed 的业务证据不因最终结算失败或客户端未退出而抹去。
+        if matches!(from.as_str(), "dispatching" | "accepted" | "unknown") && from != "unknown" {
+            let _ = unknown_tx(&tx, key, &from, reason)?;
+        }
+        let result = phase(&tx, key)?;
+        tx.commit()?;
+        Ok(result)
+    })
+}
+
+/// 最终降级与按所有者释放 lane 等待闸在同一事务完成；失败时保留原状态与阻断。
+/// observed 已有业务证据时保留 observed（仅释放本动作等待闸），不抹去已观察事实。
+pub(crate) fn finalize_unknown_release(
+    store: &impl Store,
+    key: ActionKey<'_>,
+    reason: ReceiptReason,
+    device: &str,
+    host: &str,
+    action: &str,
+) -> Result<String, rusqlite::Error> {
+    store.with_db(|c| {
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        let from = phase(&tx, key)?;
+        // 只有已进入可结算阶段才允许降级并释放 lane；reserved/notSent 等未提交阶段
+        // 不得因启动后错误而放闸（由原 Fresh/恢复路径处理）。
+        if !matches!(
+            from.as_str(),
+            "dispatching" | "accepted" | "unknown" | "observed"
+        ) {
+            let result = from.clone();
+            tx.commit()?;
+            return Ok(result);
+        }
+        // observed 已有业务证据：保留 observed，仅释放本动作等待闸，不降级抹去证据。
+        if matches!(from.as_str(), "dispatching" | "accepted") {
+            if !unknown_tx(&tx, key, &from, reason)? {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+        crate::remote::antigravity_control::outbox::release_waiting(&tx, device, host, action)?;
+        let result = phase(&tx, key)?;
+        tx.commit()?;
+        Ok(result)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +1317,331 @@ mod tests {
     #[test]
     fn agy_p4_t12_terminal() {
         exercise("terminal");
+    }
+}
+
+#[cfg(test)]
+mod r2_observed_tests {
+    use super::*;
+    use crate::database::{dao::antigravity_control::*, schema};
+
+    #[test]
+    fn agy_r6_t09_01_envelope_receipt() {
+        let wrapped = concat!(
+            "<USER_REQUEST>\nhi\n</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T13:30:27+08:00.\n</ADDITIONAL_METADATA>\n",
+            "<USER_SETTINGS_CHANGE>\nThe user changed setting …\n</USER_SETTINGS_CHANGE>"
+        );
+        let row = |index, id: &str, content: &str| {
+            let value = serde_json::json!({
+                "step_index":index,"message_id":id,"type":"USER_INPUT","status":"DONE",
+                "source":"USER_EXPLICIT","content":content,"created_at":"2026-12-26T05:30:27Z"
+            });
+            format!("{value}\r\n")
+        };
+        let old = row(0, "old", "hi");
+        let revised = row(1, "old", wrapped);
+        let new = row(2, "new", wrapped);
+        let duplicate = row(3, "other", "hi");
+        let malformed = row(4, "bad", &format!("{wrapped}\n<USER_SETTINGS_CHANGE>extra"));
+        for (suffix, expected) in [
+            (revised.clone(), "checking"),
+            (format!("{revised}{new}"), "observed"),
+            (format!("{new}{duplicate}"), "unknown"),
+            (format!("{duplicate}{malformed}"), "unknown"),
+            (duplicate.replace("USER_EXPLICIT", "SYSTEM"), "unknown"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = Connection::open_in_memory().unwrap();
+            schema::init(&c).unwrap();
+            let a = NewAction {
+                device: device_key("dev"),
+                device_name: "test".into(),
+                host: "h".into(),
+                action: "a".into(),
+                session: "card".into(),
+                scope: digest("scope", &[]),
+                view: digest("view", &[]),
+                kind: "send".into(),
+                fingerprint: digest("request", &[]),
+                phase: "reserved".into(),
+                created_ms: 1,
+            };
+            let key = (a.device.as_str(), "h", "a");
+            reserve(&c, &a).unwrap();
+            let target = Target {
+                dir: dir.path(),
+                root: "root",
+                form: ProcessForm::Cli,
+                scope: &a.scope,
+                view: &a.view,
+            };
+            let file = dir.path().join("brain/root").join(transcript::LOG);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &old).unwrap();
+            assert!(begin_if(&c, key, &target, true, |_| Ok(true)).unwrap());
+            let raw = format!("{old}{suffix}");
+            std::fs::write(&file, &raw).unwrap();
+            let body = digest("dev-body", &["hi"]);
+            let result =
+                reconcile_observed_evidence(&c, key, &target, &body, false, || true).unwrap();
+            assert_eq!(result.phase, expected);
+            assert_eq!(result.confirmed, expected == "observed");
+            assert_eq!(std::fs::read(&file).unwrap(), raw.as_bytes());
+            let stored: i64 = c
+                .query_row("SELECT bytes FROM agy_watermarks", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored, old.len() as i64);
+        }
+    }
+
+    #[test]
+    fn agy_r2_t18_observed_classification_never_fakes_accepted() {
+        // 0 匹配且未超时 → checking（不写 accepted）；超时 → unknown；1 匹配 → observed；>1 → unknown。
+        use MatchResult::*;
+        assert_eq!(classify_match(0, true, false, false), Checking);
+        assert_eq!(classify_match(0, true, false, true), Unknown);
+        assert_eq!(classify_match(1, true, false, false), Observed);
+        assert_eq!(classify_match(1, true, false, true), Unknown);
+        assert_eq!(classify_match(2, true, false, false), Unknown);
+        assert_eq!(classify_match(1, false, false, false), Unknown);
+        assert_eq!(classify_match(1, true, true, false), Unknown);
+    }
+
+    #[test]
+    fn agy_r2_t18_finalize_unknown_covers_observed_and_awaiting_submit() {
+        // observed 的业务证据保留不降级；awaitingSubmit 的 dispatching 按真实阶段降级 unknown。
+        let c = Connection::open_in_memory().unwrap();
+        schema::init(&c).unwrap();
+        for (target_phase, reason) in [("observed", None), ("dispatching", Some("awaitingSubmit"))]
+        {
+            let a = NewAction {
+                device: device_key("dev"),
+                device_name: "test".into(),
+                host: "h".into(),
+                action: "a".into(),
+                session: "card".into(),
+                scope: digest("scope", &[]),
+                view: digest("view", &[]),
+                kind: "send".into(),
+                fingerprint: digest("request", &[]),
+                phase: "reserved".into(),
+                created_ms: 1,
+            };
+            let key = (a.device.as_str(), "h", "a");
+            c.execute("DELETE FROM agy_actions", []).unwrap();
+            reserve(&c, &a).unwrap();
+            assert!(settle(&c, key, "reserved", "dispatching", None).unwrap());
+            if let Some(reason) = reason {
+                c.execute(
+                    "UPDATE agy_actions SET reason=?1 WHERE device=?2 AND host='h' AND action='a'",
+                    (reason, a.device.as_str()),
+                )
+                .unwrap();
+            } else {
+                assert!(settle(&c, key, "dispatching", "observed", None).unwrap());
+            }
+            let out = finalize_unknown(&c, key, ReceiptReason::Unconfirmed).unwrap();
+            if target_phase == "observed" {
+                assert_eq!(out, "observed");
+                assert_eq!(phase(&c, key).unwrap(), "observed");
+            } else {
+                assert_eq!(out, "unknown");
+                assert_eq!(phase(&c, key).unwrap(), "unknown");
+            }
+        }
+    }
+
+    #[test]
+    fn agy_r2_t18_finalize_unknown_release_is_atomic_and_keeps_block_on_failure() {
+        let c = Connection::open_in_memory().unwrap();
+        schema::init(&c).unwrap();
+        let a = NewAction {
+            device: device_key("dev"),
+            device_name: "test".into(),
+            host: "h".into(),
+            action: "a".into(),
+            session: "card".into(),
+            scope: digest("scope", &[]),
+            view: digest("view", &[]),
+            kind: "send".into(),
+            fingerprint: digest("request", &[]),
+            phase: "reserved".into(),
+            created_ms: 1,
+        };
+        let key = (a.device.as_str(), "h", "a");
+        reserve(&c, &a).unwrap();
+        assert!(settle(&c, key, "reserved", "dispatching", None).unwrap());
+        ensure_lane(&c, &a).unwrap();
+        c.execute(
+            "UPDATE agy_lanes SET waiting_device=?1, waiting_action='a' WHERE host='h'",
+            [a.device.as_str()],
+        )
+        .unwrap();
+        // 写入失败（审计触发器阻止）：未观察到的 dispatching 降级与 lane 释放同事务，
+        // 状态与 lane 都不变，仍保留阻断。
+        c.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON write_audit BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+        )
+        .unwrap();
+        assert!(
+            finalize_unknown_release(&c, key, ReceiptReason::Unconfirmed, &a.device, "h", "a")
+                .is_err()
+        );
+        assert_eq!(phase(&c, key).unwrap(), "dispatching");
+        assert!(c
+            .query_row(
+                "SELECT waiting_action IS NOT NULL FROM agy_lanes WHERE host='h'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        c.execute_batch("DROP TRIGGER fail").unwrap();
+        // 未观察到输入的 dispatching 在最终结算时降为 unknown 并释放等待闸。
+        assert_eq!(
+            finalize_unknown_release(&c, key, ReceiptReason::Unconfirmed, &a.device, "h", "a")
+                .unwrap(),
+            "unknown"
+        );
+        assert!(c
+            .query_row(
+                "SELECT waiting_action IS NULL FROM agy_lanes WHERE host='h'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        // 已 observed 的业务证据保留，仅释放本动作等待闸，不降级为 unknown。
+        c.execute("UPDATE agy_actions SET phase='observed', reason=NULL", [])
+            .unwrap();
+        c.execute(
+            "UPDATE agy_lanes SET waiting_device=?1, waiting_action='a' WHERE host='h'",
+            [a.device.as_str()],
+        )
+        .unwrap();
+        assert_eq!(
+            finalize_unknown_release(&c, key, ReceiptReason::Unconfirmed, &a.device, "h", "a")
+                .unwrap(),
+            "observed"
+        );
+        assert!(c
+            .query_row(
+                "SELECT waiting_action IS NULL FROM agy_lanes WHERE host='h'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn agy_r2_t18_observed_reconcile_handles_awaiting_submit_and_timeout() {
+        // awaitingSubmit 的 dispatching 仍可被观察核对；expired 时 observed 降为 unknown。
+        let dir = tempfile::tempdir().unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        schema::init(&c).unwrap();
+        let a = NewAction {
+            device: device_key("dev"),
+            device_name: "test".into(),
+            host: "h".into(),
+            action: "a".into(),
+            session: "card".into(),
+            scope: digest("scope", &[]),
+            view: digest("view", &[]),
+            kind: "send".into(),
+            fingerprint: digest("request", &[]),
+            phase: "reserved".into(),
+            created_ms: 1,
+        };
+        let key = (a.device.as_str(), "h", "a");
+        reserve(&c, &a).unwrap();
+        let t = Target {
+            dir: dir.path(),
+            root: "root",
+            form: ProcessForm::Cli,
+            scope: &a.scope,
+            view: &a.view,
+        };
+        let file = dir.path().join("brain/root").join(transcript::LOG);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old =
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"old\"}\n";
+        std::fs::write(&file, old).unwrap();
+        assert!(begin_if(&c, key, &t, true, |_| Ok(true)).unwrap());
+        assert_eq!(readable_phase(&c, key).unwrap(), "checking");
+        let new_row =
+            "{\"step_index\":1,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ping\"}\n";
+        std::fs::write(&file, format!("{old}{new_row}")).unwrap();
+        let body = digest("dev-body", &["ping"]);
+        // 真实阶段仍是 dispatching（awaitingSubmit），可观察为 observed。
+        let out = reconcile_observed(&c, key, &t, &body, false, || true).unwrap();
+        assert_eq!(out, "observed");
+        // 已 observed 的业务证据不因超时或后续瞬时读取失败被降级抹去。
+        let out = reconcile_observed(&c, key, &t, &body, true, || true).unwrap();
+        assert_eq!(out, "observed");
+        let out = reconcile_observed(&c, key, &t, &body, false, || false).unwrap();
+        assert_eq!(out, "observed");
+        // unknown 动作可由只读核对确认正式输入后回到 observed（不死路），供人工确认。
+        assert!(settle(&c, key, "observed", "unknown", None).unwrap());
+        let out = reconcile_observed(&c, key, &t, &body, false, || true).unwrap();
+        assert_eq!(out, "observed");
+
+        // 本次证据确认（1 匹配）返回 confirmed=true；旧 observed 但本次 0 匹配返回 false。
+        let dir2 = tempfile::tempdir().unwrap();
+        let c2 = Connection::open_in_memory().unwrap();
+        schema::init(&c2).unwrap();
+        let a2 = NewAction {
+            device: device_key("dev2"),
+            device_name: "test".into(),
+            host: "h".into(),
+            action: "a".into(),
+            session: "card".into(),
+            scope: digest("scope", &[]),
+            view: digest("view", &[]),
+            kind: "send".into(),
+            fingerprint: digest("request", &[]),
+            phase: "reserved".into(),
+            created_ms: 1,
+        };
+        let key2 = (a2.device.as_str(), "h", "a");
+        reserve(&c2, &a2).unwrap();
+        let t2 = Target {
+            dir: dir2.path(),
+            root: "root",
+            form: ProcessForm::Cli,
+            scope: &a2.scope,
+            view: &a2.view,
+        };
+        let file2 = dir2.path().join("brain/root").join(transcript::LOG);
+        std::fs::create_dir_all(file2.parent().unwrap()).unwrap();
+        std::fs::write(&file2, old).unwrap();
+        assert!(begin_if(&c2, key2, &t2, true, |_| Ok(true)).unwrap());
+        std::fs::write(&file2, format!("{old}{new_row}")).unwrap();
+        let confirmed = reconcile_observed_evidence(&c2, key2, &t2, &body, false, || true).unwrap();
+        assert_eq!(confirmed.phase, "observed");
+        assert!(confirmed.confirmed);
+        // 账本仍为 observed，但本次有效快照零匹配：confirmed=false，阶段保持 observed。
+        std::fs::write(&file2, old).unwrap();
+        let zero = reconcile_observed_evidence(&c2, key2, &t2, &body, false, || true).unwrap();
+        assert_eq!(zero.phase, "observed");
+        assert!(!zero.confirmed);
+        // 账本 observed 在目标短暂失效时保持 observed（证据不抹去），本次 confirmed=false。
+        let stale = reconcile_observed_evidence(&c2, key2, &t2, &body, false, || false).unwrap();
+        assert_eq!(stale.phase, "observed");
+        assert!(!stale.confirmed);
+        // 取证确认后、放闸前并发降为 unknown：放闸事务拒绝释放。
+        ensure_lane(&c2, &a2).unwrap();
+        c2.execute(
+            "UPDATE agy_lanes SET waiting_device=?1, waiting_action='a' WHERE host='h'",
+            [a2.device.as_str()],
+        )
+        .unwrap();
+        assert!(settle(&c2, key2, "observed", "unknown", None).unwrap());
+        assert!(!finalize_observed_release(&c2, key2, &a2.device, "h", "a").unwrap());
+        assert!(c2
+            .query_row(
+                "SELECT waiting_action IS NOT NULL FROM agy_lanes WHERE host='h'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
     }
 }

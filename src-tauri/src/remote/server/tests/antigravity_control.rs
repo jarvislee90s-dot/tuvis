@@ -26,7 +26,346 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[tokio::test]
+async fn agy_r6_t11_07_hold_blocks_view_and_registration() {
+    use crate::database::dao::antigravity_control as ledger;
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let ready = h.call(VIEW, None, 200).await;
+    assert_eq!(ready["sendState"], "ready");
+    let other = paired_cookie(&h.state, "hold-second");
+    let other_ready = check(&h.app, VIEW, Some(&other), None, 200).await;
+    let mut target = h.fixture().target.lock().unwrap().clone();
+    target.host = TEST_HOST_ID.into();
+    let root_key = transport::hold_key(&target);
+    let owner_cookie = paired_cookie(&h.state, "hold-owner");
+    let owner = ledger::device_key("hold-owner");
+    let paired: i64 = h
+        .state
+        .store
+        .with(|c| ledger::grant(c, "hold-owner").unwrap());
+    let scope = ledger::digest("scope", &["hold-owner"]);
+    let view = ledger::digest("view", &["hold-owner"]);
+    let fp = ledger::digest("fp", &["hold-owner"]);
+    h.state.store.with(|c| {
+        c.execute(
+            "INSERT INTO agy_actions(device,host,action,session,scope,kind,fingerprint,phase,created_ms,device_name,view)
+             VALUES(?1,?2,'held-owner','agy:cli:100:17:a',?3,'send',?4,'observed',1,'owner',?5)",
+            rusqlite::params![owner, target.host, scope, fp, view],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO agy_http_actions(device,host,action,request_digest,token_digest,pairing)
+             VALUES(?1,?2,'held-owner',?3,?4,?5)",
+            rusqlite::params![
+                owner,
+                target.host,
+                ledger::digest("req", &["hold-owner"]),
+                ledger::digest("tok", &["hold-owner"]),
+                paired
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO agy_send_holds(host,root_key,device,action,scope,view,created_ms)
+             VALUES(?1,?2,?3,'held-owner',?4,?5,1)",
+            rusqlite::params![target.host, root_key, owner, scope, view],
+        )
+        .unwrap();
+    });
+    // 先在原目标成功身份未变时验证：视图被 hold 阻断、旧票 POST 也被 hold 闸拒绝。
+    for cookie in [h.cookie.clone(), other.clone()] {
+        let blocked = check(&h.app, VIEW, Some(&cookie), None, 200).await;
+        assert_eq!(blocked["sendState"], "action_pending");
+        assert!(!blocked["allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "send"));
+    }
+    // 旧票在持有等待期间不能登记第二个动作或创建客户端；另一设备同根同样不行。
+    let body = send_from(&ready);
+    h.call(POST, Some(&body.to_string()), 409).await;
+    let mut other_body = send_from(&other_ready);
+    other_body["actionId"] = json!("other-send");
+    other_body["text"] = json!("blocked");
+    check(
+        &h.app,
+        POST,
+        Some(&other),
+        Some(&other_body.to_string()),
+        409,
+    )
+    .await;
+    let confirm = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":"held-owner","kind":"observed"});
+    check(
+        &h.app,
+        "/m/api/v1/antigravity/confirm",
+        Some(&other),
+        Some(&confirm.to_string()),
+        409,
+    )
+    .await;
+    // 程序升级与服务换代不改变业务等待键；原根 hold 仍阻断视图签票。
+    {
+        let mut fixture = h.fixture().target.lock().unwrap();
+        fixture.program = [9; 32];
+        fixture.workspace = [8; 32];
+        fixture.peer.service.pid += 1;
+        fixture.peer.service.born += 1;
+    }
+    for cookie in [h.cookie.clone(), other.clone()] {
+        let blocked = check(&h.app, VIEW, Some(&cookie), None, 200).await;
+        assert_eq!(blocked["sendState"], "action_pending");
+        assert!(!blocked["allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "send"));
+    }
+    assert_eq!(h.count(), 0);
+    let held: (String, String) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT device,action FROM agy_send_holds WHERE host=?1 AND root_key=?2",
+            rusqlite::params![target.host, root_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(held, (owner.clone(), "held-owner".into()));
+    // 阳性对照：第二设备不能核销，但原配对主体可按原动作人工确认并释放同根等待。
+    let confirmed = check(
+        &h.app,
+        "/m/api/v1/antigravity/confirm",
+        Some(&owner_cookie),
+        Some(&confirm.to_string()),
+        200,
+    )
+    .await;
+    assert_eq!(confirmed["manualConfirmed"], true);
+    assert_eq!(confirmed["state"], "observed");
+    let released: (String, Option<String>, i64) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase, reason,
+             (SELECT COUNT(*) FROM agy_send_holds WHERE host=?2 AND root_key=?3)
+             FROM agy_actions WHERE device=?1 AND action='held-owner'",
+            rusqlite::params![owner, target.host, root_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        released,
+        ("observed".into(), Some("manualConfirm".into()), 0)
+    );
+    assert_eq!(h.count(), 0);
+}
+
+#[tokio::test]
+async fn agy_r6_t11_08_request_bounds() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let base = json!({
+        "expectedHostId": TEST_HOST_ID,
+        "sessionId": SID,
+        "binding": "s-ticket",
+        "actionId": "a1",
+        "kind": "send",
+        "text": "ping",
+        "objectIds": []
+    })
+    .to_string();
+    // 带上真实设备凭据让请求到达 JSON 提取层：64 KiB 整仍可解析并由业务校验拒绝（409），
+    // 多 1 字节即由路由 body limit 拒绝（413）。
+    for (size, expected) in [(65536usize, 409u16), (65537usize, 413u16)] {
+        let mut raw = base.clone();
+        raw.push_str(&" ".repeat(size - base.len()));
+        assert_eq!(raw.len(), size);
+        let r = h
+            .app
+            .clone()
+            .oneshot(req_raw("POST", POST, Some(&h.cookie), Some(&raw)))
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), expected, "raw body {size}");
+    }
+    assert_eq!(h.count(), 0);
+    let queued = Harness::new();
+    *queued.fixture().queue.lock().unwrap() = true;
+    *queued.busy.lock().unwrap() = true;
+    let v = queued.call(VIEW, None, 200).await;
+    let mut a = send_from(&v);
+    a["text"] = json!("x".repeat(32768));
+    assert_eq!(
+        queued.call(POST, Some(&a.to_string()), 200).await["state"],
+        "queued"
+    );
+    let limit = Harness::new();
+    *limit.fixture().queue.lock().unwrap() = true;
+    *limit.busy.lock().unwrap() = true;
+    let v = limit.call(VIEW, None, 200).await;
+    let mut too_long = send_from(&v);
+    too_long["text"] = json!("x".repeat(32769));
+    limit.call(POST, Some(&too_long.to_string()), 400).await;
+    assert_eq!(queued.count(), 0);
+    assert_eq!(limit.count(), 0);
+}
+
+#[tokio::test]
+async fn agy_r6_t11_09_follower_closed_is_stale_not_busy() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    h.rt.test_probe.reset();
+    let host_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let host_count = host_calls.clone();
+    let host_store = h.state.store.clone();
+    *h.host_hook.lock().unwrap() = Some(Box::new(move || {
+        host_count.fetch_add(1, Ordering::SeqCst);
+        // 模拟真实 host_source 会借全局设备库锁；follower 等待环不得再次调用它。
+        host_store.with(|_| {});
+    }));
+    let ready = h.call(VIEW, None, 200).await;
+    let body = send_from(&ready).to_string();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *h.fixture().before_guard.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }));
+    let app = h.app.clone();
+    let cookie = h.cookie.clone();
+    let body_leader = body.clone();
+    let leader = tokio::spawn(async move {
+        let response = app
+            .oneshot(req_raw("POST", POST, Some(&cookie), Some(&body_leader)))
+            .await
+            .unwrap();
+        response.status().as_u16()
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let app = h.app.clone();
+    let cookie = h.cookie.clone();
+    let follower = tokio::spawn(async move {
+        let response = app
+            .oneshot(req_raw("POST", POST, Some(&cookie), Some(&body)))
+            .await
+            .unwrap();
+        response.status().as_u16()
+    });
+    let entered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if h.rt.test_probe.follower_entered() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(entered.is_ok(), "follower never entered in-flight wait");
+    let calls_after_entry = host_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        host_calls.load(Ordering::SeqCst),
+        calls_after_entry,
+        "follower wait loop must not call blocking host_source/DB again"
+    );
+    h.rt.close();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), follower)
+        .await
+        .expect("follower waited instead of observing closed control generation")
+        .unwrap();
+    assert_eq!(status, 409);
+    release_tx.send(()).unwrap();
+    let leader_status = tokio::time::timeout(std::time::Duration::from_secs(3), leader)
+        .await
+        .expect("leader did not finish after close")
+        .unwrap();
+    assert!(matches!(leader_status, 403 | 409 | 503));
+}
+
+#[tokio::test]
+async fn agy_r6_t11_10_contended_store_misses_without_effect_then_once() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    h.rt.test_probe.reset();
+    let body = h.action().await.to_string();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store = h.state.store.clone();
+    *h.fixture().before_guard.lock().unwrap() = Some(Box::new(move || {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            store.with(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            });
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+    }));
+    let app = h.app.clone();
+    let cookie = h.cookie.clone();
+    let request = tokio::spawn(async move {
+        let response = app
+            .oneshot(req_raw("POST", POST, Some(&cookie), Some(&body)))
+            .await
+            .unwrap();
+        response.status().as_u16()
+    });
+    let missed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if h.rt.test_probe.missed() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        missed.is_ok(),
+        "request did not pass contended store boundary"
+    );
+    assert_eq!(
+        h.rt.test_probe.effect_entered(),
+        0,
+        "registration callback must not run while store mutex is held"
+    );
+    release_tx.send(()).unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), request)
+        .await
+        .expect("request did not resume after store contention cleared")
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(h.rt.test_probe.effect_entered(), 1);
+    let (actions, mappings): (i64, i64) = h.state.store.with(|c| {
+        (
+            c.query_row("SELECT COUNT(*) FROM agy_actions", [], |r| r.get(0))
+                .unwrap(),
+            c.query_row("SELECT COUNT(*) FROM agy_http_actions", [], |r| r.get(0))
+                .unwrap(),
+        )
+    });
+    assert_eq!((actions, mappings), (1, 1));
+    assert_eq!(h.count(), 1);
+}
+
 const SID: &str = "agy:cli:100:17:a";
+
 const VIEW: &str =
     "/m/api/v1/antigravity/view?expected_host_id=test-host-stable&session_id=agy:cli:100:17:a";
 const POST: &str = "/m/api/v1/antigravity/actions";
@@ -178,6 +517,7 @@ impl Harness {
     async fn call(&self, path: &str, body: Option<&str>, code: u16) -> Value {
         check(&self.app, path, Some(&self.cookie), body, code).await
     }
+    // 需要直发票的测试须先持有 transport::TEST_LOCK，隔离其他用例的全局许可与工具切换。
     async fn action(&self) -> Value {
         let view = self.call(VIEW, None, 200).await;
         assert_eq!(view["allowed"], json!(["send"]));
@@ -250,6 +590,9 @@ async fn agy_p4_t14_one_effect() {
 
 #[tokio::test]
 async fn agy_p4_t14_gate_and_target() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let request = h.action().await.to_string();
     check(&h.app, POST, None, Some(&request), 403).await;
@@ -263,10 +606,16 @@ async fn agy_p4_t14_gate_and_target() {
         "{}",
         &request.replacen('{', "{\"text\":\"duplicate\",", 1),
         &request.replacen('{', "{\"version\":2,", 1),
-        &request.replace("ping", &"x".repeat(65536)),
     ] {
         h.call(POST, Some(raw), 400).await;
     }
+    // 超过请求体上限必须返回明确的 413，而不是折叠为形状错误。
+    h.call(
+        POST,
+        Some(&request.replace("ping", &"x".repeat(65536))),
+        413,
+    )
+    .await;
     h.call(
         POST,
         Some(&request.replace("test-host-stable", "wrong")),
@@ -402,6 +751,9 @@ async fn agy_p4_t14_last_check() {
 
 #[tokio::test]
 async fn agy_p4_t14_listener_drop_and_limits() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     let listener = crate::remote::antigravity_control::runtime::Listener(h.rt.clone());
@@ -522,7 +874,8 @@ async fn agy_p4_t14_watermark_error() {
     h.state.store.with(|c|c.execute_batch("CREATE TRIGGER blocked BEFORE INSERT ON agy_watermarks BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap());
     h.call(POST, Some(&body), 503).await;
     assert_eq!(h.count(), 0);
-    assert_eq!(h.call(GET, None, 200).await["state"], "checking");
+    // 水位落库失败发生在任何执行之前，必须结算 notSent 而非永久保留 reserved。
+    assert_eq!(h.call(GET, None, 200).await["state"], "notSent");
 }
 
 #[tokio::test]
@@ -534,6 +887,7 @@ async fn agy_p4_t14_not_sent_error() {
     let body = h.action().await.to_string();
     let rt = Arc::downgrade(&h.rt);
     *h.fixture().before_submit.lock().unwrap() = Some(Box::new(move || {
+        // 稳定身份变化（原窗口换代）必须使启动前复核失败，走未发送结算路径。
         rt.upgrade()
             .unwrap()
             .fixture
@@ -542,7 +896,9 @@ async fn agy_p4_t14_not_sent_error() {
             .target
             .lock()
             .unwrap()
-            .order += 1;
+            .peer
+            .view
+            .born += 1;
     }));
     h.state.store.with(|c|c.execute_batch("CREATE TRIGGER blocked BEFORE INSERT ON write_audit WHEN NEW.result='notSent' BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap());
     h.call(POST, Some(&body), 503).await;
@@ -671,6 +1027,9 @@ async fn agy_p4_t14_busy_device_sealed() {
 
 #[tokio::test]
 async fn agy_p4_t14_stale_sealed() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     h.fixture().target.lock().unwrap().order += 1;
@@ -684,6 +1043,9 @@ async fn agy_p4_t14_stale_sealed() {
 
 #[tokio::test]
 async fn agy_p4_t14_rejection_audit_rollback() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     h.fixture().target.lock().unwrap().order += 1;
@@ -695,6 +1057,9 @@ async fn agy_p4_t14_rejection_audit_rollback() {
 
 #[tokio::test]
 async fn agy_p4_t14_expired_origin() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     let new = Harness::new();
@@ -714,6 +1079,9 @@ async fn agy_p4_t14_expired_origin() {
 
 #[tokio::test]
 async fn agy_p4_t14_expiry_and_repair() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let req = h.action().await;
     h.rt.expire_for_test(req["binding"].as_str().unwrap());
@@ -735,6 +1103,9 @@ async fn agy_p4_t14_expiry_and_repair() {
 
 #[tokio::test]
 async fn agy_p4_t14_gate_close_during_scan() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     let rt = h.rt.clone();
@@ -820,6 +1191,9 @@ async fn agy_p4_t14_gate_revoke_busy() {
 }
 
 async fn close_before_observation(at: usize) {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     if at == 0 {
@@ -888,6 +1262,9 @@ async fn agy_p4_t14_origin_existing() {
 
 #[tokio::test]
 async fn agy_p4_t14_origin_untrusted() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let mut req = h.action().await;
     let body = req.to_string();
@@ -917,6 +1294,9 @@ async fn agy_p4_t14_origin_untrusted() {
 
 #[tokio::test]
 async fn agy_p4_t14_origin_before_reserve() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
     let body = h.action().await.to_string();
     let rt = Arc::downgrade(&h.rt);
@@ -1196,7 +1576,7 @@ async fn agy_p4_t16_revoked_or_stale() {
     limit["text"] = json!("a".repeat(32769));
     h.call(POST, Some(&limit.to_string()), 400).await;
     limit["text"] = json!("\n".repeat(32768));
-    h.call(POST, Some(&limit.to_string()), 400).await;
+    h.call(POST, Some(&limit.to_string()), 413).await;
     h.rt.expire_for_test(v["binding"].as_str().unwrap());
     h.call(OUT, Some(&edit.to_string()), 409).await;
     assert_eq!(
@@ -1565,6 +1945,798 @@ impl Harness {
             .unwrap()
         })
     }
+}
+
+fn insert_confirm_row(
+    h: &Harness,
+    device: &str,
+    paired: i64,
+    action: &str,
+    kind: &str,
+    phase: &str,
+    scope: &str,
+) {
+    h.state.store.with(|c| {
+        c.execute(
+            "INSERT INTO agy_actions(device,host,action,session,scope,kind,fingerprint,phase,created_ms,view) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9)",
+            rusqlite::params![device, TEST_HOST_ID, action, SID, scope, kind, ledger_digest(action), phase, ledger_digest(&format!("view-{action}"))],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO agy_http_actions(device,host,action,request_digest,token_digest,pairing) VALUES(?1,?2,?3,'r','t',?4)",
+            rusqlite::params![device, TEST_HOST_ID, action, paired],
+        )
+        .unwrap();
+    });
+}
+
+fn ledger_digest(tag: &str) -> String {
+    crate::database::dao::antigravity_control::digest("fp", &[tag])
+}
+
+fn set_confirm_lane(h: &Harness, scope: &str, device: &str, waiting: Option<&str>) {
+    h.state.store.with(|c| {
+        c.execute(
+            "INSERT INTO agy_lanes(host,scope,waiting_device,waiting_action) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(host,scope) DO UPDATE SET waiting_device=excluded.waiting_device, waiting_action=excluded.waiting_action",
+            rusqlite::params![TEST_HOST_ID, scope, device, waiting],
+        )
+        .unwrap();
+    });
+}
+
+fn confirm_audit_count(h: &Harness) -> i64 {
+    h.state.store.with(|c| {
+        c.query_row("SELECT count(*) FROM write_audit", [], |r| r.get(0))
+            .unwrap()
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agy_r3_confirm_route_observed_and_not_observed_release_only_own_action() {
+    use crate::database::dao::antigravity_control as ledger;
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let confirm = "/m/api/v1/antigravity/confirm";
+    let raw_cookie = h.cookie.trim_start_matches("mam_device=");
+    let device = ledger::device_key(raw_cookie);
+    let scope = ledger::digest("scope", &["confirm-test"]);
+    let paired: i64 = h
+        .state
+        .store
+        .with(|c| ledger::grant(c, raw_cookie).unwrap());
+    for (action, phase) in [("obs-1", "observed"), ("unk-1", "unknown")] {
+        insert_confirm_row(&h, &device, paired, action, "send", phase, &scope);
+    }
+    set_confirm_lane(&h, &scope, &device, Some("obs-1"));
+    let body = |action: &str, kind: &str| {
+        json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":action,"kind":kind})
+            .to_string()
+    };
+    // 未经人工核对的 unknown（reason 为 NULL）仍阻断新发送，防止可能已提交的动作被并发重投。
+    let in_flight_before: bool = h
+        .state
+        .store
+        .with(|c| ledger::send_in_flight(c, TEST_HOST_ID, &scope).unwrap());
+    assert!(
+        in_flight_before,
+        "unverified unknown action must block new sends"
+    );
+    // observed 人工确认：记录 manualConfirm、保持 observed、只释放本动作等待闸、零投递。
+    let r = h.call(confirm, Some(&body("obs-1", "observed")), 200).await;
+    assert_eq!(r["state"], "observed");
+    assert_eq!(r["manualConfirmed"], true);
+    assert_eq!(h.count(), 0, "manual confirm must not dispatch");
+    let (phase, reason): (String, String) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='obs-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        (phase.as_str(), reason.as_str()),
+        ("observed", "manualConfirm")
+    );
+    assert!(!h.waiting(), "own lane gate must be released");
+    // 同 scope 另一动作的等待闸不得被本动作确认解除（用独立 lane scope 模拟另一动作/会话）。
+    let other_scope = ledger::digest("scope", &["confirm-other"]);
+    set_confirm_lane(&h, &other_scope, &device, Some("obs-other"));
+    // 重复确认幂等，不重复写审计。
+    let audits_before: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE summary LIKE '%manualConfirm%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    h.call(confirm, Some(&body("obs-1", "observed")), 200).await;
+    let audits_after: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE summary LIKE '%manualConfirm%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        audits_before, 1,
+        "first observed confirm writes exactly one audit"
+    );
+    assert_eq!(
+        audits_after, audits_before,
+        "duplicate confirm must not add audit"
+    );
+
+    // unknown 异常处理：全程不调用 VIEW / 不刷新视图 / 不读正文，直接对已登记 unknown 调用 notObserved。
+    set_confirm_lane(&h, &scope, &device, Some("unk-1"));
+    let r = h
+        .call(confirm, Some(&body("unk-1", "notObserved")), 200)
+        .await;
+    assert_eq!(r["state"], "unknown");
+    assert_eq!(r["manualNotObserved"], true);
+    assert_eq!(h.count(), 0, "notObserved must never dispatch");
+    let (phase, reason): (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='unk-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(phase, "unknown");
+    assert_eq!(reason.as_deref(), Some("manualNotObserved"));
+    assert!(!h.waiting(), "own waiting gate must be released");
+    // GET 回执对已人工核对的 unknown 正常返回，不抛 503。
+    let receipt_path = format!(
+        "/m/api/v1/antigravity/receipt?expected_host_id={TEST_HOST_ID}&session_id={SID}&action_id=unk-1"
+    );
+    let receipt = h.call(&receipt_path, None, 200).await;
+    assert_eq!(receipt["state"], "unknown");
+    assert_eq!(receipt["manualNotObserved"], true);
+    // 其他动作的等待闸保持原样（不解除其他动作/会话的锁）。
+    let other_waiting: Option<String> = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, other_scope],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(other_waiting.as_deref(), Some("obs-other"));
+    // notObserved 重复确认幂等，不重复写审计。
+    let not_obs_audits: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE summary LIKE '%manualNotObserved%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    h.call(confirm, Some(&body("unk-1", "notObserved")), 200)
+        .await;
+    let not_obs_audits_after: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE summary LIKE '%manualNotObserved%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        not_obs_audits, 1,
+        "first notObserved confirm writes exactly one audit"
+    );
+    assert_eq!(
+        not_obs_audits_after, not_obs_audits,
+        "duplicate notObserved confirm must not add audit"
+    );
+    // 已人工核对未观察到的 unknown 不再阻断新发送资格。
+    let send_in_flight: bool = h
+        .state
+        .store
+        .with(|c| ledger::send_in_flight(c, TEST_HOST_ID, &scope).unwrap());
+    assert!(!send_in_flight);
+    let outbox_blocked: bool = h.state.store.with(|c| {
+        crate::remote::antigravity_control::outbox::blocked(c, TEST_HOST_ID, &scope).unwrap()
+    });
+    assert!(!outbox_blocked);
+    // 非发送决策动作不得走消息人工核对：不改状态、不写审计、不放闸。
+    let decision_scope = ledger::digest("scope", &["confirm-decision"]);
+    insert_confirm_row(
+        &h,
+        &device,
+        paired,
+        "stop-1",
+        "stop",
+        "unknown",
+        &decision_scope,
+    );
+    let stop_audits_before: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE action='stop'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    h.call(confirm, Some(&body("stop-1", "notObserved")), 409)
+        .await;
+    let (stop_phase, stop_reason): (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='stop-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(stop_phase, "unknown");
+    assert_eq!(stop_reason, None);
+    let stop_audits_after: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM write_audit WHERE action='stop'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(stop_audits_after, stop_audits_before);
+    // 跨会话 sessionId 不匹配返回 409，不改状态、不写审计。
+    let cross_session = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID2,"actionId":"obs-1","kind":"observed"}).to_string();
+    h.call(confirm, Some(&cross_session), 409).await;
+    assert_eq!(
+        confirm_audit_count(&h),
+        2,
+        "rejected confirms must not write audits"
+    );
+    // 其他阶段（notSent 等）不可确认；不匹配阶段返回 409。
+    let bad_kind = h
+        .call(confirm, Some(&body("obs-1", "notObserved")), 409)
+        .await;
+    assert!(bad_kind.is_null(), "409 rejection must have empty body");
+    assert_eq!(h.count(), 0, "confirm route must never deliver messages");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agy_r3_confirm_unregistered_action_never_writes_tombstone() {
+    use crate::database::dao::antigravity_control as ledger;
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let confirm = "/m/api/v1/antigravity/confirm";
+    let raw_cookie = h.cookie.trim_start_matches("mam_device=");
+    let device = ledger::device_key(raw_cookie);
+    let paired: i64 = h
+        .state
+        .store
+        .with(|c| ledger::grant(c, raw_cookie).unwrap());
+    // 本 scope 已有在途未知动作的等待闸：确认未登记动作不得顺带放闸。
+    let busy_scope = ledger::digest("scope", &["unregistered-busy-lane"]);
+    insert_confirm_row(
+        &h,
+        &device,
+        paired,
+        "inflight-1",
+        "send",
+        "unknown",
+        &busy_scope,
+    );
+    // AC-09 起同根未决动作本身会阻断新发送资格；本用例只验证其他作用域等待闸
+    // 不被未登记确认顺带释放，故让该在途未知动作属于另一原会话根。
+    h.state.store.with(|c| {
+        c.execute(
+            "UPDATE agy_actions SET session='agy:cli:100:18:other-root' WHERE action='inflight-1'",
+            [],
+        )
+        .unwrap();
+    });
+    set_confirm_lane(&h, &busy_scope, &device, Some("inflight-1"));
+    let body = |action: &str, kind: &str| {
+        json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":action,"kind":kind})
+            .to_string()
+    };
+    // 无 /view 发送资格证明时同样拒绝。
+    let unregistered_id = "11111111-2222-4333-8444-555555555555";
+    h.call(confirm, Some(&body(unregistered_id, "notObserved")), 409)
+        .await;
+    // 即使持有真实签发的 /view 票据，未登记动作仍一律 409（不再写 notSent 墓碑）。
+    let issued_view = h.call(VIEW, None, 200).await;
+    assert_eq!(issued_view["allowed"], json!(["send"]));
+    let actions_before: i64 = h.state.store.with(|c| {
+        c.query_row("SELECT count(*) FROM agy_actions", [], |r| r.get(0))
+            .unwrap()
+    });
+    let http_actions_before: i64 = h.state.store.with(|c| {
+        c.query_row("SELECT count(*) FROM agy_http_actions", [], |r| r.get(0))
+            .unwrap()
+    });
+    let audits_before = confirm_audit_count(&h);
+    let other_uuid = "22222222-3333-4444-8555-555555555555";
+    for id in [unregistered_id, other_uuid] {
+        h.call(confirm, Some(&body(id, "notObserved")), 409).await;
+        h.call(confirm, Some(&body(id, "observed")), 409).await;
+    }
+    // 非 UUID 短 ID（字符均在 id() 允许集内，不触发 400）未登记时同样 409 且零落库。
+    h.call(confirm, Some(&body("short-1", "notObserved")), 409)
+        .await;
+    h.call(confirm, Some(&body("short-1", "observed")), 409)
+        .await;
+    // 重复未登记确认仍然 409。
+    h.call(confirm, Some(&body(unregistered_id, "notObserved")), 409)
+        .await;
+
+    for id in [unregistered_id, other_uuid, "short-1"] {
+        let count: i64 = h.state.store.with(|c| {
+            c.query_row(
+                "SELECT count(*) FROM agy_actions WHERE action=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            count, 0,
+            "unregistered confirm must not insert agy_actions rows"
+        );
+    }
+    let actions_after: i64 = h.state.store.with(|c| {
+        c.query_row("SELECT count(*) FROM agy_actions", [], |r| r.get(0))
+            .unwrap()
+    });
+    let http_actions_after: i64 = h.state.store.with(|c| {
+        c.query_row("SELECT count(*) FROM agy_http_actions", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(
+        actions_after, actions_before,
+        "agy_actions row count unchanged"
+    );
+    assert_eq!(
+        http_actions_after, http_actions_before,
+        "agy_http_actions row count unchanged"
+    );
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before,
+        "unregistered confirm must not write write_audit"
+    );
+    let lane_waiting: (Option<String>, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_device, waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, busy_scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(lane_waiting.0.as_deref(), Some(device.as_str()));
+    assert_eq!(lane_waiting.1.as_deref(), Some("inflight-1"));
+    assert_eq!(h.count(), 0, "unregistered confirm must not dispatch");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agy_r3_confirm_unregistered_action_late_post_registers_at_most_once() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let confirm = "/m/api/v1/antigravity/confirm";
+    let action_id = "11111111-2222-4333-8444-555555555555";
+    let confirm_body =
+        json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":action_id,"kind":"notObserved"})
+            .to_string();
+    let view = h.call(VIEW, None, 200).await;
+    assert_eq!(view["allowed"], json!(["send"]));
+    let post_body = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"binding":view["binding"],"actionId":action_id,"kind":"send","text":"ping","objectIds":[]}).to_string();
+
+    // 未登记动作 GET 回执返回 404，且不影响后续同 ID 正常登记。
+    let unregistered_receipt_path = format!(
+        "/m/api/v1/antigravity/receipt?expected_host_id={TEST_HOST_ID}&session_id={SID}&action_id={action_id}"
+    );
+    h.call(&unregistered_receipt_path, None, 404).await;
+    // 先收到未登记的 notObserved：409 且不落墓碑，不占住动作 ID。
+    h.call(confirm, Some(&confirm_body), 409).await;
+    let pre_post_rows: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM agy_actions WHERE action=?1",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        pre_post_rows, 0,
+        "unregistered notObserved confirm must not persist any row"
+    );
+    // 迟到原 POST（凭真实 /view binding）正常登记并派发，而非墓碑 notSent。
+    let first = h.call(POST, Some(&post_body), 200).await;
+    assert_ne!(
+        first["state"], "notSent",
+        "late POST must not hit a tombstone"
+    );
+    assert_ne!(first["manualNotObserved"], true);
+    assert_eq!(h.count(), 1, "late POST must be delivered once");
+    let row: (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action=?1",
+            [action_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_ne!(row.0, "notSent", "stored phase must be a normal phase");
+    assert_ne!(row.1.as_deref(), Some("manualNotObserved"));
+
+    // 重复 POST 同 ID 幂等返回原回执，不重复投递、不重复建行。
+    let repeat = h.call(POST, Some(&post_body), 200).await;
+    assert_eq!(repeat, first, "duplicate POST returns the same receipt");
+    assert_eq!(h.count(), 1, "duplicate POST must not deliver again");
+    let action_rows: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM agy_actions WHERE action=?1",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    let http_rows: i64 = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT count(*) FROM agy_http_actions WHERE action=?1",
+            [action_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(action_rows, 1, "exactly one agy_actions row for action id");
+    assert_eq!(
+        http_rows, 1,
+        "exactly one agy_http_actions row for action id"
+    );
+    let receipt_path = format!(
+        "/m/api/v1/antigravity/receipt?expected_host_id={TEST_HOST_ID}&session_id={SID}&action_id={action_id}"
+    );
+    let receipt = h.call(&receipt_path, None, 200).await;
+    assert_ne!(receipt["manualNotObserved"], true);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agy_r3_confirm_unknown_not_observed_survives_store_busy_without_releasing_gate() {
+    use crate::database::dao::antigravity_control as ledger;
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let confirm = "/m/api/v1/antigravity/confirm";
+    let raw_cookie = h.cookie.trim_start_matches("mam_device=");
+    let device = ledger::device_key(raw_cookie);
+    let paired: i64 = h
+        .state
+        .store
+        .with(|c| ledger::grant(c, raw_cookie).unwrap());
+    let scope = ledger::digest("scope", &["confirm-store-busy"]);
+    insert_confirm_row(&h, &device, paired, "unk-busy", "send", "unknown", &scope);
+    set_confirm_lane(&h, &scope, &device, Some("unk-busy"));
+    let body = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":"unk-busy","kind":"notObserved"}).to_string();
+    let audits_before = confirm_audit_count(&h);
+
+    // 不调用 VIEW，直接触发 SQLite UPDATE 失败使确认事务回滚。
+    h.state.store.with(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER block_confirm_update BEFORE UPDATE ON agy_actions BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        )
+        .unwrap();
+    });
+    h.call(confirm, Some(&body), 503).await;
+    let (phase, reason): (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='unk-busy'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(phase, "unknown", "failed confirm must keep phase unknown");
+    assert_eq!(
+        reason, None,
+        "failed confirm must not persist manualNotObserved"
+    );
+    let lane_waiting: (Option<String>, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_device, waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(lane_waiting.0.as_deref(), Some(device.as_str()));
+    assert_eq!(
+        lane_waiting.1.as_deref(),
+        Some("unk-busy"),
+        "failed confirm must not release waiting gate"
+    );
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before,
+        "failed confirm must not write audit"
+    );
+    let still_in_flight: bool = h
+        .state
+        .store
+        .with(|c| ledger::send_in_flight(c, TEST_HOST_ID, &scope).unwrap());
+    assert!(still_in_flight, "unresolved unknown must still block sends");
+    assert_eq!(h.count(), 0, "failed confirm must not dispatch");
+
+    // 移除存储故障后恢复可写：同动作正常 200 结算并放闸。
+    h.state.store.with(|c| {
+        c.execute_batch("DROP TRIGGER block_confirm_update")
+            .unwrap();
+    });
+    let ok = h.call(confirm, Some(&body), 200).await;
+    assert_eq!(ok["state"], "unknown");
+    assert_eq!(ok["manualNotObserved"], true);
+    let after: (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='unk-busy'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(after.0, "unknown");
+    assert_eq!(after.1.as_deref(), Some("manualNotObserved"));
+    let lane_after: (Option<String>, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_device, waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(lane_after.0, None);
+    assert_eq!(lane_after.1, None);
+    assert_eq!(confirm_audit_count(&h), audits_before + 1);
+    h.call(confirm, Some(&body), 200).await;
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before + 1,
+        "repeated confirm after recovery must stay idempotent"
+    );
+    assert_eq!(h.count(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agy_r3_confirm_db_lock_contention_does_not_settle_or_release_gate() {
+    use crate::database::dao::antigravity_control as ledger;
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let confirm = "/m/api/v1/antigravity/confirm";
+    let raw_cookie = h.cookie.trim_start_matches("mam_device=");
+    let device = ledger::device_key(raw_cookie);
+    let paired: i64 = h
+        .state
+        .store
+        .with(|c| ledger::grant(c, raw_cookie).unwrap());
+    let scope = ledger::digest("scope", &["confirm-db-lock-contention"]);
+    insert_confirm_row(&h, &device, paired, "unk-lock", "send", "unknown", &scope);
+    set_confirm_lane(&h, &scope, &device, Some("unk-lock"));
+    let body = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":"unk-lock","kind":"notObserved"}).to_string();
+    let audits_before = confirm_audit_count(&h);
+
+    // 在独立 OS 线程持有 DB 连接锁：gate 与 verify_origin 都走阻塞 with()，若直接在
+    // 单线程 tokio 测试线程上发请求会把测试线程本身卡在锁上；因此请求也放到独立 OS 线程
+    // 的 runtime 中发出。release_tx 在 panic 时也会随作用域 drop，recv 出错即释放锁。
+    let store = h.state.store.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lock_handle = std::thread::spawn(move || {
+        let crate::remote::pairing::DeviceStore::Owned(arc) = &store else {
+            panic!("expected Owned in-memory store");
+        };
+        let _guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = held_tx.send(());
+        let _ = release_rx.recv();
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("DB lock holder must acquire the lock");
+    assert!(
+        h.state.store.try_available(|_| ()).unwrap().is_none(),
+        "DB connection lock must be contended while held"
+    );
+
+    let app = h.app.clone();
+    let cookie = h.cookie.clone();
+    let req_body = body.clone();
+    let (req_start_tx, req_start_rx) = std::sync::mpsc::channel::<()>();
+    let req_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("request runtime");
+        let _ = req_start_tx.send(());
+        rt.block_on(app.oneshot(req_raw("POST", confirm, Some(&cookie), Some(&req_body))))
+            .expect("confirm request must produce a response")
+            .status()
+    });
+    req_start_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("request thread must start");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !req_handle.is_finished(),
+        "confirm must not complete while DB connection lock is held"
+    );
+    assert!(
+        h.state.store.try_available(|_| ()).unwrap().is_none(),
+        "DB lock must still be held before release"
+    );
+
+    // 释放 DB 锁（drop sender 兜底）：排队的确认随后正常结算且只生效一次。
+    drop(release_tx);
+    lock_handle
+        .join()
+        .expect("DB lock holder thread must finish cleanly");
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || req_handle.join()),
+    )
+    .await
+    .expect("queued confirm must complete after DB lock release")
+    .expect("join task must not panic")
+    .expect("request thread must not panic");
+    assert_eq!(
+        status, 200,
+        "queued confirm must succeed after lock release"
+    );
+
+    let (phase, reason): (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='unk-lock'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(phase, "unknown");
+    assert_eq!(reason.as_deref(), Some("manualNotObserved"));
+    let lane_after: (Option<String>, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_device, waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        lane_after,
+        (None, None),
+        "gate released once after settlement"
+    );
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before + 1,
+        "exactly one manualNotObserved audit entry after contention"
+    );
+    h.call(confirm, Some(&body), 200).await;
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before + 1,
+        "repeated confirm after lock release stays idempotent"
+    );
+
+    // 监听已关闭（open=false）：accept_turn 返回 Ok(None) 且 missed=false → 409，
+    // 不写审计、不放闸、不结算，行仍为 unknown。
+    let scope_closed = ledger::digest("scope", &["confirm-closed-listener"]);
+    insert_confirm_row(
+        &h,
+        &device,
+        paired,
+        "unk-closed",
+        "send",
+        "unknown",
+        &scope_closed,
+    );
+    set_confirm_lane(&h, &scope_closed, &device, Some("unk-closed"));
+    let closed_rt = Arc::new(Runtime::new());
+    closed_rt.close();
+    let closed_app = router_with_runtime(h.state.clone(), Arc::new(|| Ok(vec![])), closed_rt);
+    let closed_body = json!({"expectedHostId":TEST_HOST_ID,"sessionId":SID,"actionId":"unk-closed","kind":"notObserved"}).to_string();
+    check(
+        &closed_app,
+        confirm,
+        Some(&h.cookie),
+        Some(&closed_body),
+        409,
+    )
+    .await;
+    let closed_row: (String, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT phase,reason FROM agy_actions WHERE action='unk-closed'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        closed_row.0, "unknown",
+        "closed runtime confirm must not settle row"
+    );
+    assert_eq!(
+        closed_row.1, None,
+        "closed runtime confirm must not write manualNotObserved"
+    );
+    let closed_lane: (Option<String>, Option<String>) = h.state.store.with(|c| {
+        c.query_row(
+            "SELECT waiting_device, waiting_action FROM agy_lanes WHERE host=?1 AND scope=?2",
+            rusqlite::params![TEST_HOST_ID, scope_closed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        closed_lane.0.as_deref(),
+        Some(device.as_str()),
+        "closed runtime confirm must not release lane device"
+    );
+    assert_eq!(
+        closed_lane.1.as_deref(),
+        Some("unk-closed"),
+        "closed runtime confirm must not release waiting gate"
+    );
+    assert_eq!(
+        confirm_audit_count(&h),
+        audits_before + 1,
+        "closed runtime confirm must not write audit"
+    );
+    assert_eq!(h.count(), 0, "confirm must never dispatch new deliveries");
+}
+
+#[tokio::test]
+async fn agy_r3_host_level_official_entry_survives_no_instance_and_ambiguous() {
+    let h = Harness::new();
+    // 主机已保存合法官方地址（即使没有存活 App 实例）。
+    h.state.store.with(|c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS antigravity_remote(slot INTEGER PRIMARY KEY CHECK(slot=1), pid INTEGER NOT NULL, generation INTEGER NOT NULL, instance_id TEXT NOT NULL);
+             INSERT OR REPLACE INTO antigravity_remote VALUES(1, 0, 0, 'fixture-id');",
+        )
+        .unwrap();
+    });
+    let path = format!("/m/api/v1/antigravity/official?expected_host_id={TEST_HOST_ID}");
+    let body = h.call(&path, None, 200).await;
+    assert_eq!(body["hostId"], TEST_HOST_ID);
+    assert_eq!(
+        body["officialUrl"],
+        "https://antigravity.google.com/r/fixture-id"
+    );
+    // 换主机或未授权设备不得读取上一主机地址。
+    h.call(&path.replace(TEST_HOST_ID, "other-host"), None, 409)
+        .await;
+    let r = h
+        .app
+        .clone()
+        .oneshot(req_raw("GET", &path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    // 删除地址后入口消失。
+    h.state.store.with(|c| {
+        c.execute("DELETE FROM antigravity_remote WHERE slot=1", [])
+            .unwrap();
+    });
+    let gone = h.call(&path, None, 200).await;
+    assert!(gone.get("officialUrl").is_none());
 }
 
 #[tokio::test]
@@ -4091,3 +5263,182 @@ async fn agy_p4_t21_metadata_drift_blocks_consumption_and_readback() {
 }
 
 mod turn_tests;
+
+#[tokio::test]
+async fn agy_r5_t09_real_post_route_single_effect_idempotent_and_receipt() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let view = h.call(VIEW, None, 200).await;
+    assert_eq!(view["allowed"], json!(["send"]));
+    let body = json!({
+        "expectedHostId": TEST_HOST_ID,
+        "sessionId": SID,
+        "binding": view["binding"],
+        "actionId": "r5-a1",
+        "kind": "send",
+        "text": "r5 ping",
+        "objectIds": []
+    })
+    .to_string();
+    let first = h.call(POST, Some(&body), 200).await;
+    assert!(matches!(
+        first["state"].as_str(),
+        Some("applied") | Some("checking") | Some("observed")
+    ));
+    // 重复相同动作 ID：返回原回执，不重复执行。
+    let second = h.call(POST, Some(&body), 200).await;
+    assert_eq!(second, first);
+    assert_eq!(h.count(), 1, "same action id must execute once");
+    let receipt_uri = GET.replace("action_id=a1", "action_id=r5-a1");
+    let receipt = check(&h.app, &receipt_uri, Some(&h.cookie), None, 200).await;
+    assert_eq!(receipt["actionId"], "r5-a1");
+    assert_eq!(receipt["state"], first["state"]);
+    assert_eq!(h.count(), 1);
+}
+
+#[tokio::test]
+async fn agy_r5_t09_rapid_double_click_same_action_not_duplicated() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let view = h.call(VIEW, None, 200).await;
+    let body = json!({
+        "expectedHostId": TEST_HOST_ID,
+        "sessionId": SID,
+        "binding": view["binding"],
+        "actionId": "r5-a2",
+        "kind": "send",
+        "text": "double click",
+        "objectIds": []
+    })
+    .to_string();
+    let app1 = h.app.clone();
+    let app2 = h.app.clone();
+    let cookie1 = h.cookie.clone();
+    let cookie2 = h.cookie.clone();
+    let b1 = body.clone();
+    let b2 = body.clone();
+    let (r1, r2) = tokio::join!(
+        async move { check(&app1, POST, Some(&cookie1), Some(&b1), 200).await },
+        async move { check(&app2, POST, Some(&cookie2), Some(&b2), 200).await }
+    );
+    // 并发双击可能分别看到登记时 checking 与快速结算后的 applied，
+    // 但必须属于同一动作且效果只执行一次。
+    for r in [&r1, &r2] {
+        assert_eq!(r["actionId"], "r5-a2");
+        assert!(matches!(
+            r["state"].as_str(),
+            Some("checking") | Some("applied") | Some("observed")
+        ));
+    }
+    assert_eq!(
+        h.count(),
+        1,
+        "rapid duplicate clicks must not duplicate delivery"
+    );
+}
+
+#[tokio::test]
+async fn agy_r5_t09_window_switch_or_service_generation_change_before_start_rejected() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for case in ["switch_session", "service_generation"] {
+        let h = Harness::new();
+        let view = h.call(VIEW, None, 200).await;
+        let body = json!({
+            "expectedHostId": TEST_HOST_ID,
+            "sessionId": SID,
+            "binding": view["binding"],
+            "actionId": "r5-a3",
+            "kind": "send",
+            "text": "target changed",
+            "objectIds": []
+        })
+        .to_string();
+        if case == "switch_session" {
+            *h.current_sid.lock().unwrap() = SID2.to_owned();
+        } else {
+            h.fixture().target.lock().unwrap().peer.service.born += 1;
+        }
+        check(&h.app, POST, Some(&h.cookie), Some(&body), 409).await;
+        assert_eq!(h.count(), 0, "target change before start must not dispatch");
+    }
+}
+
+#[tokio::test]
+async fn agy_r5_t09_revoked_device_keeps_empty_403_and_zero_effect() {
+    let _guard = transport::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let view = h.call(VIEW, None, 200).await;
+    let body = json!({
+        "expectedHostId": TEST_HOST_ID,
+        "sessionId": SID,
+        "binding": view["binding"],
+        "actionId": "r5-a4",
+        "kind": "send",
+        "text": "revoked",
+        "objectIds": []
+    })
+    .to_string();
+    h.state
+        .store
+        .with(|c| crate::remote::pairing::revoke_device(c, "p4-one").unwrap());
+    check(&h.app, POST, Some(&h.cookie), Some(&body), 403).await;
+    assert_eq!(h.count(), 0);
+}
+
+mod t12;
+
+#[cfg(all(
+    debug_assertions,
+    feature = "agy-r6-windows-flow",
+    any(windows, target_os = "macos")
+))]
+mod windows_flow;
+
+#[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+#[tokio::test]
+async fn agy_r6_trace14f1_view_outcome() {
+    // 日志记录器在独立测试进程中注册，避免覆盖其他测试的日志出口。
+    const CHILD: &str = "TUVIS_TRACE14F1_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "agy_r6_trace14f1_view_outcome",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    use crate::r6_harness::{trace_capture_start, trace_events};
+    trace_capture_start();
+    let h = Harness::new();
+    let ready = h.call(VIEW, None, 200).await;
+    assert_eq!(ready["sendState"], "ready");
+    *h.busy.lock().unwrap() = true;
+    let busy = h.call(VIEW, None, 200).await;
+    assert_eq!(busy["operationStatus"]["send"]["reasonCode"], "window_busy");
+    h.degraded.store(true, Ordering::Release);
+    h.call(VIEW, None, 503).await;
+    let events = trace_events();
+    let exits: Vec<_> = events
+        .iter()
+        .filter(|e| e["node"] == "B3.04" && e["event"] == "end")
+        .collect();
+    assert_eq!(exits.len(), 3);
+    assert_eq!(exits[0]["outcome"], "ok");
+    assert_eq!(exits[2]["reason"], "unavailable");
+    assert_eq!(exits[1]["outcome"], "blocked");
+    assert_eq!(exits[1]["reason"], "window_busy");
+    assert_eq!(h.count(), 0);
+}

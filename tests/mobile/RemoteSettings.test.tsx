@@ -1025,6 +1025,9 @@ describe("C11 附件入口偏好开关", () => {
       fontScale: 1,
       sound: false,
       attachmentEntry: true,
+      messageTime: "both",
+      messageTimeRange: "each",
+      showMessageRole: false,
     });
   });
 

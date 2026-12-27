@@ -400,3 +400,28 @@ it("agy_p4_t27 uploading and ready files stay on queue, never stop, across empty
     objectIds: ["one"],
   });
 });
+
+it("agy_r6_t08_02_rebind preserves scoped text but not a former view's upload grant", async () => {
+  const { ui, post, select } = start();
+  const scope = "a".repeat(64);
+  const draw = (id: string) => (
+    <Composer
+      view={{ ...view, viewId: id, draftScope: scope }}
+      reader={{ draftScope: scope, recheck: () => {} }}
+      refresh={() => {}}
+    />
+  );
+  ui.rerender(draw("A"));
+  const box = screen.getByRole("textbox");
+  fireEvent.change(box, { target: { value: "typed" } });
+  select("one");
+  await act(async () => Xhr.sent[0].finish("fromA"));
+  expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  ui.rerender(draw("B"));
+  expect(box).toHaveValue("typed");
+  const send = screen.getByRole("button", { name: "发送" });
+  fireEvent.click(send);
+  expect(post).not.toHaveBeenCalled();
+  expect(send).toBeDisabled();
+  expect(screen.getByText(/重新选择/)).toBeVisible();
+});

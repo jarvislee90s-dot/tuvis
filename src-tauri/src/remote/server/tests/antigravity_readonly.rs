@@ -308,7 +308,7 @@ async fn agy_p4a_pairing_host_and_revocation_apply_to_both_read_routes() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        assert!(body_string(response).await.contains("cli_unavailable"));
+        assert!(body_string(response).await.contains("no_transcript"));
     }
     st.store
         .with(|c| crate::remote::pairing::revoke_device(c, "agy-reader").unwrap());

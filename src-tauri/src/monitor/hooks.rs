@@ -920,6 +920,9 @@ fn hooks_toml_verified(content: &str, spec_command: &str, events: &[&str]) -> bo
     })
 }
 
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) mod approval;
+
 /// Antigravity 独立命名处理器标识（用于 `~/.gemini/config/hooks.json` 合并/幂等去重/卸载）。
 pub const ANTIGRAVITY_HOOK_HANDLER_NAME: &str = "tuvis-antigravity-observer";
 
@@ -992,15 +995,290 @@ fn load_antigravity_hooks_json(config_path: &Path) -> Result<serde_json::Value, 
 /// - 保留用户原有键、用户自定义及插件处理器；
 /// - 按独立命名 `ANTIGRAVITY_HOOK_HANDLER_NAME` 与命令路径归属去重，重复安装不产生重复条目；
 /// - 非法 JSON 原文件拒绝覆盖。
+struct HooksLock(std::fs::File);
+impl Drop for HooksLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// 所有本方 Antigravity Hook 写入（CAS/普通注册/卸载/恢复）共用同一把旁路锁。
+fn lock_hooks_bypass(path: &Path) -> Result<HooksLock, String> {
+    let file = open_hooks_lock(path)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| format!("HOOKS_LOCK_FAIL: 锁定 Hook 配置失败: {e}"))?;
+    Ok(HooksLock(file))
+}
+
+fn open_hooks_lock(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("HOOKS_MKDIR_FAIL: 创建 Hook 配置目录失败: {e}"))?;
+    }
+    let lock_path = path.with_extension("json.tuvis-cas.lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|e| format!("HOOKS_LOCK_OPEN_FAIL: 打开 Hook 配置锁文件失败: {e}"))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) || hooks_file_identity(&file).is_none() {
+        return Err("HOOKS_LOCK_FAIL: 非普通文件".into());
+    }
+    Ok(file)
+}
+
+#[cfg(any(test, windows))]
+fn windows_hooks_identity(ok: bool, tuple: (u64, u64), links: u32) -> Option<(u64, u64)> {
+    (ok && links == 1 && tuple.0 != 0 && tuple.1 != 0).then_some(tuple)
+}
+
+fn hooks_file_identity(file: &fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        (meta.is_file() && meta.nlink() == 1).then_some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file 句柄有效，info 为已分配输出结构。
+        let ok =
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_ok();
+        let tuple = (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        );
+        windows_hooks_identity(
+            ok && info.dwFileAttributes & 0x400 == 0,
+            tuple,
+            info.nNumberOfLinks,
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+struct HooksSnapshot {
+    raw: String,
+    value: serde_json::Value,
+    identity: Option<(u64, u64)>,
+}
+
+fn open_hooks_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options.open(path)
+}
+
+/// 同一句柄完成普通文件验证、大小上限与内容/身份读取。
+fn read_hooks_snapshot(path: &Path) -> Result<HooksSnapshot, String> {
+    use std::io::Read;
+    let file = match open_hooks_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HooksSnapshot {
+                raw: String::new(),
+                value: serde_json::json!({}),
+                identity: None,
+            });
+        }
+        Err(e) => return Err(format!("HOOKS_READ_FAIL: 打开 hooks.json 失败: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("HOOKS_STAT_FAIL: 获取 hooks.json 文件属性失败: {e}"))?;
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return Err("HOOKS_READ_FAIL: hooks.json 不是普通文件或超过上限".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err("HOOKS_READ_FAIL: 拒绝多链接配置".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("HOOKS_READ_FAIL: 拒绝重解析点".into());
+        }
+    }
+    let identity = hooks_file_identity(&file);
+    #[cfg(windows)]
+    if identity.is_none() {
+        return Err("HOOKS_READ_FAIL: 文件身份或链接数不符".into());
+    }
+    let mut raw = String::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("HOOKS_READ_FAIL: 读取 hooks.json 失败: {e}"))?;
+    if raw.len() > 4 * 1024 * 1024 {
+        return Err("HOOKS_READ_FAIL: hooks.json 超过上限".into());
+    }
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let value = if trimmed.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        let v: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("HOOKS_PARSE_JSON: 解析 hooks.json 失败: {e}"))?;
+        if !v.is_object() {
+            return Err(
+                "HOOKS_PARSE_JSON: Antigravity hooks.json 根节点必须是对象，拒绝覆盖".into(),
+            );
+        }
+        v
+    };
+    Ok(HooksSnapshot {
+        value,
+        identity,
+        raw,
+    })
+}
+
+/// 调用方必须已持有旁路锁；以同句柄身份与内容双重复核后原子替换。
+fn commit_hooks_cas(
+    path: &Path,
+    before: &serde_json::Value,
+    content: &str,
+    initial_identity: Option<(u64, u64)>,
+    initial_raw: &str,
+) -> Result<(), String> {
+    let stage = stage_hooks(path, content, rand::random())?;
+    stage.publish(path, before, initial_identity, initial_raw)
+}
+
+// 操作在同一个目录完成。发布者始终持有暂存文件句柄和旁路锁。
+struct HooksStage {
+    tmp: PathBuf,
+    file: fs::File,
+}
+
+fn stage_hooks(path: &Path, content: &str, tag: u128) -> Result<HooksStage, String> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("json.cas-{tag:032x}.tmp"));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&tmp)
+        .map_err(|e| format!("HOOKS_WRITE_FAIL: 创建 Hook 临时配置文件失败: {e}"))?;
+    let mut stage = HooksStage { file, tmp };
+    stage
+        .file
+        .write_all(content.as_bytes())
+        .and_then(|_| stage.file.sync_all())
+        .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Hook 临时配置文件失败: {e}"))?;
+    Ok(stage)
+}
+
+impl HooksStage {
+    fn owned(&self) -> bool {
+        let Some(id) = hooks_file_identity(&self.file) else {
+            return false;
+        };
+        open_hooks_file(&self.tmp)
+            .ok()
+            .and_then(|f| hooks_file_identity(&f))
+            == Some(id)
+    }
+    fn publish(
+        &self,
+        path: &Path,
+        before: &serde_json::Value,
+        initial_identity: Option<(u64, u64)>,
+        initial_raw: &str,
+    ) -> Result<(), String> {
+        if !self.owned()
+            || !read_hooks_snapshot(path).is_ok_and(|snap| {
+                &snap.value == before
+                    && snap.identity == initial_identity
+                    && snap.raw == initial_raw
+            })
+        {
+            return Err("HOOKS_STALE: external hooks.json changed during repair".into());
+        }
+        fs::rename(&self.tmp, path)
+            .map_err(|e| format!("HOOKS_RENAME_FAIL: 替换 hooks.json 失败: {e}"))
+    }
+}
+impl Drop for HooksStage {
+    fn drop(&mut self) {
+        if self.owned() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+fn write_hooks_cas_checked(
+    path: &Path,
+    before: &serde_json::Value,
+    content: &str,
+) -> Result<(), String> {
+    let _lock = lock_hooks_bypass(path)?;
+    let snap = read_hooks_snapshot(path)?;
+    if &snap.value != before {
+        return Err("HOOKS_STALE: external hooks.json changed during repair".into());
+    }
+    commit_hooks_cas(path, before, content, snap.identity, &snap.raw)
+}
+
 pub(crate) fn register_antigravity_hooks_in_file(
     config_path: &Path,
     events: &[&str],
     helper_path: &Path,
 ) -> Result<AntigravityHookInstallResult, String> {
+    register_antigravity_hooks_in_file_cas(config_path, events, helper_path, None)
+}
+
+/// 带可选基线复核的 Hook 注册：提供 `expected_before` 时，在文件独占锁内比较当前文件与基线一致才提交，
+/// 不一致返回 `HOOKS_STALE: ...` 不覆盖外部新写入的配置。
+pub(crate) fn register_antigravity_hooks_in_file_cas(
+    config_path: &Path,
+    events: &[&str],
+    helper_path: &Path,
+    expected_before: Option<&serde_json::Value>,
+) -> Result<AntigravityHookInstallResult, String> {
     if events.iter().any(|e| *e == "PreToolUse") {
         return Err("HOOKS_POLICY_REJECT: 默认禁止注册 Antigravity PreToolUse（H3 未放行）".into());
     }
-    let mut doc = load_antigravity_hooks_json(config_path)?;
+    let _lock = lock_hooks_bypass(config_path)?;
+    let snapshot = read_hooks_snapshot(config_path)?;
+    let before_value = snapshot.value.clone();
+    let mut doc = snapshot.value;
     let cmd = helper_command_for(helper_path);
 
     let root = doc
@@ -1093,8 +1371,18 @@ pub(crate) fn register_antigravity_hooks_in_file(
         let serialized = serde_json::to_string_pretty(&doc).map_err(|e| {
             format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}")
         })?;
-        crate::linker::write_config_locked(config_path, &serialized)
-            .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
+        if let Some(before) = expected_before {
+            if &before_value != before {
+                return Err("HOOKS_STALE: external hooks.json changed during repair".into());
+            }
+        }
+        commit_hooks_cas(
+            config_path,
+            &before_value,
+            &serialized,
+            snapshot.identity,
+            &snapshot.raw,
+        )?;
     }
 
     Ok(AntigravityHookInstallResult { added, updated })
@@ -1111,7 +1399,10 @@ pub(crate) fn unregister_antigravity_hooks_in_file(
     if !config_path.exists() {
         return Ok(0);
     }
-    let mut doc = load_antigravity_hooks_json(config_path)?;
+    let _lock = lock_hooks_bypass(config_path)?;
+    let snapshot = read_hooks_snapshot(config_path)?;
+    let before_value = snapshot.value.clone();
+    let mut doc = snapshot.value;
     let Some(hooks_obj) = doc.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
         return Ok(0);
     };
@@ -1155,8 +1446,13 @@ pub(crate) fn unregister_antigravity_hooks_in_file(
         let serialized = serde_json::to_string_pretty(&doc).map_err(|e| {
             format!("HOOKS_SERIALIZE_FAIL: 序列化 Antigravity hooks.json 失败: {e}")
         })?;
-        crate::linker::write_config_locked(config_path, &serialized)
-            .map_err(|e| format!("HOOKS_WRITE_FAIL: 写入 Antigravity hooks.json 失败: {e}"))?;
+        commit_hooks_cas(
+            config_path,
+            &before_value,
+            &serialized,
+            snapshot.identity,
+            &snapshot.raw,
+        )?;
     }
 
     Ok(removed)
@@ -1248,6 +1544,17 @@ pub(crate) fn antigravity_hooks_config_state(
 }
 
 /// 返回 `~/.tuvis/bin/<tuvis-hook-listener>` 的首选安装路径（用于归属判定）。
+/// 若快照已登记本次实际使用的 helper 且该文件仍存在，优先返回登记路径，保证安装/读取/卸载同源。
+pub(crate) fn antigravity_hook_listener_path_for(home: &Path, recorded: Option<&str>) -> PathBuf {
+    if let Some(rec) = recorded.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(rec);
+        if p.is_file() {
+            return p;
+        }
+    }
+    antigravity_hook_listener_path(home)
+}
+
 pub(crate) fn antigravity_hook_listener_path(home: &Path) -> PathBuf {
     let dir = helper_install_dir(home);
     installed_copy_path(&dir, &HOOK_LISTENER_HELPER_NAMES)
@@ -1272,6 +1579,7 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
     // 白名单谓词与 helper 写侧同一函数（hook_listener::session_id_allowed——
     // 含 T1 新增的 128 字符防御上限，两侧同口径）
     let valid_sid = hook_listener::session_id_allowed;
+    let agy = super::antigravity::legacy_events::EventDirectory::open(events_dir);
     if let Ok(entries) = fs::read_dir(events_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1280,8 +1588,9 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
                     || filename.starts_with(
                         crate::monitor::antigravity::statusline::STATUSLINE_FILE_PREFIX,
                     )
+                    || filename.starts_with("ag-observer")
                 {
-                    continue; // Antigravity CLI statusLine 快照非 HookEvent，跳过避免无谓反序列化
+                    continue; // Antigravity CLI statusLine 快照/观察器阶段非 HookEvent，跳过避免无谓反序列化
                 }
                 let Some(sid) = filename.strip_suffix(".json") else {
                     continue; // helper 原子写的 *.tmp 中间文件在此天然跳过
@@ -1289,7 +1598,17 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
                 if !valid_sid(sid) {
                     continue;
                 }
-                if let Ok(content) = fs::read_to_string(&path) {
+                let content = if ["ag-cli-", "ag-app-", "ag-unknown-"]
+                    .iter()
+                    .any(|prefix| sid.starts_with(prefix))
+                {
+                    agy.as_ref()
+                        .and_then(|dir| dir.read(&path).ok())
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                } else {
+                    fs::read_to_string(&path).ok()
+                };
+                if let Some(content) = content {
                     if let Ok(event) = serde_json::from_str::<HookEvent>(&content) {
                         let now = chrono::Utc::now().timestamp();
                         if now - event.ts < 30 {

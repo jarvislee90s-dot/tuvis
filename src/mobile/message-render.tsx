@@ -786,6 +786,7 @@ export function useMessageRenderers({
   artifactIdentity,
   onArtifactReference,
   readOnly = false,
+  separateMessageActions = false,
 }: {
   openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
@@ -802,6 +803,8 @@ export function useMessageRenderers({
   /** 只读阅读面（归档历史）：Markdown 正文照常渲染，但文件/文档目标不生成可点
    *  入口，计划文件卡也不提供「查看计划」按钮。缺省 false（活会话行为不变）。 */
   readOnly?: boolean;
+  /** 主会话由外层统一在气泡外显示操作行。子代理详情仍保留原复制按钮。 */
+  separateMessageActions?: boolean;
 }) {
   const sorted = sortedPaths(files);
   // ↓ 以下 renderMarkdown / renderLinkifiedText / renderBody 三段 useCallback =
@@ -940,7 +943,7 @@ export function useMessageRenderers({
               <div className="md-body text-[length:var(--read-body,14px)]">
                 {renderMarkdown(m.content, messageId)}
               </div>
-              {m.content !== "" && (
+              {!separateMessageActions && m.content !== "" && (
                 <div
                   data-testid={`assistant-message-copy-${m.seq}`}
                   className="mt-1.5 flex justify-start"
@@ -1145,6 +1148,7 @@ export function useMessageRenderers({
     },
     [
       renderLinkifiedText,
+      separateMessageActions,
       renderMarkdown,
       openFile,
       readOnly,

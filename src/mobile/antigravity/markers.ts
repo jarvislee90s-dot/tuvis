@@ -1,8 +1,52 @@
+import type { Receipt } from "./api";
 // 只保存只读查询标识。配对代际是进程内计数，不能用作持久身份。
 export const prefix = "tuvis.agy.check.";
 const scopeKey = prefix + "scope";
 let activeScope: string | undefined;
 const markers = new Map<string, string>();
+// 与原标记同寿命的本页核对状态。切卡恢复时沿用原时钟和证据，完整刷新仍只凭 ID 查询。
+type Tracking = {
+  id: string;
+  started: number;
+  observed: boolean;
+  conflict: boolean;
+  registered: boolean;
+  state: Receipt["state"];
+  notFound: boolean;
+  checkingConfirmation: boolean;
+};
+const tracking = new Map<string, Tracking>();
+export function actionTracking(key: string, id: string) {
+  const previous = tracking.get(key);
+  if (previous?.id === id) return previous;
+  const next: Tracking = {
+    id,
+    state: "unknown",
+    registered: false,
+    conflict: false,
+    started: Date.now(),
+    observed: false,
+    notFound: false,
+    checkingConfirmation: false,
+  };
+  if (recall(key) === id) tracking.set(key, next);
+  return next;
+}
+// 同一标记的所有查看者共用一份不可变快照。旧请求不得更新替换后的标记。
+export function readTracking(key: string) {
+  const id = recall(key);
+  const item = tracking.get(key);
+  return item && item.id === id ? item : id;
+}
+export function updateTracking(
+  key: string,
+  id: string,
+  changes: Partial<Omit<Tracking, "id" | "started">>
+) {
+  if (recall(key) !== id) return;
+  tracking.set(key, { ...actionTracking(key, id), ...changes });
+  notify();
+}
 // 迁移目标不能落盘时，原槽只作持久后备，不在同页重复查询。
 const backups = new Map<string, string>();
 export function reservedMarker(key: string) {
@@ -113,6 +157,7 @@ function notify() {
   for (const listener of listeners) listener();
 }
 export function remember(key: string, id?: string) {
+  if (tracking.get(key)?.id !== id) tracking.delete(key);
   let persisted = true;
   unavailable.delete(key);
   if (id) markers.set(key, id);
@@ -146,7 +191,87 @@ export function recall(key: string) {
     return markers.get(key);
   }
 }
+/** 当前目标待核对的原动作（键含 viewId；正文暂不可读时据此保留只读核对/人工确认入口）。 */
+export function pendingActionFor(host: string, sid: string, form: string) {
+  const parse = (key: string, value: string | undefined) => {
+    if (!key.startsWith(prefix) || !value) return undefined;
+    try {
+      const fields = JSON.parse(key.slice(prefix.length));
+      if (
+        Array.isArray(fields) &&
+        fields[0] === host &&
+        fields[1] === sid &&
+        fields[2] === form &&
+        fields[3] === "send" &&
+        typeof fields[4] === "string"
+      ) {
+        return { key, viewId: fields[4] as string, actionId: value };
+      }
+    } catch {
+      /* 非本模块键 */
+    }
+    return undefined;
+  };
+  for (const [key, value] of markers) {
+    const hit = parse(key, value);
+    if (hit) return hit;
+  }
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      const hit = parse(key, sessionStorage.getItem(key) ?? undefined);
+      if (hit) return hit;
+    }
+  } catch {
+    /* 存储不可用 */
+  }
+  return undefined;
+}
+
+/** 清除单个已核销标记（成功核对/确认后）。 */
+export function forget(key: string) {
+  tracking.delete(key);
+  markers.delete(key);
+  backups.delete(key);
+  unavailable.delete(key);
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    /* 存储不可用 */
+  }
+  notify();
+}
+
+/** 当前目标是否仍有待核对动作（用于正文暂不可读时保留原动作核对入口）。
+ * 标记键为 prefix + JSON.stringify([host, sid, form, "send", viewId])，值为动作 ID。 */
+export function hasPendingFor(host: string, sid: string, form: string) {
+  const matchKey = (key: string) => {
+    if (!key.startsWith(prefix)) return false;
+    try {
+      const fields = JSON.parse(key.slice(prefix.length));
+      return (
+        Array.isArray(fields) &&
+        fields[0] === host &&
+        fields[1] === sid &&
+        fields[2] === form &&
+        fields[3] === "send"
+      );
+    } catch {
+      return false;
+    }
+  };
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      if (matchKey(key) && !!sessionStorage.getItem(key)) return true;
+    }
+  } catch {
+    /* 存储不可用 */
+  }
+  for (const [key, id] of markers) if (!!id && matchKey(key)) return true;
+  return false;
+}
+
 export function clearAgyMarkers() {
+  tracking.clear();
   retired.clear();
   backups.clear();
   unavailable.clear();

@@ -5,7 +5,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { AntigravityRemoteSettingsCard } from "@/components/settings/AntigravityRemoteSettingsCard";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-it("binds only the chosen live generation, clears drafts and permits expired target removal", async () => {
+
+const baseStatus = {
+  shared: "unset",
+  sharedEnabled: false,
+  statusline: "missing",
+  listener: "missing",
+  window: "unselected",
+  peer: "unconnected",
+  body: "summary",
+  send: "unavailable",
+  owned: false,
+  supported: true,
+};
+
+it("keeps one saved official entry without requiring a live instance and manages it by URL", async () => {
   const rpc = vi.mocked(invoke);
   const old = {
     pid: 1,
@@ -13,168 +27,275 @@ it("binds only the chosen live generation, clears drafts and permits expired tar
     live: false,
     officialUrl: "https://antigravity.google.com/r/old",
   };
-  const live = { pid: 1, generation: 30, live: true, officialUrl: null };
-  rpc
-    .mockResolvedValueOnce([live, old])
-    .mockResolvedValueOnce({ mode: "unset", revision: "missing", owned: false, supported: false });
+  let instances = [old];
+  let failInvalid = false;
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  rpc.mockReset();
+  rpc.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    calls.push([cmd, args]);
+    if (cmd === "read_antigravity_cli_setup") return baseStatus;
+    if (cmd === "read_antigravity_dev_test")
+      return { buildAllowed: true, enabled: false, deviceKey: null, hostId: null, sessionId: null };
+    if (cmd === "list_antigravity_instances") return instances;
+    if (cmd === "open_antigravity_official") return undefined;
+    if (cmd === "change_antigravity_target") {
+      if (failInvalid) throw "invalid";
+      const url = args?.url as string | null;
+      instances = url ? [{ ...old, officialUrl: url.replace(/\?.*$/, "") }] : [];
+      return undefined;
+    }
+    return undefined;
+  });
   render(<AntigravityRemoteSettingsCard />);
-  expect(rpc).not.toHaveBeenCalled();
   fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
-  const select = await screen.findByRole("combobox");
+  expect(screen.queryByRole("combobox")).toBeNull();
+  // 已保存地址默认简洁呈现，编辑时才展开完整输入框。
+  expect(await screen.findByText("https://antigravity.google.com/r/old")).toBeInTheDocument();
+  expect(screen.getByText("Antigravity App official entry")).toBeInTheDocument();
   expect(screen.queryByLabelText("Official instance link")).toBeNull();
-  fireEvent.change(select, { target: { value: "1:30" } });
-  const draft = "https://antigravity.google.com/r/new?p=c%2Fchat";
-  fireEvent.change(screen.getByLabelText("Official instance link"), { target: { value: draft } });
-  fireEvent.change(select, { target: { value: "1:20" } });
-  rpc.mockResolvedValueOnce(null).mockResolvedValueOnce([live]);
-  fireEvent.click(screen.getByText("Remove link"));
-  expect(rpc).toHaveBeenCalledWith("change_antigravity_target", {
-    pid: 1,
-    generation: 20,
-    url: null,
-  });
+
+  fireEvent.click(screen.getByText("Open official page"));
+  await waitFor(() =>
+    expect(calls.some(([cmd]) => cmd === "open_antigravity_official")).toBe(true)
+  );
+
+  fireEvent.click(screen.getByText("Edit"));
   const input = await screen.findByLabelText("Official instance link");
-  expect(input).toHaveValue("");
+  const draft = "https://antigravity.google.com/r/new?p=c%2Fchat";
   fireEvent.change(input, { target: { value: draft } });
-  rpc.mockRejectedValueOnce("stale");
   fireEvent.click(screen.getByText("Save link"));
-  expect(await screen.findByRole("alert")).toHaveTextContent("instance changed");
-  expect(rpc).toHaveBeenCalledWith("change_antigravity_target", {
-    pid: 1,
-    generation: 30,
-    url: draft,
-  });
-  rpc
-    .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce([{ ...live, officialUrl: "https://antigravity.google.com/r/new" }]);
-  fireEvent.click(screen.getByText("Save link"));
+  await waitFor(() =>
+    expect(calls).toContainEqual([
+      "change_antigravity_target",
+      { pid: 1, generation: 20, url: draft },
+    ])
+  );
   await waitFor(() =>
     expect(screen.getByText("https://antigravity.google.com/r/new")).toBeInTheDocument()
   );
-  expect(screen.getByLabelText("Official instance link")).toHaveValue("");
+  expect(screen.queryByLabelText("Official instance link")).toBeNull();
+
+  fireEvent.click(screen.getByText("Edit"));
+  failInvalid = true;
+  fireEvent.change(screen.getByLabelText("Official instance link"), {
+    target: { value: "https://example.com/r/new" },
+  });
+  fireEvent.click(screen.getByText("Save link"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Enter a valid official Antigravity instance link"
+  );
+  failInvalid = false;
+
+  fireEvent.click(screen.getByText("Remove link"));
+  await waitFor(() =>
+    expect(calls).toContainEqual([
+      "change_antigravity_target",
+      { pid: 1, generation: 20, url: null },
+    ])
+  );
+  await waitFor(() => expect(screen.getByText("No official link saved.")).toBeInTheDocument());
+  expect(screen.getByText("Remove link")).toBeDisabled();
+  expect(screen.getByText("Open official page")).toBeDisabled();
 });
 
-it("saves shared CLI settings only after confirmation and restores the owned revision", async () => {
+it("shows one unified takeover state derived from a single backend source and no technical controls", async () => {
   const rpc = vi.mocked(invoke);
   rpc.mockReset();
-  const original = { mode: "attach", revision: "a", owned: false, supported: true };
-  rpc.mockResolvedValueOnce([]).mockResolvedValueOnce(original);
+  rpc.mockImplementation(async (cmd: string) => {
+    if (cmd === "read_antigravity_cli_setup")
+      return {
+        ...baseStatus,
+        shared: "auto-start",
+        sharedEnabled: true,
+        statusline: "managed",
+        listener: "present",
+        window: "verified",
+        peer: "connected",
+        body: "readable",
+        send: "dev_test",
+        owned: true,
+      };
+    if (cmd === "read_antigravity_dev_test")
+      return { buildAllowed: true, enabled: false, deviceKey: null, hostId: null, sessionId: null };
+    if (cmd === "list_antigravity_instances") return [];
+    return undefined;
+  });
   render(<AntigravityRemoteSettingsCard />);
   fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
-  const auto = await screen.findByRole("radio", { name: /Start automatically/ });
-  fireEvent.click(auto);
-  expect(rpc).not.toHaveBeenCalledWith("change_agy_shared", expect.anything());
-  rpc.mockResolvedValueOnce({ ...original, mode: "auto-start", revision: "b", owned: true });
-  fireEvent.click(screen.getByText("Save CLI setting"));
-  expect(rpc).toHaveBeenCalledWith("change_agy_shared", { expected: "a", mode: "auto-start" });
-  rpc.mockResolvedValueOnce(original);
-  fireEvent.click(await screen.findByText("Restore previous setting"));
-  expect(rpc).toHaveBeenCalledWith("change_agy_shared", { expected: "b", mode: "restore" });
-  await waitFor(() => expect(screen.queryByText("Restore previous setting")).toBeNull());
-  expect(vi.mocked(invoke)).not.toHaveBeenCalledWith(
-    "change_antigravity_target",
-    expect.anything()
+  await waitFor(() => expect(screen.getByTestId("agy-takeover-state")).toHaveTextContent("Ready"));
+  // 日常界面不展示 PID/SID/窗口列表/连接核对/监听器版本/状态行技术诊断。
+  expect(screen.queryByText("List CLI windows")).toBeNull();
+  expect(screen.queryByLabelText("CLI window")).toBeNull();
+  expect(screen.queryByText("Check connection")).toBeNull();
+  expect(screen.queryByText(/PID/)).toBeNull();
+  expect(screen.queryByText(/listener/i)).toBeNull();
+  expect(screen.queryByText(/status ?line/i)).toBeNull();
+  // 同一状态只有一个来源与一个开关。
+  expect(screen.getAllByTestId("agy-takeover-state")).toHaveLength(1);
+  expect(screen.getAllByRole("switch")).toHaveLength(2);
+});
+
+it("one-time enable configures CLI channels and restore restores owned config", async () => {
+  const rpc = vi.mocked(invoke);
+  rpc.mockReset();
+  let configured = false;
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  rpc.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    calls.push([cmd, args]);
+    if (cmd === "read_antigravity_cli_setup")
+      return configured
+        ? {
+            ...baseStatus,
+            shared: "auto-start",
+            sharedEnabled: true,
+            statusline: "managed",
+            listener: "present",
+            window: "verified",
+            peer: "connected",
+            body: "readable",
+            send: "dev_test",
+            owned: true,
+          }
+        : baseStatus;
+    if (cmd === "read_antigravity_dev_test")
+      return { buildAllowed: true, enabled: false, deviceKey: null, hostId: null, sessionId: null };
+    if (cmd === "list_antigravity_instances") return [];
+    if (cmd === "configure_antigravity_cli") {
+      configured = true;
+      return {
+        shared: "auto-start",
+        sharedOutcome: "enabled",
+        sharedState: "auto-start",
+        hookState: "managed",
+        statuslineState: "managed",
+        hookOutcome: "installed",
+        statuslineOutcome: "installed",
+        statusline: "managed",
+        listener: "present",
+        statuslineSnapshot: "saved",
+      };
+    }
+    if (cmd === "restore_antigravity_cli_config") {
+      configured = false;
+      return {
+        shared: "unset",
+        sharedOutcome: "restored",
+        hookState: "missing",
+        statuslineState: "missing",
+        hookRemoved: 1,
+        statuslineRemoved: true,
+        statuslineOutcome: "removed",
+      };
+    }
+    return undefined;
+  });
+  render(<AntigravityRemoteSettingsCard />);
+  fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
+  const toggle = await screen.findByRole("switch", {
+    name: "Antigravity CLI original window takeover",
+  });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() =>
+    expect(calls.some(([cmd]) => cmd === "configure_antigravity_cli")).toBe(true)
+  );
+  await waitFor(() => expect(screen.getByTestId("agy-takeover-state")).toHaveTextContent("Ready"));
+  fireEvent.click(screen.getByText("Restore original config"));
+  await waitFor(() =>
+    expect(calls.some(([cmd]) => cmd === "restore_antigravity_cli_config")).toBe(true)
+  );
+  await waitFor(() => expect(screen.getByTestId("agy-takeover-state")).toHaveTextContent("Off"));
+});
+
+it("dev-test is a single debug-only switch scoped by the desktop without per-window inputs", async () => {
+  const rpc = vi.mocked(invoke);
+  rpc.mockReset();
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  rpc.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    calls.push([cmd, args]);
+    if (cmd === "read_antigravity_cli_setup") return baseStatus;
+    if (cmd === "read_antigravity_dev_test")
+      return { buildAllowed: true, enabled: false, deviceKey: null, hostId: null, sessionId: null };
+    if (cmd === "list_antigravity_instances") return [];
+    if (cmd === "remote_devices")
+      return [{ id: "dev-1", name: "Phone", firstPairedAt: 1, lastSeenAt: 2, online: true }];
+    if (cmd === "set_antigravity_dev_test")
+      return {
+        buildAllowed: true,
+        enabled: Boolean(args?.enabled),
+        deviceKey: "dev-1",
+        hostId: "h",
+        sessionId: "",
+      };
+    return undefined;
+  });
+  render(<AntigravityRemoteSettingsCard />);
+  fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
+  const dev = await screen.findByRole("switch", { name: "Allow remote send dev-test" });
+  expect(screen.queryByLabelText(/session/i)).toBeNull();
+  // R4 Task 07：不再默认选中第一台设备；须用户显式选择设备后才开启，不静默开放主机范围。
+  fireEvent.click(dev);
+  await waitFor(() =>
+    expect(screen.getByText("Choose a paired device first.")).toBeInTheDocument()
+  );
+  expect(calls.some(([cmd]) => cmd === "set_antigravity_dev_test")).toBe(false);
+  const select = await screen.findByLabelText("Dev-test device");
+  fireEvent.change(select, { target: { value: "dev-1" } });
+  fireEvent.click(dev);
+  await waitFor(() =>
+    expect(calls).toContainEqual([
+      "set_antigravity_dev_test",
+      { enabled: true, sessionId: "", deviceId: "dev-1", allowHostWide: false },
+    ])
   );
 });
 
-it("keeps unsupported platforms read-only even with an ownership record", async () => {
+it("hides dev-test switch on release builds", async () => {
   const rpc = vi.mocked(invoke);
   rpc.mockReset();
-  const view = { mode: "off", revision: "c", owned: true, supported: false };
-  rpc.mockResolvedValueOnce([]).mockResolvedValueOnce(view);
+  rpc.mockImplementation(async (cmd: string) => {
+    if (cmd === "read_antigravity_cli_setup") return baseStatus;
+    if (cmd === "read_antigravity_dev_test")
+      return {
+        buildAllowed: false,
+        enabled: false,
+        deviceKey: null,
+        hostId: null,
+        sessionId: null,
+      };
+    if (cmd === "list_antigravity_instances") return [];
+    return undefined;
+  });
   render(<AntigravityRemoteSettingsCard />);
   fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
-  expect(await screen.findByRole("radio", { name: /Start automatically/ })).toBeDisabled();
-  expect(screen.getByText("Save CLI setting")).toBeDisabled();
-  expect(screen.queryByText("Restore previous setting")).toBeNull();
-  expect(screen.getByText(/read-only on this platform/)).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByTestId("agy-takeover-state")).toHaveTextContent("Off"));
+  expect(screen.queryByRole("switch", { name: "Allow remote send dev-test" })).toBeNull();
 });
 
-it("can restore after a failed CLI check and handles a stale revision", async () => {
+it("shows action-needed state without exposing internal diagnostics", async () => {
   const rpc = vi.mocked(invoke);
   rpc.mockReset();
-  const view = { mode: "off", revision: "c", owned: true, supported: true };
-  rpc.mockResolvedValueOnce([]).mockResolvedValueOnce(view);
+  rpc.mockImplementation(async (cmd: string) => {
+    if (cmd === "read_antigravity_cli_setup")
+      return {
+        ...baseStatus,
+        shared: "auto-start",
+        sharedEnabled: true,
+        statusline: "missing",
+        listener: "versionMismatch",
+        owned: true,
+      };
+    if (cmd === "read_antigravity_dev_test")
+      return { buildAllowed: true, enabled: false, deviceKey: null, hostId: null, sessionId: null };
+    if (cmd === "list_antigravity_instances") return [];
+    return undefined;
+  });
   render(<AntigravityRemoteSettingsCard />);
   fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
-  fireEvent.click(await screen.findByRole("radio", { name: /Start automatically/ }));
-  rpc.mockRejectedValueOnce("unsupported");
-  fireEvent.click(screen.getByText("Save CLI setting"));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Saving requires");
-  rpc.mockRejectedValueOnce("stale");
-  fireEvent.click(screen.getByText("Restore previous setting"));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Refresh before trying again");
-  expect(screen.queryByText("Restore previous setting")).toBeNull();
-  expect(rpc).toHaveBeenCalledWith("change_agy_shared", { expected: "c", mode: "restore" });
-});
-
-it("checks only the explicitly selected CLI window and clears results on selection", async () => {
-  const rpc = vi.mocked(invoke);
-  rpc.mockReset();
-  rpc
-    .mockResolvedValueOnce([
-      { pid: 1, generation: 20, live: true, officialUrl: "https://antigravity.google.com/r/A" },
-    ])
-    .mockResolvedValueOnce({ mode: "off", supported: false });
-  render(<AntigravityRemoteSettingsCard />);
-  fireEvent.click(screen.getByTestId("tool-config-header-antigravity"));
-  const project = "same-project".repeat(10);
-  rpc.mockResolvedValueOnce([
-    { sessionId: "agy:cli:10:42:x", pid: 42, project },
-    { sessionId: "agy:cli:10:42:y", pid: 42, project },
-  ]);
-  fireEvent.click(await screen.findByText("List CLI windows"));
-  const select = await screen.findByLabelText("CLI window");
-  const options = screen.getAllByRole("option", { name: /same-project/ });
-  expect(options).toHaveLength(2);
-  expect(options[0].textContent).not.toEqual(options[1].textContent);
-  expect(options[0].textContent).toContain("PID 42");
-  expect(select.textContent).not.toContain("agy:cli:");
-  const check = screen.getByText("Check connection");
-  expect(check).toBeDisabled();
-  fireEvent.change(select, { target: { value: "agy:cli:10:42:y" } });
-  expect(rpc).toHaveBeenCalledTimes(3);
-  rpc.mockResolvedValueOnce({ status: "shared" });
-  fireEvent.click(check);
-  await screen.findByText(/Connected to the local shared service/);
-  expect(rpc).toHaveBeenCalledWith("diagnose_agy_cli_connection", { sessionId: "agy:cli:10:42:y" });
-  expect(screen.getByText("Original window verified at the last check.")).toBeVisible();
-  expect(screen.getByText("Message reading is not checked here.")).toBeVisible();
-  expect(screen.getByText("Sending to existing CLI sessions is disabled.")).toBeVisible();
-  fireEvent.change(select, { target: { value: "agy:cli:10:42:x" } });
-  expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
-
-  let resolveCheck!: (value: unknown) => void;
-  rpc.mockReturnValueOnce(new Promise((resolve) => (resolveCheck = resolve)));
-  fireEvent.click(check);
-  expect(check).toBeDisabled();
-  expect(screen.getByText("Checking…")).toBeVisible();
-  resolveCheck({ status: "signature_pending" });
-  await screen.findByText(/signature verification is still running/);
-  expect(screen.getByText("Original window not verified.")).toBeVisible();
-  expect(check).toBeEnabled();
-
-  rpc.mockResolvedValueOnce({ status: "peer_unverified" });
-  fireEvent.click(check);
-  await screen.findByText(/Could not verify the local shared service/);
-  expect(screen.getByText("Original window verified at the last check.")).toBeVisible();
-  expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
-
-  rpc.mockResolvedValueOnce({ status: "window_changed" });
-  fireEvent.click(check);
-  await screen.findByText(/window changed during verification/);
-  expect(screen.getByText("Original window not verified.")).toBeVisible();
-
-  rpc.mockRejectedValueOnce("unknown command with internal private detail");
-  fireEvent.click(check);
-  await screen.findByText(/Connection diagnostics unavailable/);
-  expect(screen.queryByText(/private detail/)).toBeNull();
-  expect(screen.queryByText("Original window not verified.")).toBeNull();
-
-  rpc.mockResolvedValueOnce("shared");
-  fireEvent.click(check);
-  await screen.findByText(/Connection diagnostics unavailable/);
-  expect(screen.queryByText(/Connected to the local shared service/)).toBeNull();
-  expect(rpc).not.toHaveBeenCalledWith("check_agy_cli_connection", expect.anything());
-  expect(screen.getByText("https://antigravity.google.com/r/A")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.getByTestId("agy-takeover-state")).toHaveTextContent("Enabled")
+  );
+  expect(screen.queryByText(/version mismatch/i)).toBeNull();
+  expect(screen.getByText("Takeover configuration is incomplete")).toBeInTheDocument();
+  expect(screen.getByTestId("agy-repair-config")).toBeInTheDocument();
 });

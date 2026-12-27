@@ -13,6 +13,15 @@ import SessionDetail from "@/mobile/SessionDetail";
 import type { Session } from "@/types/session";
 import { advancePairingEpoch } from "@/mobile/pairing-epoch";
 import { pinZhNavigator } from "./pinZhNavigator";
+import Composer from "@/mobile/antigravity/Composer";
+import {
+  clearAgyMarkers,
+  prefix as markerPrefix,
+  recall,
+  remember,
+} from "@/mobile/antigravity/markers";
+import { clearDrafts } from "@/mobile/antigravity/drafts";
+import { ApiError } from "@/mobile/api";
 
 let unpin: () => void;
 beforeAll(async () => {
@@ -21,6 +30,9 @@ beforeAll(async () => {
 afterAll(() => unpin());
 afterEach(() => {
   cleanup();
+  clearAgyMarkers();
+  clearDrafts();
+  sessionStorage.clear();
   advancePairingEpoch();
   vi.unstubAllGlobals();
 });
@@ -80,14 +92,21 @@ function install(post: (id: string) => Promise<Response>, override = {}) {
       return receipt(url.searchParams.get("action_id")!, "applied");
     throw Error("unexpected");
   });
-  vi.stubGlobal("fetch", mock);
+  // FilePanel 挂载时的 /channel 是纯装饰读取，不占用各用例按顺序排队的响应。
+  vi.stubGlobal("fetch", (path: string, init?: RequestInit) =>
+    String(path).includes("/channel")
+      ? Promise.resolve(Response.json({ via: "lan", limited: false }))
+      : mock(path, init)
+  );
   return mock;
 }
 function receipt(actionId: string, state: string) {
   return Response.json({ hostId: "h", sessionId: "s", actionId, state });
 }
 async function submit() {
-  const box = await screen.findByRole("textbox");
+  await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: "draft" } });
   fireEvent.change(box, { target: { value: "" } });
   fireEvent.change(box, { target: { value: "first" } });
@@ -153,7 +172,8 @@ it.each([
   const mock = install(vi.fn(), override);
   render(detail());
   await waitFor(() => expect(mock).toHaveBeenCalledTimes(2));
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByRole("textbox", { name: "消息草稿" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
 });
 
 it("agy_p4_t15 applies a receipt only to the matching confirmation", () => {
@@ -200,10 +220,11 @@ it("agy_p4_t15 preserves a draft across offline and blocks stale send", async ()
   const post = vi.fn();
   install(post);
   render(detail());
-  const box = await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: "draft" } });
   fireEvent.offline(window);
-  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+  expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   fireEvent.online(window);
   expect(await screen.findByRole("textbox")).toHaveValue("draft");
   expect(post).not.toHaveBeenCalled();
@@ -227,7 +248,8 @@ it("agy_p4_t15 only explicit notSent allows another attempt with unchanged text"
 it("agy_p4_t15 keeps editor focus during control refresh and hides stale submit", async () => {
   const mock = install(vi.fn());
   render(detail());
-  const box = await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   act(() => box.focus());
   fireEvent.change(box, { target: { value: "new draft" } });
   mock
@@ -249,13 +271,14 @@ it("agy_p4_t15 keeps editor focus during control refresh and hides stale submit"
             reason: "antigravity_read_only",
           },
         },
-        messages: [],
+        messages: [{ seq: 1, role: "user", kind: "user", content: "original" }],
       })
     )
     .mockImplementationOnce(() => new Promise(() => {}));
   fireEvent.focus(window);
   await waitFor(() => expect(mock).toHaveBeenCalledTimes(4));
-  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+  // R5 Task 13：同目标正文刷新不中止/撤销已核验的资格（旧票据不因新正文对象被清空）。
+  expect(screen.getByRole("button", { name: "发送" })).toBeVisible();
   expect(box).toHaveFocus();
 });
 it.each(["unsent", "edited", "same", "unchanged"])(
@@ -264,15 +287,19 @@ it.each(["unsent", "edited", "same", "unchanged"])(
     const post = vi.fn(async (id: string) => receipt(id, "unknown"));
     install(post);
     const page = render(detail());
-    const box = mode === "unsent" ? await screen.findByRole("textbox") : await submit();
+    if (mode === "unsent")
+      await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+    const box = mode === "unsent" ? screen.getByRole("textbox") : await submit();
     if (mode !== "unchanged") fireEvent.change(box, { target: { value: "second" } });
     if (mode === "same") fireEvent.change(box, { target: { value: "first" } });
     if (mode !== "unsent") await screen.findByText(/结果未知/);
     page.rerender(detail("other"));
     page.rerender(detail());
     if (mode !== "unsent") await screen.findByText("原会话已确认送达");
-    expect(await screen.findByRole("textbox")).toHaveValue(
-      mode === "unchanged" ? "" : mode === "same" ? "first" : "second"
+    await waitFor(() =>
+      expect(screen.getByRole("textbox")).toHaveValue(
+        mode === "unchanged" ? "" : mode === "same" ? "first" : "second"
+      )
     );
     expect(post).toHaveBeenCalledTimes(mode === "unsent" ? 0 : 1);
     act(() => {
@@ -286,7 +313,8 @@ it("agy_p4_t15 requires separate confirmation after a fast notSent", async () =>
   const post = vi.fn(async (id: string) => receipt(id, "notSent"));
   install(post);
   render(detail());
-  const box = await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: "first" } });
   const first = screen.getByRole("button", { name: "发送" });
   fireEvent.click(first, { detail: 1 });
@@ -323,7 +351,7 @@ it.each([false, true])(
     }
     mock.mockImplementationOnce(() => new Promise(() => {}));
     await act(async () => finish());
-    expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(reads()).toHaveLength(inFlight ? 3 : 2);
     if (inFlight) expect(reads()[1][1]?.signal?.aborted).toBe(true);
     expect(box).toHaveFocus();
@@ -340,7 +368,8 @@ it.each([
   const post = vi.fn(async (id: string) => receipt(id, "applied"));
   install(post);
   render(detail());
-  const box = await screen.findByRole("textbox");
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: text } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   expect(post).not.toHaveBeenCalled();
@@ -442,13 +471,15 @@ it.each([
       onBack={() => {}}
     />
   );
-  fireEvent.click(await screen.findByText(/文件面板/));
-  fireEvent.click(screen.getByText("/tmp/result.md"));
+  fireEvent.click(await screen.findByTestId("file-panel-button"));
+  fireEvent.click(await screen.findByRole("button", { name: /result\.md/ }));
   if (failure === 403 || failure === "host_changed") await screen.findByText(/身份已失效/);
   else await screen.findByTestId("preview-error");
   page.rerender(detail());
   if (failure !== 403) await screen.findByText("原会话已确认送达");
-  expect(await screen.findByRole("textbox")).toHaveValue(failure === 403 ? "" : "next");
+  // 原动作可早于旧协议首张物理票结算。等待重新核实物理范围再验证恢复的原稿。
+  await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+  expect(screen.getByRole("textbox")).toHaveValue(failure === 403 ? "" : "next");
   expect(mock.mock.calls.filter(([path]) => path.includes("/receipt?"))).toHaveLength(
     failure === 403 ? 0 : 1
   );
@@ -491,23 +522,28 @@ it("agy_p4_t20_f1 keeps send-only readback when all writes disappear", async () 
   expect(mock.mock.calls.filter(([p]) => p.includes("/receipt?"))).toHaveLength(1);
 });
 
-function appDetail(id = "app-s", status: Session["status"] = "idle") {
+// 旧版回复协议的组件级夹具。产品 SessionDetail 只挂原动作核对，另有拒绝旧写票回归。
+import AppComposer from "@/mobile/antigravity/AppComposer";
+import { useControlView } from "@/mobile/antigravity/useControlView";
+function LegacyAppFixture({ id }: { id: string }) {
+  const epoch = currentPairingEpoch();
+  const declaration: ControlView = {
+    hostId: "h",
+    sessionId: id,
+    form: "app",
+    phase: "unknown",
+    allowed: [],
+  };
+  const { control } = useControlView(declaration, epoch, () => {});
   return (
-    <SessionDetail
-      session={
-        {
-          id,
-          agentType: "antigravity",
-          form: "app",
-          status,
-          pid: 1,
-          projectPath: "/tmp",
-        } as Session
-      }
-      expectedHostId="h"
-      onBack={() => {}}
-    />
+    <>
+      <AppComposer view={control ?? declaration} epoch={epoch} refresh={() => {}} />
+      {control && <TurnHistory view={control} epoch={epoch} expire={() => {}} />}
+    </>
   );
+}
+function appDetail(id = "app-s", _status: Session["status"] = "idle") {
+  return <LegacyAppFixture id={id} />;
 }
 
 function installApp(post: (id: string) => Promise<Response>, override: Partial<ControlView> = {}) {
@@ -755,7 +791,9 @@ it.each(["plan", "mode"])(
     const mock = install(async () => new Promise<Response>(() => {}), control);
     render(detail());
     if (kind === "plan") {
-      fireEvent.change(await screen.findByRole("textbox"), { target: { value: "keep draft" } });
+      fireEvent.change(await screen.findByPlaceholderText(/输入退回意见/), {
+        target: { value: "keep draft" },
+      });
       fireEvent.click(screen.getByText("退回意见"));
     } else {
       fireEvent.change(await screen.findByRole("combobox"), { target: { value: "plan" } });
@@ -767,7 +805,8 @@ it.each(["plan", "mode"])(
     control.binding = "new";
     fireEvent.focus(window);
     await waitFor(() => expect(posts()[0][1]?.signal?.aborted).toBe(true));
-    if (kind === "plan") expect(await screen.findByRole("textbox")).toHaveValue("keep draft");
+    if (kind === "plan")
+      expect(await screen.findByPlaceholderText(/输入退回意见/)).toHaveValue("keep draft");
     fireEvent.click(await screen.findByText("核对结果"));
     await waitFor(() =>
       expect(
@@ -816,17 +855,43 @@ it.each(["cli", "app", "mode", "plan", "readonly", "incomplete"])(
     const post = vi.fn();
     if (kind === "app") installApp(post, control);
     else install(post, control);
-    render(kind === "app" ? appDetail() : detail());
+    if (kind === "app") {
+      render(
+        <SessionDetail
+          session={
+            {
+              id: "app-s",
+              agentType: "antigravity",
+              form: "app",
+              status: "idle",
+              pid: 1,
+              projectPath: "/tmp",
+            } as Session
+          }
+          expectedHostId="h"
+          onBack={() => {}}
+        />
+      );
+      await screen.findByText("app-original");
+      expect(screen.queryByText("审批请求")).toBeNull();
+      expect(screen.queryByText("允许一次")).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+      return;
+    }
+    render(detail());
     await screen.findByText(kind === "mode" ? "切换模式" : plan ? "计划审核" : "审批请求");
     if (kind === "readonly" || kind === "incomplete") {
-      expect(screen.getByText(/无法发送消息或处理请求/)).toBeVisible();
+      // R3 Task 23：同一页面只显示一次只读原因（优先显示可操作原因，不重复笼统只读行）。
+      expect(screen.getByTestId("agy-send-unavailable")).toBeVisible();
+      expect(screen.queryByText(/无法发送消息或处理请求/)).toBeNull();
     } else {
       expect(screen.queryByText(/无法发送消息或处理请求/)).toBeNull();
       expect(
         screen.getByText(kind === "mode" ? "切换模式" : plan ? "批准执行" : "允许一次")
       ).toBeVisible();
     }
-    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "消息草稿" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(post).not.toHaveBeenCalled();
   }
 );
@@ -919,7 +984,10 @@ it.each(["mode", "plan"])(
     const mock = install(async (id) => receipt(id, "unknown"), controls);
     render(detail());
     const role = kind === "mode" ? "combobox" : "textbox";
-    const field = await screen.findByRole(role);
+    const field =
+      kind === "mode"
+        ? await screen.findByRole(role)
+        : await screen.findByPlaceholderText(/输入退回意见/);
     if (kind === "mode") expect(field).toHaveValue("normal");
     else expect(screen.getByText("待处理")).toBeVisible();
     field.focus();
@@ -929,7 +997,9 @@ it.each(["mode", "plan"])(
     await waitFor(() =>
       expect(mock.mock.calls.filter(([path]) => path.includes("/view?"))).toHaveLength(2)
     );
-    expect(screen.getByRole(role)).toBe(field);
+    expect(
+      kind === "mode" ? screen.getByRole(role) : screen.getByPlaceholderText(/输入退回意见/)
+    ).toBe(field);
     expect(field).toHaveFocus();
     const actionName = kind === "mode" ? "切换模式" : "退回意见";
     // 请求已发起并不代表新票已到；续票期间旧表单留在屏上，但动作按钮禁用。
@@ -944,7 +1014,11 @@ it.each(["mode", "plan"])(
       currentMode: "plan",
     });
     fireEvent.focus(window);
-    await waitFor(() => expect(screen.queryByRole(role)).toBeNull());
+    await waitFor(() =>
+      expect(
+        kind === "mode" ? screen.queryByRole(role) : screen.queryByPlaceholderText(/输入退回意见/)
+      ).toBeNull()
+    );
     fireEvent.click(await screen.findByText("核对结果"));
     await waitFor(() =>
       expect(mock.mock.calls.filter(([path]) => path.includes("/receipt?"))).toHaveLength(1)
@@ -1034,16 +1108,16 @@ it.each(["order", "label", "values", "multiple", "permissions"])(
     };
     const mock = install(vi.fn(), control);
     render(detail());
-    const original = await screen.findByRole("textbox");
+    const original = await screen.findByPlaceholderText(/输入自由回答/);
     fireEvent.change(original, { target: { value: "draft-A" } });
     fireEvent.click(screen.getByText("下一题"));
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft-B" } });
+    fireEvent.change(screen.getByPlaceholderText(/输入自由回答/), { target: { value: "draft-B" } });
     control.binding = "renewed";
     fireEvent.focus(window);
     await waitFor(() =>
       expect(mock.mock.calls.filter(([url]) => url.includes("/view?"))).toHaveLength(2)
     );
-    expect(screen.getByRole("textbox")).toHaveValue("draft-B");
+    expect(screen.getByPlaceholderText(/输入自由回答/)).toHaveValue("draft-B");
     if (change === "order") pending.questions.reverse();
     if (change === "label") pending.questions[0].label = "replacement";
     if (change === "values") pending.questions[0].values.reverse();
@@ -1077,7 +1151,7 @@ it("agy_p4_t26 f3 replaces plan DOM and labels distinct old actions without reta
   const mock = install(async (id) => receipt(id, "unknown"), control);
   render(detail());
   for (let i = 0; i < 2; i++) {
-    const field = await screen.findByRole("textbox");
+    const field = await screen.findByPlaceholderText(/输入退回意见/);
     fireEvent.change(field, { target: { value: "local feedback " + i } });
     const body = screen.getByText("Body " + i);
     body.scrollTop = 85;
@@ -1089,8 +1163,8 @@ it("agy_p4_t26 f3 replaces plan DOM and labels distinct old actions without reta
     const replacement = await screen.findByText(pending.planText);
     expect(replacement).not.toBe(body);
     expect(replacement.scrollTop).toBe(0);
-    expect(screen.getByRole("textbox")).toHaveValue("");
-    expect(screen.getByRole("textbox")).toBeEnabled();
+    expect(screen.getByPlaceholderText(/输入退回意见/)).toHaveValue("");
+    expect(screen.getByPlaceholderText(/输入退回意见/)).toBeEnabled();
   }
   const list = screen.getByRole("region", { name: "之前的操作" });
   expect(list.className).toContain("overflow-y-auto");
@@ -1104,7 +1178,7 @@ it("agy_p4_t26 f3 replaces plan DOM and labels distinct old actions without reta
     expect(mock.mock.calls.filter(([url]) => url.includes("/receipt?"))).toHaveLength(1)
   );
   expect(screen.getByText("Body 2")).toBeVisible();
-  expect(screen.getByRole("textbox")).toHaveValue("");
+  expect(screen.getByPlaceholderText(/输入退回意见/)).toHaveValue("");
 });
 
 it("agy_p4_t27 confirms stop without queue permission", async () => {
@@ -1318,3 +1392,1357 @@ it.each(["cli", "app"])(
     }
   }
 );
+
+it("agy_r2 observed receipt stays pending without clearing draft or marker", async () => {
+  const mock = install(async (id) => receipt(id, "observed"));
+  render(detail());
+  await screen.findByRole("textbox");
+  const box = await submit();
+  await screen.findByText(/已观察到原会话更新/);
+  // observed 不是已送达：保留草稿与核对标记，并提供继续核对与人工确认入口。
+  expect((box as HTMLTextAreaElement).value).toBe("first");
+  expect(Object.keys(sessionStorage).some((k) => k.startsWith("tuvis.agy.check."))).toBe(true);
+  expect(screen.getByRole("button", { name: "核对送达" })).toBeInTheDocument();
+  expect(screen.getByTestId("agy-confirm-observed")).toHaveTextContent("我已确认");
+  void mock;
+});
+
+it("agy_r3 consecutive sends reuse the same original session across multiple actions", async () => {
+  const posts: string[] = [];
+  const confirms: string[] = [];
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "observed");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/antigravity/confirm")) {
+      const body = JSON.parse(String(init?.body));
+      confirms.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "observed",
+        manualConfirmed: true,
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  for (const text of ["one", "two", "three"]) {
+    await waitFor(() => expect(screen.queryByTestId("agy-send-unavailable")).toBeNull());
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByText(/已观察到原会话更新/);
+    fireEvent.click(await screen.findByTestId("agy-confirm-observed"));
+    await waitFor(() => expect(confirms).toHaveLength(posts.length));
+  }
+  // 三条独立消息产生三个不同动作 ID，原会话未变，无自动重发。
+  expect(posts).toHaveLength(3);
+  expect(new Set(posts).size).toBe(3);
+  expect(new Set(confirms)).toEqual(new Set(posts));
+  expect(mock.mock.calls.filter(([p]) => p.endsWith("/antigravity/actions"))).toHaveLength(3);
+});
+
+it("agy_r3 manual confirm settles observed without a new CLI delivery and allows the next message", async () => {
+  const posts: string[] = [];
+  const confirms: string[] = [];
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "observed");
+  });
+  // 人工确认端点：返回人工确认结果（非官方回执），不产生新投递。
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/antigravity/confirm")) {
+      const body = JSON.parse(String(init?.body));
+      confirms.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "observed",
+        manualConfirmed: true,
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await screen.findByRole("textbox");
+  const box = await submit();
+  await screen.findByText(/已观察到原会话更新/);
+  expect(posts).toHaveLength(1);
+  fireEvent.click(screen.getByTestId("agy-confirm-observed"));
+  await waitFor(() => expect(confirms).toEqual([posts[0]]));
+  // 确认后结束等待、清稿并刷新视图；没有任何新的 CLI 投递。
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  void box;
+  expect(posts).toHaveLength(1);
+  // 原动作已结算：界面待核对标记清除，但没有重发；防重复约束由后端原动作账本永久保持。
+  expect(Object.keys(sessionStorage).some((k) => k.startsWith("tuvis.agy.check."))).toBe(false);
+  // 下一条独立消息可作为新动作发送。
+  const nextBox = await screen.findByRole("textbox");
+  fireEvent.change(nextBox, { target: { value: "second" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(posts).toHaveLength(2));
+  expect(posts[1]).not.toBe(posts[0]);
+});
+
+it("agy_r3 unreadable body keeps pending action recovery entry without opening send", async () => {
+  const confirms: Array<{ actionId: string; kind?: string }> = [];
+  const mock = install(async (id) => receipt(id, "unknown"));
+  let unreadable = false;
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/session-messages") && unreadable) {
+      return Response.json({
+        hostId: "h",
+        antigravity: {
+          sessionId: "s",
+          form: "cli",
+          reason: "no_transcript",
+          pending: false,
+          capabilities: { read: false },
+        },
+        messages: [],
+      });
+    }
+    if (path.endsWith("/antigravity/confirm")) {
+      const body = JSON.parse(String(init?.body));
+      confirms.push({ actionId: body.actionId, kind: body.kind });
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+        manualNotObserved: true,
+      });
+    }
+    if (path.includes("/antigravity/receipt?"))
+      return receipt(
+        new URL(path, "https://example.org").searchParams.get("action_id")!,
+        "unknown"
+      );
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await screen.findByRole("textbox");
+  await submit();
+  await screen.findByText(/结果未知/);
+  // 正文变为不可读后重新挂载：仍按待核对标记保留只读核对/人工确认入口，但不开放新发送。
+  unreadable = true;
+  cleanup();
+  render(detail());
+  expect(await screen.findByText(/未找到此会话的正文/)).toBeVisible();
+  const button = await screen.findByTestId("agy-confirm-not-observed");
+  fireEvent.click(button);
+  await waitFor(() => expect(confirms).toHaveLength(1));
+  expect(confirms[0].kind).toBe("notObserved");
+  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+});
+
+it("agy_r3 lost confirm response settles via GET tombstone without resend", async () => {
+  const posts: string[] = [];
+  const confirms: string[] = [];
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  let receiptCalls = 0;
+  let committed = false;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/antigravity/confirm")) {
+      const body = JSON.parse(String(init?.body));
+      confirms.push(body.actionId);
+      // 服务端已提交墓碑，但响应丢失。
+      committed = true;
+      throw Error("network lost after commit");
+    }
+    if (path.includes("/antigravity/receipt?")) {
+      receiptCalls += 1;
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: committed ? "notSent" : "unknown",
+        ...(committed ? { manualNotObserved: true } : {}),
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await screen.findByRole("textbox");
+  await submit();
+  await screen.findByText(/结果未知/);
+  fireEvent.click(await screen.findByTestId("agy-confirm-not-observed"));
+  await waitFor(() => expect(confirms).toHaveLength(1));
+  await screen.findByText(/结果未知/);
+  fireEvent.click(await screen.findByText("核对送达"));
+  await waitFor(() => expect(receiptCalls).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  expect(posts).toHaveLength(1);
+  expect(Object.keys(sessionStorage).some((k) => k.startsWith("tuvis.agy.check."))).toBe(false);
+});
+
+it("agy_r3 tombstone notSent receipt from GET settles as manualNotObserved without resend", async () => {
+  const posts: string[] = [];
+  const mock = install(async (id) => {
+    posts.push(id);
+    // 模拟确认回执丢失：POST 只返回 unknown，随后 GET 收到权威墓碑。
+    return Response.json({ hostId: "h", sessionId: "s", actionId: id, state: "unknown" });
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  let receiptCalls = 0;
+  let messageCalls = 0;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/antigravity/receipt?")) {
+      receiptCalls += 1;
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: "notSent",
+        manualNotObserved: true,
+      });
+    }
+    if (path.includes("/session-messages")) messageCalls += 1;
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await screen.findByRole("textbox");
+  await submit();
+  await screen.findByText(/结果未知/);
+  const before = messageCalls;
+  fireEvent.click(await screen.findByText("核对送达"));
+  // GET 返回墓碑：按人工核对结算（清稿、刷新视图），不重发。
+  await waitFor(() => expect(receiptCalls).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  await waitFor(() => expect(messageCalls).toBeGreaterThan(before));
+  expect(posts).toHaveLength(1);
+  // 原动作标记已清除（刷新后不会重新进入待核对）。
+  expect(Object.keys(sessionStorage).some((k) => k.startsWith("tuvis.agy.check."))).toBe(false);
+});
+
+it("agy_r3 unknown action can be manually confirmed as not observed and continue", async () => {
+  const posts: string[] = [];
+  const confirms: Array<{ actionId: string; kind?: string }> = [];
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/antigravity/confirm")) {
+      const body = JSON.parse(String(init?.body));
+      confirms.push({ actionId: body.actionId, kind: body.kind });
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+        manualNotObserved: true,
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await screen.findByRole("textbox");
+  await submit();
+  await screen.findByText(/结果未知/);
+  expect(screen.queryByTestId("agy-confirm-observed")).toBeNull();
+  fireEvent.click(await screen.findByTestId("agy-confirm-not-observed"));
+  await waitFor(() => expect(confirms).toEqual([{ actionId: posts[0], kind: "notObserved" }]));
+  // 人工核对未观察到：不标为已送达、不重发，清稿后可发送下一条独立消息。
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  expect(posts).toHaveLength(1);
+  const nextBox = await screen.findByRole("textbox");
+  fireEvent.change(nextBox, { target: { value: "second" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(posts).toHaveLength(2));
+  expect(posts[1]).not.toBe(posts[0]);
+});
+
+// ---------------------------------------------------------------------------
+// AG-P4-R3 收口批次前端新增测试（前缀 agy_r3_）。
+// 既有 tombstone 两条旧测试按裁决保留不动；以下新用例只用 observed+manualConfirmed
+// 与 unknown+manualNotObserved 作为人工核销回执，不依赖 notSent+manualNotObserved。
+// ---------------------------------------------------------------------------
+
+function agyDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const stableSendKey = () => markerPrefix + JSON.stringify(["h", "s", "cli", "send", "stable"]);
+
+it("agy_r3_get_observed_manual_confirmed_clears_marker_and_draft_refreshes_once_without_resend", async () => {
+  const posts: string[] = [];
+  let confirmedGet = false;
+  let messageCalls = 0;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "observed");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/session-messages")) messageCalls += 1;
+    if (path.includes("/antigravity/receipt?")) {
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: "observed",
+        ...(confirmedGet ? { manualConfirmed: true } : {}),
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/已观察到原会话更新/);
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  confirmedGet = true;
+  const beforeMessages = messageCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(recall(stableSendKey())).toBeUndefined());
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  await waitFor(() => expect(messageCalls).toBeGreaterThan(beforeMessages));
+  await act(async () => {});
+  expect(messageCalls - beforeMessages).toBe(1);
+  expect(posts).toHaveLength(1);
+});
+
+it("agy_r3_get_unknown_manual_not_observed_clears_marker_and_draft_refreshes_once_without_resend", async () => {
+  const posts: string[] = [];
+  let confirmedGet = false;
+  let messageCalls = 0;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/session-messages")) messageCalls += 1;
+    if (path.includes("/antigravity/receipt?")) {
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: "unknown",
+        ...(confirmedGet ? { manualNotObserved: true } : {}),
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/结果未知/);
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  confirmedGet = true;
+  const beforeMessages = messageCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(recall(stableSendKey())).toBeUndefined());
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  await waitFor(() => expect(messageCalls).toBeGreaterThan(beforeMessages));
+  await act(async () => {});
+  expect(messageCalls - beforeMessages).toBe(1);
+  expect(posts).toHaveLength(1);
+});
+
+it.each([{ state: "observed" }, { state: "unknown" }])(
+  "agy_r3_get_$state_without_manual_flag_keeps_marker_and_draft",
+  async ({ state }) => {
+    const posts: string[] = [];
+    let receiptGets = 0;
+    const mock = install(async (id) => {
+      posts.push(id);
+      return receipt(id, state);
+    });
+    const baseFetch = mock.getMockImplementation()!;
+    mock.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.includes("/antigravity/receipt?")) {
+        receiptGets += 1;
+        const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+        return Response.json({ hostId: "h", sessionId: "s", actionId: id, state });
+      }
+      return baseFetch(path, init);
+    });
+    render(detail());
+    await submit();
+    await screen.findByText(state === "observed" ? /已观察到原会话更新/ : /结果未知/);
+    const beforeGets = receiptGets;
+    fireEvent.click(screen.getByText("核对送达"));
+    await waitFor(() => expect(receiptGets).toBeGreaterThan(beforeGets));
+    await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+    expect(recall(stableSendKey())).toBe(posts[0]);
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("first");
+    expect(posts).toHaveLength(1);
+  }
+);
+
+// 普通 `notSent`（无 manualNotObserved）清标记保留草稿已由既有测试
+// `agy_p4_t15 only explicit notSent allows another attempt with unchanged text`（第 223 行）
+// 与 `agy_p4_t15 checks the original rejection after %s` 覆盖，按裁决不重复写。
+
+it("agy_r3_lost_confirm_response_keeps_marker_then_get_observed_manual_confirmed_settles", async () => {
+  const posts: string[] = [];
+  let committed = false;
+  let messageCalls = 0;
+  let receiptCalls = 0;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "observed");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/session-messages")) messageCalls += 1;
+    if (path.endsWith("/antigravity/confirm")) {
+      committed = true;
+      throw new TypeError("Failed to fetch");
+    }
+    if (path.includes("/antigravity/receipt?")) {
+      receiptCalls += 1;
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: "observed",
+        // 首次自动核对若发生时不给人工标志；点「我已确认」丢回执后的核对才给。
+        ...(committed ? { manualConfirmed: true } : {}),
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/已观察到原会话更新/);
+  const confirmButton = await screen.findByTestId("agy-confirm-observed");
+  await waitFor(() => expect(confirmButton).toBeEnabled());
+  fireEvent.click(confirmButton);
+  await waitFor(() => expect(committed).toBe(true));
+  // 确认回执丢失（非 403 revoked）：标记与草稿仍保留，未重发。
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("first");
+  expect(posts).toHaveLength(1);
+
+  const beforeGets = receiptCalls;
+  const beforeMessages = messageCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(receiptCalls).toBeGreaterThan(beforeGets));
+  await waitFor(() => expect(recall(stableSendKey())).toBeUndefined());
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  await waitFor(() => expect(messageCalls).toBeGreaterThan(beforeMessages));
+  expect(posts).toHaveLength(1);
+});
+
+it("agy_r3_lost_confirm_response_keeps_marker_then_remount_auto_get_unknown_manual_not_observed_settles", async () => {
+  const posts: string[] = [];
+  let committed = false;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/antigravity/confirm")) {
+      committed = true;
+      throw new TypeError("Failed to fetch");
+    }
+    if (path.includes("/antigravity/receipt?")) {
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: id,
+        state: "unknown",
+        ...(committed ? { manualNotObserved: true } : {}),
+      });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/结果未知/);
+  const confirmButton = await screen.findByTestId("agy-confirm-not-observed");
+  await waitFor(() => expect(confirmButton).toBeEnabled());
+  fireEvent.click(confirmButton);
+  await waitFor(() => expect(committed).toBe(true));
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect(posts).toHaveLength(1);
+
+  // 重新挂载触发自动核对 GET，拿到 unknown + manualNotObserved:true 完成核销。
+  cleanup();
+  render(detail());
+  await waitFor(() => expect(recall(stableSendKey())).toBeUndefined());
+  await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(""));
+  expect(posts).toHaveLength(1);
+});
+
+it("agy_r3_get_404_keeps_marker_and_draft_shows_hint_and_recheck_still_gets", async () => {
+  const posts: string[] = [];
+  let notFound = false;
+  let receiptCalls = 0;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/antigravity/receipt?")) {
+      receiptCalls += 1;
+      if (notFound) return new Response(null, { status: 404 });
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({ hostId: "h", sessionId: "s", actionId: id, state: "unknown" });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/结果未知/);
+  expect(recall(stableSendKey())).toBe(posts[0]);
+
+  notFound = true;
+  fireEvent.click(screen.getByText("核对送达"));
+  await screen.findByTestId("agy-action-not-found");
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("first");
+  expect(posts).toHaveLength(1);
+  // 404 不自动触发 /confirm。
+  expect(mock.mock.calls.filter(([p]) => String(p).endsWith("/antigravity/confirm"))).toHaveLength(
+    0
+  );
+
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+  const beforeGets = receiptCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(receiptCalls).toBeGreaterThan(beforeGets));
+  await screen.findByTestId("agy-action-not-found");
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect(posts).toHaveLength(1);
+});
+
+it("agy_r3_late_receipt_of_action_a_does_not_clear_current_action_b_marker_or_draft", async () => {
+  const keyB = markerPrefix + JSON.stringify(["h", "s", "cli", "send", "view-b"]);
+  const sendActionIds: string[] = [];
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String((init as RequestInit | undefined)?.body));
+      sendActionIds.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      // 查询的是当前原动作 B，但迟到返回属于旧动作 A 的回执。
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: "action-a-late",
+        state: "observed",
+        manualConfirmed: true,
+      });
+    }
+    throw Error("unexpected " + url);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  clearAgyMarkers();
+  clearDrafts();
+  const viewB: ControlView = {
+    viewId: "view-b",
+    hostId: "h",
+    sessionId: "s",
+    form: "cli",
+    binding: "b",
+    phase: "idle",
+    allowed: ["send"],
+  };
+  render(<Composer view={viewB} refresh={() => {}} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "draft B" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await screen.findByText(/结果未知/);
+  expect(recall(keyB)).toBe(sendActionIds[0]);
+
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() =>
+    expect(fetchMock.mock.calls.filter(([p]) => String(p).includes("/receipt?"))).toHaveLength(1)
+  );
+  await act(async () => {});
+  expect(recall(keyB)).toBe(sendActionIds[0]);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("draft B");
+  expect(sendActionIds).toHaveLength(1);
+});
+
+it("agy_r3_composer_keeps_in_flight_confirm_and_hides_write_controls_when_recovery_view_refreshes_writable", async () => {
+  clearAgyMarkers();
+  clearDrafts();
+  const viewId = "v-orig";
+  const actionId = "act-1";
+  const hostId = "h";
+  const sessionId = "s";
+  const markerKey = markerPrefix + JSON.stringify([hostId, sessionId, "cli", "send", viewId]);
+  remember(markerKey, actionId);
+
+  const confirmGate = agyDeferred<Response>();
+  let confirmSignal: AbortSignal | undefined;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmSignal = init?.signal as AbortSignal;
+      return confirmGate.promise;
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({ hostId, sessionId, actionId: body.actionId, state: "unknown" });
+    }
+    if (url.includes("/antigravity/receipt?"))
+      return Response.json({ hostId, sessionId, actionId, state: "unknown" });
+    throw Error("unexpected " + url);
+  });
+
+  const recoveryView: ControlView = {
+    viewId,
+    hostId,
+    sessionId,
+    form: "cli",
+    phase: "unknown",
+    allowed: [],
+  };
+  const writableView: ControlView = {
+    viewId,
+    hostId,
+    sessionId,
+    form: "cli",
+    binding: "tok",
+    phase: "idle",
+    allowed: ["send"],
+  };
+  const refresh = vi.fn();
+  const recovery = { viewId, actionId };
+
+  const page = render(
+    <Composer
+      view={recoveryView}
+      refresh={refresh}
+      recovery={recovery}
+      active={true}
+      epoch={currentPairingEpoch()}
+    />
+  );
+  const button = await screen.findByTestId("agy-confirm-not-observed");
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(confirmSignal).toBeDefined());
+  const signal = confirmSignal!;
+
+  page.rerender(
+    <Composer
+      view={writableView}
+      refresh={refresh}
+      recovery={recovery}
+      active={true}
+      epoch={currentPairingEpoch()}
+    />
+  );
+  await act(async () => {});
+  expect(signal.aborted).toBe(false);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+  expect(screen.getByTestId("agy-confirm-not-observed")).toBeVisible();
+
+  await act(async () => {
+    confirmGate.resolve(
+      Response.json({
+        state: "unknown",
+        manualNotObserved: true,
+        hostId,
+        sessionId,
+        actionId,
+      })
+    );
+  });
+  await waitFor(() => expect(recall(markerKey)).toBeUndefined());
+  expect(actionPosts).toHaveLength(0);
+});
+
+it("agy_r3_composer_keeps_in_flight_confirm_unaborted_when_recovery_prop_cleared_for_same_view_id", async () => {
+  clearAgyMarkers();
+  clearDrafts();
+  const viewId = "v-orig";
+  const actionId = "act-1";
+  const hostId = "h";
+  const sessionId = "s";
+  const markerKey = markerPrefix + JSON.stringify([hostId, sessionId, "cli", "send", viewId]);
+  remember(markerKey, actionId);
+
+  const confirmGate = agyDeferred<Response>();
+  let confirmSignal: AbortSignal | undefined;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmSignal = init?.signal as AbortSignal;
+      return confirmGate.promise;
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({ hostId, sessionId, actionId: body.actionId, state: "unknown" });
+    }
+    if (url.includes("/antigravity/receipt?"))
+      return Response.json({ hostId, sessionId, actionId, state: "unknown" });
+    throw Error("unexpected " + url);
+  });
+
+  const recoveryView: ControlView = {
+    viewId,
+    hostId,
+    sessionId,
+    form: "cli",
+    phase: "unknown",
+    allowed: [],
+  };
+  const writableView: ControlView = {
+    viewId,
+    hostId,
+    sessionId,
+    form: "cli",
+    binding: "tok",
+    phase: "idle",
+    allowed: ["send"],
+  };
+  const refresh = vi.fn();
+  const recovery = { viewId, actionId };
+
+  const page = render(
+    <Composer
+      view={recoveryView}
+      refresh={refresh}
+      recovery={recovery}
+      active={true}
+      epoch={currentPairingEpoch()}
+    />
+  );
+  const button = await screen.findByTestId("agy-confirm-not-observed");
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(confirmSignal).toBeDefined());
+  const signal = confirmSignal!;
+
+  // (a) view 可写但 recovery 仍在：无草稿输入框与发送按钮、signal 未 abort。
+  page.rerender(
+    <Composer
+      view={writableView}
+      refresh={refresh}
+      recovery={recovery}
+      active={true}
+      epoch={currentPairingEpoch()}
+    />
+  );
+  await act(async () => {});
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+  expect(signal.aborted).toBe(false);
+
+  // (b) recovery 撤为 undefined（同一 viewId 可写 view）：在途确认不得因 key 后缀变化而 abort。
+  page.rerender(
+    <Composer
+      view={writableView}
+      refresh={refresh}
+      recovery={undefined}
+      active={true}
+      epoch={currentPairingEpoch()}
+    />
+  );
+  await act(async () => {});
+  expect(signal.aborted).toBe(false);
+
+  await act(async () => {
+    confirmGate.resolve(
+      Response.json({
+        state: "unknown",
+        manualNotObserved: true,
+        hostId,
+        sessionId,
+        actionId,
+      })
+    );
+  });
+  await waitFor(() => expect(recall(markerKey)).toBeUndefined());
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  expect(actionPosts).toHaveLength(0);
+});
+
+// ---------------------------------------------------------------------------
+// AG-P4-R3 scoped 复审回归：同键迟到 manualConfirm 回包、404 双层拦截、409 补查保留状态。
+// ---------------------------------------------------------------------------
+
+it("agy_r3_manual_confirm_200_late_reply_of_a_does_not_clear_replaced_marker_b_or_draft", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  const actionB = "66666666-7777-4888-8999-000000000000";
+  remember(key, actionA);
+
+  const confirmGate = agyDeferred<Response>();
+  const autoGetGate = agyDeferred<Response>();
+  let autoGets = 0;
+  let confirmCalls = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      return confirmGate.promise;
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      autoGets += 1;
+      return autoGetGate.promise;
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/session-messages")) {
+      return Response.json({
+        hostId: "h",
+        antigravity: {
+          sessionId: "s",
+          form: "cli",
+          reason: "recorded",
+          pending: false,
+          capabilities: { read: true },
+          control: {
+            hostId: "h",
+            sessionId: "s",
+            form: "cli",
+            phase: "unknown",
+            allowed: [],
+            reason: "antigravity_read_only",
+          },
+        },
+        messages: [{ seq: 1, role: "user", kind: "user", content: "original" }],
+        truncated: false,
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  const refresh = vi.fn();
+  render(<Composer view={view} refresh={refresh} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "draft for B" } });
+  await waitFor(() => expect(box).toHaveValue("draft for B"));
+
+  // 挂载时因预置标记 A 自动发起核对 GET；结算为普通 observed（无人工标志）进入可人工确认状态。
+  await waitFor(() => expect(autoGets).toBe(1));
+  await act(async () => {
+    autoGetGate.resolve(receipt(actionA, "observed"));
+  });
+  const observedButton = await screen.findByTestId("agy-confirm-observed");
+  await waitFor(() => expect(observedButton).toBeEnabled());
+
+  // 点击「我已确认」发起在途 POST /confirm（针对动作 A）。
+  fireEvent.click(observedButton);
+  await waitFor(() => expect(confirmCalls).toBe(1));
+
+  // POST 在途期间，同 key 的标记被替换为动作 B（模拟同键新动作）。
+  act(() => {
+    remember(key, actionB);
+  });
+
+  // 迟到回包是完全合法属于 A 的 200 { observed, manualConfirmed: true }。
+  await act(async () => {
+    confirmGate.resolve(
+      Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: actionA,
+        state: "observed",
+        manualConfirmed: true,
+      })
+    );
+  });
+  await act(async () => {});
+
+  expect(recall(key)).toBe(actionB);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("draft for B");
+  expect(refresh).not.toHaveBeenCalled();
+  expect(actionPosts).toHaveLength(0);
+});
+
+it("agy_r3_manual_confirm_409_fallback_get_late_reply_of_a_does_not_clear_replaced_marker_b_or_draft", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  const actionB = "66666666-7777-4888-8999-000000000000";
+  remember(key, actionA);
+
+  const autoGetGate = agyDeferred<Response>();
+  const fallbackGetGate = agyDeferred<Response>();
+  let receiptGets = 0;
+  let confirmCalls = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      throw new ApiError(409, "confirm conflict");
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      receiptGets += 1;
+      return receiptGets === 1 ? autoGetGate.promise : fallbackGetGate.promise;
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/session-messages")) {
+      return Response.json({
+        hostId: "h",
+        antigravity: {
+          sessionId: "s",
+          form: "cli",
+          reason: "recorded",
+          pending: false,
+          capabilities: { read: true },
+          control: {
+            hostId: "h",
+            sessionId: "s",
+            form: "cli",
+            phase: "unknown",
+            allowed: [],
+            reason: "antigravity_read_only",
+          },
+        },
+        messages: [{ seq: 1, role: "user", kind: "user", content: "original" }],
+        truncated: false,
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  const refresh = vi.fn();
+  render(<Composer view={view} refresh={refresh} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "draft for B" } });
+  await waitFor(() => expect(box).toHaveValue("draft for B"));
+
+  await waitFor(() => expect(receiptGets).toBe(1));
+  await act(async () => {
+    autoGetGate.resolve(receipt(actionA, "observed"));
+  });
+  const observedButton = await screen.findByTestId("agy-confirm-observed");
+  await waitFor(() => expect(observedButton).toBeEnabled());
+
+  // POST /confirm 立即 reject 409 → 触发补 GET（在途 deferred）。
+  fireEvent.click(observedButton);
+  await waitFor(() => expect(confirmCalls).toBe(1));
+  await waitFor(() => expect(receiptGets).toBe(2));
+
+  // 补 GET 在途期间把同 key 标记换成 B，再返回合法属于 A 的人工确认回执。
+  act(() => {
+    remember(key, actionB);
+  });
+  await act(async () => {
+    fallbackGetGate.resolve(
+      Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: actionA,
+        state: "observed",
+        manualConfirmed: true,
+      })
+    );
+  });
+  await act(async () => {});
+
+  expect(recall(key)).toBe(actionB);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("draft for B");
+  expect(refresh).not.toHaveBeenCalled();
+  expect(actionPosts).toHaveLength(0);
+});
+
+it("agy_r3_404_disables_manual_confirm_buttons_and_blocks_post_until_valid_receipt_clears_not_found", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  remember(key, actionA);
+
+  let notFound = true;
+  let confirmCalls = 0;
+  let receiptGets = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: actionA,
+        state: "unknown",
+        manualNotObserved: true,
+      });
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      receiptGets += 1;
+      if (notFound) return new Response(null, { status: 404 });
+      return receipt(actionA, "unknown");
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  render(<Composer view={view} refresh={() => {}} />);
+  await screen.findByTestId("agy-action-not-found", undefined, { timeout: 5000 });
+  expect(recall(key)).toBe(actionA);
+
+  const notObserved = screen.queryByTestId("agy-confirm-not-observed");
+  if (notObserved) expect(notObserved).toBeDisabled();
+  const observed = screen.queryByTestId("agy-confirm-observed");
+  if (observed) expect(observed).toBeDisabled();
+
+  // 404 下即使直接点击也不发出 /confirm POST（按钮 disabled + notFoundRef 双层拦截）。
+  if (notObserved) fireEvent.click(notObserved);
+  await act(async () => {});
+  expect(confirmCalls).toBe(0);
+  expect(actionPosts).toHaveLength(0);
+
+  // 下一次「核对送达」GET 返回有效登记回执（普通 unknown）→ notFound 解除、按钮恢复可点。
+  notFound = false;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(screen.queryByTestId("agy-action-not-found")).toBeNull());
+  const enabledButton = await screen.findByTestId("agy-confirm-not-observed");
+  await waitFor(() => expect(enabledButton).toBeEnabled());
+  expect(receiptGets).toBeGreaterThanOrEqual(2);
+  expect(recall(key)).toBe(actionA);
+});
+
+it("agy_r3_manual_confirm_409_fallback_plain_not_sent_releases_marker_and_keeps_draft", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  remember(key, actionA);
+
+  let confirmCalls = 0;
+  let receiptGets = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      throw new ApiError(409, "confirm conflict");
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      receiptGets += 1;
+      return receiptGets === 1
+        ? Response.json({ hostId: "h", sessionId: "s", actionId: actionA, state: "unknown" })
+        : Response.json({ hostId: "h", sessionId: "s", actionId: actionA, state: "notSent" });
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  const refresh = vi.fn();
+  render(<Composer view={view} refresh={refresh} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "keep this draft" } });
+  await screen.findByText("结果未知，请核对送达情况，勿重复发送。");
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+
+  fireEvent.click(screen.getByTestId("agy-confirm-not-observed"));
+  await screen.findByText("已确认未发送", undefined, { timeout: 5000 });
+  expect(confirmCalls).toBe(1);
+  expect(receiptGets).toBe(2);
+  expect(recall(key)).toBeFalsy();
+  expect(screen.getByRole("button", { name: "准备重试" })).toBeEnabled();
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("keep this draft");
+  expect(refresh).not.toHaveBeenCalled();
+  expect(actionPosts).toHaveLength(0);
+});
+
+it("agy_r3_manual_confirm_409_fallback_plain_observed_keeps_marker_and_draft_and_offers_manual_confirm_only", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  remember(key, actionA);
+
+  let confirmCalls = 0;
+  let receiptGets = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      throw new ApiError(409, "confirm conflict");
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      receiptGets += 1;
+      return receiptGets === 1
+        ? Response.json({ hostId: "h", sessionId: "s", actionId: actionA, state: "unknown" })
+        : Response.json({ hostId: "h", sessionId: "s", actionId: actionA, state: "observed" });
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  render(<Composer view={view} refresh={() => {}} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "keep observed draft" } });
+  await screen.findByText("结果未知，请核对送达情况，勿重复发送。");
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+
+  fireEvent.click(screen.getByTestId("agy-confirm-not-observed"));
+  await screen.findByText("已观察到原会话更新（尚未唯一确认）", undefined, { timeout: 5000 });
+  const observedBtn = screen.getByTestId("agy-confirm-observed");
+  expect(observedBtn).toBeEnabled();
+  expect(screen.queryByTestId("agy-confirm-not-observed")).toBeNull();
+  expect(recall(key)).toBe(actionA);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("keep observed draft");
+  expect(confirmCalls).toBe(1);
+  expect(receiptGets).toBe(2);
+  expect(actionPosts).toHaveLength(0);
+});
+
+it("agy_r3_get_404_keeps_not_found_lock_across_transient_503_until_valid_receipt", async () => {
+  const posts: string[] = [];
+  let mode: "404" | "503" | "unknown" = "unknown";
+  let receiptCalls = 0;
+  const mock = install(async (id) => {
+    posts.push(id);
+    return receipt(id, "unknown");
+  });
+  const baseFetch = mock.getMockImplementation()!;
+  mock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes("/antigravity/receipt?")) {
+      receiptCalls += 1;
+      if (mode === "404") return new Response(null, { status: 404 });
+      if (mode === "503") return new Response("service unavailable", { status: 503 });
+      const id = new URL(path, "https://example.org").searchParams.get("action_id")!;
+      return Response.json({ hostId: "h", sessionId: "s", actionId: id, state: "unknown" });
+    }
+    return baseFetch(path, init);
+  });
+  render(detail());
+  await submit();
+  await screen.findByText(/结果未知/);
+  expect(recall(stableSendKey())).toBe(posts[0]);
+
+  // 首次核对 GET 返回 404 → 显示 not-found 提示并禁用人工确认按钮。
+  mode = "404";
+  fireEvent.click(screen.getByText("核对送达"));
+  await screen.findByTestId("agy-action-not-found");
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+  const confirmButton = screen.getByTestId("agy-confirm-not-observed");
+  expect(confirmButton).toBeDisabled();
+  fireEvent.click(confirmButton);
+  await act(async () => {});
+  expect(mock.mock.calls.filter(([p]) => String(p).endsWith("/antigravity/confirm"))).toHaveLength(
+    0
+  );
+
+  // 下一次核对 GET 返回瞬时 503 → notFound 限制不解除，标记与草稿仍保留。
+  mode = "503";
+  const before503 = receiptCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(receiptCalls).toBeGreaterThan(before503));
+  await waitFor(() => expect(screen.getByText("核对送达")).toBeEnabled());
+  expect(screen.getByTestId("agy-action-not-found")).toBeInTheDocument();
+  expect(screen.getByTestId("agy-confirm-not-observed")).toBeDisabled();
+  fireEvent.click(screen.getByTestId("agy-confirm-not-observed"));
+  await act(async () => {});
+  expect(mock.mock.calls.filter(([p]) => String(p).endsWith("/antigravity/confirm"))).toHaveLength(
+    0
+  );
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("first");
+  expect(posts).toHaveLength(1);
+
+  // 随后 GET 返回有效普通回执（unknown 无人工标志）→ 解除 404 限制。
+  mode = "unknown";
+  const beforeValid = receiptCalls;
+  fireEvent.click(screen.getByText("核对送达"));
+  await waitFor(() => expect(receiptCalls).toBeGreaterThan(beforeValid));
+  await waitFor(() => expect(screen.queryByTestId("agy-action-not-found")).toBeNull());
+  await waitFor(() => expect(screen.getByTestId("agy-confirm-not-observed")).toBeEnabled());
+  expect(recall(stableSendKey())).toBe(posts[0]);
+  expect(posts).toHaveLength(1);
+});
+
+it("agy_r3_late_404_of_replaced_action_a_does_not_lock_marker_b", async () => {
+  const key = stableSendKey();
+  const actionA = "11111111-2222-4333-8444-555555555555";
+  const actionB = "66666666-7777-4888-8999-000000000000";
+  remember(key, actionA);
+
+  const bGate = agyDeferred<Response>();
+  const autoGetGate = agyDeferred<Response>();
+  const fallbackGetGate = agyDeferred<Response>();
+  let receiptGets = 0;
+  let confirmCalls = 0;
+  const actionPosts: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    const url = String(path);
+    if (url.includes("/channel")) return Response.json({ via: "lan", limited: false });
+    if (url.endsWith("/antigravity/confirm")) {
+      confirmCalls += 1;
+      throw new ApiError(409, "confirm conflict");
+    }
+    if (url.includes("/antigravity/receipt?")) {
+      receiptGets += 1;
+      if (new URL(url, location.origin).searchParams.get("action_id") === actionB)
+        return bGate.promise;
+      return receiptGets === 1 ? autoGetGate.promise : fallbackGetGate.promise;
+    }
+    if (url.endsWith("/antigravity/actions")) {
+      const body = JSON.parse(String(init?.body));
+      actionPosts.push(body.actionId);
+      return Response.json({
+        hostId: "h",
+        sessionId: "s",
+        actionId: body.actionId,
+        state: "unknown",
+      });
+    }
+    if (url.includes("/session-messages")) {
+      return Response.json({
+        hostId: "h",
+        antigravity: {
+          sessionId: "s",
+          form: "cli",
+          reason: "recorded",
+          pending: false,
+          capabilities: { read: true },
+          control: {
+            hostId: "h",
+            sessionId: "s",
+            form: "cli",
+            phase: "unknown",
+            allowed: [],
+            reason: "antigravity_read_only",
+          },
+        },
+        messages: [{ seq: 1, role: "user", kind: "user", content: "original" }],
+        truncated: false,
+      });
+    }
+    if (url.includes("/antigravity/view?")) return Response.json(view);
+    throw Error("unexpected " + url);
+  });
+
+  const refresh = vi.fn();
+  render(<Composer view={view} refresh={refresh} />);
+  const box = await screen.findByRole("textbox");
+  fireEvent.change(box, { target: { value: "draft for B" } });
+  await waitFor(() => expect(box).toHaveValue("draft for B"));
+
+  // 自动核对 GET 返回 A 的普通 unknown，展示「未观察到」人工确认按钮。
+  await waitFor(() => expect(receiptGets).toBe(1));
+  await act(async () => {
+    autoGetGate.resolve(receipt(actionA, "unknown"));
+  });
+  const notObservedButton = await screen.findByTestId("agy-confirm-not-observed");
+  await waitFor(() => expect(notObservedButton).toBeEnabled());
+
+  // 点击「未观察到」：POST /confirm reject 409 → 补 GET 在途。
+  fireEvent.click(notObservedButton);
+  await waitFor(() => expect(confirmCalls).toBe(1));
+  await waitFor(() => expect(receiptGets).toBe(2));
+
+  // 补 GET 在途期间把同 key 标记换成 B，随后补 GET 迟到 reject A 的 404。
+  act(() => {
+    remember(key, actionB);
+  });
+  await act(async () => {
+    fallbackGetGate.reject(new ApiError(404, "action A not found"));
+  });
+  await act(async () => {});
+
+  // A 的迟到 404 不给 B 上锁。必须先取得 B 自己的有效回执才允许确认。
+  expect(screen.queryByTestId("agy-action-not-found")).toBeNull();
+  expect(screen.getByTestId("agy-confirm-not-observed")).toBeDisabled();
+  await waitFor(() => expect(receiptGets).toBe(3));
+  await act(async () => bGate.resolve(receipt(actionB, "unknown")));
+  expect(screen.queryByTestId("agy-action-not-found")).toBeNull();
+  expect(recall(key)).toBe(actionB);
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("draft for B");
+  await waitFor(() => {
+    const buttonForB =
+      screen.queryByTestId("agy-confirm-not-observed") ??
+      screen.queryByTestId("agy-confirm-observed");
+    expect(buttonForB).not.toBeNull();
+    expect(buttonForB).toBeEnabled();
+  });
+  expect(confirmCalls).toBe(1);
+  expect(actionPosts).toHaveLength(0);
+  expect(refresh).not.toHaveBeenCalled();
+});

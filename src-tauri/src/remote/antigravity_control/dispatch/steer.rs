@@ -209,6 +209,9 @@ impl Selected {
                     || !ledger::granted(&tx,cookie,t.pairing as i64)?
                     || rt.decision_ticket(sid,binding).as_ref()!=Ok(ticket)
                 {return Ok(None)}
+                if !ledger::send_hold_allows_tx(&tx,a,&transport::hold_key(t),&t.peer.root)? {
+                    return Ok(None);
+                }
                 ledger::checked(tx.execute("UPDATE agy_lanes SET waiting_device=?3,waiting_action=?4,revision=revision+1 WHERE host=?1 AND scope=?2 AND waiting_action IS NULL AND waiting_turn IS NULL",params![host,a.scope,t.device,a.action])?)?;
                 tx.execute("UPDATE agy_steer SET stage='sending',revision=revision+1 WHERE device=?1 AND host=?2 AND action=?3",(&t.device,host,action))?;
                 let mut fresh=transport::claim_queued(&tx,a,t,&self.body.text,&self.body.object_ids)?;

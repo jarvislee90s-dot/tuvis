@@ -872,3 +872,310 @@ it.each(["app", "cli"] as const)(
     }
   }
 );
+
+describe("agy_r6_pc pre-execution review", () => {
+  const pending: Pending = {
+    type: "preToolReadFile",
+    turn: "t1",
+    id: "read",
+    revision: "v1",
+    summary: "read_file",
+    choices: ["approve", "reject"],
+    questions: [],
+  };
+  const view: ControlView = {
+    ...baseTarget,
+    binding: "d-pretool-ticket.sig",
+    phase: "blocked",
+    pending,
+    allowed: ["approve", "reject"],
+    checkScope: "a".repeat(64),
+    preToolRemainingMs: 12000,
+    sendState: "window_busy",
+    reason: "decision_pending",
+    operationStatus: {
+      approve: {
+        availability: "ready",
+        reasonCode: "ready",
+        recovery: "none",
+        generationRef: "g1",
+      },
+      reject: { availability: "ready", reasonCode: "ready", recovery: "none", generationRef: "g1" },
+    },
+    preToolFile: { fileName: "demo.txt", startLine: 1, endLine: 2, byteOffset: null },
+  };
+  function card(v: ControlView) {
+    return (
+      <PendingCard
+        view={v}
+        pending={pending}
+        epoch={currentPairingEpoch()}
+        expire={vi.fn()}
+        refresh={vi.fn()}
+      />
+    );
+  }
+  it.each(["approve", "reject"])(
+    "shows exact scope and sends %s once, with no claim of effect",
+    async (kind) => {
+      const fetchMock = mockFetchJson({
+        hostId: "host-1",
+        sessionId: baseTarget.sessionId,
+        state: "accepted",
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      render(card(view));
+      expect(screen.getByText(/Before execution/)).toBeTruthy();
+      expect(screen.getByText("demo.txt")).toBeTruthy();
+      expect(screen.getByText(/Lines 1–2/)).toBeTruthy();
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      const button = screen.getByRole("button", {
+        name: kind === "approve" ? /Allow once/ : /Reject/,
+      });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(await screen.findByText(/Forwarded.*not confirmed/)).toBeTruthy();
+      expect(screen.getByRole("status")).toHaveTextContent(
+        kind === "approve" ? "Your choice · Allow once" : "Your choice · Reject"
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const opts = fetchMock.mock.calls[0][1];
+      expect(new Headers((opts as RequestInit).headers).get("X-Tuvis-Pretool")).toBe(
+        "read-file-v1"
+      );
+      expect(JSON.parse(opts.body).kind).toBe(kind);
+      expect(opts.body).not.toContain("demo.txt");
+    }
+  );
+  it("restores only the original read-only check after the waiting card is gone", async () => {
+    const { restoreChecks } = await import("../../src/mobile/antigravity/pendingDrafts");
+    const fetchMock = vi.fn().mockRejectedValueOnce(new Error("lost"));
+    vi.stubGlobal("fetch", fetchMock);
+    render(card(view));
+    fireEvent.click(screen.getByRole("button", { name: /Reject/ }));
+    await screen.findByRole("button", { name: /Check result/ });
+    const actionId = JSON.parse(fetchMock.mock.calls[0][1].body).actionId;
+    cleanup();
+    clearPendingDrafts();
+    expect(JSON.stringify(sessionStorage)).not.toContain("demo.txt");
+    const current: ControlView = {
+      hostId: view.hostId,
+      sessionId: view.sessionId,
+      form: "cli",
+      phase: "unknown",
+      allowed: [],
+      checkScope: view.checkScope,
+    };
+    const history = (
+      <PreviousDecisions view={current} epoch={currentPairingEpoch()} expire={vi.fn()} />
+    );
+    restoreChecks(currentPairingEpoch(), { ...current, checkScope: "b".repeat(64) });
+    render(history);
+    expect(screen.queryByRole("button")).toBeNull();
+    cleanup();
+    restoreChecks(currentPairingEpoch(), current);
+    render(history);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        hostId: "host-1",
+        sessionId: baseTarget.sessionId,
+        actionId,
+        state: "accepted",
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Check result/ }));
+    expect(await screen.findByText(/Forwarded.*not confirmed/)).toBeTruthy();
+    expect(fetchMock.mock.calls[1][0]).toContain("action_id=" + actionId);
+    expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  it("preserves exact decimal byte offsets", () => {
+    render(
+      card({
+        ...view,
+        preToolFile: {
+          fileName: "demo.txt",
+          startLine: null,
+          endLine: null,
+          byteOffset: "9007199254740993",
+        },
+      })
+    );
+    expect(screen.getByText(/9007199254740993/)).toBeTruthy();
+  });
+  it("does not give an app, invalid file range or stale card a decision", () => {
+    const ui = render(card({ ...view, form: "app" }));
+    expect(screen.queryByRole("button")).toBeNull();
+    ui.rerender(card({ ...view, preToolFile: { ...view.preToolFile!, endLine: 0 } }));
+    expect(screen.queryByRole("button")).toBeNull();
+    ui.rerender(card({ ...view, turn: "other" }));
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+  it("denies an expired pre-execution ticket before the timer callback", () => {
+    render(card({ ...view, ticketDeadline: Date.now() - 1 }));
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+  it("keeps a not-sent decision distinct from the original tool outcome", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockFetchJson({ hostId: view.hostId, sessionId: view.sessionId, state: "notSent" })
+    );
+    render(card(view));
+    fireEvent.click(screen.getByRole("button", { name: /Reject/ }));
+    expect(await screen.findByText(/not forwarded.*own rules/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Allow once/ })).toBeNull();
+  });
+  it("checks only the original action after losing a reply", async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new Error("lost"));
+    vi.stubGlobal("fetch", fetchMock);
+    render(card(view));
+    fireEvent.click(screen.getByRole("button", { name: /Reject/ }));
+    const check = await screen.findByRole("button", { name: /Check result/ });
+    const actionId = JSON.parse(fetchMock.mock.calls[0][1].body).actionId;
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        hostId: "host-1",
+        sessionId: baseTarget.sessionId,
+        actionId,
+        state: "accepted",
+      })
+    );
+    fireEvent.click(check);
+    expect(await screen.findByText(/Forwarded.*not confirmed/)).toBeTruthy();
+    expect(fetchMock.mock.calls[1][0]).toContain("action_id=" + actionId);
+    expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  describe("pc_ticket_expiry", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+    function setup(outcome = "accepted") {
+      vi.useFakeTimers();
+      let resolve!: (response: Response) => void;
+      const next = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      let reads = 0;
+      const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+        if (url.includes("/view?"))
+          return ++reads === 1 ? Response.json({ ...view, preToolRemainingMs: 17000 }) : next;
+        const actionId = init.body
+          ? JSON.parse(String(init.body)).actionId
+          : new URL(url, "https://test.invalid").searchParams.get("action_id");
+        return Response.json({
+          hostId: view.hostId,
+          sessionId: view.sessionId,
+          actionId,
+          state: outcome,
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const declaration: ControlView = {
+        hostId: view.hostId,
+        sessionId: view.sessionId,
+        form: "cli",
+        phase: "unknown",
+        allowed: [],
+      };
+      const epoch = currentPairingEpoch();
+      const expire = vi.fn();
+      function Panel({ refresh }: { refresh: number }) {
+        const { control } = useControlView(declaration, epoch, expire, refresh);
+        return (
+          control && (
+            <>
+              <PreviousDecisions view={control} epoch={epoch} expire={expire} />
+              {control.pending && (
+                <PendingCard
+                  view={control}
+                  pending={control.pending}
+                  epoch={epoch}
+                  expire={expire}
+                  refresh={vi.fn()}
+                />
+              )}
+            </>
+          )
+        );
+      }
+      const ui = render(<Panel refresh={0} />);
+      return {
+        fetchMock,
+        refresh: () => ui.rerender(<Panel refresh={1} />),
+        renew: () =>
+          resolve(
+            Response.json({
+              ...view,
+              binding: "d-pretool-new.sig",
+              pending: { ...pending, id: "other" },
+              preToolFile: { ...view.preToolFile, fileName: "next.md" },
+            })
+          ),
+      };
+    }
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    it.each(["automatic", "manual"])(
+      "removes expired controls during %s refresh without cancelling the new GET",
+      async (mode) => {
+        const { fetchMock, refresh, renew } = setup();
+        await advance(0);
+        await advance(mode === "manual" ? 14000 : 15000);
+        if (mode === "manual") refresh();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        await advance(mode === "manual" ? 2999 : 1999);
+        expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
+        await advance(1);
+        expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+        expect(fetchMock.mock.calls[1][1].signal?.aborted).toBe(false);
+        expect(fetchMock.mock.calls.every(([, init]) => !init.body)).toBe(true);
+        renew();
+        await advance(0);
+        expect(screen.getByText("next.md")).toBeTruthy();
+        expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
+      }
+    );
+    it("does not clear an already replaced card", async () => {
+      const { renew } = setup();
+      await advance(0);
+      await advance(15000);
+      renew();
+      await advance(0);
+      await advance(2000);
+      expect(screen.getByText("next.md")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
+    });
+    it.each(["accepted", "unknown"])(
+      "keeps the original %s check read-only at expiry",
+      async (state) => {
+        const { fetchMock } = setup(state);
+        await advance(0);
+        fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+        await advance(0);
+        for (const name of ["Allow once", "Reject"]) {
+          const button = screen.getByRole("button", { name });
+          expect(button).toBeDisabled();
+          expect(button).toHaveClass("disabled:opacity-50");
+        }
+        const id = JSON.parse(String(fetchMock.mock.calls[1][1].body)).actionId;
+        await advance(15000);
+        await advance(2000);
+        expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Check result" }));
+        await advance(0);
+        expect(fetchMock.mock.calls.at(-1)?.[0]).toContain("action_id=" + id);
+        expect(fetchMock.mock.calls.filter(([, init]) => init.body)).toHaveLength(1);
+        expect(
+          screen.getByText(state === "accepted" ? /Forwarded.*not confirmed/ : /Result unknown/)
+        ).toBeTruthy();
+      }
+    );
+  });
+});

@@ -174,6 +174,9 @@ pub fn apply_tool_changes_with(
     let mut result = ApplyResult::default();
     for c in &changes {
         if c.tool_id == "antigravity" {
+            // 先占切换范围再借库；离开作用域时连接先释放，避免持库反取启动门。
+            let _transition = (!c.enabled)
+                .then(crate::services::antigravity_control::transport::begin_tool_change);
             // Antigravity：不走通用补链/清理；先持锁/当前连接严格读取启用态，再执行引擎。
             if !c.enabled {
                 crate::remote::antigravity_control::runtime::invalidate(None);

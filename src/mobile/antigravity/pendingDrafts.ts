@@ -70,7 +70,10 @@ export function pendingScopeKey(epoch: number, view: ControlView, p: Pending): s
         q?.allowSkip,
       ])
     : [];
+  // 执行前等待消失后 viewId 会变化。仅用配对域定位旧动作，原连接、修订与范围仍参与槽摘要。
+  const preTool = p.type === "preToolReadFile" && !!view.checkScope;
   const fields = JSON.stringify([
+    ...(preTool ? [view.viewId, view.preToolFile] : []),
     p.type,
     p.summary,
     p.choices,
@@ -85,7 +88,7 @@ export function pendingScopeKey(epoch: number, view: ControlView, p: Pending): s
     epoch,
     view.hostId,
     view.sessionId,
-    view.viewId ?? "",
+    preTool ? "pretool-" + view.checkScope : (view.viewId ?? ""),
     p.turn,
     p.id,
     p.revision,
@@ -346,17 +349,21 @@ function loadChecks(name: string): string[][] {
   });
 }
 export function restoreChecks(epoch: number, view: ControlView) {
-  const { hostId, sessionId, viewId, turn, pending } = view;
+  const { hostId, sessionId, viewId } = view;
   if (
     !["cli", "app"].includes(view.form) ||
-    typeof viewId !== "string" ||
-    !viewId.trim() ||
     ![hostId, sessionId].every((id) => typeof id === "string" && !!id.trim()) ||
     (view.checkScope !== undefined &&
       (typeof view.checkScope !== "string" || !/^[a-f0-9]{64}$/.test(view.checkScope)))
   )
     return;
   watchEpoch();
+  if (view.form === "cli" && view.checkScope)
+    restoreForView(epoch, view, "pretool-" + view.checkScope, true);
+  if (typeof viewId === "string" && viewId.trim()) restoreForView(epoch, view, viewId, false);
+}
+function restoreForView(epoch: number, view: ControlView, viewId: string, preTool: boolean) {
+  const { hostId, sessionId, turn, pending } = view;
   try {
     // 已核实的 /view 用包含配对与物理目标的 viewId 定位原动作。只读核对不需要写票。
     const name = checkPrefix + digest([hostId, sessionId, viewId]);
@@ -371,6 +378,7 @@ export function restoreChecks(epoch: number, view: ControlView) {
     rows.push(...loadChecks(name));
     const known = new Set(Array.from(slots.values(), (s) => s.actionId));
     for (const [id, kind, path, stamp, turnHash, itemHash] of rows) {
+      if (preTool && !["approve", "reject"].includes(kind)) continue;
       if (view.form === "app" && !["approve", "reject", "answer"].includes(kind)) continue;
       if (known.has(id)) continue;
       known.add(id);

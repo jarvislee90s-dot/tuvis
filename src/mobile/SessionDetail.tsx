@@ -59,7 +59,7 @@ import {
   stableMessageKeys,
 } from "./message-fold";
 import TurnActivityGroup, { CommandExecutionCard } from "./TurnActivityGroup";
-import { CopyButton } from "./CopyableTextBlock";
+import { useMessageActions } from "./MessageActionRow";
 import { useMessageRenderers } from "./message-render";
 import SubagentChips from "./SubagentChips";
 import SubagentDetail from "./SubagentDetail";
@@ -155,6 +155,7 @@ import type { DshMediaReference, DshModelSummary } from "./api";
 import AntigravityDetail from "./AntigravityDetail";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
 import SplitHandle from "./SplitHandle";
+import WorkspacePanes from "./WorkspacePanes";
 import {
   ApiError,
   currentConfirmedHostId,
@@ -205,12 +206,8 @@ const SPLIT_CONVERSATION_MIN_PX = 120;
  *  左右并排；对话与详情子树始终挂载，布局切换不丢草稿/滚动/预览目标。
  *  UI-2（2026-12-02）：删除「乙丙上下」与「全屏阅读」——独立阅读改由
  *  布局组合「仅详情」（丙）承接，不再有第二套 fullscreen 呈现。 */
-export interface SessionDetailPresentation {
-  /** 乙（对话）是否可见 */
-  conversation: boolean;
-  /** 丙（文件/子代理详情）是否可见 */
-  detail: boolean;
-}
+import type { SessionDetailPresentation } from "./WorkspacePanes";
+export type { SessionDetailPresentation } from "./WorkspacePanes";
 
 export interface WindowHeader {
   key: string;
@@ -3092,7 +3089,12 @@ function SessionDetailContent({
     reportedArtifactAddressRef.current = address;
   }, []);
 
+  const renderMessageActions = useMessageActions(messages);
+  const renderCodexActions = useMessageActions(codex.turnActivity.messages, {
+    tailKnown: codexState?.contentState === "ready" && !codexState.stale,
+  });
   const { renderBody, renderMarkdown, renderLinkifiedText } = useMessageRenderers({
+    separateMessageActions: true,
     openFile,
     files,
     projectPath: session.projectPath,
@@ -4455,22 +4457,7 @@ function SessionDetailContent({
             )}
           </div>
         )}
-        {!hasStructuredCommand &&
-          m.role === "assistant" &&
-          !isProcessFoldable(m) &&
-          m.text !== "" && (
-            <div
-              data-testid={`codex-assistant-copy-${m.id}`}
-              className="mt-1.5 flex w-full justify-start"
-            >
-              <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} variant="ghost" />
-            </div>
-          )}
-        {!hasStructuredCommand && isUser && m.text !== "" && (
-          <div data-testid={`codex-user-copy-${m.id}`} className="mt-1 flex w-full justify-end">
-            <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} variant="ghost" />
-          </div>
-        )}
+        {renderCodexActions(m)}
         {hasStructuredCommand && m.commandExecution !== undefined && (
           <CommandExecutionCard execution={m.commandExecution} messageId={m.id} />
         )}
@@ -4880,18 +4867,7 @@ function SessionDetailContent({
                   )}
                   {deliveries.map(renderMedia)}
                 </div>
-                {isUser && m.content !== "" && (
-                  <div
-                    data-testid={`user-message-copy-${m.seq}`}
-                    className="mt-1 flex w-full justify-end"
-                  >
-                    <CopyButton
-                      text={m.content}
-                      label={i18n.t("mobile.msgRender.copy")}
-                      variant="ghost"
-                    />
-                  </div>
-                )}
+                {renderMessageActions(m)}
               </li>
             );
           })}
@@ -5158,8 +5134,6 @@ function SessionDetailContent({
       </div>
     );
 
-  const shellBoth = presentation !== undefined && presentation.conversation && presentation.detail;
-
   return (
     <OpenCodeWindowDetachedContext.Provider value={{ windowDetached, onWindowIdentityChanged }}>
       <div
@@ -5281,38 +5255,13 @@ function SessionDetailContent({
              再显示恢复原文件/子代理与内部阅读位置）；
            - 全屏阅读不另建 React 子树：丙栏自身改为 fixed 覆盖工作区（顶部留出
              工作区顶栏，布局控件始终可达），因此不会重建阅读内容。 */
-          <div
-            ref={splitRef}
-            data-testid="workspace-panes"
-            data-arrangement="side"
-            className="flex min-h-0 flex-1 flex-row"
-          >
-            <div
-              data-testid="pane-conversation"
-              hidden={!presentation.conversation}
-              className="surface-conversation flex min-h-0 min-w-0 flex-1 flex-col"
-            >
-              {conversationContent}
-            </div>
-            {shellBoth && (
-              <SplitHandle
-                orientation="horizontal"
-                ratio={fileRatio}
-                onRatioChange={setFileRatio}
-                containerRef={splitRef}
-              />
-            )}
-            <div
-              data-testid="pane-detail"
-              hidden={!presentation.detail}
-              className={`surface-detail flex min-h-0 min-w-0 flex-col overflow-hidden ${
-                shellBoth ? "shrink-0" : "flex-1"
-              }`}
-              style={shellBoth ? { width: `${fileRatio * 100}%` } : undefined}
-            >
-              {detailShell}
-            </div>
-          </div>
+          <WorkspacePanes
+            presentation={presentation}
+            ratio={fileRatio}
+            onRatioChange={setFileRatio}
+            conversation={conversationContent}
+            detail={detailShell}
+          />
         ) : preview?.mode === "split" || preview?.mode === "split-h" ? (
           <div
             ref={splitRef}

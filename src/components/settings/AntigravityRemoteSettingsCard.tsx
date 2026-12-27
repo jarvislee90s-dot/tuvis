@@ -1,64 +1,73 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { antigravityDeviceOptions, type PairedDevice } from "./antigravityDeviceOptions";
+import { AntigravityApprovalSetup } from "./AntigravityApprovalSetup";
 import { ToolConfigCard } from "@/components/settings/ToolConfigCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { remoteDevices } from "@/lib/api/remote";
 import {
-  changeAgyShared,
-  type CliWindow,
-  listAgyCliWindows,
-  type CliConnectionDiagnosticStatus,
-  diagnoseAgyCliConnection,
-  readAgyShared,
-  type SharedView,
-  type SharedMode,
   changeAntigravityTarget,
   listAntigravityInstances,
+  openAntigravityOfficial,
+  readAgyCliSetup,
+  configureAgyCli,
+  restoreAgyCliConfig,
+  repairAgyCliConfig,
+  readAgyDevTest,
+  setAgyDevTest,
+  type AgyCliSetupStatus,
+  type AgyDevTestState,
 } from "@/lib/api/antigravity";
 import type { AntigravityRemoteInstance } from "@/types/antigravity";
 
-function key(row: AntigravityRemoteInstance) {
-  return `${row.pid}:${row.generation}`;
-}
+import { useSectionRead, failed, type ReadState } from "./useSectionRead";
 
-function InstancePanel() {
-  const { t, i18n } = useTranslation();
-  const [rows, setRows] = useState<AntigravityRemoteInstance[]>([]);
-  const [selected, setSelected] = useState("");
+function InstancePanel({
+  saved,
+  state,
+  onExpand,
+  refresh,
+  writing,
+  save,
+}: {
+  saved?: AntigravityRemoteInstance;
+  state: ReadState;
+  onExpand: () => void;
+  refresh: () => void;
+  writing: boolean;
+  save: (url: string | null) => Promise<void>;
+}) {
+  const { t } = useTranslation();
   const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState<"invalid" | "stale" | "failed">();
-  const row = rows.find((r) => key(r) === selected) ?? rows.find((r) => r.officialUrl) ?? rows[0];
+  const [editing, setEditing] = useState(false);
+  const [opening, setBusy] = useState(false);
+  const busy = opening || writing || state === "loading" || failed(state);
+  const [error, setError] = useState<"invalid" | "failed">();
 
+  // ToolConfigCard 折叠时卸载本面板，读取和请求序号保留在外层。
   useEffect(() => {
-    let current = true;
-    void listAntigravityInstances()
-      .then(
-        (data) => {
-          if (current) setRows(data);
-        },
-        () => {
-          if (current) setError("failed");
-        }
-      )
-      .finally(() => {
-        if (current) setBusy(false);
-      });
-    return () => {
-      current = false;
-    };
-  }, []);
+    onExpand();
+  }, [onExpand]);
 
-  async function update(url?: string | null) {
+  async function change(url: string | null) {
+    setError(undefined);
+    try {
+      await save(url);
+      setDraft("");
+      setEditing(false);
+    } catch (e) {
+      setError(e === "invalid" ? "invalid" : "failed");
+    }
+  }
+
+  async function open() {
     setBusy(true);
     setError(undefined);
     try {
-      if (url !== undefined && row) await changeAntigravityTarget(row, url);
-      setDraft("");
-      setRows([]);
-      setRows(await listAntigravityInstances());
-    } catch (e) {
-      setError(e === "invalid" || e === "stale" ? e : "failed");
+      await openAntigravityOfficial();
+    } catch {
+      setError("failed");
     } finally {
       setBusy(false);
     }
@@ -66,53 +75,33 @@ function InstancePanel() {
 
   return (
     <div className="space-y-3 text-sm" aria-busy={busy}>
-      <p className="text-muted-foreground text-xs">{t("antigravityRemote.scope")}</p>
-      <div className="flex flex-wrap items-center gap-2">
-        {row && (
-          <select
-            className="bg-background min-w-0 rounded-md border p-1.5 text-xs"
-            aria-label={t("antigravityRemote.select")}
-            value={key(row)}
-            disabled={busy}
-            onChange={(e) => {
-              setSelected(e.target.value);
-              setDraft("");
-              setError(undefined);
-            }}
+      <p className="font-medium">{t("antigravityRemote.entryTitle")}</p>
+      {state === "ready" && saved && !editing ? (
+        <div className="flex items-center justify-between gap-2">
+          <p
+            data-testid="agy-official-saved"
+            className="text-muted-foreground min-w-0 truncate font-mono text-xs"
           >
-            {rows.map((r) => (
-              <option key={key(r)} value={key(r)}>
-                PID {r.pid} · {new Date(r.generation * 1000).toLocaleString(i18n.language)}
-                {!r.live ? " · " + t("antigravityRemote.inactive") : ""}
-              </option>
-            ))}
-          </select>
-        )}
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => update()}>
-          {t("antigravityRemote.refresh")}
-        </Button>
-      </div>
-      {!busy && !error && !rows.some((r) => r.live) && <p>{t("antigravityRemote.empty")}</p>}
-      {row &&
-        (row.officialUrl ? (
-          <div className="space-y-1">
-            <p className="text-muted-foreground text-xs">{t("antigravityRemote.saved")}</p>
-            <p className="font-mono text-xs break-all">{row.officialUrl}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() => update(null)}
-            >
-              {t("antigravityRemote.remove")}
-            </Button>
-          </div>
-        ) : (
-          <p>{t("antigravityRemote.none")}</p>
-        ))}
-      {row?.live && (
-        <div className="space-y-2">
+            {saved.officialUrl}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => setEditing(true)}
+          >
+            {t("antigravityRemote.edit")}
+          </Button>
+        </div>
+      ) : (
+        <>
+          {!writing && state === "empty" && (
+            <p className="text-muted-foreground text-xs">{t("antigravityRemote.none")}</p>
+          )}
+          {(writing || state === "loading") && (
+            <p role="status">{t("antigravityRemote.state.unchecked")}</p>
+          )}
           <Input
             type="password"
             autoComplete="off"
@@ -126,9 +115,52 @@ function InstancePanel() {
               setError(undefined);
             }}
           />
-          <p className="text-muted-foreground text-xs">{t("antigravityRemote.hint")}</p>
-          <Button type="button" size="sm" disabled={busy || !draft} onClick={() => update(draft)}>
+        </>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {(editing || !saved) && (
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy || !draft}
+            onClick={() => void change(draft)}
+          >
             {t("antigravityRemote.save")}
+          </Button>
+        )}
+        {editing && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              setEditing(false);
+              setDraft("");
+              setError(undefined);
+            }}
+          >
+            {t("antigravityRemote.cancel")}
+          </Button>
+        )}
+        <Button type="button" variant="outline" size="sm" disabled={busy || !saved} onClick={open}>
+          {t("antigravityRemote.open")}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy || !saved}
+          onClick={() => change(null)}
+        >
+          {t("antigravityRemote.remove")}
+        </Button>
+      </div>
+      {failed(state) && (
+        <div role="status">
+          {t(`antigravityRemote.state.${state}`)}
+          <Button type="button" variant="outline" size="sm" onClick={() => void refresh()}>
+            {t("antigravityRemote.takeover.recheck")}
           </Button>
         </div>
       )}
@@ -141,202 +173,499 @@ function InstancePanel() {
   );
 }
 
-export function AntigravityRemoteSettingsCard() {
-  const { t } = useTranslation();
+/** 统一状态判断（R3 Task 21）：同一功能只从同一份后端状态派生「未开启 / 已配置 / 可用 / 需要处理」，
+ * 不并列两套控制或技术诊断。 */
+function configIncomplete(status: AgyCliSetupStatus): boolean {
   return (
-    <ToolConfigCard title={t("antigravityRemote.title")} toolId="antigravity">
-      <InstancePanel />
-      <SharedPanel />
-      <CliConnectionPanel />
-    </ToolConfigCard>
+    status.configIntegrity === "incomplete" ||
+    status.statusline !== "managed" ||
+    status.listener === "missing" ||
+    status.listener === "versionMismatch" ||
+    status.listener === "notExecutable"
   );
 }
 
-function SharedPanel() {
-  const { t } = useTranslation();
-  const [view, setView] = useState<SharedView>();
-  const [draft, setDraft] = useState<SharedMode>();
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState<"error" | "unsupported">();
+function takeoverChecked(status: AgyCliSetupStatus | undefined): boolean {
+  if (!status) return false;
+  if (typeof status.takeoverEnabled === "boolean") return status.takeoverEnabled;
+  return status.shared === "auto-start" || status.shared === "attach";
+}
+
+function setupState(
+  status: AgyCliSetupStatus | undefined,
+  _devEnabled: boolean
+):
+  | "unchecked"
+  | "disabled"
+  | "needsAction"
+  | "ready"
+  | "configured"
+  | "connecting"
+  | "windowBeforeConfig"
+  | "observerNoRecord" {
+  if (!status) return "unchecked";
+  if (!takeoverChecked(status)) return "disabled";
+  if (configIncomplete(status)) return "needsAction";
+  if (status.window === "verified" && status.peer === "connected" && status.body === "readable")
+    return "ready";
+  if (status.window === "unverified" && status.sendReason === "frame_waiting") return "connecting";
+  if (status.window === "unverified" && status.sendReason === "window_before_config")
+    return "windowBeforeConfig";
+  if (status.window === "unverified" && status.sendReason === "observer_no_record")
+    return "observerNoRecord";
+  return "configured";
+}
+
+export function AntigravityRemoteSettingsCard() {
+  const { t, i18n } = useTranslation();
+  const [status, setStatus] = useState<AgyCliSetupStatus>();
+  const [dev, setDev] = useState<AgyDevTestState>();
+  const [devices, setDevices] = useState<PairedDevice[]>([]);
+  const [devDevice, setDevDevice] = useState("");
+  const [hostWide, setHostWide] = useState(false);
+  const [deviceMissing, setDeviceMissing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<
+    "done" | "restored" | "failed" | "userCustom" | "keptUserModified" | "noSnapshot"
+  >();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [saved, setSaved] = useState<AntigravityRemoteInstance>();
+  const writeBusyRef = useRef(false);
+  const draftTouchedRef = useRef(false);
+  const visible = useCallback(() => rootRef.current !== null && !document.hidden, []);
+  const canRead = useCallback(() => visible() && !writeBusyRef.current, [visible]);
+  const linkWriting = useRef(false);
+  const [savingLink, setSavingLink] = useState(false);
+  const link = useSectionRead(
+    listAntigravityInstances,
+    (rows) => {
+      const entry = rows.find((r) => r.officialUrl);
+      setSaved(entry);
+      return entry ? "ready" : "empty";
+    },
+    () => visible() && !linkWriting.current
+  );
+  async function saveLink(url: string | null) {
+    if (linkWriting.current || (link.state !== "ready" && link.state !== "empty")) return;
+    linkWriting.current = true;
+    setSavingLink(true);
+    link.invalidate();
+    try {
+      const target = saved
+        ? { pid: saved.pid, generation: saved.generation }
+        : { pid: 0, generation: 0 };
+      await changeAntigravityTarget(target, url);
+      linkWriting.current = false;
+      link.refreshAfterWrite();
+    } finally {
+      linkWriting.current = false;
+      setSavingLink(false);
+    }
+  }
+  const service = useSectionRead(
+    readAgyCliSetup,
+    (nextStatus) => {
+      if (typeof nextStatus?.statusline !== "string") throw Error("setup");
+      setStatus(nextStatus);
+      return "ready";
+    },
+    canRead
+  );
+  const auth = useSectionRead(
+    readAgyDevTest,
+    (nextDev) => {
+      if (typeof nextDev?.enabled !== "boolean") throw Error("grant");
+      setDev(nextDev);
+      if (!draftTouchedRef.current) {
+        setHostWide(nextDev.enabled && !nextDev.deviceInvalid && !!nextDev.hostWide);
+        setDevDevice(nextDev.deviceId ?? "");
+      }
+      return "ready";
+    },
+    canRead
+  );
+  const roster = useSectionRead(
+    remoteDevices,
+    (list) => {
+      setDevices(list.map(({ id, name, firstPairedAt }) => ({ id, name, firstPairedAt })));
+      return list.length ? "ready" : "empty";
+    },
+    canRead
+  );
+  const { refresh: readService } = service;
+  const { refresh: readGrant } = auth;
+  const { refresh: readRoster } = roster;
+  const { refresh: readLink } = link;
+  const load = useCallback(() => {
+    void readService();
+    void readGrant();
+    void readRoster();
+  }, [readService, readGrant, readRoster]);
+  const refreshAll = useCallback(() => {
+    load();
+    void readLink();
+  }, [load, readLink]);
+  function invalidate() {
+    service.invalidate();
+    auth.invalidate();
+  }
+  function refreshWrittenSetup() {
+    writeBusyRef.current = false;
+    service.refreshAfterWrite();
+    auth.refreshAfterWrite();
+    void readRoster();
+  }
 
   useEffect(() => {
-    let current = true;
-    void readAgyShared()
-      .then(
-        (data) => {
-          if (current) setView(data);
-        },
-        () => {
-          if (current) setError("error");
-        }
-      )
-      .finally(() => {
-        if (current) setBusy(false);
-      });
+    const timer = setInterval(refreshAll, 10000);
+    window.addEventListener("focus", refreshAll);
+    document.addEventListener("visibilitychange", refreshAll);
     return () => {
-      current = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", refreshAll);
+      document.removeEventListener("visibilitychange", refreshAll);
     };
-  }, []);
+  }, [refreshAll]);
 
-  async function update(mode?: SharedMode | "restore") {
+  const enabled = takeoverChecked(status);
+  const setupReady = service.state === "ready" && status !== undefined;
+  const recoveryImpact = () => {
+    if (
+      !status?.recoveryPrompt ||
+      !["contract_unknown", "contract_incompatible", "stale_restart_required"].includes(
+        status.recoveryPrompt
+      )
+    )
+      return;
+    if (status.activeTurns) return "active";
+    if (status.pendingActions) return "pending";
+    if (status.otherConnectedClients) return "connected";
+    if (
+      status.activeTurns == null ||
+      status.otherConnectedClients == null ||
+      status.pendingActions == null
+    )
+      return "unknown";
+  };
+  const impact = recoveryImpact();
+
+  async function toggleTakeover(on: boolean) {
+    if (writeBusyRef.current || !setupReady) return;
     setBusy(true);
-    setError(undefined);
+    writeBusyRef.current = true;
+    invalidate();
+    setMessage(undefined);
     try {
-      setView(mode && view ? await changeAgyShared(view.revision, mode) : await readAgyShared());
-      setDraft(undefined);
-    } catch (e) {
-      setError(e === "unsupported" ? "unsupported" : "error");
-      if (e !== "unsupported") setView(undefined);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <fieldset className="mt-4 space-y-2 border-t pt-3 text-xs" disabled={busy}>
-      <legend className="font-medium">{t("agyShared.title")}</legend>
-      <p className="text-muted-foreground">{t("agyShared.hint")}</p>
-      {view && (
-        <>
-          <p>
-            {t("agyShared.current")} {t(`agyShared.${view.mode}`)}
-          </p>
-          {(["off", "attach", "auto-start"] as const).map((mode) => (
-            <label key={mode} className="flex items-center gap-2">
-              <input
-                type="radio"
-                name="agyShared"
-                checked={(draft ?? view.mode) === mode}
-                disabled={!view.supported}
-                onChange={() => setDraft(mode)}
-              />
-              {t(`agyShared.${mode}`)}
-            </label>
-          ))}
-          {!view.supported && <p>{t("agyShared.readOnly")}</p>}
-        </>
-      )}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          size="sm"
-          disabled={!view?.supported || !draft || draft === view.mode}
-          onClick={() => update(draft)}
-        >
-          {t("agyShared.save")}
-        </Button>
-        {view?.supported && view.owned && (
-          <Button type="button" variant="outline" size="sm" onClick={() => update("restore")}>
-            {t("agyShared.restore")}
-          </Button>
-        )}
-        <Button type="button" variant="outline" size="sm" onClick={() => update()}>
-          {t("agyShared.refresh")}
-        </Button>
-      </div>
-      {error && (
-        <p className="text-destructive" role="alert">
-          {t(`agyShared.${error}`)}
-        </p>
-      )}
-    </fieldset>
-  );
-}
-
-function CliConnectionPanel() {
-  const { t } = useTranslation();
-  const [rows, setRows] = useState<CliWindow[]>();
-  const [selected, setSelected] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<
-    CliConnectionDiagnosticStatus | "unavailable" | "listUnavailable"
-  >();
-  const windowVerified =
-    result === "shared" || result === "peer_busy" || result === "peer_unverified";
-  const hasObservation = result && result !== "unavailable" && result !== "listUnavailable";
-
-  async function refresh(check: boolean) {
-    setBusy(true);
-    setResult(undefined);
-    try {
-      if (check) {
-        const status = await diagnoseAgyCliConnection(selected);
-        setResult(status ?? "unavailable");
+      if (on) {
+        const result = await configureAgyCli();
+        if (!result || typeof result !== "object") {
+          setMessage("failed");
+          writeBusyRef.current = false;
+          load();
+          return;
+        }
+        if (
+          result.hookOutcome === "failed" ||
+          result.statuslineOutcome === "failed" ||
+          result.sharedOutcome === "stale" ||
+          result.sharedOutcome === "unavailable" ||
+          result.sharedOutcome === "unsupported" ||
+          result.listener === "missing" ||
+          result.listener === "versionMismatch" ||
+          result.statuslineSnapshot === "failed"
+        ) {
+          setMessage("failed");
+        } else if (result.statuslineOutcome === "skippedUserCustom") {
+          setMessage("userCustom");
+        } else {
+          setMessage("done");
+        }
       } else {
-        setSelected("");
-        setRows(undefined);
-        setRows(await listAgyCliWindows());
+        const result = await restoreAgyCliConfig();
+        if (
+          result &&
+          typeof result === "object" &&
+          (result.sharedOutcome === "stale" ||
+            result.sharedOutcome === "unavailable" ||
+            result.hookState === "failed" ||
+            result.statuslineOutcome === "failed" ||
+            result.statuslineState === "failed")
+        ) {
+          setMessage("failed");
+        } else if (
+          result &&
+          typeof result === "object" &&
+          result.statuslineOutcome === "keptUserModified"
+        ) {
+          setMessage("keptUserModified");
+        } else if (
+          result &&
+          typeof result === "object" &&
+          result.statuslineOutcome === "noSnapshot"
+        ) {
+          setMessage("noSnapshot");
+        } else {
+          setMessage("restored");
+        }
       }
+      refreshWrittenSetup();
     } catch {
-      setResult(check ? "unavailable" : "listUnavailable");
+      setMessage("failed");
     } finally {
+      writeBusyRef.current = false;
       setBusy(false);
     }
   }
 
+  async function repairConfig() {
+    if (writeBusyRef.current || !setupReady) return;
+    setBusy(true);
+    writeBusyRef.current = true;
+    invalidate();
+    setMessage(undefined);
+    try {
+      const result = await repairAgyCliConfig();
+      if (
+        !result ||
+        typeof result !== "object" ||
+        result.repaired !== true ||
+        result.configIntegrity !== "complete" ||
+        result.statuslineSnapshot === "failed" ||
+        result.statuslineState === "failed" ||
+        result.hookState === "failed"
+      ) {
+        setMessage(result?.statuslineState === "userCustom" ? "userCustom" : "failed");
+      } else {
+        setMessage("done");
+      }
+      refreshWrittenSetup();
+    } catch {
+      setMessage("failed");
+    } finally {
+      writeBusyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  const invalidDevice = dev?.deviceInvalid ? dev.deviceId : null;
+  const options = antigravityDeviceOptions(devices, t, i18n.language, invalidDevice);
+  const chosen = options.find((option) => option.id === devDevice && option.selectable);
+  const canGrant =
+    roster.state === "ready" &&
+    (hostWide || (devDevice ? !!chosen : options.some((option) => option.selectable)));
+  // 已有授权以服务端返回的对象为准，名单变化或失效仍可关闭。
+  const showHostWide = dev?.enabled ? dev.hostWide : hostWide;
+  const selectedDevice = dev?.enabled ? dev.deviceId : chosen?.id;
+
+  async function toggleDev(on: boolean) {
+    if (writeBusyRef.current || auth.state !== "ready" || (on && !canGrant)) return;
+    if (on && !hostWide && !devDevice.trim()) {
+      setDeviceMissing(true);
+      return;
+    }
+    setDeviceMissing(false);
+    setBusy(true);
+    writeBusyRef.current = true;
+    // 写操作发起即令在途旧读失效，慢读返回不得覆盖新写状态。
+    invalidate();
+    try {
+      const deviceId = on && !hostWide ? devDevice : null;
+      const next = await setAgyDevTest(on, "", deviceId, on && hostWide);
+      if (next && typeof next === "object") {
+        setDev(next);
+        draftTouchedRef.current = false;
+      }
+      refreshWrittenSetup();
+    } catch {
+      /* 失败保留原状态 */
+    } finally {
+      writeBusyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  const state = setupState(service.state === "ready" ? status : undefined, dev?.enabled === true);
+  const stateLabel = t(`antigravityRemote.state.${state}`);
+
   return (
-    <div className="space-y-2 border-t pt-3 text-xs" aria-busy={busy}>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => refresh(false)}>
-          {t("antigravityRemote.windows")}
-        </Button>
-        {rows && rows.length > 0 && (
-          <>
-            <select
-              className="bg-background max-w-full min-w-0 rounded-md border p-1.5"
-              aria-label={t("antigravityRemote.window")}
-              disabled={busy}
-              value={selected}
-              onChange={(event) => {
-                setSelected(event.target.value);
-                setResult(undefined);
-              }}
-            >
-              <option value="">{t("antigravityRemote.window")}</option>
-              {rows.map(({ sessionId, pid, project }, index) => (
-                <option key={sessionId} value={sessionId}>
-                  #{index + 1} · PID {pid} · {project || t("antigravityRemote.window")}
-                </option>
-              ))}
-            </select>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy || !selected}
-              onClick={() => refresh(true)}
-            >
-              {t("antigravityRemote.check")}
+    <ToolConfigCard title={t("antigravityRemote.title")} toolId="antigravity">
+      <div ref={rootRef} className="space-y-3 text-sm" aria-busy={busy}>
+        <InstancePanel
+          saved={saved}
+          state={link.state}
+          onExpand={refreshAll}
+          refresh={link.retry}
+          writing={savingLink}
+          save={saveLink}
+        />
+        <div className="space-y-2 border-t pt-3">
+          <label className="flex items-center justify-between gap-3">
+            <span className="font-medium">{t("antigravityRemote.takeover.title")}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t("antigravityRemote.takeover.title")}
+              checked={enabled}
+              disabled={busy || !setupReady}
+              onChange={(e) => void toggleTakeover(e.target.checked)}
+            />
+          </label>
+          <p data-testid="agy-takeover-state" className="text-muted-foreground text-xs">
+            {failed(service.state)
+              ? t(`antigravityRemote.state.${service.state}`)
+              : state === "needsAction"
+                ? t("antigravityRemote.state.enabledOn")
+                : stateLabel}
+          </p>
+          {failed(service.state) && (
+            <Button type="button" variant="outline" size="sm" onClick={service.retry}>
+              {t("antigravityRemote.takeover.recheck")}
             </Button>
-          </>
-        )}
-      </div>
-      <div aria-live="polite" className="space-y-1">
-        {busy ? (
-          <p>{t("antigravityRemote.checking")}</p>
-        ) : (
-          <>
-            {selected && <p>{t("antigravityRemote.diagnostic.listed")}</p>}
-            {hasObservation && (
-              <p>
-                {t(
-                  windowVerified
-                    ? "antigravityRemote.diagnostic.windowVerified"
-                    : "antigravityRemote.diagnostic.windowNotVerified"
+          )}
+          {setupReady && status?.recoveryPrompt && (
+            <div className="space-y-1" data-testid="agy-service-recovery">
+              <p role="status" className="text-xs">
+                {t(`antigravityRemote.recovery.${status.recoveryPrompt}`)}
+                {impact && <> {t(`antigravityRemote.recovery.impact.${impact}`)}</>}
+                {status.officialHelpVerified && (
+                  <> {t("antigravityRemote.recovery.officialHelp")}</>
                 )}
               </p>
-            )}
-            {result && <p>{t(`antigravityRemote.diagnostic.${result}`)}</p>}
-            {!result && rows?.length === 0 && <p>{t("antigravityRemote.noWindows")}</p>}
-          </>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="agy-service-recheck"
+                disabled={busy}
+                onClick={() => void readService()}
+              >
+                {t("antigravityRemote.recovery.recheck")}
+              </Button>
+            </div>
+          )}
+          {state === "needsAction" && (
+            <p className="text-muted-foreground text-xs">
+              {t("antigravityRemote.takeover.incompleteHint")}
+            </p>
+          )}
+          {message && (
+            <p role="status" className="text-muted-foreground text-xs">
+              {t(`antigravityRemote.takeover.${message}`)}
+            </p>
+          )}
+          {state === "needsAction" && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="agy-repair-config"
+              disabled={busy || failed(service.state)}
+              onClick={() => void repairConfig()}
+            >
+              {t("antigravityRemote.takeover.repair")}
+            </Button>
+          )}
+          {enabled && setupReady && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void toggleTakeover(false)}
+            >
+              {t("antigravityRemote.takeover.restore")}
+            </Button>
+          )}
+        </div>
+        {[auth, roster].map(
+          (section, index) =>
+            failed(section.state) && (
+              <div key={index} role="status">
+                {t(
+                  index === 0
+                    ? "antigravityRemote.takeover.devTitle"
+                    : "antigravityRemote.takeover.devDevice"
+                )}{" "}
+                {t(`antigravityRemote.state.${section.state}`)}
+                <Button type="button" variant="outline" size="sm" onClick={section.retry}>
+                  {t("antigravityRemote.takeover.recheck")}
+                </Button>
+              </div>
+            )
         )}
-        {selected && (
-          <div className="text-muted-foreground">
-            <p>{t("antigravityRemote.diagnostic.readNotChecked")}</p>
-            <p>{t("antigravityRemote.diagnostic.sendDisabled")}</p>
+        {dev?.buildAllowed && (
+          <div className="space-y-2 border-t pt-3">
+            <label className="flex items-center justify-between gap-3">
+              <span className="font-medium">{t("antigravityRemote.takeover.devTitle")}</span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("antigravityRemote.takeover.devTitle")}
+                checked={dev.enabled}
+                disabled={busy || auth.state !== "ready" || (!dev.enabled && !canGrant)}
+                onChange={(e) => void toggleDev(e.target.checked)}
+              />
+            </label>
+            <p className="text-muted-foreground text-xs">
+              {t("antigravityRemote.takeover.devLimit")}
+            </p>
+            {dev.deviceInvalid && (
+              <p role="status" data-testid="agy-dev-invalid" className="text-destructive text-xs">
+                {t("antigravityRemote.takeover.deviceUnverified")}
+              </p>
+            )}
+            {deviceMissing && (
+              <p
+                role="alert"
+                data-testid="agy-device-required"
+                className="text-destructive text-xs"
+              >
+                {t("antigravityRemote.takeover.deviceRequired")}
+              </p>
+            )}
+            {options.some((option) => option.ambiguous) && (
+              <p className="text-muted-foreground text-xs">
+                {t("antigravityRemote.approval.rename")}
+              </p>
+            )}
+            {options.length >= 1 && (
+              <label className="flex items-center justify-between gap-3 text-xs">
+                <span>{t("antigravityRemote.takeover.devDevice")}</span>
+                <select
+                  aria-label={t("antigravityRemote.takeover.devDevice")}
+                  className="max-w-full min-w-0 rounded-md border px-1 py-0.5 text-xs"
+                  value={showHostWide ? "__all__" : (selectedDevice ?? "")}
+                  disabled={busy || dev.enabled || failed(roster.state)}
+                  onChange={(e) => {
+                    draftTouchedRef.current = true;
+                    setDeviceMissing(false);
+                    if (e.target.value === "__all__") {
+                      setHostWide(true);
+                    } else {
+                      setHostWide(false);
+                      setDevDevice(e.target.value);
+                    }
+                  }}
+                >
+                  <option value="">{t("antigravityRemote.takeover.selectDevice")}</option>
+                  {options.map((d) => (
+                    <option key={d.id} value={d.id} disabled={!d.selectable}>
+                      {d.label}
+                    </option>
+                  ))}
+                  <option value="__all__">{t("antigravityRemote.takeover.devAllDevices")}</option>
+                </select>
+              </label>
+            )}
           </div>
         )}
+        {import.meta.env.DEV && status?.supported === true && (
+          <AntigravityApprovalSetup
+            options={options}
+            ready={!busy && setupReady && enabled && roster.state === "ready"}
+          />
+        )}
       </div>
-      <p className="text-muted-foreground">{t("antigravityRemote.cliHint")}</p>
-    </div>
+    </ToolConfigCard>
   );
 }

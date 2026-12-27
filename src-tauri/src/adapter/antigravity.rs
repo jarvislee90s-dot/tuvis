@@ -8,6 +8,8 @@
 // 插件安装或配置改写入侵。
 
 pub(crate) mod launch;
+#[cfg(test)]
+mod tests_r4_wp2;
 
 use super::*;
 use crate::monitor::antigravity::discovery::{in_board_window, SessionRoster};
@@ -183,7 +185,14 @@ fn is_cli_tui_process(item: &ProcessSnapshotItem) -> bool {
     if !is_agy_name {
         return false;
     }
-    !is_short_lived_cli_command(&item.cmd) && !launch::is_delivery(item.pid, item.start_time)
+    !is_short_lived_cli_command(&item.cmd)
+        && launch::classify(item.cmd.get(1..).unwrap_or(&[])) != launch::Launch::DeliveryShape
+        && !launch::is_delivery(item.pid, item.start_time)
+}
+
+/// 业务原窗候选判定：同时核对内存投递登记与 argv 投递形态（跨重启仍排除 D）。
+pub(crate) fn is_business_cli_process(item: &ProcessSnapshotItem) -> bool {
+    is_cli_tui_process(item)
 }
 
 /// 从进程快照识别并分类 Antigravity App 主进程与手开 `agy` CLI 进程。
@@ -196,7 +205,7 @@ pub fn classify_process_snapshot(
     for item in items {
         let form = if is_app_main_process(item) {
             ProcessForm::App
-        } else if is_cli_tui_process(item) {
+        } else if is_business_cli_process(item) {
             ProcessForm::Cli
         } else {
             continue;
@@ -235,6 +244,52 @@ pub fn find_antigravity_processes(system: &System) -> Vec<ClassifiedAntigravityP
     classify_process_snapshot(&items)
 }
 
+/// 只枚举在场候选，不读历史目录。无帧的独立窗口不能证明与目标同根。
+pub(crate) fn current_cli_hosts() -> Vec<(u32, u64)> {
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    if let Some(hosts) = crate::r6_harness::current_hosts() {
+        return hosts;
+    }
+    #[cfg(test)]
+    return Vec::new();
+    #[cfg(not(test))]
+    {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let pids: Vec<_> = sys
+            .processes()
+            .iter()
+            .filter_map(|(pid, p)| {
+                matches!(
+                    p.name().to_string_lossy().to_ascii_lowercase().as_str(),
+                    "agy" | "agy.exe"
+                )
+                .then_some(*pid)
+            })
+            .collect();
+        if pids.is_empty() {
+            return vec![];
+        }
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .with_exe(UpdateKind::Always),
+        );
+        find_antigravity_processes(&sys)
+            .into_iter()
+            .filter(|p| p.form == ProcessForm::Cli)
+            .map(|p| (p.pid, p.start_time))
+            .collect()
+    }
+}
+
 /// 仅刷新指定 Antigravity 宿主 PID 的启动时间戳（`start_time` 作为实例代际锚点）。
 fn lookup_process_start_times(pids: &[u32]) -> std::collections::HashMap<u32, u64> {
     let mut map = std::collections::HashMap::with_capacity(pids.len());
@@ -260,7 +315,11 @@ fn read_antigravity_hook_events_from(
     events_dir: &std::path::Path,
     now_ts: i64,
 ) -> Vec<crate::monitor::hooks::HookEvent> {
-    let Ok(entries) = std::fs::read_dir(events_dir) else {
+    let Some(events) = crate::monitor::antigravity::legacy_events::EventDirectory::open(events_dir)
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = events.entries() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -271,6 +330,7 @@ fn read_antigravity_hook_events_from(
         };
         if name.starts_with("ag-view-")
             || name.starts_with(crate::monitor::antigravity::statusline::STATUSLINE_FILE_PREFIX)
+            || name.starts_with("ag-observer")
         {
             continue;
         }
@@ -284,10 +344,10 @@ fn read_antigravity_hook_events_from(
         if !crate::monitor::hook_listener::session_id_allowed(sid) {
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = events.read(&path) else {
             continue;
         };
-        let Ok(ev) = serde_json::from_str::<crate::monitor::hooks::HookEvent>(&raw) else {
+        let Ok(ev) = serde_json::from_slice::<crate::monitor::hooks::HookEvent>(&raw) else {
             continue;
         };
         let is_agy = ev.conversation_id.is_some()
@@ -304,7 +364,11 @@ fn read_antigravity_hook_events_from(
         }
         out.push(ev);
     }
-    out
+    if events.current() {
+        out
+    } else {
+        Vec::new()
+    }
 }
 
 fn infer_form_from_hook(ev: &crate::monitor::hooks::HookEvent) -> Option<ProcessForm> {
@@ -367,9 +431,19 @@ pub(crate) fn find_sessions_with_roots(
     let live_hosts: Vec<LiveHost> = processes
         .iter()
         .filter_map(|p| {
+            let generation = start_times.get(&p.pid).copied().filter(|g| *g > 0)?;
+            // 临时投递客户端（D）即使跨重启丢了内存登记、或被测试直接放进进程列表，
+            // 也不能作为业务宿主参与锚定或出卡。
+            if p.form == ProcessForm::Cli
+                && (launch::is_delivery(p.pid, generation)
+                    || launch::delivery_kind_for_generation(p.pid, generation)
+                        == launch::DeliveryKind::Delivery)
+            {
+                return None;
+            }
             Some(LiveHost {
                 pid: p.pid,
-                generation: start_times.get(&p.pid).copied().filter(|g| *g > 0)?,
+                generation,
                 form: p.form,
                 cwd: p.cwd.clone(),
             })
@@ -383,16 +457,25 @@ pub(crate) fn find_sessions_with_roots(
         processes.iter().map(|p| (p.pid, p.cpu_usage)).collect();
 
     let roots = data_roots(home);
-    let raw_hooks = read_antigravity_hook_events_from(events_dir, now_ts);
-    let views: Vec<_> = live_hosts
+    let event_tree = crate::monitor::hook_listener::cli_root::event_tree(events_dir);
+    let mut raw_hooks = read_antigravity_hook_events_from(events_dir, now_ts);
+    let mut views: Vec<_> = live_hosts
         .iter()
         .filter(|h| h.form == ProcessForm::Cli)
         .filter_map(|h| {
             crate::monitor::antigravity::statusline::live_view(events_dir, h.pid, h.generation)
         })
-        .filter(|v| in_board_window(v.frame.ts, now_ts))
+        // 受信活窗按已知精确出生直达，长时间静默不会把当前根变为历史采样。
+        .filter(|v| v.frame.ts <= now_ts)
         .collect();
-    let raw_statuslines = read_all_statusline_frames(events_dir);
+    let mut raw_statuslines = read_all_statusline_frames(events_dir);
+    if event_tree.is_none()
+        || event_tree != crate::monitor::hook_listener::cli_root::event_tree(events_dir)
+    {
+        raw_hooks.clear();
+        views.clear();
+        raw_statuslines.clear();
+    }
     let mut summaries = Vec::new();
     for (form, root) in &roots {
         if !live_hosts.iter().any(|h| h.form == *form) {
@@ -434,7 +517,7 @@ pub(crate) fn find_sessions_with_roots(
             ),
         );
     }
-    let mut discovered = {
+    let (mut discovered, verified_ids) = {
         // 文件 I/O 均在锁外完成。状态行明确给出代际时，先用它绑定同根的无代际 Hook。
         let mut input = DiscoveryInput {
             live_hosts,
@@ -500,7 +583,10 @@ pub(crate) fn find_sessions_with_roots(
                 input.hooks.push((form, generation, ev));
             }
         }
-        roster.discover_indexed(&input, now_ts, &parents)
+        (
+            roster.discover_indexed(&input, now_ts, &parents),
+            verified_ids,
+        )
     };
 
     // 扫描时钟是整秒，文件修改时间含纳秒。同一秒刚写完的正文不能被当成未来记录。
@@ -525,7 +611,8 @@ pub(crate) fn find_sessions_with_roots(
                     card.digest = meta;
                 }
             }
-            if let Some(step) = current::latest_step(root, id, start, now_ts) {
+            let verified = *form == ProcessForm::Cli && verified_ids.contains(id);
+            if let Some(step) = current::latest_step_for_root(root, id, start, now_ts, verified) {
                 // 同一索引以当前数据库为准。较新的正式文件步骤可淘汰滞后的旧等待记录。
                 let stale = card
                     .digest
@@ -1871,13 +1958,17 @@ mod launch_tests {
                 ("--model=", Other),
                 ("--mode unknown", Other),
                 ("--continue --conversation a", Other),
-                ("--server --conversation a --prompt-interactive hi", Shared),
+                // R4 Task 05：完整投递形态独立标记为 DeliveryShape，不作为手开业务原窗上板。
+                (
+                    "--server --conversation a --prompt-interactive hi",
+                    DeliveryShape,
+                ),
             ] {
                 let item = cli(name, args);
                 assert_eq!(classify(&item.cmd[1..]), expected, "{name} {args}");
                 assert_eq!(
                     is_cli_tui_process(&item),
-                    expected != Other,
+                    expected != Other && expected != DeliveryShape,
                     "{name} {args}"
                 );
             }
@@ -1911,3 +2002,6 @@ mod launch_tests {
         assert!(!is_cli_tui_process(&next));
     }
 }
+
+#[cfg(test)]
+mod legacy_events_tests;

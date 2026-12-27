@@ -701,6 +701,84 @@ fn ticket_matches_request(ticket: &runtime::DecisionTicket, req: &ActionRequest)
     }
 }
 
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+fn pretool_turn(review: &super::pretool::Review) -> String {
+    ledger::digest("pretool-turn", &[&review.scope, &review.turn])
+}
+
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(super) fn project_pretool(
+    st: &RemoteState,
+    rt: &runtime::Runtime,
+    actor: &str,
+    paired: u64,
+    view: &mut ControlView,
+    review: Result<super::pretool::Review, &'static str>,
+) -> Result<(), StatusCode> {
+    let review = match review {
+        Ok(r) => r,
+        Err(reason) => {
+            if matches!(
+                reason,
+                "approval_record_missing" | "approval_test_restart_required"
+            ) {
+                view.pre_tool_reason = Some(reason);
+            }
+            return Ok(());
+        }
+    };
+    if view.form != ProcessForm::Cli
+        || paired != review.pairing
+        || !can_control(st)?
+        || !rt.pretool.still_waiting(&view.session_id, &review)
+    {
+        return Err(STALE);
+    }
+    if let Some(token) = view.binding.as_deref() {
+        rt.revoke_message_ticket(token)?;
+    }
+    view.allowed.clear();
+    if review.approve {
+        view.allowed.push("approve");
+    }
+    if review.reject {
+        view.allowed.push("reject");
+    }
+    if view.allowed.is_empty() {
+        return Err(STALE);
+    }
+    view.outbox = None;
+    view.phase = "blocked";
+    view.send_state = Some(super::wire::SendState::WindowBusy);
+    view.reason = Some("decision_pending");
+    let turn = pretool_turn(&review);
+    view.turn = Some(turn.clone());
+    view.view_id = Some(review.view.clone());
+    let remaining = review
+        .expires_at
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .min(90_000) as u64;
+    if remaining == 0 {
+        return Err(STALE);
+    }
+    view.pre_tool_remaining_ms = Some(remaining);
+    view.pre_tool_file = Some(review.file.clone());
+    view.pending = Some(Pending {
+        id: review.object.clone(),
+        revision: review.revision.clone(),
+        turn,
+        r#type: "preToolReadFile".into(),
+        choices: view.allowed.iter().map(|s| s.to_string()).collect(),
+        summary: "read_file".into(),
+        questions: vec![],
+        plan_full_content: None,
+        plan_text: None,
+    });
+    view.binding = Some(rt.issue_pretool(actor, &view.host_id, &view.session_id, review)?);
+    Ok(())
+}
+
 /// 决定类动作统一入口。
 pub(super) fn dispatch_decision(
     st: &RemoteState,
@@ -751,7 +829,9 @@ pub(super) fn dispatch_decision(
     };
 
     // 生产环境无提供者：零登记直接返回 403 {"error":"antigravity_read_only"}
-    if !has_any_provider(rt) {
+    let pretool = cfg!(all(debug_assertions, any(target_os = "macos", windows)))
+        && token.starts_with("d-pretool-");
+    if !has_any_provider(rt) && !pretool {
         return Err(ActionError::ReadOnly);
     }
     let valid_prefix =
@@ -828,6 +908,51 @@ pub(super) fn dispatch_decision(
     }
     if !can_control(st)? {
         return reject(ActionError::ReadOnly);
+    }
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    if pretool {
+        use crate::services::antigravity_control::approval_contract::Choice;
+        let Some(review) = rt.pretool_review(token)? else {
+            return reject(STALE.into());
+        };
+        let (turn, object, revision, choice) = match req {
+            ActionRequest::Approve {
+                turn, id, revision, ..
+            } if review.approve => (turn, id, revision, Choice::ApproveOnce),
+            ActionRequest::Reject {
+                turn, id, revision, ..
+            } if review.reject => (turn, id, revision, Choice::RejectOnce),
+            _ => return reject(STALE.into()),
+        };
+        if form != ProcessForm::Cli
+            || paired != review.pairing
+            || *turn != pretool_turn(&review)
+            || *object != review.object
+            || *revision != review.revision
+            || !st
+                .store
+                .with(|c| rt.tool_granted(c, token))
+                .map_err(|_| BUSY)?
+        {
+            return reject(STALE.into());
+        }
+        let click = super::pretool::Click {
+            review,
+            action_id: action.into(),
+            choice,
+            request_digest: request_digest.clone(),
+            token_digest: token_digest.clone(),
+        };
+        // /actions 已在阻塞工作线程内。交接后即使 HTTP 取消也只按原 ID 读账本。
+        let result =
+            tokio::runtime::Handle::current().block_on(rt.pretool.decide(cookie, host, sid, click));
+        if let Some(saved) = read()? {
+            return Ok(saved);
+        }
+        return match result {
+            Ok(_) | Err("approval_unknown") => Err(BUSY.into()),
+            Err(_) => reject(STALE.into()),
+        };
     }
     let ticket = match rt.lookup_decision(sid, token) {
         Ok(t) => t,

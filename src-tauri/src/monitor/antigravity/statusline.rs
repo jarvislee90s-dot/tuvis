@@ -213,7 +213,6 @@ pub fn write_statusline_frame(
             "invalid conversation_id for statusline frame",
         )
     })?;
-    fs::create_dir_all(events_dir)?;
     let body = serde_json::to_string(frame).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -226,11 +225,7 @@ pub fn write_statusline_frame(
         frame.conversation_id,
         std::process::id()
     ));
-    fs::write(&tmp, body.as_bytes())?;
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    hook_listener::legacy_events::publish(&tmp, &dst, body.as_bytes())?;
     Ok(dst)
 }
 
@@ -240,8 +235,9 @@ pub fn write_statusline_frame(
 /// **绝不得**将长时间无新帧视为进程退出依据（P0-B WIN-SL 实证：空闲期可能长时间零推送）。
 pub fn read_statusline_frame(events_dir: &Path, conversation_id: &str) -> Option<StatusLineFrame> {
     let path = statusline_file_path(events_dir, conversation_id)?;
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let events = super::legacy_events::EventDirectory::open(events_dir)?;
+    let raw = events.read(&path).ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 /// 读取 `events_dir` 下全部 `ag-statusline-*.json` 状态行快照帧。
@@ -249,7 +245,10 @@ pub fn read_statusline_frame(events_dir: &Path, conversation_id: &str) -> Option
 /// 忽略临时文件（`*.tmp`）、非法 JSON 与空/非法 `conversation_id` 帧；
 /// 绝不将帧年龄作为进程退出依据。
 pub fn read_all_statusline_frames(events_dir: &Path) -> Vec<StatusLineFrame> {
-    let Ok(entries) = fs::read_dir(events_dir) else {
+    let Some(events) = super::legacy_events::EventDirectory::open(events_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = events.entries() else {
         return Vec::new();
     };
     let mut frames = Vec::new();
@@ -261,10 +260,10 @@ pub fn read_all_statusline_frames(events_dir: &Path) -> Vec<StatusLineFrame> {
         if !name.starts_with(STATUSLINE_FILE_PREFIX) || !name.ends_with(".json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = events.read(&path) else {
             continue;
         };
-        let Ok(frame) = serde_json::from_str::<StatusLineFrame>(&raw) else {
+        let Ok(frame) = serde_json::from_slice::<StatusLineFrame>(&raw) else {
             continue;
         };
         if !hook_listener::session_id_allowed(&frame.conversation_id) {
@@ -272,7 +271,11 @@ pub fn read_all_statusline_frames(events_dir: &Path) -> Vec<StatusLineFrame> {
         }
         frames.push(frame);
     }
-    frames
+    if events.current() {
+        frames
+    } else {
+        Vec::new()
+    }
 }
 
 /// 仅通过命令路径归属判定是否由 Tuvis 托管（不依赖会被 macOS 宿主剥离的未知私有配置键）。
@@ -286,21 +289,299 @@ fn command_is_owned_by_tuvis(cmd: &str, expected_helper_prefix: &Path) -> bool {
     actual == expected
 }
 
-fn load_config_json(config_path: &Path) -> Result<serde_json::Value, String> {
-    if !config_path.exists() {
-        return Ok(serde_json::json!({}));
+/// 生成兔维斯受管状态行对象（只含官方字段）。
+pub(crate) fn managed_statusline(helper_path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "command": helper_path.to_string_lossy().replace('\\', "/"),
+        "stack_with_default": true,
+    })
+}
+
+/// 仅把已核准的宿主规范化形态视为等效：只多一个空字符串 `type` 字段。
+pub(crate) fn managed_statusline_equivalent(
+    current: &serde_json::Value,
+    expected: &serde_json::Value,
+) -> bool {
+    let (Some(cur), Some(exp)) = (current.as_object(), expected.as_object()) else {
+        return false;
+    };
+    if exp
+        .get("stack_with_default")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || exp
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        || exp.contains_key("type")
+        || exp.len() != 2
+    {
+        return false;
     }
-    let content = crate::monitor::hooks::read_user_config_text(config_path)
-        .map_err(|e| format!("STATUSLINE_READ_FAIL: 读取配置失败: {e}"))?;
+    if cur == exp {
+        return true;
+    }
+    if cur.len() != 3 || cur.get("type").and_then(serde_json::Value::as_str) != Some("") {
+        return false;
+    }
+    exp.iter().all(|(key, value)| cur.get(key) == Some(value))
+}
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+type ConfigId = (u64, u64);
+
+#[cfg(unix)]
+fn config_id(meta: fs::Metadata, dir: bool) -> std::io::Result<ConfigId> {
+    use std::os::unix::fs::MetadataExt;
+    if (dir && !meta.is_dir()) || (!dir && (!meta.is_file() || meta.nlink() != 1)) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn config_handle_id(file: &fs::File, dir: bool) -> std::io::Result<ConfigId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+        },
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: 借用仍存活的文件句柄，仅查询文件属性和身份。
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(std::io::Error::other)?;
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != dir
+        || (!dir && (info.nNumberOfLinks != 1 || !file.metadata()?.is_file()))
+        || info.dwVolumeSerialNumber == 0
+        || id == 0
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), id))
+}
+
+#[cfg(unix)]
+fn config_handle_id(file: &fs::File, dir: bool) -> std::io::Result<ConfigId> {
+    config_id(file.metadata()?, dir)
+}
+
+/// 只核对路径指向的对象。Windows 独占锁期间其它句柄不能读数据。
+fn config_path_id(path: &Path, dir: bool) -> std::io::Result<ConfigId> {
+    #[cfg(unix)]
+    {
+        config_id(path.symlink_metadata()?, dir)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        config_handle_id(&file, dir)
+    }
+}
+
+/// 按 home → .gemini → antigravity-cli 验证并按需逐层创建，不能先沿链接建目录。
+fn config_directories(path: &Path, create: bool) -> std::io::Result<Vec<ConfigId>> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut ids = Vec::with_capacity(3);
+    if dir.ends_with(".gemini/antigravity-cli") {
+        let gemini = dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let home = gemini.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        ids.push(config_path_id(home, true)?);
+        hook_listener::view::check_dir(gemini, create)?;
+        ids.push(config_path_id(gemini, true)?);
+    }
+    hook_listener::view::check_dir(dir, create)?;
+    ids.push(config_path_id(dir, true)?);
+    Ok(ids)
+}
+
+fn read_config_handle(file: &mut fs::File) -> Result<String, String> {
+    use std::io::{Read, Seek};
+    let mut raw = String::new();
+    let failure = |e: std::io::Error| format!("STATUSLINE_READ_FAIL: 读取配置失败: {e}");
+    let len = file.metadata().map_err(failure)?.len();
+    if len > MAX_CONFIG_BYTES {
+        return Err("STATUSLINE_READ_FAIL: 配置超过上限".into());
+    }
+    file.rewind().map_err(failure)?;
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(failure)?;
+    if raw.len() as u64 != len {
+        return Err("STATUSLINE_STALE: 读取时配置已变化".into());
+    }
+    Ok(raw)
+}
+
+struct StrictJsonValue(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                let value = serde_json::Number::from_f64(value)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(StrictJsonValue(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(StrictJsonValue(value)) = seq.next_element()? {
+                    out.push(value);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Array(out)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(<A::Error as serde::de::Error>::custom(
+                            "duplicate object key",
+                        ));
+                    }
+                    let StrictJsonValue(value) = map.next_value::<StrictJsonValue>()?;
+                    out.insert(key, value);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+pub(crate) fn parse_json_strict(raw: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str::<StrictJsonValue>(raw)
+        .map(|StrictJsonValue(value)| value)
+        .map_err(|error| error.to_string())
+}
+
+struct ConfigDocument(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for ConfigDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RootVisitor;
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = ConfigDocument;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                let mut statusline_seen = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "statusLine" {
+                        if statusline_seen {
+                            return Err(<A::Error as serde::de::Error>::custom(
+                                "duplicate root statusLine key",
+                            ));
+                        }
+                        statusline_seen = true;
+                        let StrictJsonValue(value) = map.next_value::<StrictJsonValue>()?;
+                        out.insert(key, value);
+                    } else {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        out.insert(key, value);
+                    }
+                }
+                Ok(ConfigDocument(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_map(RootVisitor)
+    }
+}
+
+pub(crate) fn parse_config(raw: &str) -> Result<serde_json::Value, String> {
+    let content = raw.trim_start_matches('\u{feff}');
     if content.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    let doc: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("STATUSLINE_PARSE_JSON: 配置文件非法 JSON，拒绝覆盖: {e}"))?;
+    let doc = serde_json::from_str::<ConfigDocument>(content)
+        .map_err(|e| format!("STATUSLINE_PARSE_JSON: 配置文件非法 JSON，拒绝覆盖: {e}"))?
+        .0;
     if !doc.is_object() {
         return Err("STATUSLINE_PARSE_JSON: 配置根节点必须是对象，拒绝覆盖".into());
     }
     Ok(doc)
+}
+
+fn load_config_json(config_path: &Path) -> Result<serde_json::Value, String> {
+    let open = || -> std::io::Result<fs::File> {
+        config_directories(config_path, false)?;
+        let file = hook_listener::view::open_regular(config_path, false)?;
+        config_handle_id(&file, false)?;
+        Ok(file)
+    };
+    let mut file = match open() {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
+        Err(e) => return Err(format!("STATUSLINE_READ_FAIL: 读取配置失败: {e}")),
+    };
+    parse_config(&read_config_handle(&mut file)?)
 }
 
 /// 安全安装 CLI `statusLine`：
@@ -317,15 +598,36 @@ pub fn install_statusline_in_file(
     install_statusline_with_writer(config_path, helper_path, is_windows, write_config_pretty)
 }
 
+/// 一次状态行安装的确定性结果：`changed` 仅在实际写入且值与安装前不同时给出
+/// `(before, written)`，由安装锁内取得，避免锁外回读认领用户后改的值。
+pub(crate) struct StatusLineInstallSnapshot {
+    pub outcome: StatusLineInstallOutcome,
+    pub changed: Option<(Option<serde_json::Value>, serde_json::Value)>,
+}
+
 pub(crate) fn install_statusline_with_writer(
     config_path: &Path,
     helper_path: &Path,
     is_windows: bool,
     write: impl FnOnce(&Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
 ) -> Result<StatusLineInstallOutcome, String> {
+    install_statusline_with_writer_snapshot(config_path, helper_path, is_windows, write)
+        .map(|snapshot| snapshot.outcome)
+}
+
+pub(crate) fn install_statusline_with_writer_snapshot(
+    config_path: &Path,
+    helper_path: &Path,
+    is_windows: bool,
+    write: impl FnOnce(&Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
+) -> Result<StatusLineInstallSnapshot, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "settings unavailable")?;
-    let cmd = helper_path.to_string_lossy().replace('\\', "/");
-    validate_statusline_command_for_platform(&cmd, is_windows).map_err(|r| match r {
+    let desired = managed_statusline(helper_path);
+    let cmd = desired
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    validate_statusline_command_for_platform(cmd, is_windows).map_err(|r| match r {
         StatusLineCommandRejectReason::Empty => {
             "STATUSLINE_CMD_EMPTY: statusLine 命令为空".to_string()
         }
@@ -346,10 +648,7 @@ pub(crate) fn install_statusline_with_writer(
         .as_object_mut()
         .ok_or_else(|| "STATUSLINE_PARSE_JSON: 配置根节点不是对象".to_string())?;
 
-    let desired = serde_json::json!({
-        "command": cmd,
-        "stack_with_default": true,
-    });
+    let previous = root.get("statusLine").cloned();
 
     if let Some(existing) = root.get("statusLine") {
         let existing_cmd = existing
@@ -357,19 +656,31 @@ pub(crate) fn install_statusline_with_writer(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if !command_is_owned_by_tuvis(existing_cmd, helper_path) {
-            return Ok(StatusLineInstallOutcome::SkippedUserCustom);
+            return Ok(StatusLineInstallSnapshot {
+                outcome: StatusLineInstallOutcome::SkippedUserCustom,
+                changed: None,
+            });
         }
-        if *existing == desired {
-            return Ok(StatusLineInstallOutcome::AlreadyManaged { updated: false });
+        if managed_statusline_equivalent(existing, &desired) {
+            return Ok(StatusLineInstallSnapshot {
+                outcome: StatusLineInstallOutcome::AlreadyManaged { updated: false },
+                changed: None,
+            });
         }
-        root.insert("statusLine".into(), desired);
+        root.insert("statusLine".into(), desired.clone());
         write(config_path, &before, &doc)?;
-        return Ok(StatusLineInstallOutcome::AlreadyManaged { updated: true });
+        return Ok(StatusLineInstallSnapshot {
+            outcome: StatusLineInstallOutcome::AlreadyManaged { updated: true },
+            changed: Some((previous, desired)),
+        });
     }
 
-    root.insert("statusLine".into(), desired);
+    root.insert("statusLine".into(), desired.clone());
     write(config_path, &before, &doc)?;
-    Ok(StatusLineInstallOutcome::Installed)
+    Ok(StatusLineInstallSnapshot {
+        outcome: StatusLineInstallOutcome::Installed,
+        changed: Some((previous, desired)),
+    })
 }
 
 /// 安全卸载 CLI `statusLine`：仅在 `statusLine.command` 归属 `helper_path` 时移除。
@@ -378,6 +689,62 @@ pub fn uninstall_statusline_in_file(
     helper_path: &Path,
 ) -> Result<bool, String> {
     uninstall_statusline_with_writer(config_path, helper_path, write_config_pretty)
+}
+
+/// 在配置写锁内比较当前 `statusLine` 是否等于 `expected`，相等才恢复为 `before`
+/// （`before` 为 None 表示移除）。比较与写入同锁，避免覆盖并发外部修改。
+/// 返回 `true` 表示已恢复，`false` 表示当前值已变化（保留用户修改）。
+pub(crate) fn restore_statusline_if_unchanged(
+    config_path: &Path,
+    expected: &serde_json::Value,
+    before: Option<&serde_json::Value>,
+    write: impl FnOnce(&Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>,
+) -> Result<bool, String> {
+    let _guard = SETTINGS_LOCK.lock().map_err(|_| "settings unavailable")?;
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let current = load_config_json(config_path)?;
+    let Some(current_sl) = current.get("statusLine") else {
+        return Ok(false);
+    };
+    if !managed_statusline_equivalent(current_sl, expected) {
+        return Ok(false);
+    }
+    let mut doc = current.clone();
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(false);
+    };
+    match before {
+        Some(original) => {
+            root.insert("statusLine".into(), original.clone());
+        }
+        None => {
+            root.remove("statusLine");
+        }
+    }
+    write(config_path, &current, &doc)?;
+    Ok(true)
+}
+
+/// 在状态行配置锁内读取 `statusLine`，仅当其与 `desired` 相等且归属 helper 时返回（用于无快照补记前的原子确认）。
+pub(crate) fn read_managed_statusline_if_matches(
+    config_path: &Path,
+    desired: &serde_json::Value,
+    helper_path: &Path,
+) -> Option<serde_json::Value> {
+    let _guard = SETTINGS_LOCK.lock().ok()?;
+    let doc = load_config_json(config_path).ok()?;
+    let sl = doc.get("statusLine")?;
+    if !managed_statusline_equivalent(sl, desired) {
+        return None;
+    }
+    let cmd = sl.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    if command_is_owned_by_tuvis(cmd, helper_path) {
+        Some(sl.clone())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn uninstall_statusline_with_writer(
@@ -429,19 +796,441 @@ pub fn statusline_config_state_in_file(
     }
 }
 
+/// 首次创建不能预占正式路径。只有完整的同目录暂存文件可以无覆盖地成为配置。
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn publish_new_config(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let name = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)
+    };
+    let src = name(temp)?;
+    let dst = name(destination)?;
+    // SAFETY: 两个 CString 在系统调用期间有效，独占改名在目标已存在时原子失败。
+    #[cfg(target_vendor = "apple")]
+    let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_new_config(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH},
+    };
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let src = wide(temp);
+    let dst = wide(destination);
+    // SAFETY: 两个参数均为受控、NUL 结尾的同目录路径，故意不设置 REPLACE_EXISTING。
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src.as_ptr()),
+            PCWSTR(dst.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(std::io::Error::other)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn publish_new_config(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn write_config_pretty(
     config_path: &Path,
-    _before: &serde_json::Value,
+    before: &serde_json::Value,
     doc: &serde_json::Value,
 ) -> Result<(), String> {
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("STATUSLINE_MKDIR_FAIL: 创建配置目录失败: {e}"))?;
-    }
-    let serialized = serde_json::to_string_pretty(doc)
+    write_config_with_lock(config_path, before, doc, |file| {
+        fs2::FileExt::try_lock_exclusive(file)
+    })
+}
+
+fn write_config_with_lock(
+    config_path: &Path,
+    before: &serde_json::Value,
+    doc: &serde_json::Value,
+    lock: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::Write;
+    const STALE: &str = "STATUSLINE_STALE: 配置已被其他写入修改，拒绝覆盖";
+    let serialized = serde_json::to_vec_pretty(doc)
         .map_err(|e| format!("STATUSLINE_SERIALIZE_FAIL: 序列化 statusLine 配置失败: {e}"))?;
-    crate::linker::write_config_locked(config_path, &serialized)
-        .map_err(|e| format!("STATUSLINE_WRITE_FAIL: 写入配置失败: {e}"))
+    if serialized.len() as u64 > MAX_CONFIG_BYTES || !doc.is_object() {
+        return Err("STATUSLINE_WRITE_FAIL: 配置过大或格式无效".into());
+    }
+    let tree = config_directories(config_path, true)
+        .map_err(|e| format!("STATUSLINE_MKDIR_FAIL: 配置目录不可用: {e}"))?;
+    let current_tree = || config_directories(config_path, false).is_ok_and(|ids| ids == tree);
+    let mut existing = match config_path_id(config_path, false) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && before == &serde_json::json!({}) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+        Ok(id) => {
+            // 路径已存在时禁止 create，避免用户并发删除后又补出空文件。
+            let mut open = fs::OpenOptions::new();
+            open.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                open.custom_flags(
+                    windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0,
+                );
+            }
+            let file = open
+                .open(config_path)
+                .map_err(|e| format!("STATUSLINE_OPEN_FAIL: 打开状态行配置失败: {e}"))?;
+            if config_handle_id(&file, false).ok() != Some(id) {
+                return Err(STALE.into());
+            }
+            Ok(Some((file, id)))
+        }
+    }
+    .map_err(|e| format!("STATUSLINE_OPEN_FAIL: 打开状态行配置失败: {e}"))?;
+    let current = |id| current_tree() && config_path_id(config_path, false).ok() == Some(id);
+    if !current_tree() {
+        return Err(STALE.into());
+    }
+    let temp = config_path.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = match &existing {
+            Some((file, _)) => file.metadata().map_err(|_| STALE)?.permissions().mode() & 0o777,
+            None => 0o600,
+        };
+        options.mode(mode);
+    }
+    let mut stage = options
+        .open(&temp)
+        .map_err(|e| format!("STATUSLINE_WRITE_FAIL: 创建临时配置失败: {e}"))?;
+    let stage_id = config_handle_id(&stage, false).map_err(|_| STALE)?;
+    let owned = || current_tree() && config_path_id(&temp, false).ok() == Some(stage_id);
+    let result = (|| {
+        let lock_target = match &mut existing {
+            Some((file, _)) => file,
+            None => &mut stage,
+        };
+        lock(lock_target).map_err(|e| format!("STATUSLINE_LOCK_FAIL: 锁定状态行配置失败: {e}"))?;
+        if !owned() {
+            return Err(STALE.into());
+        }
+        // Windows 独占字节锁也会拒绝本进程第二个句柄的读取。锁内始终定位原句柄。
+        let mut raw = String::new();
+        if let Some((file, id)) = &mut existing {
+            if !current(*id) {
+                return Err(STALE.into());
+            }
+            raw = read_config_handle(file)?;
+            let raw_content = raw.trim_start_matches('\u{feff}');
+            if !raw_content.trim().is_empty() && parse_json_strict(raw_content).is_err() {
+                return Err("STATUSLINE_PARSE_JSON: 配置含重复键，拒绝覆盖".into());
+            }
+            if &parse_config(&raw)? != before {
+                return Err(STALE.into());
+            }
+        }
+        stage
+            .write_all(&serialized)
+            .map_err(|e| format!("STATUSLINE_WRITE_FAIL: 写入配置失败: {e}"))?;
+        if let Some((file, id)) = &mut existing {
+            if read_config_handle(file)? != raw || !owned() || !current(*id) {
+                return Err(STALE.into());
+            }
+            fs::rename(&temp, config_path)
+        } else {
+            if !owned() {
+                return Err(STALE.into());
+            }
+            publish_new_config(&temp, config_path)
+        }
+        .map_err(|e| format!("STATUSLINE_RENAME_FAIL: 重命名配置失败: {e}"))
+    })();
+    if result.is_err() && owned() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod config_write_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn agy_r6_t04w_first_lock_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let doc = json!({"theme":"new"});
+        let result = write_config_with_lock(&path, &json!({}), &doc, |_| {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        assert!(result.unwrap_err().starts_with("STATUSLINE_LOCK_FAIL"));
+        assert!(!path.exists(), "首次加锁失败不能留下空正式配置");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        write_config_pretty(&path, &json!({}), &doc).unwrap();
+        assert_eq!(load_config_json(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn agy_r6_t04w_first_competitor() {
+        use std::io::Write;
+        for replace in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            let user = br#"{"theme":"user-owned"}"#;
+            let mut created = false;
+            let result =
+                write_config_with_lock(&path, &json!({}), &json!({"theme":"new"}), |file| {
+                    fs2::FileExt::lock_exclusive(file)?;
+                    let mut owner = fs::File::create_new(&path)?;
+                    owner.write_all(user)?;
+                    drop(owner);
+                    if replace {
+                        let other = dir.path().join("other");
+                        fs::write(&other, user)?;
+                        fs::rename(&other, &path)?;
+                    }
+                    created = true;
+                    Ok(())
+                });
+            assert!(created, "准备首次写入不能预占正式路径");
+            assert!(result.is_err(), "不能覆盖竞争者");
+            assert_eq!(fs::read(&path).unwrap(), user);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agy_r6_t04w_locked_handle() {
+        use std::{
+            io::{Seek, SeekFrom},
+            os::unix::fs::PermissionsExt,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let before = json!({"theme":"dark","sharedServer":"attach"});
+        let after = json!({"theme":"dark","sharedServer":"auto-start"});
+        fs::write(&path, before.to_string()).unwrap();
+        let result = write_config_with_lock(&path, &before, &after, |file| {
+            fs2::FileExt::lock_exclusive(file)?;
+            file.seek(SeekFrom::End(0))?;
+            // 用实际文件权限复现同进程二次读取失败，原锁句柄仍可读。
+            file.set_permissions(fs::Permissions::from_mode(0o200))?;
+            assert_eq!(
+                fs::File::open(&path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            Ok(())
+        });
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        result.expect("锁内必须用原句柄从头读回非空配置");
+        assert_eq!(load_config_json(&path).unwrap(), after);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(write_config_pretty(&path, &after, &before).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_config_json(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn agy_r6_t04w_wait_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let before = json!({"theme":"dark"});
+        let after = json!({"theme":"light"});
+        for replacement in [
+            "same",
+            "changed",
+            "hardlink",
+            #[cfg(unix)]
+            "symlink",
+        ] {
+            fs::write(&path, before.to_string()).unwrap();
+            let sentinel = dir.path().join(format!("other-{replacement}"));
+            fs::write(&sentinel, before.to_string()).unwrap();
+            let result = write_config_with_lock(&path, &before, &after, |file| {
+                // 已打开原文件，轮到本进程取得锁之前，另一个写者替换了文件。
+                fs::rename(&path, dir.path().join(format!("old-{replacement}")))?;
+                match replacement {
+                    "same" => fs::write(&path, before.to_string())?,
+                    "changed" => fs::write(&path, b"{}")?,
+                    #[cfg(unix)]
+                    "symlink" => std::os::unix::fs::symlink(&sentinel, &path)?,
+                    _ => fs::hard_link(&sentinel, &path)?,
+                }
+                fs2::FileExt::lock_exclusive(file)
+            });
+            assert!(
+                result.is_err(),
+                "必须拒绝锁等待期间的路径替换 {replacement}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                if replacement == "changed" {
+                    "{}".into()
+                } else {
+                    before.to_string()
+                }
+            );
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), before.to_string());
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn agy_r6_t04w_temp_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let temp = path.with_extension("tmp");
+        let sentinel = dir.path().join("outside");
+        fs::write(&sentinel, b"untouched").unwrap();
+        fs::hard_link(&sentinel, &temp).unwrap();
+        write_config_pretty(&path, &json!({}), &json!({"one":1})).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(fs::read(&temp).unwrap(), b"untouched");
+        fs::remove_file(&temp).unwrap();
+        fs::write(&temp, b"user temp").unwrap();
+        write_config_pretty(&path, &json!({"one":1}), &json!({"two":2})).unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), b"user temp");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&temp).unwrap();
+            std::os::unix::fs::symlink(&sentinel, &temp).unwrap();
+            write_config_pretty(&path, &json!({"two":2}), &json!({})).unwrap();
+            assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+            assert!(temp.symlink_metadata().unwrap().is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_r6_t04w_reject_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let other = dir.path().join("other");
+        fs::write(&other, b"{}").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(write_config_pretty(&path, &json!({}), &json!({"a":1})).is_err());
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(write_config_pretty(&path, &json!({}), &json!({"a":1})).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"{}");
+        let gemini = dir.path().join(".gemini");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &gemini).unwrap();
+        let cli = gemini.join("antigravity-cli/settings.json");
+        assert!(write_config_pretty(&cli, &json!({}), &json!({"a":1})).is_err());
+        assert!(!outside.join("antigravity-cli").exists());
+    }
+
+    #[test]
+    fn agy_r6_t04w_config_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gemini/antigravity-cli/settings.json");
+        let helper = Path::new("C:/tuvis/bin/tuvis-hook-listener.exe");
+        let before = json!({"theme":"dark","sharedServer":"attach"});
+        write_config_pretty(&path, &json!({}), &before).unwrap();
+        assert!(write_config_pretty(&path, &json!({}), &json!({"theme":"stale"})).is_err());
+        assert_eq!(load_config_json(&path).unwrap(), before);
+        for bytes in [
+            Vec::new(),
+            format!("\u{feff}{before}").into_bytes(),
+            before.to_string().into_bytes(),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let original = load_config_json(&path).unwrap();
+            let snap =
+                install_statusline_with_writer_snapshot(&path, helper, true, write_config_pretty)
+                    .unwrap();
+            let (prior, line) = snap.changed.unwrap();
+            let mut expected = original.clone();
+            expected["statusLine"] = line.clone();
+            assert_eq!(load_config_json(&path).unwrap(), expected);
+            assert!(restore_statusline_if_unchanged(
+                &path,
+                &line,
+                prior.as_ref(),
+                write_config_pretty
+            )
+            .unwrap());
+            assert_eq!(load_config_json(&path).unwrap(), original);
+        }
+        for bad in [
+            vec![b' '; 1024 * 1024 + 1],
+            b"{bad".to_vec(),
+            b"[]".to_vec(),
+            vec![0xff],
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(install_statusline_in_file(&path, helper, true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+        fs::write(&path, before.to_string()).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&locked).unwrap();
+        assert!(write_config_pretty(&path, &before, &json!({"changed":1})).is_err());
+        drop(locked);
+        assert_eq!(load_config_json(&path).unwrap(), before);
+        let custom = br#"{"statusLine":{"command":"custom"},"theme":"keep"}"#;
+        fs::write(&path, custom).unwrap();
+        assert_eq!(
+            install_statusline_in_file(&path, helper, true).unwrap(),
+            StatusLineInstallOutcome::SkippedUserCustom
+        );
+        assert_eq!(fs::read(&path).unwrap(), custom);
+        for path_str in ["C:/user name/helper.exe", "C:/用户/helper.exe"] {
+            assert!(install_statusline_in_file(&path, Path::new(path_str), true).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agy_r6_t04w_windows_existing_nonempty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let before = json!({"theme":"dark","sharedServer":"attach"});
+        fs::write(&path, before.to_string()).unwrap();
+        let helper = Path::new("C:/tuvis/bin/tuvis-hook-listener.exe");
+        install_statusline_in_file(&path, helper, true).unwrap();
+        assert_eq!(load_config_json(&path).unwrap()["theme"], "dark");
+        assert!(uninstall_statusline_in_file(&path, helper).unwrap());
+        assert_eq!(load_config_json(&path).unwrap(), before);
+    }
 }
 
 #[cfg(test)]
@@ -644,5 +1433,7 @@ fn agy_p4_t04_distinct_view() {
 #[path = "views.rs"]
 mod views;
 pub use hook_listener::view::view_slot;
-pub(crate) use views::{diagnose_live_view, live_view, ViewRefusal};
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use views::{competing_owner, live_sample, ViewSample};
+pub(crate) use views::{diagnose_live_view, live_view, root_has_conflict, ViewRefusal};
 pub use views::{read_view_frames, ViewFrame};

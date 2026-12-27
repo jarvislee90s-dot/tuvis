@@ -1,3 +1,4 @@
+pub(crate) mod operations;
 use super::{admit, peer::Peer, Operation};
 use crate::session::ProcessForm;
 
@@ -17,6 +18,118 @@ enum Platform {
     Mac,
     Windows,
     Other,
+}
+
+/// 兼容性只说明本次观察能否继续核验，不代替签票、授权、回合或最终启动门。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Compatibility {
+    #[allow(dead_code)] // R6 无新增正式写入准入
+    Verified,
+    DevOnly,
+    Unknown,
+    Incompatible,
+}
+
+impl Compatibility {
+    pub(crate) fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Verified | Self::DevOnly => None,
+            Self::Unknown => Some("contract_unknown"),
+            Self::Incompatible => Some("contract_incompatible"),
+        }
+    }
+}
+
+/// 只有普通启动继承共享档位。实际参数来自对应精确出生的原进程。
+pub(crate) fn launch_topology(
+    kind: crate::adapter::antigravity::launch::Launch,
+    mode: &str,
+) -> Topology {
+    use crate::adapter::antigravity::launch::Launch;
+    match kind {
+        Launch::Shared => Topology::ExplicitServer,
+        Launch::AgentView => Topology::AgentView,
+        Launch::Independent => Topology::Independent,
+        Launch::Default if mode == "auto-start" => Topology::AutoStart,
+        Launch::Default if mode == "attach" => Topology::AttachConnected,
+        _ => Topology::Default,
+    }
+}
+
+pub(crate) fn configured_launch(peer: &Peer) -> Topology {
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(home) = dirs::home_dir() {
+        if let Ok((mode, multi, _)) = super::config::launch_settings(&home) {
+            if let Some(kind) = crate::adapter::antigravity::launch::launch_with_start_mode(
+                peer.view.pid,
+                peer.view.born,
+                multi,
+            ) {
+                return launch_topology(kind, &mode);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = peer;
+    Topology::Default
+}
+
+pub(crate) fn assess_contract(peer: &Peer, launch: Topology, op: Operation) -> Compatibility {
+    let platform = if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Other
+    };
+    contract_on(platform, peer, launch, op)
+}
+
+fn contract_on(platform: Platform, peer: &Peer, launch: Topology, op: Operation) -> Compatibility {
+    use Compatibility::*;
+    if op != Operation::Send || !connected_launch(launch) {
+        return Unknown;
+    }
+    let b = &peer.binding;
+    if peer.facts.interactive == Some(false) || peer.facts.record == Some(false) {
+        return Incompatible;
+    }
+    if peer.facts.interactive != Some(true)
+        || peer.facts.record != Some(true)
+        || b.client_version < semver::Version::new(1, 5, 32)
+    {
+        return Unknown;
+    }
+    let same_image = b.client_version == b.service_version && b.installed == b.mapped;
+    match platform {
+        // 两平台都必须由本机的签名、映像、精确出生、双向连接、实际参数与正式输入独立成立。
+        Platform::Mac | Platform::Windows if same_image => DevOnly,
+        // AG-S07–09：同一共享服务和原根的交互首句，正式 USER_INPUT/DONE 可核对；
+        // AG-R6-01/02/06：签名映像、交互语义、现有连接仍须逐次复核，禁止借给其他平台或操作。
+        Platform::Mac
+            if matches!(launch, Topology::AutoStart | Topology::ExplicitServer)
+                && b.client_version == semver::Version::new(1, 6, 4)
+                && b.service_version == semver::Version::new(1, 6, 1)
+                && peer.facts.current_input.is_some()
+                && peer.facts.migration_verified
+                && b.installed != b.mapped =>
+        {
+            DevOnly
+        }
+        _ => Unknown,
+    }
+}
+
+pub(crate) fn observed_contract(peer: &Peer, launch: Topology, op: Operation) -> Compatibility {
+    use super::trace::{Outcome, Trace};
+    let span = Trace::current().begin("A3.05");
+    let result = assess_contract(peer, launch, op);
+    if let Some(reason) = result.refusal() {
+        span.end(Outcome::Blocked, reason);
+    } else {
+        span.ok();
+    }
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +176,54 @@ pub(crate) struct Proof {
     no_replay: bool,
     live: bool,
 }
+impl Target {
+    /// 稳定目标身份：主机/设备/配对/监听/设置、原窗与服务（pid+精确出生）、会话根、
+    /// 程序/工作区身份、真实回合与操作。普通状态行刷新只推进 `order`，不属于身份。
+    pub(crate) fn same_identity(&self, other: &Target) -> bool {
+        self.peer == other.peer
+            && self.peer.facts.window.install_epoch == other.peer.facts.window.install_epoch
+            && self.peer.facts.window.config_revision == other.peer.facts.window.config_revision
+            && self.peer.facts.window.record_id == other.peer.facts.window.record_id
+            && self.peer.facts.window.input_order == other.peer.facts.window.input_order
+            && self.program == other.program
+            && self.workspace == other.workspace
+            && self.host == other.host
+            && self.device == other.device
+            && self.pairing == other.pairing
+            && self.listener == other.listener
+            && self.settings == other.settings
+            && self.turn == other.turn
+            && self.object == other.object
+            && self.launch == other.launch
+            && self.op == other.op
+    }
+    /// 同一稳定目标且观察顺序未倒退。
+    pub(crate) fn same_or_refreshed(&self, other: &Target) -> bool {
+        self.same_identity(other) && other.order >= self.order
+    }
+}
+
+/// 启动前资格核验凭证：只有 `verify_dev_launch` 等核验路径能构造；`launch_dev` 接受凭证而非裸布尔。
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchGrant {
+    target: Target,
+}
+impl LaunchGrant {
+    pub(crate) fn verified(target: Target) -> Self {
+        Self { target }
+    }
+    pub(crate) fn target(&self) -> &Target {
+        &self.target
+    }
+    /// 再次确认凭证目标本身满足开发实测发送形态（不信任调用方传入的布尔值）。
+    pub(crate) fn permits(&self) -> bool {
+        self.target.op == Operation::Send
+            && self.target.object.is_none()
+            && connected_launch(self.target.launch)
+            && self.target.peer.facts.window.refusal.is_none()
+    }
+}
+
 impl Proof {
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -83,6 +244,19 @@ impl Proof {
     pub(crate) fn permits(&self) -> bool {
         self.scope && self.before_effect && self.correlated && self.no_replay && self.live
     }
+    /// 开发实测准入：只要求目标范围、不重放与在场；`before_effect`（宿主条件提交）
+    /// 与 `correlated`（唯一原生动作关联）仍为假，界面必须如实提示这两项限制。
+    pub(crate) fn dev_permits(&self) -> bool {
+        self.scope && self.no_replay && self.live
+    }
+}
+
+/// 已连接共享服务的启动形态：开发实测只对这些形态开放普通文本发送。
+pub(crate) fn connected_launch(launch: Topology) -> bool {
+    matches!(
+        launch,
+        Topology::AttachConnected | Topology::AutoStart | Topology::ExplicitServer
+    )
 }
 
 fn review(platform: Platform, launch: Topology, op: Operation) -> Result<Proof, Blocked> {
@@ -138,14 +312,90 @@ pub(crate) fn conditional_submit<T>(
     consume(proof, expected, observed, effect)
 }
 
+/// 开发实测准入：由桌面用户显式启用且仅对选定测试设备与原 CLI 会话生效。
+/// 不伪造宿主条件提交或唯一动作关联（两者保持 false）；`dev_authorized` 必须来自
+/// 桌面保存的授权记录，不能由 HTTP 参数或测试替身注入。
+/// 生产路径：凭证由启动前核验路径构造，不接受裸布尔授权。
+pub(crate) fn dev_submit_authorized<T>(
+    grant: &LaunchGrant,
+    observed: Observation<'_>,
+    effect: impl FnOnce() -> T,
+) -> Result<T, Blocked> {
+    if !grant.permits() {
+        return Err(Blocked::UnverifiedPlatform);
+    }
+    let proof = Proof {
+        scope: true,
+        before_effect: false,
+        correlated: false,
+        no_replay: true,
+        live: true,
+    };
+    consume_dev(proof, grant.target(), observed, effect)
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn dev_submit<T>(
+    expected: &Target,
+    observed: Observation<'_>,
+    dev_authorized: bool,
+    effect: impl FnOnce() -> T,
+) -> Result<T, Blocked> {
+    if !dev_authorized
+        || expected.op != Operation::Send
+        || expected.object.is_some()
+        || !connected_launch(expected.launch)
+    {
+        return Err(Blocked::UnverifiedPlatform);
+    }
+    let proof = Proof {
+        scope: true,
+        before_effect: false,
+        correlated: false,
+        no_replay: true,
+        live: true,
+    };
+    consume_dev(proof, expected, observed, effect)
+}
+
+fn consume_dev<T>(
+    mut proof: Proof,
+    expected: &Target,
+    observed: Observation<'_>,
+    effect: impl FnOnce() -> T,
+) -> Result<T, Blocked> {
+    // 前后观察的稳定身份可以相同，当前窗口仍可能已失去本次写资格。
+    proof.scope &= expected.same_identity(observed.current)
+        && expected.peer.facts.window.refusal.is_none()
+        && observed.current.peer.facts.window.refusal.is_none();
+    // 稳定身份与在场条件必须成立；普通状态行刷新只推进 order，不使目标失效。
+    // 倒退的 order 视为迟到旧帧，不能覆盖当前可信观察。
+    proof.live &= expected.order <= observed.order
+        && observed.current.peer.accepts_order(observed.order)
+        && observed.authorized
+        && observed.connected
+        && observed.eligible;
+    if !admit(
+        ProcessForm::Cli,
+        expected.op,
+        observed.connected,
+        proof.dev_permits(),
+    ) {
+        return Err(Blocked::StaleTarget);
+    }
+    Ok(effect())
+}
+
 fn consume<T>(
     mut proof: Proof,
     expected: &Target,
     observed: Observation<'_>,
     effect: impl FnOnce() -> T,
 ) -> Result<T, Blocked> {
-    proof.scope &= expected == observed.current;
-    proof.live &= expected.order == observed.order
+    proof.scope &= expected.same_identity(observed.current);
+    // 稳定身份与在场条件必须成立；普通状态行刷新只推进 order，不使目标失效。
+    // 倒退的 order 视为迟到旧帧，不能覆盖当前可信观察。
+    proof.live &= expected.order <= observed.order
         && observed.current.peer.accepts_order(observed.order)
         && observed.authorized
         && observed.connected
@@ -247,6 +497,8 @@ mod tests {
     pub(super) fn target() -> Target {
         Target {
             peer: Peer {
+                facts: Default::default(),
+                binding: crate::services::antigravity_control::peer::PeerBinding::fixture(),
                 view: ProcessKey { pid: 2, born: 11 },
                 service: ProcessKey { pid: 1, born: 10 },
                 root: "A".into(),
@@ -265,6 +517,80 @@ mod tests {
             launch: Topology::AutoStart,
             op: Operation::Send,
         }
+    }
+
+    #[test]
+    fn agy_r6_t05_platform_and_operation_scope() {
+        use Compatibility::*;
+        let mut peer = target().peer;
+        peer.facts.interactive = Some(true);
+        peer.facts.record = Some(true);
+        let check = |platform, p: &Peer, op| contract_on(platform, p, Topology::AutoStart, op);
+        for platform in [Platform::Mac, Platform::Windows] {
+            assert_eq!(check(platform, &peer, Operation::Send), DevOnly);
+            assert_eq!(check(platform, &peer, Operation::Approve), Unknown);
+        }
+        assert_eq!(check(Platform::Other, &peer, Operation::Send), Unknown);
+        peer.binding.client_version = semver::Version::new(1, 6, 4);
+        assert_eq!(check(Platform::Mac, &peer, Operation::Send), Unknown);
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("verified");
+        std::fs::write(&image, b"fixture").unwrap();
+        peer.binding.installed = crate::services::antigravity_quota::VerifiedCli::pin(image)
+            .unwrap()
+            .stamp;
+        assert_eq!(check(Platform::Mac, &peer, Operation::Send), Unknown);
+        peer.facts.migration_verified = true;
+        peer.facts.current_input = Some((1, 42));
+        assert_eq!(check(Platform::Mac, &peer, Operation::Send), DevOnly);
+        assert_eq!(check(Platform::Windows, &peer, Operation::Send), Unknown);
+        assert_eq!(check(Platform::Mac, &peer, Operation::Approve), Unknown);
+        peer.facts.record = None;
+        assert_eq!(check(Platform::Mac, &peer, Operation::Send), Unknown);
+    }
+
+    #[test]
+    fn agy_r6_t07_f2_read_identity_does_not_authorize_delivery() {
+        let old = target();
+        let mut now = old.clone();
+        now.peer.facts.window.refusal = Some("contract_unknown");
+        assert!(!LaunchGrant::verified(now.clone()).permits());
+        let current = Observation {
+            current: &now,
+            order: now.order,
+            connected: true,
+            authorized: true,
+            eligible: true,
+        };
+        assert!(dev_submit(&old, current, true, || panic!("refused window executed")).is_err());
+    }
+
+    #[test]
+    fn agy_r6_t07_f1_agent_view_never_grants_effect() {
+        let mut t = target();
+        t.launch = Topology::AgentView;
+        t.peer.facts.record = Some(true);
+        t.peer.facts.interactive = Some(true);
+        for platform in [Platform::Mac, Platform::Windows] {
+            assert_eq!(
+                contract_on(platform, &t.peer, t.launch, Operation::Send),
+                Compatibility::Unknown
+            );
+        }
+        assert!(!LaunchGrant::verified(t.clone()).permits());
+        assert!(dev_submit(
+            &t,
+            Observation {
+                current: &t,
+                connected: true,
+                authorized: true,
+                order: t.order,
+                eligible: true
+            },
+            true,
+            || panic!("unexpected Agent View effect")
+        )
+        .is_err());
     }
 
     #[test]
@@ -383,8 +709,12 @@ fn agy_p4_t10_uncertain_without_record() {
 fn agy_p4_t10_republished_same_target() {
     let target = tests::target();
     let mut end = Endpoint::new(target.clone());
-    assert!(!end.submit(&target, 1, &|state| state.order += 1));
-    assert!(end.records.is_empty());
+    // 同窗口普通状态行刷新（order 前进）不是身份变化：仍允许原目标提交一次。
+    assert!(end.submit(&target, 1, &|state| state.order += 1));
+    assert_eq!(end.records.len(), 1);
+    // 同动作重放不产生第二次效果。
+    assert!(!end.submit(&target, 1, &|_| {}));
+    assert_eq!(end.records.len(), 1);
 }
 
 #[cfg(test)]
@@ -436,4 +766,60 @@ pub(crate) fn fixture_effect<T>(
         observed,
         effect,
     )
+}
+
+#[cfg(test)]
+mod dev_tests {
+    use super::*;
+
+    #[test]
+    fn agy_r2_dev_proof_never_claims_formal_guarantees() {
+        let p = Proof {
+            scope: true,
+            before_effect: false,
+            correlated: false,
+            no_replay: true,
+            live: true,
+        };
+        assert!(!p.permits(), "formal permits must stay false");
+        assert!(
+            p.dev_permits(),
+            "dev test admission only needs scope/no_replay/live"
+        );
+        let mut q = p;
+        q.no_replay = false;
+        assert!(!q.dev_permits());
+        q = Proof {
+            scope: true,
+            before_effect: true,
+            correlated: true,
+            no_replay: true,
+            live: true,
+        };
+        assert!(q.permits());
+    }
+
+    #[test]
+    fn agy_r2_dev_submit_requires_authorization_and_connected_launch() {
+        let t = tests::target();
+        fn obs(current: &Target) -> Observation<'_> {
+            Observation {
+                current,
+                order: current.order,
+                connected: true,
+                authorized: true,
+                eligible: true,
+            }
+        }
+        assert!(dev_submit(&t, obs(&t), false, || ()).is_err());
+        assert!(dev_submit(&t, obs(&t), true, || ()).is_ok());
+        let mut stale = t.clone();
+        stale.peer.service.born += 1;
+        assert!(dev_submit(&t, obs(&stale), true, || ()).is_err());
+        let mut other = t.clone();
+        other.launch = Topology::Independent;
+        assert!(dev_submit(&other, obs(&other), true, || ()).is_err());
+        // 正式准入路径保持拒绝（不因开发实测而放宽）。
+        assert!(conditional_submit(&t, obs(&t), || ()).is_err());
+    }
 }

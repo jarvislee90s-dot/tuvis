@@ -593,6 +593,25 @@ pub(super) fn protected_attachment_metadata_path(path: &Path, roots: &[PathBuf])
         })
 }
 
+/// 预览授权精确读取：不解引用目标路径（exact），逐级 O_NOFOLLOW 且拒绝多硬链接（nlink!=1）。
+pub(crate) fn read_file_exact_preview(
+    path: &Path,
+    home: Option<&str>,
+) -> Result<(Vec<u8>, String), FileRejectReason> {
+    let s = path.to_str().ok_or(FileRejectReason::PermissionDenied)?;
+    // exact=false 在 read_file_at 中走 canonicalize（父目录已在上层解析），保留暂存区路径与 inode 双保护；
+    // 读取后仍额外做 nlink 与句柄检查。
+    let out = read_file_at("", s, true, home, None)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(s).map(|m| m.nlink()).unwrap_or(2) != 1 {
+            return Err(FileRejectReason::PermissionDenied);
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_file_safe_with_roots(
     session_cwd: &str,
     path: &str,
@@ -750,7 +769,7 @@ fn read_file_at(
     // P1-UPLOAD：Tuvis 自管暂存区只能经受控 /session-attachment/preview 按
     // (device_id, session_id, attachment_id) 读取，通用 /file 不得绕过核权。
     #[cfg(target_os = "macos")]
-    if !exact && is_tuvis_codex_staging_path(&canon, home) {
+    if is_tuvis_codex_staging_path(&canon, home) {
         return Err(FileRejectReason::PermissionDenied);
     }
     #[cfg(unix)]
@@ -807,7 +826,7 @@ fn read_file_at(
     // 的别名（硬链接/外层目录换名）经通用 `/file` 也一律拒绝。比对的是**实际
     // 打开句柄**的 (dev, ino) 与暂存 files 目录内清单，而非请求方给的路径文本。
     #[cfg(target_os = "macos")]
-    if !exact {
+    {
         use std::os::unix::fs::MetadataExt as _;
         if let Some(home) = home {
             match crate::remote::attachments::staging_file_identities(Path::new(home)) {
@@ -1099,7 +1118,7 @@ fn path_within_semantics(child: &str, ancestor: &str, windows: bool) -> bool {
 
 /// 按扩展名给 MIME（预览渲染分支依据；未知扩展回落 text/plain——按纯文本
 /// 渲染比误标 image/html 安全）
-fn mime_from_ext(ext: &str) -> String {
+pub(crate) fn mime_from_ext(ext: &str) -> String {
     let lower = ext.to_ascii_lowercase();
     match lower.as_str() {
         // markdown 并入 md 臂（2026-10-13 质量评审 Important 2：白名单收了
@@ -1446,6 +1465,10 @@ const READ_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// 工具名是否为读类（大小写不敏感；None → false = 按已改写处理）
+pub(crate) fn is_common_read_only_tool(lower: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&lower)
+}
+
 fn is_read_only_tool(name: Option<&str>) -> bool {
     match name {
         Some(n) => {
@@ -1506,6 +1529,11 @@ pub(crate) struct EntryMerger {
     index: HashMap<String, usize>,
     out: Vec<FileEntry>,
     windows: bool,
+    /// 可选会话工作目录：提供时工具触达路径也按 [`file_identity_key`] 归一化，
+    /// 使相对/绝对两形态指向同一文件时只落一行（与产物池同一键口径）。
+    cwd: Option<String>,
+    /// 可选的只读工具判定覆盖（Antigravity 适配层用；默认使用全局 READ_ONLY_TOOLS）。
+    read_only: Option<fn(Option<&str>) -> bool>,
 }
 
 impl EntryMerger {
@@ -1514,6 +1542,30 @@ impl EntryMerger {
             index: HashMap::new(),
             out: Vec::new(),
             windows,
+            cwd: None,
+            read_only: None,
+        }
+    }
+
+    /// 显式提供只读工具判定（Antigravity 适配层使用，不改变其他工具分类）。
+    pub(crate) fn with_read_only(mut self, f: fn(Option<&str>) -> bool) -> Self {
+        self.read_only = Some(f);
+        self
+    }
+
+    /// 显式提供会话 cwd（空串视为未提供）：之后的消息吸收按文件身份键去重。
+    pub(crate) fn with_cwd(mut self, cwd: Option<&str>) -> Self {
+        self.cwd = cwd
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    fn key_for(&self, path: &str) -> String {
+        match self.cwd.as_deref() {
+            Some(cwd) => file_identity_key(path, Some(cwd), self.windows),
+            None => normalize_key(path, self.windows),
         }
     }
 
@@ -1530,13 +1582,31 @@ impl EntryMerger {
                     let mut seen_in_msg: HashSet<String> = HashSet::new();
                     collect_path_values(&v, &mut paths, &mut seen_in_msg);
                     // 同一消息内同一文件多次命中只计一次（一条 tool-call 里重复键不算多次使用）
-                    let origin = if is_read_only_tool(m.tool_name.as_deref()) {
+                    let is_read_only = match self.read_only {
+                        Some(f) => f(m.tool_name.as_deref()),
+                        None => is_read_only_tool(m.tool_name.as_deref()),
+                    };
+                    let origin = if is_read_only {
                         FileOrigin::ToolRead
                     } else {
                         FileOrigin::ToolWrite
                     };
-                    for path in paths {
-                        self.merge(&path, m.seq, m.ts, origin);
+                    if self.cwd.is_some() {
+                        // 仅 Antigravity 适配层显式提供 cwd 时：同一调用里同一文件的
+                        // 不同写法（相对/绝对、分隔符/大小写）只计一次，键与产物池同口径。
+                        // 其他工具保持既有按 normalize_key 合并的 hits 语义不变。
+                        let mut seen_keys: HashSet<String> = HashSet::new();
+                        for path in paths {
+                            let key = self.key_for(&path);
+                            if !seen_keys.insert(key.clone()) {
+                                continue;
+                            }
+                            self.merge_with_key(&path, key, m.seq, m.ts, origin);
+                        }
+                    } else {
+                        for path in paths {
+                            self.merge(&path, m.seq, m.ts, origin);
+                        }
                     }
                 }
                 "user" => {
@@ -1594,7 +1664,7 @@ impl EntryMerger {
     /// 未命中建行。modified 与 origin==ToolWrite 同步（字段保留为前端既有消费面）。
     /// 会话产物池不经此函数落池（走 [`Self::merge_artifact_fallback`]）
     pub(crate) fn merge(&mut self, path: &str, seq: i64, ts: Option<i64>, origin: FileOrigin) {
-        let key = normalize_key(path, self.windows);
+        let key = self.key_for(path);
         self.merge_with_key(path, key, seq, ts, origin);
     }
 
@@ -1881,6 +1951,101 @@ pub(crate) fn collect_path_values(
         }
         _ => {}
     }
+}
+
+/// Antigravity 工具参数路径键（仅由 Antigravity 适配层使用，不改变通用 PATH_KEYS）。
+pub(crate) const ANTIGRAVITY_PATH_KEYS: &[&str] = &["AbsolutePath", "TargetFile", "artifact_path"];
+
+/// Antigravity 只读工具名（小写）；其他工具仍用 READ_ONLY_TOOLS。
+pub(crate) fn is_antigravity_read_only_tool(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.eq_ignore_ascii_case("view_file"))
+}
+
+fn antigravity_single_file_path(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|s| {
+        !s.chars().any(char::is_control)
+            && is_local_inline_markup_path(s.trim())
+            && is_tool_path_value(s)
+    })
+}
+
+impl EntryMerger {
+    /// 工具投影和文件列表使用同一个身份键。旧字段仅允许指向一个文件，等价写法只保留首项。
+    fn antigravity_legacy_target<'a>(&self, args: &'a serde_json::Value) -> Option<&'a str> {
+        let mut targets = ANTIGRAVITY_PATH_KEYS
+            .iter()
+            .chain(PATH_KEYS)
+            .filter_map(|key| args.get(*key))
+            .filter_map(antigravity_single_file_path);
+        let first = targets.next()?;
+        targets
+            .all(|other| self.key_for(other) == self.key_for(first))
+            .then_some(first)
+    }
+
+    pub(crate) fn antigravity_tool_paths(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Vec<String> {
+        // 命令的正文和返回值不是结构化文件引用。
+        if name == "run_command" {
+            return Vec::new();
+        }
+        let official = matches!(name, "read_file" | "write_file" | "edit_file");
+        if official
+            || matches!(
+                name,
+                "view_file" | "write_to_file" | "replace_file_content" | "read_image"
+            )
+        {
+            // 只接受参数顶层的正式路径，出现无效 Path 时不借用其他键。
+            let path = match (official, args.get("Path")) {
+                (true, Some(value)) => antigravity_single_file_path(value),
+                _ => self.antigravity_legacy_target(args),
+            };
+            return path.into_iter().map(str::to_owned).collect();
+        }
+
+        let mut paths = Vec::new();
+        self.collect_antigravity_targets(args, &mut paths, &mut HashSet::new());
+        paths
+    }
+
+    /// 只沿结构化文件列表及其数组项下钻，不遍历正文、替换文本、命令结果和元数据。
+    fn collect_antigravity_targets(
+        &self,
+        value: &serde_json::Value,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                self.collect_antigravity_targets(item, out, seen);
+            }
+            return;
+        }
+        if let Some(path) = self.antigravity_legacy_target(value) {
+            if seen.insert(self.key_for(path)) {
+                out.push(path.to_owned());
+            }
+        }
+        for key in ["files", "edits"] {
+            if let Some(items) = value.get(key).and_then(serde_json::Value::as_array) {
+                for item in items {
+                    self.collect_antigravity_targets(item, out, seen);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn is_tool_path_value(s: &str) -> bool {
+    let s = s.trim();
+    is_path_candidate(s)
+        && !s.contains(['?', '#', '@'])
+        && !s.starts_with("//")
+        && !s.to_ascii_lowercase().contains("%3a%2f")
 }
 
 /// 路径候选判定（控制者裁决口径）：含路径分隔符**或**带 `.扩展名`；排除空串 /

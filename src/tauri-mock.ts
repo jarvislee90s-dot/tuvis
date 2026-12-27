@@ -284,6 +284,9 @@ if (!isTauri) {
         return Promise.resolve([
           { pid: 1234, generation: 1797000000, live: true, officialUrl: antigravityOfficialUrl },
         ]);
+      case "open_antigravity_official":
+        if (!antigravityOfficialUrl) return Promise.reject("missing");
+        return Promise.resolve();
       case "change_antigravity_target": {
         if (args?.url === null) {
           antigravityOfficialUrl = null;

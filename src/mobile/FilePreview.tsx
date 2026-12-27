@@ -40,6 +40,7 @@ import type { ArtifactAddress } from "./artifact-links";
 import type { Session } from "@/types/session";
 
 interface FilePreviewProps {
+  agyTraceRef?: { readonly current: import("./antigravity/trace").AgyTrace };
   /** 所属会话（file 端点按 session_id 找项目目录，数据同源铁律 3） */
   session: Session;
   /** 待预览的文件路径（绝对或相对项目目录，端点侧 read_file_safe 解析） */
@@ -320,6 +321,7 @@ function highlightText(content: string, filePath: string): string {
 }
 
 export default function FilePreview({
+  agyTraceRef,
   session,
   filePath,
   fragment,
@@ -510,6 +512,7 @@ export default function FilePreview({
         ? fetchDshMedia(session.dshInstanceId, session.id, mediaRefId, onProgress, ctrl.signal)
         : fetchFile(session.id, filePath, {
             identity: { expectedHostId, agentType: session.agentType },
+            agyTrace: agyTraceRef?.current,
             onProgress,
             signal: ctrl.signal,
             instanceId: session.dshInstanceId,
@@ -562,6 +565,7 @@ export default function FilePreview({
     openActionKey,
     frameKey,
     windowIdentityTarget,
+    agyTraceRef,
   ]);
 
   // 路径末段作标题（分隔符双态：win 反斜杠 / unix 斜杠）

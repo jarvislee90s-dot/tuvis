@@ -270,36 +270,111 @@ pub(crate) async fn trusted_path() -> Result<PathBuf, &'static str> {
 enum Query {
     #[cfg(target_os = "macos")]
     Signature,
+    #[cfg(target_os = "macos")]
+    CodeDirectory,
     Version,
     Help,
     SharedStatus(&'static str),
+    RestartHelp,
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    Plugins(PathBuf),
     Usage,
 }
 
 async fn run(path: &Path, query: Query, timeout: Duration) -> Result<Vec<u8>, &'static str> {
+    let root = match query {
+        Query::Version | Query::Help | Query::RestartHelp | Query::SharedStatus(_) => {
+            Some(super::antigravity_control::peer::ConfigRoot::current().ok_or("root_changed")?)
+        }
+        _ => None,
+    };
+    run_query(path, query, timeout, root.as_ref()).await
+}
+
+async fn run_query(
+    path: &Path,
+    query: Query,
+    timeout: Duration,
+    root: Option<&super::antigravity_control::peer::ConfigRoot>,
+) -> Result<Vec<u8>, &'static str> {
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    if crate::r6_harness::active()
+        && !matches!(&query, Query::Plugins(_) if crate::r6_harness::is_host_image(path))
+    {
+        return match query {
+            Query::CodeDirectory if crate::r6_harness::is_host_image(path) => {
+                Ok(b"CDHash=99898b59045b3e3dd95d443536e76f461af166e3".to_vec())
+            }
+            Query::CodeDirectory if crate::r6_harness::is_service_image(path) => {
+                crate::r6_harness::test_code_directory()
+            }
+            Query::Signature if crate::r6_harness::is_host_image(path) => Ok(Vec::new()),
+            Query::Signature if crate::r6_harness::is_service_image(path) => Ok(Vec::new()),
+            Query::RestartHelp if crate::r6_harness::is_host_image(path) => Ok(
+                b"Usage: agy server restart [flags]\nSafely restart the shared local CLI server\n"
+                    .to_vec(),
+            ),
+            Query::Version if crate::r6_harness::is_host_image(path) => {
+                Ok(crate::r6_harness::test_version().as_bytes().to_vec())
+            }
+            Query::Help if crate::r6_harness::is_host_image(path) => {
+                Ok(crate::r6_harness::test_help())
+            }
+            Query::SharedStatus(mode) if crate::r6_harness::is_host_image(path) => {
+                if mode == "invalid_test_mode" {
+                    return query_output(
+                        query,
+                        vec![],
+                        b"sharedServer: unrecognized value".to_vec(),
+                        Some(1),
+                    );
+                }
+                Ok(crate::r6_harness::announcement()
+                    .ok_or(MISSING)?
+                    .into_bytes())
+            }
+            _ => Err(MISSING),
+        };
+    }
     let mut cmd = match query {
         #[cfg(target_os = "macos")]
-        Query::Signature => Command::new("/usr/bin/codesign"),
+        Query::Signature | Query::CodeDirectory => Command::new("/usr/bin/codesign"),
         _ => Command::new(path),
     };
     match query {
         #[cfg(target_os = "macos")]
+        Query::CodeDirectory => cmd.args(["--display", "--verbose=3","--arch","arm64"]).arg(path),
+        #[cfg(target_os="macos")]
         Query::Signature => cmd
             .args(["--verify", "--strict", "-R"])
             .arg(r#"=anchor apple generic and identifier "cli" and certificate leaf[subject.OU] = "EQHXZ8M8AV""#)
             .arg(path),
+        Query::RestartHelp => cmd.args(["server", "restart", "--help"]),
         Query::Version => cmd.arg("--version"),
         Query::Help => cmd.arg("--help"),
         Query::SharedStatus(mode) => cmd
             .arg("--settings")
             .arg(serde_json::json!({"sharedServer": mode}).to_string())
             .args(["server", "status"]),
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        Query::Plugins(_) => cmd.args(["plugin", "list", "--json"]),
         Query::Usage => cmd.args(["usage", "--json"]),
     };
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
+    if let Some(root) = root {
+        if !root.is_current() {
+            return Err("root_changed");
+        }
+        root.apply(cmd.as_std_mut());
+    }
+    let cwd = match &query {
+        #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+        Query::Plugins(workspace) => workspace.as_path(),
+        _ => path.parent().ok_or(MISSING)?,
+    };
     let mut child = cmd
-        .current_dir(path.parent().ok_or(MISSING)?)
+        .current_dir(cwd)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -322,10 +397,30 @@ async fn run(path: &Path, query: Query, timeout: Duration) -> Result<Vec<u8>, &'
             return Err(failure.map_or("timeout", |v| v.err().unwrap_or(FAILED)));
         }
     };
-    if !status.success() {
+    query_output(query, out, err, status.code())
+}
+
+fn query_output(
+    query: Query,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    code: Option<i32>,
+) -> Result<Vec<u8>, &'static str> {
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    if matches!(query, Query::Plugins(_)) {
+        return if code == Some(0)
+            && err.is_empty()
+            && serde_json::from_slice::<[Value; 0]>(&out).is_ok()
+        {
+            Ok(Vec::new())
+        } else {
+            Err("approval_plugins")
+        };
+    }
+    if code != Some(0) {
         let msg = String::from_utf8_lossy(&err).to_ascii_lowercase();
         if matches!(query, Query::SharedStatus("invalid_test_mode"))
-            && status.code() == Some(1)
+            && code == Some(1)
             && msg.contains("sharedserver: unrecognized value")
         {
             return Err("invalidSharedMode");
@@ -338,8 +433,12 @@ async fn run(path: &Path, query: Query, timeout: Duration) -> Result<Vec<u8>, &'
             FAILED
         });
     }
+    #[cfg(target_os = "macos")]
+    if matches!(query, Query::CodeDirectory) {
+        return Ok(err);
+    }
     // agy 的帮助写到 stderr，内容只用于本地判定工具类型。
-    if matches!(query, Query::Help) && out.is_empty() {
+    if matches!(query, Query::Help | Query::RestartHelp) && out.is_empty() {
         return Ok(err);
     }
     Ok(out)
@@ -361,13 +460,14 @@ pub(crate) async fn cli_version(path: &Path) -> Result<semver::Version, &'static
 /// 整个 D21 受理和起窗阶段都持有同一可执行文件。Windows 禁止删除/写入共享；
 /// macOS 在终端交接的两端再比较设备、inode 和修改时间，防止更新后误用旧结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ProgramStamp {
     volume: u64,
     file_id: u64,
     len: u64,
     modified: u64,
 }
-fn program_stamp(file: &std::fs::File) -> Result<ProgramStamp, &'static str> {
+pub(crate) fn program_stamp(file: &std::fs::File) -> Result<ProgramStamp, &'static str> {
     let meta = file.metadata().map_err(|_| MISSING)?;
     if !meta.is_file() {
         return Err(MISSING);
@@ -435,6 +535,37 @@ impl VerifiedCli {
         program_stamp(&self.file) == Ok(self.stamp)
             && Self::pin(self.path.clone()).is_ok_and(|other| other.stamp == self.stamp)
     }
+    #[cfg(windows)]
+    pub(crate) fn matches_mapping(
+        &self,
+        process: &std::os::windows::io::OwnedHandle,
+        base: *const std::ffi::c_void,
+    ) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT},
+            System::ProcessStatus::K32GetMappedFileNameW,
+        };
+        if base.is_null() || !self.still_current() {
+            return false;
+        }
+        let mut disk = vec![0u16; 32768];
+        let mut mapped = vec![0u16; 32768];
+        // SAFETY: 原进程与禁写、禁删的原文件句柄均仍在场。用主映像基址的内核 NT 路径
+        // 与该文件对象的最终路径比对，截断、访问受限、重命名或句柄文件 ID 变化均拒绝。
+        let (n, m) = unsafe {
+            (
+                GetFinalPathNameByHandleW(
+                    HANDLE(self.file.as_raw_handle()),
+                    &mut disk,
+                    VOLUME_NAME_NT,
+                ) as usize,
+                K32GetMappedFileNameW(HANDLE(process.as_raw_handle()), base, &mut mapped) as usize,
+            )
+        };
+        n != 0 && n == m && n < disk.len() && disk[..n] == mapped[..m] && self.still_current()
+    }
 }
 
 fn is_agy_help(raw: &[u8]) -> bool {
@@ -447,6 +578,179 @@ fn is_agy_help(raw: &[u8]) -> bool {
             .all(|s| help.contains(s))
 }
 
+pub(crate) fn previous_candidate(installed: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(stem) = installed.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if path.parent() != installed.parent() {
+        return false;
+    }
+    let Some(base) = name.strip_suffix(".old") else {
+        return false;
+    };
+    base == stem
+        || base
+            .strip_prefix(stem)
+            .and_then(|s| s.strip_prefix('.'))
+            .is_some_and(|s| s.len() == 19 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 服务升级保留的文件只允许作为签名验证输入，禁止用它执行任何命令。
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) async fn signed_previous(cli: &VerifiedCli, path: &Path) -> Option<VerifiedCli> {
+    if !previous_candidate(&cli.path, path) || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    let old = VerifiedCli::pin(path.to_owned()).ok()?;
+    if old.stamp == cli.stamp {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    run(path, Query::Signature, Duration::from_secs(3))
+        .await
+        .ok()?;
+    #[cfg(windows)]
+    if !google_signed(path) {
+        return None;
+    }
+    (old.still_current() && cli.still_current()).then_some(old)
+}
+
+/// AG-R6-06 两个已独立实测的签名构建。只对这对异版映像取 CodeDirectory，
+/// 签名验证由调用者在此前完成。不执行旧映像，也不用文件名或公告推定其版本。
+pub(crate) async fn migration_verified(cli: &VerifiedCli, old: &VerifiedCli) -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        async fn check(image: &VerifiedCli, hash: &str) -> bool {
+            let Ok(info) = run(&image.path, Query::CodeDirectory, Duration::from_secs(1)).await
+            else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&info) else {
+                return false;
+            };
+            let mut ids = text.lines().filter_map(|line| line.strip_prefix("CDHash="));
+            ids.next() == Some(hash) && ids.next().is_none() && image.still_current()
+        }
+        let (new_ok, old_ok) = tokio::join!(
+            check(cli, "99898b59045b3e3dd95d443536e76f461af166e3"),
+            check(old, "24b9b8e10b598e447231db847cf039d4896ba272")
+        );
+        new_ok && old_ok
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (cli, old);
+        false
+    }
+}
+
+/// 只接受独立参数声明及已核对的语义。前缀、别名、示例文本均不能代替该参数。
+fn interactive_help(raw: &[u8]) -> bool {
+    let Ok(help) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let has = |name: &str, description: &str| {
+        let mut lines = help
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some(name));
+        lines.next().is_some_and(|line| {
+            line.trim_start()
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim() == description)
+        }) && lines.next().is_none()
+    };
+    matches!(help.lines().next(), Some("Usage of agy:" | "Usage of agy.exe:"))
+        && has("--server", "Attach to a running shared CLI server (fail if none is running)")
+        && has("--conversation", "Resume a previous conversation by ID")
+        && has("--prompt-interactive", "Run an initial prompt interactively and continue the session")
+        && has("--settings", "Settings for this session only, never saved: a JSON object of settings.json keys, inline or as a file path")
+        && has("--no-server", "Run with an embedded language server instead of attaching to or starting a shared server")
+}
+
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) async fn approval_help(cli: &VerifiedCli) -> Option<String> {
+    if !cli.still_current() {
+        return None;
+    }
+    let raw = run(&cli.path, Query::Help, Duration::from_secs(3))
+        .await
+        .ok()?;
+    let help = String::from_utf8(raw).ok()?;
+    let flag = |name, meaning: &str| {
+        let mut lines = help
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some(name));
+        lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix(name))
+            .map(str::trim)
+            == Some(meaning)
+            && lines.next().is_none()
+    };
+    (cli.still_current()
+        && matches!(
+            help.lines().next(),
+            Some("Usage of agy:" | "Usage of agy.exe:")
+        )
+        && flag(
+            "--server",
+            "Attach to a running shared CLI server (fail if none is running)",
+        )
+        && flag("--conversation", "Resume a previous conversation by ID"))
+    .then_some(help)
+}
+
+pub(crate) async fn interactive_contract(cli: &VerifiedCli) -> Option<bool> {
+    if !cli.still_current() {
+        return None;
+    }
+    let raw = run(&cli.path, Query::Help, Duration::from_secs(3))
+        .await
+        .ok()?;
+    cli.still_current().then(|| interactive_help(&raw))
+}
+
+pub(crate) async fn recovery_help(cli: &VerifiedCli) -> bool {
+    if !cli.still_current() {
+        return false;
+    }
+    let Ok(raw) = run(&cli.path, Query::RestartHelp, Duration::from_secs(2)).await else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    cli.still_current()
+        && matches!(
+            text.lines().next(),
+            Some("Usage: agy server restart [flags]" | "Usage: agy.exe server restart [flags]")
+        )
+        && text
+            .lines()
+            .any(|line| line.trim() == "Safely restart the shared local CLI server")
+}
+
+pub(crate) async fn trusted_delivery_program() -> Result<VerifiedCli, &'static str> {
+    let cli = trusted_shared_program().await?;
+    if interactive_contract(&cli).await != Some(true) {
+        return Err("unsupported");
+    }
+    Ok(cli)
+}
+
 pub(crate) async fn signed_program() -> Result<VerifiedCli, &'static str> {
     let cli = VerifiedCli::pin(installed_path()?)?;
     if trusted_path().await? != cli.path || !cli.still_current() {
@@ -455,14 +759,75 @@ pub(crate) async fn signed_program() -> Result<VerifiedCli, &'static str> {
     Ok(cli)
 }
 
+#[cfg(all(test, debug_assertions, target_os = "macos"))]
+tokio::task_local! {
+    /// 仅给单独进程的设置测试指定外部签名查询结果，不改变真实查询参数、工作区或结果核验。
+    pub(crate) static TEST_APPROVAL_PROGRAM: PathBuf;
+}
+
+/// 只验本次不可替换的已签名 CLI，在已核实工作区和同一配置根固定查询。
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) async fn approval_plugins(
+    root: &super::antigravity_control::peer::ConfigRoot,
+    workspace: &Path,
+    expected: Option<ProgramStamp>,
+) -> Result<ProgramStamp, &'static str> {
+    #[cfg(all(test, target_os = "macos"))]
+    let cli = match TEST_APPROVAL_PROGRAM.try_with(Clone::clone) {
+        Ok(path) => VerifiedCli::pin(path),
+        Err(_) => signed_program().await,
+    };
+    #[cfg(not(all(test, target_os = "macos")))]
+    let cli = signed_program().await;
+    let cli = cli.map_err(|_| "approval_plugins")?;
+    if !root.is_current() || !cli.still_current() || expected.is_some_and(|s| s != cli.stamp) {
+        return Err("approval_plugins");
+    }
+    run_query(
+        &cli.path,
+        Query::Plugins(workspace.to_owned()),
+        Duration::from_secs(3),
+        Some(root),
+    )
+    .await
+    .map_err(|_| "approval_plugins")?;
+    (root.is_current() && cli.still_current())
+        .then_some(cli.stamp)
+        .ok_or("approval_plugins")
+}
+
+#[cfg(all(test, debug_assertions, any(target_os = "macos", windows)))]
+#[test]
+fn agy_r6_ap03_only_empty_successful_plugin_inventory_is_accepted() {
+    let check = |out: &[u8], err: &[u8], code| {
+        query_output(
+            Query::Plugins("test".into()),
+            out.to_vec(),
+            err.to_vec(),
+            code,
+        )
+    };
+    assert_eq!(check(b"[]\n", b"", Some(0)), Ok(vec![]));
+    for out in [b"null".as_slice(), b"{}", b"[{}]", b"[] []", b""] {
+        assert!(check(out, b"", Some(0)).is_err());
+    }
+    assert!(check(b"[]", b"warning", Some(0)).is_err());
+    assert!(check(b"[]", b"", Some(1)).is_err());
+}
+
+// 独立新建和额度查询沿用原环境，不借共享服务的目录校验改变既有行为。
+async fn standalone_version(path: &Path) -> Result<semver::Version, &'static str> {
+    parse_cli_version(&run_query(path, Query::Version, Duration::from_secs(3), None).await?)
+}
+
 // 1.5.32 修复了交互首句在信任和登录确认之前即运行的问题。额度查询仍按原版本约束。
 pub(crate) async fn trusted_create_program() -> Result<VerifiedCli, &'static str> {
     let cli = signed_program().await?;
-    if cli_version(&cli.path).await? < semver::Version::new(1, 5, 32) {
+    if standalone_version(&cli.path).await? < semver::Version::new(1, 5, 32) {
         return Err("unsupported");
     }
     if !cli.still_current()
-        || !is_agy_help(&run(&cli.path, Query::Help, Duration::from_secs(3)).await?)
+        || !is_agy_help(&run_query(&cli.path, Query::Help, Duration::from_secs(3), None).await?)
         || !cli.still_current()
     {
         return Err(MISSING);
@@ -471,7 +836,7 @@ pub(crate) async fn trusted_create_program() -> Result<VerifiedCli, &'static str
 }
 
 async fn query(path: &Path) -> Reply {
-    if cli_version(path).await? < semver::Version::new(1, 5, 22) {
+    if standalone_version(path).await? < semver::Version::new(1, 5, 22) {
         return Err("unsupported");
     }
     parse(&run(path, Query::Usage, Duration::from_secs(12)).await?)
@@ -630,10 +995,12 @@ mod tests {
 
 // 共享配置需在已核实的平台上逐次验证档位契约。只在用户点击保存后运行。
 pub(crate) async fn trusted_shared_program() -> Result<VerifiedCli, &'static str> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", windows)) {
         return Err("unsupported");
     }
-    verify_shared_contract(signed_program().await?).await
+    let root = super::antigravity_control::peer::ConfigRoot::current().ok_or("root_changed")?;
+    let cli = verify_shared_contract(signed_program().await?).await?;
+    root.is_current().then_some(cli).ok_or("root_changed")
 }
 
 async fn verify_shared_contract(cli: VerifiedCli) -> Result<VerifiedCli, &'static str> {

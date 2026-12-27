@@ -199,7 +199,8 @@ fn read_receipt(
     now: i64,
 ) -> Option<(String, i64)> {
     let mut receipt = None;
-    for entry in fs::read_dir(events).ok()? {
+    let events = crate::monitor::antigravity::legacy_events::EventDirectory::open(events)?;
+    for entry in events.entries().ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let Some(id) = name
@@ -215,13 +216,9 @@ fn read_receipt(
         {
             continue;
         }
-        let mut data = Vec::new();
-        let Ok(file) = crate::monitor::jsonl::open_nofollow_under(events, &entry.path()) else {
+        let Ok(data) = events.read_limited(&entry.path(), 64 * 1024) else {
             continue;
         };
-        if file.take(64 * 1024).read_to_end(&mut data).is_err() {
-            continue;
-        }
         let Ok(ev) = serde_json::from_slice::<Value>(&data) else {
             continue;
         };
@@ -249,7 +246,7 @@ fn read_receipt(
         receipt = Some((id.to_string(), ts));
     }
     let (id, ts) = receipt?;
-    first_user_matches(home, &id, &job.first).then_some((id, ts))
+    (first_user_matches(home, &id, &job.first) && events.current()).then_some((id, ts))
 }
 
 pub(super) fn valid_device(st: &Arc<RemoteState>, device: &str) -> bool {

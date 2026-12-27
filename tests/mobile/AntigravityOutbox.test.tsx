@@ -144,7 +144,10 @@ function setup(
 }
 const click = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
 async function type(text: string) {
-  const box = await screen.findByRole("textbox");
+  // 旧协议用首次控制响应确定物理身份，避免把操作草稿写入取票前的弱读范围。
+  await screen.findByRole("textbox");
+  await act(async () => {});
+  const box = screen.getByRole("textbox");
   fireEvent.change(box, { target: { value: text } });
   return box as HTMLTextAreaElement;
 }
@@ -1214,7 +1217,11 @@ it.each([
   setup({}, undefined, undefined, () => ({ allowed: permission === "none" ? [] : [permission] }));
   render(detail());
   await screen.findByText(ready);
-  expect(!!screen.queryByText(/^只读 ·/)).toBe(permission === "none");
+  // R3 Task 23：同一页面只显示一次只读/不可用原因（可操作原因替代笼统只读行）。
+  expect(screen.queryByText(/^只读 ·/)).toBeNull();
+  if (permission === "none") {
+    expect(screen.getByTestId("agy-send-unavailable")).toBeVisible();
+  }
   expect(!!screen.queryByText("仅可管理已有待发消息")).toBe(permission === "manageQueue");
 });
 

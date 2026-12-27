@@ -23,10 +23,15 @@ const MAX_TABLE_BYTES: u32 = 16 * 1024 * 1024;
 pub(super) enum Selection {
     Established,
     WithListeners,
+    Listeners,
 }
 impl Selection {
     pub(super) fn accepts(self, established: bool, listen: bool) -> bool {
-        established || (matches!(self, Self::WithListeners) && listen)
+        match self {
+            Self::Established => established,
+            Self::WithListeners => established || listen,
+            Self::Listeners => listen,
+        }
     }
 }
 

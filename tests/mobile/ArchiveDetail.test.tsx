@@ -423,6 +423,16 @@ describe("ArchiveDetail：归档详情与恢复", () => {
           Response.json({
             hostId: HOST_ID,
             antigravity: meta,
+            files: [
+              {
+                path: "/outside/report.txt",
+                origin: "tool_read",
+                lastSeq: 1,
+                hits: 2,
+                modified: false,
+                lastTs: 1000,
+              },
+            ],
             truncated: true,
             messages: [
               {
@@ -460,12 +470,21 @@ describe("ArchiveDetail：归档详情与恢复", () => {
       expect(screen.queryByRole("textbox")).toBeNull();
       expect(document.querySelector('input[type="file"]')).toBeNull();
       expect(screen.queryByText(/打开官方实例|打开此对话/)).toBeNull();
+      expect(screen.queryByTestId("file-panel-button")).toBeNull();
+      expect(screen.queryByTestId("file-link")).toBeNull();
       expect(read).toHaveBeenCalledTimes(1);
       for (const id of ["session-open", "unhide-session", "archive-remove"])
         expect(screen.queryByTestId(id)).toBeNull();
       fireEvent.click(screen.getByTestId("load-more"));
       await screen.findByText(/身份已失效/);
       expect(read.mock.calls[1][0]).toContain("limit=400");
+      expect(read).toHaveBeenCalledTimes(2);
+      for (const [input, init] of read.mock.calls) {
+        const url = new URL(input, "https://localhost");
+        expect(url.pathname).toMatch(/\/session-messages\/guarded$/);
+        expect(url.searchParams.get("history")).toBe("1");
+        expect(init?.method ?? "GET").toBe("GET");
+      }
       expect(screen.queryByText("[记录](https://example.org)")).toBeNull();
       expect(screen.queryByText("旧消息")).toBeNull();
     }

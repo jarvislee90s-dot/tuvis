@@ -8,7 +8,7 @@
 // 记录形状有意保持最小且可版本化：
 //   { version: 1, theme: "light"|"dark", textSize: "small"|"compact"|"standard"|"large",
 //     uiScale: 90|100|110|125, fontScale: 0.5|0.75|1|1.25, sound: boolean,
-//     attachmentEntry: boolean }
+//     attachmentEntry: boolean, messageTime, messageTimeRange, showMessageRole }
 //
 // UI-2（2026-12-02）两套大小：
 // - `textSize` 是**正文字号**的权威语义档（小／较小／标准／大）；
@@ -64,7 +64,40 @@ export type { RemoteFontScale, RemoteTextSize, RemoteUiScale } from "./remote-ap
 export type RemoteTheme = "light" | "dark";
 export const DEFAULT_UI_SCALE: RemoteUiScale = 100;
 
-export interface RemotePreferences {
+export const MESSAGE_TIMES = ["off", "user", "assistant", "both"] as const;
+export const MESSAGE_TIME_RANGES = ["each", "lastPerRole"] as const;
+export interface MessageReadingPreferences {
+  messageTime: (typeof MESSAGE_TIMES)[number];
+  messageTimeRange: (typeof MESSAGE_TIME_RANGES)[number];
+  showMessageRole: boolean;
+}
+
+const DEFAULT_READING: MessageReadingPreferences = {
+  messageTime: "both",
+  messageTimeRange: "each",
+  showMessageRole: false,
+};
+
+// 旧记录或单个字段损坏时独立回退，不影响声音、附件和外观。
+function readingPreferences(
+  value: Partial<MessageReadingPreferences>,
+  fallback = DEFAULT_READING
+): MessageReadingPreferences {
+  return {
+    messageTime:
+      value.messageTime && MESSAGE_TIMES.includes(value.messageTime)
+        ? value.messageTime
+        : fallback.messageTime,
+    messageTimeRange:
+      value.messageTimeRange && MESSAGE_TIME_RANGES.includes(value.messageTimeRange)
+        ? value.messageTimeRange
+        : fallback.messageTimeRange,
+    showMessageRole:
+      typeof value.showMessageRole === "boolean" ? value.showMessageRole : fallback.showMessageRole,
+  };
+}
+
+export interface RemotePreferences extends MessageReadingPreferences {
   version: 1;
   theme: RemoteTheme;
   /** UI-2：正文字号语义档（权威） */
@@ -222,6 +255,7 @@ function migrateLegacyIntoHost(origin: string, hostScope: string): void {
       fontScale: 1,
       sound: legacy.sound ?? true,
       attachmentEntry: true,
+      ...DEFAULT_READING,
     };
     localStorage.setItem(hostKey, JSON.stringify(migrated));
     // 迁移完成即把旧 key 归属到本主机：后续其它 origin/主机不得再读取该镜像
@@ -264,6 +298,7 @@ function defaultPreferences(): RemotePreferences {
     fontScale: 1,
     sound: true,
     attachmentEntry: true,
+    ...DEFAULT_READING,
   };
 }
 
@@ -327,6 +362,7 @@ function parseRecord(raw: string): RemotePreferences | null {
       // v1 旧记录没有该字段：缺失/非布尔按默认开启（新开关 additive，不改版本号，
       // 避免旧记录整体作废导致用户主题/字号丢失）。
       attachmentEntry: typeof value.attachmentEntry === "boolean" ? value.attachmentEntry : true,
+      ...readingPreferences(value),
     };
   } catch {
     return null; // 坏 JSON 按「记录不存在」处理（随后尝试旧 key 迁移）
@@ -376,6 +412,7 @@ function loadPreferences(): RemotePreferences {
     fontScale: 1,
     sound: legacy.sound ?? true,
     attachmentEntry: true,
+    ...DEFAULT_READING,
   };
 }
 
@@ -387,7 +424,10 @@ function samePreferences(a: RemotePreferences, b: RemotePreferences): boolean {
     a.uiScale === b.uiScale &&
     a.fontScale === b.fontScale &&
     a.sound === b.sound &&
-    a.attachmentEntry === b.attachmentEntry
+    a.attachmentEntry === b.attachmentEntry &&
+    a.messageTime === b.messageTime &&
+    a.messageTimeRange === b.messageTimeRange &&
+    a.showMessageRole === b.showMessageRole
   );
 }
 
@@ -398,8 +438,9 @@ function notify(): void {
 /** 当前生效偏好（getSnapshot）：引用稳定，字段不变时返回同一对象 */
 export function currentRemotePreferences(): RemotePreferences {
   const scope = currentScope();
-  if (memoryOverride !== null && memoryOverrideScope === scope) return memoryOverride;
-  const stored = loadPreferences();
+  // 写入失败只使辅助偏好留在内存，外观仍须跟随本页草稿。
+  const stored =
+    memoryOverride !== null && memoryOverrideScope === scope ? memoryOverride : loadPreferences();
   const appearance = currentRemoteAppearance();
   const next: RemotePreferences = {
     ...stored,
@@ -472,9 +513,9 @@ export function updateRemotePreferences(
     });
   }
   const current = currentRemotePreferences();
-  if (patch.sound === undefined && patch.attachmentEntry === undefined) return current;
   const next: RemotePreferences = {
     ...current,
+    ...readingPreferences(patch, current),
     sound: typeof patch.sound === "boolean" ? patch.sound : current.sound,
     attachmentEntry:
       typeof patch.attachmentEntry === "boolean" ? patch.attachmentEntry : current.attachmentEntry,
@@ -500,6 +541,7 @@ export function updateRemotePreferences(
     ...stored,
     sound: next.sound,
     attachmentEntry: next.attachmentEntry,
+    ...readingPreferences(next),
   };
   let persisted = false;
   try {

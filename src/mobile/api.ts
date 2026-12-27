@@ -1,5 +1,10 @@
 // 移动端 API：纯 fetch，零 Tauri 依赖（PWA/浏览器同构）
 import i18n from "@/i18n";
+import {
+  parseOperations,
+  validDraftScope,
+  type OperationStatus,
+} from "./antigravity/operationStatus";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
 import { MAX_ATTACHMENT_BYTES } from "./attachments";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
@@ -519,6 +524,9 @@ export interface SessionMessagesPage {
   files?: SessionFileEntry[];
   antigravity?: {
     control?: import("./antigravity/api").ControlView;
+    operationStatus?: OperationStatus;
+    draftScope?: string;
+    readLevel?: "summary" | "verified_record" | "verified_live_target";
     archiveVersion?: string;
     sessionId: string;
     form: "app" | "cli";
@@ -575,6 +583,7 @@ export async function fetchSessionMessages(
     archive,
     signal,
     codexSavedSource,
+    agyTrace,
   }: {
     expectedHostId: string | undefined;
     instanceId?: string;
@@ -582,6 +591,7 @@ export async function fetchSessionMessages(
     archive?: ArchivedSession;
     signal?: AbortSignal;
     codexSavedSource?: "thread_history";
+    agyTrace?: import("./antigravity/trace").AgyTrace;
   }
 ): Promise<SessionMessagesPage> {
   const q = new URLSearchParams({
@@ -614,7 +624,9 @@ export async function fetchSessionMessages(
   try {
     r = await fetch(`/m/api/v1/session-messages/guarded?${q}`, {
       redirect: "error",
-      ...(agentType === "antigravity" ? { cache: "no-store" as const, signal } : {}),
+      ...(agentType === "antigravity"
+        ? { cache: "no-store" as const, signal, headers: agyTrace?.headers() }
+        : {}),
     });
   } catch (e) {
     throw new ApiError(
@@ -639,8 +651,31 @@ export async function fetchSessionMessages(
     hostId?: string;
   };
   if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
-  if (agentType === "antigravity" && !history && j.antigravity?.sessionId !== sessionId)
-    throw new ApiError(409, "session_changed");
+  if (agentType === "antigravity" && !history) {
+    const meta = j.antigravity;
+    if (meta?.sessionId !== sessionId || !["cli", "app"].includes(meta.form))
+      throw new ApiError(409, "session_changed");
+    const control = meta.control;
+    if (
+      control &&
+      (control.hostId !== expectedHostId ||
+        control.sessionId !== sessionId ||
+        control.form !== meta.form ||
+        control.draftScope !== meta.draftScope ||
+        (control.draftScope !== undefined && !validDraftScope(control.draftScope)))
+    ) {
+      // 正文有独立的主机和会话证据。只丢弃归属不明的控制声明与关联信息。
+      delete meta.control;
+      delete meta.draftScope;
+      delete meta.operationStatus;
+    }
+    if (meta.operationStatus !== undefined) {
+      meta.operationStatus = parseOperations(meta.operationStatus, true);
+      // 旧协议没有解释字段；新版提供了无法验证的结果则不以旧协议重新解释写资格。
+      if (!meta.operationStatus) delete meta.control;
+    }
+    if (meta.form !== "cli" || !validDraftScope(meta.draftScope)) delete meta.draftScope;
+  }
   if (history && agentType === "antigravity") {
     const meta = j.antigravity;
     if (
@@ -716,6 +751,8 @@ export async function fetchSessionFiles(
   truncated: boolean;
   degraded: boolean;
   media?: DshMediaReference[];
+  /** Antigravity 文件接口明确报告当前会话不可读（区别于有权读取但文件为空）。 */
+  unreadable?: boolean;
 }> {
   const q = new URLSearchParams({
     agent_type: agentType,
@@ -729,14 +766,26 @@ export async function fetchSessionFiles(
   try {
     const r = await fetch(`/m/api/v1/session-files/guarded?${q}`, { redirect: "error" });
     if (expectedHostId && r.status === 409) throw new ApiError(409, "host_changed");
+    if (r.status === 403) {
+      // 沿用正文接口约定：只有空响应体才代表配对撤权；非空 403 仅当前详情失权。
+      const empty = (await r.text().catch(() => undefined)) === "";
+      throw new ApiError(403, "session-files 403", empty ? null : {});
+    }
     if (!r.ok) return { files: [], truncated: false, degraded: true };
     const j = (await r.json()) as {
       files?: SessionFileEntry[];
       truncated?: boolean;
       hostId?: string;
       media?: DshMediaReference[];
+      antigravity?: { sessionId?: string; capabilities?: { read?: boolean }; reason?: string };
     };
     if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
+    if (agentType === "antigravity") {
+      const meta = j.antigravity;
+      if (!meta || meta.sessionId !== sessionId) throw new ApiError(409, "session_changed");
+      if (meta.capabilities?.read !== true || meta.reason !== "recorded")
+        return { files: [], truncated: false, degraded: false, unreadable: true };
+    }
     return {
       files: Array.isArray(j.files) ? j.files : [],
       ...(agentType === "dsh" && Array.isArray(j.media) ? { media: j.media } : {}),
@@ -744,7 +793,11 @@ export async function fetchSessionFiles(
       degraded: false,
     };
   } catch (e) {
-    if (e instanceof ApiError && e.status === 409) throw e;
+    if (
+      e instanceof ApiError &&
+      (e.status === 409 || (e.status === 403 && agentType === "antigravity"))
+    )
+      throw e;
     return { files: [], truncated: false, degraded: true };
   }
 }
@@ -1089,6 +1142,7 @@ export async function fetchFile(
     onProgress?: (loaded: number, total: number | null) => void;
     signal?: AbortSignal;
     identity: SessionTargetIdentity;
+    agyTrace?: import("./antigravity/trace").AgyTrace;
     instanceId?: string;
     windowIdentity?: string;
   }
@@ -1102,7 +1156,23 @@ export async function fetchFile(
   q.set("agent_type", identity.agentType.trim());
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
-  return fetchFilePayload(`/m/api/v1/file?${q}`, onProgress, signal);
+  const preview =
+    identity.agentType === "antigravity" ? options.agyTrace?.begin("A4.04") : undefined;
+  try {
+    const result = await fetchFilePayload(
+      `/m/api/v1/file?${q}`,
+      onProgress,
+      signal,
+      preview?.context()
+    );
+    preview?.end();
+    return result;
+  } catch (e) {
+    if (signal?.aborted) preview?.drop("cancelled");
+    else if (e instanceof ApiError && e.status === 403) preview?.end("blocked", "file_denied");
+    else preview?.end("failed", "request_failed");
+    throw e;
+  }
 }
 
 export function fetchDshMedia(
@@ -1132,24 +1202,40 @@ export function fetchStagedAttachmentPreview(
 async function fetchFilePayload(
   url: string,
   onProgress?: (loaded: number, total: number | null) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  agyTrace?: import("./antigravity/trace").AgyTrace
 ): Promise<FilePayload> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   let r: Response;
   try {
-    r = await fetch(url, { signal, redirect: "error" });
+    r = await fetch(url, {
+      signal,
+      redirect: "error",
+      ...(agyTrace ? { headers: agyTrace.headers() } : {}),
+    });
   } catch (e) {
     if (signal?.aborted) throw e; // 主动中止：交给调用方按取消处理
     throw new ApiError(null, `MOBILE_NETWORK_FAIL:file: file 网络异常: ${String(e)}`);
   }
   if (!r.ok) {
     // M5 P2-a：403 响应体带结构化原因码（sensitive/too_large/not_found/not_file/io），
-    // FilePreview 据此分診排障文案
-    let data: Record<string, unknown> | null = null;
-    try {
-      data = (await r.json()) as Record<string, unknown>;
-    } catch {
-      /* 非 JSON 错误体（代理页等）：data 保持 null，按状态码兜底文案 */
+    // FilePreview 据此分診排障文案；只有确认为空响应体才用 null（配对撤权判据），
+    // 非空但非 JSON（代理页等）用 {} 表示「非空但不可结构化」，不得误清全局标记。
+    // 读取失败（undefined）保留为未知 {}，绝不当作空体触发全局清理。
+    let data: Record<string, unknown> | null = {};
+    const raw = await r.text().catch(() => undefined);
+    if (raw === "") {
+      data = null;
+    } else if (raw !== undefined) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        data =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : {};
+      } catch {
+        data = {};
+      }
     }
     throw new ApiError(r.status, `file ${r.status}`, data);
   }

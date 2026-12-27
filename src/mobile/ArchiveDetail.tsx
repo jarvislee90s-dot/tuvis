@@ -1,5 +1,5 @@
 import { newOpenCodeCreateRequestId } from "./opencodeNativeApi";
-import { CopyButton } from "./CopyableTextBlock";
+import { useMessageActions } from "./MessageActionRow";
 import {
   useCallback,
   useEffect,
@@ -191,7 +191,9 @@ export default function ArchiveDetail({
   // 正文渲染与活会话同源（Markdown / 代码块 / 工具参数 / 计划卡）；只读模式把
   // 文件与文档目标降级为可见文本——归档没有授权预览端点，不冒充可点链接。
   const openArchiveFile = useCallback(() => undefined, []);
+  const renderMessageActions = useMessageActions(messages);
   const { renderBody: renderStandardBody } = useMessageRenderers({
+    separateMessageActions: true,
     openFile: openArchiveFile,
     files: EMPTY_FILES,
     // 相对文档链接以归档记录的会话目录为基准解析（只读展示仍保留完整候选路径，
@@ -672,18 +674,6 @@ export default function ArchiveDetail({
                       : "relative flex flex-col items-start"
                   }
                 >
-                  {antigravity && (
-                    <small className="text-[var(--mut)]">
-                      {i18n.t(
-                        m.kind === "tool-call"
-                          ? "mobile.antigravity.tool"
-                          : isUser
-                            ? "mobile.antigravity.user"
-                            : "mobile.antigravity.assistant"
-                      )}{" "}
-                      {m.ts != null && new Date(m.ts).toLocaleString()}
-                    </small>
-                  )}
                   {toggleable ? (
                     // A4（方案 A 极简文档风）：过程折叠只有透明单层行，无外框；
                     // 展开正文以左侧细竖线表示从属关系。
@@ -706,28 +696,15 @@ export default function ArchiveDetail({
                     </div>
                   ) : isUser ? (
                     // 用户短消息：独立浅中性底色；助手/计划/未知正文平铺（透明、无描边）。
-                    <>
-                      <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]">
-                        {renderBody(m)}
-                      </div>
-                      {m.content !== "" && (
-                        <div
-                          data-testid={`user-message-copy-${m.seq}`}
-                          className="mt-1 flex w-full justify-end"
-                        >
-                          <CopyButton
-                            text={m.content}
-                            label={i18n.t("mobile.msgRender.copy")}
-                            variant="ghost"
-                          />
-                        </div>
-                      )}
-                    </>
+                    <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]">
+                      {renderBody(m)}
+                    </div>
                   ) : (
                     <div className="w-full px-0 py-0 text-[length:var(--read-body,14px)] text-[var(--tx)]">
                       {renderBody(m)}
                     </div>
                   )}
+                  {renderMessageActions(m)}
                 </li>
               );
             })}

@@ -64,6 +64,10 @@ fn run_main() {
 /// 主流程内核（tempdir 可测缝）：解析失败/白名单不过 → 不落盘；写失败 → 吞掉。
 /// 任何输入不 panic、不输出（bin 侧单测断言）
 fn run(input: &str, events_dir: &std::path::Path) {
+    if input.trim().is_empty() {
+        // 空输入保持完全静默：不写事件、不写阶段记录。
+        return;
+    }
     if let Some(parsed) = hook_listener::parse_hook_stdin(input) {
         let ts = hook_listener::now_unix();
         let _ = hook_listener::write_event_file(events_dir, &parsed, ts);
@@ -85,6 +89,8 @@ mod tests {
     #[test]
     fn run_is_silent_noop_on_invalid_input() {
         let tmp = tempfile::tempdir().unwrap();
+        let events = tmp.path().join("events");
+        std::fs::create_dir_all(&events).unwrap();
         let cases = [
             "",                                                          // 空 stdin
             "not json at all",                                           // 非 JSON
@@ -95,13 +101,24 @@ mod tests {
             "{\"session_id\":\"../evil\",\"hook_event_name\":\"Stop\"}", // 路径注入
         ];
         for bad in cases {
-            run(bad, tmp.path());
+            run(bad, &events);
         }
         assert_eq!(
-            std::fs::read_dir(tmp.path()).unwrap().count(),
+            std::fs::read_dir(&events).unwrap().count(),
             0,
-            "非法输入不得产生任何文件"
+            "非法输入不得在事件目录产生任何文件"
         );
+        // 阶段诊断只落在事件目录之外的隐藏子目录（脱敏阶段名，不含原始输入），
+        // 事件目录保持零落盘；空输入不产生任何阶段记录。
+        let stage_dir = tmp.path().join(".tuvis-observer");
+        if stage_dir.exists() {
+            for entry in std::fs::read_dir(&stage_dir).unwrap().flatten() {
+                let raw = std::fs::read_to_string(entry.path()).unwrap();
+                assert!(
+                    !raw.contains("evil") && !raw.contains("sid-1") && !raw.contains("not json")
+                );
+            }
+        }
     }
 
     /// 合法 payload（claude 形态样本）→ 事件文件按读取侧格式落盘

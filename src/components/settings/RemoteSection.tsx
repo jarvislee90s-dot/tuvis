@@ -61,6 +61,7 @@ import { NamedDomainWizard } from "@/components/settings/NamedDomainWizard";
 import { ChannelQr } from "@/components/settings/ChannelQr";
 import { ProcessHint } from "@/components/settings/ProcessHint";
 // S5：Codex 自动适配卡（开关 + 状态详情 + 首次一次轻提示 + 报告入口）
+import { useSectionRead, failed } from "./useSectionRead";
 import { OpenCodeNativeSection } from "./OpenCodeNativeSection";
 import { CodexAdaptSection } from "@/components/settings/CodexAdaptSection";
 // T05：DSH 桌面端远控管理卡（安装/修复/卸载 + 进度/取消 + 绑定/撤权 + 自动适配开关）
@@ -200,7 +201,7 @@ type TsPhase =
 
 export function RemoteSection() {
   const { t } = useAppTranslation();
-  const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [lastStatus, setStatus] = useState<RemoteStatus | null>(null);
   // 电源保活开关（默认开）：受控 Switch，加载回填、切换落盘
   const [keepalive, setKeepalive] = useState(true);
   // 设备签名开关（默认关）：受控 Switch，加载回填、切换落盘
@@ -247,29 +248,31 @@ export function RemoteSection() {
   const headlessLimitsInitRef = useRef(false);
   // 开关在途互斥：连点会并发远程命令（启停竞态），与旧版 busy 语义一致
   const [busy, setBusy] = useState(false);
-  const statusRequest = useRef(0);
   const tsProbeRequest = useRef(0);
 
-  // 轻量 status 刷新：只刷 status——轮询若回读 KV 会 clobber 编辑中的输入框
-  const refreshStatus = useCallback(async () => {
-    const request = ++statusRequest.current;
-    try {
-      const next = await remoteStatus();
-      if (request === statusRequest.current) setStatus(next);
-    } catch {
-      /* 刷新尽力而为，下一拍自愈 */
-    }
-  }, []);
-
-  // 设备表刷新：尽力而为，失败静默（下一拍轮询自愈）；null 兜底空表
-  const refreshDevices = useCallback(async () => {
-    try {
-      setDevices((await remoteDevices()) ?? []);
-    } catch {
-      /* 刷新尽力而为 */
-    }
-  }, []);
-
+  // 两个 IPC 独立刷新。写后废弃写前的在途结果，轮询则只合并一次补读。
+  const {
+    state: statusState,
+    refresh: pollStatus,
+    retry: retryStatus,
+    refreshAfterWrite: refreshStatus,
+  } = useSectionRead(remoteStatus, (next) => {
+    if (typeof next?.enabled !== "boolean") throw Error("status");
+    setStatus(next);
+    return "ready";
+  });
+  const {
+    state: devicesState,
+    refresh: pollDevices,
+    retry: retryDevices,
+    refreshAfterWrite: refreshDevices,
+  } = useSectionRead(remoteDevices, (next) => {
+    if (!Array.isArray(next)) throw Error("devices");
+    setDevices(next);
+    return next.length ? "ready" : "empty";
+  });
+  // 失效或写后待核对期间，旧状态不能继续作为控制授权和地址来源。
+  const status = statusState === "ready" ? lastStatus : null;
   // tailscale 向导探测（尽力而为）：失败静默置空——卡面落 unknown 态，
   // 由向导本体的加载脉冲/读取失败行诚实呈现，前端不猜相位
   const loadTsProbe = useCallback(async () => {
@@ -287,12 +290,11 @@ export function RemoteSection() {
   }, []);
 
   useEffect(() => {
-    void refreshStatus();
+    void pollStatus();
     return () => {
-      statusRequest.current += 1;
       tsProbeRequest.current += 1;
     };
-  }, [refreshStatus]);
+  }, [pollStatus]);
 
   // 保活回填：进面板读一次；null/非 "false" → 默认开（与后端 fail-safe 口径一致）
   useEffect(() => {
@@ -370,13 +372,13 @@ export function RemoteSection() {
   // （恒查 remote_devices 表 revoked=0），关闭态行内 online 点全灰即真实状态。
   // status 同拍轮询保持开关/通道态新鲜（PIN/本机名回填有 ref 闸，不 clobber 编辑中输入框）
   useEffect(() => {
-    void refreshDevices();
+    void pollDevices();
     const timer = setInterval(() => {
-      void refreshStatus();
-      void refreshDevices();
+      void pollStatus();
+      void pollDevices();
     }, 3000);
     return () => clearInterval(timer);
-  }, [refreshDevices, refreshStatus]);
+  }, [pollDevices, pollStatus]);
 
   const channels = status?.channels;
   // tailscale 段（§C3 三重门后的展示快照：address 已由后端按 running∧error空∧verified
@@ -514,11 +516,11 @@ export function RemoteSection() {
 
   // 总开关（线稿：显性关闭 = 断开所有设备并要求重新输入访问密码，语义在行提示中）
   const changeEnabled = async (v: boolean) => {
-    if (busy) return;
+    if (busy || !status) return;
     setBusy(true);
     try {
       await remoteToggle(v);
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     } finally {
@@ -578,7 +580,7 @@ export function RemoteSection() {
         toast.error(t("settings.remote.tsClearedToast", { count: entries.length }));
       }
       setTsPreview(null);
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     }
@@ -616,7 +618,7 @@ export function RemoteSection() {
         }
       }
       await toggleChannel(kind, on);
-      await refreshStatus(); // 开关即卡关：即时刷新 live 点与地址展示
+      refreshStatus(); // 开关即卡关：即时刷新 live 点与地址展示
     } catch (e) {
       if (kind === "lan" && on && isPublicAckRequired(e)) {
         setTlsOpen(true);
@@ -651,7 +653,7 @@ export function RemoteSection() {
     setBusy(true);
     try {
       await toggleHeadless(v);
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     } finally {
@@ -666,7 +668,7 @@ export function RemoteSection() {
     setBusy(true);
     try {
       await toggleCodexAutoAdapt(v);
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     } finally {
@@ -686,7 +688,7 @@ export function RemoteSection() {
     setWindowsTextBusy(true);
     try {
       await setWindowsCodexTextPreference(kind, v);
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       // 后端错误串带 `CODE:` 前缀时按码取本地化文案；未知码原样回显。
       // 另附一句固定的「未能保存设置」兜底（不把机器码当人话）。
@@ -696,7 +698,7 @@ export function RemoteSection() {
           ? `${t("settings.remote.codexWindowsTextSettingFailed")}（${detail}）`
           : detail
       );
-      await refreshStatus();
+      refreshStatus();
     } finally {
       setWindowsTextBusy(false);
     }
@@ -712,7 +714,7 @@ export function RemoteSection() {
         Number(headlessConcurrency) || DEFAULT_HEADLESS_CONCURRENCY
       );
       toast.success(t("settings.remote.tokenSaved"));
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     } finally {
@@ -746,7 +748,7 @@ export function RemoteSection() {
         await toggleChannel("named", false);
         await toggleChannel("named", true);
       }
-      await refreshStatus();
+      refreshStatus();
       toast.success(t("settings.remote.tokenSaved"));
     } catch (e) {
       toast.error(formatInvokeError(e, t));
@@ -765,7 +767,7 @@ export function RemoteSection() {
     try {
       await setPin(pinInput);
       toast.success(t("settings.remote.pinSaved"));
-      await refreshStatus();
+      refreshStatus();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     }
@@ -776,7 +778,7 @@ export function RemoteSection() {
     try {
       await resetDevices();
       setResetOpen(false);
-      await refreshDevices();
+      refreshDevices();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     }
@@ -791,7 +793,7 @@ export function RemoteSection() {
     try {
       await renameDevice(id, editName);
       setEditingId(null);
-      await refreshDevices();
+      refreshDevices();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     }
@@ -801,7 +803,7 @@ export function RemoteSection() {
   const kick = async (id: string) => {
     try {
       await remoteRevokeDevice(id);
-      await refreshDevices();
+      refreshDevices();
     } catch (e) {
       toast.error(formatInvokeError(e, t));
     }
@@ -863,6 +865,23 @@ export function RemoteSection() {
           </span>
         </div>
         <div className="p-3">
+          {statusState === "loading" && (
+            <p role="status" className="text-muted-foreground text-xs">
+              {t("settings.remote.readLoading")}
+            </p>
+          )}
+          {failed(statusState) && (
+            <p role="status" className="text-muted-foreground text-xs">
+              {t(
+                statusState === "timeout"
+                  ? "settings.remote.readTimeout"
+                  : "settings.remote.readFailed"
+              )}
+              <Button type="button" variant="outline" size="sm" onClick={retryStatus}>
+                {t("settings.remote.readAgain")}
+              </Button>
+            </p>
+          )}
           {/* ① 通用 */}
           <h3 data-group="general" className={`${SETTINGS_SECTION_TITLE} mt-2`}>
             {t("settings.remote.groupGeneral")}
@@ -876,7 +895,9 @@ export function RemoteSection() {
             </div>
             <Switch
               aria-label={t("settings.remote.enable")}
-              checked={enabled}
+              checked={lastStatus?.enabled ?? false}
+              aria-busy={statusState === "loading"}
+              className={!status ? "opacity-40 [&_[data-slot=switch-thumb]]:opacity-0" : undefined}
               disabled={busy || !status}
               onCheckedChange={(v) => void changeEnabled(v)}
             />
@@ -1425,12 +1446,29 @@ export function RemoteSection() {
             <div className="flex items-center gap-2">
               <span className={SETTINGS_FIELD}>{t("settings.remote.devicesTitle")}</span>
               {/* 上限徽标：上限来自 remote_status.maxDevices（KV 可改，默认 10），不再硬编码 */}
-              <Badge tone="gray">{`${devices.length} / ${maxDevices}`}</Badge>
+              {(devicesState === "ready" || devicesState === "empty") && (
+                <Badge tone="gray">{`${devices.length} / ${maxDevices}`}</Badge>
+              )}
             </div>
             <p className="text-muted-foreground mt-0.5 text-xs">
               {t("settings.remote.devicesHint")}
             </p>
-            {devices.length === 0 ? (
+            {devicesState === "loading" || failed(devicesState) ? (
+              <p role="status" className="text-muted-foreground mt-2 text-xs">
+                {t(
+                  devicesState === "loading"
+                    ? "settings.remote.readLoading"
+                    : devicesState === "timeout"
+                      ? "settings.remote.readTimeout"
+                      : "settings.remote.readFailed"
+                )}
+                {failed(devicesState) && (
+                  <Button type="button" variant="outline" size="sm" onClick={retryDevices}>
+                    {t("settings.remote.readAgain")}
+                  </Button>
+                )}
+              </p>
+            ) : devices.length === 0 ? (
               <p className="text-muted-foreground mt-2 text-xs">
                 {t("settings.remote.rosterEmpty")}
               </p>

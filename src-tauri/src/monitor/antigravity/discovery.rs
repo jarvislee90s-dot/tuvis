@@ -562,7 +562,7 @@ impl SessionRoster {
         for v in views {
             let frame = v.frame;
             let id = &frame.conversation_id;
-            if !in_board_window(frame.ts, now)
+            if frame.ts > now
                 || signal_root(ProcessForm::Cli, id, None, parents) != Some(id.as_str())
             {
                 continue;
@@ -765,7 +765,11 @@ impl SessionRoster {
                 || frame.conversation_id.is_empty()
                 || (frame.generation_ts.is_none() && frame.ts <= retired_at(HostForm::Cli, root))
                 || frame.ts < *generation as i64
-                || !in_board_window(frame.ts, now_ts)
+                || (if views.get(&key) == Some(&host.pid) {
+                    frame.ts > now_ts
+                } else {
+                    !in_board_window(frame.ts, now_ts)
+                })
                 || frame
                     .generation_ts
                     .is_some_and(|ts| ts != *generation as i64)
@@ -805,7 +809,7 @@ impl SessionRoster {
         }
 
         for rec in &input.summaries {
-            let Some(ts) = rec.updated_at.filter(|ts| in_board_window(*ts, now_ts)) else {
+            let Some(ts) = rec.updated_at.filter(|ts| *ts <= now_ts) else {
                 continue;
             };
             let origin = summary_origin(rec);
@@ -854,6 +858,12 @@ impl SessionRoster {
                 }
                 one
             };
+            // 只接纳本次由活窗直达的原根。定向返回的旧行仍可否决同代的更早空闲帧。
+            if !in_board_window(ts, now_ts)
+                && (id != rec.conversation_id || !views.contains_key(&identity))
+            {
+                continue;
+            }
             if origin.is_none() && !signals.contains_key(&identity) {
                 continue;
             }

@@ -8,6 +8,7 @@ import {
   getAgyReceipt,
   ownsReceipt,
   pendingEnabled,
+  preToolFile,
   revoked,
   sendAgy,
   type ActionRequest,
@@ -82,6 +83,7 @@ function PendingContent({
   const state = slot.state;
   const pendingActionId = slot.actionId;
 
+  const preTool = pending.type === "preToolReadFile";
   const canDo = (op: ActionRequest["kind"]) => pendingEnabled(view, pending, op);
 
   function updateDraft(index: number, patch: Partial<PendingDraftAnswer>) {
@@ -120,6 +122,11 @@ function PendingContent({
       bump();
       return;
     }
+    if (preTool && !["accepted", "unknown", "checking", "notSent"].includes(receipt.state)) {
+      writePendingSlot(scopeKey, { state: "unknown" });
+      bump();
+      return;
+    }
     const terminal = receipt.state === "applied" || receipt.state === "notSent";
     writePendingSlot(scopeKey, {
       state: receipt.state,
@@ -135,6 +142,8 @@ function PendingContent({
       actionSizeError(req) ||
       epoch !== currentPairingEpoch() ||
       busy ||
+      inflight.current ||
+      readPendingSlot(scopeKey)?.actionId ||
       !canDo(req.kind) ||
       pendingActionId
     )
@@ -218,7 +227,10 @@ function PendingContent({
     pending.revision.length > 0 &&
     typeof pending.turn === "string" &&
     pending.turn.length > 0 &&
-    (pending.type === "permission" || pending.type === "questions" || pending.type === "plan");
+    (preTool ||
+      pending.type === "permission" ||
+      pending.type === "questions" ||
+      pending.type === "plan");
   if (!validPendingIdentity) return null;
 
   const feedbackValid =
@@ -228,7 +240,22 @@ function PendingContent({
 
   const statusNode = state && (
     <p role="status" className="text-xs text-[var(--mut)]">
-      {i18n.t(`mobile.antigravity.pendingCard.state.${state}`)}
+      {preTool && (slot.kind === "approve" || slot.kind === "reject") && (
+        <span className="block font-medium">
+          {i18n.t("mobile.antigravity.pendingCard.yourChoice", {
+            choice: i18n.t(
+              slot.kind === "approve"
+                ? "mobile.antigravity.pendingCard.allowOnce"
+                : "mobile.antigravity.pendingCard.reject"
+            ),
+          })}
+        </span>
+      )}
+      {preTool && state === "accepted"
+        ? i18n.t("mobile.antigravity.pendingCard.forwarded")
+        : preTool && state === "notSent"
+          ? i18n.t("mobile.antigravity.pendingCard.notForwarded")
+          : i18n.t(`mobile.antigravity.pendingCard.state.${state}`)}
     </p>
   );
 
@@ -243,9 +270,12 @@ function PendingContent({
     </button>
   );
 
-  if (pending.type === "permission") {
-    const canApprove = canDo("approve");
-    const canReject = canDo("reject");
+  if (pending.type === "permission" || preTool) {
+    const file = preTool ? preToolFile(view) : undefined;
+    if (preTool && (!file || view.form !== "cli")) return null;
+    const closed = preTool && state === "notSent";
+    const canApprove = !closed && canDo("approve");
+    const canReject = !closed && canDo("reject");
     return (
       <section
         aria-label={i18n.t("mobile.antigravity.pendingCard.approvalTitle")}
@@ -253,9 +283,40 @@ function PendingContent({
       >
         <div className="space-y-1">
           <h2 className="text-xs font-semibold">
-            {i18n.t("mobile.antigravity.pendingCard.approvalTitle")}
+            {i18n.t(
+              file
+                ? "mobile.antigravity.pendingCard.beforeExecution"
+                : "mobile.antigravity.pendingCard.approvalTitle"
+            )}
           </h2>
-          <p className="text-sm [overflow-wrap:anywhere] whitespace-pre-wrap">{pending.summary}</p>
+          {file ? (
+            <>
+              <bdi className="block text-sm [overflow-wrap:anywhere] whitespace-pre-wrap">
+                {file.fileName}
+              </bdi>
+              <p className="text-xs">
+                {file.byteOffset !== null
+                  ? i18n.t("mobile.antigravity.pendingCard.offset", { offset: file.byteOffset })
+                  : file.startLine !== null && file.endLine !== null
+                    ? i18n.t("mobile.antigravity.pendingCard.lines", {
+                        start: file.startLine,
+                        end: file.endLine,
+                      })
+                    : file.startLine !== null
+                      ? i18n.t("mobile.antigravity.pendingCard.fromLine", { start: file.startLine })
+                      : file.endLine !== null
+                        ? i18n.t("mobile.antigravity.pendingCard.throughLine", {
+                            end: file.endLine,
+                          })
+                        : i18n.t("mobile.antigravity.pendingCard.defaultRange")}
+              </p>
+              <p className="text-xs">{i18n.t("mobile.antigravity.pendingCard.beforeHint")}</p>
+            </>
+          ) : (
+            <p className="text-sm [overflow-wrap:anywhere] whitespace-pre-wrap">
+              {pending.summary}
+            </p>
+          )}
         </div>
         {(canApprove || canReject) && (
           <div className="flex flex-wrap gap-2">
@@ -275,7 +336,7 @@ function PendingContent({
                     revision: pending.revision,
                   })
                 }
-                className="min-h-10 rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] px-3 text-xs font-medium text-[var(--accent-label)]"
+                className="min-h-10 rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] px-3 text-xs font-medium text-[var(--accent-label)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {i18n.t("mobile.antigravity.pendingCard.allowOnce")}
               </button>
@@ -296,7 +357,7 @@ function PendingContent({
                     revision: pending.revision,
                   })
                 }
-                className="min-h-10 rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] px-3 text-xs font-medium"
+                className="min-h-10 rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {i18n.t("mobile.antigravity.pendingCard.reject")}
               </button>

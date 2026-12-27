@@ -73,6 +73,7 @@ import {
 } from "./api";
 import { formatBytes } from "./board-logic";
 import { useMessageRenderers } from "./message-render";
+import { useMessageActions } from "./MessageActionRow";
 import useOpenCodeNative from "./useOpenCodeNative";
 import OpenCodeQuestionGroupCard from "./OpenCodeQuestionGroupCard";
 import OpenCodeNativeQueue, { SHOW_OPENCODE_STEER_CONTROLS } from "./OpenCodeNativeQueue";
@@ -3025,7 +3026,13 @@ export default function OpenCodeNativePanel({
     [sessionId, attachmentEntryAllowed, readBinding, windowIdentity, frozenHostId]
   );
 
+  const renderMessageActions = useMessageActions(view?.messages, {
+    tailKnown: view?.complete === true,
+    nativeIds: view?.messageIds,
+    nativeFiles: view?.files,
+  });
   const { renderBody } = useMessageRenderers({
+    separateMessageActions: true,
     // 原生窗口里的路径链接不接详情页预览（本批未接）：空路径集 ⇒ 不做链接化，
     // #file: 内链点开是 no-op（如实不误导：正文照常可读，只是不假装能预览）
     openFile: NOOP_OPEN_FILE,
@@ -4742,6 +4749,7 @@ export default function OpenCodeNativePanel({
                           key={m.seq}
                           message={m}
                           nativeId={anchorId}
+                          actions={renderMessageActions(m)}
                           renderBody={renderBody}
                           processFold={processFold}
                           files={view.files?.[String(m.seq)] ?? []}
@@ -5665,6 +5673,7 @@ function FrozenLegacyPending({ sessionId }: { sessionId: string }) {
 }
 
 function NativeMessageRow({
+  actions,
   message,
   nativeId,
   renderBody,
@@ -5673,6 +5682,7 @@ function NativeMessageRow({
   onPreview,
   questionResults = [],
 }: {
+  actions: ReactNode;
   message: SessionMessage;
   nativeId?: string;
   renderBody: (message: SessionMessage) => ReactNode;
@@ -5727,6 +5737,7 @@ function NativeMessageRow({
           renderBody(message)
         )}
       </div>
+      {actions}
       {questionResults.length > 0 && (
         <div
           data-testid={`native-question-results-${message.seq}`}

@@ -1,7 +1,7 @@
 //! 桌面共享服务设置。文件所有权不授予任何运行中会话的控制权。
 use crate::{
     database::connection::DB,
-    monitor::antigravity::statusline::{statusline_config_path, SETTINGS_LOCK},
+    monitor::antigravity::statusline::{parse_json_strict, statusline_config_path, SETTINGS_LOCK},
     services::{antigravity_quota::VerifiedCli, mcp::antigravity as files},
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -27,10 +27,10 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Serialize)]
 pub struct SharedView {
-    mode: String,
-    revision: String,
-    owned: bool,
-    supported: bool,
+    pub(crate) mode: String,
+    pub(crate) revision: String,
+    pub(crate) owned: bool,
+    pub(crate) supported: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -99,6 +99,7 @@ struct Snapshot {
     mode: Option<String>,
     revision: String,
     permissions: Option<fs::Permissions>,
+    strict: bool,
 }
 
 fn snapshot(home: &Path) -> Result<Snapshot> {
@@ -110,6 +111,7 @@ fn snapshot(home: &Path) -> Result<Snapshot> {
             mode: None,
             revision: "missing".into(),
             permissions: None,
+            strict: true,
         });
     };
     if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
@@ -130,7 +132,12 @@ fn snapshot(home: &Path) -> Result<Snapshot> {
     let revision = files::sha256_hex(&bytes);
     // 与状态行读取兼容。修订使用原字节，仅在解析时剥离单个 UTF-8 BOM。
     let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let doc: Value = serde_json::from_slice(json).map_err(|_| FAILED)?;
+    let text = std::str::from_utf8(json).map_err(|_| FAILED)?;
+    // 共享档位写入不得把含重复键的歧义文档折叠后覆盖；只读诊断仍按既有解析。
+    let (doc, strict) = match parse_json_strict(text) {
+        Ok(doc) => (doc, true),
+        Err(_) => (serde_json::from_str(text).map_err(|_| FAILED)?, false),
+    };
     let mode = match doc.as_object().ok_or(FAILED)?.get("sharedServer") {
         None => None,
         Some(Value::String(mode)) if valid(mode) => Some(mode.clone()),
@@ -141,6 +148,7 @@ fn snapshot(home: &Path) -> Result<Snapshot> {
         mode,
         revision,
         permissions: Some(meta.permissions()),
+        strict,
     })
 }
 
@@ -156,6 +164,26 @@ fn persist(conn: &Connection, journal: Journal) -> Result<()> {
         return Err(FAILED);
     }
     Ok(())
+}
+
+/// 同一个安全文件快照给出共享档位、默认多会话设置与修订，不读用户的其它配置文件。
+pub(crate) fn launch_settings(home: &Path) -> Result<(String, bool, String)> {
+    let s = snapshot(home)?;
+    let multi = match s.doc.get("agentViewOnStart") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(FAILED),
+    };
+    Ok((s.mode.unwrap_or_else(|| "unset".into()), multi, s.revision))
+}
+
+pub(crate) fn mode_and_revision_in(home: &Path) -> Result<(String, String)> {
+    let s = snapshot(home)?;
+    Ok((s.mode.unwrap_or_else(|| "unset".into()), s.revision))
+}
+
+pub(crate) fn file_revision_in(home: &Path) -> Result<String> {
+    Ok(snapshot(home)?.revision)
 }
 
 fn load(conn: &Connection, file: &Snapshot) -> Result<Option<Entry>> {
@@ -183,7 +211,7 @@ fn view(file: Snapshot, owned: bool) -> SharedView {
         mode: file.mode.unwrap_or_else(|| "unset".into()),
         revision: file.revision,
         owned,
-        supported: cfg!(target_os = "macos"),
+        supported: cfg!(any(target_os = "macos", windows)),
     }
 }
 
@@ -196,6 +224,8 @@ impl JournalDb<'_> {
     fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         match self {
             Self::Shared(db) => {
+                #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+                crate::r6_harness::journal_wait();
                 let conn = db.lock().map_err(|_| FAILED)?;
                 f(&conn)
             }
@@ -205,12 +235,66 @@ impl JournalDb<'_> {
     }
 }
 #[cfg(test)]
+pub(crate) fn apply_test(
+    conn: &Connection,
+    home: &Path,
+    change: Option<(&str, &str)>,
+) -> Result<SharedView> {
+    apply_db(JournalDb::Direct(conn), home, change)
+}
+#[cfg(test)]
 fn apply(conn: &Connection, home: &Path, change: Option<(&str, &str)>) -> Result<SharedView> {
     apply_db(JournalDb::Direct(conn), home, change)
 }
+enum RestoreTarget {
+    /// 找到可恢复的归属记录。
+    Entry(Entry),
+    /// 没有 Tuvis 写入共享的记录（用户自己的共享设置）：不改动共享文件，仅关闭接管信号。
+    KeepUserShared,
+    /// 有归属记录但用户已把 sharedServer 改成其他档位：拒绝覆盖。
+    Conflict,
+}
+
+fn load_for_restore(conn: &Connection, file: &Snapshot) -> Result<RestoreTarget> {
+    if let Some(entry) = load(conn, file)? {
+        return Ok(RestoreTarget::Entry(entry));
+    }
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key=?1", [KEY], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|_| FAILED)?;
+    let Some(raw) = raw else {
+        return Ok(RestoreTarget::KeepUserShared);
+    };
+    let journal: Journal = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+    let Some(entry) = journal.active else {
+        return Ok(RestoreTarget::KeepUserShared);
+    };
+    if file.mode.as_ref() == Some(&entry.written) && entry.original.as_deref().is_none_or(valid) {
+        Ok(RestoreTarget::Entry(entry))
+    } else {
+        Ok(RestoreTarget::Conflict)
+    }
+}
+
 fn apply_db(db: JournalDb<'_>, home: &Path, change: Option<(&str, &str)>) -> Result<SharedView> {
     let file = snapshot(home)?;
-    let active = db.with(|conn| load(conn, &file))?;
+    let restore_requested = change.is_some_and(|(_, mode)| mode == "restore");
+    let mut keep_user_shared = false;
+    let active = if restore_requested {
+        match db.with(|conn| load_for_restore(conn, &file))? {
+            RestoreTarget::Entry(entry) => Some(entry),
+            RestoreTarget::KeepUserShared => {
+                keep_user_shared = true;
+                None
+            }
+            RestoreTarget::Conflict => return Err("stale"),
+        }
+    } else {
+        db.with(|conn| load(conn, &file))?
+    };
     let Some((expected, mode)) = change else {
         return Ok(view(file, active.is_some()));
     };
@@ -218,6 +302,9 @@ fn apply_db(db: JournalDb<'_>, home: &Path, change: Option<(&str, &str)>) -> Res
         return Err("stale");
     }
     let restore = mode == "restore";
+    if keep_user_shared {
+        return Ok(view(file, false));
+    }
     let mut doc = file.doc.clone();
     if restore {
         let entry = active.as_ref().ok_or("stale")?;
@@ -232,6 +319,9 @@ fn apply_db(db: JournalDb<'_>, home: &Path, change: Option<(&str, &str)>) -> Res
         }
         doc = patch_mode(&doc, mode).ok_or("invalid")?;
     }
+    if !file.strict {
+        return Err(FAILED);
+    }
     if file
         .permissions
         .as_ref()
@@ -243,7 +333,50 @@ fn apply_db(db: JournalDb<'_>, home: &Path, change: Option<(&str, &str)>) -> Res
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(FAILED);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Windows：文件锁 + 锁内按 before 比较 + 临时文件 rename（与状态行写入同一机制）。
+        CONTROL_EPOCH.fetch_add(1, Ordering::SeqCst);
+        let revision = files::sha256_hex(&bytes);
+        let pending = (!restore).then(|| Entry {
+            original: active
+                .as_ref()
+                .map(|e| e.original.clone())
+                .unwrap_or(file.mode),
+            written: mode.into(),
+            revision: revision.clone(),
+        });
+        db.with(|conn| {
+            persist(
+                conn,
+                Journal {
+                    active: active.clone(),
+                    pending: pending.clone(),
+                },
+            )
+        })?;
+        crate::monitor::antigravity::statusline::write_config_pretty(
+            &statusline_config_path(home),
+            &file.doc,
+            &doc,
+        )
+        .map_err(|_| FAILED)?;
+        let after = snapshot(home)?;
+        if after.revision != revision {
+            return Err("stale");
+        }
+        db.with(|conn| {
+            persist(
+                conn,
+                Journal {
+                    active: pending,
+                    pending: None,
+                },
+            )
+        })?;
+        return Ok(view(after, !restore));
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     return Err("unsupported");
     #[cfg(target_os = "macos")]
     {
@@ -318,6 +451,9 @@ fn statusline_in(conn: &Connection, home: &Path, before: &Value, doc: &Value) ->
 #[cfg(target_os = "macos")]
 fn statusline_db(db: JournalDb<'_>, home: &Path, before: &Value, doc: &Value) -> Result<()> {
     let file = snapshot(home)?;
+    if !file.strict {
+        return Err(FAILED);
+    }
     let mut expected = before.clone();
     let obj = expected.as_object_mut().ok_or(FAILED)?;
     if let Some(line) = doc.get("statusLine") {
@@ -374,12 +510,18 @@ fn statusline_db(db: JournalDb<'_>, home: &Path, before: &Value, doc: &Value) ->
     Ok(())
 }
 
+/// 只读当前配置文件的共享服务档位（不访问数据库，供诊断前置检查）。
+pub(crate) fn read_mode_in(home: &Path) -> Result<String> {
+    Ok(snapshot(home)?.mode.unwrap_or_else(|| "unset".into()))
+}
+
 pub(crate) fn access(change: Option<(&str, &str, Option<&VerifiedCli>)>) -> Result<SharedView> {
     let home = dirs::home_dir().ok_or(FAILED)?;
     let _guard = SETTINGS_LOCK.lock().map_err(|_| FAILED)?;
     if let Some((_, mode, cli)) = change {
         if mode != "restore"
-            && (!cfg!(target_os = "macos") || !cli.is_some_and(VerifiedCli::still_current))
+            && (!cfg!(any(target_os = "macos", windows))
+                || !cli.is_some_and(VerifiedCli::still_current))
         {
             return Err("unsupported");
         }
@@ -519,6 +661,169 @@ mod tests {
         assert_eq!(
             snapshot(home).unwrap().doc,
             json!({"sharedServer":"off","custom":42})
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agy_r4_restore_preserves_user_fields_when_shared_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let conn = db();
+        let v = apply(&conn, home, Some(("missing", "auto-start"))).unwrap();
+        assert_eq!(v.mode, "auto-start");
+        assert!(v.owned);
+        assert_eq!(v.revision, apply(&conn, home, None).unwrap().revision);
+
+        // 外部仅新增非共享字段，sharedServer 仍等于 active.written = "auto-start"。
+        let path = statusline_config_path(home);
+        let mut doc = snapshot(home).unwrap().doc;
+        doc.as_object_mut()
+            .unwrap()
+            .insert("custom".into(), json!(42));
+        fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let cur = apply(&conn, home, None).unwrap();
+        assert_eq!(cur.mode, "auto-start");
+        assert_ne!(cur.revision, v.revision, "revision must have changed");
+
+        // 恢复原设置：sharedServer 恢复为 original（移除），用户自定义字段保留。
+        let restored = apply(&conn, home, Some((&cur.revision, "restore"))).unwrap();
+        assert_eq!(restored.mode, "unset");
+        assert!(!restored.owned);
+        let after = snapshot(home).unwrap().doc;
+        assert_eq!(after.get("sharedServer"), None);
+        assert_eq!(after["custom"], json!(42));
+
+        // 反例契约：用户把 sharedServer 改成别的档位（active.written=attach → off）仍拒绝恢复。
+        let v2 = apply(&conn, home, Some((&restored.revision, "attach"))).unwrap();
+        assert_eq!(v2.mode, "attach");
+        fs::write(&path, r#"{"sharedServer":"off","custom":42}"#).unwrap();
+        let changed = apply(&conn, home, None).unwrap();
+        assert!(
+            !changed.owned,
+            "user-changed sharedServer must not be owned"
+        );
+        assert!(apply(&conn, home, Some((&changed.revision, "restore"))).is_err());
+        assert_eq!(snapshot(home).unwrap().mode.as_deref(), Some("off"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agy_r4_statusline_install_keeps_shared_owned_and_restorable() {
+        use crate::monitor::antigravity::statusline as sl;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let conn = db();
+        // 原配置已有 sharedServer=off（original=Some("off")）。
+        fs::create_dir_all(statusline_config_path(home).parent().unwrap()).unwrap();
+        fs::write(statusline_config_path(home), r#"{"sharedServer":"off"}"#).unwrap();
+        let v = apply(&conn, home, None).unwrap();
+        assert_eq!(v.mode, "off");
+        assert!(!v.owned);
+        let v = apply(&conn, home, Some((&v.revision, "auto-start"))).unwrap();
+        assert_eq!(v.mode, "auto-start");
+        assert!(v.owned);
+
+        // 安装托管状态行经同步 journal revision 的入口：shared 归属保持 true 且可恢复。
+        let helper = home.join("helper");
+        let save = |_: &Path, old: &Value, new: &Value| {
+            statusline_in(&conn, home, old, new).map_err(str::to_owned)
+        };
+        sl::install_statusline_with_writer(&statusline_config_path(home), &helper, false, save)
+            .unwrap();
+        let after_sl = apply(&conn, home, None).unwrap();
+        assert_eq!(after_sl.mode, "auto-start");
+        assert!(after_sl.owned, "statusLine sync keeps shared ownership");
+
+        let restored = apply(&conn, home, Some((&after_sl.revision, "restore"))).unwrap();
+        assert_eq!(restored.mode, "off");
+        assert!(!restored.owned);
+        assert_eq!(
+            snapshot(home).unwrap().doc["sharedServer"],
+            json!("off"),
+            "original sharedServer=off must be restored"
+        );
+
+        // 再来一轮：状态行经未同步 journal 的外部方式写入（如旧版 inline SQL / write_config_pretty），
+        // revision 与 active.revision 不一致，但 sharedServer 仍等于 active.written，应仍可恢复。
+        let v2 = apply(&conn, home, Some((&restored.revision, "auto-start"))).unwrap();
+        assert_eq!(v2.mode, "auto-start");
+        assert!(v2.owned);
+        let path = statusline_config_path(home);
+        let mut external_doc = snapshot(home).unwrap().doc;
+        external_doc["statusLine"] =
+            json!({ "command": helper.to_string_lossy(), "stack_with_default": true });
+        fs::write(&path, serde_json::to_vec_pretty(&external_doc).unwrap()).unwrap();
+
+        let cur = apply(&conn, home, None).unwrap();
+        assert_eq!(cur.mode, "auto-start");
+        assert_ne!(cur.revision, v2.revision, "external write changes revision");
+        let restored2 = apply(&conn, home, Some((&cur.revision, "restore"))).unwrap();
+        assert_eq!(restored2.mode, "off");
+        assert_eq!(snapshot(home).unwrap().doc["sharedServer"], json!("off"));
+    }
+
+    #[test]
+    fn agy_r6_t04_duplicate_root_keys_read_and_same_mode_are_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let conn = db();
+        parents(home, true).unwrap();
+        let path = statusline_config_path(home);
+        let raw = br#"{"sharedServer":"off","theme":"dark","theme":"light"}"#;
+        fs::write(&path, raw).unwrap();
+        let file = snapshot(home).unwrap();
+        assert!(!file.strict);
+        assert_eq!(file.mode.as_deref(), Some("off"));
+
+        let read = apply(&conn, home, None).unwrap();
+        assert_eq!(read.mode, "off");
+        assert!(!read.owned);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        let same = apply(&conn, home, Some((&read.revision, "off"))).unwrap();
+        assert_eq!(same.mode, "off");
+        assert_eq!(same.revision, read.revision);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        let journal_raw = || -> Option<String> {
+            conn.query_row("SELECT value FROM settings WHERE key=?1", [KEY], |row| {
+                row.get(0)
+            })
+            .optional()
+            .unwrap()
+        };
+        assert!(journal_raw().is_none());
+        assert!(apply(&conn, home, Some((&read.revision, "attach"))).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(
+            journal_raw().is_none(),
+            "failed write must not persist journal"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agy_r6_t04_statusline_db_rejects_duplicate_root_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let conn = db();
+        parents(home, true).unwrap();
+        let path = statusline_config_path(home);
+        let raw = br#"{"sharedServer":"off","theme":"dark","theme":"light"}"#;
+        fs::write(&path, raw).unwrap();
+        let file = snapshot(home).unwrap();
+        assert!(!file.strict);
+        let mut doc = file.doc.clone();
+        doc["statusLine"] = json!({"command": "test-helper", "stack_with_default": true});
+        assert!(statusline_in(&conn, home, &file.doc, &doc).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM settings", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }
@@ -854,6 +1159,7 @@ fn agy_p4_t29_journal_lock_only_during_db_access() {
 }
 
 pub(crate) fn invalidate_control() -> Result<()> {
+    let _launch_gate = super::transport::lock_launch_gate();
     CONTROL_EPOCH.fetch_add(1, Ordering::SeqCst);
     crate::remote::antigravity_control::runtime::invalidate(None);
     let conn = DB.lock().map_err(|_| FAILED)?;

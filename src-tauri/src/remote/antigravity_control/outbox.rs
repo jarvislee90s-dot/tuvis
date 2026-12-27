@@ -51,7 +51,7 @@ pub(super) async fn edit(
         return Err(BAD);
     }
     let cookie = device(&headers)?;
-    let Json(q) = body.map_err(|_| BAD)?;
+    let Json(q) = body.map_err(super::json_body_status)?;
     action_response(move || {
         let host = &q.expected_host_id;
         let sid = &q.session_id;
@@ -351,15 +351,18 @@ pub(super) fn reserve(
     register: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
 ) -> Result<Registered, ActionError> {
     let tx = Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-    authorize(&tx)?;
+    // 同键并发（如双击）在授权新消息前先识别已登记原动作，避免把幂等重放误判为
+    // 第二个发送或写入拒绝记录。返回 Stored 后请求方仍按原票据/指纹读取回执。
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agy_actions WHERE device=?1 AND host=?2 AND action=?3)",
         (&row.device, &row.host, &row.action),
         |r| r.get(0),
     )?;
     if exists {
+        tx.commit()?;
         return Ok(Registered::Stored);
     }
+    authorize(&tx)?;
     let defer = revision.is_some()
         || queue_only
         || queue == Some(true)
@@ -380,6 +383,9 @@ pub(super) fn reserve(
             Registered::Rejected
         }
     } else {
+        if !ledger::send_hold_allows_tx(&tx, row, &transport::hold_key(t), &t.peer.root)? {
+            return Err(STALE.into());
+        }
         let fresh =
             transport::reserve_direct_tx(&tx, row, t, |tx, _| register(tx))?.map_err(|_| STALE)?;
         // 当前是否开放本地队列，不改变这次原生输入的因果边界。
@@ -398,15 +404,33 @@ pub(super) fn reserve(
     Ok(outcome)
 }
 
-pub(super) fn blocked(c: &Connection, host: &str, scope: &str) -> rusqlite::Result<bool> {
+pub(crate) fn blocked(c: &Connection, host: &str, scope: &str) -> rusqlite::Result<bool> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM agy_lanes WHERE host=?1 AND scope=?2 AND (paused OR waiting_action IS NOT NULL OR waiting_turn IS NOT NULL))
  OR EXISTS(SELECT 1 FROM agy_outbox WHERE host=?1 AND scope=?2)
  OR EXISTS(SELECT 1 FROM agy_relay WHERE host=?1 AND scope=?2 AND reason IS NOT NULL)
- OR EXISTS(SELECT 1 FROM agy_actions WHERE host=?1 AND scope=?2 AND kind='send' AND phase IN ('reserved','dispatching','accepted','unknown'))",(host,scope),|r|r.get(0))
+ OR EXISTS(SELECT 1 FROM agy_actions WHERE host=?1 AND scope=?2 AND kind='send' AND phase IN ('reserved','dispatching','accepted','unknown')
+   AND NOT (phase='unknown' AND coalesce(reason,'')='manualNotObserved'))",(host,scope),|r|r.get(0))
 }
 fn barrier(tx: &Transaction<'_>, a: &ledger::NewAction) -> rusqlite::Result<()> {
     ledger::ensure_lane(tx, a)?;
     ledger::checked(tx.execute("UPDATE agy_lanes SET waiting_device=?3,waiting_action=?4,revision=revision+1 WHERE host=?1 AND scope=?2 AND waiting_action IS NULL AND waiting_turn IS NULL",params![a.host,a.scope,a.device,a.action])?)
+}
+
+/// 按所有者释放直发动作在 lane 上设置的等待闸。只清除与本人、原动作匹配的行，
+/// 不清除新动作的等待。结算事务内调用（与 action 状态更新同事务）。
+pub(crate) fn release_waiting(
+    tx: &Connection,
+    device: &str,
+    host: &str,
+    action: &str,
+) -> rusqlite::Result<()> {
+    // 零命中表示该等待已被清理或不存在：幂等成功；真实存储错误仍原样返回。
+    tx.execute(
+        "UPDATE agy_lanes SET waiting_device=NULL, waiting_action=NULL, revision=revision+1
+         WHERE host=?1 AND waiting_device=?2 AND waiting_action=?3",
+        params![host, device, action],
+    )?;
+    Ok(())
 }
 fn local(
     tx: &Transaction<'_>,
@@ -595,6 +619,7 @@ fn authorize_resume(
           OR (?7 AND l.waiting_turn IS NOT NULL AND l.waiting_action IS NULL)))
         OR EXISTS(SELECT 1 FROM agy_actions a WHERE a.host=?1 AND a.scope=?2 AND a.kind='send'
             AND a.phase IN ('reserved','dispatching','accepted','unknown')
+            AND NOT (a.phase='unknown' AND coalesce(a.reason,'')='manualNotObserved')
             AND NOT EXISTS(SELECT 1 FROM agy_lanes l WHERE l.host=a.host AND l.scope=a.scope
               AND l.waiting_device=a.device AND l.waiting_action=a.action))",
         params![t.host,scope,t.device,live_view,sid,t.pairing as i64,owns_head.is_none()],|r|r.get(0))?;

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>只读正文核对</title>
+  </head>
+  <body>
+    <div id="root" style="height: 100dvh; display: flex; flex-direction: column"></div>
+    <script type="module">
+      import ReactDOM from "react-dom/client";
+      import i18n from "@/i18n";
+      import "@/mobile/mobile.css";
+      import { body, receipt, detail, readOnly } from "./agy-auto-read.tsx";
+      await i18n.changeLanguage("zh");
+      let observed = false;
+      const network = readOnly((kind) => {
+        if (kind === "receipt") {
+          if (network.calls.filter((c) => c.kind === "receipt").length === 1)
+            return receipt("checking");
+          return new Promise((resolve) => {
+            window.observe = () => {
+              observed = true;
+              resolve(receipt("observed"));
+            };
+          });
+        }
+        return body(observed ? 62 : 60);
+      });
+      window.network = network;
+      window.fetch = network.fetch;
+      window.open = () => {
+        network.blocked.push("open");
+        return null;
+      };
+      ReactDOM.createRoot(document.getElementById("root")).render(detail());
+    </script>
+  </body>
+</html>

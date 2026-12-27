@@ -1,19 +1,53 @@
 //! 原会话动作登记。事务内接口的错误必须上抛，调用者仅可在提交成功后派发。
+pub(crate) mod client;
 use rusqlite::{params, Connection, OptionalExtension, Result, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn send_in_flight(c: &Connection, host: &str, scope: &str) -> Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM agy_actions WHERE host=?1 AND scope=?2 AND kind='send'
-         AND phase IN ('reserved','dispatching','accepted','unknown'))",
+         AND phase IN ('reserved','dispatching','accepted','unknown')
+         AND NOT (phase='unknown' AND coalesce(reason,'')='manualNotObserved'))",
         params![host, scope],
         |r| r.get(0),
     )
 }
 
+/// 开发实测：仅保存本次动作正文的摘要（不保存正文），供后续只读回读核对。
+pub(crate) fn record_dev_body(c: &Connection, key: ActionKey<'_>, digest: &str) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO agy_dev_bodies(device,host,action,body_digest) VALUES(?1,?2,?3,?4)",
+        params![key.0, key.1, key.2, digest],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn init_control(c: &Connection) -> Result<()> {
     c.execute_batch(include_str!("actions.sql"))?;
+    client::init(c)?;
+    // 旧库的 agy_active_send 可能含 observed/unknown 谓词；按当前定义重建。
+    // unknown 的阻断由 send_in_flight 查询保证，不占唯一索引，避免 observed 超时降级时
+    // 与后续新动作的并发槽冲突。
+    c.execute_batch(
+        "DROP INDEX IF EXISTS agy_active_send;
+         CREATE UNIQUE INDEX agy_active_send ON agy_actions(host,scope) WHERE kind='send'
+           AND phase IN ('reserved','dispatching','accepted');",
+    )?;
     c.execute_batch(include_str!("antigravity_uploads.sql"))?;
+    // 在创建 R6 等待表之前识别 R5 旧布局。ALTER 单句幂等，后续登记显式写本代版本。
+    if c.table_exists(None, "agy_delivery_identity")?
+        && !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agy_delivery_identity') WHERE name='binding_version')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        c.execute_batch(if c.table_exists(None, "agy_send_holds")? {
+            "ALTER TABLE agy_delivery_identity ADD COLUMN binding_version INTEGER NOT NULL DEFAULT 6"
+        } else {
+            "ALTER TABLE agy_delivery_identity ADD COLUMN binding_version INTEGER NOT NULL DEFAULT 5"
+        })?;
+    }
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS agy_authorizations(
           device TEXT PRIMARY KEY, original INTEGER NOT NULL, grant_id INTEGER NOT NULL
@@ -25,17 +59,193 @@ pub(crate) fn init_control(c: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO agy_tool_epoch VALUES(1,0);
         CREATE TABLE IF NOT EXISTS agy_delivery_identity(
           device TEXT NOT NULL, host TEXT NOT NULL, action TEXT NOT NULL, physical TEXT NOT NULL, tool_epoch INTEGER NOT NULL,
+          binding_version INTEGER NOT NULL DEFAULT 6,
           PRIMARY KEY(device,host,action),
           FOREIGN KEY(device,host,action) REFERENCES agy_actions(device,host,action) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS agy_listener(
         slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT NOT NULL
+    ); CREATE TABLE IF NOT EXISTS agy_dev_bodies(
+        device TEXT NOT NULL, host TEXT NOT NULL, action TEXT NOT NULL,
+        body_digest TEXT NOT NULL,
+        PRIMARY KEY(device,host,action),
+        FOREIGN KEY(device,host,action) REFERENCES agy_actions(device,host,action) ON DELETE CASCADE
     ); CREATE TABLE IF NOT EXISTS agy_watermarks(
         device TEXT NOT NULL, host TEXT NOT NULL, action TEXT NOT NULL,
         identity TEXT NOT NULL, bytes INTEGER NOT NULL, prefix TEXT NOT NULL,
         PRIMARY KEY(device,host,action),
         FOREIGN KEY(device,host,action) REFERENCES agy_actions(device,host,action)
-    ); CREATE INDEX IF NOT EXISTS agy_native_lookup ON agy_actions(host,scope,native_ref);",
+    ); CREATE INDEX IF NOT EXISTS agy_native_lookup ON agy_actions(host,scope,native_ref);
+        CREATE TABLE IF NOT EXISTS agy_send_holds(
+          host TEXT NOT NULL, root_key TEXT NOT NULL, device TEXT NOT NULL,
+          action TEXT NOT NULL, scope TEXT NOT NULL, view TEXT NOT NULL,
+          created_ms INTEGER NOT NULL,
+          PRIMARY KEY(host, root_key),
+          UNIQUE(host, device, action),
+          FOREIGN KEY(device,host,action) REFERENCES agy_actions(device,host,action) ON DELETE CASCADE
+        );
+        CREATE TRIGGER IF NOT EXISTS agy_send_hold_release AFTER UPDATE OF phase, reason ON agy_actions
+        WHEN NEW.kind='send' AND (
+          NEW.phase IN ('notSent','applied','retracted','takenBack')
+          OR (NEW.phase='observed' AND NEW.reason='manualConfirm')
+          OR (NEW.phase='unknown' AND NEW.reason='manualNotObserved')
+        )
+        BEGIN
+          DELETE FROM agy_send_holds WHERE host=NEW.host AND device=NEW.device AND action=NEW.action;
+        END;",
     )
+}
+
+/// 稳定同根等待键：按 AC-09 仅含主机、可信数据根命名空间、CLI 形态与原会话根。
+/// 不含设备、窗口 PID/出生、程序/安装指纹、工作区、服务代或事件目录，跨这些变化仍然有效。
+pub(crate) fn send_hold_key(
+    host: &str,
+    config_dir: &std::path::Path,
+    cli_form: &str,
+    root: &str,
+) -> String {
+    digest(
+        "send-hold",
+        &[host, &config_dir.to_string_lossy(), cli_form, root],
+    )
+}
+
+fn legacy_root_pending(
+    c: &Connection,
+    host: &str,
+    root: &str,
+    exclude: Option<(&str, &str)>,
+) -> Result<bool> {
+    let mut stmt = c.prepare(
+        "SELECT device,action,session FROM agy_actions a WHERE host=?1 AND kind='send'
+         AND NOT EXISTS(SELECT 1 FROM agy_send_holds h
+           WHERE h.device=a.device AND h.host=a.host AND h.action=a.action)
+         AND (phase IN ('reserved','dispatching','accepted')
+              OR (phase IN ('unknown','observed')
+                  AND coalesce(reason,'') NOT IN ('manualNotObserved','manualConfirm')))",
+    )?;
+    let mut rows = stmt.query([host])?;
+    while let Some(row) = rows.next()? {
+        let device: String = row.get(0)?;
+        let action: String = row.get(1)?;
+        if exclude == Some((device.as_str(), action.as_str())) {
+            continue;
+        }
+        let session: String = row.get(2)?;
+        match crate::monitor::antigravity::parse_session_id(&session) {
+            Some((crate::session::ProcessForm::Cli, _, _, old_root)) if old_root == root => {
+                return Ok(true);
+            }
+            Some(_) => {}
+            None => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// 读取同根是否已有业务等待：优先独立等待表；旧库缺行时回查未决原动作，
+/// 无法归属根的旧记录保守视为占用。不把已明确 notSent 或人工核销当成等待。
+pub(crate) fn root_hold_active(
+    c: &Connection,
+    host: &str,
+    root_key: &str,
+    root: &str,
+) -> Result<bool> {
+    let held: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agy_send_holds WHERE host=?1 AND root_key=?2)",
+        (host, root_key),
+        |r| r.get(0),
+    )?;
+    if held {
+        return Ok(true);
+    }
+    legacy_root_pending(c, host, root, None)
+}
+
+/// 同根等待只能由原所有者、原动作、原绑定推进或释放。
+pub(crate) fn send_hold_owned(
+    c: &Connection,
+    host: &str,
+    root_key: &str,
+    device: &str,
+    action: &str,
+    scope: &str,
+    view: &str,
+) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agy_send_holds
+         WHERE host=?1 AND root_key=?2 AND device=?3 AND action=?4 AND scope=?5 AND view=?6)",
+        params![host, root_key, device, action, scope, view],
+        |r| r.get(0),
+    )
+}
+
+/// 只读判定本动作能否取得稳定同根等待（不写入）。用于直发登记在事务内先行拒绝，
+/// 避免为冲突动作补写可执行登记；acquire_send_hold_tx 在同事务内复核并插入。
+pub(crate) fn send_hold_allows_tx(
+    tx: &Transaction<'_>,
+    a: &NewAction,
+    root_key: &str,
+    root: &str,
+) -> Result<bool> {
+    if a.kind != "send" {
+        return Ok(true);
+    }
+    let existing: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT device,action,scope,view FROM agy_send_holds WHERE host=?1 AND root_key=?2",
+            (&a.host, root_key),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((device, action, scope, view)) = existing {
+        return Ok(device == a.device && action == a.action && scope == a.scope && view == a.view);
+    }
+    let other: Option<String> = tx
+        .query_row(
+            "SELECT root_key FROM agy_send_holds WHERE device=?1 AND host=?2 AND action=?3",
+            (&a.device, &a.host, &a.action),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if other.is_some() || legacy_root_pending(tx, &a.host, root, Some((&a.device, &a.action)))? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// 与原动作、HTTP 映射和审计同一事务写入。已有相符所有者幂等；其他所有者或
+/// 旧库同根未决存在时拒绝，返回 false 由调用者回滚事务并按受控拒绝处理。
+pub(crate) fn acquire_send_hold_tx(
+    tx: &Transaction<'_>,
+    a: &NewAction,
+    root_key: &str,
+    root: &str,
+) -> Result<bool> {
+    if !send_hold_allows_tx(tx, a, root_key, root)? {
+        return Ok(false);
+    }
+    // 已存在且相符（同一所有者/绑定）时无需重复插入；其余情况在上面的判定中已排除。
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agy_send_holds WHERE host=?1 AND root_key=?2)",
+        (&a.host, root_key),
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    tx.execute(
+        "INSERT INTO agy_send_holds(host,root_key,device,action,scope,view,created_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            a.host,
+            root_key,
+            a.device,
+            a.action,
+            a.scope,
+            a.view,
+            a.created_ms
+        ],
+    )?;
+    Ok(true)
 }
 
 /// 所有字段均由服务端按固定顺序提供。每个字段编码 UTF-8 字节数，保留空字段和列表顺序。
@@ -363,7 +573,7 @@ pub(crate) fn audit_phase(
     audit_with_reason(tx, key, phase, now_ms, None)
 }
 
-fn audit_with_reason(
+pub(crate) fn audit_with_reason(
     tx: &Transaction<'_>,
     key: (&str, &str, &str),
     phase: &str,
@@ -427,8 +637,27 @@ fn recover_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<usize> {
         })?;
         rows.collect::<Result<Vec<_>>>()?
     };
+    let resource = client::current(tx)?;
+    if let Some((lease, _, _, true)) = &resource {
+        lease.reconcile_declined_tx(tx)?;
+    }
     for (device, host, action, old) in &rows {
+        let owned = resource.as_ref().filter(|(lease, _, _, _)| {
+            &lease.device == device && &lease.host == host && &lease.action == action
+        });
+        // 旧投递路径/阶段不一致不证明未发；只有与原业务阶段匹配的预占才可作废。
+        let releasable=owned.filter(|(_,_,_,safe)|*safe).is_some() && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agy_client_lease WHERE
+            (phase='prepared' AND ?1='reserved') OR (phase IN ('launching','declined') AND ?1='dispatching'))",[old],|r|r.get::<_,bool>(0))?;
+        let unattempted = if let Some((lease, _, _, true)) = owned.filter(|_| releasable) {
+            checked(lease.complete(tx, "notCreated", None, None, false)? as usize)?;
+            true
+        } else {
+            false
+        };
         let (phase, reason) = match old.as_str() {
+            "reserved" if owned.is_some() && !unattempted => ("unknown", "restartDispatching"),
+            "dispatching" if unattempted => ("notSent", "restartReserved"),
             "reserved" => ("notSent", "restartReserved"),
             "dispatching" => ("unknown", "restartDispatching"),
             "accepted" => ("unknown", "restartAccepted"),
@@ -841,6 +1070,255 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn agy_r6_t11_hold_scope_release_and_legacy() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        schema::init(&c)?;
+        let key =
+            |dir: &str, root: &str| send_hold_key("host", std::path::Path::new(dir), "cli", root);
+        let base = key("/trusted", "root");
+        assert_ne!(
+            base,
+            send_hold_key("other", std::path::Path::new("/trusted"), "cli", "root")
+        );
+        assert_ne!(base, key("/other-dir", "root"));
+        assert_ne!(
+            base,
+            send_hold_key("host", std::path::Path::new("/trusted"), "app", "root")
+        );
+        assert_ne!(base, key("/trusted", "other-root"));
+
+        let insert = |device: &str,
+                      action: &str,
+                      session: &str,
+                      phase: &str,
+                      tag: &str|
+         -> Result<()> {
+            c.execute(
+                "INSERT INTO agy_actions(device,host,action,session,scope,kind,fingerprint,phase,created_ms,device_name,view)
+                 VALUES(?1,'host',?2,?3,?4,'send',?5,?6,1,'test',?7)",
+                params![
+                    device,
+                    action,
+                    session,
+                    digest("scope", &[tag]),
+                    digest("fp", &[tag]),
+                    phase,
+                    digest("view", &[tag]),
+                ],
+            )?;
+            Ok(())
+        };
+        let name = |device: &str, host: &str, action: &str| NewAction {
+            device: device_key(device),
+            device_name: "test".into(),
+            host: host.into(),
+            action: action.into(),
+            session: "agy:cli:100:17:root".into(),
+            scope: digest("scope", &[action]),
+            view: digest("view", &[action]),
+            kind: "send".into(),
+            fingerprint: digest("fp", &[action]),
+            phase: "reserved".into(),
+            created_ms: 1,
+        };
+        let try_acquire = |a: &NewAction, k: &str, root: &str| -> Result<bool> {
+            let tx = Transaction::new_unchecked(&c, TransactionBehavior::Immediate)?;
+            let ok = acquire_send_hold_tx(&tx, a, k, root)?;
+            if ok {
+                tx.commit()?;
+            }
+            Ok(ok)
+        };
+
+        let a = name("cookie-a", "host", "act-a");
+        insert(
+            &a.device,
+            &a.action,
+            "agy:cli:100:17:root",
+            "reserved",
+            "act-a",
+        )?;
+        assert!(try_acquire(&a, &base, "root")?);
+        assert!(root_hold_active(&c, "host", &base, "root")?);
+        assert!(send_hold_owned(
+            &c, "host", &base, &a.device, &a.action, &a.scope, &a.view
+        )?);
+        assert!(!send_hold_owned(
+            &c,
+            "host",
+            &base,
+            &device_key("cookie-b"),
+            &a.action,
+            &a.scope,
+            &a.view
+        )?);
+        assert!(!send_hold_owned(
+            &c,
+            "host",
+            &base,
+            &a.device,
+            &a.action,
+            &a.scope,
+            &digest("other-view", &[])
+        )?);
+        // 同所有者同根幂等；其他设备/动作同根登记被拒且不覆盖等待。
+        assert!(try_acquire(&a, &base, "root")?);
+        let b = name("cookie-b", "host", "act-b");
+        insert(
+            &b.device,
+            &b.action,
+            "agy:cli:100:17:root-2",
+            "reserved",
+            "act-b",
+        )?;
+        assert!(!try_acquire(&b, &base, "root")?);
+        assert_eq!(
+            c.query_row(
+                "SELECT device,action FROM agy_send_holds WHERE host='host' AND root_key=?1",
+                [&base],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?,
+            (a.device.clone(), a.action.clone())
+        );
+        // 另一根独立。
+        let other_root = key("/trusted", "root-2");
+        assert!(try_acquire(&b, &other_root, "root-2")?);
+        assert!(root_hold_active(&c, "host", &other_root, "root-2")?);
+
+        // 自动 observed 不清等待；人工确认才释放原动作等待。
+        c.execute(
+            "UPDATE agy_actions SET phase='observed' WHERE action='act-a'",
+            [],
+        )?;
+        assert!(root_hold_active(&c, "host", &base, "root")?);
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM agy_send_holds WHERE root_key=?1",
+                [&base],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        c.execute(
+            "UPDATE agy_actions SET reason='manualConfirm' WHERE action='act-a'",
+            [],
+        )?;
+        assert!(!root_hold_active(&c, "host", &base, "root")?);
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM agy_send_holds WHERE root_key=?1",
+                [&base],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+
+        // unknown + manualNotObserved 释放；plain unknown 保持。
+        c.execute(
+            "UPDATE agy_actions SET phase='unknown',reason=NULL WHERE action='act-b'",
+            [],
+        )?;
+        assert!(root_hold_active(&c, "host", &other_root, "root-2")?);
+        c.execute(
+            "UPDATE agy_actions SET reason='manualNotObserved' WHERE action='act-b'",
+            [],
+        )?;
+        assert!(!root_hold_active(&c, "host", &other_root, "root-2")?);
+        // 明确未发与其他法定终态释放。
+        for (tag, phase) in [
+            ("not-sent", "notSent"),
+            ("applied", "applied"),
+            ("retracted", "retracted"),
+            ("taken-back", "takenBack"),
+        ] {
+            let action = format!("act-{tag}");
+            let k = key("/trusted", tag);
+            let x = name("cookie-a", "host", &action);
+            insert(&x.device, &x.action, "agy:cli:100:17:root", "reserved", tag)?;
+            assert!(try_acquire(&x, &k, tag)?);
+            c.execute(
+                "UPDATE agy_actions SET phase=?1 WHERE action=?2",
+                params![phase, action],
+            )?;
+            assert!(!root_hold_active(&c, "host", &k, tag)?);
+        }
+
+        // 旧库缺行：同根未决旧动作保守占用；异根不误伤；损坏旧 SID 保守拒绝；
+        // 已明确 notSent/人工核销不占用。
+        let legacy = key("/trusted", "legacy");
+        insert(
+            &device_key("cookie-old"),
+            "old-observed",
+            "agy:cli:100:17:legacy",
+            "observed",
+            "old-observed",
+        )?;
+        assert!(root_hold_active(&c, "host", &legacy, "legacy")?);
+        assert!(!root_hold_active(
+            &c,
+            "host",
+            &key("/trusted", "other-root"),
+            "other-root"
+        )?);
+        let y = name("cookie-new", "host", "new-send");
+        insert(
+            &y.device,
+            &y.action,
+            "agy:cli:100:17:legacy",
+            "reserved",
+            "new-send",
+        )?;
+        assert!(!try_acquire(&y, &legacy, "legacy")?);
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM agy_send_holds WHERE root_key=?1",
+                [&legacy],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        c.execute(
+            "UPDATE agy_actions SET reason='manualConfirm' WHERE action='old-observed'",
+            [],
+        )?;
+        assert!(try_acquire(&y, &legacy, "legacy")?);
+        c.execute(
+            "UPDATE agy_actions SET phase='notSent' WHERE action='new-send'",
+            [],
+        )?;
+        assert!(!root_hold_active(&c, "host", &legacy, "legacy")?);
+
+        let broken_root = key("/trusted", "broken");
+        insert(
+            &device_key("cookie-old"),
+            "old-broken",
+            "not-a-session-id",
+            "reserved",
+            "old-broken",
+        )?;
+        assert!(root_hold_active(&c, "host", &broken_root, "broken")?);
+        c.execute(
+            "UPDATE agy_actions SET phase='notSent' WHERE action='old-broken'",
+            [],
+        )?;
+        assert!(!root_hold_active(&c, "host", &broken_root, "broken")?);
+        // 已有独立 hold 的现代动作即使旧会话根字符串相同，也不作为旧库缺行回查阻断另一键。
+        let modern = name("cookie-modern", "host", "modern");
+        insert(
+            &modern.device,
+            &modern.action,
+            "agy:cli:100:17:root",
+            "reserved",
+            "modern",
+        )?;
+        let modern_key = key("/modern-dir", "root");
+        assert!(try_acquire(&modern, &modern_key, "root")?);
+        assert!(!root_hold_active(&c, "host", &base, "root")?);
+        assert!(root_hold_active(&c, "host", &modern_key, "root")?);
+        Ok(())
+    }
 }
 
 pub(crate) type ActionKey<'a> = (&'a str, &'a str, &'a str);
@@ -877,12 +1355,14 @@ pub(crate) fn settle_tx(
     settle_with_reason(tx, key, from, to, native_ref, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReceiptReason {
     ReceiptTimeout,
     TargetInvalid,
     ReferenceConflict,
     RecordInvalid,
     Unconfirmed,
+    SpawnUncertain,
 }
 
 pub(crate) fn unknown_tx(
@@ -897,6 +1377,7 @@ pub(crate) fn unknown_tx(
         ReceiptReason::ReferenceConflict => "referenceConflict",
         ReceiptReason::RecordInvalid => "recordInvalid",
         ReceiptReason::Unconfirmed => "unconfirmed",
+        ReceiptReason::SpawnUncertain => "spawn_uncertain",
     };
     settle_with_reason(tx, key, from, "unknown", None, Some(code))
 }
@@ -914,10 +1395,11 @@ pub(crate) fn settle_with_reason(
         ("reserved", "dispatching" | "notSent")
             | (
                 "dispatching",
-                "notSent" | "accepted" | "unknown" | "applied"
+                "notSent" | "accepted" | "unknown" | "applied" | "observed"
             )
-            | ("accepted", "unknown" | "applied")
-            | ("unknown", "applied")
+            | ("accepted", "unknown" | "applied" | "observed")
+            | ("unknown", "applied" | "observed")
+            | ("observed", "applied" | "unknown")
     ) || (to == "applied" && native_ref.is_none())
         || native_ref
             .is_some_and(|r| !valid_hash(r) || !matches!(to, "accepted" | "unknown" | "applied"))
@@ -1201,8 +1683,20 @@ static GLOBAL_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub(crate) fn start_global(db: &std::sync::Mutex<Connection>) -> Result<bool> {
     use std::sync::atomic::Ordering;
     GLOBAL_READY.store(false, Ordering::Release);
+    #[cfg(any(target_os = "macos", windows))]
+    let _gate = crate::services::antigravity_control::transport::recovery_gate()?;
     let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
     let ready = primary_start(&conn)?;
+    #[cfg(any(target_os = "macos", windows))]
+    let pending = client::current(&conn)?;
+    drop(conn);
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        drop(_gate);
+        if let Some((lease, pid, born, false)) = pending {
+            crate::services::antigravity_control::transport::restore_observer(lease, pid, born);
+        }
+    }
     GLOBAL_READY.store(ready, Ordering::Release);
     Ok(ready)
 }
@@ -1234,6 +1728,9 @@ pub(crate) fn primary_start(c: &Connection) -> Result<bool> {
         barrier.commit()?;
         let recover = || -> Result<()> {
             let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+            if let Some((lease, _, _, true)) = client::current(&tx)? {
+                lease.reconcile_retired_tx(&tx)?;
+            }
             recover_tx(&tx, chrono::Utc::now().timestamp_millis())?;
             change_tool_epoch(&tx)?;
             checked(tx.execute(

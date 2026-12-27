@@ -53,6 +53,10 @@ fn main() {
         eprintln!("tuvis: native-queue reader is not compiled into this build");
         std::process::exit(11);
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(code) = multi_agents_manager_lib::dispatch_supervisor() {
+        std::process::exit(code)
+    }
     #[cfg(target_os = "macos")]
     if multi_agents_manager_lib::remote::api::antigravity_create::run_terminal_child() {
         return;

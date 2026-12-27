@@ -5,7 +5,17 @@ use ledger::RelayCandidate;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 pub(crate) fn sweep(st: &RemoteState, rt: &Runtime) {
-    let Some(endpoint) = provider(rt) else { return };
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    if !crate::r6_harness::flow::hold_sweep() {
+        return;
+    }
+    crate::services::antigravity_control::transport::resume_settle_queue();
+    // 生产提供者不承接原生队列接力（队列未取得准入），只做受控夹具下的接力扫描。
+    let Some(endpoint) =
+        provider(rt).filter(|p| p.queue_proven() || !p.requires_dev_authorization())
+    else {
+        return;
+    };
     let lanes=st.store.with(|c|->rusqlite::Result<Vec<(String,String)>>{
         let mut stmt=c.prepare("SELECT host,scope FROM agy_lanes l WHERE waiting_action IS NOT NULL OR EXISTS(SELECT 1 FROM agy_outbox o WHERE o.host=l.host AND o.scope=l.scope)")?;
         let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -401,6 +411,9 @@ fn advance(
             if view!=a.view{
                 ledger::checked(tx.execute("UPDATE agy_actions SET view=?1 WHERE host=?2 AND device=?3 AND action=?4 AND phase='queued' AND EXISTS(SELECT 1 FROM agy_reauthorized WHERE seq=?5 AND view=?1)",params![view,a.host,a.device,a.action,x.seq])?)?;
                 claimed.view=view.clone();
+            }
+            if !ledger::send_hold_allows_tx(&tx,&claimed,&transport::hold_key(&t),&t.peer.root)? {
+                return Ok(None);
             }
             tx.execute("DELETE FROM agy_continuation WHERE host=?1 AND scope=?2",key)?;
             tx.execute("DELETE FROM agy_relay WHERE host=?1 AND scope=?2",key)?;

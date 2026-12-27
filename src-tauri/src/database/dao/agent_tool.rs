@@ -142,6 +142,8 @@ pub fn enabled_tool_ids() -> Vec<String> {
 }
 
 pub fn set_tool_enabled(tool_id: &str, enabled: bool) {
+    let _gate = (tool_id == "antigravity" && !enabled)
+        .then(crate::services::antigravity_control::transport::lock_launch_gate);
     if tool_id == "antigravity" && !enabled {
         crate::remote::antigravity_control::runtime::invalidate(None);
     }

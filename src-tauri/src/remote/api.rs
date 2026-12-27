@@ -1897,6 +1897,8 @@ fn persist_and_cookie(
         )
         .ok();
     // ③ persist + 读回（同一存储临界区；票已先行）
+    // 与 AG 本代最终创建同序。只保护配对写入，不跨其他工具的 live 回调持门。
+    let launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
     let persisted = st
         .store
         .with(|c| -> Result<(String, Option<i64>), String> {
@@ -1917,6 +1919,7 @@ fn persist_and_cookie(
                 .map_err(|e| e.to_string())?;
             Ok((effective, revoked))
         });
+    drop(launch_gate);
     let (effective_id, revoked_read) = match persisted {
         Ok((id, Some(0))) => (id, Some(0)),
         _ => {
@@ -2257,6 +2260,7 @@ pub async fn channel_info(
 ///   且 trim 后非空，否则 400；参数完全未携带时既有行为不变。
 pub async fn guarded_session_files(
     State(st): State<Arc<RemoteState>>,
+    axum::Extension(policy_source): axum::Extension<super::server::CandidatePolicySource>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
@@ -2268,7 +2272,8 @@ pub async fn guarded_session_files(
         return Err(StatusCode::CONFLICT);
     }
     if antigravity::targeted(&params) {
-        return antigravity::page(st, headers, params, true).await;
+        let policy = policy_source();
+        return antigravity::page(st, headers, params, true, &policy).await;
     }
     session_files(State(st), headers, Query(params)).await
 }
@@ -2730,7 +2735,9 @@ pub async fn read_file(
         {
             return Err(StatusCode::CONFLICT);
         }
-        return antigravity::preview(st, headers, roots, sid, expected_host_id, path).await;
+        let policy = policy_source();
+        return antigravity::preview(st, headers, roots, sid, expected_host_id, path, &policy)
+            .await;
     }
     if let Some(raw_identity) = params.get("windowIdentity") {
         let identity = raw_identity.trim();
@@ -3208,6 +3215,7 @@ fn codex_app_form_for(st: &RemoteState, sid: &str) -> Option<bool> {
 ///   不堵 tokio worker。
 pub async fn guarded_session_messages(
     State(st): State<Arc<RemoteState>>,
+    axum::Extension(policy_source): axum::Extension<super::server::CandidatePolicySource>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
@@ -3224,7 +3232,8 @@ pub async fn guarded_session_messages(
         return Err(StatusCode::CONFLICT);
     }
     if antigravity::targeted(&params) {
-        return antigravity::page(st, headers, params, false).await;
+        let policy = policy_source();
+        return antigravity::page(st, headers, params, false, &policy).await;
     }
     session_messages(State(st), Query(params)).await
 }

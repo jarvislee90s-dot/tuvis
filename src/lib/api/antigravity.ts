@@ -110,10 +110,15 @@ export function listAntigravityInstances() {
 }
 
 export function changeAntigravityTarget(
-  { pid, generation }: AntigravityRemoteInstance,
+  { pid, generation }: Pick<AntigravityRemoteInstance, "pid" | "generation">,
   url: string | null
 ) {
   return invoke<void>("change_antigravity_target", { pid, generation, url });
+}
+
+/** 只打开后端已保存的官方入口；前端不提交地址。 */
+export function openAntigravityOfficial() {
+  return invoke<void>("open_antigravity_official");
 }
 
 export type SharedMode = "off" | "attach" | "auto-start";
@@ -155,6 +160,27 @@ const CLI_CONNECTION_DIAGNOSTIC_STATUSES = [
   "peer_busy",
   "peer_unverified",
   "worker_unavailable",
+  "shared_unset",
+  "statusline_missing",
+  "statusline_user_custom",
+  "listener_missing",
+  "listener_version_mismatch",
+  "frame_waiting",
+  "body_unreadable",
+  "send_channel_missing",
+  "contract_unknown",
+  "contract_incompatible",
+  "service_not_started",
+  "service_starting",
+  "service_changed",
+  "service_program_stale",
+  "service_untrusted",
+  "service_auth_timeout",
+  "service_auth_rejected",
+  "service_unreachable",
+  "window_not_connected",
+  "window_before_config",
+  "observer_no_record",
 ] as const;
 
 export type CliConnectionDiagnosticStatus = (typeof CLI_CONNECTION_DIAGNOSTIC_STATUSES)[number];
@@ -169,3 +195,115 @@ export async function diagnoseAgyCliConnection(
   // 只把枚举值交给界面，不能把 IPC 诊断错误原文或其它字段转成用户文案。
   return CLI_CONNECTION_DIAGNOSTIC_STATUSES.find((status) => status === payload.status);
 }
+
+interface AgyServiceImpact {
+  activeTurns?: number | null;
+  otherConnectedClients?: number | null;
+  pendingActions?: number | null;
+  officialHelpVerified?: boolean;
+}
+export interface AgyCliSetupStatus extends AgyServiceImpact {
+  shared: "unset" | "off" | "attach" | "auto-start" | string;
+  sharedEnabled: boolean;
+  statusline: "managed" | "missing" | "userCustom" | "invalidJson" | string;
+  listener: "present" | "missing" | "versionMismatch" | string;
+  window: "verified" | "unverified" | "unselected" | string;
+  peer: "connected" | "unconnected" | string;
+  body: "readable" | "summary" | string;
+  send: "dev_test" | "unavailable" | string;
+  sendReason?: string;
+  owned: boolean;
+  supported: boolean;
+  takeoverEnabled?: boolean;
+  sharedMode?: string;
+  configIntegrity?: string;
+  observerState?: string;
+  actionPending?: boolean;
+  diagStage?: string | null;
+  serviceState?: string;
+  recoveryPrompt?: string;
+  safeStopAvailable?: boolean;
+}
+
+export interface AgyCliSetupResult {
+  shared: string;
+  sharedOutcome: string;
+  sharedState: string;
+  hookState: string;
+  statuslineState: string;
+  hookOutcome: string;
+  statuslineOutcome: string;
+  hookError?: string | null;
+  statuslineError?: string | null;
+  statusline: string;
+  listener: string;
+  statuslineSnapshot?: string;
+}
+
+export interface AgyCliRestoreResult {
+  shared: string;
+  sharedOutcome: string;
+  hookState: string;
+  statuslineState: string;
+  hookRemoved: number;
+  statuslineRemoved: boolean;
+  statuslineOutcome?: string;
+}
+
+export const readAgyCliSetup = (sessionId?: string) =>
+  invoke<AgyCliSetupStatus>("read_antigravity_cli_setup", {
+    sessionId: sessionId ?? null,
+  });
+export interface AgyServiceRecoveryStatus extends AgyServiceImpact {
+  serviceState: string;
+  recoveryPrompt: string;
+  needsRecovery: boolean;
+  safeStopAvailable: boolean;
+  canResumeSend: boolean;
+  reopenWindow: boolean;
+}
+export const recheckAgyService = () =>
+  invoke<AgyServiceRecoveryStatus>("recheck_antigravity_service");
+export const configureAgyCli = () => invoke<AgyCliSetupResult>("configure_antigravity_cli");
+export const restoreAgyCliConfig = () =>
+  invoke<AgyCliRestoreResult>("restore_antigravity_cli_config");
+
+export interface AgyDevTestState {
+  buildAllowed: boolean;
+  enabled: boolean;
+  deviceKey?: string | null;
+  deviceId?: string | null;
+  deviceInvalid?: boolean;
+  hostId?: string | null;
+  sessionId?: string | null;
+  hostWide?: boolean;
+}
+
+export const readAgyDevTest = () => invoke<AgyDevTestState>("read_antigravity_dev_test");
+export const setAgyDevTest = (
+  enabled: boolean,
+  sessionId: string,
+  deviceId?: string | null,
+  allowHostWide = false
+) =>
+  invoke<AgyDevTestState>("set_antigravity_dev_test", {
+    enabled,
+    sessionId,
+    deviceId: deviceId ?? null,
+    allowHostWide,
+  });
+
+export interface AgyCliRepairResult {
+  cliOk: boolean;
+  shared: string;
+  sharedOutcome: string;
+  hookState: string;
+  statuslineState: string;
+  listener: string;
+  statuslineSnapshot: string;
+  configIntegrity: string;
+  repaired: boolean;
+  installedHelper?: string;
+}
+
+export const repairAgyCliConfig = () => invoke<AgyCliRepairResult>("repair_antigravity_cli_config");

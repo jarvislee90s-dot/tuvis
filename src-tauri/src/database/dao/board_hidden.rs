@@ -26,6 +26,15 @@ pub fn unhide_conn(conn: &Connection, session_id: &str) -> usize {
     .unwrap_or(0)
 }
 
+/// 控制路径使用当前连接查询一个目标，数据库错误必须保留，不能作未隐藏处理。
+pub(crate) fn is_hidden_conn(conn: &Connection, session_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_board_hidden WHERE session_id=?1)",
+        [session_id],
+        |row| row.get(0),
+    )
+}
+
 /// 当前隐藏集合（手机看板过滤源）
 pub fn hidden_ids_conn(conn: &Connection) -> Vec<String> {
     let mut stmt = match conn.prepare("SELECT session_id FROM session_board_hidden") {
@@ -39,11 +48,20 @@ pub fn hidden_ids_conn(conn: &Connection) -> Vec<String> {
 
 /// 全局 DB 包装（生产装配挂 RemoteState 缝；测试一律走 _conn 注入版）
 pub fn board_hidden_hide(session_id: &str) -> usize {
+    let _gate = session_id
+        .starts_with("agy:")
+        .then(crate::services::antigravity_control::transport::lock_launch_gate);
+    if _gate.is_some() {
+        crate::services::antigravity_control::transport::invalidate_pending(Some(session_id));
+    }
     let conn = DB.lock().unwrap();
     hide_conn(&conn, session_id)
 }
 
 pub fn board_hidden_unhide(session_id: &str) -> usize {
+    let _gate = session_id
+        .starts_with("agy:")
+        .then(crate::services::antigravity_control::transport::lock_launch_gate);
     let conn = DB.lock().unwrap();
     unhide_conn(&conn, session_id)
 }

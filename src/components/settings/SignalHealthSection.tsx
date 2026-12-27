@@ -28,22 +28,6 @@ type ToolSignalHealth = {
   statuslineState?: string | null;
 };
 
-type AntigravitySignalInstallReport = {
-  hookState: string;
-  statuslineState: string;
-  hookOutcome: string;
-  statuslineOutcome: string;
-  hookError?: string | null;
-  statuslineError?: string | null;
-};
-
-type AntigravitySignalUninstallReport = {
-  hookRemoved: number;
-  statuslineRemoved: boolean;
-  hookState: string;
-  statuslineState: string;
-};
-
 export function SignalHealthSection() {
   const { t } = useAppTranslation();
   const [items, setItems] = useState<ToolSignalHealth[]>([]);
@@ -88,87 +72,6 @@ export function SignalHealthSection() {
       toast.error(t("settings.signalHealth.copyFailed"));
     }
   };
-
-  const installAntigravity = async () => {
-    setLoading(true);
-    try {
-      const report = await invoke<AntigravitySignalInstallReport>(
-        "install_antigravity_signal_channels"
-      );
-      if (report?.hookOutcome === "failed" || report?.statuslineOutcome === "failed") {
-        const errors = [report.hookError, report.statuslineError].filter(Boolean).join(" / ");
-        toast.error(
-          t("settings.signalHealth.agyInstallFailed", {
-            error: errors || t("settings.signalHealth.agyInstallPartialFailed"),
-          })
-        );
-      } else if (report?.statuslineOutcome === "skippedUserCustom") {
-        toast.info(t("settings.signalHealth.agyInstallSkippedCustom"));
-      } else {
-        toast.success(t("settings.signalHealth.agyInstallDone"));
-      }
-      await refresh();
-    } catch (e) {
-      console.error("install_antigravity_signal_channels failed:", e);
-      toast.error(t("settings.signalHealth.agyInstallFailed", { error: String(e) }));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const uninstallAntigravity = async () => {
-    setLoading(true);
-    try {
-      await invoke<AntigravitySignalUninstallReport>("uninstall_antigravity_signal_channels");
-      toast.success(t("settings.signalHealth.agyUninstallDone"));
-      await refresh();
-    } catch (e) {
-      console.error("uninstall_antigravity_signal_channels failed:", e);
-      toast.error(t("settings.signalHealth.agyUninstallFailed", { error: String(e) }));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const agyStateLabel = (state?: string | null) => {
-    switch (state) {
-      case "managed":
-        return t("settings.signalHealth.agyStateManaged");
-      case "missing":
-        return t("settings.signalHealth.agyStateMissing");
-      case "unmanaged":
-        return t("settings.signalHealth.agyStateUnmanaged");
-      case "userCustom":
-        return t("settings.signalHealth.agyStateUserCustom");
-      case "invalidJson":
-        return t("settings.signalHealth.agyStateInvalidJson");
-      default:
-        return t("settings.signalHealth.statusUnregistered");
-    }
-  };
-
-  const agyStateClass = (state?: string | null) => {
-    switch (state) {
-      case "managed":
-        return "bg-emerald-500/10 text-emerald-500";
-      case "invalidJson":
-        return "bg-red-500/10 text-red-500";
-      case "userCustom":
-      case "unmanaged":
-        return "bg-amber-500/10 text-amber-500";
-      default:
-        return "bg-muted text-muted-foreground";
-    }
-  };
-
-  const canSafeInstallAgy = (h: ToolSignalHealth) => {
-    if (h.hookState === "invalidJson" || h.statuslineState === "invalidJson") return false;
-    if (h.hookState === "missing" || h.statuslineState === "missing") return true;
-    return h.hookState === "unmanaged" && h.statuslineState !== "userCustom";
-  };
-
-  const canUninstallAgy = (h: ToolSignalHealth) =>
-    h.hookState === "managed" || h.statuslineState === "managed";
 
   // 相对时间（lastEventAt 为 RFC3339 UTC；档位：秒/分/时/天）。
   // now 仅在 refresh 成功后置位，绿态行只在 items 非空（必经 refresh）时渲染，
@@ -216,45 +119,7 @@ export function SignalHealthSection() {
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <ToolIcon toolId={h.toolId} size={16} />
                   <span className={SETTINGS_FIELD}>{h.label}</span>
-                  {h.toolId === "antigravity" && (h.hookState || h.statuslineState) ? (
-                    <>
-                      <span
-                        data-testid="agy-hook-state"
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${agyStateClass(h.hookState)}`}
-                      >
-                        {t("settings.signalHealth.agyHookLabel")}: {agyStateLabel(h.hookState)}
-                      </span>
-                      <span
-                        data-testid="agy-statusline-state"
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${agyStateClass(h.statuslineState)}`}
-                      >
-                        {t("settings.signalHealth.agyStatuslineLabel")}:{" "}
-                        {agyStateLabel(h.statuslineState)}
-                      </span>
-                      {canSafeInstallAgy(h) && (
-                        <Button
-                          data-testid="agy-signal-install"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void installAntigravity()}
-                          disabled={loading}
-                        >
-                          {t("settings.signalHealth.agyInstall")}
-                        </Button>
-                      )}
-                      {canUninstallAgy(h) && (
-                        <Button
-                          data-testid="agy-signal-uninstall"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void uninstallAntigravity()}
-                          disabled={loading}
-                        >
-                          {t("settings.signalHealth.agyUninstall")}
-                        </Button>
-                      )}
-                    </>
-                  ) : !h.registered ? (
+                  {h.toolId === "antigravity" ? null : !h.registered ? (
                     // 灰：未注册。1A 细分：helperNotShipped = 本平台不随附 Hook 通道的
                     // 设计内状态（如 macOS 上的 kimi）→ 蓝 badge 解释性文案替代裸
                     // 「未注册」，用户无需任何处理；其余维持裸「未注册」待用户排查

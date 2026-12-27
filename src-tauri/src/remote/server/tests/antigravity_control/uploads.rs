@@ -1146,7 +1146,7 @@ async fn agy_p4_t29_listener_without_provider() {
     h.call(OUT, Some(&relay_edit(&page, "confirmed", "resume")), 200)
         .await;
     let listener = crate::remote::antigravity_control::runtime::Listener(Arc::new(Runtime::new()));
-    assert!(listener.start(h.state.clone()).is_none());
+    assert!(listener.start(h.state.clone()).is_some());
     let app = router_with_runtime(h.state.clone(), Arc::new(|| Ok(vec![])), listener.0.clone());
     // 无原生提供者且合成窗口在操作系统上不存在，不能凭测试 SID 获得资格。
     let mut a = send_from(&v);
@@ -1486,7 +1486,7 @@ async fn agy_p4_t29_r1_short_writer_at_start() {
         tokio::time::sleep(std::time::Duration::from_millis(55)).await;
         external.execute_batch("ROLLBACK").unwrap();
     });
-    assert!(result.unwrap().is_none());
+    assert!(result.unwrap().is_some());
     assert!(h.state.store.with(
         |c| crate::database::dao::antigravity_control::owns_listener(c, listener.0.epoch).unwrap()
     ));
@@ -1687,7 +1687,7 @@ async fn agy_p4_t29_r2_real_pair_faults() {
 async fn agy_p4_t29_r2_bound_twice() {
     let h = Harness::new();
     let l = crate::remote::antigravity_control::runtime::Listener(Arc::new(Runtime::new()));
-    assert!(l.start_bound(h.state.clone()).await.unwrap().is_none());
+    assert!(l.start_bound(h.state.clone()).await.unwrap().is_some());
     assert!(l.start_bound(h.state.clone()).await.unwrap().is_none());
 }
 

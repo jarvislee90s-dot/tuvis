@@ -3,20 +3,49 @@
 //! 前端只提交发现/仓库 ID、作用域与修订号；目标路径由后端按 home 与已登记对象解析，
 //! 不接受任意路径。通用补链/清理/打开目录等旧 IPC 已在该工具族上拒绝。
 
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) mod approval;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::services::mcp::antigravity as ag_mcp;
 use crate::services::resource::antigravity::{self as ag, actions::Action};
 
+// 设置分区各自限流。共享服务手动复查与 CLI 汇总走相同的外部探测，不能互相叠加。
+static SETUP_PROBE: Semaphore = Semaphore::const_new(1);
+static APP_LINK_PROBE: Semaphore = Semaphore::const_new(1);
+static GRANT_PROBE: Semaphore = Semaphore::const_new(1);
+
+async fn run_read_probe<T: Send + 'static>(
+    slot: &'static Semaphore,
+    work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    // 先取许可再建任务。IPC 超时或调用者放弃等待都不代表底层阻塞工作已结束。
+    // 独立任务持有许可直至真实探测返回，期间同分区请求立即告知忙碌，不积累等待者。
+    let permit = slot.try_acquire().map_err(|_| "probe_busy".to_owned())?;
+    let task = tauri::async_runtime::spawn(async move {
+        let _permit = permit;
+        work.await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .map_err(|_| "probe_timeout".to_owned())?
+        .map_err(|_| "unavailable".to_owned())?
+}
+
 #[tauri::command]
 pub async fn list_antigravity_instances(
 ) -> Result<Vec<crate::services::antigravity_remote::Instance>, String> {
-    tauri::async_runtime::spawn_blocking(crate::services::antigravity_remote::list)
-        .await
-        .map_err(|_| "unavailable".to_owned())?
-        .map_err(str::to_owned)
+    run_read_probe(&APP_LINK_PROBE, async {
+        tauri::async_runtime::spawn_blocking(crate::services::antigravity_remote::list)
+            .await
+            .map_err(|_| "unavailable".to_owned())?
+            .map_err(str::to_owned)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -31,6 +60,22 @@ pub async fn change_antigravity_target(
     .await
     .map_err(|_| "unavailable".to_owned())?
     .map_err(str::to_owned)
+}
+
+/// 仅打开数据库里已保存的官方入口，不接受前端传入 URL，也不记录 URL 正文。
+#[tauri::command]
+pub async fn open_antigravity_official() -> Result<(), String> {
+    let url = {
+        let conn = crate::database::connection::DB
+            .lock()
+            .map_err(|_| "storage".to_owned())?;
+        crate::services::antigravity_remote::saved_official_url(&conn).ok_or("missing")?
+    };
+    #[cfg(any(target_os = "macos", windows))]
+    let opened = crate::window::deep_link::open_url(&url);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let opened = tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string());
+    opened.map_err(|_| "failed".to_owned())
 }
 
 #[tauri::command]
@@ -492,8 +537,108 @@ pub fn list_antigravity_preset_scopes(
 }
 
 #[cfg(test)]
+#[path = "antigravity/dev_grant_tests_r4_wp2.rs"]
+mod dev_grant_tests_r4_wp2;
+#[cfg(test)]
+#[path = "antigravity/tests_r4_wp2.rs"]
+mod tests_r4_wp2;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_r3_clear_dev_test_authorization_reports_storage_failure() {
+        // 编排内核：注入隔离读取/快照存储，owned:true 必须调用恢复回调并得到 restored；
+        // 清授权写失败（真实内存库触发器）必须返回 storage。
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let helper = home.join(".tuvis/bin/tuvis-hook-listener");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let ok = restore_antigravity_cli_config_core(
+            home,
+            &helper,
+            || {
+                Ok(crate::services::antigravity_control::config::SharedView {
+                    mode: "auto-start".into(),
+                    owned: true,
+                    revision: "rev-1".into(),
+                    supported: true,
+                })
+            },
+            |expected| {
+                seen.borrow_mut().push(expected.to_owned());
+                Ok(crate::services::antigravity_control::config::SharedView {
+                    mode: "unset".into(),
+                    owned: false,
+                    revision: "rev-2".into(),
+                    supported: true,
+                })
+            },
+            |_| Ok(None),
+            |_, _| {},
+            || Ok(()),
+            || Ok(()),
+            || {},
+        );
+        assert_eq!(ok.unwrap().shared_outcome, "restored");
+        assert_eq!(seen.borrow().as_slice(), ["rev-1"]);
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TRIGGER block_dev_clear BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+        let fail = restore_antigravity_cli_config_core(
+            home,
+            &helper,
+            || {
+                Ok(crate::services::antigravity_control::config::SharedView {
+                    mode: "unset".into(),
+                    owned: false,
+                    revision: String::new(),
+                    supported: true,
+                })
+            },
+            |_| Err("notOwned"),
+            |_| Ok(None),
+            |_, _| {},
+            || Ok(()),
+            || clear_dev_test_authorization_conn(&conn),
+            || {},
+        );
+        assert_eq!(fail.err(), Some("storage".to_owned()));
+        let ok_conn = rusqlite::Connection::open_in_memory().unwrap();
+        ok_conn
+            .execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        assert_eq!(clear_dev_test_authorization_conn(&ok_conn), Ok(()));
+    }
+
+    #[test]
+    fn agy_r3_dev_test_scope_requires_device_or_explicit_host_wide() {
+        // 默认不传设备且未显式主机范围：拒绝，避免静默开放所有已配对设备。
+        assert_eq!(
+            validate_dev_test_scope(true, "", None, false),
+            Err("device_required")
+        );
+        assert_eq!(
+            validate_dev_test_scope(true, "", Some("  "), false),
+            Err("device_required")
+        );
+        assert_eq!(
+            validate_dev_test_scope(true, "", Some("dev-1"), false),
+            Ok(())
+        );
+        assert_eq!(validate_dev_test_scope(true, "", None, true), Ok(()));
+        // 非 CLI 会话仍拒绝；App 会话不可授权。
+        assert_eq!(
+            validate_dev_test_scope(true, "agy:app:1:2:r", Some("dev-1"), false),
+            Err("invalid_session")
+        );
+        assert_eq!(
+            validate_dev_test_scope(true, "bad", Some("dev-1"), false),
+            Err("invalid_session")
+        );
+        // 撤销不受范围约束。
+        assert_eq!(validate_dev_test_scope(false, "", None, false), Ok(()));
+    }
 
     #[test]
     fn agy_project_args_reject_arbitrary_path() {
@@ -1159,4 +1304,719 @@ pub async fn diagnose_agy_cli_connection(
 #[tauri::command]
 pub async fn change_agy_cli_target(session_id: String, url: Option<String>) -> Result<(), String> {
     crate::services::antigravity_remote::change_cli(session_id, url).await
+}
+
+pub(crate) fn sid_window_stage(sid: &str) -> Option<String> {
+    let (form, generation, pid, root) = crate::monitor::antigravity::parse_session_id(sid)?;
+    if form != crate::session::ProcessForm::Cli {
+        return None;
+    }
+    let dir = crate::monitor::hook_listener::default_events_dir();
+    let p = crate::monitor::hook_listener::view::process(pid)?;
+    if crate::monitor::hook_listener::view::seconds(p.born) != generation {
+        return None;
+    }
+    crate::services::antigravity_cli_setup::observed_stage(&dir, pid, p.born, root)
+}
+
+#[derive(PartialEq, Eq)]
+struct SetupRead {
+    facts: crate::services::antigravity_cli_setup::SetupFacts,
+    intent: Result<Option<bool>, crate::services::antigravity_cli_setup::ReadError>,
+    grant: Option<crate::services::antigravity_cli_setup::DevTestGrant>,
+    device_valid: bool,
+}
+
+fn setup_read() -> Result<SetupRead, String> {
+    use crate::services::antigravity_control::trace::{Outcome, Trace};
+    let call = Trace::current().begin("S1.02");
+    let result = call.context().scope(setup_read_inner);
+    if result.is_ok() {
+        call.ok();
+    } else {
+        call.end(Outcome::Failed, "config_error");
+    }
+    result
+}
+
+#[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+pub(crate) fn install_epoch_for_test() -> Result<Option<u64>, String> {
+    setup_read().map(|s| s.facts.install_epoch)
+}
+
+fn setup_read_inner() -> Result<SetupRead, String> {
+    use crate::services::antigravity_cli_setup as setup;
+    let home = dirs::home_dir().ok_or_else(|| "unavailable".to_owned())?;
+    let facts = setup::collect_setup_facts(&home).map_err(str::to_owned)?;
+    let conn = crate::database::connection::DB
+        .lock()
+        .map_err(|_| "storage".to_owned())?;
+    if facts.control_epoch != shared::control_epoch() {
+        return Err("config_stale".to_owned());
+    }
+    let grant = setup::read_dev_grant(&conn);
+    let device_valid = match &grant {
+        Some(g) if !g.device_key.is_empty() => {
+            !resolve_dev_test_device(&conn, g, chrono::Utc::now().timestamp_millis())
+                .map_err(|_| "storage".to_owned())?
+                .1
+        }
+        Some(g) => g.host_wide,
+        None => false,
+    };
+    Ok(SetupRead {
+        facts,
+        intent: setup::read_intent(&conn),
+        grant,
+        device_valid,
+    })
+}
+
+#[tauri::command]
+pub async fn read_antigravity_cli_setup(
+    session_id: Option<String>,
+) -> Result<crate::services::antigravity_cli_setup::CliSetupStatus, String> {
+    use crate::services::antigravity_control::trace::{Outcome, Side, Trace};
+    let call = Trace::new(Side::Desktop).begin("S1.01");
+    let result = run_read_probe(&SETUP_PROBE, read_setup_traced(session_id, call.context())).await;
+    match &result {
+        Ok(_) => call.ok(),
+        Err(e) if e == "probe_busy" => call.end(Outcome::Blocked, "permit_busy"),
+        Err(e) if e == "probe_timeout" => call.end(Outcome::Unknown, "probe_timeout"),
+        Err(e) if e == "config_stale" => call.end(Outcome::Blocked, "late_result"),
+        Err(_) => call.end(Outcome::Failed, "config_error"),
+    }
+    result
+}
+
+async fn read_setup_traced(
+    session_id: Option<String>,
+    trace: crate::services::antigravity_control::trace::Trace,
+) -> Result<crate::services::antigravity_cli_setup::CliSetupStatus, String> {
+    #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+    crate::r6_harness::setup_enter();
+    // 设置页不要求用户输入会话 ID（Task 03/20）：未指定会话时自动选当前看板里
+    // 唯一的活动 Antigravity CLI 窗口做只读诊断；无窗口或多于一个窗口保持未选择。
+    let session_id = match session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid) => Some(sid),
+        None => {
+            let snapshot = tauri::async_runtime::spawn_blocking(|| {
+                #[cfg(all(feature = "agy-r6-harness", debug_assertions, target_os = "macos"))]
+                if let Some(snap) = crate::r6_harness::snapshot() {
+                    return snap.data;
+                }
+                crate::adapter::scan_bus::current_or_scan()
+            })
+            .await
+            .map_err(|_| "unavailable".to_owned())?;
+            let cli: Vec<String> = snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.agent_type == crate::session::AgentType::Antigravity
+                        && s.form == crate::session::ProcessForm::Cli
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            (cli.len() == 1).then(|| cli[0].clone())
+        }
+    };
+    let before = tauri::async_runtime::spawn_blocking(move || trace.scope(setup_read))
+        .await
+        .map_err(|_| "unavailable".to_owned())??;
+    let (diag, snapshot) = match session_id {
+        Some(ref sid) => {
+            let (diag, health) = trace
+                .request(crate::services::antigravity_remote::diagnose_with_health(
+                    sid.clone(),
+                ))
+                .await;
+            (Some(diag), health)
+        }
+        None => (None, None),
+    };
+    let (diag, diag_stage) = match (&session_id, diag) {
+        (Some(sid), Some(d)) => {
+            let st = d.status();
+            let stage = sid_window_stage(sid).or_else(|| {
+                crate::services::antigravity_remote::observer_stage_for_diag(st).map(str::to_owned)
+            });
+            (Some(st), stage)
+        }
+        (_, Some(d)) => {
+            let st = d.status();
+            (
+                Some(st),
+                crate::services::antigravity_remote::observer_stage_for_diag(st).map(str::to_owned),
+            )
+        }
+        (_, None) => (None, None),
+    };
+    // 外部诊断可能等待数秒。慢检查前后的文件修订、安装代际、意愿和授权均须一致。
+    use crate::services::antigravity_remote::CliDiagnosticStatus as D;
+    // 失败状态同样复用原探测，避免在十秒 IPC 截止以前重复启动同一命令。
+    let health = match snapshot {
+        Some(health) => health,
+        None => {
+            trace
+                .request(crate::services::antigravity_control::peer::check_service_health())
+                .await
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::services::antigravity_cli_setup as setup;
+        let action_pending = session_id.as_deref().is_some_and(|sid| {
+            crate::database::connection::DB.lock().ok().is_some_and(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agy_actions WHERE session=?1 AND kind='send' AND (phase IN ('reserved','dispatching','accepted') OR (phase IN ('unknown','observed') AND coalesce(reason,'') NOT IN ('manualNotObserved','manualConfirm'))))",
+                    [sid],
+                    |r| r.get::<_, bool>(0),
+                ).unwrap_or(false)
+            })
+        });
+        let after = trace.scope(setup_read)?;
+        if before != after {
+            return Err("config_stale".to_owned());
+        }
+        let facts = after.facts;
+        let enabled = setup::resolve_intent(after.intent, &facts) == setup::Intent::Enabled;
+        let grant_ok = enabled && after.device_valid && after.grant.is_some_and(|g| g.enabled);
+        let mut s = setup::project_status(
+            facts.shared, facts.statusline.into(), facts.listener.into(), diag, diag_stage.as_deref(),
+            facts.owned, Some(enabled), action_pending,
+        );
+        if !grant_ok {
+            s.send = "unavailable".into();
+            if s.send_reason.is_none() {
+                s.send_reason = Some("dev_test_required".into());
+            }
+        }
+        {
+            let (ctx, impact) = service_recovery_context(&health);
+            s.impact = impact;
+            let plan = crate::services::antigravity_remote::service_health::plan_recovery(
+                &health.observation,
+                &health.diagnosis,
+                &ctx,
+            );
+            s.service_state = Some(
+                crate::services::antigravity_remote::service_health::service_state_code(
+                    health.diagnosis.service,
+                )
+                .to_string(),
+            );
+            s.recovery_prompt = if plan.prompt != "none" {
+                Some(plan.prompt.to_owned())
+            } else if matches!(diag, Some(D::ContractUnknown | D::ContractIncompatible)) {
+                s.send_reason.clone()
+            } else {
+                None
+            };
+            s.safe_stop_available = plan.safe_stop_available;
+        }
+        Ok(s)
+    }).await.map_err(|_| "unavailable".to_owned())?
+}
+
+fn service_recovery_context(
+    health: &crate::services::antigravity_control::peer::ServiceHealth,
+) -> (
+    crate::services::antigravity_remote::service_health::RecoveryContext,
+    crate::services::antigravity_remote::service_health::ServiceImpact,
+) {
+    let pending = crate::database::connection::DB.try_lock().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM agy_actions WHERE kind='send' AND (phase IN ('reserved','dispatching','accepted') OR (phase IN ('unknown','observed') AND coalesce(reason,'') NOT IN ('manualNotObserved','manualConfirm')))",
+            [],
+            |r| r.get::<_, u32>(0),
+        ).ok()
+    });
+    let mut ctx = health.recovery.clone();
+    if let Some(count) = pending {
+        ctx.pending_or_unknown_actions = count;
+    } else {
+        ctx.pending_unknown = true;
+    }
+    let impact = crate::services::antigravity_remote::service_health::ServiceImpact {
+        active_turns: ctx.active_turns,
+        other_connected_clients: ctx.other_connected_clients,
+        pending_actions: pending,
+        official_help_verified: health.official_help_verified,
+    };
+    (ctx, impact)
+}
+
+/// R5 Task 03：共享服务「重新检查」（只读），返回换代恢复提示与可用性。
+#[tauri::command]
+pub async fn recheck_antigravity_service(
+) -> Result<crate::services::antigravity_remote::service_health::ServiceRecoveryStatus, String> {
+    run_read_probe(&SETUP_PROBE, recheck_service()).await
+}
+
+async fn recheck_service(
+) -> Result<crate::services::antigravity_remote::service_health::ServiceRecoveryStatus, String> {
+    use crate::services::antigravity_remote::service_health::{
+        plan_recovery, service_state_code, ServiceRecoveryStatus,
+    };
+    let health = crate::services::antigravity_control::peer::check_service_health().await;
+    let (ctx, impact) = service_recovery_context(&health);
+    let plan = plan_recovery(&health.observation, &health.diagnosis, &ctx);
+    Ok(ServiceRecoveryStatus {
+        impact,
+        service_state: service_state_code(health.diagnosis.service),
+        recovery_prompt: plan.prompt,
+        needs_recovery: plan.needs_recovery,
+        safe_stop_available: plan.safe_stop_available,
+        can_resume_send: plan.can_resume_send,
+        reopen_window: plan.reopen_window,
+    })
+}
+
+#[tauri::command]
+pub async fn configure_antigravity_cli(
+) -> Result<crate::services::antigravity_cli_setup::CliSetupResult, String> {
+    let cli = crate::services::antigravity_quota::trusted_shared_program()
+        .await
+        .ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = dirs::home_dir().ok_or_else(|| "unavailable".to_owned())?;
+        // 监听器路径解析/安装、状态行写入与快照记录在同一 SETUP_OP_LOCK 同步范围内。
+        let _serial = crate::services::antigravity_cli_setup::lock_setup_op();
+        let helper = crate::monitor::hooks::install_hook_listener_helper()
+            .unwrap_or_else(|| crate::monitor::hooks::antigravity_hook_listener_path(&home));
+        crate::services::antigravity_cli_setup::configure_in_with_intent(
+            &home,
+            &helper,
+            cfg!(windows),
+            |expected, mode| shared::access(Some((expected, mode, cli.as_ref()))),
+            |enabled| {
+                crate::database::connection::DB
+                    .lock()
+                    .map_err(|_| "storage".to_owned())
+                    .and_then(|conn| {
+                        crate::services::antigravity_cli_setup::write_takeover_enabled(
+                            &conn, enabled,
+                        )
+                        .map_err(|_| "storage".to_owned())
+                    })
+            },
+        )
+    })
+    .await
+    .map_err(|_| "unavailable".to_owned())?
+}
+
+/// 独立「修复配置」命令（Task 03）：不要求先关闭接管，补齐信号通道与托管状态行、保存恢复依据、
+/// 写入接管意愿开启。用户已有的 attach / auto-start 保留，自定义状态行不覆盖。
+pub(crate) fn repair_antigravity_cli_config_core(
+    home: &std::path::Path,
+    default_helper: &std::path::Path,
+    cli_ok: bool,
+    apply_shared: impl FnOnce(
+        &str,
+        &str,
+    ) -> Result<
+        crate::services::antigravity_control::config::SharedView,
+        &'static str,
+    >,
+    install_helper: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+    write_sl: impl FnOnce(&std::path::Path, &serde_json::Value, &serde_json::Value) -> Result<(), String>
+        + Copy,
+    save_snapshot: impl FnOnce(&std::path::Path, Option<serde_json::Value>, serde_json::Value) -> bool,
+    save_takeup: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<crate::services::antigravity_cli_setup::CliRepairResult, String> {
+    let (res, intent_err) = crate::services::antigravity_cli_setup::repair_in_with_commit(
+        home,
+        default_helper,
+        cfg!(windows),
+        move || cli_ok,
+        true,
+        apply_shared,
+        install_helper,
+        write_sl,
+        save_snapshot,
+        save_takeup,
+    );
+    if let Some(e) = intent_err {
+        return Err(e);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn repair_antigravity_cli_config(
+) -> Result<crate::services::antigravity_cli_setup::CliRepairResult, String> {
+    let cli = crate::services::antigravity_quota::trusted_shared_program()
+        .await
+        .ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = dirs::home_dir().ok_or_else(|| "unavailable".to_owned())?;
+        let default_helper = crate::monitor::hooks::antigravity_hook_listener_path(&home);
+        // 现有快照补记、受信身份复核和意愿提交均由修复内核持同一把设置锁完成。
+        repair_antigravity_cli_config_core(
+            &home,
+            &default_helper,
+            cli.as_ref().is_some_and(|c| c.still_current()),
+            |expected, mode| shared::access(Some((expected, mode, cli.as_ref()))),
+            |_| {
+                crate::monitor::hooks::install_hook_listener_helper()
+                    .unwrap_or_else(|| default_helper.clone())
+            },
+            crate::services::antigravity_control::config::write_statusline,
+            crate::services::antigravity_cli_setup::record_statusline_snapshot,
+            |enabled| {
+                crate::database::connection::DB
+                    .lock()
+                    .map_err(|_| "storage".to_owned())
+                    .and_then(|conn| {
+                        crate::services::antigravity_cli_setup::write_takeover_enabled(
+                            &conn, enabled,
+                        )
+                        .map_err(|_| "storage".to_owned())
+                    })
+            },
+        )
+    })
+    .await
+    .map_err(|_| "unavailable".to_owned())?
+}
+
+#[tauri::command]
+pub async fn restore_antigravity_cli_config(
+) -> Result<crate::services::antigravity_cli_setup::CliRestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(restore_antigravity_cli_config_inner)
+        .await
+        .map_err(|_| "unavailable".to_owned())?
+}
+
+/// 命令内核（与测试共用）：恢复配置后撤销开发实测授权，清授权失败明确返回 storage。
+pub(crate) fn restore_antigravity_cli_config_inner(
+) -> Result<crate::services::antigravity_cli_setup::CliRestoreResult, String> {
+    let home = dirs::home_dir().ok_or_else(|| "unavailable".to_owned())?;
+    // 路径解析、快照核对与恢复写入都必须在同一同步范围内完成，避免与安装/修复交错。
+    let _serial = crate::services::antigravity_cli_setup::lock_setup_op();
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    let approval = crate::services::antigravity_control::approval_setup::before_restore(&home)
+        .map_err(str::to_owned)?;
+    // 优先读取最近保存快照中的实际 helper 路径（与安装时使用的路径一致），再回退候选解析。
+    let recorded_helper: Option<String> =
+        crate::database::connection::DB
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                crate::services::antigravity_cli_setup::recorded_helper_from_snapshots(&conn)
+            });
+    let helper = crate::monitor::hooks::antigravity_hook_listener_path_for(
+        &home,
+        recorded_helper.as_deref(),
+    );
+    let read_snapshot = |key: &str| -> Result<Option<String>, &'static str> {
+        let conn = crate::database::connection::DB
+            .lock()
+            .map_err(|_| "storage")?;
+        crate::database::dao::settings::try_get_setting_conn(&conn, key).map_err(|_| "storage")
+    };
+    restore_antigravity_cli_config_core(
+        &home,
+        &helper,
+        || crate::services::antigravity_control::config::access(None),
+        |expected| shared::access(Some((expected, "restore", None))),
+        read_snapshot,
+        |key, raw| {
+            if let Ok(conn) = crate::database::connection::DB.lock() {
+                let _ = conn.execute("DELETE FROM settings WHERE key=?1 AND value=?2", (key, raw));
+            }
+        },
+        || {
+            #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+            if let Some(approval) = &approval {
+                approval.cleanup_hook_file().map_err(str::to_owned)?;
+            }
+            Ok(())
+        },
+        || {
+            let gate = crate::services::antigravity_control::transport::lock_launch_gate();
+            crate::services::antigravity_control::transport::invalidate_pending(None);
+            {
+                let conn = crate::database::connection::DB
+                    .lock()
+                    .map_err(|_| "storage".to_owned())?;
+                crate::services::antigravity_cli_setup::disable_takeover_and_revoke_grant_tx(&conn)
+                    .map_err(|_| "storage".to_owned())?;
+            }
+            drop(gate);
+            Ok(())
+        },
+        || crate::remote::antigravity_control::runtime::invalidate(None),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_antigravity_cli_config_core(
+    home: &std::path::Path,
+    helper: &std::path::Path,
+    read_shared: impl FnOnce() -> Result<
+        crate::services::antigravity_control::config::SharedView,
+        &'static str,
+    >,
+    restore_shared: impl FnOnce(
+        &str,
+    ) -> Result<
+        crate::services::antigravity_control::config::SharedView,
+        &'static str,
+    >,
+    read_snapshot: impl Fn(&str) -> Result<Option<String>, &'static str>,
+    delete_snapshot: impl Fn(&str, &str),
+    after_preflight: impl FnOnce() -> Result<(), String>,
+    clear_dev: impl FnOnce() -> Result<(), String>,
+    invalidate: impl FnOnce(),
+) -> Result<crate::services::antigravity_cli_setup::CliRestoreResult, String> {
+    // 在 SETUP_OP_LOCK 内完成「文件恢复 + 意愿关闭提交 + 清票」，锁序恒为 SETUP_OP -> LAUNCH_GATE -> DB。
+    let result = crate::services::antigravity_cli_setup::restore_in_with_full(
+        home,
+        helper,
+        read_shared,
+        restore_shared,
+        read_snapshot,
+        delete_snapshot,
+        after_preflight,
+        clear_dev,
+    )?;
+    invalidate();
+    Ok(result)
+}
+
+/// 开发实测授权状态（仅桌面可读写；不通过 HTTP 暴露）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyDevTestState {
+    pub build_allowed: bool,
+    pub enabled: bool,
+    pub device_key: Option<String>,
+    pub device_id: Option<String>,
+    pub device_invalid: bool,
+    pub host_id: Option<String>,
+    pub session_id: Option<String>,
+    pub host_wide: bool,
+}
+
+/// 按 `device_key` 在花名册中找回 `remote_devices.id` 并核验有效性（只读，不写库）。
+pub(crate) fn resolve_dev_test_device(
+    conn: &rusqlite::Connection,
+    grant: &crate::services::antigravity_cli_setup::DevTestGrant,
+    now_ms: i64,
+) -> rusqlite::Result<(Option<String>, bool)> {
+    if grant.device_key.is_empty() {
+        return Ok((None, false));
+    }
+    let mut stmt = conn.prepare("SELECT id FROM remote_devices")?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let matched = ids
+        .into_iter()
+        .find(|id| crate::database::dao::antigravity_control::device_key(id) == grant.device_key);
+    match matched {
+        None => Ok((None, true)),
+        Some(id) => {
+            let valid = crate::remote::pairing::device_valid_checked(conn, &id, now_ms)?;
+            Ok((Some(id), !valid))
+        }
+    }
+}
+
+/// 桌面读取开发实测授权：恢复原 `deviceId`、失效设备返回 `enabled:false, deviceInvalid:true`；
+/// 读命令绝不写库（保留库内原 grant 供用户显式处理），DB 错误返回 Err 不冒充吊销。
+pub(crate) fn dev_test_state_for_conn(
+    conn: &rusqlite::Connection,
+    build_allowed: bool,
+    now_ms: i64,
+) -> Result<AgyDevTestState, String> {
+    let grant = crate::database::dao::settings::try_get_setting_conn(
+        conn,
+        crate::services::antigravity_cli_setup::DEV_TEST_KEY,
+    )
+    .map_err(|_| "storage".to_owned())?
+    .and_then(|raw| {
+        serde_json::from_str::<crate::services::antigravity_cli_setup::DevTestGrant>(&raw).ok()
+    });
+    let Some(grant) = grant else {
+        return Ok(AgyDevTestState {
+            build_allowed,
+            enabled: false,
+            device_key: None,
+            device_id: None,
+            device_invalid: false,
+            host_id: None,
+            session_id: None,
+            host_wide: false,
+        });
+    };
+    let (device_id, device_invalid) =
+        resolve_dev_test_device(conn, &grant, now_ms).map_err(|_| "storage".to_owned())?;
+    let enabled = grant.enabled && !device_invalid;
+    Ok(AgyDevTestState {
+        build_allowed,
+        enabled,
+        device_key: if grant.device_key.is_empty() {
+            None
+        } else {
+            Some(grant.device_key)
+        },
+        device_id,
+        device_invalid,
+        host_id: Some(grant.host_id),
+        session_id: Some(grant.session_id),
+        host_wide: enabled && grant.host_wide,
+    })
+}
+
+#[tauri::command]
+pub async fn read_antigravity_dev_test() -> Result<AgyDevTestState, String> {
+    run_read_probe(&GRANT_PROBE, async {
+        tauri::async_runtime::spawn_blocking(|| {
+            let build_allowed = crate::services::antigravity_cli_setup::dev_test_build_allowed();
+            let conn = crate::database::connection::DB
+                .lock()
+                .map_err(|_| "storage".to_owned())?;
+            dev_test_state_for_conn(&conn, build_allowed, chrono::Utc::now().timestamp_millis())
+        })
+        .await
+        .map_err(|_| "unavailable".to_owned())?
+    })
+    .await
+}
+
+/// 启用/撤销开发实测授权：仅当前 debug 构建可用，只作用于选定设备、主机与原 CLI 会话。
+/// 关闭接管时撤销开发实测授权（命令与测试共用；失败返回 storage）。
+pub(crate) fn clear_dev_test_authorization() -> Result<(), String> {
+    let launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
+    crate::services::antigravity_control::transport::invalidate_pending(None);
+    let cleared = crate::database::connection::DB
+        .lock()
+        .map_err(|_| "storage".to_owned())
+        .and_then(|conn| clear_dev_test_authorization_conn(&conn));
+    drop(launch_gate);
+    cleared
+}
+
+pub(crate) fn clear_dev_test_authorization_conn(conn: &rusqlite::Connection) -> Result<(), String> {
+    crate::services::antigravity_cli_setup::clear_dev_grant(conn).map_err(|_| "storage".to_owned())
+}
+
+/// 当前主机身份（命令与测试共用；空表示尚未确认主机）。
+pub(crate) fn current_host_id() -> Result<String, String> {
+    let payload = crate::remote::host_info();
+    let id = crate::remote::api::host_id_from_payload(&payload);
+    let host_id = id.as_str().unwrap_or_default().to_owned();
+    if host_id.is_empty() {
+        return Err("host_unverified".into());
+    }
+    Ok(host_id)
+}
+
+/// 开发实测授权范围校验（命令与测试共用）：默认必须指定设备，仅显式 allow_host_wide 才允许空设备。
+pub(crate) fn validate_dev_test_scope(
+    enabled: bool,
+    session_id: &str,
+    device_id: Option<&str>,
+    allow_host_wide: bool,
+) -> Result<(), &'static str> {
+    if enabled && !session_id.trim().is_empty() {
+        let (form, _, _, _) =
+            crate::monitor::antigravity::parse_session_id(session_id).ok_or("invalid_session")?;
+        if form != crate::session::ProcessForm::Cli {
+            return Err("invalid_session");
+        }
+    }
+    if enabled && device_id.unwrap_or("").trim().is_empty() && !allow_host_wide {
+        return Err("device_required");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_antigravity_dev_test(
+    enabled: bool,
+    session_id: String,
+    device_id: Option<String>,
+    allow_host_wide: Option<bool>,
+) -> Result<AgyDevTestState, String> {
+    if !crate::services::antigravity_cli_setup::dev_test_build_allowed() {
+        return Err("dev_build_required".into());
+    }
+    // 开发实测默认按已配对设备限定（可再按 CLI 会话精确限定）；只有用户显式确认
+    // 才允许主机范围（所有已配对设备），不得静默向所有既有设备和日常会话开放。
+    let device_opt = device_id.clone();
+    validate_dev_test_scope(
+        enabled,
+        &session_id,
+        device_opt.as_deref(),
+        allow_host_wide.unwrap_or(false),
+    )
+    .map_err(str::to_owned)?;
+    let host_id = current_host_id()?;
+    let device = device_id.unwrap_or_default();
+    let host_wide = allow_host_wide.unwrap_or(false);
+    let device_key = if device.trim().is_empty() {
+        String::new()
+    } else {
+        crate::database::dao::antigravity_control::device_key(&device)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        // 统一锁序：启动门在外、DB 在内。发送路径持启动门做复核时才读 DB，
+        // 若此处先锁 DB 再等启动门会与发送互锁；启用替换旧授权同样需与启动串行。
+        let launch_gate = crate::services::antigravity_control::transport::lock_launch_gate();
+        let grant = {
+            let conn = crate::database::connection::DB
+                .lock()
+                .map_err(|_| "unavailable".to_owned())?;
+            if enabled && !device.trim().is_empty() {
+                // 指定设备时核验其仍有效（已配对且未吊销）。
+                let valid = crate::remote::pairing::device_valid_checked(
+                    &conn,
+                    &device,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .map_err(|_| "storage".to_owned())?;
+                if !valid {
+                    return Err("device_unverified".into());
+                }
+            }
+            let grant = crate::services::antigravity_cli_setup::DevTestGrant {
+                device_key,
+                host_id,
+                session_id: if enabled {
+                    session_id.trim().to_owned()
+                } else {
+                    String::new()
+                },
+                enabled,
+                updated_ms: chrono::Utc::now().timestamp_millis(),
+                host_wide: enabled && host_wide,
+            };
+            crate::services::antigravity_cli_setup::write_dev_grant(&conn, &grant)
+                .map_err(|_| "storage".to_owned())?;
+            crate::remote::antigravity_control::runtime::advance_dev_grant();
+            grant
+        };
+        drop(launch_gate);
+        Ok(AgyDevTestState {
+            build_allowed: true,
+            enabled: grant.enabled,
+            device_key: Some(grant.device_key),
+            device_id: if device.is_empty() {
+                None
+            } else {
+                Some(device)
+            },
+            device_invalid: false,
+            host_id: Some(grant.host_id),
+            session_id: Some(grant.session_id),
+            host_wide: grant.host_wide,
+        })
+    })
+    .await
+    .map_err(|_| "unavailable".to_owned())?
 }

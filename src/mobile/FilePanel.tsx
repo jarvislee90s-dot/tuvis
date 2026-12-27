@@ -154,6 +154,12 @@ interface FilePanelProps {
   onLocate?: (entry: FilePanelEntry) => void;
   /** 字号档位（2026-09-16 用户裁决）：作用于列表内容区（筛选条不受影响） */
   fontScale?: number;
+  /** 归档等只读列表：隐藏不可用的预览与档位操作，仅展示已返回条目。 */
+  readOnly?: boolean;
+  /** 面板状态（Task 19）：区分未取得读取资格 / 加载 / 失败 / 范围无文件 / 筛选无匹配 / 有更早记录。 */
+  status?: "ready" | "loading" | "error" | "unreadable";
+  /** 读取资格/失败的具体原因（仅展示可理解文案，不展示内部身份）。 */
+  statusMessage?: string;
 }
 
 export default function FilePanel({
@@ -167,6 +173,9 @@ export default function FilePanel({
   onOpenFile,
   onLocate,
   fontScale = 1,
+  readOnly = false,
+  status = "ready",
+  statusMessage,
 }: FilePanelProps) {
   const [kind, setKind] = useState<FileKindFilter>("all");
   // 来源筛选（M5 B3）：默认全部来源；undefined origin 的旧载荷条目只在「全部」可见
@@ -258,25 +267,29 @@ export default function FilePanel({
         data-testid="file-filter-bar"
         className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--cb)] px-3 py-2 text-xs"
       >
-        <label className="flex items-center gap-1 text-[var(--mut)]">
-          <span data-testid="file-scope-hint" title={i18n.t("mobile.file.scopeHint")}>
-            {i18n.t("mobile.file.scopeLabel")}
-          </span>
-          <select
-            data-testid="file-scope-select"
-            aria-label={i18n.t("mobile.file.scopeAria")}
-            value={String(scope)}
-            onChange={(e) => onScopeChange(Number(e.target.value))}
-            className={FILTER_SELECT_CLS}
-          >
-            {FILE_SCOPES.map((s) => (
-              <option key={s} value={String(s)}>
-                {s}
-              </option>
-            ))}
-          </select>
-        </label>
-        <FilterDivider />
+        {!readOnly && (
+          <>
+            <label className="flex items-center gap-1 text-[var(--mut)]">
+              <span data-testid="file-scope-hint" title={i18n.t("mobile.file.scopeHint")}>
+                {i18n.t("mobile.file.scopeLabel")}
+              </span>
+              <select
+                data-testid="file-scope-select"
+                aria-label={i18n.t("mobile.file.scopeAria")}
+                value={String(scope)}
+                onChange={(e) => onScopeChange(Number(e.target.value))}
+                className={FILTER_SELECT_CLS}
+              >
+                {FILE_SCOPES.map((s) => (
+                  <option key={s} value={String(s)}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <FilterDivider />
+          </>
+        )}
         <label className="flex items-center gap-1 text-[var(--mut)]">
           <span>{i18n.t("mobile.file.originLabel")}</span>
           <select
@@ -337,8 +350,10 @@ export default function FilePanel({
             {i18n.t("mobile.file.search")}
           </button>
         </form>
-        {loading && (
-          <span className="text-xs text-[var(--mut)]">{i18n.t("mobile.detail.loading")}</span>
+        {(status === "loading" || (loading && status === "ready")) && (
+          <span data-testid="file-panel-loading" className="text-xs text-[var(--mut)]">
+            {i18n.t("mobile.detail.loading")}
+          </span>
         )}
       </div>
 
@@ -347,10 +362,26 @@ export default function FilePanel({
         data-font-scale={fontScale}
         className="min-h-0 flex-1 overflow-y-auto px-3 py-2"
       >
-        {visible.length === 0 && visibleMedia.length === 0 && !loading && (
+        {status === "unreadable" && (
+          <p data-testid="panel-unreadable" className="py-12 text-center text-sm text-[var(--mut)]">
+            {statusMessage ?? i18n.t("mobile.file.unreadable")}
+          </p>
+        )}
+        {status === "error" && (
+          <p
+            role="alert"
+            data-testid="file-load-error"
+            className="py-12 text-center text-sm text-[var(--mut)]"
+          >
+            {statusMessage ?? i18n.t("mobile.file.loadFailed")}
+          </p>
+        )}
+        {status === "ready" && visible.length === 0 && visibleMedia.length === 0 && !loading && (
           <p data-testid="panel-empty" className="py-12 text-center text-sm text-[var(--mut)]">
             {i18n.t(
-              activeSearch || origin !== "all" ? "mobile.file.noMatch" : "mobile.file.emptyInRange"
+              activeSearch || origin !== "all" || kind !== "all"
+                ? "mobile.file.noMatch"
+                : "mobile.file.emptyInRange"
             )}
           </p>
         )}
@@ -377,21 +408,41 @@ export default function FilePanel({
                   **两个热区互不触发**：文件名只走 onOpenFile，来源按钮只走 onLocate；
                   未知来源（无 origin / 无结构化引用）也保留定位入口。 */}
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid={`file-row-${i}-open`}
-                  onClick={() => onOpenFile(e.path)}
-                  className={`block min-w-0 flex-1 truncate text-left text-sm hover:underline ${
-                    e.modified ? "font-semibold text-[var(--tx)]" : "font-medium text-[var(--mut)]"
-                  }`}
-                >
-                  {fileKindOf(e.path) === "image" ? (
-                    <ImageIcon size={12} className="mr-1 inline shrink-0" />
-                  ) : (
-                    <FileText size={12} className="mr-1 inline shrink-0" />
-                  )}
-                  {fileBaseName(e.path)}
-                </button>
+                {readOnly ? (
+                  <span
+                    data-testid={`file-row-${i}-open`}
+                    className={`block min-w-0 flex-1 truncate text-left text-sm ${
+                      e.modified
+                        ? "font-semibold text-[var(--tx)]"
+                        : "font-medium text-[var(--mut)]"
+                    }`}
+                  >
+                    {fileKindOf(e.path) === "image" ? (
+                      <ImageIcon size={12} className="mr-1 inline shrink-0" />
+                    ) : (
+                      <FileText size={12} className="mr-1 inline shrink-0" />
+                    )}
+                    {fileBaseName(e.path)}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid={`file-row-${i}-open`}
+                    onClick={() => onOpenFile(e.path)}
+                    className={`block min-w-0 flex-1 truncate text-left text-sm hover:underline ${
+                      e.modified
+                        ? "font-semibold text-[var(--tx)]"
+                        : "font-medium text-[var(--mut)]"
+                    }`}
+                  >
+                    {fileKindOf(e.path) === "image" ? (
+                      <ImageIcon size={12} className="mr-1 inline shrink-0" />
+                    ) : (
+                      <FileText size={12} className="mr-1 inline shrink-0" />
+                    )}
+                    {fileBaseName(e.path)}
+                  </button>
+                )}
                 {onLocate && (
                   <button
                     type="button"
