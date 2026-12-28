@@ -1,0 +1,53 @@
+{
+  "ran_at": "2026-12-28T02:57:53.051Z",
+  "observer_version": "r2-cjs-1",
+  "runner": "cmd.exe /c node .agents\\observer.cjs（与 Windows 宿主执行方式一致）",
+  "runs": [
+    {
+      "case": "pre_chinese",
+      "exit": 0,
+      "stdout_bytes": 0,
+      "stderr_bytes": 0,
+      "input_utf8_bytes": 480,
+      "input_js_chars": 450,
+      "decision_output": false,
+      "args_keys_recorded": ["Path"],
+      "tool_id_present": true,
+      "arg_path_present": true
+    },
+    {
+      "case": "post_denied_error",
+      "exit": 0,
+      "stdout_bytes": 0,
+      "stderr_bytes": 0,
+      "input_utf8_bytes": 452,
+      "input_js_chars": 440,
+      "decision_output": false,
+      "result_present": false,
+      "error_present": true,
+      "error_categories": ["user_denied_permission", "permission_check_failed"]
+    },
+    {
+      "case": "invalid_json",
+      "exit": 0,
+      "stdout_bytes": 0,
+      "stderr_bytes": 0,
+      "input_utf8_bytes": 35,
+      "input_js_chars": 23,
+      "decision_output": false,
+      "parse_error_recorded": true
+    }
+  ],
+  "write_failure_case": {
+    "description": "日志目标指向已存在目录，append 失败",
+    "exit": 0,
+    "stdout_bytes": 0,
+    "stderr_bytes": 0,
+    "error_flag_created": true,
+    "error_flag_alias": "observer-events.jsonl.write-error"
+  },
+  "log_lines": 3,
+  "log_bytes": 2152,
+  "leak_checks_passed": true,
+  "notes": "自测输入含中文与合成哨兵；日志仅含白名单字段、存在性布尔、短哈希与时间，不含原文/原始 ID/路径原文/参数值。"
+}

@@ -1,0 +1,29 @@
+{
+  "r2-readonly-observer": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^read_file$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <测试项目>/.agents/observer.cjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^read_file$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <测试项目>/.agents/observer.cjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

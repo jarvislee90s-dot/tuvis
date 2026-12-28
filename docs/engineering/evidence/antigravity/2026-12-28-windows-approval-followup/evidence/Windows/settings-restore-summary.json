@@ -1,0 +1,33 @@
+{
+  "baseline": {
+    "bytes": 336,
+    "sha256": "f58ae4a12392a2096cdf88d7e25caf9d8bdb38afe18bf647d4aa15b5add045ac",
+    "top_level_keys": ["model", "trustedWorkspaces"],
+    "permissions_present": false,
+    "trusted_workspaces_count": 7
+  },
+  "after_ask_rules": {
+    "applied_at": "2026-12-28T03:15:16.775Z",
+    "bytes": 665,
+    "sha256": "aff4c5496e7d644b886aee41d1184600dfe2ed2ab9a771adc6f25986081a4d78",
+    "api_shape": "permissions.ask",
+    "rule_count": 4,
+    "rule_forms": "每个合成文件仅一条带盘符绝对路径、正斜杠写法；未叠加相对路径/其他写法"
+  },
+  "after_first_restart_and_trust": {
+    "bytes": 715,
+    "sha256": "12f7558d89e3a5108cca28fe3bcfc3cb8779ee97a5819f297343ddc0df3d390e",
+    "changed_keys": ["permissions", "trustedWorkspaces"],
+    "trusted_workspaces_count": 8,
+    "trusted_added": "仅新建测试项目 1 项；model 未变；其他键未变"
+  },
+  "restore": {
+    "restored_at": "2026-12-28T03:38:13.464Z",
+    "bytes": 336,
+    "sha256": "f58ae4a12392a2096cdf88d7e25caf9d8bdb38afe18bf647d4aa15b5add045ac",
+    "matches_baseline_bytes": true,
+    "permissions_present_after": false,
+    "trusted_workspaces_count_after": 7
+  },
+  "notes": "只记录哈希、字节数、键名与计数；不保存模型值、信任目录列表或原始配置内容。"
+}

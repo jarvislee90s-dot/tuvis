@@ -1,0 +1,35 @@
+{
+  "method": "读取仅本批新建会话目录（S4/S5）的文本日志，统计合成标记与已知错误串出现次数；只保留计数与布尔，不保存原文、原始路径或标记值。计数为重复日志副本中的字符串出现次数，不等于读取次数。",
+  "S4_R4_Q6": {
+    "marker_r4_occurrences": 0,
+    "marker_r5_occurrences": 0,
+    "marker_o_plus_occurrences": 0,
+    "marker_o_minus_occurrences": 0,
+    "user_denied_permission_string_occurrences": 8,
+    "permission_check_failed_string_occurrences": 8,
+    "r4_file_name_occurrences": 24,
+    "r5_file_name_occurrences": 0,
+    "other_tool_evidence": "未见 r4 以外合成文件名；用户确认未换工具、未重试"
+  },
+  "S5_R5_Q7": {
+    "marker_r5_occurrences": 0,
+    "marker_o_plus_occurrences_in_R5_window": 0,
+    "user_denied_permission_string_occurrences": 8,
+    "permission_check_failed_string_occurrences": 8,
+    "r5_file_name_occurrences": 24,
+    "notes": "S5 日志按请求追加；R5 窗口内未见 PostToolUse，错误串与 R4 同类"
+  },
+  "S5_O_plus_Q8": {
+    "marker_o_plus_occurrences_cumulative": 8,
+    "marker_o_minus_occurrences_cumulative": 0,
+    "hook_tool_calls": "1 次 PreToolUse + 1 次 PostToolUse（同一 toolCall 哈希，路径哈希一致）",
+    "notes": "标记出现在日志副本与最终回答中，累计 8 次字符串命中；钩子事件证明 1 次 read_file 调用成功完成"
+  },
+  "S5_O_minus_Q9": {
+    "marker_o_minus_occurrences": 0,
+    "user_denied_permission_string_occurrences_cumulative": 16,
+    "permission_check_failed_string_occurrences_cumulative": 16,
+    "hook_tool_calls": "1 次 PreToolUse；未观察到 PostToolUse",
+    "notes": "S5 累计错误串计数从 8 增至 16（四份重复日志副本各增加 2）；O- 标记零命中"
+  }
+}
