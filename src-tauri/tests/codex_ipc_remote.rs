@@ -3453,6 +3453,33 @@ async fn queue_view_exposes_action_route() {
 }
 
 #[tokio::test]
+async fn native_queue_edit_target_lookup_preserves_http_errors_on_both_routes() {
+    use serde_json::json;
+    let f = fixture_ipc(vec![]);
+    for (status, code) in [(404, "no_session"), (500, "internal")] {
+        let mut state = fixture_state(f.conn.clone(), vec![], |store| {
+            Arc::new(CodexControlHub::disabled_with_store(store))
+        });
+        if status == 500 {
+            Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+                Box::new(|_| panic!("simulated snapshot task failure"));
+        }
+        let app = router(state);
+        for request in [
+            req("GET", &format!("/m/api/v1/codex/queue/edit-source?session_id={THREAD}&action_id=entry"), Some(COOKIE), None),
+            req("POST", "/m/api/v1/codex/queue/edit", Some(COOKIE), Some(json!({
+                "sessionId": THREAD, "actionId": "entry", "text": "synthetic draft", "expectedRevision": "r1"
+            }).to_string())),
+        ] {
+            let r = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(r.status(), status);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body_string(r).await).unwrap(), json!({"error":code}));
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_never_win() {
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -3518,7 +3545,8 @@ async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_neve
             .await
             .unwrap();
         assert_eq!(r.status(), 404);
-        assert!(!body_string(r).await.contains("TAIL"));
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(parse(body_string(r).await), json!({"error":"no_session"}));
     }
     {
         let mut s = fixture_state(f.conn.clone(), vec![codex_app_session(THREAD)], |store| {
@@ -3544,7 +3572,8 @@ async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_neve
             .await
             .unwrap();
         assert_eq!(r.status(), 404);
-        assert!(!body_string(r).await.contains("TAIL"));
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(parse(body_string(r).await), json!({"error":"no_session"}));
     }
     let r = read(THREAD, Some(COOKIE)).await.unwrap();
     assert_eq!(r.status(), 200);
@@ -3558,9 +3587,13 @@ async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_neve
     let first = a["revision"].as_str().unwrap();
     let missing = write(source(None, "preview")).await.unwrap();
     assert_eq!(missing.status(), 428);
+    assert_eq!(missing.headers()["cache-control"], "no-store");
     assert_eq!(
-        parse(body_string(missing).await)["error"],
-        "edit_revision_required"
+        parse(body_string(missing).await),
+        json!({
+            "error": "edit_revision_required",
+            "reason": "CODEX_QUEUE_EDIT_REVISION_REQUIRED: 请刷新页面并重新打开完整原文"
+        })
     );
     assert_eq!(write(source(Some(first), " ")).await.unwrap().status(), 400);
     assert_eq!(write(source(Some(first), "B")).await.unwrap().status(), 200);

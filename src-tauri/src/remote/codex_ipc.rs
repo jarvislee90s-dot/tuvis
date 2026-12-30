@@ -6290,15 +6290,29 @@ fn native_edit_refusal(r: crate::database::dao::codex_actions::NativeEditRefusal
         RevisionRequired => error_body(
             StatusCode::PRECONDITION_REQUIRED,
             "edit_revision_required",
-            Some("请刷新页面并重新打开完整原文 / Reload the page and reopen the full message"),
+            Some("CODEX_QUEUE_EDIT_REVISION_REQUIRED: 请刷新页面并重新打开完整原文"),
         ),
+    }
+}
+
+enum QueueEditTargetError {
+    NoSession,
+    Internal,
+}
+
+impl IntoResponse for QueueEditTargetError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NoSession => not_found(),
+            Self::Internal => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        }
     }
 }
 
 async fn queue_edit_target(
     st: &Arc<RemoteState>,
     session_id: &str,
-) -> Result<(crate::session::Session, ThreadKey), Response> {
+) -> Result<(crate::session::Session, ThreadKey), QueueEditTargetError> {
     let probe_st = st.clone();
     let sid = session_id.to_owned();
     let target = tokio::task::spawn_blocking(move || {
@@ -6315,8 +6329,8 @@ async fn queue_edit_target(
         (key.thread_id == sid).then_some((session, key))
     })
     .await
-    .map_err(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None))?;
-    target.ok_or_else(not_found)
+    .map_err(|_| QueueEditTargetError::Internal)?;
+    target.ok_or(QueueEditTargetError::NoSession)
 }
 
 /// Full body for a single owned, still queued native send; never included in queue snapshots.
@@ -6337,7 +6351,7 @@ pub async fn queue_edit_source(
     };
     let (_, key) = match queue_edit_target(&st, sid).await {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(err) => return err.into_response(),
     };
     match st.store.with(|conn| {
         crate::database::dao::codex_actions::native_queue_edit_source_conn(
@@ -6397,7 +6411,7 @@ pub async fn queue_edit(
         }
         let (session, key) = match queue_edit_target(&st, session_id).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(err) => return err.into_response(),
         };
         let _ = &session; // Attachment validation is compiled only on native platforms.
         #[cfg(all(

@@ -44,6 +44,7 @@ function queueView(
 interface Routes {
   editSource?: () => Promise<Response>;
   editStatus?: number;
+  editErrorBody?: { error: string; reason: string };
   queue?: CodexQueueView[];
   /** GET /codex/queue 的逐次响应（操作后重拉断言用） */
   retractStatus?: number;
@@ -202,7 +203,9 @@ function installFetch() {
     if (url.includes("/codex/queue/edit-source?")) return routes.editSource!();
     if (url.includes("/codex/queue/edit")) {
       if (routes.editStatus)
-        return Response.json({ error: "edit_conflict" }, { status: routes.editStatus });
+        return Response.json(routes.editErrorBody ?? { error: "edit_conflict" }, {
+          status: routes.editStatus,
+        });
       const body = JSON.parse(String(init?.body)) as { actionId: string; text?: string };
       if (body.text !== undefined)
         return Response.json({ actionId: body.actionId, text: body.text, state: "queued" });
@@ -2194,6 +2197,39 @@ describe("queue resolution reason", () => {
       expectedRevision: "rev1",
     });
   });
+
+  it.each([
+    ["en", "Could not edit: Reload the page and reopen the full message"],
+    ["zh", "重新编辑失败：请刷新页面并重新打开完整原文"],
+  ])(
+    "uses the current %s locale for a revision-required save and keeps the draft",
+    async (lang, expected) => {
+      const previous = i18n.language;
+      try {
+        await i18n.changeLanguage(lang);
+        routes.queue = Array.from({ length: 3 }, nativeEditView);
+        routes.editSource = async () => sourceResponse(fullText, "seen-once");
+        routes.editStatus = 428;
+        routes.editErrorBody = {
+          error: "edit_revision_required",
+          reason: "CODEX_QUEUE_EDIT_REVISION_REQUIRED: 请刷新页面并重新打开完整原文",
+        };
+        installFetch();
+        await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
+        fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+        const input = await screen.findByTestId("codex-queue-edit-input-a1");
+        fireEvent.change(input, { target: { value: "my unsaved draft" } });
+        fireEvent.click(screen.getByTestId("codex-queue-edit-save-a1"));
+        expect(await screen.findByText(expected)).toBeVisible();
+        expect(input).toHaveValue("my unsaved draft");
+        expect(screen.getByTestId("codex-queue-edit-save-a1")).toBeDisabled();
+        expect(screen.getByTestId("codex-queue-edit-reload-a1")).toBeEnabled();
+        expect(editPosts()).toHaveLength(1);
+      } finally {
+        await i18n.changeLanguage(previous);
+      }
+    }
+  );
 
   it("native full edit conflict keeps draft; failed reload never binds it to another revision", async () => {
     routes.queue = Array.from({ length: 4 }, nativeEditView);
