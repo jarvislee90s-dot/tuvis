@@ -7977,8 +7977,12 @@ impl NativeHub {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        let legacy_transport = snapshot.source_client.verified_peer().is_none();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let legacy_transport = true;
         #[cfg(not(windows))]
-        if snapshot.source_client.verified_peer().is_none() {
+        if legacy_transport {
             if let Err(error) = self.check_macos_bridge_conflict(&snapshot.target).await {
                 return resolve_dispatch_failure(
                     store,
@@ -10577,6 +10581,8 @@ impl NativeHub {
         #[cfg(target_os = "macos")] click: Option<&super::projection::MacClick>,
         #[cfg(any(windows, target_os = "macos"))] timing: &super::budget::ActionTiming,
     ) -> Result<NativeWriteReply, NativeError> {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = decision_stream;
         // 两种传输都在最后的本地授权核对中检查。立即发送使用本次控制动作的预留代次。
         #[cfg(any(windows, target_os = "macos"))]
         let check_device = |conn: &rusqlite::Connection, id: &str| -> Result<(), NativeError> {
@@ -10871,6 +10877,7 @@ impl NativeHub {
                     err.code
                 );
             }
+            #[cfg(target_os = "macos")]
             return;
         }
         #[cfg(not(windows))]
@@ -12547,7 +12554,7 @@ fn verify_windows_attachment_copy(
         if read == 0 {
             break;
         }
-        size = size.checked_add(read as u64).ok_or_else(&evidence)?;
+        size = size.checked_add(read as u64).ok_or_else(evidence)?;
         if let Some(bytes) = &mut content {
             bytes.extend_from_slice(&buffer[..read]);
         }
@@ -34892,21 +34899,19 @@ mod tests {
         };
         let after_q1 = rig.hub.action(DEVICE_ID, "act_d24_q1").await.unwrap();
         let after_q2 = rig.hub.action(DEVICE_ID, "act_d24_q2").await.unwrap();
-        let meta: Vec<(String, Option<String>, Option<String>, Option<String>)> = rig
-            .hub
-            .store()
-            .with(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT action_id, previous_turn_id, started_turn_id, turn_terminal_evidence \
+        type TurnEvidenceRow = (String, Option<String>, Option<String>, Option<String>);
+        let meta: Vec<TurnEvidenceRow> = rig.hub.store().with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT action_id, previous_turn_id, started_turn_id, turn_terminal_evidence \
                          FROM opencode_outbox ORDER BY seq ASC",
-                    )
-                    .unwrap();
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .unwrap()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap()
-            });
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        });
         flush_result.expect("flush_outbox 必须成功");
         assert_eq!(
             rig.peer.prompt_posts(),
@@ -35522,11 +35527,10 @@ mod tests {
         .await;
         let client_ok = make_client(&url_ok);
         assert!(session_messages_confirmed_empty(&client_ok, "ses-blank").await);
-        assert_eq!(
-            session_activity_for_write_live(&client_ok, &unstarted, "ses-blank")
+        assert!(
+            !session_activity_for_write_live(&client_ok, &unstarted, "ses-blank")
                 .await
-                .unwrap(),
-            false
+                .unwrap()
         );
 
         fn make_snapshot(dir: &Path, client: NativeClient) -> DispatchSnapshot {
@@ -35770,17 +35774,15 @@ mod tests {
             "data:text/plain,hello",
             "data:image/png;base64,!!!invalid!!!",
         ] {
-            let err = decode_attachment_data_uri(bad_uri)
-                .err()
-                .expect("malformed data URI must fail");
+            let err =
+                decode_attachment_data_uri(bad_uri).expect_err("malformed data URI must fail");
             assert_eq!(err.code, codes::OC_ATTACHMENT_REFUSED);
         }
 
         let over_b64 = "A".repeat((MAX_ATTACHMENT_FILE_BYTES as usize).div_ceil(3) * 4 + 4);
         let over_err =
             decode_attachment_data_uri(&format!("data:application/octet-stream;base64,{over_b64}"))
-                .err()
-                .expect("oversized data URI must fail");
+                .expect_err("oversized data URI must fail");
         assert_eq!(over_err.code, codes::OC_ATTACHMENT_REFUSED);
         assert_eq!(over_err.message, attachment_file_too_large().message);
 

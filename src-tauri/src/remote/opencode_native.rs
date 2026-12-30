@@ -6597,6 +6597,8 @@ pub async fn native_action_list(
     if params.contains_key("retractItemId") {
         return native_retract_review(&st, &headers, &uri).await;
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = uri;
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };

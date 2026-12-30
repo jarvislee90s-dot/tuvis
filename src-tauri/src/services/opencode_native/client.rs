@@ -515,7 +515,7 @@ impl NativeClient {
                 connection,
                 revision: self.verified_revision.clone(),
                 contract_sha256: String::new(),
-                #[cfg(test)]
+                #[cfg(all(windows, test))]
                 sealed: None,
             })
         };
@@ -1355,8 +1355,7 @@ impl SealedWindowsWrite {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(all(windows, test))]
 #[derive(Clone)]
 pub(super) struct WindowsWritePlan {
     /// 逐操作词（与动作账本 `operation` 同源），用于封存后核对本次写属于哪个操作。
@@ -1371,8 +1370,7 @@ pub(super) struct WindowsWritePlan {
     pub(super) contract_sha256: String,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(all(windows, test))]
 impl WindowsWritePlan {
     /// 计划封条：对操作、method、path、范围、契约哈希与序列化载荷一起做 SHA-256。
     fn seal(&self) -> String {
@@ -1418,7 +1416,7 @@ pub(super) struct WindowsWriteConnection {
     /// 本连接读到的契约哈希（`prepare_windows_write_with_contract` 写入）。
     contract_sha256: String,
     /// `prepare_windows_write_with_plan` 封存的计划与封条；发送时只消费它。
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     sealed: Option<(WindowsWritePlan, String)>,
 }
 
@@ -1505,12 +1503,7 @@ impl VerifiedHttpConnection {
         local: std::net::SocketAddr,
         peer: super::peer_target::VerifiedPeer,
     ) -> Result<(), NativeError> {
-        #[cfg(target_os = "macos")]
-        use super::macos_process::process_creation;
-        #[cfg(target_os = "macos")]
-        use super::macos_tcp_table::established_acceptor;
-        #[cfg(windows)]
-        use super::windows_target::{established_acceptor, process_creation};
+        use super::platform_target::{established_acceptor, process_creation};
 
         if process_creation(peer.pid) != Some(peer.creation)
             || established_acceptor(local, peer.address) != Some(peer.pid)

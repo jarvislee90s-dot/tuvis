@@ -9796,9 +9796,11 @@ impl HubInner {
         ),
         NativeError,
     > {
+        #[cfg(target_os = "macos")]
+        use super::platform_target::peer_reject_reason_word;
         use super::platform_target::{
-            credential_source, established_service_peer_detailed, peer_reject_reason_word,
-            process_creation, CredentialSource, PeerSelectionOutcome, VerifiedPeer,
+            credential_source, established_service_peer_detailed, process_creation,
+            CredentialSource, PeerSelectionOutcome, VerifiedPeer,
         };
 
         if self.isolated_observation_unavailable() {

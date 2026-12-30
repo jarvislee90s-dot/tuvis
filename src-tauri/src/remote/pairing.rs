@@ -832,7 +832,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         });
         locked_rx.recv().unwrap();
-        let result = store.try_with(|conn| total_rows(conn));
+        let result = store.try_with(total_rows);
         handle.join().unwrap();
         assert_eq!(result, Some(0));
     }
@@ -850,7 +850,7 @@ mod tests {
         });
         locked_rx.recv().unwrap();
         let started = std::time::Instant::now();
-        let result = store.try_with(|conn| total_rows(conn));
+        let result = store.try_with(total_rows);
         let elapsed = started.elapsed();
         assert_eq!(result, None);
         assert!(

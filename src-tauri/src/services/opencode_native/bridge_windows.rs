@@ -589,7 +589,7 @@ impl BridgeRuntime {
     ) -> Result<Arc<Self>, String> {
         #[cfg(test)]
         {
-            return Self::start_for_listener_with_retired_store(
+            Self::start_for_listener_with_retired_store(
                 paths,
                 _input,
                 _process_fact,
@@ -597,7 +597,7 @@ impl BridgeRuntime {
                 0,
                 RetiredIncarnationStore::in_memory(),
             )
-            .await;
+            .await
         }
         #[cfg(not(test))]
         {
@@ -606,6 +606,7 @@ impl BridgeRuntime {
     }
 
     /// 生产入口：把端点 owner 绑定到 (Hub 身份, 监听 token)，供停服受检回收。
+    #[cfg(not(test))]
     pub(crate) async fn start_for_listener(
         paths: BridgePaths,
         input: DiscoveryInput,

@@ -62,12 +62,14 @@
 //! 同连接终验（见 [`admitted`]、[`local_queue_admitted`] 与 [`hub_decision`] 的
 //! 边界说明）。
 
+#[cfg(test)]
+pub(crate) use super::managed_admission::LAUNCH_EXPLICIT;
 use super::managed_admission::{self, hub_decision_with};
 use super::types::NativeOperationId;
 
 /// 复用跨平台共享模块 `managed_admission` 的启动形态、平台词与写操作判定。
 pub(crate) use super::managed_admission::{
-    is_managed_write_operation, platform_word, LAUNCH_EXPLICIT, LAUNCH_MANAGED,
+    is_managed_write_operation, platform_word, LAUNCH_MANAGED,
 };
 
 /// v2.4.3 TUI 与服务构建 SHA-256（取证拓扑中为同一 `opencode` 二进制）。
@@ -367,6 +369,7 @@ pub(crate) type WindowsAdmissionOperation = managed_admission::AdmissionOperatio
 
 #[cfg(test)]
 mod tests {
+    use super::managed_admission::LAUNCH_EXPLICIT;
     use super::*;
 
     const TUI_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

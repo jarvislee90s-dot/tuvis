@@ -1502,23 +1502,6 @@ fn transition_allowed(
     }
 }
 
-/// T4（A04）：写入动作行观测到的修订号（仅填空或同值写入，绝不改写状态/占用）。
-#[cfg(test)]
-pub(crate) fn record_revisions_conn(
-    conn: &Connection,
-    action_id: &str,
-    capability_revision: Option<&str>,
-    object_revision: Option<&str>,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE opencode_native_actions \
-         SET capability_revision = COALESCE(capability_revision, ?2), \
-             object_revision = COALESCE(object_revision, ?3) \
-         WHERE action_id = ?1",
-        params![action_id, capability_revision, object_revision],
-    )
-}
-
 /// T4（A04）：读取动作行记录的修订号证据。
 pub(crate) fn get_revisions_conn(
     conn: &Connection,
@@ -4286,8 +4269,7 @@ mod tests {
         conn: &Connection,
         action_id: &str,
         device_id: &str,
-        session_id: &str,
-        directory: &str,
+        (session_id, directory): (&str, &str),
         state: &str,
         reason_code: Option<&str>,
         dispatch_epoch: Option<&str>,
@@ -4329,8 +4311,7 @@ mod tests {
                 &conn,
                 id,
                 device,
-                "ses_1",
-                "/another/location",
+                ("ses_1", "/another/location"),
                 state,
                 None,
                 None,
@@ -4403,8 +4384,7 @@ mod tests {
             &conn,
             "old",
             "dev-a",
-            "ses_1",
-            "/another/location",
+            ("ses_1", "/another/location"),
             "not_sent",
             None,
             None,
@@ -4474,8 +4454,7 @@ mod tests {
                 &conn,
                 op,
                 "device",
-                "sid",
-                "/",
+                ("sid", "/"),
                 "unconfirmed",
                 Some(USER_ABANDONED),
                 None,
@@ -4528,8 +4507,7 @@ mod tests {
                 &conn,
                 "old",
                 "revoked",
-                "sid",
-                "/",
+                ("sid", "/"),
                 "dispatching",
                 None,
                 epoch,
@@ -4590,7 +4568,15 @@ mod tests {
     fn r3_queue_recovery_b1_archive_claims() {
         let conn = mem_with_migration();
         for op in ["answer", "decide"] {
-            seed_legacy_action(&conn, op, "revoked", "sid", "/", "unconfirmed", None, None);
+            seed_legacy_action(
+                &conn,
+                op,
+                "revoked",
+                ("sid", "/"),
+                "unconfirmed",
+                None,
+                None,
+            );
             conn.execute(
                 "UPDATE opencode_native_actions SET operation=?1 WHERE action_id=?1",
                 [op],
@@ -4699,8 +4685,7 @@ mod tests {
             &conn,
             "a-unc-abn",
             "dev-a",
-            "ses-1",
-            "/proj",
+            ("ses-1", "/proj"),
             "unconfirmed",
             Some(USER_ABANDONED),
             None,
@@ -4738,8 +4723,7 @@ mod tests {
             &conn,
             "a-ack-abn",
             "dev-a",
-            "ses-1",
-            "/proj",
+            ("ses-1", "/proj"),
             "acknowledged",
             Some(USER_ABANDONED),
             None,
@@ -4791,8 +4775,7 @@ mod tests {
             &conn,
             "leg-live-unc",
             "dev-a",
-            "ses-1",
-            "/proj",
+            ("ses-1", "/proj"),
             "unconfirmed",
             None,
             None,
@@ -4827,8 +4810,7 @@ mod tests {
             &conn,
             "rev-live-disp",
             "dev-revoked",
-            "ses-1",
-            "/proj",
+            ("ses-1", "/proj"),
             "dispatching",
             None,
             Some("live-ep"),
@@ -4850,8 +4832,7 @@ mod tests {
             &conn,
             "rev-unc",
             "dev-revoked",
-            "ses-1",
-            "/proj",
+            ("ses-1", "/proj"),
             "unconfirmed",
             Some(USER_ABANDONED),
             Some("old-ep"),

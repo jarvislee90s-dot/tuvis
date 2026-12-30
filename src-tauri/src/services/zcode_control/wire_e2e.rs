@@ -11461,7 +11461,7 @@ mod tests {
     async fn async_write_gate_blocks_subscriber_until_open() {
         let gate = Arc::new(AsyncWriteGate::new());
         gate.close();
-        let mut waiter = Box::pin({
+        let mut waiter = std::pin::pin!({
             let gate = gate.clone();
             async move { gate.wait().await }
         });

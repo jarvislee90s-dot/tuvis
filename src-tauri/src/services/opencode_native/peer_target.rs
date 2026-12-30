@@ -119,6 +119,7 @@ impl AttributionTrack {
 }
 
 /// 7B 双轨互斥纯决策结果。
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttributionTrackDecision {
     Track(AttributionTrack),
@@ -133,6 +134,7 @@ pub(crate) enum AttributionTrackDecision {
 ///    → 唯一走 `PhysicalV2`（任一步失败拒写，**绝不回退 `H02Legacy`**）；
 /// 3. `explicit`：必须存在 `--server` 且与实际物理连接端点一致，若同端口命中登记服务则 PID
 ///    也必须一致；仅在 `h02_registered == true` 时走过渡期 `H02Legacy`（不借用 `PhysicalV2`）。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn resolve_attribution_track(
     launch_form_known: Option<&str>,
     actual_peer: Option<(SocketAddr, u32)>,
@@ -245,6 +247,7 @@ pub(crate) fn extract_outgoing_loopback(
 ///    若任一条出向匹配到 0 条反向记录 → 立即 `None`；
 /// 4. 同四元组被多个不同 PID 共享，或全部出向收敛到多个不同 `Peer` → 立即 `None`；
 /// 5. 全部出向连接均已唯一解释且指向同一个 `Peer` → `Some(peer)`。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn select_established_peer(tui_pid: u32, rows: &[Connection]) -> Option<Peer> {
     let outgoing = extract_outgoing_loopback(tui_pid, rows);
     if outgoing.is_empty() {

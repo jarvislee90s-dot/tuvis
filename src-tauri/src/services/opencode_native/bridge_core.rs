@@ -241,6 +241,7 @@ pub(super) async fn checked_bridge_confirmation<T>(
 
 impl RetiredIncarnationStore {
     /// 生产默认：附着全局 `~/.tuvis/tuvis.db`。
+    #[cfg(not(all(windows, test)))]
     pub(crate) fn global() -> Self {
         Self::from_device_store(DeviceStore::global())
     }

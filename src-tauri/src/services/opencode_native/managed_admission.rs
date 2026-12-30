@@ -20,7 +20,7 @@ pub(super) fn shared_window_scope() -> super::NativeError {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))] // WP-4/WP-6 接入 macOS 托管准入
 pub(crate) const LAUNCH_MANAGED: &str = super::peer_target::LAUNCH_MANAGED;
 /// 显式 `--server` 启动形态词（与 [`super::peer_target::LAUNCH_EXPLICIT`] 同源）。
-#[cfg_attr(not(any(windows, test)), allow(dead_code))] // WP-4/WP-6 接入 macOS 托管准入
+#[cfg(test)]
 pub(crate) const LAUNCH_EXPLICIT: &str = super::peer_target::LAUNCH_EXPLICIT;
 
 /// 平台词（编译期事实；确保跨平台证据不会误用）。

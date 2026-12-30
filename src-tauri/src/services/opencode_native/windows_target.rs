@@ -8,12 +8,15 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 pub(super) use super::peer_target::{
-    classify_proxy_outgoing, credential_source, extract_outgoing_loopback,
-    is_loopback_reachable_listener, is_opencode_executable_name,
-    launch_form as windows_launch_form, matches_listen_endpoint, normalize_addr,
-    select_established_peer, select_established_peer_with_proxy_exemption, Connection,
-    CredentialSource, PeerClass, PeerRejectReason, PeerSelectionOutcome, ProxyForwardCheck,
-    VerifiedPeer,
+    classify_proxy_outgoing, extract_outgoing_loopback, is_loopback_reachable_listener,
+    is_opencode_executable_name, matches_listen_endpoint, normalize_addr,
+    select_established_peer_with_proxy_exemption, Connection, PeerClass, PeerRejectReason,
+    PeerSelectionOutcome, ProxyForwardCheck, VerifiedPeer,
+};
+#[cfg(test)]
+pub(super) use super::peer_target::{
+    credential_source, launch_form as windows_launch_form, select_established_peer,
+    CredentialSource,
 };
 
 #[path = "windows_tcp_table.rs"]

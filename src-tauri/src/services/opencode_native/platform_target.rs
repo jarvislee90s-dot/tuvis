@@ -14,15 +14,22 @@ use super::types::{NativeError, NativeOperationId};
 use crate::remote::pairing::DeviceStore;
 
 pub(crate) use super::managed_admission::{
-    platform_word, AdmissionEvidence, AdmissionOperation, LocalQueueForm, ManagedHubDecision,
-    ManagedHubFacts,
+    platform_word, LocalQueueForm, ManagedHubDecision, ManagedHubFacts,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use super::managed_admission::{AdmissionEvidence, AdmissionOperation};
+#[cfg(target_os = "macos")]
+use super::peer_target::PeerRejectReason;
 pub(crate) use super::peer_target::{
-    credential_source, launch_form, CredentialSource, PeerRejectReason, PeerSelectionOutcome,
-    VerifiedPeer,
+    credential_source, launch_form, CredentialSource, PeerSelectionOutcome, VerifiedPeer,
+};
+#[cfg(windows)]
+pub(crate) use super::windows_admission::{
+    WindowsAdmissionEvidence as AdmissionEvidence, WindowsAdmissionOperation as AdmissionOperation,
 };
 
 /// 将 TCP 物理归属拒绝原因映射为稳定的脱敏诊断词（供 C3 只读视图与 R2-WP4 S3 节点复用）。
+#[cfg(target_os = "macos")]
 pub(crate) fn peer_reject_reason_word(reason: PeerRejectReason) -> &'static str {
     match reason {
         PeerRejectReason::NoLoopbackConnection => "no_loopback_connection",
@@ -117,7 +124,6 @@ pub(crate) fn established_service_peer_detailed(
 }
 
 /// 核验已建立回环连接 `(local -> remote)` 的唯一服务端 acceptor PID。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn established_acceptor(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
     #[cfg(windows)]
     {

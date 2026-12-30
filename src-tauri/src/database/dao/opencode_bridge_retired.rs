@@ -16,6 +16,7 @@ pub(crate) enum NativeCreationState {
     /// 进程确证存活，载荷为同源同精度原生创建时间戳（macOS 微秒 / Windows 100 ns `FILETIME`）。
     Alive(u64),
     /// 进程确证不存在或已退出（含 macOS `SZOMB` 僵尸态）。
+    #[cfg(any(not(windows), test))]
     NoSuchProcess,
     /// 读取失败、权限拒绝或无法获取同精度标识；调用方必须保守保留记录。
     ReadFailure,
@@ -246,6 +247,7 @@ pub(crate) fn prune_dead_retired_services(
     for (pid, creation) in services {
         let state = *cache.entry(pid).or_insert_with(|| probe(pid));
         let should_delete = match state {
+            #[cfg(any(not(windows), test))]
             NativeCreationState::NoSuchProcess => true,
             NativeCreationState::Alive(current) => current != creation,
             NativeCreationState::ReadFailure => false,
