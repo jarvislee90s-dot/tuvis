@@ -92,7 +92,7 @@ import { useAnchorCleanup, trackAnchorCleanup } from "./opencodeAnchorCleanup";
 import { OpenCodeDeviceReview } from "./OpenCodeDeviceReview";
 import { OpenCodeInboxReview } from "./OpenCodeInboxReview";
 import { usePreviousDispatch } from "./opencodePreviousDispatch";
-import { operationState } from "./opencodeOperationState";
+import { isOpenCodeIdle, operationState } from "./opencodeOperationState";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import {
   ACTION_ANCHOR_CHANGED_EVENT,
@@ -5572,9 +5572,7 @@ ${i18n.t("mobile.openCodeNative.outbox.reEditConfirmBody")}`
   };
 
   const modeActivityKnownIdle =
-    view?.runtimeState === "ready" ||
-    view?.runtimeState === "idle" ||
-    view?.runtimeState?.startsWith("idle:") === true;
+    view?.runtimeState === "ready" || isOpenCodeIdle(view?.runtimeState);
   const modeSelectable =
     modeActivityKnownIdle &&
     agentView !== null &&

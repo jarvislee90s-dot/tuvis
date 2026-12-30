@@ -4,6 +4,11 @@ export type OperationDecision = {
   reasonCode?: string | null;
 };
 
+/** 队列仅认可明确的空闲态。模式选择另接受 ready。 */
+export function isOpenCodeIdle(state?: string): boolean {
+  return state === "idle" || Boolean(state?.startsWith("idle:"));
+}
+
 export function operationState(
   decision: OperationDecision | undefined,
   applicable: boolean,

@@ -27,9 +27,8 @@ import {
   type OutboxSnapshot,
   type PublicNativeView,
 } from "./opencodeNativeApi";
-import { operationState, type OperationDecision } from "./opencodeOperationState";
+import { isOpenCodeIdle, operationState, type OperationDecision } from "./opencodeOperationState";
 
-/** 将本地排队项的后端原因码映射为国际化文案键。 */
 function permanentlyBlocked(reason?: string | null): boolean {
   return (
     reason === "OC_ROUTE_WINDOW_MISMATCH" ||
@@ -38,6 +37,7 @@ function permanentlyBlocked(reason?: string | null): boolean {
   );
 }
 
+/** 将本地排队项的后端原因码映射为国际化文案键。 */
 function queuedReasonKey(reasonCode: string): string {
   switch (reasonCode) {
     case "previous_dispatch_manual_only":
@@ -733,7 +733,7 @@ function OpenCodeNativeQueueBody({
       revision: frozenRev,
       fifoPending: snapshot.fifoPending || hasQueued,
       needsReview: Boolean(
-        (hasQueued && (runtimeState === "idle" || runtimeState?.startsWith("idle:"))) ||
+        (hasQueued && isOpenCodeIdle(runtimeState)) ||
         anchor ||
         error ||
         loadError ||
@@ -1170,9 +1170,7 @@ function OpenCodeNativeQueueBody({
         const description = summary || (hasAttachments ? t("attachmentsOnly") : t("orphanNoText"));
         // 回填必须用完整原文：后端 120 字摘要会丢长消息正文。
         const reEditText = typeof item.text === "string" ? item.text : "";
-        const isIdleState = (state?: string) =>
-          state === "idle" || Boolean(state?.startsWith("idle:"));
-        const isIdleMode = isIdleState(runtimeState);
+        const isIdleMode = isOpenCodeIdle(runtimeState);
         const rowRev = item.rowRevision ?? undefined;
         const decision = isIdleMode
           ? operationDecisions?.send
@@ -1395,7 +1393,7 @@ function OpenCodeNativeQueueBody({
                               latest.bindingToken !== frozenBindingToken ||
                               latest.capabilityRevision !== frozenCapRev ||
                               latest.objectRevision !== frozenObjRev ||
-                              isIdleState(latest.runtimeState)
+                              isOpenCodeIdle(latest.runtimeState)
                             ) {
                               return;
                             }
