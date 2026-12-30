@@ -1,0 +1,31 @@
+{
+  "identifiers": [
+    "本机免密",
+    "is_local_access",
+    "conn_owner",
+    "tunnel_channel_for_conn",
+    "owned_channel_pids",
+    "tunnel_hosts_source",
+    "tunnel_hosts_from"
+  ],
+  "exceptions": [
+    {
+      "path": "src-tauri/src/remote/server.rs",
+      "line": "            // 配对限速通道来源缝（#119 取代 tunnel_hosts_source；空表 = fail-closed）",
+      "count": 1,
+      "reason": "#119 配对限速来源替代说明"
+    },
+    {
+      "path": "src-tauri/tests/m9r_e2e.rs",
+      "line": "        // 配对限速的「通道来源」缝（#119 取代了旧的 `tunnel_hosts_source`）。",
+      "count": 1,
+      "reason": "#119 测试夹具中字段迁移的历史说明"
+    },
+    {
+      "path": "src-tauri/tests/m9r_e2e.rs",
+      "line": "        // 2026-10-07 就是在这里栽的：`tunnel_hosts_source` 退役 + `global_pin_limiter`",
+      "count": 1,
+      "reason": "#129 Windows-only 编译事故的历史说明"
+    }
+  ]
+}

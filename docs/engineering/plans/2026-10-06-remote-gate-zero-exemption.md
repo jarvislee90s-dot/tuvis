@@ -2457,3 +2457,8 @@ git commit -m "docs+feat(remote): Windows 步骤表按实机探测回填，WINDO
 | 10 文件区带宽提示 + 进度条 + 满速指引 | Task 10                                  | ⬜   |
 | 11 文档收口                           | Task 11                                  | ⬜   |
 | 12 Windows 步骤表实测校验             | Task 12（可延后）                        | ⬜   |
+
+### 追记：Step 7 与验收表第 6 行已被替代（#129）
+
+以上原文保留为历史记录。只查两个生产目录曾漏报 Windows 测试字段；不得再用该命令宣布完成。
+现行判据见[贡献指南](../../../CONTRIBUTING.md#如何证明旧标识符已退役)：在待验 SHA 运行 `node scripts/check-identifiers-gone.mjs --ref HEAD` 并报告豁免数与未豁免命中，另核 Windows 交叉编译。

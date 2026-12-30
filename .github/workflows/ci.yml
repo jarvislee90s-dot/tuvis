@@ -16,6 +16,18 @@ permissions:
   pull-requests: read
 
 jobs:
+  # 退役标识符不得靠路径过滤判断：纯规则变更和未来的新源码目录也必须扫描。
+  retired-identifiers:
+    name: Retired identifiers (full source tree)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/check-identifiers-gone.test.mjs
+      - run: node scripts/check-identifiers-gone.mjs --ref HEAD
+
   changes:
     name: Detect changed areas
     runs-on: ubuntu-latest
