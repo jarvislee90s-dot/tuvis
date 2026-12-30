@@ -2410,6 +2410,7 @@ fn opencode_file_window<'a>(
 
 /// 获取原主机和两层候选事实。超时不会取消 spawn_blocking，名额由工作线程持有至退出。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::result_large_err)] // 与相邻处理器一致，直接返回已构造的 Axum 响应。
 async fn opencode_file_access(
     st: &Arc<RemoteState>,
     policy_source: &super::server::CandidatePolicySource,

@@ -3363,7 +3363,7 @@ impl HubInner {
         match outcome {
             Ok(metadata) => Ok((generation, metadata)),
             Err(error) => Err(WindowsDisplayReadError {
-                generation: Some(generation),
+                generation: Some(Box::new(generation)),
                 error,
             }),
         }
@@ -3473,7 +3473,7 @@ impl HubInner {
     ) {
         let changed_generation = failure
             .generation
-            .as_ref()
+            .as_deref()
             .zip(start.generation.as_ref())
             .is_some_and(|(current, old)| old != current);
         let mut cache = self
@@ -3515,7 +3515,7 @@ impl HubInner {
 /// 预拉失败的代际线索：发现之前失败 = 不知道当前代际；发现之后失败 = 带上
 /// 已解析的服务代际，供调用方判断旧缓存是否真的换代。
 struct WindowsDisplayReadError {
-    generation: Option<WindowsDisplayGeneration>,
+    generation: Option<Box<WindowsDisplayGeneration>>,
     error: NativeError,
 }
 
@@ -7679,12 +7679,12 @@ impl NativeHub {
         let Ok(actual) = Path::new(&binding.evidence.location).canonicalize() else {
             return false;
         };
-        if actual == target.directory {
-            return true;
-        }
+        let matches = actual == target.directory;
         #[cfg(target_os = "macos")]
-        self.retire_binding_scope(binding);
-        false
+        if !matches {
+            self.retire_binding_scope(binding);
+        }
+        matches
     }
 
     #[cfg(target_os = "macos")]

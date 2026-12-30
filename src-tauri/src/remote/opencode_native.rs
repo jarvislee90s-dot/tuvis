@@ -4699,6 +4699,7 @@ async fn resolve_windows_read_context(
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::result_large_err)] // 与相邻处理器一致，直接返回已构造的 Axum 响应。
 async fn resolve_windows_read_context_with(
     st: &Arc<RemoteState>,
     headers: &HeaderMap,
@@ -4791,6 +4792,7 @@ pub(crate) struct WindowsFilesDelivery {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl WindowsFilesDelivery {
+    #[allow(clippy::result_large_err)] // 与相邻处理器一致，直接返回已构造的 Axum 响应。
     pub(crate) async fn verify(self, st: &RemoteState) -> Result<(), Response> {
         let hub = st.opencode_native.clone();
         let source = tokio::task::spawn_blocking(move || {
@@ -4807,6 +4809,7 @@ impl WindowsFilesDelivery {
 
 /// 文件入口必须已明确选窗。请求可省略 token，但交付始终核对投影实际发布的绑定。
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::result_large_err)] // 与相邻处理器一致，直接返回已构造的 Axum 响应。
 pub(crate) async fn windows_files_read_context(
     st: &Arc<RemoteState>,
     headers: &HeaderMap,
