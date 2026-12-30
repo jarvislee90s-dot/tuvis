@@ -1262,8 +1262,8 @@ export default function CodexQueuePanel({
           {i18n.t(expanded ? "mobile.codex.queue.summaryHide" : "mobile.codex.queue.summaryView")}
         </button>
       </div>
-      {expanded && (
-        <>
+      {(expanded || inlineEditId !== null) && (
+        <div hidden={!expanded}>
           {needsManualVerify && (
             <p
               data-testid="codex-queue-blocked"
@@ -1437,7 +1437,7 @@ export default function CodexQueuePanel({
                     <button
                       type="button"
                       data-testid={`codex-queue-edit-${a.actionId}`}
-                      disabled={operationBusy || disconnected}
+                      disabled={operationBusy || (disconnected && isNativeQueueAction(a))}
                       onClick={() => {
                         void requestEdit(a.actionId);
                       }}
@@ -1552,7 +1552,7 @@ export default function CodexQueuePanel({
               {note}
             </p>
           )}
-        </>
+        </div>
       )}
     </div>
   );

@@ -203,7 +203,9 @@ function installFetch() {
     if (url.includes("/codex/queue/edit")) {
       if (routes.editStatus)
         return Response.json({ error: "edit_conflict" }, { status: routes.editStatus });
-      const body = JSON.parse(String(init?.body)) as { actionId: string };
+      const body = JSON.parse(String(init?.body)) as { actionId: string; text?: string };
+      if (body.text !== undefined)
+        return Response.json({ actionId: body.actionId, text: body.text, state: "queued" });
       return new Response(JSON.stringify({ actionId: body.actionId, text: "队列原文" }), {
         status: 200,
       });
@@ -2216,6 +2218,40 @@ describe("queue resolution reason", () => {
     expect(editPosts()).toHaveLength(1);
   });
 
+  it.each([false, true])(
+    "native long draft survives collapse and reopen (conflict: %s)",
+    async (conflict) => {
+      routes.queue = Array.from({ length: 4 }, nativeEditView);
+      const read = vi.fn(async () => sourceResponse(fullText, "seen-once"));
+      routes.editSource = read;
+      if (conflict) routes.editStatus = 409;
+      installFetch();
+      await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
+      fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+      const input = (await screen.findByTestId("codex-queue-edit-input-a1")) as HTMLTextAreaElement;
+      const modified = "乙" + input.value.slice(1);
+      fireEvent.change(input, { target: { value: modified } });
+      if (conflict) {
+        fireEvent.click(screen.getByTestId("codex-queue-edit-save-a1"));
+        await screen.findByTestId("codex-queue-edit-reload-a1");
+      }
+      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(screen.getByTestId("codex-queue-toggle")).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+      expect(await screen.findByTestId("codex-queue-edit-input-a1")).toHaveValue(modified);
+      expect(read).toHaveBeenCalledTimes(1);
+      if (conflict) {
+        expect(screen.getByTestId("codex-queue-edit-save-a1")).toBeDisabled();
+        expect(screen.getByTestId("codex-queue-edit-reload-a1")).toBeEnabled();
+      } else {
+        fireEvent.click(screen.getByTestId("codex-queue-edit-save-a1"));
+        await waitFor(() => expect(screen.queryByTestId("codex-queue-edit-input-a1")).toBeNull());
+        expect(JSON.parse(String(editPosts()[0][1].body)).text).toBe("乙" + fullText.slice(1));
+      }
+      expect(editPosts()).toHaveLength(1);
+    }
+  );
+
   it("native full edit ignores a previous visit to the same session", async () => {
     let deliver!: (r: Response) => void;
     routes.editSource = () =>
@@ -2351,6 +2387,23 @@ describe("CodexQueuePanel stop pause", () => {
     expect(screen.queryByTestId("codex-queue-resume")).toBeNull();
     expect(screen.queryByTestId("codex-queue-force-continue")).toBeNull();
     expect(screen.queryByTestId("codex-queue-prioritize-q-local-1")).toBeNull();
+    const edit = screen.getByTestId("codex-queue-edit-q-local-1");
+    expect(edit).toBeEnabled();
+    fireEvent.click(edit);
+    await waitFor(() =>
+      expect(onEditDraft).toHaveBeenCalledWith({
+        sessionId: "s1",
+        actionId: "q-local-1",
+        text: "队列原文",
+      })
+    );
+    const posts = fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0][0]).toBe("/m/api/v1/codex/queue/edit");
+    expect(JSON.parse(String(posts[0][1].body))).toEqual({
+      sessionId: "s1",
+      actionId: "q-local-1",
+    });
   });
 
   // 线程级暂停只存在于本设备 actions=[] 时，空队列自隐不得吞掉唯一的人工出口。
