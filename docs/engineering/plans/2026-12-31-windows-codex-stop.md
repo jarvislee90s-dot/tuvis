@@ -49,10 +49,12 @@
 **改动范围：** `remote/{codex_stop_escape,codex_ipc,ordinary_dev_native_send,api,server}.rs`、T3 store 调用；共用 `POST /codex/turn/interrupt` 与新增 `POST /codex/stop-attempt/{reconcile,resume}`（都挂现有 authenticated gated nest，校 expectedHostId/session/turn/attemptId/revision，拒绝未知字段）。
 
 - [ ] RED：真实临时 SQLite + 模拟 IPC/UIA+正式 reader + authenticated HTTP handler。验收 IPC→timeout→下一请求换 UIA，UIA→unknown→下一请求 IPC，换设备/进程重启同目标均为总计 1 次实际写，已拒绝但不能证明零写也不放第二次。错票/旧手机/确认后换 route/预算归零/原票过期与占位竞态均零；同时请求他线程不受影响。查其它 interrupt 入口（prioritize/cancel 等），ordinary 分支不能绕过。持久账本/hold 事务失败 0 次；启动时 claimed/worker 未结束只能核对。真实 GET 路由、后台重复 GET、settle/worker 零新增写/释放。
-- [ ] GREEN：Windows ordinary 的两条 route 都从 begin_windows_stop_attempt 获得唯一尝试；IPC 用现有 interrupt_turn_bounded（原非 ordinary handler 不变），UIA 用 T2 provider；两条均持久保留专属暂停，IPC Accepted 仅受理。统一 30s deadline 与 7s 证据核验窗，发布 stopEscape.target、stopAttempt；新的写路径始终核对 auth/route/target/claim；任何错误不按 503 自动回退。工人在真实写前再次检查过期/撤销；超时后可能晚动作的旧 worker 不能标 dispatch_done。
+- [x] GREEN：Windows ordinary 的两条 route 都从 begin_windows_stop_attempt 获得唯一尝试；IPC 用现有 interrupt_turn_bounded（原非 ordinary handler 不变），UIA 用 T2 provider；两条均持久保留专属暂停，IPC Accepted 仅受理。统一 30s deadline 与 7s 证据核验窗，发布 stopEscape.target、stopAttempt；新的写路径始终核对 auth/route/target/claim；任何错误不按 503 自动回退。工人在真实写前再次检查过期/撤销；超时后可能晚动作的旧 worker 不能标 dispatch_done。
 - [ ] RED→GREEN 第二组产品链：预放 A/B、本地人工暂停及无关未知屏障，在曾最早 pause 为人工时仍能独立读专属 attempt；自然结束只标 terminal_verified，7s 超时留 unknown；后续显式 reconcile（同原 proof）可核对，但 GET/自动刷新不写；手动恢复只有正确 host/session/turn/attemptId/revision+新正式 Idle/pending Clear+dispatch_done 成功；错/缺 identity、原轮换档/新轮、普通 resume、重复旧请求、并发确认与恢复、晚回执不能清错/清未知。仅删专属 token、不动 linked priority/兼容屏障；无其他阻塞的正例恢复后 FIFO A/B 各一次。人工在电脑停好后允许“终态已证而中断未证”路径，不能一键强清 unknown。
 - [ ] 验证：`cargo test --features hook-listener,codex-ordinary-native --lib -- stop239`、`cargo test --test codex_ipc_remote -- --test-threads=1`；真实 reader/队列/原 IPC+Mac 非回归。虚拟时钟覆盖 30s/7s/250ms，零固定长 sleep；验证各 reader 取剩余预算，不叠加窗口。审查 queuePaused 真实全部行，审计短代码/attempt_id，确认前后都不自动偷发。
 - [ ] 提交、独立审查跨通道零重投、POST issuer 及原始 proof 重启续核对、持久未知的恢复闭环；主负责人验收后进入 T5。
+
+实现交接：见 [T4 端点、矩阵与未验证项](../evidence/2026-12-31-windows-stop-http.md)。勾选仅指编排已接通；模拟与本机结果、未跑的整库测试、独立评审、手机/原机产品验收不得互相代替。
 
 ### T5　手机同一按钮、可读原因、可区分的回执（W1–W5）
 

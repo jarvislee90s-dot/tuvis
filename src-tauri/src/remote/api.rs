@@ -7728,6 +7728,9 @@ pub async fn session_send_info(
     let with_scope = |status, mut view: serde_json::Value| {
         if let Some(ref stop) = windows_stop {
             view["stopEscape"] = serde_json::json!(stop);
+            if let Some(attempt) = stop.stop_attempt.as_ref() {
+                view["stopAttempt"] = serde_json::json!(attempt);
+            }
         }
         with_scope(status, view)
     };

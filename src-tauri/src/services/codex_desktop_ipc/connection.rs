@@ -190,6 +190,8 @@ struct FrameCmd {
     /// 而非 public `RpcRequest` 字段传递。
     admission: Option<std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>>,
     auto_relay_first_poll: Option<crate::services::codex_desktop_ipc::adapter::AutoRelayFirstPoll>,
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    stop_first_poll: Option<super::adapter::StopFirstPoll>,
     /// 自动接力独立首写证据：writer 的首次 poll 结果直接落在这张边界上，
     /// 与 RPC waiter 的存活无关。
     relay_write_boundary:
@@ -239,6 +241,8 @@ impl FrameCmd {
             frame_deadline: None,
             admission: None,
             auto_relay_first_poll: None,
+            #[cfg(all(windows, feature = "codex-ordinary-native"))]
+            stop_first_poll: None,
             relay_write_boundary: None,
             write_sealed: false,
         }
@@ -452,6 +456,8 @@ impl ConnectionHandle {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: None,
                 write_sealed: false,
             };
@@ -475,7 +481,18 @@ impl ConnectionHandle {
         req: RpcRequest,
     ) -> Pin<Box<dyn std::future::Future<Output = RpcOutcome> + Send + '_>> {
         let this = self.clone();
-        Box::pin(async move { this.request_inner(req, None, None, None, None).await })
+        Box::pin(async move {
+            this.request_inner(
+                req,
+                None,
+                None,
+                None,
+                None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                None,
+            )
+            .await
+        })
     }
 
     /// Task7：携带调度准入伴随的 crate 内请求入口（public `RpcRequest` 字段与
@@ -502,9 +519,22 @@ impl ConnectionHandle {
                 auto_relay_first_poll,
                 relay_write_boundary,
                 first_write_deadline,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                None,
             )
             .await
         })
+    }
+
+    /// Private transport for the durable Windows Stop attempt only.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) async fn request_windows_stop_claimed(
+        &self,
+        req: RpcRequest,
+        first_poll: super::adapter::StopFirstPoll,
+    ) -> RpcOutcome {
+        self.request_inner(req, None, None, None, None, Some(first_poll))
+            .await
     }
 
     /// 终审 R2：注入写右判定（生产 = remote 层；`None` = 放行）。连接建立后设置。
@@ -587,6 +617,9 @@ impl ConnectionHandle {
             std::sync::Arc<crate::services::codex_desktop_ipc::types::RelayWriteBoundary>,
         >,
         first_write_deadline: Option<tokio::time::Instant>,
+        #[cfg(all(windows, feature = "codex-ordinary-native"))] stop_first_poll: Option<
+            super::adapter::StopFirstPoll,
+        >,
     ) -> RpcOutcome {
         let envelope_id = super::types::new_uuid();
         // C03：构帧前零写守卫——本帧尚未进入 writer 队列前，请求 future 被外层
@@ -732,6 +765,8 @@ impl ConnectionHandle {
             admission,
             auto_relay_first_poll,
             relay_write_boundary,
+            #[cfg(all(windows, feature = "codex-ordinary-native"))]
+            stop_first_poll,
             write_sealed: false,
         };
         if let Err(e) = self.main_tx.try_send(cmd) {
@@ -1368,6 +1403,11 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin + Send>(
                     {
                         return std::task::Poll::Ready(Err("front_budget_exhausted".to_string()));
                     }
+                    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                    if let Some(gate) = cmd.stop_first_poll.as_mut() {
+                        return gate
+                            .poll(|| std::pin::Pin::new(&mut io).poll_write(cx, &cmd.frame));
+                    }
                     if let Some(gate) = cmd.auto_relay_first_poll.as_ref() {
                         gate.poll(cmd.validity.as_ref(), cmd.first_write_deadline, || {
                             std::pin::Pin::new(&mut io).poll_write(cx, &cmd.frame)
@@ -1666,6 +1706,8 @@ async fn handle_frame(
                     frame_deadline: None,
                     admission: None,
                     auto_relay_first_poll: None,
+                    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                    stop_first_poll: None,
                     relay_write_boundary: None,
                     write_sealed: false,
                 });
@@ -1795,6 +1837,8 @@ async fn initialize_handshake(handle: ConnectionHandle, shared: Arc<ConnectionSh
             frame_deadline: None,
             admission: None,
             auto_relay_first_poll: None,
+            #[cfg(all(windows, feature = "codex-ordinary-native"))]
+            stop_first_poll: None,
             relay_write_boundary: None,
             write_sealed: false,
         })
@@ -1947,6 +1991,8 @@ mod tests {
                     .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: None,
                 write_sealed: false,
             })
@@ -2024,6 +2070,8 @@ mod tests {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
                 write_sealed: false,
             })
@@ -2085,6 +2133,8 @@ mod tests {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
                 write_sealed: false,
             })
@@ -2165,6 +2215,8 @@ mod tests {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: Some(boundary.clone()),
                 write_sealed: false,
             })
@@ -2309,6 +2361,8 @@ mod tests {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: None,
                 write_sealed: false,
             })
@@ -2473,6 +2527,8 @@ mod tests {
                 frame_deadline: None,
                 admission: None,
                 auto_relay_first_poll: None,
+                #[cfg(all(windows, feature = "codex-ordinary-native"))]
+                stop_first_poll: None,
                 relay_write_boundary: None,
                 write_sealed: false,
             })

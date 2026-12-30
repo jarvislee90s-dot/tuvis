@@ -572,6 +572,17 @@ impl StopProof {
                 _ => false,
             }
     }
+    /// Same still-live turn on the original prefix. This only validates formal
+    /// evidence; no route/authorization/worker permission is granted here.
+    pub fn validated_active(&self, expected: &Expected, pre: &StopPreProof) -> bool {
+        self.matches_pre(expected, pre)
+            && self.complete
+            && self.target_turn_id == pre.anchor.turn_id
+            && self.current_turn_id == pre.anchor.turn_id
+            && self.busy_state == BusyState::Busy
+            && self.terminal == StopTerminal::None
+            && self.pending != StopPending::Unknown
+    }
     pub fn validated_terminal(
         &self,
         expected: &Expected,
@@ -2394,6 +2405,27 @@ mod tests {
             proof.validated_terminal(&expected, &pre),
             Some(StopTerminal::Interrupted)
         );
+        // T4: active output can append after the pre-read, but only the
+        // original SQL/rollout prefix and exact still-live turn qualify.
+        let mut active = proof.clone();
+        active.busy_state = BusyState::Busy;
+        active.terminal = StopTerminal::None;
+        active.terminal_end = Nullable(None);
+        active.sample_len = 1000;
+        assert!(active.validated_active(&expected, &pre));
+        active.pending = StopPending::Present;
+        assert!(active.validated_active(&expected, &pre));
+        active.pending = StopPending::Unknown;
+        assert!(!active.validated_active(&expected, &pre));
+        active.pending = StopPending::Clear;
+        active.prefix_verified = false;
+        assert!(!active.validated_active(&expected, &pre));
+        active.prefix_verified = true;
+        active.current_turn_id = "new".into();
+        active.current_sql_ordinal += 1;
+        assert!(active.matches_pre(&expected, &pre));
+        assert!(!active.validated_active(&expected, &pre));
+        assert!(!proof.validated_active(&expected, &pre));
         let mut wrong = proof.clone();
         wrong.current_sql_ordinal = 2;
         assert!(!wrong.matches_pre(&expected, &pre));

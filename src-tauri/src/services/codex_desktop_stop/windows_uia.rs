@@ -1,13 +1,16 @@
 //! #239 专用 Windows Stop。只读采样独立公开；观察与写端不注册为 Tauri 或 HTTP 命令。
 //! Windows UIA 没有 expectedTurnId CAS；任一版本若不能证明原控件不会被新回合复用，
 //! 不得登记在 production profile。没有原生样本时只有 probe，可运行 ≠ 已证实可写。
+#[cfg(feature = "codex-ordinary-native")]
+use super::windows_stop::Boundary;
 use super::windows_stop::{
-    self, Boundary, Candidate, Control, Denied, Facts, Profile, Scope, Slot, PRODUCTION,
+    self, Candidate, Control, Denied, Facts, Profile, Scope, Slot, PRODUCTION,
 };
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+#[cfg(feature = "codex-ordinary-native")]
 use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
 mod identity;
 mod tree;
@@ -77,25 +80,105 @@ pub(crate) fn observe_stop(scope: Scope, deadline: Instant) -> Result<Candidate,
         windows_stop::freeze(&scope, &f, PRODUCTION)
     })
 }
+/// Observe a candidate only within the server-bound official Desktop process.
+/// Empty production profiles short-circuit before spawning a worker or enumerating windows.
+#[cfg(feature = "codex-ordinary-native")]
+pub(crate) fn observe_narrow_candidate(
+    pid: u32,
+    host_id: &str,
+    thread: &str,
+    turn: &str,
+    deadline: Instant,
+) -> Result<
+    (
+        Candidate,
+        crate::database::dao::codex_windows_stop_attempt::EvidenceRoute,
+    ),
+    &'static str,
+> {
+    use crate::database::dao::codex_windows_stop_attempt::EvidenceRoute;
+    if PRODUCTION.is_empty() {
+        return Err(reason(Denied::Profile));
+    }
+    if pid == 0 {
+        return Err(reason(Denied::Target));
+    }
+    let host_id = host_id.to_owned();
+    let thread = thread.to_owned();
+    let turn = turn.to_owned();
+    let result = slot()
+        .run(deadline, Arc::default(), move |_| {
+            let _mta = Apartment::enter()?;
+            let reader = Reader::new()?;
+            let windows: Vec<_> = identity::official_windows(deadline)?
+                .into_iter()
+                .filter(|h| h.pid == pid)
+                .collect();
+            // Strict bound on window identification. If a future reviewed profile supports
+            // several windows it needs its own explicit acceptance before relaxing this.
+            let [h] = windows.as_slice() else {
+                return Err(Denied::Ambiguous);
+            };
+            let profiles: Vec<_> = PRODUCTION
+                .iter()
+                .filter(|p| p.package == h.package)
+                .collect();
+            let [profile] = profiles.as_slice() else {
+                return Err(Denied::Profile);
+            };
+            let scope = Scope {
+                host: host_id,
+                pid,
+                creation: h.creation,
+                login: h.login,
+                hwnd: h.hwnd,
+                package: h.package.clone(),
+                culture: profile.culture,
+                thread,
+                turn,
+            };
+            let (_, facts) = current(&scope, profile, &reader, deadline)?;
+            windows_stop::freeze(&scope, &facts, PRODUCTION)
+        })
+        .map_err(reason)?;
+    let scope = &result.scope;
+    let route = EvidenceRoute::NarrowUiStop {
+        pid: scope.pid,
+        creation: scope.creation,
+        login_session: scope.login.0,
+        authentication_id: scope.login.1,
+        hwnd: scope.hwnd as u64,
+        package: scope.package.clone(),
+        culture: scope.culture,
+        element_path: result.path.clone(),
+    };
+    Ok((result, route))
+}
+
 /// Non-clonable dispatch authority; T4 supplies a fresh claim check and keeps cancellation /
 /// completion state. A cancelled or timed-out permit cannot start a late call.
 #[allow(dead_code)]
+#[cfg(feature = "codex-ordinary-native")]
 pub(crate) struct StopPermit {
     bound: Candidate,
     boundary: Arc<Boundary>,
-    fresh: Box<dyn FnOnce() -> bool + Send>,
+    durable: Arc<crate::database::dao::codex_windows_stop_attempt::WriteBoundary>,
+    fresh: Box<dyn FnOnce(&mut dyn FnMut()) -> bool + Send>,
 }
 #[allow(dead_code)]
+#[cfg(feature = "codex-ordinary-native")]
 impl StopPermit {
     pub(crate) fn from_claim(
         bound: Candidate,
-        fresh: impl FnOnce() -> bool + Send + 'static,
+        durable: Arc<crate::database::dao::codex_windows_stop_attempt::WriteBoundary>,
+        fresh: impl FnOnce(&mut dyn FnMut()) -> bool + Send + 'static,
     ) -> (Self, Arc<Boundary>) {
         let boundary: Arc<Boundary> = Arc::default();
         (
             Self {
                 bound,
                 boundary: boundary.clone(),
+                durable,
                 fresh: Box::new(fresh),
             },
             boundary,
@@ -103,11 +186,13 @@ impl StopPermit {
     }
 }
 #[allow(dead_code)]
+#[cfg(feature = "codex-ordinary-native")]
 pub(crate) enum Dispatch {
     NotSent(Denied),
     MayHaveActed,
 }
 #[allow(dead_code)]
+#[cfg(feature = "codex-ordinary-native")]
 pub(crate) fn invoke_verified_once(
     c: Candidate,
     permit: StopPermit,
@@ -134,9 +219,29 @@ pub(crate) fn invoke_verified_once(
             unsafe { button.GetCurrentPatternAs(UIA_InvokePatternId) }
                 .map_err(|_| Denied::Incomplete)?;
         reader.still_scoped(&frame, &c.scope, p, deadline)?;
-        windows_stop::admit(&c, &f, PRODUCTION, boundary, deadline, permit.fresh, || {
-            // True boundary: no waits/IPC/lookups/retries between atomic admission and COM Invoke.
-            // Its HRESULT cannot prove no native action happened, nor prove the turn stopped.
+        // Linearize both one-use admissions while the caller holds the current
+        // authorization/facts gate, then release those locks BEFORE calling COM.
+        // No further Windows calls, queueing or awaits between admission and Invoke.
+        // The durable guard stays live through the actual blocking call; a hung
+        // provider keeps this attempt unknown, never grants a second dispatch.
+        let mut entered = None;
+        let mut admit_once = || {
+            windows_stop::admit(
+                &c,
+                &f,
+                PRODUCTION,
+                boundary,
+                deadline,
+                || true,
+                || {
+                    entered = permit.durable.try_enter(deadline);
+                },
+            );
+        };
+        let permitted = (permit.fresh)(&mut admit_once);
+        windows_stop::invoke_guarded(permitted, entered, deadline, || {
+            // Native providers cannot provide a CAS over the actual UI event here;
+            // only reviewed immutable/non-retargetable profiles may ever reach this.
             let _ = unsafe { invoke.Invoke() };
         });
         if boundary.may_have_acted() {

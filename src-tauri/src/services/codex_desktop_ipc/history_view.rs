@@ -195,6 +195,61 @@ impl<'a> HistoryView<'a> {
         (last.is_some() || (entities.is_empty() && self.turn_list_complete())).then_some(last)
     }
 
+    /// Stop-resume requires a unique, current terminal tail, not merely the last
+    /// *displayable* turn. This is computed at mirror publication, never under
+    /// the SQL/lifecycle commit gate. A malformed, partial, duplicate or orphan
+    /// canonical turn list cannot prove that the original Stop target is latest.
+    #[cfg(any(test, all(windows, feature = "codex-ordinary-native")))]
+    pub(crate) fn stop_latest_unique_terminal(&self) -> Option<&'a str> {
+        const MAX_TURNS: usize = 16_384;
+        if !self.turn_list_complete() {
+            return None;
+        }
+        let history = self.history()?;
+        let entities = history.get("entitiesByKey")?.as_object()?;
+        if entities.is_empty() || entities.len() > MAX_TURNS {
+            return None;
+        }
+        let islands = history.get("islands")?.as_array()?;
+        if islands.len() > MAX_TURNS {
+            return None;
+        }
+        let mut refs = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut latest = None;
+        for island in islands {
+            let entries = island.get("entries")?.as_array()?;
+            if entries.len() > MAX_TURNS.saturating_sub(refs.len()) {
+                return None;
+            }
+            for entry in entries {
+                let key = entry.get("value")?.as_str()?;
+                if key.is_empty() || key.len() > 512 || !refs.insert(key) {
+                    return None;
+                }
+                let entity = entities.get(key)?;
+                let id = entity.get("turnId")?.as_str()?;
+                if id.is_empty()
+                    || id.len() > 256
+                    || id.trim() != id
+                    || id.chars().any(char::is_control)
+                    || !ids.insert(id)
+                    || !matches!(
+                        entity.get("status")?.as_str()?,
+                        "completed" | "failed" | "interrupted"
+                    )
+                {
+                    return None;
+                }
+                latest = Some(id);
+            }
+        }
+        if refs.len() != entities.len() {
+            return None;
+        }
+        latest
+    }
+
     /// canonical 顺序遍历被引用的 turn 实体。引用失效 / 实体缺失 / 非对象 /
     /// 无 `turnId` 字段 → 跳过（不猜）。
     pub fn turns(&self) -> Vec<TurnRef<'a>> {
@@ -362,6 +417,72 @@ impl<'a> TurnRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop239_terminal_tail_is_unique_complete_and_exact() {
+        use serde_json::json;
+        let canonical = json!({"turnHistory":{"history":{
+            "isComplete":true,
+            "entitiesByKey":{
+                "old":{"turnId":"t0","status":"failed"},
+                "target":{"turnId":"t1","status":"interrupted"},
+                "newer":{"turnId":"t2","status":"completed"}
+            },
+            "islands":[{"entries":[{"value":"old"},{"value":"target"},{"value":"newer"}]}]
+        }}});
+        assert_eq!(
+            HistoryView::new(&canonical).stop_latest_unique_terminal(),
+            Some("t2")
+        );
+        for kind in [
+            "partial",
+            "duplicate-ref",
+            "duplicate-id",
+            "missing-ref",
+            "orphan",
+            "unknown",
+            "oversize",
+        ] {
+            let mut state = canonical.clone();
+            let history = &mut state["turnHistory"]["history"];
+            match kind {
+                "partial" => history["isComplete"] = json!(false),
+                "duplicate-ref" => history["islands"][0]["entries"][2] = json!({"value":"target"}),
+                "duplicate-id" => history["entitiesByKey"]["newer"]["turnId"] = json!("t1"),
+                "missing-ref" => history["islands"][0]["entries"][2] = json!({"value":"missing"}),
+                "orphan" => {
+                    history["islands"][0]["entries"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop();
+                }
+                "unknown" => history["entitiesByKey"]["newer"]["status"] = json!("unknown"),
+                "oversize" => {
+                    history["islands"][0]["entries"][0] = json!({"value":"x".repeat(513)})
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                HistoryView::new(&state)
+                    .stop_latest_unique_terminal()
+                    .is_none(),
+                "{kind}"
+            );
+        }
+        let mut target = canonical;
+        target["turnHistory"]["history"]["entitiesByKey"]
+            .as_object_mut()
+            .unwrap()
+            .remove("newer");
+        target["turnHistory"]["history"]["islands"][0]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(
+            HistoryView::new(&target).stop_latest_unique_terminal(),
+            Some("t1")
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

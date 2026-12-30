@@ -375,6 +375,11 @@ pub(crate) struct NotSent {
     owner: Owner,
     reference: AttemptRef,
 }
+impl NotSent {
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.reference.target.thread_id
+    }
+}
 impl Claim {
     pub fn record(&self) -> &Attempt {
         &self.record
@@ -668,6 +673,18 @@ fn begin_windows_stop_attempt(
         return Ok(Begin::Existing(a));
     }
     require(active.is_none(), Refusal::Held)?;
+    // Legacy IPC/async writers take their shared SQLite write right immediately
+    // before emitting the first frame. A previously won, still reserved writer
+    // must finish before Stop may acquire its hold. The converse check lives
+    // in claim_write_right_conn; both compete under SQLite's write transaction.
+    let other_writer: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.codex_write_revoke AS w
+         JOIN main.codex_actions AS a ON a.action_id=w.action_id
+         WHERE a.thread_id=?1 AND a.state='reserved' AND w.claimed_at IS NOT NULL)",
+        [&t.thread_id],
+        |r| r.get(0),
+    )?;
+    require(!other_writer, Refusal::Held)?;
     let id = new_uuid();
     let token = new_uuid();
     let now = chrono::Utc::now().timestamp_millis();
@@ -765,6 +782,14 @@ pub(crate) fn mark_dispatch_finished(
     k: &AttemptRef,
     worker: &Finished,
 ) -> Result<Attempt> {
+    mark_dispatch_finished_guarded(conn, k, worker, |commit| commit())
+}
+pub(crate) fn mark_dispatch_finished_guarded(
+    conn: &Connection,
+    k: &AttemptRef,
+    worker: &Finished,
+    final_admit: impl FnOnce(Commit<'_>) -> Result<()>,
+) -> Result<Attempt> {
     let tx = begin_tx(conn, &k.target.host_id, true)?;
     let a = exact(&tx, k)?;
     worker.0.validate(&a)?;
@@ -778,12 +803,22 @@ pub(crate) fn mark_dispatch_finished(
         a.phase
     };
     persist(&tx, &a, p, true, a.terminal.as_ref())?;
-    finish(tx, k)
+    let updated = current(&tx, k)?;
+    commit_guarded(tx, final_admit)?;
+    Ok(updated)
 }
 pub(crate) fn record_terminal(
     conn: &Connection,
     k: &AttemptRef,
     fresh: FreshStopProof,
+) -> Result<Attempt> {
+    record_terminal_guarded(conn, k, fresh, |commit| commit())
+}
+pub(crate) fn record_terminal_guarded(
+    conn: &Connection,
+    k: &AttemptRef,
+    fresh: FreshStopProof,
+    final_admit: impl FnOnce(Commit<'_>) -> Result<()>,
 ) -> Result<Attempt> {
     require(
         fresh.matches(k, StopReadPurpose::ObserveTerminal),
@@ -794,7 +829,11 @@ pub(crate) fn record_terminal(
         k,
         fresh.proof(),
         |attempt| require(fresh.bound_to_hold(attempt), Refusal::Stale),
-        |commit| before_proof_deadline(fresh.expires_at(), commit),
+        |commit| {
+            final_admit(Box::new(|| {
+                before_proof_deadline(fresh.expires_at(), commit)
+            }))
+        },
     )
 }
 #[cfg(test)]
@@ -889,3 +928,5 @@ fn resume_guarded_sample(
 mod lifetime;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+pub(crate) use tests::{prepare_native_fifo_review_fixture, resume_native_fifo_review_fixture};

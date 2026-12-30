@@ -1,6 +1,8 @@
 //! Windows ordinary Stop is independent of the route used for text. This module
 //! contains no dispatcher. A route is a candidate, never authority to act.
-use super::{StopEscapeChannel, StopEscapeInfo};
+use super::StopEscapeChannel;
+#[cfg(not(all(windows, feature = "codex-ordinary-native")))]
+use super::StopEscapeInfo;
 use crate::services::codex_desktop_ipc::{
     adapter::StopIpcFacts, capability::EvidenceSource, reason_code as codes,
 };
@@ -146,6 +148,57 @@ pub(crate) fn resolve_stop_route(
     }
 }
 
+/// The original route observation (including unavailable transport/policy, for
+/// a possible narrow route) cannot be silently rebound after the formal read.
+#[cfg(any(test, all(windows, feature = "codex-ordinary-native")))]
+pub(crate) fn same_stop_ipc_generation(before: &StopIpcFacts, after: &StopIpcFacts) -> bool {
+    before.connected == after.connected
+        && before.connection_epoch == after.connection_epoch
+        && before.owner_epoch == after.owner_epoch
+        && before.owner_generation == after.owner_generation
+        && before.fresh == after.fresh
+        && before.active_turn == after.active_turn
+        && before.operation.implemented == after.operation.implemented
+        && before.operation.allowed == after.operation.allowed
+        && before.operation.evidence == after.operation.evidence
+        && before.operation.reason_code == after.operation.reason_code
+        && before.write_generation == after.write_generation
+        && before.policy_version == after.policy_version
+        && after.write_generation != 0
+        && after.policy_version != 0
+}
+
+/// Private canonical input to the already-hashed device confirmation ticket.
+/// Exclude UI-only hints; binding a missing operation still binds the source,
+/// owner and connection generation which established that it was missing.
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) fn stop_ipc_fingerprint(f: &StopIpcFacts) -> String {
+    format!(
+        "{:?}",
+        (
+            (
+                f.connected,
+                f.connection_epoch,
+                f.owner_epoch,
+                f.owner_generation
+            ),
+            (
+                f.fresh,
+                &f.active_turn,
+                f.write_generation,
+                f.policy_version
+            ),
+            (
+                f.operation.implemented,
+                f.operation.allowed,
+                &f.operation.evidence,
+                &f.operation.reason_code
+            ),
+        )
+    )
+}
+
+#[cfg(not(all(windows, feature = "codex-ordinary-native")))]
 impl StopRoute {
     /// T1: no production Stop target/ticket before the shared durable claim
     /// and formal reader are connected. In particular, never advertise a

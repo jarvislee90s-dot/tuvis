@@ -271,6 +271,7 @@ pub(crate) struct Boundary {
     done: AtomicBool,
 }
 impl Boundary {
+    #[cfg(any(test, feature = "codex-ordinary-native"))]
     fn start(&self, d: Instant) -> bool {
         Instant::now() < d
             && self
@@ -283,13 +284,16 @@ impl Boundary {
             .phase
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
     }
+    #[cfg(any(test, feature = "codex-ordinary-native"))]
     pub(crate) fn may_have_acted(&self) -> bool {
         self.phase.load(Ordering::Acquire) == 1
     }
+    #[cfg(any(test, feature = "codex-ordinary-native"))]
     pub(crate) fn finished(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
 }
+#[cfg(any(test, feature = "codex-ordinary-native"))]
 pub(super) fn admit(
     c: &Candidate,
     f: &Facts,
@@ -303,6 +307,23 @@ pub(super) fn admit(
         invoke();
     }
 }
+/// An admitted worker may expire after releasing the short auth/facts locks.
+/// Never invoke on that path; the entered guard is retained until the actual
+/// call returns (or until this conservative no-op closes it). Its existence
+/// alone does not constitute native acceptance.
+#[cfg(any(test, feature = "codex-ordinary-native"))]
+pub(super) fn invoke_guarded<T>(
+    authorized: bool,
+    entered: Option<T>,
+    deadline: Instant,
+    invoke: impl FnOnce(),
+) {
+    if authorized && entered.is_some() && Instant::now() < deadline {
+        invoke();
+    }
+    drop(entered);
+}
+
 #[derive(Default)]
 pub(super) struct Slot {
     held: AtomicBool,

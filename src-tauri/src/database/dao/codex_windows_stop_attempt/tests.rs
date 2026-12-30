@@ -855,3 +855,183 @@ fn stop239_short_caller_budget_resume_rolls_back() {
     );
     assert_eq!(hold_count(&c), 1);
 }
+
+#[test]
+fn stop239_existing_writer_and_stop_claim_are_mutually_exclusive() {
+    use crate::database::dao::codex_actions::{
+        claim_write_right_conn, clear_write_claim_conn, set_queue_pause_conn,
+    };
+    let (d, c) = prepared();
+    let other = db(&d);
+    for (id, thread) in [("old-writer", THREAD), ("other-writer", OTHER)] {
+        c.execute(
+            "INSERT INTO codex_actions(action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,created_at,updated_at)
+             VALUES (?1,'d','phone',?2,'send','hash','message','reserved','desktop_ipc',1,1)",
+            params![id, thread],
+        ).unwrap();
+    }
+    let f = fixture(identity(THREAD, "turn-1"), false);
+    assert!(claim_write_right_conn(&other, "old-writer", 2).unwrap());
+    assert!(matches!(
+        begin_windows_stop_attempt(&c, &f, |commit| commit()),
+        Err(Refusal::Held)
+    ));
+    assert_eq!(hold_count(&c), 0);
+    clear_write_claim_conn(&other, "old-writer").unwrap();
+    // The native local FIFO freeze uses this same claimed right. Its claim
+    // winning before Stop must also prevent this hold from being acquired.
+    c.execute(
+        "UPDATE codex_actions SET route='desktop_native_queue' WHERE action_id='old-writer'",
+        [],
+    )
+    .unwrap();
+    assert!(claim_write_right_conn(&other, "old-writer", 3).unwrap());
+    assert!(matches!(
+        begin_windows_stop_attempt(&c, &f, |commit| commit()),
+        Err(Refusal::Held)
+    ));
+    // An already finalized action is not an in-flight writer even if an old
+    // claim timestamp remained; the Stop's current formal proof still controls.
+    c.execute(
+        "UPDATE codex_actions SET state='accepted' WHERE action_id='old-writer'",
+        [],
+    )
+    .unwrap();
+    // Unrelated manual hold precedes Stop; the old writer could historically bypass that hold.
+    set_queue_pause_conn(&c, THREAD, "manual", "m", None, 1).unwrap();
+    let _claim = start(&c, &f);
+    // Both legacy IPC (including async/group answers) and native FIFO claim
+    // lose against an existing Stop hold.
+    c.execute("UPDATE codex_actions SET state='reserved', route='desktop_ipc', kind='async_question' WHERE action_id='old-writer'", []).unwrap();
+    assert!(!claim_write_right_conn(&other, "old-writer", 4).unwrap());
+    c.execute("UPDATE codex_actions SET route='desktop_native_queue', kind='send' WHERE action_id='old-writer'", []).unwrap();
+    assert!(!claim_write_right_conn(&other, "old-writer", 4).unwrap());
+    assert!(
+        crate::database::dao::codex_actions::thread_has_stop_protection_conn(&c, THREAD).unwrap()
+    );
+    assert!(
+        !crate::database::dao::codex_actions::thread_has_stop_protection_conn(&c, OTHER).unwrap()
+    );
+    assert!(
+        crate::database::dao::codex_actions::stop_pause_rows_conn(&c, THREAD)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::database::dao::codex_actions::threads_with_stop_facts_conn(&c)
+            .unwrap()
+            .contains(&THREAD.to_string())
+    );
+    assert!(claim_write_right_conn(&other, "other-writer", 3).unwrap());
+    assert_eq!(hold_count(&c), 1);
+}
+
+// #239 T4: authorization can disappear between HTTP admission and the
+// actual authenticated transaction commit. Refusal must not commit either a
+// terminal observation or the assertion that an old worker cannot late-write.
+#[test]
+fn stop239_guarded_reconcile_and_finish_roll_back_on_commit_refusal() {
+    let (_root, c) = prepared();
+    let f = fixture(identity(THREAD, "target"), false);
+    let claim = start(&c, &f);
+    let k = claim.record().reference().clone();
+    let worker = claim.into_worker();
+    drop(
+        worker
+            .boundary()
+            .try_enter(std::time::Instant::now() + Duration::from_secs(1))
+            .unwrap(),
+    );
+    let completed = worker.completed().unwrap();
+    assert_eq!(
+        mark_dispatch_finished_guarded(&c, &k, &completed, |_| Err(Refusal::NotEligible)).err(),
+        Some(Refusal::NotEligible)
+    );
+    let unchanged = read_attempt(&c, &k.target).unwrap().unwrap();
+    assert_eq!(unchanged.reference(), &k);
+    assert!(!unchanged.dispatch_done());
+    assert_eq!(hold_count(&c), 1);
+
+    let proof = post(&f, StopTerminal::OtherTerminal);
+    let sampled = FreshStopProof::test_sample(
+        proof.clone(),
+        std::time::Instant::now(),
+        unchanged
+            .stop_read_request(StopReadPurpose::ObserveTerminal)
+            .unwrap(),
+    );
+    assert_eq!(
+        record_terminal_guarded(&c, &k, sampled, |_| Err(Refusal::NotEligible)).err(),
+        Some(Refusal::NotEligible)
+    );
+    let unchanged = read_attempt(&c, &k.target).unwrap().unwrap();
+    assert_eq!(unchanged.reference(), &k);
+    assert_eq!(unchanged.phase(), Phase::Claimed);
+    assert_eq!(hold_count(&c), 1);
+
+    let finished = mark_dispatch_finished_guarded(&c, &k, &completed, |commit| commit()).unwrap();
+    let sampled = FreshStopProof::test_sample(
+        proof,
+        std::time::Instant::now(),
+        finished
+            .stop_read_request(StopReadPurpose::ObserveTerminal)
+            .unwrap(),
+    );
+    let natural =
+        record_terminal_guarded(&c, finished.reference(), sampled, |commit| commit()).unwrap();
+    assert_eq!(natural.phase(), Phase::TerminalVerified);
+    assert!(natural.dispatch_done());
+    assert_eq!(hold_count(&c), 1);
+}
+
+/// Test-only cross-DAO fixture: real dedicated claim, terminal proof and worker
+/// completion. It deliberately stops before the explicit scoped resume.
+#[cfg(windows)]
+pub(crate) fn prepare_native_fifo_review_fixture(
+    c: &Connection,
+    thread: &str,
+) -> (AttemptRef, StopProof) {
+    c.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('remote.host_id',?1)",
+        [HOST],
+    )
+    .unwrap();
+    let f = fixture(identity(thread, "native-fifo-stop-turn"), false);
+    let claim = start(c, &f);
+    let orig = claim.record().reference().clone();
+    let worker = claim.into_worker();
+    let entered = worker
+        .boundary()
+        .try_enter(std::time::Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    let r = record_dispatch(c, &orig, &worker, DispatchObservation::MayHaveActed).unwrap();
+    drop(entered);
+    let r = mark_dispatch_finished(c, r.reference(), &worker.completed().unwrap()).unwrap();
+    let proof = post(&f, StopTerminal::OtherTerminal);
+    let sample = FreshStopProof::test_sample(
+        proof.clone(),
+        std::time::Instant::now(),
+        r.stop_read_request(StopReadPurpose::ObserveTerminal)
+            .unwrap(),
+    );
+    let terminal = record_terminal(c, r.reference(), sample).unwrap();
+    assert_eq!(terminal.phase(), Phase::TerminalVerified);
+    assert!(terminal.dispatch_done());
+    (terminal.reference().clone(), proof)
+}
+
+#[cfg(windows)]
+pub(crate) fn resume_native_fifo_review_fixture(
+    c: &Connection,
+    reference: &AttemptRef,
+    proof: StopProof,
+) {
+    let a = read_attempt(c, &reference.target).unwrap().unwrap();
+    let sample = FreshStopProof::test_sample(
+        proof,
+        std::time::Instant::now(),
+        a.stop_read_request(StopReadPurpose::Resume).unwrap(),
+    );
+    let resumed = resume_verified_attempt(c, reference, sample, |commit| commit()).unwrap();
+    assert_eq!(resumed.phase(), Phase::Resumed);
+}

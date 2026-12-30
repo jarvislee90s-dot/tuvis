@@ -2239,9 +2239,8 @@ impl ActionStore {
                 })
                 .transpose()?;
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(((inserted, priority), running, persistent))
         });
@@ -2273,9 +2272,8 @@ impl ActionStore {
             let cleared = dao::clear_queue_pause_owned_conn(c, &key.thread_id, pause_token)
                 .map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((cleared, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2318,6 +2316,11 @@ impl ActionStore {
                 |row| row.get(0),
             ).map_err(db_err)
         })
+    }
+
+    /// Unlike legacy pause reasons, an unresolved Stop cannot be bypassed.
+    pub(crate) fn windows_stop_held(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+        self.with(|c| dao::has_windows_stop_hold_conn(c, &key.thread_id).map_err(db_err))
     }
 
     /// 读 Thread 暂停状态（None = 未暂停）。
@@ -2443,9 +2446,7 @@ impl ActionStore {
                     (Some(_), true) => QueuePauseClear::Stale,
                 };
                 let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-                let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                    .map_err(db_err)?
-                    .is_empty();
+                let persistent = dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 return Ok((outcome, running, persistent));
             };
@@ -2494,9 +2495,7 @@ impl ActionStore {
                 }
             }
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent = dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             let outcome = if cleared {
                 QueuePauseClear::Cleared
@@ -2603,9 +2602,8 @@ impl ActionStore {
         let result = self.with(|c| {
             let claimed = dao::claim_stop_attempt_conn(c, action_id, now_ms()).map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((claimed, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2628,9 +2626,8 @@ impl ActionStore {
             let resolved = dao::resolve_stop_attempt_unknown_conn(c, action_id, reason, now_ms())
                 .map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((resolved, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2651,9 +2648,8 @@ impl ActionStore {
             let released =
                 dao::release_stop_attempt_conn(c, action_id, now_ms()).map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((released, running, persistent))
         });
         finish_stop_write(ticket, result)

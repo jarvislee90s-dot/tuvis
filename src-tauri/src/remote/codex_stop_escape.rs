@@ -8,6 +8,11 @@
 //!   `request_user_input` 判为 `interrupted`（保留暂停令牌，避免旧队列自动抢发）；
 //!   其余一律返回 `uncertain`，且不清除 `compat_outstanding`。
 
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) mod windows_admission;
+pub(crate) mod windows_attempt_dto;
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) mod windows_ledger;
 pub(crate) mod windows_route;
 
 use serde::Serialize;
@@ -53,6 +58,9 @@ pub struct StopEscapeInfo {
     /// Caller-only target. Never put it on the shared SSE projection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<windows_route::StopTarget>,
+    /// Lift to the caller-only top-level projection; never serialize it recursively in SSE.
+    #[serde(skip)]
+    pub stop_attempt: Option<windows_attempt_dto::StopAttemptDto>,
     pub available: bool,
     pub channel: StopEscapeChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +80,7 @@ impl StopEscapeInfo {
     pub fn desktop_ipc() -> Self {
         Self {
             target: None,
+            stop_attempt: None,
             available: true,
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
@@ -86,6 +95,7 @@ impl StopEscapeInfo {
     pub fn narrow_ui_ready() -> Self {
         Self {
             target: None,
+            stop_attempt: None,
             available: true,
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
@@ -106,6 +116,7 @@ impl StopEscapeInfo {
         };
         Self {
             target: None,
+            stop_attempt: None,
             available: false,
             channel: StopEscapeChannel::None,
             reason_code: Some(code),

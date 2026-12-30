@@ -287,6 +287,7 @@ impl Reader {
     }
     // After acquiring InvokePattern, re-read the *actual raw parent chain* on the same element,
     // not cached indexes or a second element found by name. No COM call after this proof except Invoke.
+    #[cfg(feature = "codex-ordinary-native")]
     pub fn still_scoped(
         &self,
         frame: &Frame,

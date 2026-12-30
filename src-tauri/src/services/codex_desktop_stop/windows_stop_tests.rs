@@ -466,3 +466,40 @@ fn stop239_t2_probe_final_identity_is_unknown_on_lock_or_incomplete_read() {
         assert_eq!(probe_final_identity(&Err::<(), _>(err)), None);
     }
 }
+
+#[test]
+fn stop239_claimed_invoke_checks_noop_expiry_and_retains_worker_guard() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    struct Guard<'a>(&'a Cell<bool>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.set(true)
+        }
+    }
+    for (authorized, claimed, expired, expected) in [
+        (true, true, false, 1),
+        (false, true, false, 0),
+        (true, false, false, 0),
+        (true, true, true, 0),
+    ] {
+        let ended = Cell::new(false);
+        let count = Cell::new(0);
+        let guard = claimed.then(|| Guard(&ended));
+        invoke_guarded(
+            authorized,
+            guard,
+            if expired {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(1)
+            },
+            || {
+                assert!(!ended.get(), "actual provider call must own the boundary");
+                count.set(count.get() + 1);
+            },
+        );
+        assert_eq!(count.get(), expected);
+        assert_eq!(ended.get(), claimed);
+    }
+}

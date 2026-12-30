@@ -94,6 +94,8 @@ impl OrdinaryDevRuntime {
     ///
     /// 返回撤销条数。只清内存簿，不写账本、不删持久事实、不改道已登记动作。
     pub(crate) fn advance_settings_epoch(&self) -> usize {
+        #[cfg(all(windows, feature = "codex-ordinary-native"))]
+        let _stop = changing_stop_runtime();
         // **同一把簿锁内**推进 epoch 并清簿：否则「推进后、清簿前」新签的 offer
         // 会带着新 epoch 入簿却逃过本次撤销（老 offer 也可能在新 epoch 下残留）。
         let mut inner = book().lock().unwrap_or_else(|error| error.into_inner());
@@ -263,6 +265,8 @@ pub(crate) fn install_runtime_with_reader_root(
     codex_home: std::path::PathBuf,
     settings_epoch: u64,
 ) -> Arc<OrdinaryDevRuntime> {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     let reader_data_root =
         reader_data_root.unwrap_or_else(|| std::path::PathBuf::from(&store_root_id));
     let runtime = Arc::new(OrdinaryDevRuntime {
@@ -881,6 +885,46 @@ pub(crate) fn install_runtime_from_process() -> Option<Arc<OrdinaryDevRuntime>> 
     })
 }
 
+// Windows Stop snapshots the host recovery gate as well as runtime/settings
+// generations. Mutating these facts and entering a Stop commit/first poll
+// share this short lock. Never acquire DeviceStore or await under this lock.
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+static STOP_RUNTIME_CHANGE: std::sync::Mutex<u64> = std::sync::Mutex::new(1);
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+fn changing_stop_runtime() -> std::sync::MutexGuard<'static, u64> {
+    let mut serial = STOP_RUNTIME_CHANGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *serial = serial.saturating_add(1);
+    serial
+}
+
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) fn stop239_runtime_stamp() -> Option<(u64, u64, u64)> {
+    let serial = STOP_RUNTIME_CHANGE.try_lock().ok()?;
+    let slot = runtime_slot().try_lock().ok()?;
+    let r = slot.as_ref()?;
+    (shared_write_gate_open() && *serial < u64::MAX)
+        .then(|| (r.start_generation, r.settings_epoch(), *serial))
+}
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) fn with_stop239_runtime<T>(
+    expected: (u64, u64, u64),
+    action: impl FnOnce() -> T,
+) -> Option<T> {
+    let serial = STOP_RUNTIME_CHANGE.try_lock().ok()?;
+    let slot = runtime_slot().try_lock().ok()?;
+    let r = slot.as_ref()?;
+    if !shared_write_gate_open()
+        || *serial == u64::MAX
+        || (r.start_generation, r.settings_epoch(), *serial) != expected
+    {
+        return None;
+    }
+    drop(slot);
+    Some(action())
+}
+
 /// 当前普通运行许可（未装配 = `None`：普通构建未编入或启动未装配时一律拒绝）。
 pub(crate) fn runtime() -> Option<Arc<OrdinaryDevRuntime>> {
     runtime_slot()
@@ -892,6 +936,8 @@ pub(crate) fn runtime() -> Option<Arc<OrdinaryDevRuntime>> {
 /// 清空运行许可与 offer 簿（仅测试与进程退出清理）。
 #[allow(dead_code)]
 pub(crate) fn reset_runtime() {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     *runtime_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
@@ -2789,10 +2835,14 @@ fn recovery_code(state: RecoveryState) -> u64 {
 /// 恢复成功才 `mark_recovered_ready()`：否则上一轮监听留下的 Ready 会让新监听
 /// 在恢复完成前就放行普通原生资格。
 pub(crate) fn mark_recovering() {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     RECOVERY_STATE.store(recovery_code(RecoveryState::Unrecovered), Ordering::SeqCst);
 }
 
 pub(crate) fn mark_recovered_ready() {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     RECOVERY_STATE.store(recovery_code(RecoveryState::Ready), Ordering::SeqCst);
 }
 
@@ -2850,11 +2900,15 @@ pub(crate) fn tests_offer_with_epoch(
 /// 测试：把就绪状态复位为「未恢复」（模拟启动后尚未完成恢复）。
 #[cfg(test)]
 pub(crate) fn mark_recoverable_for_test_unrecovered() {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     RECOVERY_STATE.store(recovery_code(RecoveryState::Unrecovered), Ordering::SeqCst);
 }
 
 /// 恢复失败：保持未就绪（不发布资格、不清屏障、不重派）。
 pub(crate) fn mark_recovery_failed() {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     RECOVERY_STATE.store(recovery_code(RecoveryState::Failed), Ordering::SeqCst);
 }
 
@@ -2880,6 +2934,8 @@ static WRITE_GATE_FORCED_CLOSED: std::sync::atomic::AtomicBool =
 /// 测试：强制写门关闭/恢复（P0-3「写门关」逐项取证用）。
 #[cfg(all(windows, test))]
 pub(crate) fn force_write_gate_closed(closed: bool) {
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    let _stop = changing_stop_runtime();
     WRITE_GATE_FORCED_CLOSED.store(closed, Ordering::SeqCst);
 }
 

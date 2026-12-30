@@ -7886,3 +7886,131 @@ mod ax_ledger {
         );
     }
 }
+
+#[tokio::test]
+async fn stop239_legacy_send_bypass_and_priority_cannot_pierce_review_hold() {
+    use multi_agents_manager_lib::services::codex_control::{Deadline, PrioritizeOutcome};
+    let h = harness();
+    // Pause exists before any queue row: old behavior allowed direct send with
+    // no older rows. Add the Stop's own hold behind the unrelated manual hold.
+    h.store
+        .set_queue_pause(&h.key, "manual", "manual-outer", None)
+        .unwrap();
+    h.store
+        .set_queue_pause(&h.key, "windows_stop_review", "stop-inner", Some("t"))
+        .unwrap();
+    queued(
+        h.router
+            .send(
+                h.ctx("stop-a", ActionKind::Send),
+                "first".into(),
+                false,
+                true,
+            )
+            .await,
+    );
+    queued(
+        h.router
+            .send(
+                h.ctx("stop-b", ActionKind::Send),
+                "second".into(),
+                false,
+                true,
+            )
+            .await,
+    );
+    assert_eq!(h.dispatch.send_count(), 0);
+    let lock = h.router.thread_dispatch_lock(&h.key).lock_owned().await;
+    assert!(matches!(
+        h.router
+            .prioritize_queued("stop-b", &h.key, Deadline::none(), lock)
+            .await,
+        PrioritizeOutcome::StillQueued("windows_stop_review")
+    ));
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 0);
+    for id in ["stop-a", "stop-b"] {
+        assert_eq!(h.state_of(id), ActionState::Queued);
+    }
+    assert_eq!(
+        h.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM codex_bypass_grant WHERE action_id IN ('stop-a','stop-b')",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        h.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM codex_queue_pause WHERE thread_id=?1",
+                [THREAD],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn stop239_async_single_and_group_bypass_are_rejected_before_dispatch() {
+    use multi_agents_manager_lib::services::codex_control::{router::EffectSettlement, Deadline};
+    use multi_agents_manager_lib::services::codex_desktop_ipc::async_question::{
+        AsyncAnswerCommand, AsyncAnswerEntry,
+    };
+    let h = harness();
+    h.store
+        .set_queue_pause(&h.key, "windows_stop_review", "review", Some("t"))
+        .unwrap();
+    for group in [false, true] {
+        let id = if group { "stop-group" } else { "stop-single" };
+        let command = AsyncAnswerCommand {
+            question_key: "q1".into(),
+            context_token: "c1".into(),
+            answer: "first".into(),
+            bypass_paused_queue: true,
+            answers: if group {
+                vec![
+                    AsyncAnswerEntry {
+                        question_key: "q1".into(),
+                        context_token: "c1".into(),
+                        answer: "first".into(),
+                    },
+                    AsyncAnswerEntry {
+                        question_key: "q2".into(),
+                        context_token: "c2".into(),
+                        answer: "second".into(),
+                    },
+                ]
+            } else {
+                vec![]
+            },
+            acknowledged_answered: vec![],
+        };
+        let result = completed(
+            h.router
+                .answer_async(
+                    h.ctx(id, ActionKind::AsyncQuestion),
+                    command,
+                    Deadline::none(),
+                    EffectSettlement::default(),
+                )
+                .await,
+        );
+        assert_eq!(result.delivery, Delivery::NotSent);
+        assert_eq!(result.reason_code.as_deref(), Some("windows_stop_review"));
+        assert_eq!(h.state_of(id), ActionState::Rejected);
+    }
+    assert_eq!(h.dispatch.send_count(), 0);
+    assert_eq!(h.dispatch.respond_count(), 0);
+    assert_eq!(
+        h.store.queue_pause(&h.key).unwrap().unwrap().pause_reason,
+        "windows_stop_review"
+    );
+}

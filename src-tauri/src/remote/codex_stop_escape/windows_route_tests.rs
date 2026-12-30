@@ -106,3 +106,54 @@ fn stop239_possible_write_or_policy_denial_never_probes_second_channel() {
     assert_eq!(observations, 1);
     assert!(matches!(route,StopRoute::Unavailable(ref r) if r=="stop_windows_profile_unverified"));
 }
+
+#[test]
+fn stop239_reconnect_uses_independent_verified_turn_not_absent_ipc_active_turn() {
+    let mut facts = live();
+    facts.connected = false;
+    facts.fresh = false;
+    facts.active_turn = None;
+    // A persisted fence hints t1. The formal reader must actually see t1,
+    // and the reviewed UIA reader must independently bind that exact turn.
+    let result = resolve_stop_route(scope(), Ok(facts.clone()), Some("t1"), false, || {
+        Ok(("t1".into(), "identity-witness".into()))
+    });
+    assert!(matches!(result, StopRoute::WindowsNarrow(ref f) if f.turn == "t1"));
+    for (formal, uia) in [(None, "t1"), (Some("t2"), "t1"), (Some("t1"), "t2")] {
+        assert!(matches!(
+            resolve_stop_route(scope(),Ok(facts.clone()),formal,false,|| Ok((uia.into(),"identity-witness".into()))),
+            StopRoute::Unavailable(ref reason) if reason == "stop_target_unverified"
+        ));
+    }
+    // Reconnect during qualification must not be interpreted as the old route:
+    // verified IPC wins; equality comparison against a confirmed narrow target fails.
+    assert!(matches!(
+        resolve_stop_route(scope(), Ok(live()), Some("t1"), false, || panic!(
+            "must use actual IPC instead"
+        )),
+        StopRoute::Ipc(_)
+    ));
+}
+
+#[test]
+fn stop239_narrow_candidate_cannot_rebind_confirmed_ipc_generation() {
+    let before = live();
+    assert!(same_stop_ipc_generation(&before, &before));
+    let mut policy = before.clone();
+    policy.policy_version += 1;
+    let mut write = before.clone();
+    write.write_generation += 1;
+    let mut reconnect = before.clone();
+    reconnect.connection_epoch += 1;
+    let mut gone = before.clone();
+    gone.connected = false;
+    let mut owner = before.clone();
+    owner.owner_generation += 1;
+    let mut turn = before.clone();
+    turn.active_turn = Some("another".into());
+    let mut changed_policy = before.clone();
+    changed_policy.operation.allowed = !changed_policy.operation.allowed;
+    for after in [policy, write, reconnect, gone, owner, turn, changed_policy] {
+        assert!(!same_stop_ipc_generation(&before, &after));
+    }
+}

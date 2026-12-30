@@ -2243,6 +2243,14 @@ fn api_router_with_events(
             post(super::codex_ipc::interrupt_turn),
         )
         .route(
+            "/codex/stop-attempt/reconcile",
+            post(super::codex_ipc::reconcile_stop_attempt),
+        )
+        .route(
+            "/codex/stop-attempt/resume",
+            post(super::codex_ipc::resume_stop_attempt),
+        )
+        .route(
             "/codex/turn/continue",
             post(super::codex_ipc::continue_turn),
         )
