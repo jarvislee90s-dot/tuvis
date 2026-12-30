@@ -763,3 +763,365 @@ fn p08_oversized_projectable_row_still_rejects_whole_page() {
     );
     f.assert_static();
 }
+
+// #239 integration: a real isolated reader with a real bound SQLite + pinned rollout
+// fixture. These tests must run on Windows; a Linux parser harness is not equivalent.
+fn stop239_prepare(f: &Fixture) -> (protocol::Expected, protocol::StopPreProof, Vec<u8>) {
+    use std::io::Write;
+    let db = rusqlite::Connection::open(&f.history).unwrap();
+    db.execute(
+        "UPDATE thread_turns SET status='inProgress' WHERE turn_id='turn-a'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&f.rollout)
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}})
+    )
+    .unwrap();
+    drop(file);
+    let expected = f.expected();
+    let (code, reply) = invoke(request(
+        "CaptureStopProofA",
+        json!({"expected":expected,"target_turn_id":"turn-a"}),
+    ));
+    assert_eq!(code, 0, "{reply}");
+    let pre: protocol::StopPreProof = serde_json::from_value(reply["result"].clone()).unwrap();
+    assert!(pre.eligible(&expected, "turn-a"));
+    (expected, pre, std::fs::read(&f.rollout).unwrap())
+}
+fn stop239_status(f: &Fixture, status: &str) {
+    let db = rusqlite::Connection::open(&f.history).unwrap();
+    db.execute(
+        "UPDATE thread_turns SET status=?1 WHERE turn_id='turn-a'",
+        [status],
+    )
+    .unwrap();
+}
+fn stop239_append(f: &Fixture, rec: Value) {
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f.rollout)
+            .unwrap(),
+        "{rec}"
+    )
+    .unwrap();
+}
+
+#[test]
+fn stop239_real_bound_terminal_and_sql_identity() {
+    let _lock = lock();
+    for (event, status, terminal) in [
+        (
+            "turn_aborted",
+            "interrupted",
+            protocol::StopTerminal::Interrupted,
+        ),
+        (
+            "task_complete",
+            "completed",
+            protocol::StopTerminal::OtherTerminal,
+        ),
+    ] {
+        let f = Fixture::new();
+        let (expected, pre, _) = stop239_prepare(&f);
+        stop239_append(
+            &f,
+            json!({"type":"event_msg","payload":{"type":event,"turn_id":"turn-a"}}),
+        );
+        stop239_status(&f, status);
+        let call = || {
+            invoke(request(
+                "ReadStopProofA",
+                json!({"expected":expected,"pre":pre}),
+            ))
+        };
+        let (code, reply) = call();
+        assert_eq!(code, 0, "{reply}");
+        let proof: protocol::StopProof = serde_json::from_value(reply["result"].clone()).unwrap();
+        assert_eq!(proof.validated_terminal(&expected, &pre), Some(terminal));
+        assert!(proof.terminal_end.0.unwrap() > pre.watermark.file_len);
+        // Same turn text is insufficient when SQLite source ordinal is no longer original.
+        let db = rusqlite::Connection::open(&f.history).unwrap();
+        db.execute(
+            "UPDATE thread_turns SET rollout_ordinal=rollout_ordinal+1 WHERE turn_id='turn-a'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let (code, reply) = call();
+        assert_ne!(code, 0, "{reply}");
+    }
+}
+
+#[test]
+fn stop239_real_bound_ambiguous_pending_and_changed_file_never_verify() {
+    let _lock = lock();
+    for failure in [
+        "old_abort",
+        "partial_tail",
+        "prefix_rewrite",
+        "swap",
+        "pending",
+        "ambiguous_sql",
+        "new_turn",
+        "wrong_scope",
+    ] {
+        let f = Fixture::new();
+        let (expected, pre, original) = stop239_prepare(&f);
+        if failure == "pending" {
+            stop239_append(
+                &f,
+                json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{}"}}),
+            );
+        }
+        stop239_append(
+            &f,
+            json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":if failure=="old_abort" {"other"} else {"turn-a"}}}),
+        );
+        stop239_status(&f, "interrupted");
+        match failure {
+            "partial_tail" => {
+                use std::io::Write;
+                write!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&f.rollout)
+                        .unwrap(),
+                    "{{"
+                )
+                .unwrap();
+            }
+            "prefix_rewrite" => {
+                let mut data = std::fs::read(&f.rollout).unwrap();
+                let offset = original
+                    .windows(b"ROLLOUT_SENTINEL".len())
+                    .position(|v| v == b"ROLLOUT_SENTINEL")
+                    .unwrap();
+                data[offset] = b'X';
+                std::fs::write(&f.rollout, data).unwrap();
+            }
+            "swap" => {
+                let saved = f.rollout.with_extension("previous");
+                std::fs::rename(&f.rollout, &saved).unwrap();
+                std::fs::copy(saved, &f.rollout).unwrap();
+            }
+            "ambiguous_sql" => {
+                let db = rusqlite::Connection::open(&f.history).unwrap();
+                db.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,status) VALUES(?1,'duplicate',1,'completed')",[THREAD]).unwrap();
+            }
+            "new_turn" => {
+                stop239_append(
+                    &f,
+                    json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"new"}}),
+                );
+                let db = rusqlite::Connection::open(&f.history).unwrap();
+                db.execute("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,status) VALUES(?1,'new',2,'inProgress')",[THREAD]).unwrap();
+            }
+            "wrong_scope" => {}
+            _ => {}
+        }
+        let mut req_expected = expected.clone();
+        if failure == "wrong_scope" {
+            req_expected.session_meta.id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into();
+        }
+        let (code, reply) = invoke(request(
+            "ReadStopProofA",
+            json!({"expected":req_expected,"pre":pre}),
+        ));
+        if code == 0 {
+            let proof: protocol::StopProof =
+                serde_json::from_value(reply["result"].clone()).unwrap();
+            assert!(
+                proof.validated_terminal(&expected, &pre).is_none(),
+                "{failure}: {reply}"
+            );
+            assert!(
+                matches!(failure, "pending" | "new_turn"),
+                "{failure}: unexpected success {reply}"
+            );
+        } else {
+            assert!(
+                !reply["ok"].as_bool().unwrap_or(false),
+                "{failure}: {reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stop239_exhausted_shared_deadline_never_starts_reader() {
+    use multi_agents_manager_lib::remote::codex_native_queue_reader::reader_client::{
+        ReaderCall, ReaderCancelFlag, ReaderClientError, ReaderOperation,
+    };
+    let _lock = lock();
+    let f = Fixture::new();
+    let client =
+        ProcessReaderClient::with_executable_for_tests(env!("CARGO_BIN_EXE_tuvis")).unwrap();
+    let call = ReaderCall::new(
+        THREAD,
+        ReaderOperation::CaptureStopProofA {
+            expected: f.expected(),
+            target_turn_id: "turn-a".into(),
+        },
+    );
+    let cancel = ReaderCancelFlag::new();
+    let expired = std::time::Instant::now() - Duration::from_millis(1);
+    assert!(matches!(
+        client.capture_fresh_stop_proof(&call, &cancel, expired),
+        Err(ReaderClientError::TimedOut { .. })
+    ));
+    // A raw observation cannot mint a typed purpose-bound FreshStopProof.
+    // The supervisor enforces the same remaining deadline for a post-read.
+    let (expected, pre, _) = stop239_prepare(&f);
+    let post = ReaderCall::new(THREAD, ReaderOperation::ReadStopProofA { expected, pre });
+    assert!(matches!(
+        client.run_once_before(&post, &cancel, expired),
+        Err(ReaderClientError::TimedOut { .. })
+    ));
+}
+
+#[test]
+fn stop239_real_bound_concurrent_state_index_redirect_archive_source_rejected() {
+    use multi_agents_manager_lib::remote::codex_native_queue_reader::reader_client::{
+        run_test_session, ReaderCall, ReaderOperation, TestSpawnOptions,
+    };
+    use std::sync::Arc;
+
+    let _lock = lock();
+    for change in [
+        "UPDATE threads SET rollout_path='C:\\different\\rollout.jsonl'",
+        "UPDATE threads SET archived=1",
+        "UPDATE threads SET source='cli'",
+    ] {
+        let f = fixture::WalFixture::new();
+        let (expected, pre, _) = stop239_prepare(&f.fixture);
+        stop239_append(
+            &f.fixture,
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-a"}}),
+        );
+        stop239_status(&f.fixture, "completed");
+        let client = Arc::new(
+            ProcessReaderClient::with_executable_for_tests(env!("CARGO_BIN_EXE_tuvis")).unwrap(),
+        );
+        let run = run_test_session(
+            client,
+            ReaderCall::new(
+                THREAD,
+                ReaderOperation::ReadStopProofA {
+                    expected: expected.clone(),
+                    pre: pre.clone(),
+                },
+            ),
+            Some(Duration::from_secs(15)),
+            TestSpawnOptions {
+                test: protocol::TestOptions {
+                    counts: true,
+                    checkpoint: protocol::Nullable(Some(
+                        protocol::ReaderCheckpoint::AfterRolloutVerified,
+                    )),
+                },
+                forbid_inherited_handle: None,
+            },
+        );
+        let reached = run.wait_ready(Duration::from_secs(10));
+        if reached.is_none() {
+            run.resume();
+            let (result, _) = run.join();
+            panic!("actual reader did not reach checkpoint: {result:?}");
+        }
+        // The first state-row read and rollout identity pin are already completed.
+        // Commit a real SQLite change without touching that original rollout or turn.
+        let changed = f.state_writer.execute(change, []);
+        run.resume();
+        let (result, _) = run.join();
+        assert_eq!(changed.unwrap(), 1);
+        if let Ok(outcome) = result {
+            let protocol::ReaderSuccess::ReadStopProofA(proof) = outcome.result else {
+                panic!("unexpected operation response");
+            };
+            assert!(
+                proof.validated_terminal(&expected, &pre).is_none(),
+                "stale index was used as terminal proof: {change}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stop239_real_bound_history_view_and_case_alias_do_not_fall_back_to_state() {
+    let _lock = lock();
+    for ddl in [
+        "CREATE VIEW thread_turns AS SELECT 'unrelated' AS thread_id, 'other' AS turn_id, 1 AS rollout_ordinal, 'completed' AS status;",
+        "CREATE TABLE THREAD_TURNS(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT);",
+    ] {
+        let f = Fixture::new();
+        let state = rusqlite::Connection::open(&f.state).unwrap();
+        state
+            .execute_batch("CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT);")
+            .unwrap();
+        state.execute(
+            "INSERT INTO thread_turns VALUES(?1,'turn-a',1,'inProgress')",
+            [THREAD],
+        ).unwrap();
+        drop(state);
+        let history = rusqlite::Connection::open(&f.history).unwrap();
+        history.execute_batch("DROP TABLE thread_turns;").unwrap();
+        history.execute_batch(ddl).unwrap();
+        drop(history);
+        stop239_append(
+            &f,
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}),
+        );
+        let (code, reply) = invoke(request(
+            "CaptureStopProofA",
+            json!({"expected":f.expected(),"target_turn_id":"turn-a"}),
+        ));
+        assert_ne!(code, 0, "unsupported history object was treated as absence: {reply}");
+    }
+}
+
+#[test]
+fn stop239_real_bound_completed_sql_with_missing_or_late_output_never_verifies() {
+    let _lock = lock();
+    for late in [false, true] {
+        let f = Fixture::new();
+        let (expected, pre, _) = stop239_prepare(&f);
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":json!({"questions":[{"id":"q1","question":"Choose"}]}).to_string()}});
+        let done =
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-a"}});
+        stop239_append(&f, ask);
+        if late {
+            stop239_append(&f, done);
+            stop239_append(
+                &f,
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":json!({"answers":{"q1":{"answers":["A"]}}}).to_string()}}),
+            );
+        } else {
+            stop239_append(
+                &f,
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q"}}),
+            );
+            stop239_append(&f, done);
+        }
+        stop239_status(&f, "completed");
+        let (code, reply) = invoke(request(
+            "ReadStopProofA",
+            json!({"expected":expected,"pre":pre}),
+        ));
+        if code == 0 {
+            let proof: protocol::StopProof =
+                serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(proof.pending, protocol::StopPending::Unknown);
+            assert!(proof.validated_terminal(&expected, &pre).is_none());
+        }
+    }
+}

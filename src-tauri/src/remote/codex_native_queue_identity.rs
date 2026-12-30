@@ -198,6 +198,8 @@ pub(super) fn execute_reader_operation(
         ReaderArgs::CaptureWatermarkA(expected) => &expected.roots,
         ReaderArgs::VerifyWatermarkA(args) => &args.expected.roots,
         ReaderArgs::ReadAppendEvidenceA(args) => &args.expected.roots,
+        ReaderArgs::CaptureStopProofA(args) => &args.expected.roots,
+        ReaderArgs::ReadStopProofA(args) => &args.expected.roots,
     };
     crate::remote::codex_native_queue_reader::process::check_startup_scope(
         &startup,
@@ -1809,7 +1811,11 @@ fn run_reader_typed_with_scope(
         (
             ReaderSuccess::ResolveApprovedA(_),
             ReaderOp::ResolveApprovedA
-        ) | (ReaderSuccess::VerifyBoundA, ReaderOp::VerifyBoundA)
+        ) | (
+            ReaderSuccess::CaptureStopProofA(_),
+            ReaderOp::CaptureStopProofA
+        ) | (ReaderSuccess::ReadStopProofA(_), ReaderOp::ReadStopProofA)
+            | (ReaderSuccess::VerifyBoundA, ReaderOp::VerifyBoundA)
             | (ReaderSuccess::ReadMessagesA(_), ReaderOp::ReadMessagesA)
             | (ReaderSuccess::ReadBusyA(_), ReaderOp::ReadBusyA)
             | (

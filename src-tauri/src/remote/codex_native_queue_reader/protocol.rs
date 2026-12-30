@@ -178,10 +178,12 @@ pub enum ReaderOp {
     CaptureWatermarkA,
     VerifyWatermarkA,
     ReadAppendEvidenceA,
+    CaptureStopProofA,
+    ReadStopProofA,
 }
 
 impl ReaderOp {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::ResolveApprovedA,
         Self::VerifyBoundA,
         Self::ReadMessagesA,
@@ -189,6 +191,8 @@ impl ReaderOp {
         Self::CaptureWatermarkA,
         Self::VerifyWatermarkA,
         Self::ReadAppendEvidenceA,
+        Self::CaptureStopProofA,
+        Self::ReadStopProofA,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -200,6 +204,8 @@ impl ReaderOp {
             Self::CaptureWatermarkA => "CaptureWatermarkA",
             Self::VerifyWatermarkA => "VerifyWatermarkA",
             Self::ReadAppendEvidenceA => "ReadAppendEvidenceA",
+            Self::CaptureStopProofA => "CaptureStopProofA",
+            Self::ReadStopProofA => "ReadStopProofA",
         }
     }
 
@@ -213,6 +219,7 @@ impl ReaderOp {
             Self::CaptureWatermarkA => MAX_RESPONSE_BYTES_CAPTURE_WATERMARK,
             Self::VerifyWatermarkA => MAX_RESPONSE_BYTES_VERIFY_WATERMARK,
             Self::ReadAppendEvidenceA => MAX_RESPONSE_BYTES_READ_APPEND_EVIDENCE,
+            Self::CaptureStopProofA | Self::ReadStopProofA => 4 * 1024,
         }
     }
 }
@@ -455,6 +462,144 @@ pub struct ReadAppendEvidenceArgs {
     pub stored_user_end: Nullable<u64>,
 }
 
+/// #239 proof-only operation. No body or path is disclosed in a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopPending {
+    Clear,
+    Present,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopTerminal {
+    Interrupted,
+    OtherTerminal,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopTurnAnchor {
+    pub turn_id: String,
+    pub start_ordinal: u64,
+    pub start_end: u64,
+    pub sql_basis: BusyBasis,
+    pub sql_ordinal: i64,
+    pub pending: StopPending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopPreProof {
+    pub watermark: Watermark,
+    pub anchor: StopTurnAnchor,
+    pub scope_sha256: String,
+}
+
+fn stop_digest<T: Serialize>(value: &T) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(value).ok()?;
+    Some(
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+impl StopPreProof {
+    pub fn eligible(&self, expected: &Expected, turn: &str) -> bool {
+        self.watermark.validate(&expected.session_meta.id)
+            && self.watermark.file_created != 0
+            && expected.validate(&expected.session_meta.id).is_ok()
+            && self.watermark.file_id == expected.rollout.file_id
+            && is_bounded_text(turn, MAX_TURN_ID_UTF8_BYTES)
+            && self.anchor.turn_id == turn
+            && self.anchor.start_ordinal > 1
+            && self.anchor.start_ordinal <= self.watermark.record_count
+            && self.anchor.start_end > 0
+            && self.anchor.start_end <= self.watermark.file_len
+            && matches!(self.anchor.sql_basis, BusyBasis::History | BusyBasis::State)
+            && self.anchor.sql_ordinal >= 0
+            && self.anchor.pending != StopPending::Unknown
+            && stop_digest(expected).as_ref() == Some(&self.scope_sha256)
+    }
+
+    pub(crate) fn scope_digest(expected: &Expected) -> Option<String> {
+        stop_digest(expected)
+    }
+    pub(crate) fn binding_digest(&self, expected: &Expected) -> Option<String> {
+        stop_digest(&(expected, self))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopProof {
+    pub target_turn_id: String,
+    pub terminal: StopTerminal,
+    pub terminal_end: Nullable<u64>,
+    pub current_turn_id: String,
+    pub current_sql_basis: BusyBasis,
+    pub current_sql_ordinal: i64,
+    pub busy_state: BusyState,
+    pub pending: StopPending,
+    pub complete: bool,
+    pub same_scope: bool,
+    pub prefix_verified: bool,
+    pub sample_len: u64,
+    pub pre_binding_sha256: String,
+}
+
+impl StopProof {
+    pub fn matches_pre(&self, expected: &Expected, pre: &StopPreProof) -> bool {
+        pre.eligible(expected, &self.target_turn_id)
+            && self.current_sql_basis == pre.anchor.sql_basis
+            && (if self.current_turn_id == self.target_turn_id {
+                self.current_sql_ordinal == pre.anchor.sql_ordinal
+            } else {
+                self.current_sql_ordinal > pre.anchor.sql_ordinal
+            })
+            && self.same_scope
+            && self.prefix_verified
+            && pre.binding_digest(expected).as_ref() == Some(&self.pre_binding_sha256)
+            && self.sample_len >= pre.watermark.file_len
+            && self.sample_len <= MAX_ROLLOUT_SAMPLE_BYTES
+            && match (self.terminal, self.terminal_end.0) {
+                (StopTerminal::None, None) => true,
+                (StopTerminal::Interrupted | StopTerminal::OtherTerminal, Some(end)) => {
+                    end > pre.watermark.file_len && end <= self.sample_len
+                }
+                _ => false,
+            }
+    }
+    pub fn validated_terminal(
+        &self,
+        expected: &Expected,
+        pre: &StopPreProof,
+    ) -> Option<StopTerminal> {
+        (self.matches_pre(expected, pre)
+            && self.complete
+            && self.current_turn_id == self.target_turn_id
+            && self.busy_state == BusyState::Idle
+            && self.pending == StopPending::Clear
+            && self.terminal != StopTerminal::None)
+            .then_some(self.terminal)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureStopProofArgs {
+    pub expected: Expected,
+    pub target_turn_id: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadStopProofArgs {
+    pub expected: Expected,
+    pub pre: StopPreProof,
+}
+
 /// 单一操作的已解析参数（op 与 args 必须严格配对）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderArgs {
@@ -465,6 +610,8 @@ pub enum ReaderArgs {
     CaptureWatermarkA(Expected),
     VerifyWatermarkA(VerifyWatermarkArgs),
     ReadAppendEvidenceA(ReadAppendEvidenceArgs),
+    CaptureStopProofA(CaptureStopProofArgs),
+    ReadStopProofA(ReadStopProofArgs),
 }
 
 impl ReaderArgs {
@@ -477,6 +624,8 @@ impl ReaderArgs {
             Self::CaptureWatermarkA(_) => ReaderOp::CaptureWatermarkA,
             Self::VerifyWatermarkA(_) => ReaderOp::VerifyWatermarkA,
             Self::ReadAppendEvidenceA(_) => ReaderOp::ReadAppendEvidenceA,
+            Self::CaptureStopProofA(_) => ReaderOp::CaptureStopProofA,
+            Self::ReadStopProofA(_) => ReaderOp::ReadStopProofA,
         }
     }
 }
@@ -699,6 +848,12 @@ fn parse_args(op: ReaderOp, args: &str, id: &str) -> Result<ReaderArgs, RequestR
         ReaderOp::VerifyWatermarkA => {
             parse_typed::<VerifyWatermarkArgs>(op, args, id).map(ReaderArgs::VerifyWatermarkA)
         }
+        ReaderOp::CaptureStopProofA => {
+            parse_typed::<CaptureStopProofArgs>(op, args, id).map(ReaderArgs::CaptureStopProofA)
+        }
+        ReaderOp::ReadStopProofA => {
+            parse_typed::<ReadStopProofArgs>(op, args, id).map(ReaderArgs::ReadStopProofA)
+        }
         ReaderOp::ReadAppendEvidenceA => {
             parse_typed::<ReadAppendEvidenceArgs>(op, args, id).map(ReaderArgs::ReadAppendEvidenceA)
         }
@@ -748,6 +903,20 @@ fn validate_args(
                 .map_err(|code| rejection(code, id.clone(), Some(op)))?;
             validate_watermark_pair(&verify.expected, &verify.watermark, thread_id)
                 .map_err(|code| rejection(code, id.clone(), Some(op)))?;
+        }
+        ReaderArgs::CaptureStopProofA(capture) => {
+            if capture.expected.validate(thread_id).is_err()
+                || !is_bounded_text(&capture.target_turn_id, MAX_TURN_ID_UTF8_BYTES)
+            {
+                return Err(invalid_request(id, op));
+            }
+        }
+        ReaderArgs::ReadStopProofA(read) => {
+            if read.expected.validate(thread_id).is_err()
+                || !read.pre.eligible(&read.expected, &read.pre.anchor.turn_id)
+            {
+                return Err(invalid_request(id, op));
+            }
         }
         ReaderArgs::ReadAppendEvidenceA(append) => {
             append
@@ -1126,6 +1295,8 @@ pub enum ReaderSuccess {
     CaptureWatermarkA(Watermark),
     VerifyWatermarkA,
     ReadAppendEvidenceA(AppendEvidence),
+    CaptureStopProofA(StopPreProof),
+    ReadStopProofA(StopProof),
 }
 
 impl ReaderSuccess {
@@ -1138,6 +1309,8 @@ impl ReaderSuccess {
             Self::CaptureWatermarkA(_) => ReaderOp::CaptureWatermarkA,
             Self::VerifyWatermarkA => ReaderOp::VerifyWatermarkA,
             Self::ReadAppendEvidenceA(_) => ReaderOp::ReadAppendEvidenceA,
+            Self::CaptureStopProofA(_) => ReaderOp::CaptureStopProofA,
+            Self::ReadStopProofA(_) => ReaderOp::ReadStopProofA,
         }
     }
 }
@@ -1380,6 +1553,25 @@ pub fn parse_operation_result(
                     return Err(ResponseParseError::ResultShape);
                 }
                 Ok(ReaderSuccess::VerifyWatermarkA)
+            }
+            ReaderOp::CaptureStopProofA => {
+                let result: StopPreProof = serde_json::from_str(value.get())
+                    .map_err(|_| ResponseParseError::ResultShape)?;
+                if !result.watermark.validate(thread_id) {
+                    return Err(ResponseParseError::ResultShape);
+                }
+                Ok(ReaderSuccess::CaptureStopProofA(result))
+            }
+            ReaderOp::ReadStopProofA => {
+                let result: StopProof = serde_json::from_str(value.get())
+                    .map_err(|_| ResponseParseError::ResultShape)?;
+                if !is_bounded_text(&result.target_turn_id, MAX_TURN_ID_UTF8_BYTES)
+                    || !is_bounded_text(&result.current_turn_id, MAX_TURN_ID_UTF8_BYTES)
+                    || !is_lower_hex(&result.pre_binding_sha256, SHA256_HEX_LEN)
+                {
+                    return Err(ResponseParseError::ResultShape);
+                }
+                Ok(ReaderSuccess::ReadStopProofA(result))
             }
             ReaderOp::ReadAppendEvidenceA => {
                 let result: AppendEvidence = serde_json::from_str(value.get())
@@ -2105,5 +2297,135 @@ mod tests {
         // 未知字段必须拒绝。
         let bad = payload.replace("reader_pid", "unknown_field");
         assert!(serde_json::from_str::<DiagnosticCounters>(&bad).is_err());
+    }
+    #[test]
+    fn stop239_strict_durable_proof_scope_and_sql_basis() {
+        let thread = "01234567-89ab-cdef-0123-456789abcdef";
+        let (data, home, state, history, rollout) = if cfg!(windows) {
+            (
+                r"C:\tuvis\data",
+                r"C:\tuvis\codex",
+                r"C:\tuvis\codex\state_5.sqlite",
+                r"C:\tuvis\codex\thread_history_1.sqlite",
+                r"C:\tuvis\codex\sessions\rollout.jsonl",
+            )
+        } else {
+            (
+                "/tuvis/data",
+                "/tuvis/codex",
+                "/tuvis/codex/state_5.sqlite",
+                "/tuvis/codex/thread_history_1.sqlite",
+                "/tuvis/codex/sessions/rollout.jsonl",
+            )
+        };
+        let expected = Expected {
+            roots: Roots {
+                data_root: data.into(),
+                codex_home: home.into(),
+            },
+            root_id: FileId {
+                volume: 1,
+                index: 2,
+            },
+            state: LocatedObject {
+                path: state.into(),
+                file_id: FileId {
+                    volume: 1,
+                    index: 3,
+                },
+            },
+            history: MaybeAbsentObject {
+                path: history.into(),
+                file_id: Nullable(Some(FileId {
+                    volume: 1,
+                    index: 4,
+                })),
+            },
+            rollout: LocatedObject {
+                path: rollout.into(),
+                file_id: FileId {
+                    volume: 1,
+                    index: 5,
+                },
+            },
+            source: "app".into(),
+            originator: ORIGINATOR_CODEX_DESKTOP.into(),
+            session_meta: SessionMetaExpectation {
+                id: thread.into(),
+                source: Nullable(Some("app".into())),
+            },
+        };
+        let pre = StopPreProof {
+            watermark: Watermark {
+                file_id: expected.rollout.file_id,
+                file_created: 3,
+                session_meta_id: thread.into(),
+                file_len: 100,
+                record_count: 2,
+                prefix_sha256: "a".repeat(64),
+            },
+            anchor: StopTurnAnchor {
+                turn_id: "target".into(),
+                start_ordinal: 2,
+                start_end: 100,
+                sql_basis: BusyBasis::History,
+                sql_ordinal: 1,
+                pending: StopPending::Clear,
+            },
+            scope_sha256: StopPreProof::scope_digest(&expected).unwrap(),
+        };
+        assert!(pre.eligible(&expected, "target"));
+        let proof = StopProof {
+            target_turn_id: "target".into(),
+            terminal: StopTerminal::Interrupted,
+            terminal_end: Nullable(Some(130)),
+            current_turn_id: "target".into(),
+            current_sql_basis: BusyBasis::History,
+            current_sql_ordinal: 1,
+            busy_state: BusyState::Idle,
+            pending: StopPending::Clear,
+            complete: true,
+            same_scope: true,
+            prefix_verified: true,
+            sample_len: 130,
+            pre_binding_sha256: pre.binding_digest(&expected).unwrap(),
+        };
+        assert_eq!(
+            proof.validated_terminal(&expected, &pre),
+            Some(StopTerminal::Interrupted)
+        );
+        let mut wrong = proof.clone();
+        wrong.current_sql_ordinal = 2;
+        assert!(!wrong.matches_pre(&expected, &pre));
+        wrong = proof.clone();
+        wrong.current_sql_basis = BusyBasis::State;
+        assert!(!wrong.matches_pre(&expected, &pre));
+        wrong = proof.clone();
+        wrong.current_turn_id = "new".into();
+        wrong.current_sql_ordinal = 2;
+        assert!(wrong.validated_terminal(&expected, &pre).is_none());
+        let mut wrong_expected = expected.clone();
+        wrong_expected.state.file_id.index = 99;
+        assert!(!pre.eligible(&wrong_expected, "target"));
+        let mut wrong_pre = pre.clone();
+        wrong_pre.watermark.prefix_sha256 = "b".repeat(64);
+        assert!(!proof.matches_pre(&expected, &wrong_pre));
+        let mut malformed = serde_json::to_value(&proof).unwrap();
+        malformed.as_object_mut().unwrap().remove("terminal_end");
+        assert!(serde_json::from_value::<StopProof>(malformed).is_err());
+        let old = serde_json::value::to_raw_value(&BusyResult {
+            state: BusyState::Idle,
+            basis: BusyBasis::History,
+        })
+        .unwrap();
+        assert!(parse_operation_result(ReaderOp::ReadStopProofA, &old, thread).is_err());
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut frame = serde_json::json!({"v":1,"id":id,"op":"ReadStopProofA","thread_id":thread,"args":{"expected":expected,"pre":pre}});
+        assert!(parse_request_frame(&serde_json::to_vec(&frame).unwrap()).is_ok());
+        frame["v"] = serde_json::json!(0);
+        assert!(parse_request_frame(&serde_json::to_vec(&frame).unwrap()).is_err());
+        frame["v"] = serde_json::json!(1);
+        frame["id"] = serde_json::json!("bad");
+        assert!(parse_request_frame(&serde_json::to_vec(&frame).unwrap()).is_err());
     }
 }

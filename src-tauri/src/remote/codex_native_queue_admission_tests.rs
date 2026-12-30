@@ -332,6 +332,21 @@ impl super::codex_native_queue_reader::reader_client::ReaderClient for BoundFixt
                 expected: expected.clone(),
                 watermark: watermark.clone(),
             }),
+            ReaderOperation::CaptureStopProofA {
+                expected,
+                target_turn_id,
+            } => ReaderArgs::CaptureStopProofA(
+                crate::remote::codex_native_queue_reader::protocol::CaptureStopProofArgs {
+                    expected: expected.clone(),
+                    target_turn_id: target_turn_id.clone(),
+                },
+            ),
+            ReaderOperation::ReadStopProofA { expected, pre } => ReaderArgs::ReadStopProofA(
+                crate::remote::codex_native_queue_reader::protocol::ReadStopProofArgs {
+                    expected: expected.clone(),
+                    pre: pre.clone(),
+                },
+            ),
             ReaderOperation::ReadAppendEvidenceA {
                 expected,
                 watermark,

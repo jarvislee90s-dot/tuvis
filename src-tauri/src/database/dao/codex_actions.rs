@@ -1143,7 +1143,7 @@ pub(crate) fn clear_queue_pause_owned_conn(
 ) -> rusqlite::Result<bool> {
     let n = conn.execute(
         "DELETE FROM codex_queue_pause \
-         WHERE thread_id = ?1 AND pause_token = ?2",
+         WHERE thread_id = ?1 AND pause_token = ?2 AND pause_reason <> 'windows_stop_review'",
         params![thread_id, pause_token],
     )?;
     Ok(n > 0)
@@ -9376,5 +9376,38 @@ mod tests {
         .unwrap();
         assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 0);
         assert!(queue_pause_conn(&c, THREAD).unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod stop239_pause_guard_tests {
+    use super::*;
+
+    #[test]
+    fn stop239_legacy_cleanup_retains_dedicated_hold() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        let t = "thread";
+        assert!(set_queue_pause_conn(&c, t, "manual", "m", None, 1).unwrap());
+        assert!(set_queue_pause_conn(&c, t, "interrupt_pending", "i", Some("turn"), 2).unwrap());
+        assert!(set_queue_pause_conn(&c, t, "windows_stop_review", "w", Some("turn"), 3).unwrap());
+        assert_eq!(
+            stop_pause_rows_conn(&c, t).unwrap(),
+            vec![(Some("i".into()), Some("turn".into()))]
+        );
+        assert!(clear_queue_pause_owned_conn(&c, t, "m").unwrap());
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, t).unwrap(), 1);
+        assert!(
+            !clear_queue_pause_owned_conn(&c, t, "w").unwrap(),
+            "legacy revert/settle 不得释放专属 token"
+        );
+        assert_eq!(
+            queue_pause_conn(&c, t).unwrap(),
+            Some((3, "windows_stop_review".into(), Some("w".into())))
+        );
+        assert_eq!(
+            queue_pause_view_conn(&c, t).unwrap(),
+            Some(("windows_stop_review".into(), false, Some("w".into())))
+        );
     }
 }

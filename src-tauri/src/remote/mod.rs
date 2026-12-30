@@ -5705,7 +5705,7 @@ static BOOT_ID: Lazy<String> = Lazy::new(|| {
 });
 
 /// 进程生命周期标识（host 载荷下发；只读借用避免克隆）
-fn boot_id() -> &'static str {
+pub(crate) fn boot_id() -> &'static str {
     &BOOT_ID
 }
 

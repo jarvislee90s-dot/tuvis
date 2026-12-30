@@ -677,6 +677,21 @@ impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for B
                 expected: expected.clone(),
                 watermark: watermark.clone(),
             }),
+            ReaderOperation::CaptureStopProofA {
+                expected,
+                target_turn_id,
+            } => ReaderArgs::CaptureStopProofA(
+                crate::remote::codex_native_queue_reader::protocol::CaptureStopProofArgs {
+                    expected: expected.clone(),
+                    target_turn_id: target_turn_id.clone(),
+                },
+            ),
+            ReaderOperation::ReadStopProofA { expected, pre } => ReaderArgs::ReadStopProofA(
+                crate::remote::codex_native_queue_reader::protocol::ReadStopProofArgs {
+                    expected: expected.clone(),
+                    pre: pre.clone(),
+                },
+            ),
             ReaderOperation::ReadAppendEvidenceA {
                 expected,
                 watermark,
@@ -711,6 +726,8 @@ impl crate::remote::codex_native_queue_reader::reader_client::ReaderClient for B
                 ReaderArgs::CaptureWatermarkA(expected) => &expected.roots,
                 ReaderArgs::VerifyWatermarkA(args) => &args.expected.roots,
                 ReaderArgs::ReadAppendEvidenceA(args) => &args.expected.roots,
+                ReaderArgs::CaptureStopProofA(args) => &args.expected.roots,
+                ReaderArgs::ReadStopProofA(args) => &args.expected.roots,
             };
             crate::remote::codex_native_queue_reader::windows_process::check_startup_scope(
                 &startup,

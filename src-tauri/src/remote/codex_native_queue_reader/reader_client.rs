@@ -70,6 +70,14 @@ pub enum ReaderOperation {
         watermark: Watermark,
         gate: WatermarkGate,
     },
+    CaptureStopProofA {
+        expected: Expected,
+        target_turn_id: String,
+    },
+    ReadStopProofA {
+        expected: Expected,
+        pre: protocol::StopPreProof,
+    },
     ReadAppendEvidenceA {
         expected: Expected,
         watermark: Watermark,
@@ -87,6 +95,8 @@ impl ReaderOperation {
             Self::CaptureWatermarkA(_) => ReaderOp::CaptureWatermarkA,
             Self::VerifyWatermarkA { .. } => ReaderOp::VerifyWatermarkA,
             Self::ReadAppendEvidenceA { .. } => ReaderOp::ReadAppendEvidenceA,
+            Self::CaptureStopProofA { .. } => ReaderOp::CaptureStopProofA,
+            Self::ReadStopProofA { .. } => ReaderOp::ReadStopProofA,
         }
     }
 
@@ -103,6 +113,9 @@ impl ReaderOperation {
                 WatermarkGate::CliGate2 => BUDGET_VERIFY_WATERMARK_GATE2_MS,
             },
             Self::ReadAppendEvidenceA { .. } => BUDGET_READ_APPEND_EVIDENCE_MS,
+            Self::CaptureStopProofA { .. } | Self::ReadStopProofA { .. } => {
+                super::stop_deadline::STOP_PROOF_BUDGET_MS
+            }
         };
         Duration::from_millis(millis)
     }
@@ -121,6 +134,13 @@ impl ReaderOperation {
                 watermark,
                 ..
             } => Ok(serde_json::json!({ "expected": expected, "watermark": watermark })),
+            Self::CaptureStopProofA {
+                expected,
+                target_turn_id,
+            } => Ok(serde_json::json!({"expected": expected, "target_turn_id": target_turn_id})),
+            Self::ReadStopProofA { expected, pre } => {
+                Ok(serde_json::json!({"expected": expected, "pre": pre}))
+            }
             Self::ReadAppendEvidenceA {
                 expected,
                 watermark,
@@ -155,6 +175,29 @@ impl ReaderOperation {
             | Self::CaptureWatermarkA(expected) => expected
                 .validate(thread_id)
                 .map_err(|code| ReaderError::new(code, ReaderStage::Request)),
+            Self::CaptureStopProofA {
+                expected,
+                target_turn_id,
+            } => {
+                expected
+                    .validate(thread_id)
+                    .map_err(|code| ReaderError::new(code, ReaderStage::Request))?;
+                if target_turn_id.is_empty()
+                    || target_turn_id.len() > protocol::MAX_TURN_ID_UTF8_BYTES
+                {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+            Self::ReadStopProofA { expected, pre } => {
+                expected
+                    .validate(thread_id)
+                    .map_err(|code| ReaderError::new(code, ReaderStage::Request))?;
+                if !pre.eligible(expected, &pre.anchor.turn_id) {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
             Self::ReadMessagesA { expected, limit } => {
                 if !(1..=protocol::READ_MESSAGES_LIMIT_MAX).contains(limit) {
                     return Err(ReaderError::new(
@@ -257,6 +300,12 @@ pub struct ReaderOutcome {
     pub id: String,
     pub result: ReaderSuccess,
 }
+
+pub use super::stop_deadline::FreshStopPreProof;
+use super::stop_deadline::StopProofDeadline;
+
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) use super::stop_read_proof::FreshStopProof;
 
 /// 到点/取消后的回收观察。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +594,91 @@ impl ProcessReaderClient {
     ) -> Result<ReaderOutcome, ReaderClientError> {
         self.run_once_inner(call, None, Some(cancel), TestRunOptions::default(), None)
             .0
+    }
+
+    /// Stop caller passes its single shared deadline. Never increases the operation budget.
+    pub fn run_once_before(
+        &self,
+        call: &ReaderCall,
+        cancel: &ReaderCancelFlag,
+        deadline: Instant,
+    ) -> Result<ReaderOutcome, ReaderClientError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReaderClientError::TimedOut {
+                cleanup: CleanupObservation::ReapedWithin { elapsed_ms: 0 },
+                elapsed_ms: 0,
+            });
+        }
+        let outcome = self
+            .run_once_inner(
+                call,
+                Some(remaining.min(call.operation.budget())),
+                Some(cancel),
+                TestRunOptions::default(),
+                None,
+            )
+            .0?;
+        if Instant::now() >= deadline {
+            return Err(ReaderClientError::TimedOut {
+                cleanup: CleanupObservation::ReapedWithin { elapsed_ms: 0 },
+                elapsed_ms: 0,
+            });
+        }
+        Ok(outcome)
+    }
+
+    pub fn capture_fresh_stop_proof(
+        &self,
+        call: &ReaderCall,
+        cancel: &ReaderCancelFlag,
+        deadline: Instant,
+    ) -> Result<FreshStopPreProof, ReaderClientError> {
+        let proof_deadline = StopProofDeadline::new(Instant::now(), deadline);
+        if !matches!(&call.operation, ReaderOperation::CaptureStopProofA { .. }) {
+            return Err(ReaderClientError::InvalidCall(ReaderError::new(
+                ReaderErrorCode::InvalidRequest,
+                ReaderStage::Request,
+            )));
+        }
+        let outcome = self.run_once_before(call, cancel, proof_deadline.expires_at())?;
+        let ReaderSuccess::CaptureStopProofA(proof) = outcome.result else {
+            return Err(ReaderClientError::ProtocolViolation(
+                ProtocolViolation::ResultShape,
+            ));
+        };
+        Ok(FreshStopPreProof::from_reader(proof, proof_deadline))
+    }
+
+    /// Uses the original persisted scope and pre-proof of a loaded attempt.
+    /// Read purpose and revision are frozen before spawning; a pre-terminal
+    /// observation can never serve as the explicit resume read.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    #[allow(dead_code)] // T4 connects this endpoint.
+    pub(crate) fn read_fresh_stop_proof(
+        &self,
+        request: crate::database::dao::codex_windows_stop_attempt::StopReadRequest,
+        startup: super::process::StartupScope,
+        cancel: &ReaderCancelFlag,
+        deadline: Instant,
+    ) -> Result<FreshStopProof, ReaderClientError> {
+        let proof_deadline = StopProofDeadline::new(Instant::now(), deadline);
+        let (thread_id, expected, pre) = request.reader_inputs();
+        let call = ReaderCall::new(
+            thread_id,
+            ReaderOperation::ReadStopProofA {
+                expected: expected.clone(),
+                pre: pre.clone(),
+            },
+        )
+        .with_startup(startup);
+        let outcome = self.run_once_before(&call, cancel, proof_deadline.expires_at())?;
+        let ReaderSuccess::ReadStopProofA(proof) = outcome.result else {
+            return Err(ReaderClientError::ProtocolViolation(
+                ProtocolViolation::ResultShape,
+            ));
+        };
+        Ok(FreshStopProof::from_reader(proof, proof_deadline, request))
     }
 
     /// **测试专用**：以显式预算跑一次（不改变生产预算常量）。
@@ -1370,6 +1504,26 @@ fn cross_validate_response(
             }
         }
         (ReaderOp::VerifyWatermarkA, Success::VerifyWatermarkA) => {}
+        (ReaderOp::CaptureStopProofA, Success::CaptureStopProofA(pre)) => {
+            let ReaderOperation::CaptureStopProofA {
+                expected,
+                target_turn_id,
+            } = &call.operation
+            else {
+                return Err(mismatch());
+            };
+            if !pre.eligible(expected, target_turn_id) {
+                return Err(mismatch());
+            }
+        }
+        (ReaderOp::ReadStopProofA, Success::ReadStopProofA(proof)) => {
+            let ReaderOperation::ReadStopProofA { expected, pre } = &call.operation else {
+                return Err(mismatch());
+            };
+            if !proof.matches_pre(expected, pre) {
+                return Err(mismatch());
+            }
+        }
         (ReaderOp::ReadAppendEvidenceA, Success::ReadAppendEvidenceA(evidence)) => {
             let ReaderOperation::ReadAppendEvidenceA { watermark, .. } = &call.operation else {
                 return Err(mismatch());
@@ -1799,6 +1953,54 @@ mod tests {
             record_count: 2,
             prefix_sha256: "a".repeat(protocol::SHA256_HEX_LEN),
         };
+        // #239: an old reader response, a correlated but different operation, or wrong
+        // correlation ID never qualifies as new pre-proof (or later terminal proof).
+        let call = ReaderCall::new(
+            thread,
+            ReaderOperation::CaptureStopProofA {
+                expected: expected.clone(),
+                target_turn_id: "turn".into(),
+            },
+        );
+        let cid = "0123456789abcdef0123456789abcdef";
+        let other = "ffffffffffffffffffffffffffffffff";
+        let old_busy = protocol::BusyResult {
+            state: protocol::BusyState::Idle,
+            basis: protocol::BusyBasis::History,
+        };
+        for (id, op) in [
+            (other, ReaderOp::CaptureStopProofA),
+            (cid, ReaderOp::ReadBusyA),
+        ] {
+            let payload = protocol::encode_success_payload(id, op, &old_busy, None).unwrap();
+            let supervised = SupervisedOutput {
+                stdout: protocol::encode_frame(&payload),
+                exit_code: 0,
+                stats: ReaderRunStats::default(),
+            };
+            assert!(matches!(
+                parse_typed_response(&call, cid, &supervised),
+                Err(ReaderClientError::ProtocolViolation(
+                    ProtocolViolation::CorrelationMismatch
+                ))
+            ));
+        }
+        let payload =
+            protocol::encode_success_payload(cid, ReaderOp::CaptureStopProofA, &old_busy, None)
+                .unwrap();
+        let supervised = SupervisedOutput {
+            stdout: protocol::encode_frame(&payload),
+            exit_code: 0,
+            stats: ReaderRunStats::default(),
+        };
+        assert!(matches!(
+            parse_typed_response(&call, cid, &supervised),
+            Err(ReaderClientError::ProtocolViolation(
+                ProtocolViolation::ResultShape
+            ))
+        ));
+        assert_eq!(call.operation.budget(), Duration::from_millis(3500));
+
         // ReadMessagesA：响应条数超过请求页限 → 拒绝。
         let call = ReaderCall::new(
             thread,
