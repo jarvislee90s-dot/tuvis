@@ -1874,24 +1874,60 @@ export async function answerCodexAsyncGroup(
   return receipt;
 }
 
+export interface NativeQueueEditSource {
+  actionId: string;
+  text: string;
+  revision: string;
+}
+
+export async function fetchNativeQueueEditSource(
+  sessionId: string,
+  actionId: string,
+  signal: AbortSignal
+): Promise<NativeQueueEditSource> {
+  const path = "/m/api/v1/codex/queue/edit-source";
+  const query = new URLSearchParams({ session_id: sessionId, action_id: actionId });
+  let r: Response;
+  try {
+    r = await fetch(`${path}?${query}`, { cache: "no-store", signal });
+  } catch (e) {
+    throw networkFail(path, e);
+  }
+  if (!r.ok) throw await toApiError(path, r);
+  const body: Partial<NativeQueueEditSource> | null = await r.json();
+  if (
+    body?.actionId !== actionId ||
+    typeof body.text !== "string" ||
+    !nonEmptyDtoString(body.revision)
+  )
+    throw new ApiError(200, "Invalid queue edit source");
+  return { actionId, text: body.text, revision: body.revision! };
+}
+
 /** queued→cancelled CAS 成功才返回可编辑正文；传 text 时为本地队列就地编辑。409 不得回填。 */
 export async function editCodexQueueMessage(
   sessionId: string,
   actionId: string,
-  text?: string
+  edit?: { text: string; expectedRevision: string }
 ): Promise<{ actionId: string; text: string; state?: string }> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/codex/queue/edit", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(
-        text !== undefined ? { sessionId, actionId, text } : { sessionId, actionId }
-      ),
+      body: JSON.stringify(edit ? { sessionId, actionId, ...edit } : { sessionId, actionId }),
     });
   } catch (e) {
     throw networkFail("codex/queue/edit", e);
   }
   if (!r.ok) throw await toApiError("codex/queue/edit", r);
-  return (await r.json()) as { actionId: string; text: string; state?: string };
+  const result = await r.json();
+  if (
+    result?.actionId !== actionId ||
+    typeof result.text !== "string" ||
+    (edit && (result.state !== "queued" || result.text !== edit.text))
+  ) {
+    throw new ApiError(200, "Invalid queue edit acknowledgement");
+  }
+  return result as { actionId: string; text: string; state?: string };
 }

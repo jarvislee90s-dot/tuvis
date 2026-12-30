@@ -2230,13 +2230,79 @@ pub(crate) fn enqueue_native_queue_local_conn(
     })
 }
 
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum LocalQueueEditOutcome {
-    Updated(#[allow(dead_code)] ActionRow),
+/// Both paths check the same device/thread/state against one database snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NativeEditRefusal {
+    DeviceRefused,
     AlreadyClaimed,
     NotFound,
+    Stale,
+    RevisionRequired,
 }
 
+type NativeEditResult<T> = rusqlite::Result<Result<T, NativeEditRefusal>>;
+
+fn native_edit_source(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    now_ms: i64,
+) -> NativeEditResult<(ActionRow, String)> {
+    use sha2::{Digest, Sha256};
+    if !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)? {
+        return Ok(Err(NativeEditRefusal::DeviceRefused));
+    }
+    let Some(row) = get_row(conn, action_id)? else {
+        return Ok(Err(NativeEditRefusal::NotFound));
+    };
+    if row.device_id != device_id
+        || row.thread_id != thread_id
+        || row.route != ControlRoute::DesktopNativeQueue
+        || row.kind != "send"
+    {
+        return Ok(Err(NativeEditRefusal::NotFound));
+    }
+    if row.state != ActionState::Queued || row.queued_text.is_none() {
+        return Ok(Err(NativeEditRefusal::AlreadyClaimed));
+    }
+    // enqueue/edit and their redacted audit entry always commit together. Audit IDs
+    // are durable AUTOINCREMENT, unlike wall time or payload hashes under A→B→A.
+    // A pre-audit row starts at 0; its first edit creates a real audit ID.
+    let audit_id: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM write_audit
+         WHERE device_id=?1 AND session_id=?2 AND channel='desktop_native_queue'
+           AND action IN ('codex_local_enqueue','codex_local_edit') AND summary=?3",
+        params![device_id, thread_id, audit_summary(&row)],
+        |r| r.get(0),
+    )?;
+    let mut version = Sha256::new();
+    version.update(row.seq.to_be_bytes());
+    version.update(audit_id.to_be_bytes());
+    version.update(row.payload_hash.as_bytes());
+    let revision = version
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Ok((row, revision)))
+}
+
+pub(crate) fn native_queue_edit_source_conn(
+    conn: &Connection,
+    action_id: &str,
+    device_id: &str,
+    thread_id: &str,
+    now_ms: i64,
+) -> NativeEditResult<(String, String)> {
+    let tx = conn.unchecked_transaction()?;
+    let result = native_edit_source(&tx, action_id, device_id, thread_id, now_ms)?
+        .map(|(row, rev)| (row.queued_text.expect("checked queued body"), rev));
+    tx.commit()?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn edit_native_queue_local_conn(
     conn: &Connection,
     action_id: &str,
@@ -2244,21 +2310,18 @@ pub(crate) fn edit_native_queue_local_conn(
     thread_id: &str,
     new_text: &str,
     new_payload_hash: &str,
+    expected_revision: Option<&str>,
     now_ms: i64,
-) -> rusqlite::Result<LocalQueueEditOutcome> {
+) -> NativeEditResult<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let Some(existing) = get_row(&tx, action_id)? else {
-        return Ok(LocalQueueEditOutcome::NotFound);
+    let (row, revision) = match native_edit_source(&tx, action_id, device_id, thread_id, now_ms)? {
+        Ok(value) => value,
+        Err(r) => return Ok(Err(r)),
     };
-    if existing.device_id != device_id
-        || existing.thread_id != thread_id
-        || existing.route != ControlRoute::DesktopNativeQueue
-        || existing.kind != "send"
-    {
-        return Ok(LocalQueueEditOutcome::NotFound);
-    }
-    if existing.state != ActionState::Queued {
-        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+    match expected_revision {
+        None | Some("") => return Ok(Err(NativeEditRefusal::RevisionRequired)),
+        Some(r) if r != revision => return Ok(Err(NativeEditRefusal::Stale)),
+        _ => {}
     }
     let updated = tx.execute(
         "UPDATE codex_actions SET queued_text = ?1, payload_hash = ?2, updated_at = ?3 \
@@ -2274,11 +2337,8 @@ pub(crate) fn edit_native_queue_local_conn(
         ],
     )?;
     if updated != 1 {
-        return Ok(LocalQueueEditOutcome::AlreadyClaimed);
+        return Ok(Err(NativeEditRefusal::AlreadyClaimed));
     }
-    let Some(row) = get_row(&tx, action_id)? else {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    };
     super::write_audit::record_conn_checked(
         &tx,
         now_ms,
@@ -2292,7 +2352,7 @@ pub(crate) fn edit_native_queue_local_conn(
         "queued",
     )?;
     tx.commit()?;
-    Ok(LocalQueueEditOutcome::Updated(row))
+    Ok(Ok(()))
 }
 
 #[allow(dead_code)]
@@ -5095,6 +5155,67 @@ mod tests {
     }
 
     const THREAD: &str = "0f1e2d3c-1111-4222-8333-444455556666";
+
+    #[test]
+    fn native_edit_revision_survives_restart_same_millisecond_aba_and_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("queue.db");
+        let c = Connection::open(&path).unwrap();
+        crate::database::schema::init(&c).unwrap();
+        crate::database::migration::migrate(&c).unwrap();
+        c.execute(
+            "INSERT INTO remote_devices (id,name,last_seen_at,revoked) VALUES ('dev','test',77,0)",
+            [],
+        )
+        .unwrap();
+        for id in ["entry", "unrelated"] {
+            c.execute("INSERT INTO codex_actions (action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,queued_text,created_at,updated_at)
+              VALUES (?1,'dev','phone',?2,'send','hash-a',?1,'queued','desktop_native_queue','A',77,77)",params![id,THREAD]).unwrap();
+        }
+        let revision = |c: &Connection, id: &str| {
+            native_queue_edit_source_conn(c, id, "dev", THREAD, 77)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let edit = |c: &Connection, id: &str, rev: &str, text: &str, hash: &str| {
+            edit_native_queue_local_conn(c, id, "dev", THREAD, text, hash, Some(rev), 77)
+        };
+        let a = revision(&c, "entry");
+        edit(&c, "unrelated", &revision(&c, "unrelated"), "C", "hash-c")
+            .unwrap()
+            .unwrap();
+        assert_eq!(revision(&c, "entry"), a);
+        edit(&c, "entry", &a, "B", "hash-b").unwrap().unwrap();
+        let b = revision(&c, "entry");
+        edit(&c, "entry", &b, "A", "hash-a").unwrap().unwrap();
+        drop(c);
+        let c = Connection::open(&path).unwrap();
+        let current = revision(&c, "entry");
+        assert_ne!(current, a);
+        assert_eq!(
+            edit(&c, "entry", &a, "stale", "hash-s").unwrap(),
+            Err(NativeEditRefusal::Stale)
+        );
+        c.execute_batch("CREATE TRIGGER test_audit_error BEFORE INSERT ON write_audit BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
+        assert!(edit(&c, "entry", &current, "new", "hash-new").is_err());
+        assert_eq!(
+            native_queue_edit_source_conn(&c, "entry", "dev", THREAD, 77)
+                .unwrap()
+                .unwrap(),
+            ("A".into(), current.clone())
+        );
+        c.execute("UPDATE remote_devices SET revoked=1 WHERE id='dev'", [])
+            .unwrap();
+        assert_eq!(
+            native_queue_edit_source_conn(&c, "entry", "dev", THREAD, 77).unwrap(),
+            Err(NativeEditRefusal::DeviceRefused)
+        );
+        assert_eq!(
+            edit(&c, "entry", &current, "new", "hash-new").unwrap(),
+            Err(NativeEditRefusal::DeviceRefused)
+        );
+    }
 
     fn async_active_store_fixture(route: Option<&str>) -> Connection {
         let c = mem();

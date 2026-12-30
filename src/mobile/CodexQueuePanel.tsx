@@ -39,6 +39,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import i18n from "@/i18n";
 import {
   fetchCodexQueue,
+  fetchNativeQueueEditSource,
   forceContinueCodexAction,
   editCodexQueueMessage,
   pauseCodexQueue,
@@ -55,7 +56,7 @@ import { formatInvokeError } from "../lib/invokeError";
 // P4：正文预览共享词法（剥尾签名 + 附件占位）——与 MessageComposer 同一份正则，
 // 不复制两份（两处口径漂移会让同一正文在发送区与队列剥出不同结果）
 import { previewBody } from "./messagePreview";
-import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
 // T05：页面共享停止控制器（SessionDetail 单例；打断确认经它发起——与 composer
 // 停止入口共用 stopping 互斥闸，多按钮不会各发一次打断）。分诊/文案单源复用。
 import type { CodexTurnControl } from "./useCodexTurnControl";
@@ -322,6 +323,166 @@ function isPerIdSettledRefusal(e: unknown): boolean {
   );
 }
 
+/** A textarea exposes LF even when the original Windows message has CRLF. Keep
+ * the byte-for-byte prefix/suffix the user didn't change, including attachment lines. */
+function applyTextareaChange(raw: string, edited: string): string {
+  if (!raw.includes("\r")) return edited;
+  const visible = raw.replace(/\r\n?/g, "\n");
+  if (visible === edited) return raw;
+  let prefix = 0,
+    suffix = 0;
+  const n = Math.min(visible.length, edited.length);
+  while (prefix < n && visible[prefix] === edited[prefix]) prefix++;
+  while (
+    suffix < n - prefix &&
+    visible[visible.length - 1 - suffix] === edited[edited.length - 1 - suffix]
+  )
+    suffix++;
+  const rawOffset = (offset: number) => {
+    let i = 0;
+    for (let j = 0; j < offset; j++, i++) if (raw[i] === "\r" && raw[i + 1] === "\n") i++;
+    return i;
+  };
+  return (
+    raw.slice(0, rawOffset(prefix)) +
+    edited.slice(prefix, edited.length - suffix) +
+    raw.slice(rawOffset(visible.length - suffix))
+  );
+}
+
+/** An edit belongs to this mounted row, not just its session string. A→B→A
+ * creates a different editor even if both visits have the same action ID. */
+function NativeQueueEditor({
+  sessionId,
+  actionId,
+  onClose,
+  onSaved,
+}: {
+  sessionId: string;
+  actionId: string;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [revision, setRevision] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [claimed, setClaimed] = useState(false);
+  const [note, setNote] = useState("");
+  const op = useRef(0);
+  const read = useRef<AbortController | null>(null);
+  const saving = useRef(false);
+  const [epoch] = useState(currentPairingEpoch);
+
+  const fail = (e: unknown) => {
+    const code = e instanceof ApiError ? e.data?.error : null;
+    setRevision(null); // No retry of a write against an unknown/stale source.
+    if (code === "already_claimed") setClaimed(true);
+    if (e instanceof ApiError && [403, 404].includes(e.status ?? 0)) setDraft(null);
+    setNote(
+      code === "already_claimed"
+        ? i18n.t("mobile.codex.queue.alreadyClaimed")
+        : code === "edit_conflict"
+          ? i18n.t("mobile.codex.queue.editConflict")
+          : i18n.t("mobile.codex.queue.editFailed", {
+              message: e instanceof ApiError ? apiErrorReason(e) : String(e),
+            })
+    );
+  };
+  const reload = useCallback(async () => {
+    if (!isPairingEpochCurrent(epoch) || saving.current) return;
+    read.current?.abort();
+    const controller = new AbortController();
+    read.current = controller;
+    const token = ++op.current;
+    setBusy(true);
+    setNote("");
+    setRevision(null);
+    try {
+      const source = await fetchNativeQueueEditSource(sessionId, actionId, controller.signal);
+      if (token !== op.current || !isPairingEpochCurrent(epoch)) return;
+      setDraft(source.text);
+      setRevision(source.revision);
+    } catch (e) {
+      if (token === op.current && isPairingEpochCurrent(epoch)) fail(e);
+    } finally {
+      if (token === op.current && isPairingEpochCurrent(epoch)) setBusy(false);
+    }
+  }, [sessionId, actionId, epoch]);
+  useLayoutEffect(() => {
+    void reload();
+    return () => {
+      op.current++;
+      read.current?.abort();
+    };
+  }, [reload]);
+  const save = async () => {
+    if (!isPairingEpochCurrent(epoch) || busy || saving.current || !revision || !draft?.trim())
+      return;
+    const token = ++op.current;
+    saving.current = true;
+    setBusy(true);
+    setNote("");
+    try {
+      await editCodexQueueMessage(sessionId, actionId, { text: draft, expectedRevision: revision });
+      if (token === op.current && isPairingEpochCurrent(epoch)) onSaved();
+    } catch (e) {
+      if (token === op.current && isPairingEpochCurrent(epoch)) fail(e);
+    } finally {
+      saving.current = false;
+      if (token === op.current && isPairingEpochCurrent(epoch)) setBusy(false);
+    }
+  };
+  return (
+    <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+      {draft !== null && (
+        <textarea
+          rows={2}
+          data-testid={`codex-queue-edit-input-${actionId}`}
+          aria-label={i18n.t("mobile.codex.queue.edit")}
+          value={draft}
+          readOnly={busy || claimed}
+          onChange={(e) => setDraft(applyTextareaChange(draft, e.target.value))}
+          className="min-w-0 flex-1 rounded border border-[var(--bd)] bg-[var(--bg)] px-2 py-0.5 text-xs text-[var(--tx)]"
+        />
+      )}
+      {busy && draft === null && (
+        <span role="status">{i18n.t("mobile.codex.queue.editLoading")}</span>
+      )}
+      {note && <span role="status">{note}</span>}
+      {draft !== null && (
+        <button
+          type="button"
+          data-testid={`codex-queue-edit-save-${actionId}`}
+          disabled={busy || !revision || !draft.trim() || claimed}
+          onClick={() => void save()}
+          className="shrink-0 rounded-full bg-[var(--btnp)] px-2 py-0.5 text-xs text-white disabled:opacity-40"
+        >
+          {i18n.t("mobile.codex.queue.editSave")}
+        </button>
+      )}
+      {!revision && !claimed && (draft !== null || !busy) && (
+        <button
+          type="button"
+          disabled={busy}
+          data-testid={`codex-queue-edit-reload-${actionId}`}
+          onClick={() => void reload()}
+        >
+          {i18n.t("mobile.codex.queue.editReload")}
+        </button>
+      )}
+      <button
+        type="button"
+        disabled={busy && draft !== null}
+        data-testid={`codex-queue-edit-cancel-${actionId}`}
+        onClick={onClose}
+        className="shrink-0 rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)]"
+      >
+        {i18n.t("mobile.codex.queue.editCancel")}
+      </button>
+    </span>
+  );
+}
+
 export default function CodexQueuePanel({
   sessionId,
   refreshSignal = 0,
@@ -386,7 +547,18 @@ export default function CodexQueuePanel({
   const [resumeBusy, setResumeBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [inlineEditId, setInlineEditId] = useState<string | null>(null);
-  const [inlineEditText, setInlineEditText] = useState("");
+  useLayoutEffect(() => {
+    setInlineEditId(null);
+    return subscribePairingEpoch(() => setInlineEditId(null));
+  }, [sessionId, readOnly, disconnected]);
+  useEffect(() => {
+    if (
+      inlineEditId &&
+      view &&
+      !view.actions.some((a) => a.actionId === inlineEditId && a.state === "queued")
+    )
+      setInlineEditId(null);
+  }, [view, inlineEditId]);
   /** T06：优先处理的确认臂（哪个 queued 行处于确认态；未确认不发任何请求） */
   const [prioritizeArmedId, setPrioritizeArmedId] = useState<string | null>(null);
   /* eslint-disable react-hooks/refs -- 断联必须当帧生效：队列 tick 在断联瞬间
@@ -408,6 +580,7 @@ export default function CodexQueuePanel({
   /** T06：优先处理请求在飞（按行禁用；回执关联原 actionId） */
   const [prioritizeBusyId, setPrioritizeBusyId] = useState<string | null>(null);
   const operationBusy =
+    inlineEditId !== null ||
     readOnly ||
     busyId !== null ||
     forceBusy ||
@@ -632,7 +805,6 @@ export default function CodexQueuePanel({
     if (target && isNativeQueueAction(target)) {
       setNote(null);
       setInlineEditId(actionId);
-      setInlineEditText(target.textPreview ?? "");
       return;
     }
     if (hasDraft) {
@@ -640,39 +812,6 @@ export default function CodexQueuePanel({
       return;
     }
     void edit(actionId);
-  };
-
-  const saveInlineEdit = async (actionId: string) => {
-    if (readOnly || operationBusy) return;
-    const sid = sessionId;
-    stopQueueObservation();
-    setBusyId(actionId);
-    setNote(null);
-    try {
-      await editCodexQueueMessage(sid, actionId, inlineEditText);
-      if (sessionRef.current !== sid) return;
-      setInlineEditId(null);
-      setInlineEditText("");
-    } catch (e) {
-      if (sessionRef.current !== sid) return;
-      if (e instanceof ApiError && e.status === 409) {
-        setInlineEditId(null);
-        setInlineEditText("");
-        setNote(i18n.t("mobile.codex.queue.alreadyClaimed"));
-      } else {
-        setNote(
-          i18n.t("mobile.codex.queue.editFailed", {
-            message: e instanceof ApiError ? apiErrorReason(e) : String(e),
-          })
-        );
-      }
-    } finally {
-      if (sessionRef.current === sid) {
-        setBusyId(null);
-        await load();
-        onQueueStateChanged?.();
-      }
-    }
   };
 
   const retract = useCallback(
@@ -1241,39 +1380,21 @@ export default function CodexQueuePanel({
                 同排一行：`min-w-0 flex-1 truncate` 占据剩余空间并在超宽时省略，
                 按钮 `shrink-0` 永不被挤出屏幕。旧后端缺省 / accepted/unknown 行
                 为 undefined → 不渲染（前端不猜）。*/}
-                {inlineEditId === a.actionId ? (
-                  <span className="flex min-w-0 flex-1 items-center gap-1">
-                    <input
-                      type="text"
-                      data-testid={`codex-queue-edit-input-${a.actionId}`}
-                      value={inlineEditText}
-                      onChange={(e) => setInlineEditText(e.target.value)}
-                      className="min-w-0 flex-1 rounded border border-[var(--bd)] bg-[var(--bg)] px-2 py-0.5 text-xs text-[var(--tx)]"
-                    />
-                    <button
-                      type="button"
-                      data-testid={`codex-queue-edit-save-${a.actionId}`}
-                      disabled={operationBusy || inlineEditText.trim() === ""}
-                      onClick={() => {
-                        void saveInlineEdit(a.actionId);
-                      }}
-                      className="shrink-0 rounded-full bg-[var(--btnp)] px-2 py-0.5 text-xs text-white disabled:opacity-40"
-                    >
-                      {i18n.t("mobile.codex.queue.editSave")}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`codex-queue-edit-cancel-${a.actionId}`}
-                      disabled={operationBusy}
-                      onClick={() => {
-                        setInlineEditId(null);
-                        setInlineEditText("");
-                      }}
-                      className="shrink-0 rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
-                    >
-                      {i18n.t("mobile.codex.queue.editCancel")}
-                    </button>
-                  </span>
+                {inlineEditId === a.actionId &&
+                a.state === "queued" &&
+                !readOnly &&
+                !disconnected ? (
+                  <NativeQueueEditor
+                    key={JSON.stringify([sessionId, a.actionId])}
+                    sessionId={sessionId}
+                    actionId={a.actionId}
+                    onClose={() => setInlineEditId(null)}
+                    onSaved={() => {
+                      setInlineEditId(null);
+                      void load();
+                      onQueueStateChanged?.();
+                    }}
+                  />
                 ) : (
                   typeof a.textPreview === "string" &&
                   a.textPreview !== "" && (
@@ -1316,7 +1437,7 @@ export default function CodexQueuePanel({
                     <button
                       type="button"
                       data-testid={`codex-queue-edit-${a.actionId}`}
-                      disabled={operationBusy}
+                      disabled={operationBusy || disconnected}
                       onClick={() => {
                         void requestEdit(a.actionId);
                       }}

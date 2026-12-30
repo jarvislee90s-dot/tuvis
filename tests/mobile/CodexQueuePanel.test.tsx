@@ -42,6 +42,8 @@ function queueView(
 }
 
 interface Routes {
+  editSource?: () => Promise<Response>;
+  editStatus?: number;
   queue?: CodexQueueView[];
   /** GET /codex/queue 的逐次响应（操作后重拉断言用） */
   retractStatus?: number;
@@ -197,7 +199,10 @@ function installFetch() {
       );
     }
     if (url.includes("/codex/queue/resume")) return Response.json({ ok: true, paused: false });
+    if (url.includes("/codex/queue/edit-source?")) return routes.editSource!();
     if (url.includes("/codex/queue/edit")) {
+      if (routes.editStatus)
+        return Response.json({ error: "edit_conflict" }, { status: routes.editStatus });
       const body = JSON.parse(String(init?.body)) as { actionId: string };
       return new Response(JSON.stringify({ actionId: body.actionId, text: "队列原文" }), {
         status: 200,
@@ -2152,6 +2157,84 @@ describe("queue resolution reason", () => {
       expect(prioritizeBodies()).toHaveLength(1);
     }
   );
+
+  const nativeEditView = () =>
+    queueView([action({ route: "desktop_native_queue", textPreview: "仅列表摘要" })]);
+  const fullText = "甲" + "多行队列消息".repeat(44) + '\r\n<file path="/synthetic/尾标.txt">';
+  const sourceResponse = (text: string, revision: string) =>
+    Response.json({ actionId: "a1", text, revision });
+  const editPosts = () =>
+    fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/codex/queue/edit"));
+
+  it("native full edit waits for source and preserves multiline attachment and revision", async () => {
+    routes.queue = [nativeEditView(), nativeEditView()];
+    let deliver!: (r: Response) => void;
+    routes.editSource = () =>
+      new Promise((resolve) => {
+        deliver = resolve;
+      });
+    installFetch();
+    await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
+    fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+    expect(screen.queryByTestId("codex-queue-edit-input-a1")).toBeNull();
+    expect(editPosts()).toHaveLength(0);
+    await act(async () => deliver(sourceResponse(fullText, "rev1")));
+    const input = (await screen.findByTestId("codex-queue-edit-input-a1")) as HTMLTextAreaElement;
+    expect(input.value).toBe(fullText.replace(/\r\n/g, "\n"));
+    const modified = "乙" + input.value.slice(1);
+    fireEvent.change(input, { target: { value: modified } });
+    fireEvent.click(screen.getByTestId("codex-queue-edit-save-a1"));
+    await waitFor(() => expect(editPosts()).toHaveLength(1));
+    expect(JSON.parse(String(editPosts()[0][1].body))).toEqual({
+      sessionId: "s1",
+      actionId: "a1",
+      text: "乙" + fullText.slice(1),
+      expectedRevision: "rev1",
+    });
+  });
+
+  it("native full edit conflict keeps draft; failed reload never binds it to another revision", async () => {
+    routes.queue = Array.from({ length: 4 }, nativeEditView);
+    routes.editSource = async () => sourceResponse(fullText, "one");
+    routes.editStatus = 409;
+    installFetch();
+    await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
+    fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+    const input = await screen.findByTestId("codex-queue-edit-input-a1");
+    fireEvent.change(input, { target: { value: "自己的草稿" } });
+    fireEvent.click(screen.getByTestId("codex-queue-edit-save-a1"));
+    const reload = await screen.findByTestId("codex-queue-edit-reload-a1");
+    expect(input).toHaveValue("自己的草稿");
+    expect(screen.getByTestId("codex-queue-edit-save-a1")).toBeDisabled();
+    routes.editSource = async () => new Response("error", { status: 500 });
+    fireEvent.click(reload);
+    await waitFor(() => expect(reload).toBeEnabled());
+    expect(input).toHaveValue("自己的草稿");
+    routes.editSource = async () => sourceResponse("另一标签的正文", "two");
+    fireEvent.click(reload);
+    await waitFor(() => expect(input).toHaveValue("另一标签的正文"));
+    expect(editPosts()).toHaveLength(1);
+  });
+
+  it("native full edit ignores a previous visit to the same session", async () => {
+    let deliver!: (r: Response) => void;
+    routes.editSource = () =>
+      new Promise((resolve) => {
+        deliver = resolve;
+      });
+    routes.queue = [nativeEditView(), queueView([]), nativeEditView()];
+    installFetch();
+    const panel = await renderLoadedPanel(<CodexQueuePanel sessionId="s1" />);
+    fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+    panel.rerender(<CodexQueuePanel sessionId="s2" />);
+    await waitFor(() => expect(screen.queryByTestId("codex-queue-row-a1")).toBeNull());
+    panel.rerender(<CodexQueuePanel sessionId="s1" />);
+    await screen.findByTestId("codex-queue-row-a1");
+    await act(async () => deliver(sourceResponse("旧页面正文", "old")));
+    expect(screen.queryByTestId("codex-queue-edit-input-a1")).toBeNull();
+    expect(screen.getByTestId("codex-queue-edit-a1")).toBeEnabled();
+    expect(editPosts()).toHaveLength(0);
+  });
 
   it("ui_b_edit_requires_confirmation_before_retract_when_draft_exists", async () => {
     installFetch();
