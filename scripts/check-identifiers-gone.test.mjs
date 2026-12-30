@@ -14,10 +14,16 @@ const baseRules = { identifiers: [old], exceptions: [] };
 const exact = "  // 旧名称：" + old;
 const entry = { path: "src/old.rs", line: exact, count: 1, reason: "保留的迁移历史" };
 
-function fixture(t) {
-  const cwd = mkdtempSync(path.join(tmpdir(), "retired-identifiers-"));
+function fixture(t, parent = tmpdir()) {
+  const cwd = mkdtempSync(path.join(parent, "retired-identifiers-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // 即使从 Git hook / 外层测试仓库调用，也只能创建和操作本夹具自己的 Git 状态。
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))
+  );
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = path.join(cwd, ".git", "unused-global-config");
+  const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
   const write = (name, content) => {
     mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
     writeFileSync(path.join(cwd, name), content);
@@ -39,15 +45,15 @@ function fixture(t) {
     return git("rev-parse", "HEAD");
   };
   const run = (expected, ...args) => {
-    const r = spawnSync(process.execPath, [checker, ...args], { cwd, encoding: "utf8" });
+    const r = spawnSync(process.execPath, [checker, ...args], { cwd, env, encoding: "utf8" });
     const out = r.stdout + r.stderr;
     assert.equal(r.status, expected, out);
     return out;
   };
-  git("init", "-q");
+  git("init", "-q", "--template=");
   rules(baseRules);
   write("src/keep.rs", "fn keep() {}\n");
-  return { cwd, git, write, rules, commit, run };
+  return { cwd, env, git, write, rules, commit, run };
 }
 
 test("提交证明包括 Windows、build.rs、新目录和全部 JS/TS 后缀，不误扫历史文档", (t) => {
@@ -169,4 +175,145 @@ test("缺失的 Git blob 不是‘无匹配’", (t) => {
   assert.ok(readFileSync(loose).length > 0);
   rmSync(loose);
   f.run(2, "--ref", "HEAD");
+});
+
+test("提交证明不受 Git 本地对象替换影响：commit、tree、源码 blob、规则 blob", (t) => {
+  const f = fixture(t);
+  f.write("src/keep.rs", old + "\n");
+  const original = f.commit();
+  const originalTree = f.git("rev-parse", original + "^{tree}");
+  const originalSource = f.git("rev-parse", original + ":src/keep.rs");
+  const originalRules = f.git("rev-parse", original + ":" + rulesFile);
+  f.write("src/keep.rs", "fn safe() {}\n");
+  f.rules({ ...baseRules, identifiers: ["notPresent"] });
+  const clean = f.commit();
+  const cleanTree = f.git("rev-parse", clean + "^{tree}");
+  const cleanSource = f.git("rev-parse", clean + ":src/keep.rs");
+  const cleanRules = f.git("rev-parse", clean + ":" + rulesFile);
+  assert.match(f.run(1, "--ref", original), /src\/keep.rs:1/);
+  assert.match(f.run(0, "--ref", clean), /unexpected=0/);
+  for (const [oid, replacement] of [
+    [original, clean],
+    [originalTree, cleanTree],
+    [originalSource, cleanSource],
+    [originalRules, cleanRules],
+  ]) {
+    f.git("replace", oid, replacement);
+    const out = f.run(1, "--ref", original);
+    assert.ok(out.includes(original) && out.includes("src/keep.rs:1"), out);
+    f.git("replace", "-d", oid);
+  }
+});
+
+test(
+  "仓库路径末尾的空格属于路径，不可换成同名的干净邻居仓库",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const f = fixture(t);
+    const sibling = f.cwd + " ";
+    mkdirSync(sibling);
+    t.after(() => rmSync(sibling, { recursive: true, force: true }));
+    f.commit();
+    execFileSync("git", ["clone", "-q", "--template=", f.cwd, sibling], { env: f.env });
+    writeFileSync(path.join(sibling, "src/keep.rs"), old + "\n");
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qam",
+        "different repository",
+      ],
+      { cwd: sibling, env: f.env }
+    );
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: sibling,
+      env: f.env,
+      encoding: "utf8",
+    }).trim();
+    for (const args of [["--worktree"], ["--ref", "HEAD"]]) {
+      const r = spawnSync(process.execPath, [checker, ...args], {
+        cwd: sibling,
+        env: f.env,
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stdout.includes(sha) && r.stdout.includes("src/keep.rs:1"), r.stdout);
+    }
+  }
+);
+
+test("测试进程继承外层 Git 上下文时，夹具不得暂存、提交或执行外层 hook", (t) => {
+  const outer = fixture(t);
+  outer.commit();
+  outer.write("src/keep.rs", "fn changed() {}\n");
+  outer.write("staged.ts", "const staged = true;");
+  outer.git("add", "staged.ts");
+  const head = outer.git("rev-parse", "HEAD");
+  const status = outer.git("status", "--porcelain=v1");
+  const index = readFileSync(path.join(outer.cwd, ".git/index"));
+  const hooks = path.join(outer.cwd, ".git/hooks-probe");
+  mkdirSync(hooks);
+  const beforeSource = readFileSync(path.join(outer.cwd, "src/keep.rs"));
+  const beforeStaged = readFileSync(path.join(outer.cwd, "staged.ts"));
+  const hookMarker = path.join(outer.cwd, "hook-ran");
+  writeFileSync(
+    path.join(hooks, "pre-commit"),
+    "#!/bin/sh\ntouch '" + hookMarker.replaceAll("'", "'\\''") + "'\n",
+    { mode: 0o755 }
+  );
+  const nestedEnv = { ...process.env };
+  delete nestedEnv.NODE_TEST_CONTEXT;
+  const r = spawnSync(
+    process.execPath,
+    ["--test", "--test-name-pattern=提交证明包括 Windows", fileURLToPath(import.meta.url)],
+    {
+      cwd: outer.cwd,
+      encoding: "utf8",
+      env: {
+        ...nestedEnv,
+        GIT_DIR: path.join(outer.cwd, ".git"),
+        GIT_WORK_TREE: outer.cwd,
+        GIT_INDEX_FILE: path.join(outer.cwd, ".git/index"),
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: hooks,
+      },
+    }
+  );
+  assert.equal(outer.git("rev-parse", "HEAD"), head, "外层 HEAD 被改变");
+  assert.equal(outer.git("status", "--porcelain=v1"), status, "外层改动被破坏");
+  assert.deepEqual(readFileSync(path.join(outer.cwd, ".git/index")), index, "外层索引被改变");
+  assert.deepEqual(readFileSync(path.join(outer.cwd, "src/keep.rs")), beforeSource);
+  assert.deepEqual(readFileSync(path.join(outer.cwd, "staged.ts")), beforeStaged);
+  assert.throws(() => readFileSync(hookMarker), { code: "ENOENT" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /提交证明包括 Windows/);
+});
+
+test("调用者的 Git 环境不允许把内层仓库的证明重定向到外层仓库", (t) => {
+  const outer = fixture(t);
+  outer.commit();
+  const inner = fixture(t, outer.cwd);
+  inner.write("src/keep.rs", old + "\n");
+  const sha = inner.commit();
+  assert.ok(inner.run(1, "--ref", "HEAD").includes(sha));
+  for (const args of [["--worktree"], ["--ref", "HEAD"]]) {
+    const r = spawnSync(process.execPath, [checker, ...args], {
+      cwd: inner.cwd,
+      encoding: "utf8",
+      env: {
+        ...inner.env,
+        GIT_DIR: path.join(outer.cwd, ".git"),
+        GIT_WORK_TREE: outer.cwd,
+        GIT_INDEX_FILE: path.join(outer.cwd, ".git/index"),
+      },
+    });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+  }
 });

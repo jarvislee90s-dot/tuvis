@@ -31,7 +31,8 @@ function parseArgs(args) {
 }
 
 function git(cwd, args, options = {}) {
-  return execFileSync("git", args, {
+  // 精确提交证明不允许本地 replace refs 改写该 SHA 对应的提交、树或 blob。
+  return execFileSync("git", ["--no-replace-objects", ...args], {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
@@ -129,9 +130,26 @@ function scanTree(repo, entries, inspect) {
 
 function main() {
   const { ref, rules, worktree } = parseArgs(process.argv.slice(2));
-  const repo = realpathSync(
-    utf8.decode(git(process.cwd(), ["rev-parse", "--show-toplevel"])).trimEnd()
+  // git 只添加一处 LF 分隔符。路径本身可含空格/换行，不能 trim 后去扫描另一个仓库。
+  const cwd = realpathSync(process.cwd());
+  // 不能把调用目录的证明重定向到 hook/其他仓库继承的 Git 仓库、对象库或索引。
+  const localVars = utf8
+    .decode(git(cwd, ["rev-parse", "--local-env-vars"]))
+    .trim()
+    .split(/\r?\n/);
+  const redirected = [...localVars, "GIT_NAMESPACE", "GIT_QUARANTINE_PATH"].filter(
+    (key) => key !== "GIT_NO_REPLACE_OBJECTS" && process.env[key] !== undefined
   );
+  if (redirected.length) fail("请清除覆盖 Git 本地上下文的环境变量：" + redirected.join(", "));
+  const rootLine = utf8.decode(git(cwd, ["rev-parse", "--show-toplevel"]));
+  if (!rootLine.endsWith("\n")) fail("无法确定 Git 仓库根路径");
+  const rootPath = rootLine.slice(0, -1);
+  if (!path.isAbsolute(rootPath)) fail("Git 仓库根不是绝对路径");
+  const repo = realpathSync(rootPath);
+  const relative = path.relative(repo, cwd);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    fail("当前目录不在解析出的 Git 仓库根内");
+  }
   const sha = utf8
     .decode(git(repo, ["rev-parse", "--verify", "--end-of-options", (ref ?? "HEAD") + "^{commit}"]))
     .trim();

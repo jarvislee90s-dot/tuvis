@@ -50,6 +50,7 @@ node scripts/check-identifiers-gone.mjs --ref HEAD  # 精确提交的路径、bl
 ```
 
 - 新文件先 `git add <路径>` 再跑工作树检查。未暂存的已跟踪文件修改会被检查；删除但未暂存的受检文件报读错，暂存删除后才退出范围。工作树不是提交证明。
+- 精确提交证明忽略本地 Git replace refs；若从 hook/其他仓库继承 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE` 等重定向环境，检查器会报错而非扫描别的仓库。请在正常目标 checkout 中重跑。
 - 检查范围是本仓库根下所有 Git 跟踪的普通源码文件：`.rs .js .jsx .mjs .cjs .ts .tsx .mts .cts`（不区分大小写）。不按目录过滤，版本化的生成源码也在内。不声称检查未跟踪的构建产物、输入模板、依赖仓库、子模块内容或 Markdown；涉及其他语言、模板/宏生成符号等，须添加对应证明与编译检查。
 - 规则为 `scripts/retired-identifiers.json`：逐行检查区分大小写的字面子串，包括注释。默认用目标版本自己的规则；比对规则尚不存在的旧提交时可显式指定 **本地** `--rules scripts/retired-identifiers.json`，并记录规则来源 SHA。不要用另一版本的规则冒充 CI 结果。
 - `EXEMPT` 只豁免一个精确路径内、与完整历史注释逐字相同的一行（含缩进），必须有原因且次数为 1；重复行、活代码、换路径均为 `HIT`。删除历史注释时同时移除不再需要的例外。
