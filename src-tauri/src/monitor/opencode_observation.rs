@@ -136,7 +136,7 @@ pub struct WindowObservation {
     ///
     /// 与 `started_at_ms` 同一次采集写入；消费侧只读这份证据，绝不在出卡或
     /// 分流时按当前 pid 重查（pid 复用会把新进程身份补到旧窗口上）。
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(test, windows, target_os = "macos"))]
     pub process_creation: Option<u64>,
     pub route: ResolvedObservation,
 }
@@ -787,6 +787,9 @@ fn absorb_observation_inner(
             observed_at_ms: now_ms,
             #[cfg(any(windows, target_os = "macos"))]
             process_creation,
+            // Linux 测试也覆盖 Windows 宿主判定。普通观察没有原生创建证据。
+            #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+            process_creation: None,
             route,
         },
     );
@@ -2246,7 +2249,7 @@ mod tests {
             boot_id: BOOT.to_string(),
             started_at_ms: STARTED_AT_MS,
             observed_at_ms,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(test, windows, target_os = "macos"))]
             process_creation: Some(PROCESS_CREATION_FIXTURE),
             route,
         }
