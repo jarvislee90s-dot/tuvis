@@ -3520,6 +3520,32 @@ async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_neve
         assert_eq!(r.status(), 404);
         assert!(!body_string(r).await.contains("TAIL"));
     }
+    {
+        let mut s = fixture_state(f.conn.clone(), vec![codex_app_session(THREAD)], |store| {
+            Arc::new(CodexControlHub::disabled_with_store(store))
+        });
+        let state = Arc::get_mut(&mut s).unwrap();
+        let good = std::mem::replace(
+            &mut state.fresh_session_snapshot,
+            Box::new(|_| unreachable!()),
+        );
+        state.fresh_session_snapshot = Box::new(move |mode| {
+            let mut snapshot = good(mode);
+            snapshot.degraded = true;
+            snapshot
+        });
+        let r = router(s)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/codex/queue/edit-source?session_id={THREAD}&action_id=entry"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(!body_string(r).await.contains("TAIL"));
+    }
     let r = read(THREAD, Some(COOKIE)).await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.headers()["cache-control"]

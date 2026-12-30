@@ -6302,11 +6302,11 @@ async fn queue_edit_target(
     let probe_st = st.clone();
     let sid = session_id.to_owned();
     let target = tokio::task::spawn_blocking(move || {
-        let mut sessions = probe_st
-            .fresh_session_source()
-            .sessions
-            .into_iter()
-            .filter(|s| s.id == sid);
+        let snapshot = (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached);
+        if snapshot.degraded {
+            return None;
+        }
+        let mut sessions = snapshot.data.sessions.into_iter().filter(|s| s.id == sid);
         let session = sessions.next()?;
         if sessions.next().is_some() || session.form != crate::session::ProcessForm::App {
             return None;
