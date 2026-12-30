@@ -84,16 +84,23 @@ pub fn derive_metrics(sums: &SpeedSums) -> SpeedMetrics {
             sums.response_sample_count,
         ),
         tokenizer_estimate: SpeedRate {
-            value: (sums.estimate_sample_count > 0).then(|| {
-                1_000_000_000.0 * sums.estimate_output_tokens as f64
-                    / sums.estimate_duration_ns as f64
-            }),
+            value: if sums.estimate_sample_count > 0 {
+                Some(
+                    1_000_000_000.0 * sums.estimate_output_tokens as f64
+                        / sums.estimate_duration_ns as f64,
+                )
+            } else {
+                None
+            },
             output_tokens: sums.estimate_output_tokens,
             duration_ms: sums.estimate_duration_ns as f64 / 1_000_000.0,
             sample_count: sums.estimate_sample_count,
         },
-        body_observed_ms: (sums.estimate_sample_count > 0)
-            .then(|| sums.estimate_duration_ns as f64 / 1_000_000.0),
+        body_observed_ms: if sums.estimate_sample_count > 0 {
+            Some(sums.estimate_duration_ns as f64 / 1_000_000.0)
+        } else {
+            None
+        },
         short_window_count: sums.short_window_count,
         small_sample_count: sums.small_sample_count,
         avg_first_token_ms: if sums.ttft_sample_count == 0 {
