@@ -10415,7 +10415,13 @@ impl HubInner {
             .get("projectID")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty());
-        let native_scope = if cfg!(any(windows, target_os = "macos")) {
+        // 协调器的模拟服务也返回正式 location。跨平台测试须核对原目录，
+        // 否则撤回在写前即被拒绝，永久审批也无法读取保存规则。
+        #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+        let simulated = self.coordinator_test_only;
+        #[cfg(not(any(test, feature = "opencode-coordinator-tests")))]
+        let simulated = false;
+        let native_scope = if cfg!(any(windows, target_os = "macos")) || simulated {
             native
                 .get("data")
                 .filter(|data| data.is_object())

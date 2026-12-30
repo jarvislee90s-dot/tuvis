@@ -3705,19 +3705,35 @@ mod tests {
     // z03 / T03 · D24 自动接力的生产 worker 与首次接纳资格（C-3 / C00）
     // =======================================================================
 
+    type Z03AcceptanceHook = Arc<dyn Fn() + Send + Sync>;
+
     /// z03 全链自动派发夹具：生产 Hub/Relay/Bridge/事件泵 + 生产队列服务
     /// （`recover` 已完成；调用方决定何时 `start`）。
-    async fn z03_worker_chain() -> (
+    async fn z03_worker_chain(
+        acceptance_hook: Option<Z03AcceptanceHook>,
+    ) -> (
         Chain,
         Arc<super::super::local_queue::service::ZcodeQueueService>,
         super::super::local_queue::store::SqlLocalQueueStore,
     ) {
-        struct Gate;
+        struct Gate {
+            store: DeviceStore,
+            bridge: Arc<BridgeManager>,
+            acceptance_hook: std::sync::Mutex<Option<Z03AcceptanceHook>>,
+        }
         impl super::super::local_queue::service::QueueRuntimeGate for Gate {
             fn remote_enabled(&self) -> bool {
                 true
             }
             fn device_valid(&self, _: &str) -> bool {
+                // 领取前的只读 RPC 也会消耗桥的一次性钩子。利用 claim_next 后、
+                // send_prepared 前的同步设备复核，只为已领取的 B 安装钩子。
+                let mut hook = self.acceptance_hook.lock().unwrap();
+                if hook.is_some()
+                    && z03_request_state(&self.store, "queue-B").as_deref() == Some("dispatching")
+                {
+                    self.bridge.set_write_qualification_hook(hook.take());
+                }
                 true
             }
             fn shutting_down(&self) -> bool {
@@ -3742,7 +3758,11 @@ mod tests {
         let queue = Arc::new(super::super::local_queue::service::ZcodeQueueService::new(
             store.clone(),
             chain.hub.clone(),
-            Arc::new(Gate),
+            Arc::new(Gate {
+                store: chain.store.clone(),
+                bridge: chain.bridge_manager.clone(),
+                acceptance_hook: std::sync::Mutex::new(acceptance_hook),
+            }),
         ));
         queue.recover().await.expect("synthetic queue recovery");
         (chain, queue, store)
@@ -3815,7 +3835,7 @@ mod tests {
     /// 恰写一帧；第二条等队首回合，不超车也不重发。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn z03_auto_worker_healthy_dispatch_writes_exactly_one_frame() {
-        let (chain, queue, _store) = z03_worker_chain().await;
+        let (chain, queue, _store) = z03_worker_chain(None).await;
         queue.start();
         enqueue_b_c(&queue).await;
         wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("accepted"))
@@ -3844,7 +3864,7 @@ mod tests {
     /// 绝不重投；后继仍排队、不超车。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn z03_auto_worker_unknown_after_acceptance_is_never_reposted() {
-        let (chain, queue, _store) = z03_worker_chain().await;
+        let (chain, queue, _store) = z03_worker_chain(None).await;
         chain.ws.set_ack(AckMode::Malformed);
         queue.start();
         enqueue_b_c(&queue).await;
@@ -3869,7 +3889,21 @@ mod tests {
     /// 失效请求先行 → 确证零写；SQLite 原行保留、如实暂停、宿主零命令帧。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn z03_auto_worker_invalidation_before_acceptance_writes_nothing() {
-        let (chain, queue, store) = z03_worker_chain().await;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        let hook: Z03AcceptanceHook = Arc::new(move || {
+            // 不在桥锁内无限阻塞。测试提前退出时发送端析构同样能唤醒 writer。
+            let rx = release_rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("首次接纳钩子只调用一次");
+            if entered_tx.send(()).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        let (chain, queue, store) = z03_worker_chain(Some(hook)).await;
         let actor = z03_actor();
         let key = TargetKey {
             session_id: SYNTHETIC_TASK_ID.into(),
@@ -3877,22 +3911,6 @@ mod tests {
         // 先完成 B/C 入队，再启动 worker。否则 B 的 writer 持桥锁等放行时，
         // C 的入队也在等同一会话锁，测试永远走不到失效请求。
         enqueue_b_c(&queue).await;
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = std::sync::Mutex::new(Some(release_rx));
-        chain
-            .bridge_manager
-            .set_write_qualification_hook(Some(Arc::new(move || {
-                // 不在桥锁内无限阻塞。测试提前退出时发送端析构同样能唤醒 writer。
-                let rx = release_rx
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("首次接纳钩子只调用一次");
-                if entered_tx.send(()).is_ok() {
-                    let _ = rx.recv_timeout(Duration::from_secs(10));
-                }
-            })));
         queue.start();
         entered_rx
             .recv_timeout(Duration::from_secs(5))
@@ -3948,7 +3966,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn z03_auto_worker_never_dispatches_across_turn_pending_and_queue_drift() {
         for drift in ["turn", "approval", "question", "queue"] {
-            let (chain, queue, store) = z03_worker_chain().await;
+            let (chain, queue, store) = z03_worker_chain(None).await;
             let actor = z03_actor();
             let key = TargetKey {
                 session_id: SYNTHETIC_TASK_ID.into(),
