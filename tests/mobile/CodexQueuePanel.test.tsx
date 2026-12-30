@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import CodexQueuePanel from "@/mobile/CodexQueuePanel";
+import { WindowsCodexStopAttemptCard } from "@/mobile/WindowsCodexStopPanel";
+import type { useWindowsCodexStop } from "@/mobile/useWindowsCodexStop";
 import { resumeCodexQueue } from "@/mobile/codexIpcApi";
 import type { CodexActionView, CodexQueueView, ThreadProjection } from "@/mobile/codexIpcApi";
 // T05：页面共享停止控制器（Harness 挂真实 hook）
@@ -2194,6 +2196,60 @@ describe("queue resolution reason", () => {
 describe("CodexQueuePanel stop pause", () => {
   const paused = queueView([action()], null, [], true, true);
   const automaticPause = { ...paused, stopPauseAutoResumes: true };
+
+  it("stop239 dedicated attempt remains visible beside older manual pause and when collapsed; no legacy resume for dedicated token", async () => {
+    installFetch();
+    routes.queue = [
+      { ...paused, queuePauseToken: "manual-token", queuePauseReason: "manual" },
+      { ...paused, queuePauseToken: "stop-only-token", queuePauseReason: "windows_stop_review" },
+    ];
+    const c = {
+      attempt: {
+        hostId: "host",
+        sessionId: "s1",
+        turnId: "turn-old",
+        attemptId: "attempt-1",
+        revision: 1,
+        channel: "desktop_ipc",
+        phase: "uncertain",
+        dispatchDone: true,
+        reasonCode: "stop_dispatch_unconfirmed",
+        canReconcile: true,
+        canResume: false,
+      },
+      result: "uncertain",
+      attemptFresh: true,
+      queuePaused: true,
+      queuePauseKnown: true,
+      reconcile: vi.fn(),
+      refresh: vi.fn(),
+      resume: vi.fn(),
+    } as unknown as ReturnType<typeof useWindowsCodexStop>;
+    await renderLoadedPanel(
+      <CodexQueuePanel
+        sessionId="s1"
+        nativeQueueMode
+        windowsStopCard={<WindowsCodexStopAttemptCard control={c} />}
+      />
+    );
+    expect(screen.getByTestId("windows-stop-attempt")).toHaveAttribute("data-phase", "uncertain");
+    expect(screen.queryByTestId("windows-stop-resume")).toBeNull();
+    fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+    expect(screen.getByTestId("windows-stop-attempt")).toBeVisible();
+    fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+    expect(screen.getByTestId("codex-queue-edit-a1")).toBeVisible();
+    expect(screen.getByTestId("codex-queue-retract-a1")).toBeVisible();
+    expect(screen.queryByTestId("codex-queue-prioritize-a1")).toBeNull();
+    fireEvent.click(screen.getByTestId("codex-queue-resume"));
+    await waitFor(() => expect(screen.queryByTestId("codex-queue-resume")).toBeNull());
+    expect(screen.getByTestId("codex-queue-paused")).toHaveTextContent("此暂停属于停止尝试");
+    expect(screen.getByTestId("windows-stop-attempt")).toBeVisible();
+    expect(
+      fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/codex/queue/resume"))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)))
+    ).toEqual([{ sessionId: "s1", pauseToken: "manual-token" }]);
+  });
 
   it("继续发送携带当前视图核对的暂停令牌", async () => {
     installFetch();

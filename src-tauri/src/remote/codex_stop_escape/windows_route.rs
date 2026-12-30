@@ -17,6 +17,9 @@ pub struct StopTarget {
     pub channel: StopEscapeChannel,
     pub generation_digest: String,
     pub token: String,
+    /// Non-authorizing fingerprint for caller-private recovery reads, safe to
+    /// retain across a tab reload. Never accepted as a dispatch token.
+    pub read_reference: String,
     pub expires_at_ms: i64,
 }
 

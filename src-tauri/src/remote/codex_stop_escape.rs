@@ -61,6 +61,10 @@ pub struct StopEscapeInfo {
     /// Lift to the caller-only top-level projection; never serialize it recursively in SSE.
     #[serde(skip)]
     pub stop_attempt: Option<windows_attempt_dto::StopAttemptDto>,
+    /// Lift only into the authenticated Stop GET that supplied this reference.
+    /// It proves non-admissibility for that caller/current target, not past I/O.
+    #[serde(skip)]
+    pub previous_stop_target_no_longer_admissible: Option<String>,
     pub available: bool,
     pub channel: StopEscapeChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +85,7 @@ impl StopEscapeInfo {
         Self {
             target: None,
             stop_attempt: None,
+            previous_stop_target_no_longer_admissible: None,
             available: true,
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
@@ -96,6 +101,7 @@ impl StopEscapeInfo {
         Self {
             target: None,
             stop_attempt: None,
+            previous_stop_target_no_longer_admissible: None,
             available: true,
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
@@ -117,6 +123,7 @@ impl StopEscapeInfo {
         Self {
             target: None,
             stop_attempt: None,
+            previous_stop_target_no_longer_admissible: None,
             available: false,
             channel: StopEscapeChannel::None,
             reason_code: Some(code),

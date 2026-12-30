@@ -499,6 +499,14 @@ pub(crate) async fn reconcile(
     }
 }
 
+/// A joined resume worker can distinguish a failure before SQLite COMMIT
+/// was even entered from an unknown failure. Cancellation/panic or an entered
+/// commit can never produce proof that there was no durable mutation.
+pub(crate) enum ResumeFailure {
+    NotApplied(Refusal),
+    Unknown(Refusal),
+}
+
 pub(crate) async fn resume(
     store: Arc<ActionStore>,
     device_id: String,
@@ -506,28 +514,48 @@ pub(crate) async fn resume(
     deadline: Instant,
     final_gate: impl FnOnce(Commit<'_>) -> Result<()> + Send + 'static,
     notify: impl FnOnce() + Send + 'static,
-) -> Result<Attempt> {
+) -> std::result::Result<Attempt, ResumeFailure> {
     tokio::task::spawn_blocking(move || {
-        let attempt = current(&store, &reference)?;
+        let attempt = current(&store, &reference).map_err(ResumeFailure::NotApplied)?;
         if attempt.phase() == Phase::Resumed
             && reference.revision.checked_add(1) == Some(attempt.reference().revision)
         {
             return Ok(attempt);
         }
         if attempt.reference() != &reference || Instant::now() >= deadline {
-            return Err(Refusal::Stale);
+            return Err(ResumeFailure::NotApplied(Refusal::Stale));
         }
-        let req = attempt.stop_read_request(StopReadPurpose::Resume)?;
-        let proof = fresh_post(req, deadline)?;
+        let req = attempt
+            .stop_read_request(StopReadPurpose::Resume)
+            .map_err(ResumeFailure::NotApplied)?;
+        let proof = fresh_post(req, deadline).map_err(ResumeFailure::NotApplied)?;
         // Only the transaction owner that commits may notify. The DAO's
-        // duplicate-resume path doesn't invoke this gate.
+        // duplicate-resume path doesn't invoke this gate. Track whether the
+        // commit closure was entered at all; after entry, even a reported
+        // failure may be ambiguous. Do not treat its error as a zero mutation.
         let mut committed = false;
-        let result =
-            store.resume_windows_stop_authenticated(&device_id, &reference, proof, |commit| {
+        // The DAO sets the flag immediately before its actual SQLite COMMIT,
+        // after the auth and monotonic proof-deadline wrappers finish. An outer
+        // final gate may call a wrapper that refuses without reaching COMMIT.
+        let commit_entered = std::cell::Cell::new(false);
+        let result = store.resume_windows_stop_authenticated(
+            &device_id,
+            &reference,
+            proof,
+            &commit_entered,
+            |commit| {
                 final_gate(commit)?;
                 committed = true;
                 Ok(())
-            })?;
+            },
+        );
+        let result = match result {
+            Ok(result) => result,
+            // The joined transaction owner has returned; if COMMIT was never
+            // entered, any uncommitted SQL changes were dropped/rolled back.
+            Err(reason) if !commit_entered.get() => return Err(ResumeFailure::NotApplied(reason)),
+            Err(reason) => return Err(ResumeFailure::Unknown(reason)),
+        };
         if committed {
             // Even if HTTP dropped, the detached blocking task completes its
             // post-commit notification. FIFO reevaluates other holds normally.
@@ -536,5 +564,5 @@ pub(crate) async fn resume(
         Ok(result)
     })
     .await
-    .map_err(|_| Refusal::Unavailable)?
+    .map_err(|_| ResumeFailure::Unknown(Refusal::Unavailable))?
 }

@@ -19,6 +19,7 @@ pub(crate) struct Ticket {
     channel: StopEscapeChannel,
     expires: Instant,
     token: String,
+    read_reference: String,
     spent: Option<Spent>,
 }
 #[derive(Clone)]
@@ -92,6 +93,45 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn hex_prefix128(bytes: &[u8]) -> String {
+    bytes[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// Public scope commitment, not authentication. The first half is independent
+// of other issued references; the second half binds it to the exact caller and
+// target even after an entry expires or the host restarts. Length prefixes keep
+// scope component boundaries unambiguous. A caller can synthesize a reference
+// for its own scope, but the witness then only says that reference cannot
+// admit a dispatch there; it confers no write rights or historical identity.
+fn reference_scope_tag(frozen: &FrozenStop, prefix: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"tuvis-stop-read-scope-v1");
+    for part in [
+        frozen.device.as_str(),
+        frozen.host.as_str(),
+        frozen.session.as_str(),
+        frozen.thread.as_str(),
+        frozen.turn.as_str(),
+        prefix,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    hex_prefix128(&digest.finalize())
+}
+
+fn reference_matches_scope(frozen: &FrozenStop, reference: &str) -> bool {
+    if reference.len() != 64
+        || !reference
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return false;
+    }
+    let (prefix, tag) = reference.split_at(32);
+    tag == reference_scope_tag(frozen, prefix)
+}
+
 fn issue_at(
     cache: &mut Cache,
     frozen: FrozenStop,
@@ -121,6 +161,12 @@ fn issue_at(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    // Domain separate the recovery reference from the unpredictable write
+    // nonce. The reference cannot be used to construct its bearer token.
+    let prefix = hex_prefix128(&Sha256::digest(
+        format!("tuvis-stop-read-v1:{token}").as_bytes(),
+    ));
+    let read_reference = format!("{prefix}{}", reference_scope_tag(&frozen, &prefix));
     let dto = StopTarget {
         host_id: frozen.host.clone(),
         session_id: frozen.session.clone(),
@@ -128,6 +174,7 @@ fn issue_at(
         channel,
         generation_digest,
         token: token.clone(),
+        read_reference: read_reference.clone(),
         expires_at_ms: unix_ms.checked_add(TTL.as_millis() as i64)?,
     };
     cache.insert(
@@ -137,13 +184,62 @@ fn issue_at(
             channel,
             expires: now.checked_add(TTL)?,
             token,
+            read_reference,
             spent: None,
         },
     );
     Some(dto)
 }
 
-pub(crate) fn issue(frozen: FrozenStop, channel: StopEscapeChannel) -> Option<StopTarget> {
+/// A recovery read only attests the old reference cannot admit a future Stop
+/// for this authenticated caller and exact newly observed target. A scope tag
+/// allows rejection of mismatched references even when entries have been pruned.
+/// Never infer an absent reference was previously issued: it may have expired,
+/// been pruned, been synthesized, or come from an earlier process. The client must bind
+/// the reply to its original saved scope. The caller holds DeviceStore and
+/// has checked there is neither a dedicated hold nor an exact turn tombstone.
+/// Observe non-admissibility and mint the new confirmation under one cache
+/// lock; the real claim consumes its old nonce under the same lock ordering.
+fn issue_with_previous_at(
+    cache: &mut Cache,
+    frozen: FrozenStop,
+    channel: StopEscapeChannel,
+    previous: Option<&str>,
+    now: Instant,
+    unix_ms: i64,
+) -> Option<(StopTarget, Option<String>)> {
+    let witness = previous
+        .filter(|reference| reference_matches_scope(&frozen, reference))
+        .filter(|reference| {
+            // A reference from another scope never reaches this lookup, even
+            // after it has been pruned. Still check an extant record's identity
+            // before pruning. A missing record cannot admit
+            // with lookup or consume_once; an extant same-scope record must
+            // have expired by Instant or already have been irreversibly spent.
+            cache
+                .values()
+                .find(|e| e.read_reference == *reference)
+                .is_none_or(|e| {
+                    e.frozen.device == frozen.device
+                        && same_target(&e.frozen, &frozen)
+                        && (e.expires <= now || e.spent.is_some())
+                })
+        })
+        .map(str::to_owned);
+    let target = issue_at(cache, frozen, channel, now, unix_ms)?;
+    // Never describe the very confirmation just issued as non-admissible,
+    // including in the negligible event of a random nonce collision.
+    if witness.as_ref() == Some(&target.read_reference) {
+        return Some((target, None));
+    }
+    Some((target, witness))
+}
+
+pub(crate) fn issue_with_previous(
+    frozen: FrozenStop,
+    channel: StopEscapeChannel,
+    previous: Option<&str>,
+) -> Option<(StopTarget, Option<String>)> {
     let unix_ms = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -152,7 +248,31 @@ pub(crate) fn issue(frozen: FrozenStop, channel: StopEscapeChannel) -> Option<St
     )
     .ok()?;
     let mut cache = cache().lock().ok()?;
-    issue_at(&mut cache, frozen, channel, Instant::now(), unix_ms)
+    issue_with_previous_at(
+        &mut cache,
+        frozen,
+        channel,
+        previous,
+        Instant::now(),
+        unix_ms,
+    )
+}
+
+#[cfg(test)]
+fn issue(frozen: FrozenStop, channel: StopEscapeChannel) -> Option<StopTarget> {
+    issue_with_previous(frozen, channel, None).map(|(target, _)| target)
+}
+
+// Model expiry (not wall-clock time) without sleeping the HTTP fixture. Same
+// cache/entry validity checks as production; no test change to durable rows.
+#[cfg(test)]
+pub(crate) fn expire_reference_for_test(reference: &str) {
+    let mut cache = cache().lock().unwrap();
+    let entry = cache
+        .values_mut()
+        .find(|e| e.read_reference == reference)
+        .unwrap();
+    entry.expires = Instant::now();
 }
 
 fn same_target(a: &FrozenStop, b: &FrozenStop) -> bool {
@@ -421,6 +541,119 @@ mod tests {
         .unwrap();
         assert!(t.was_spent());
         assert!(!t.consume_once());
+    }
+    #[test]
+    fn stop239_recovery_reference_is_caller_scoped_and_requires_expired_or_spent() {
+        let mut cache = Cache::new();
+        let now = Instant::now();
+        let channel = StopEscapeChannel::DesktopIpc;
+        let f = frozen("d1");
+        let first = issue_at(&mut cache, f.clone(), channel, now, 0).unwrap();
+        let previous = &first.read_reference;
+        assert_ne!(&first.token, previous);
+        assert!(lookup_at(&cache, previous, "d1", "host", "thread", "turn", now).is_err());
+        // A future wall stamp does not expire an Instant ticket.
+        assert!(issue_with_previous_at(
+            &mut cache,
+            f.clone(),
+            channel,
+            Some(previous),
+            now,
+            100_000
+        )
+        .unwrap()
+        .1
+        .is_none());
+        assert!(
+            issue_with_previous_at(&mut cache, frozen("d2"), channel, Some(previous), now, 0)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let mut other = f.clone();
+        other.host = "new-host".into();
+        assert!(
+            issue_with_previous_at(&mut cache, other, channel, Some(previous), now, 0)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let mut other = f.clone();
+        other.turn = "new-turn".into();
+        assert!(
+            issue_with_previous_at(&mut cache, other, channel, Some(previous), now, 0)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let old = lookup_at(&cache, &first.token, "d1", "host", "thread", "turn", now).unwrap();
+        assert!(consume_at(&mut cache, &old, now));
+        // A spent ticket need not wait for TTL after a proven-zero claim was
+        // removed. Caller has checked durable absence before entering here.
+        let (next, result) =
+            issue_with_previous_at(&mut cache, f.clone(), channel, Some(previous), now, 0).unwrap();
+        assert_eq!(result.as_deref(), Some(previous.as_str()));
+        assert!(!consume_at(&mut cache, &old, now));
+        assert_ne!(&next.read_reference, previous);
+        let next_prev = &next.read_reference;
+        // True monotonic expiry even with backwards wall time.
+        let (_, witness) = issue_with_previous_at(
+            &mut cache,
+            f.clone(),
+            channel,
+            Some(next_prev),
+            now + TTL,
+            -100,
+        )
+        .unwrap();
+        assert_eq!(witness.as_deref(), Some(next_prev.as_str()));
+        assert!(lookup_at(
+            &cache,
+            &next.token,
+            "d1",
+            "host",
+            "thread",
+            "turn",
+            now + TTL
+        )
+        .is_err());
+        // Earlier pruned reference now cannot admit under any previous clone.
+        let (_, witness) =
+            issue_with_previous_at(&mut cache, f.clone(), channel, Some(previous), now + TTL, 0)
+                .unwrap();
+        assert_eq!(witness.as_deref(), Some(previous.as_str()));
+        // The read reference remains scoped after the original cache entry
+        // has disappeared. A caller cannot probe another device, host, session
+        // or turn by presenting its opaque reference to a different scope.
+        let mut foreign_scopes = vec![frozen("d2")];
+        let mut host = f.clone();
+        host.host = "new-host".into();
+        foreign_scopes.push(host);
+        let mut thread = f.clone();
+        thread.thread = "new-thread".into();
+        foreign_scopes.push(thread);
+        let mut session = f.clone();
+        session.session = "new-session".into();
+        foreign_scopes.push(session);
+        let mut turn = f.clone();
+        turn.turn = "new-turn".into();
+        foreign_scopes.push(turn);
+        for foreign in foreign_scopes {
+            assert!(
+                issue_with_previous_at(&mut cache, foreign, channel, Some(previous), now + TTL, 0)
+                    .unwrap()
+                    .1
+                    .is_none(),
+                "pruned references never transfer scopes"
+            );
+        }
+        assert!(!consume_at(&mut cache, &old, now + TTL));
+        assert!(
+            issue_with_previous_at(&mut cache, f, channel, Some("raw token"), now + TTL, 0)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
     #[test]
     fn stop239_bounded_cache_keeps_live_confirmations() {

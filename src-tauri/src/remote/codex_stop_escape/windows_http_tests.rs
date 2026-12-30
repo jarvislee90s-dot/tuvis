@@ -152,6 +152,7 @@ struct Fixture {
     conn: Arc<StdMutex<Connection>>,
     state: Arc<RemoteState>,
     peer: TestPeer,
+    scan_mode: Arc<AtomicU8>,
 }
 fn key() -> ThreadKey {
     ThreadKey {
@@ -229,9 +230,16 @@ async fn fixture() -> Fixture {
     st.store = store;
     st.codex_control = hub;
     st.session_source = Box::new(sessions);
-    st.fresh_session_snapshot = Box::new(|_| {
-        let mut snap = crate::adapter::scan_bus::FreshSnapshot::from(sessions());
-        snap.degraded = false;
+    let scan_mode = Arc::new(AtomicU8::new(0));
+    let scan_control = scan_mode.clone();
+    st.fresh_session_snapshot = Box::new(move |_| {
+        let mut source = sessions();
+        let mode = scan_control.load(Ordering::SeqCst);
+        if mode == 2 {
+            source.sessions[0].form = crate::session::ProcessForm::Cli;
+        }
+        let mut snap = crate::adapter::scan_bus::FreshSnapshot::from(source);
+        snap.degraded = mode == 1;
         snap
     });
     st.host_source = Box::new(|| json!({"host":{"name":"fixture","hostId":HOST}}));
@@ -244,6 +252,7 @@ async fn fixture() -> Fixture {
         conn,
         state,
         peer,
+        scan_mode,
     }
 }
 fn count(conn: &Arc<StdMutex<Connection>>, query: &str) -> i64 {
@@ -267,12 +276,24 @@ async fn call(
     device: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_with_previous(app, path, device, body, None).await
+}
+async fn call_with_previous(
+    app: &axum::Router,
+    path: &str,
+    device: Option<&str>,
+    body: Option<Value>,
+    previous: Option<&str>,
+) -> (StatusCode, Value) {
     let mut builder =
         Request::builder()
             .uri(path)
             .method(if body.is_some() { "POST" } else { "GET" });
     if let Some(id) = device {
         builder = builder.header("cookie", format!("mam_device={id}"));
+    }
+    if let Some(previous) = previous {
+        builder = builder.header("X-Tuvis-Previous-Stop-Target", previous);
     }
     let req = if let Some(body) = body {
         builder
@@ -339,6 +360,18 @@ fn reference(attempt: &Value) -> Value {
     json!({"sessionId":THREAD, "expectedHostId":HOST, "turnId":TURN_ID,
            "attemptId":attempt["attemptId"],"revision":attempt["revision"]})
 }
+fn assert_resume_not_applied(body: &Value, attempt: &Value) {
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "stop_target_unverified");
+    assert_eq!(body["resumeDelivery"], "not_applied");
+    for field in ["hostId", "sessionId", "turnId", "attemptId", "revision"] {
+        assert_eq!(
+            body[field], attempt[field],
+            "scoped receipt mismatch for {field}"
+        );
+    }
+}
+
 fn reader(terminal: Arc<AtomicU8>, captures: Arc<AtomicUsize>) -> TestStopReaderGuard {
     install_test_stop_reader(
         Arc::new(move |thread, turn, _| {
@@ -456,16 +489,66 @@ async fn stop239_http_verified_ipc_duplicate_devices_and_other_pause() {
     // remove the hold. A new turn in formal data also forbids resume.
     let mut wrong = reference(attempt);
     wrong["revision"] = json!(0);
-    assert!(!call(&f.app, RESUME, Some(DEVICE_ID), Some(wrong))
-        .await
-        .0
-        .is_success());
+    let (status, stale) = call(&f.app, RESUME, Some(DEVICE_ID), Some(wrong)).await;
+    assert!(!status.is_success());
+    assert!(stale["resumeDelivery"].is_null());
     let mut extra = reference(attempt);
     extra["extra"] = json!("unexpected");
     assert!(!call(&f.app, RECONCILE, Some(DEVICE_ID), Some(extra))
         .await
         .0
         .is_success());
+    // Every pre-worker transient refusal must explicitly identify this
+    // still-held exact original revision, not permanently strand the phone.
+    for mode in [1, 2] {
+        f.scan_mode.store(mode, Ordering::SeqCst);
+        let (status, refusal) =
+            call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        if mode == 1 {
+            assert_resume_not_applied(&refusal, attempt); // degraded scan
+        } else {
+            assert!(
+                refusal["resumeDelivery"].is_null(),
+                "known fresh CLI identity mismatch must not be a scoped receipt"
+            );
+        }
+    }
+    f.scan_mode.store(0, Ordering::SeqCst);
+    ordinary::mark_recovering();
+    assert!(ordinary::stop239_runtime_stamp().is_none());
+    let (status, refusal) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
+    ordinary::mark_recovered_ready();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_resume_not_applied(&refusal, attempt);
+    assert_eq!(
+        count(&f.conn, "SELECT revision FROM codex_windows_stop_attempt"),
+        attempt["revision"].as_i64().unwrap()
+    );
+    assert_eq!(dedicated(&f), 1);
+    // Formal terminal+done is persisted, but live mirror has not yet
+    // observed Idle. This attempt never enters the resume transaction. The
+    // caller must be able to tell it from transport/late commit uncertainty.
+    let mut settled = f.state.codex_control.events.subscribe();
+    let (status, refused) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_resume_not_applied(&refused, attempt);
+    assert_eq!(
+        count(&f.conn, "SELECT revision FROM codex_windows_stop_attempt"),
+        attempt["revision"].as_i64().unwrap()
+    );
+    assert_eq!(dedicated(&f), 1);
+    assert!(matches!(
+        settled.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    // Mismatched or unapproved callers receive no receipt tied to this row.
+    let mut wrong = reference(attempt);
+    wrong["expectedHostId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let (_, wrong_host) = call(&f.app, RESUME, Some(DEVICE_ID), Some(wrong)).await;
+    assert!(wrong_host["resumeDelivery"].is_null());
+    let (_, unapproved) = call(&f.app, RESUME, None, Some(reference(attempt))).await;
+    assert!(unapproved["resumeDelivery"].is_null());
     // Resume transaction needs fresh formal idle AND the current live mirror.
     // Native peer reports exact original t1 ended with no pending questions.
     publish_idle_latest(&mut f, TURN_ID).await;
@@ -480,14 +563,28 @@ async fn stop239_http_verified_ipc_duplicate_devices_and_other_pause() {
         "Text Send is unavailable"
     );
     terminal.store(3, Ordering::SeqCst); // formal source now sees a different turn
-    assert!(
-        !call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt)))
-            .await
-            .0
-            .is_success()
-    );
+    let (status, refused) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_resume_not_applied(&refused, attempt);
     assert_eq!(dedicated(&f), 1);
     terminal.store(1, Ordering::SeqCst);
+    // The formal proof expires by its independent 3500ms monotonic bound
+    // inside the commit gate while the outer 7s HTTP budget still has time.
+    // The wrapper enters, but actual SQLite COMMIT must never be reached.
+    adapter.set_stop239_resume_commit_gate_hook_for_test(Some(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(3600));
+    })));
+    let (status, refused) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
+    adapter.set_stop239_resume_commit_gate_hook_for_test(None);
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_resume_not_applied(&refused, attempt);
+    assert_eq!(dedicated(&f), 1);
+    assert_eq!(
+        count(&f.conn, "SELECT revision FROM codex_windows_stop_attempt"),
+        attempt["revision"].as_i64().unwrap()
+    );
+    // User explicitly tries the exact same revision after fresh evidence.
+    let mut settled = f.state.codex_control.events.subscribe();
     let (s, body) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["stopAttempt"]["phase"], "resumed");
@@ -501,8 +598,12 @@ async fn stop239_http_verified_ipc_duplicate_devices_and_other_pause() {
     );
     assert_eq!(body["queuePaused"], true, "unrelated hold survives");
     assert_eq!(attempts(&f), 1, "same-turn tombstone retained");
+    assert!(matches!(settled.try_recv(), Ok(HubEvent::ThreadSettled(k)) if k == key()));
+    assert!(matches!(
+        settled.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }
-
 #[tokio::test]
 async fn stop239_http_timeout_retains_original_attempt_until_explicit_reconcile() {
     let _serial = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
@@ -638,4 +739,153 @@ async fn stop239_http_timeout_retains_original_attempt_until_explicit_reconcile(
         "no scheduler notification on changed completed turn"
     );
     assert!(f.peer.recv_optional(20).await.is_none());
+}
+
+#[tokio::test]
+async fn stop239_http_recovery_reference_is_read_only_and_scoped() {
+    let _serial = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+    let _runtime = install_test_runtime_guard();
+    let _recovery = RecoveryGuard::open();
+    let terminal = Arc::new(AtomicU8::new(0));
+    let _reader = reader(terminal.clone(), Arc::new(AtomicUsize::new(0)));
+    let mut f = fixture().await;
+    let old = get(&f.app, DEVICE_ID).await;
+    let target = &old["stopEscape"]["target"];
+    let previous = target["readReference"]
+        .as_str()
+        .expect("GET has non-authorizing read reference");
+    assert_ne!(target["token"], previous);
+    assert_eq!(previous.len(), 64);
+    let mut bad = stop(&old, 500);
+    bad["stopTargetToken"] = json!(previous);
+    assert_eq!(
+        call(&f.app, STOP, Some(DEVICE_ID), Some(bad)).await.0,
+        StatusCode::CONFLICT
+    );
+    let path = format!("{GET}?sessionId={THREAD}");
+    let (status, live) =
+        call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        live["previousStopTargetNoLongerAdmissible"].is_null(),
+        "live confirmation cannot be retired or declared absent"
+    );
+    let (status, foreign) =
+        call_with_previous(&f.app, &path, Some(DEV2), None, Some(previous)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        foreign["previousStopTargetNoLongerAdmissible"].is_null(),
+        "other device receives no witness about a live reference"
+    );
+    // Real DB settings change must never reinterpret a still-known reference
+    // as belonging to the new host, even with the same UUID/current turn.
+    const OTHER_HOST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value=? WHERE key='remote.host_id'",
+            [OTHER_HOST],
+        )
+        .unwrap();
+    let (_, changed_host) =
+        call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;
+    assert!(changed_host["previousStopTargetNoLongerAdmissible"].is_null());
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value=? WHERE key='remote.host_id'",
+            [HOST],
+        )
+        .unwrap();
+    let (status, _) = call_with_previous(&f.app, &path, None, None, Some(previous)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Advance the same host's real Instant expiry seam. GET neither consumes
+    // a live nonce nor changes durable state; the delayed original POST fails.
+    crate::remote::codex_stop_escape::windows_admission::expire_reference_for_test(previous);
+    let changes = count(&f.conn, "SELECT total_changes()");
+    let (status, recovered) =
+        call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["previousStopTargetNoLongerAdmissible"], previous);
+    assert_eq!(recovered["stopEscape"]["target"]["hostId"], HOST);
+    assert_eq!(recovered["stopEscape"]["target"]["turnId"], TURN_ID);
+    assert_ne!(recovered["stopEscape"]["target"]["token"], target["token"]);
+    assert_ne!(recovered["stopEscape"]["target"]["readReference"], previous);
+    assert_eq!(count(&f.conn, "SELECT total_changes()"), changes);
+    let (_, pruned) =
+        call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;
+    assert_eq!(
+        pruned["previousStopTargetNoLongerAdmissible"], previous,
+        "pruned cache also bars future admission"
+    );
+    let (_, foreign_pruned) =
+        call_with_previous(&f.app, &path, Some(DEV2), None, Some(previous)).await;
+    assert!(
+        foreign_pruned["previousStopTargetNoLongerAdmissible"].is_null(),
+        "pruned foreign ref must never become a scoped witness"
+    );
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value=? WHERE key='remote.host_id'",
+            [OTHER_HOST],
+        )
+        .unwrap();
+    let (_, changed_host_pruned) =
+        call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;
+    assert!(changed_host_pruned["previousStopTargetNoLongerAdmissible"].is_null());
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value=? WHERE key='remote.host_id'",
+            [HOST],
+        )
+        .unwrap();
+    assert_eq!(
+        call(&f.app, STOP, Some(DEVICE_ID), Some(stop(&old, 500)))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        f.peer.recv_optional(25).await.is_none(),
+        "GET and old delayed POST issue zero frames"
+    );
+    assert_eq!(attempts(&f), 0);
+    assert_eq!(dedicated(&f), 0);
+    // Actual physical boundary is reached only after a separate explicit new
+    // user confirmation. While the worker is outstanding, the expired ref
+    // never yields a clear witness; even another phone sees the durable hold.
+    let request = call(&f.app, STOP, Some(DEVICE_ID), Some(stop(&recovered, 5000)));
+    let observe = async {
+        let frame = f.peer.recv().await;
+        assert_eq!(frame["method"], "thread-follower-interrupt-turn");
+        for device in [DEVICE_ID, DEV2] {
+            let (_, held) =
+                call_with_previous(&f.app, &path, Some(device), None, Some(previous)).await;
+            assert!(
+                held["previousStopTargetNoLongerAdmissible"].is_null(),
+                "outstanding claim cannot be hidden by expired reference"
+            );
+            assert_eq!(held["stopEscape"]["available"], false, "{held}");
+            assert!(held["stopAttempt"].is_object(), "{held}");
+        }
+        terminal.store(1, Ordering::SeqCst);
+        f.peer
+            .send(&json!({"type":"response","requestId":frame["requestId"],
+            "resultType":"success","method":"thread-follower-interrupt-turn",
+            "handledByClientId":"owner-1","result":{"ok":true,"interruptedTurnId":TURN_ID}}))
+            .await;
+    };
+    let (_response, ()) = tokio::join!(request, observe);
+    assert_eq!(attempts(&f), 1);
+    assert_eq!(dedicated(&f), 1);
+    assert!(
+        f.peer.recv_optional(25).await.is_none(),
+        "exactly one confirmed frame"
+    );
 }

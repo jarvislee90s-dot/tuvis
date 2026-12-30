@@ -4377,16 +4377,53 @@ struct StopReadScope {
     pid: u32,
 }
 #[cfg(all(windows, feature = "codex-ordinary-native"))]
+#[derive(Clone, Copy)]
+enum StopReadScopeFailure {
+    DeviceUnapproved,
+    DeviceReadUnavailable,
+    HostUnverified,
+    HostReadUnavailable,
+    SnapshotDegraded,
+    TargetUnverified,
+}
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+impl StopReadScopeFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::DeviceUnapproved | Self::DeviceReadUnavailable => "stop_device_unapproved",
+            Self::HostUnverified | Self::HostReadUnavailable => "stop_host_unverified",
+            Self::SnapshotDegraded | Self::TargetUnverified => "stop_target_unverified",
+        }
+    }
+    fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceReadUnavailable | Self::HostReadUnavailable | Self::SnapshotDegraded
+        )
+    }
+}
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
 fn stop239_read_scope(
     st: &RemoteState,
     device: &str,
     sid: &str,
 ) -> Result<StopReadScope, &'static str> {
-    if !st
+    stop239_read_scope_detail(st, device, sid).map_err(StopReadScopeFailure::reason)
+}
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+fn stop239_read_scope_detail(
+    st: &RemoteState,
+    device: &str,
+    sid: &str,
+) -> Result<StopReadScope, StopReadScopeFailure> {
+    use StopReadScopeFailure as Failure;
+    match st
         .store
-        .with(|c| super::pairing::device_valid(c, device, (st.now_source)()))
+        .with(|c| super::pairing::device_valid_checked(c, device, (st.now_source)()))
     {
-        return Err("stop_device_unapproved");
+        Ok(true) => {}
+        Ok(false) => return Err(Failure::DeviceUnapproved),
+        Err(_) => return Err(Failure::DeviceReadUnavailable),
     }
     let host = st
         .store
@@ -4397,30 +4434,31 @@ fn stop239_read_scope(
                 |r| r.get::<_, String>(0),
             )
         })
-        .ok()
-        .filter(|h| {
-            h.len() == 32
-                && h.bytes()
-                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-        })
-        .ok_or("stop_host_unverified")?;
+        .map_err(|_| Failure::HostReadUnavailable)?;
+    if host.len() != 32
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+    {
+        return Err(Failure::HostUnverified);
+    }
     let snap = (st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached);
     if snap.degraded {
-        return Err("stop_target_unverified");
+        return Err(Failure::SnapshotDegraded);
     }
     let mut matching = snap.data.sessions.iter().filter(|s| s.id == sid);
     let Some(s) = matching.next() else {
-        return Err("stop_target_unverified");
+        return Err(Failure::TargetUnverified);
     };
     if matching.next().is_some()
         || s.agent_type != crate::session::AgentType::Codex
         || s.form != crate::session::ProcessForm::App
     {
-        return Err("stop_target_unverified");
+        return Err(Failure::TargetUnverified);
     }
     let key = resolve_session_thread_key(st, s)
         .filter(|k| k.thread_id == sid)
-        .ok_or("stop_target_unverified")?;
+        .ok_or(Failure::TargetUnverified)?;
     Ok(StopReadScope {
         host,
         key,
@@ -4597,17 +4635,26 @@ pub(crate) async fn observe_windows_stop_route(
     })
 }
 
-/// Same caller-only observation for all three GETs. Independent of the earliest
-/// pause row; any held attempt suppresses issuance. Never use a shared SSE view.
-#[cfg(all(windows, feature = "codex-ordinary-native"))]
 pub(crate) async fn windows_ordinary_stop_preview(
     st: &Arc<RemoteState>,
     device: Option<&str>,
     session: &crate::session::Session,
 ) -> Option<super::codex_stop_escape::StopEscapeInfo> {
+    windows_ordinary_stop_preview_with_previous(st, device, session, None).await
+}
+
+/// Same caller-only observation for all three GETs. Independent of the earliest
+/// pause row; any held attempt suppresses issuance. Never use a shared SSE view.
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+async fn windows_ordinary_stop_preview_with_previous(
+    st: &Arc<RemoteState>,
+    device: Option<&str>,
+    session: &crate::session::Session,
+    previous: Option<String>,
+) -> Option<super::codex_stop_escape::StopEscapeInfo> {
     use super::codex_stop_escape::{
-        windows_admission::issue, windows_attempt_dto::StopAttemptDto, windows_route::StopRoute,
-        StopEscapeChannel, StopEscapeInfo,
+        windows_admission::issue_with_previous, windows_attempt_dto::StopAttemptDto,
+        windows_route::StopRoute, StopEscapeChannel, StopEscapeInfo,
     };
     if !windows_ordinary_stop_session(session) {
         return None;
@@ -4704,8 +4751,9 @@ pub(crate) async fn windows_ordinary_stop_preview(
             {
                 return Err("stop_target_unverified");
             }
-            let target = issue(frozen, channel).ok_or("stop_state_busy")?;
-            Ok((None, Some(target)))
+            let issued = issue_with_previous(frozen, channel, previous.as_deref())
+                .ok_or("stop_state_busy")?;
+            Ok((None, Some(issued)))
         })
     });
     let (hold, target) = match tokio::time::timeout_at(deadline.into(), recheck).await {
@@ -4721,7 +4769,7 @@ pub(crate) async fn windows_ordinary_stop_preview(
     if !windows_ordinary_stop_host_writable() || std::time::Instant::now() >= deadline {
         return denied("stop_target_unverified");
     }
-    let Some(target) = target else {
+    let Some((target, witness)) = target else {
         return denied("stop_state_busy");
     };
     let mut info = match channel {
@@ -4730,16 +4778,18 @@ pub(crate) async fn windows_ordinary_stop_preview(
         StopEscapeChannel::None => return denied("stop_target_unverified"),
     };
     info.target = Some(target);
+    info.previous_stop_target_no_longer_admissible = witness;
     Some(info)
 }
 
 /// Same caller-only observation for all three GETs and the staged write gate.
 /// Do not publish a device-bound target on the shared SSE stream.
 #[cfg(not(all(windows, feature = "codex-ordinary-native")))]
-pub(crate) async fn windows_ordinary_stop_preview(
+async fn windows_ordinary_stop_preview_with_previous(
     st: &Arc<RemoteState>,
     device: Option<&str>,
     session: &crate::session::Session,
+    _previous: Option<String>,
 ) -> Option<super::codex_stop_escape::StopEscapeInfo> {
     use super::codex_stop_escape::{
         windows_route::{resolve_stop_route, StopScope},
@@ -11466,51 +11516,65 @@ pub async fn stop_escape_status(
     }
 
     let session_status = session.status.clone();
-    let stop_escape =
-        if let Some(info) = windows_ordinary_stop_preview(&st, Some(&_device_id), &session).await {
-            info
-        } else {
-            let mut ipc_capable = false;
-            if let Some(key) = resolve_session_thread(&st, &session) {
-                let operations = st.codex_control.adapter.effective_operations(&key).await;
-                ipc_capable = operations
-                    .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
-                    .is_some_and(|status| {
-                        status.implemented
-                    && status.evidence
-                        != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
-                    });
-            }
+    // Header only: a non-authorizing read reference, deliberately not placed
+    // in query strings, shared projections or logs. Ignore malformed values.
+    let previous = headers
+        .get("X-Tuvis-Previous-Stop-Target")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        .map(str::to_owned);
+    let stop_escape = if let Some(info) =
+        windows_ordinary_stop_preview_with_previous(&st, Some(&_device_id), &session, previous)
+            .await
+    {
+        info
+    } else {
+        let mut ipc_capable = false;
+        if let Some(key) = resolve_session_thread(&st, &session) {
+            let operations = st.codex_control.adapter.effective_operations(&key).await;
+            ipc_capable = operations
+                .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+                .is_some_and(|status| {
+                    status.implemented
+                        && status.evidence
+                            != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
+                });
+        }
 
-            let target_busy_or_pending = matches!(
-                session.status,
-                crate::session::SessionStatus::Processing
-                    | crate::session::SessionStatus::Thinking
-                    | crate::session::SessionStatus::Compacting
-                    | crate::session::SessionStatus::Waiting
-            );
-            if ipc_capable {
-                crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
-            } else {
-                let pid = session.pid as i32;
-                let title_hint = session.title.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::remote::codex_stop_escape::probe_narrow_ui_escape(
-                        pid,
-                        title_hint.as_deref(),
-                        target_busy_or_pending,
-                    )
-                })
-                .await
-                {
-                    Ok(info) => info,
-                    Err(e) => {
-                        log::error!("codex/stop-escape 探测任务异常: {e}");
-                        return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
-                    }
+        let target_busy_or_pending = matches!(
+            session.status,
+            crate::session::SessionStatus::Processing
+                | crate::session::SessionStatus::Thinking
+                | crate::session::SessionStatus::Compacting
+                | crate::session::SessionStatus::Waiting
+        );
+        if ipc_capable {
+            crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+        } else {
+            let pid = session.pid as i32;
+            let title_hint = session.title.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+                    pid,
+                    title_hint.as_deref(),
+                    target_busy_or_pending,
+                )
+            })
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => {
+                    log::error!("codex/stop-escape 探测任务异常: {e}");
+                    return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
                 }
             }
-        };
+        }
+    };
 
     let (barrier_blocked, queue_paused, local_queued_count) = st.store.with(|conn| {
         let blocked = crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
@@ -11543,6 +11607,12 @@ pub async fn stop_escape_status(
     });
     if let Some(attempt) = stop_escape.stop_attempt.as_ref() {
         payload["stopAttempt"] = serde_json::json!(attempt);
+    }
+    if let Some(reference) = stop_escape
+        .previous_stop_target_no_longer_admissible
+        .as_ref()
+    {
+        payload["previousStopTargetNoLongerAdmissible"] = serde_json::json!(reference);
     }
     json_no_store(StatusCode::OK, payload)
 }

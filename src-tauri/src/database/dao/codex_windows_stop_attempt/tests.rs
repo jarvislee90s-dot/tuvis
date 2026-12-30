@@ -842,8 +842,11 @@ fn stop239_short_caller_budget_resume_rolls_back() {
         saved.stop_read_request(StopReadPurpose::Resume).unwrap(),
     );
     // Even the final fact gate itself can be delayed: commit must retain the same deadline.
+    // The outer callback runs, but the proof-deadline wrapper prevents entry
+    // into actual SQLite COMMIT. The receipt layer can only use the latter.
+    let commit_entered = std::cell::Cell::new(false);
     assert_eq!(
-        resume_verified_attempt(&c, &saved.reference, proof, |commit| {
+        resume_verified_attempt_observed(&c, &saved.reference, proof, &commit_entered, |commit| {
             thread::sleep(
                 expires.saturating_duration_since(std::time::Instant::now())
                     + Duration::from_millis(10),
@@ -853,7 +856,35 @@ fn stop239_short_caller_budget_resume_rolls_back() {
         .err(),
         Some(Refusal::NotEligible)
     );
+    assert!(
+        !commit_entered.get(),
+        "wrapper entered but actual COMMIT did not"
+    );
     assert_eq!(hold_count(&c), 1);
+    assert_eq!(
+        read_pending_attempt(&c, HOST, THREAD)
+            .unwrap()
+            .unwrap()
+            .reference,
+        saved.reference
+    );
+    let new_proof = FreshStopProof::test_sample(
+        post(&f, StopTerminal::Interrupted),
+        std::time::Instant::now(),
+        saved.stop_read_request(StopReadPurpose::Resume).unwrap(),
+    );
+    let committed = std::cell::Cell::new(false);
+    let resumed =
+        resume_verified_attempt_observed(&c, &saved.reference, new_proof, &committed, |commit| {
+            commit()
+        })
+        .unwrap();
+    assert!(
+        committed.get(),
+        "actual COMMIT entered on verified explicit retry"
+    );
+    assert_eq!(resumed.phase, Phase::Resumed);
+    assert_eq!(hold_count(&c), 0);
 }
 
 #[test]

@@ -633,9 +633,21 @@ pub(crate) fn read_attempt(conn: &Connection, target: &Target) -> Result<Option<
 /// 由调用方在最后的代际/授权门内调用并传回 SQL commit（不是先取 bool 后解锁）。
 pub(crate) type Commit<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
 fn commit_guarded(tx: Transaction<'_>, gate: impl FnOnce(Commit<'_>) -> Result<()>) -> Result<()> {
+    commit_guarded_observed(tx, gate, None)
+}
+/// Record the entry into actual SQLite COMMIT, not an intermediate gate
+/// wrapper that might still reject expired evidence or device authorization.
+fn commit_guarded_observed(
+    tx: Transaction<'_>,
+    gate: impl FnOnce(Commit<'_>) -> Result<()>,
+    commit_entered: Option<&std::cell::Cell<bool>>,
+) -> Result<()> {
     let ran = std::cell::Cell::new(false);
     let observed = &ran;
     gate(Box::new(move || {
+        if let Some(entered) = commit_entered {
+            entered.set(true);
+        }
         tx.commit()?;
         observed.set(true);
         Ok(())
@@ -872,11 +884,28 @@ pub(crate) fn resume_verified_attempt(
     sample: FreshStopProof,
     final_still_current: impl FnOnce(Commit<'_>) -> Result<()>,
 ) -> Result<Attempt> {
+    resume_verified_attempt_observed(
+        conn,
+        k,
+        sample,
+        &std::cell::Cell::new(false),
+        final_still_current,
+    )
+}
+
+pub(crate) fn resume_verified_attempt_observed(
+    conn: &Connection,
+    k: &AttemptRef,
+    sample: FreshStopProof,
+    commit_entered: &std::cell::Cell<bool>,
+    final_still_current: impl FnOnce(Commit<'_>) -> Result<()>,
+) -> Result<Attempt> {
     require(sample.matches(k, StopReadPurpose::Resume), Refusal::Stale)?;
     resume_guarded_sample(
         conn,
         k,
         sample.proof(),
+        commit_entered,
         |attempt| require(sample.bound_to_hold(attempt), Refusal::Stale),
         |commit| {
             final_still_current(Box::new(|| {
@@ -892,12 +921,20 @@ fn resume_with_sample(
     proof: &StopProof,
     final_still_current: impl FnOnce(Commit<'_>) -> Result<()>,
 ) -> Result<Attempt> {
-    resume_guarded_sample(conn, k, proof, |_| Ok(()), final_still_current)
+    resume_guarded_sample(
+        conn,
+        k,
+        proof,
+        &std::cell::Cell::new(false),
+        |_| Ok(()),
+        final_still_current,
+    )
 }
 fn resume_guarded_sample(
     conn: &Connection,
     k: &AttemptRef,
     proof: &StopProof,
+    commit_entered: &std::cell::Cell<bool>,
     validate_read: impl FnOnce(&Attempt) -> Result<()>,
     final_still_current: impl FnOnce(Commit<'_>) -> Result<()>,
 ) -> Result<Attempt> {
@@ -905,6 +942,7 @@ fn resume_guarded_sample(
     let a = current(&tx, k)?;
     validate_read(&a)?;
     if a.phase == Phase::Resumed && k.revision.checked_add(1) == Some(a.reference.revision) {
+        commit_entered.set(true);
         tx.commit()?;
         return Ok(a);
     }
@@ -920,7 +958,7 @@ fn resume_guarded_sample(
     remove_hold(&tx, &a)?;
     persist(&tx, &a, Phase::Resumed, true, Some(old))?;
     let resumed = current(&tx, k)?;
-    commit_guarded(tx, final_still_current)?;
+    commit_guarded_observed(tx, final_still_current, Some(commit_entered))?;
     Ok(resumed)
 }
 

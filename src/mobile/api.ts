@@ -1,5 +1,6 @@
 // 移动端 API：纯 fetch，零 Tauri 依赖（PWA/浏览器同构）
 import i18n from "@/i18n";
+import { beginCallerStopRead, reportCallerStopRead } from "./windowsStopObservation";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
 import { MAX_ATTACHMENT_BYTES } from "./attachments";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
@@ -1635,6 +1636,7 @@ export async function fetchSendInfo(
   agentType?: string
 ): Promise<SendInfo | null> {
   const requestStarted = performance.now();
+  const stopRead = beginCallerStopRead(currentConfirmedHostId(), sessionId);
   const q = new URLSearchParams({ session_id: sessionId });
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
@@ -1658,6 +1660,7 @@ export async function fetchSendInfo(
   }
   if (!r.ok) throw new ApiError(r.status, `session-send-info ${r.status}`);
   const info = (await r.json()) as SendInfo;
+  reportCallerStopRead(stopRead, info);
   if (typeof info.ticketExpiresInMs === "number") {
     info.ticketExpiresInMs = Math.max(
       0,

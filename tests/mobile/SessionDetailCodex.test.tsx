@@ -7,6 +7,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
+import { fetchHost } from "@/mobile/api";
+import { advancePairingEpoch } from "@/mobile/pairing-epoch";
 import { updateRemotePreferences } from "@/mobile/remote-preferences";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
@@ -76,6 +78,9 @@ let compatSent = false;
 /** F8：send-info 响应（可变——打断受理/设置翻转后服务端状态变化的注入点） */
 let sendInfoResponse: unknown;
 let interruptResponse: unknown;
+let stopSnapshot: unknown;
+let stopReadRefs: (string | null)[];
+let platform: "windows" | "macos" | null;
 /** T05：POST /codex/turn/interrupt 请求体捕获（共享控制器的冻结目标断言用） */
 let interruptBodies: string[];
 /** T05：interrupt 挂起放行器（stopping 窗断言用） */
@@ -112,11 +117,20 @@ function installFetch(onInterruptSuccess?: () => void) {
     visibility: "realtime",
   };
   interruptResponse = null;
+  stopSnapshot = null;
+  stopReadRefs = [];
+  platform = null;
   interruptBodies = [];
   releaseInterrupt = null;
   lastSendActionId = "";
   const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url === "/m/api/v1/host" && platform)
+      return json({ host: { hostId: DEFAULT_TEST_HOST_ID, platform } });
+    if (url.includes("/codex/stop-escape")) {
+      stopReadRefs.push(new Headers(init?.headers).get("X-Tuvis-Previous-Stop-Target"));
+      return json(stopSnapshot);
+    }
     if (url.includes("/codex/queue/retract")) {
       retractBodies.push(String(init?.body ?? ""));
       const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
@@ -148,6 +162,7 @@ function installFetch(onInterruptSuccess?: () => void) {
     }
     if (url.includes("/codex/turn/interrupt")) {
       interruptBodies.push(String(init?.body ?? ""));
+      if (interruptResponse === "offline") throw new TypeError("Synthetic disconnection");
       if (interruptResponse === "hang") {
         return new Promise<Response>((resolve) => {
           releaseInterrupt = resolve;
@@ -3189,8 +3204,10 @@ describe("T2 重配期间队列取稿", () => {
     expect(screen.queryByTestId("subagent-chips")).toBeNull();
   });
 
-  it("ordinary_native paused state surfaces Continue button and hides busy note", async () => {
+  it("macOS ordinary_native paused state surfaces Continue button and hides busy note", async () => {
     installFetch();
+    platform = "macos";
+    await fetchHost();
     sendInfoResponse = {
       injectable: true,
       route: "desktop_native_queue",
@@ -3236,8 +3253,10 @@ describe("T2 重配期间队列取稿", () => {
     expect(screen.queryByTestId("composer-continue")).toBeNull();
   });
 
-  it("ordinary_native running state renders narrow_ui_stop button when empty", async () => {
+  it("macOS ordinary_native running state renders narrow_ui_stop button when empty", async () => {
     installFetch();
+    platform = "macos";
+    await fetchHost();
     sendInfoResponse = {
       injectable: true,
       route: "desktop_native_queue",
@@ -3340,5 +3359,612 @@ describe("T2 重配期间队列取稿", () => {
     const attachBtn = await screen.findByTestId("attach-add");
     expect((attachBtn as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("stop239 ordinary Windows user workflow", () => {
+  // An independent scenario starts on a different phone. Changing pairing
+  // epoch alone deliberately does NOT clear a real tab's unresolved Stop.
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    advancePairingEpoch();
+  });
+  it.each(["desktop_ipc", "narrow_ui_stop"] as const)(
+    "%s opens one confirmation from either input or readonly card; Cancel sends nothing; confirm uses the caller GET, not the SSE or send-info ticket",
+    async (channel) => {
+      installFetch();
+      platform = "windows";
+      await fetchHost();
+      const sessionId = "sess-codex";
+      const target = {
+        hostId: DEFAULT_TEST_HOST_ID,
+        sessionId,
+        turnId: "turn-original",
+        generationDigest: "generation",
+        token: "from-current-get",
+        readReference: "a".repeat(64),
+        channel,
+        expiresAtMs: Date.now() + 15000,
+      };
+      const info = {
+        available: true,
+        channel,
+        requiresAxPermission: false,
+        composerState: "running_stop",
+        target,
+      };
+      stopSnapshot = { stopEscape: info, queuePaused: false };
+      sendInfoResponse = {
+        injectable: true,
+        route: "desktop_native_queue",
+        channels: ["desktop_native_queue"],
+        visibility: "after_refresh",
+        queueLocalOnly: true,
+        actionId: "queue-token-id",
+        actionTicket: "queue-token",
+        ticketExpiresInMs: 60000,
+        hostId: DEFAULT_TEST_HOST_ID,
+        hostGenerationDigest: "text-generation",
+        pairingScope: "dev-1",
+        codexWindowsText: {
+          environment: "ordinary_native",
+          presentation: "native_queue_busy_local",
+        },
+        stopEscape: { ...info, target: { ...target, token: "not-from-get" } },
+      };
+      messagesResponse = {
+        messages: [],
+        truncated: false,
+        pendingCards: [
+          { id: "q1", source: "fixture", kind: "question", prompt: "Continue?", options: [] },
+        ],
+      };
+      interruptResponse = {
+        ok: true,
+        uncertain: false,
+        queuePaused: true,
+        stopAttempt: {
+          hostId: DEFAULT_TEST_HOST_ID,
+          sessionId,
+          turnId: "turn-original",
+          attemptId: "a1",
+          revision: 2,
+          channel,
+          phase: "accepted",
+          dispatchDone: true,
+          canReconcile: true,
+          canResume: false,
+          reasonCode: "stop_accepted",
+        },
+      };
+      render(
+        <SessionDetail
+          session={makeSession()}
+          expectedHostId={DEFAULT_TEST_HOST_ID}
+          onBack={() => {}}
+        />
+      );
+      const es = await waitFor(() => MockEventSource.latest());
+      emit(
+        es,
+        "snapshot",
+        projection({
+          revision: 8,
+          runtimeStatus: "active",
+          activeTurnId: "turn-original",
+          stopEscape: { ...info, target: { ...target, token: "not-from-broadcast" } },
+        })
+      );
+      const first = await screen.findByTestId("composer-stop");
+      fireEvent.click(first);
+      fireEvent.click(await screen.findByTestId("codex-readonly-stop-escape-btn"));
+      expect(await screen.findByRole("alertdialog")).toHaveTextContent("turn-original");
+      expect(interruptBodies).toHaveLength(0);
+      fireEvent.click(screen.getByTestId("windows-stop-cancel"));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(interruptBodies).toHaveLength(0);
+      fireEvent.click(await screen.findByTestId("codex-readonly-stop-escape-btn"));
+      expect(await screen.findByRole("alertdialog")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("windows-stop-confirm"));
+      await waitFor(() =>
+        expect(interruptBodies.map((b) => JSON.parse(b))).toEqual([
+          {
+            sessionId,
+            turnId: "turn-original",
+            expectedHostId: DEFAULT_TEST_HOST_ID,
+            stopTargetToken: "from-current-get",
+          },
+        ])
+      );
+      expect(await screen.findByTestId("windows-stop-attempt")).toBeTruthy();
+      expect(screen.queryByTestId("windows-stop-resume")).toBeNull();
+      fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "next message" } });
+      expect(screen.getByTestId("composer-send")).toBeTruthy();
+      expect(sendCalls).toHaveLength(0);
+      const send = screen.getByTestId("composer-send");
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.click(send);
+      await waitFor(() => expect(sendCalls).toHaveLength(1));
+      expect(JSON.parse(sendCalls[0])).toMatchObject({ sessionId, text: "next message" });
+      expect(interruptBodies).toHaveLength(1);
+    }
+  );
+
+  it("shows a truthful unsupported Windows reason even if another projection advertises narrow Stop or Mac Continue", async () => {
+    installFetch();
+    platform = "windows";
+    await fetchHost();
+    sendInfoResponse = {
+      injectable: false,
+      route: "desktop_native_queue",
+      hostId: DEFAULT_TEST_HOST_ID,
+      pairingScope: "paired-device-example",
+      codexWindowsText: { environment: "ordinary_native", presentation: "thread_ineligible" },
+      stopEscape: {
+        available: true,
+        channel: "narrow_ui_stop",
+        requiresAxPermission: false,
+        continueAvailable: true,
+        continueChannel: "narrow_ui_continue",
+      },
+    };
+    messagesResponse = {
+      messages: [],
+      truncated: false,
+      pendingCards: [{ id: "p", source: "fixture", kind: "plan", prompt: "Review the plan" }],
+    };
+    stopSnapshot = {
+      stopEscape: {
+        available: false,
+        channel: "none",
+        requiresAxPermission: false,
+        reasonCode: "stop_windows_profile_unverified",
+      },
+    };
+    render(
+      <SessionDetail
+        session={makeSession()}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("windows-stop-status").textContent).toMatch(/Windows/)
+    );
+    const stop = await screen.findByTestId("codex-readonly-stop-escape-btn");
+    expect(stop).toBeDisabled();
+    fireEvent.click(stop);
+    expect(screen.queryByTestId("composer-continue")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(interruptBodies).toHaveLength(0);
+  });
+  it("re-pairing to the same host cannot reuse a prior device's send-info to approve a fresh Stop target", async () => {
+    installFetch();
+    platform = "windows";
+    await fetchHost();
+    const sessionId = "sess-codex";
+    const target = {
+      hostId: DEFAULT_TEST_HOST_ID,
+      sessionId,
+      turnId: "active-turn",
+      generationDigest: "generation",
+      token: "confirmed-current-device",
+      readReference: "a".repeat(64),
+      channel: "desktop_ipc",
+      expiresAtMs: Date.now() + 15000,
+    };
+    stopSnapshot = {
+      stopEscape: { available: true, channel: "desktop_ipc", requiresAxPermission: false, target },
+      queuePaused: false,
+    };
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      hostId: DEFAULT_TEST_HOST_ID,
+      pairingScope: "original-device",
+      codexWindowsText: { environment: "ordinary_native", presentation: "native_queue_busy_local" },
+    };
+    render(
+      <SessionDetail
+        session={makeSession()}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("composer-stop"));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("active-turn");
+    // The host stays identical. A new pairing has not supplied its send-info
+    // yet: a dedicated Stop target alone must NOT reuse the old storage scope.
+    const fetchBeforePair = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, options?: RequestInit) =>
+      String(input).includes("/session-send-info")
+        ? new Promise<Response>(() => {})
+        : fetchBeforePair(input, options)
+    );
+    await act(async () => {
+      advancePairingEpoch();
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(interruptBodies).toHaveLength(0);
+  });
+
+  async function verifyOtherPhoneRecovery(phase: "accepted" | "claimed", nextTurn: string) {
+    installFetch();
+    platform = "windows";
+    await fetchHost();
+    const sessionId = "sess-codex";
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      queueLocalOnly: true,
+      hostId: DEFAULT_TEST_HOST_ID,
+      pairingScope: "pair-a",
+      codexWindowsText: {
+        environment: "ordinary_native",
+        presentation: "native_queue_busy_local",
+      },
+    };
+    const prior = {
+      hostId: DEFAULT_TEST_HOST_ID,
+      sessionId,
+      turnId: "old-turn",
+      attemptId: "attempt1",
+      revision: 2,
+      channel: "desktop_ipc",
+      phase,
+      dispatchDone: phase === "accepted",
+      reasonCode: phase === "accepted" ? "stop_accepted_unverified" : "stop_claimed_unverified",
+      canReconcile: true,
+      canResume: false,
+    };
+    const noTarget = {
+      available: false,
+      channel: "none",
+      requiresAxPermission: false,
+      reasonCode: "stop_state_busy",
+    };
+    stopSnapshot = { stopEscape: noTarget, stopAttempt: prior, queuePaused: true };
+    render(
+      <SessionDetail
+        session={makeSession()}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    expect(await screen.findByTestId("windows-stop-attempt")).toHaveTextContent("old-turn");
+    stopSnapshot = { stopEscape: noTarget, queuePaused: true };
+    fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+    await waitFor(() => expect(screen.queryByTestId("windows-stop-reconcile")).toBeNull());
+    expect(screen.getByTestId("windows-stop-attempt")).toHaveTextContent("old-turn");
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    // B either finished a scoped resume before the next turn, or proved no
+    // write followed its transient claim in this same turn.
+    // The phone sees neither B's POST nor a fake GET for the old tombstone.
+    const next = {
+      hostId: DEFAULT_TEST_HOST_ID,
+      sessionId,
+      turnId: nextTurn,
+      generationDigest: "next-generation",
+      token: "issued-for-next-turn",
+      readReference: "c".repeat(64),
+      channel: "desktop_ipc",
+      expiresAtMs: Date.now() + 15000,
+    };
+    stopSnapshot = {
+      stopEscape: {
+        available: true,
+        channel: "desktop_ipc",
+        requiresAxPermission: false,
+        target: next,
+      },
+      queuePaused: true,
+    };
+    fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+    fireEvent.click(await screen.findByTestId("composer-stop"));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(nextTurn);
+    expect(interruptBodies).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("windows-stop-confirm"));
+    await waitFor(() =>
+      expect(interruptBodies.map((v) => JSON.parse(v))).toEqual([
+        {
+          sessionId,
+          turnId: nextTurn,
+          expectedHostId: DEFAULT_TEST_HOST_ID,
+          stopTargetToken: "issued-for-next-turn",
+        },
+      ])
+    );
+  }
+  it("after phone B's accepted hold is recovered, only a signed next turn returns A to confirmation", () =>
+    verifyOtherPhoneRecovery("accepted", "next-turn"));
+  it("after phone B's temporary claim is withdrawn, only a signed same turn returns A to confirmation", () =>
+    verifyOtherPhoneRecovery("claimed", "old-turn"));
+
+  async function verifySameTurnLostReceiptRecovery(
+    newGeneration: string,
+    newChannel: "desktop_ipc" | "narrow_ui_stop"
+  ) {
+    installFetch();
+    platform = "windows";
+    await fetchHost();
+    const sessionId = "sess-codex";
+    const old = "d".repeat(64);
+    const target = {
+      hostId: DEFAULT_TEST_HOST_ID,
+      sessionId,
+      turnId: "original-turn",
+      generationDigest: "same-generation",
+      token: "first-write-token",
+      readReference: old,
+      channel: "desktop_ipc",
+      expiresAtMs: Date.now() + 15000,
+    };
+    const escape = { available: true, channel: "desktop_ipc", requiresAxPermission: false, target };
+    stopSnapshot = { stopEscape: escape, queuePaused: false };
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      hostId: DEFAULT_TEST_HOST_ID,
+      pairingScope: "lost-hit",
+      queueLocalOnly: true,
+      codexWindowsText: { environment: "ordinary_native", presentation: "native_queue_busy_local" },
+    };
+    interruptResponse = "offline";
+    render(
+      <SessionDetail
+        session={makeSession()}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("composer-stop"));
+    fireEvent.click(await screen.findByTestId("windows-stop-confirm"));
+    expect(await screen.findByTestId("windows-stop-attempt")).toHaveAttribute(
+      "data-phase",
+      "uncertain"
+    );
+    const newTarget = {
+      ...target,
+      channel: newChannel,
+      generationDigest: newGeneration,
+      token: "second-write-token",
+      readReference: "e".repeat(64),
+      expiresAtMs: Date.now() + 15000,
+    };
+    stopSnapshot = {
+      stopEscape: { ...escape, channel: newChannel, target: newTarget },
+      queuePaused: false,
+    };
+    fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+    await waitFor(() => expect(stopReadRefs).toContain(old));
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    expect(interruptBodies).toHaveLength(1);
+    stopSnapshot = {
+      stopEscape: { ...escape, channel: newChannel, target: newTarget },
+      queuePaused: false,
+      previousStopTargetNoLongerAdmissible: old,
+    };
+    fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+    fireEvent.click(await screen.findByTestId("composer-stop"));
+    expect(interruptBodies).toHaveLength(1);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("original-turn");
+    fireEvent.click(screen.getByTestId("windows-stop-confirm"));
+    await waitFor(() =>
+      expect(interruptBodies.map((v) => JSON.parse(v).stopTargetToken)).toEqual([
+        "first-write-token",
+        "second-write-token",
+      ])
+    );
+  }
+  it("lost before desktop receipt: only a verified same-turn read reference enables another manual confirmation", () =>
+    verifySameTurnLostReceiptRecovery("same-generation", "desktop_ipc"));
+  it("lost before desktop receipt: the same-turn verified new connection generation can be confirmed, not replayed", () =>
+    verifySameTurnLostReceiptRecovery("reconnected-generation", "desktop_ipc"));
+  it("lost before desktop receipt: a newly verified alternate channel can be confirmed on the same turn, not replayed", () =>
+    verifySameTurnLostReceiptRecovery("alternate-generation", "narrow_ui_stop"));
+
+  it.each([true, false])(
+    "a temporary Resume refusal needs exact zero-mutation receipt (%s) and a fresh status before another manual click",
+    async (proof) => {
+      installFetch();
+      platform = "windows";
+      await fetchHost();
+      const sessionId = "sess-codex";
+      sendInfoResponse = {
+        injectable: true,
+        route: "desktop_native_queue",
+        hostId: DEFAULT_TEST_HOST_ID,
+        pairingScope: "resume-scope",
+        codexWindowsText: {
+          environment: "ordinary_native",
+          presentation: "native_queue_busy_local",
+        },
+      };
+      const original = {
+        hostId: DEFAULT_TEST_HOST_ID,
+        sessionId,
+        turnId: "t1",
+        attemptId: "a",
+        revision: 4,
+        channel: "desktop_ipc",
+        phase: "interrupted",
+        dispatchDone: true,
+        canReconcile: false,
+        canResume: true,
+        reasonCode: "stop_interrupt_verified",
+      };
+      const noTarget = {
+        available: false,
+        channel: "none",
+        requiresAxPermission: false,
+        reasonCode: "stop_attempt_exists",
+      };
+      stopSnapshot = { stopEscape: noTarget, stopAttempt: original, queuePaused: true };
+      const request = globalThis.fetch;
+      const resumeBodies: unknown[] = [];
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, options?: RequestInit) => {
+        if (String(input).includes("/codex/stop-attempt/resume")) {
+          resumeBodies.push(JSON.parse(String(options?.body)));
+          return Promise.resolve(
+            json(
+              resumeBodies.length === 1
+                ? {
+                    ok: false,
+                    error: "stop_target_unverified",
+                    ...(proof
+                      ? {
+                          resumeDelivery: "not_applied",
+                          hostId: original.hostId,
+                          sessionId,
+                          turnId: original.turnId,
+                          attemptId: original.attemptId,
+                          revision: original.revision,
+                        }
+                      : {}),
+                  }
+                : {
+                    ok: true,
+                    uncertain: false,
+                    stopAttempt: {
+                      ...original,
+                      phase: "resumed",
+                      revision: 5,
+                      canResume: false,
+                      reasonCode: "stop_queue_resumed",
+                    },
+                    queuePaused: false,
+                  },
+              resumeBodies.length === 1 ? 409 : 200
+            )
+          );
+        }
+        return request(input, options);
+      });
+      render(
+        <SessionDetail
+          session={makeSession()}
+          expectedHostId={DEFAULT_TEST_HOST_ID}
+          onBack={() => {}}
+        />
+      );
+      fireEvent.click(await screen.findByTestId("windows-stop-resume"));
+      await waitFor(() => expect(screen.queryByTestId("windows-stop-resume")).toBeNull());
+      expect(resumeBodies).toHaveLength(1);
+      if (proof)
+        expect(await screen.findByTestId("windows-stop-resume-not-applied")).toBeInTheDocument();
+      else expect(screen.queryByTestId("windows-stop-resume-not-applied")).toBeNull();
+      expect(screen.getByTestId("windows-stop-attempt")).not.toHaveAttribute(
+        "data-phase",
+        "resumed"
+      );
+      fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+      if (proof) {
+        const resume = await screen.findByTestId("windows-stop-resume");
+        expect(resumeBodies).toHaveLength(1);
+        expect(screen.getByTestId("windows-stop-resume-not-applied")).toBeInTheDocument();
+        fireEvent.click(resume);
+        await waitFor(() =>
+          expect(screen.getByTestId("windows-stop-attempt")).toHaveAttribute(
+            "data-phase",
+            "resumed"
+          )
+        );
+        expect(resumeBodies).toEqual(
+          Array(2).fill({
+            expectedHostId: original.hostId,
+            sessionId,
+            turnId: "t1",
+            attemptId: "a",
+            revision: 4,
+          })
+        );
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("windows-stop-attempt")).toHaveAttribute("data-fresh", "true")
+        );
+        expect(screen.queryByTestId("windows-stop-resume")).toBeNull();
+        expect(resumeBodies).toHaveLength(1);
+      }
+    }
+  );
+
+  it("a newer same-pairing send-info refusal withdraws the shared confirmation without waiting for the next Stop poll", async () => {
+    const requests = installFetch();
+    platform = "windows";
+    await fetchHost();
+    const sessionId = "sess-codex";
+    const target = {
+      hostId: DEFAULT_TEST_HOST_ID,
+      sessionId,
+      turnId: "t1",
+      generationDigest: "g1",
+      channel: "desktop_ipc",
+      token: "only-get",
+      readReference: "f".repeat(64),
+      expiresAtMs: Date.now() + 15000,
+    };
+    const escape = { available: true, channel: "desktop_ipc", requiresAxPermission: false, target };
+    stopSnapshot = { stopEscape: escape, queuePaused: false };
+    sendInfoResponse = {
+      injectable: true,
+      route: "desktop_native_queue",
+      channels: ["desktop_native_queue"],
+      visibility: "after_refresh",
+      hostId: DEFAULT_TEST_HOST_ID,
+      pairingScope: "device-1",
+      queueLocalOnly: true,
+      codexWindowsText: { environment: "ordinary_native", presentation: "native_queue_busy_local" },
+      stopEscape: escape,
+    };
+    render(
+      <SessionDetail
+        session={makeSession()}
+        expectedHostId={DEFAULT_TEST_HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(es, "snapshot", projection({ revision: 8, runtimeStatus: "active", activeTurnId: "t1" }));
+    fireEvent.click(await screen.findByTestId("composer-stop"));
+    expect(await screen.findByRole("alertdialog")).toBeTruthy();
+    const count = () =>
+      requests.mock.calls.filter(([url]) => String(url).includes("/session-send-info")).length;
+    const before = count();
+    sendInfoResponse = {
+      ...(sendInfoResponse as object),
+      stopEscape: {
+        available: false,
+        channel: "none",
+        requiresAxPermission: false,
+        reasonCode: "stop_attempt_exists",
+      },
+      stopAttempt: {
+        hostId: DEFAULT_TEST_HOST_ID,
+        sessionId,
+        turnId: "t1",
+        attemptId: "phone-b-claimed",
+        revision: 1,
+        channel: "desktop_ipc",
+        phase: "claimed",
+        reasonCode: "stop_claimed_unverified",
+        dispatchDone: false,
+        canReconcile: true,
+        canResume: false,
+      },
+    };
+    emit(
+      es,
+      "state",
+      projection({ revision: 9, queuePaused: true, runtimeStatus: "active", activeTurnId: "t1" })
+    );
+    await waitFor(() => expect(count()).toBeGreaterThan(before));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), { timeout: 800 });
+    expect(interruptBodies).toHaveLength(0);
   });
 });

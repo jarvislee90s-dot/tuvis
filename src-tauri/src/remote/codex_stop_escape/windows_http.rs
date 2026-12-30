@@ -27,16 +27,20 @@ fn failed(reason: &str) -> Response {
     // In particular, no status code is a proof that a Stop was not sent.
     error_body(StatusCode::CONFLICT, reason, None)
 }
-fn refused(e: Refusal) -> Response {
-    failed(match e {
+fn refusal_code(e: Refusal) -> &'static str {
+    match e {
         Refusal::TargetMismatch => "stop_target_unverified",
         Refusal::InvalidEvidence => "stop_formal_target_unverified",
         Refusal::Unavailable => "stop_state_busy",
         Refusal::Stale => "stop_attempt_stale",
         Refusal::Held => "stop_attempt_exists",
         Refusal::NotEligible => "stop_not_eligible",
-    })
+    }
 }
+fn refused(e: Refusal) -> Response {
+    failed(refusal_code(e))
+}
+
 fn time_unknown() -> Response {
     json_no_store(
         StatusCode::ACCEPTED,
@@ -413,6 +417,61 @@ async fn run_interrupt(
     Ok(Some(a))
 }
 
+/// Only issue a retryable no-mutation receipt after a known pre-commit
+/// refusal (or joined rollback before commit was entered), AND after a fresh
+/// caller/host/attempt/hold read under the same DeviceStore lock. No receipt
+/// on stale revision, changed host, missing/invalid hold, revoked device or
+/// unavailable evidence. This is not a new resume permission or a dispatch.
+async fn resume_not_applied(
+    st: &Arc<RemoteState>,
+    device: &str,
+    reference: &AttemptRef,
+    deadline: Instant,
+    fallback_code: &'static str,
+) -> Response {
+    use crate::database::dao::codex_windows_stop_attempt as stop;
+    let (s, d, r) = (st.clone(), device.to_owned(), reference.clone());
+    let checked = blocking(deadline, move || {
+        s.store
+            .try_with(|c| {
+                if !matches!(
+                    crate::remote::pairing::device_valid_checked(c, &d, (s.now_source)()),
+                    Ok(true)
+                ) {
+                    return Err(Refusal::TargetMismatch);
+                }
+                // read_attempt verifies persisted host/settings and the exact
+                // owned windows_stop_review marker, not just a row or pause count.
+                let a = stop::read_attempt(c, &r.target)?.ok_or(Refusal::Stale)?;
+                if a.reference() != &r
+                    || !matches!(a.phase(), Phase::Interrupted | Phase::TerminalVerified)
+                    || !a.dispatch_done()
+                {
+                    return Err(Refusal::Stale);
+                }
+                Ok(())
+            })
+            .ok_or(Refusal::Unavailable)?
+    })
+    .await;
+    if checked.is_err() {
+        return failed(fallback_code);
+    }
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "ok": false,
+            "error": "stop_target_unverified",
+            "resumeDelivery": "not_applied",
+            "hostId": reference.target.host_id,
+            "sessionId": reference.target.session_id,
+            "turnId": reference.target.turn_id,
+            "attemptId": reference.attempt_id,
+            "revision": reference.revision,
+        }),
+    )
+}
+
 pub(super) async fn operate(
     st: Arc<RemoteState>,
     device: String,
@@ -432,23 +491,42 @@ pub(super) async fn operate(
     };
     let (s, d, r) = (st.clone(), device.clone(), reference.clone());
     let scope = blocking(deadline, move || {
-        let scope = stop239_read_scope(&s, &d, &r.target.session_id)
-            .map_err(|_| Refusal::TargetMismatch)?;
-        if scope.host != r.target.host_id
-            || scope.key.thread_id != r.target.thread_id
-            || !windows_ordinary_stop_assembled()
-            || !s.codex_control.capable
-        {
+        let scope = stop239_read_scope_detail(&s, &d, &r.target.session_id).map_err(|e| {
+            if resume && e.transient() {
+                Refusal::Unavailable
+            } else {
+                Refusal::TargetMismatch
+            }
+        })?;
+        if scope.host != r.target.host_id || scope.key.thread_id != r.target.thread_id {
             return Err(Refusal::TargetMismatch);
+        }
+        if !windows_ordinary_stop_assembled() || !s.codex_control.capable {
+            return Err(if resume {
+                Refusal::NotEligible
+            } else {
+                Refusal::TargetMismatch
+            });
         }
         Ok(scope)
     })
     .await;
     let scope = match scope {
         Ok(s) => s,
+        // Scope lookup is read-only, and no resume worker has been started.
+        // Proven identity/access mismatches never expose a scoped receipt;
+        // transient observation failures may if the exact durable readback is
+        // now possible, within the original deadline and current device auth.
+        Err(e) if resume && e != Refusal::TargetMismatch => {
+            return resume_not_applied(&st, &device, &reference, deadline, refusal_code(e)).await;
+        }
         Err(e) => return refused(e),
     };
     let Some(stamp) = scope.runtime_generation else {
+        if resume {
+            return resume_not_applied(&st, &device, &reference, deadline, "stop_writes_disabled")
+                .await;
+        }
         return failed("stop_writes_disabled");
     };
     let store = st.codex_control.router.store().clone();
@@ -473,7 +551,18 @@ pub(super) async fn operate(
             if a.reference() == &reference
                 && matches!(a.phase(), Phase::Interrupted | Phase::TerminalVerified)
                 && a.dispatch_done() => {}
-        _ => return failed("stop_resume_not_verified"),
+        // Also no resume worker yet. A transient read can be rechecked; a
+        // missing/wrong/replaced attempt will fail the exact second read.
+        _ => {
+            return resume_not_applied(
+                &st,
+                &device,
+                &reference,
+                deadline,
+                "stop_resume_not_verified",
+            )
+            .await
+        }
     }
     let key = scope.key;
     let adapter = st.codex_control.adapter.clone();
@@ -488,13 +577,14 @@ pub(super) async fn operate(
     )
     .await;
     let Ok(Some(clear)) = clear else {
-        return failed("stop_target_unverified");
+        return resume_not_applied(&st, &device, &reference, deadline, "stop_target_unverified")
+            .await;
     };
     let (hub, notify_key) = (st.codex_control.clone(), key.clone());
     match ledger::resume(
         store,
         device.clone(),
-        reference,
+        reference.clone(),
         deadline,
         move |commit| {
             ordinary::with_stop239_runtime(stamp, || {
@@ -509,6 +599,9 @@ pub(super) async fn operate(
     .await
     {
         Ok(a) => view(&st, &device, a).await,
-        Err(e) => refused(e),
+        Err(ledger::ResumeFailure::NotApplied(e)) => {
+            resume_not_applied(&st, &device, &reference, deadline, refusal_code(e)).await
+        }
+        Err(ledger::ResumeFailure::Unknown(e)) => refused(e),
     }
 }

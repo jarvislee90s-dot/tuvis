@@ -11,6 +11,7 @@
 // - `unknown_delivery` 是 200 的**明确回执**（S5：不确定结果绝不自动重试、绝不
 //   自动 fallback），不是网络错误——调用方不得按可重试异常处理。
 import { ApiError, resolveSessionTargetIdentity, type SessionTargetIdentity } from "./api";
+import { beginCallerStopRead, reportCallerStopRead } from "./windowsStopObservation";
 import {
   parseQuestionSkipFactFrame,
   recordQuestionSkipFactFrame,
@@ -566,7 +567,74 @@ export interface ThreadProjection {
 }
 
 /** 任务 11-C：`GET /session-send-info` 与 `GET /codex/thread` 下发的只读 Stop/Continue 逃生状态。 */
+export type WindowsStopChannel = "desktop_ipc" | "narrow_ui_stop";
+export interface StopTarget {
+  hostId: string;
+  sessionId: string;
+  turnId: string;
+  channel: WindowsStopChannel;
+  generationDigest: string;
+  /** Server-issued non-authorizing reference, safe in a tab's recovery marker.
+   * Never pass this value as the POST token. */
+  readReference?: string;
+  token: string;
+  expiresAtMs: number;
+}
+export interface StopAttempt {
+  hostId: string;
+  sessionId: string;
+  turnId: string;
+  channel: WindowsStopChannel;
+  attemptId: string;
+  revision: number;
+  phase: "claimed" | "uncertain" | "accepted" | "interrupted" | "terminal_verified" | "resumed";
+  reasonCode: string;
+  dispatchDone: boolean;
+  canReconcile: boolean;
+  canResume: boolean;
+}
+function scopedStopRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    (v.channel === "desktop_ipc" || v.channel === "narrow_ui_stop") &&
+    [v.hostId, v.sessionId, v.turnId].every((id) => typeof id === "string" && id.trim().length > 0)
+  );
+}
+export function isStopReadReference(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+function isStopTarget(value: unknown): value is StopTarget {
+  return (
+    scopedStopRecord(value) &&
+    typeof value.token === "string" &&
+    value.token.length > 0 &&
+    (value.readReference === undefined ||
+      (isStopReadReference(value.readReference) && value.readReference !== value.token)) &&
+    typeof value.generationDigest === "string" &&
+    value.generationDigest.length > 0 &&
+    Number.isSafeInteger(value.expiresAtMs)
+  );
+}
+export function isStopAttempt(value: unknown): value is StopAttempt {
+  return (
+    scopedStopRecord(value) &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    typeof value.revision === "number" &&
+    Number.isSafeInteger(value.revision) &&
+    value.revision > 0 &&
+    typeof value.phase === "string" &&
+    ["claimed", "uncertain", "accepted", "interrupted", "terminal_verified", "resumed"].includes(
+      value.phase
+    ) &&
+    typeof value.reasonCode === "string" &&
+    [value.dispatchDone, value.canReconcile, value.canResume].every((v) => typeof v === "boolean")
+  );
+}
+
 export interface StopEscapeInfo {
+  target?: StopTarget;
   available: boolean;
   channel: "desktop_ipc" | "narrow_ui_stop" | "none";
   reasonCode?: string;
@@ -996,6 +1064,7 @@ export async function fetchCodexThread(
     agent_type: target.agentType,
     expected_host_id: target.expectedHostId,
   });
+  const stopRead = beginCallerStopRead(target.expectedHostId, sessionId);
   let r: Response;
   try {
     r = await fetch(`${CODEX_THREAD_PATH}?${q}`, { signal });
@@ -1004,7 +1073,10 @@ export async function fetchCodexThread(
   }
   if (r.status === 403) return null; // 设备失效 → 回配对页（全局判废）
   if (!r.ok) throw await toApiError("codex/thread", r);
-  return asThreadProjection(await r.json());
+  const raw = (await r.json()) as ThreadProjection;
+  const parsed = asThreadProjection(raw);
+  reportCallerStopRead(stopRead, raw);
+  return parsed;
 }
 
 // ==== 同代只读历史页（Task 5 客户端；端点见 Task 4）====
@@ -1369,6 +1441,13 @@ export async function forceContinueCodexAction(actionId: string): Promise<CodexA
  *    调用方必须如实呈现「不确定」，不得当作失败诱导立刻重按（重按 = 双发破坏性
  *    指令）。此时 `reasonCode` 携带机器码（如 timeout）。 */
 export interface InterruptTurnResult {
+  stopAttempt?: StopAttempt;
+  queuePauseKnown?: boolean;
+  delivery?: "not_sent";
+  /** Exact authenticated 409 receipt; this Resume did not mutate its hold.
+   * A separate fresh read is still required before another manual attempt. */
+  resumeDelivery?: "not_applied";
+  resumeReference?: Pick<StopAttempt, "hostId" | "sessionId" | "turnId" | "attemptId" | "revision">;
   ok: boolean;
   uncertain: boolean;
   interruptedTurnId: string | null;
@@ -1420,9 +1499,125 @@ export async function interruptCodexTurn(
   };
 }
 
+/** Windows ordinary uses only exact server-issued scoped capabilities. Keep
+ * its receipts distinct from the legacy interrupt response (null turn != idle).
+ * Only the explicit zero-write delivery proof permits a fresh confirmation. */
+async function windowsStopPost(
+  path: string,
+  body: Record<string, string | number>
+): Promise<InterruptTurnResult> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    throw networkFail(path, e);
+  }
+  if (!response.ok) {
+    const err = await toApiError(path, response);
+    if (
+      path === CODEX_TURN_INTERRUPT_PATH &&
+      response.status === 409 &&
+      err.data?.delivery === "not_sent" &&
+      err.data?.reasonCode === "stop_not_sent" &&
+      err.data?.uncertain === false &&
+      err.data?.ok === false
+    ) {
+      return {
+        ok: false,
+        uncertain: false,
+        delivery: "not_sent",
+        reasonCode: "stop_not_sent",
+        interruptedTurnId: null,
+        expectedTurnId: null,
+      };
+    }
+    const d = err.data;
+    if (
+      path === "/m/api/v1/codex/stop-attempt/resume" &&
+      response.status === 409 &&
+      d?.ok === false &&
+      d.error === "stop_target_unverified" &&
+      d.resumeDelivery === "not_applied" &&
+      d.stopAttempt === undefined &&
+      d.hostId === body.expectedHostId &&
+      d.sessionId === body.sessionId &&
+      d.turnId === body.turnId &&
+      d.attemptId === body.attemptId &&
+      d.revision === body.revision &&
+      typeof d.hostId === "string" &&
+      typeof d.sessionId === "string" &&
+      typeof d.turnId === "string" &&
+      typeof d.attemptId === "string" &&
+      typeof d.revision === "number" &&
+      Number.isSafeInteger(d.revision) &&
+      d.revision > 0
+    ) {
+      return {
+        ok: false,
+        uncertain: false,
+        interruptedTurnId: null,
+        expectedTurnId: null,
+        reasonCode: "stop_resume_not_applied",
+        resumeDelivery: "not_applied",
+        resumeReference: {
+          hostId: d.hostId,
+          sessionId: d.sessionId,
+          turnId: d.turnId,
+          attemptId: d.attemptId,
+          revision: d.revision,
+        },
+      };
+    }
+    throw err;
+  }
+  const raw = (await response.json()) as Partial<InterruptTurnResult>;
+  if (raw.stopAttempt !== undefined && !isStopAttempt(raw.stopAttempt))
+    throw new ApiError(response.status, "invalid_stop_receipt");
+  return {
+    ok: raw.ok === true,
+    uncertain: raw.uncertain !== false,
+    interruptedTurnId: null,
+    expectedTurnId: null,
+    ...(raw.stopAttempt ? { stopAttempt: raw.stopAttempt } : {}),
+    ...(typeof raw.reasonCode === "string" ? { reasonCode: raw.reasonCode } : {}),
+    ...(typeof raw.queuePaused === "boolean" ? { queuePaused: raw.queuePaused } : {}),
+    ...(typeof raw.queuePauseKnown === "boolean" ? { queuePauseKnown: raw.queuePauseKnown } : {}),
+  };
+}
+export function interruptWindowsCodexTurn(target: StopTarget) {
+  return windowsStopPost(CODEX_TURN_INTERRUPT_PATH, {
+    sessionId: target.sessionId,
+    turnId: target.turnId,
+    expectedHostId: target.hostId,
+    stopTargetToken: target.token,
+  });
+}
+function attemptReference(a: StopAttempt) {
+  return {
+    expectedHostId: a.hostId,
+    sessionId: a.sessionId,
+    turnId: a.turnId,
+    attemptId: a.attemptId,
+    revision: a.revision,
+  };
+}
+export function reconcileWindowsStopAttempt(a: StopAttempt) {
+  return windowsStopPost("/m/api/v1/codex/stop-attempt/reconcile", attemptReference(a));
+}
+export function resumeWindowsStopAttempt(a: StopAttempt) {
+  return windowsStopPost("/m/api/v1/codex/stop-attempt/resume", attemptReference(a));
+}
+
 const CODEX_STOP_ESCAPE_PATH = "/m/api/v1/codex/stop-escape";
 
 export interface CodexStopEscapeSnapshot {
+  /** Server-verified non-admission of the supplied old nonce; never a write receipt. */
+  previousStopTargetNoLongerAdmissible?: string;
+  stopAttempt?: StopAttempt;
   stopEscape: StopEscapeInfo;
   barrierBlocked?: boolean;
   queuePaused?: boolean;
@@ -1431,22 +1626,57 @@ export interface CodexStopEscapeSnapshot {
 
 /** 零副作用只读三态探测：查询当前 Codex App 会话的 Stop / Continue / 窗口对位与队列摘要。 */
 export async function fetchCodexStopEscape(
-  sessionId: string
+  sessionId: string,
+  signal?: AbortSignal,
+  previousStopReadReference?: string
 ): Promise<CodexStopEscapeSnapshot | null> {
   try {
     const r = await fetch(`${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
       method: "GET",
+      ...(isStopReadReference(previousStopReadReference)
+        ? {
+            headers: { "X-Tuvis-Previous-Stop-Target": previousStopReadReference },
+            cache: "no-store" as const,
+            redirect: "error" as const,
+          }
+        : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!r.ok) return null;
     const raw = (await r.json()) as {
+      previousStopTargetNoLongerAdmissible?: unknown;
+      stopAttempt?: unknown;
       stopEscape?: StopEscapeInfo;
       barrierBlocked?: boolean;
       queuePaused?: boolean;
       localQueuedCount?: number;
     };
-    if (!raw.stopEscape) return null;
+    if (
+      !raw.stopEscape ||
+      (raw.stopAttempt !== undefined &&
+        raw.stopAttempt !== null &&
+        (!isStopAttempt(raw.stopAttempt) ||
+          raw.stopAttempt.sessionId !== sessionId ||
+          (raw.stopEscape.target !== undefined &&
+            raw.stopEscape.target.hostId !== raw.stopAttempt.hostId))) ||
+      (raw.stopEscape.target !== undefined &&
+        (!isStopTarget(raw.stopEscape.target) ||
+          raw.stopEscape.target.sessionId !== sessionId ||
+          raw.stopEscape.target.channel !== raw.stopEscape.channel))
+    )
+      return null;
     return {
       stopEscape: raw.stopEscape,
+      ...(isStopReadReference(previousStopReadReference) &&
+      raw.previousStopTargetNoLongerAdmissible === previousStopReadReference &&
+      raw.stopEscape.available === true &&
+      raw.stopEscape.target &&
+      isStopReadReference(raw.stopEscape.target.readReference) &&
+      raw.stopEscape.target.readReference !== previousStopReadReference &&
+      !raw.stopAttempt
+        ? { previousStopTargetNoLongerAdmissible: previousStopReadReference }
+        : {}),
+      ...(isStopAttempt(raw.stopAttempt) ? { stopAttempt: raw.stopAttempt } : {}),
       ...(typeof raw.barrierBlocked === "boolean" ? { barrierBlocked: raw.barrierBlocked } : {}),
       ...(typeof raw.queuePaused === "boolean" ? { queuePaused: raw.queuePaused } : {}),
       ...(typeof raw.localQueuedCount === "number"

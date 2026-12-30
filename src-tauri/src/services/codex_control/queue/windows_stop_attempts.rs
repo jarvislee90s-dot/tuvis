@@ -212,11 +212,12 @@ impl ActionStore {
         device: &str,
         k: &stop::AttemptRef,
         p: FreshStopProof,
+        commit_entered: &std::cell::Cell<bool>,
         final_still_current: impl FnOnce(stop::Commit<'_>) -> Result<()>,
     ) -> Result<stop::Attempt> {
         self.with_stop239_hold_write(&k.target.thread_id, |c| {
             authorized(c, device)?;
-            stop::resume_verified_attempt(c, k, p, |commit| {
+            stop::resume_verified_attempt_observed(c, k, p, commit_entered, |commit| {
                 final_still_current(Box::new(|| {
                     authorized(c, device)?;
                     commit()
