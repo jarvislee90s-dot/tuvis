@@ -27,12 +27,14 @@ pnpm tauri signer generate -w ~/.tuvis/tauri.key   # 密码直接回车留空
 
 ```markdown
 # Chapter title
-<!-- synced-with: <完整的主线中文源提交 SHA> -->
+[tuvis-manual-source]: # (<!-- synced-with: <完整的主线中文源提交 SHA> -->)
 ```
+
+保留整行引用定义：官网会把裸 HTML 注释显示为正文，而未使用的 Markdown 引用定义不会显示。当前 13 个已发布的章节入口不得成对误删，新增章节自动参与核对。
 
 选择同时是当前 HEAD 与 `origin/main` 祖先、且含对应中文内容的 commit。不要填 PR 分支的临时提交，不要为消除提示而批量换戳。中文同文恢复或无关文件变更无需换戳；首次刷新的 01 / 08 / 13 章还请维护者抽查。脚本核对的是源内容，**不替代翻译审阅**。
 
-`node scripts/check-manual-sync.mjs --strict` 必须逐章通过；`pnpm release:version` 在询问版本、写文件或建 tag **之前**执行同一严格检查。手工直接推 tag 或另行运行发布工作流并不会执行这个本地前置门，需自行先运行严格检查。
+`node scripts/check-manual-sync.mjs --strict` 必须逐章通过；`pnpm release:version` 在询问版本、写文件或建 tag **之前**执行同一严格检查。请在项目根目录的普通 shell 中执行，不要从继承了其他仓库、工作区或暂存区的 Git hook 中发版。手工直接推 tag 或另行运行发布工作流并不会执行这个本地前置门，需自行先运行严格检查。
 
 ## 每次发版步骤
 

@@ -6,6 +6,22 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const basePath = "docs/product/manual";
+// 已向用户发布的 13 个稳定入口；新章节自动纳入检查。正式下线既有章须显式审查。
+const required = [
+  "01-overview.md",
+  "02-installation.md",
+  "03-quick-start.md",
+  "04-dashboard.md",
+  "05-subagent-observatory.md",
+  "06-notifications.md",
+  "07-pet.md",
+  "08-mobile-remote.md",
+  "09-resources.md",
+  "10-presets.md",
+  "11-usage.md",
+  "12-troubleshooting.md",
+  "13-faq.md",
+];
 const mainRef = "refs/remotes/origin/main";
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function decode(buffer) {
@@ -40,14 +56,15 @@ export function checkManualSync(root, strict = false) {
     throw new Error("run from the Git worktree root");
   if (query("rev-parse", "--is-shallow-repository") !== "false")
     throw new Error("shallow Git history; fetch full history and origin/main");
-  const main = query("rev-parse", "--verify", mainRef + "^{commit}");
-  const head = query("rev-parse", "--verify", "HEAD^{commit}");
+  const main = query("show-ref", "--verify", "--hash", mainRef);
+  if (query("cat-file", "-t", main) !== "commit") throw new Error(mainRef + " is not a commit");
+  const head = query("show-ref", "--head", "--verify", "--hash", "HEAD");
   const common = query("merge-base", head, main);
 
   function chapterPath(lang, name) {
     return basePath + "/" + lang + "/" + name;
   }
-  const names = new Set();
+  const names = new Set(required);
   function safeName(name) {
     if (!name || /[/\\\p{Cc}]/u.test(name))
       throw new Error("invalid manual chapter path: " + JSON.stringify(name));
@@ -86,7 +103,6 @@ export function checkManualSync(root, strict = false) {
     for (const commit of new Set([common, head]))
       for (const name of tree(commit, lang).keys()) names.add(name);
   }
-  if (!names.size) throw new Error("no manual chapters found");
   const sources = new Map();
   function reviewedSource(stamp, name) {
     if (!sources.has(stamp)) {
@@ -104,7 +120,10 @@ export function checkManualSync(root, strict = false) {
     const filename = path.join(root, chapterPath(lang, name));
     if (!lstatSync(filename).isFile()) throw new Error("expected regular file: " + filename);
     const value = text(readFileSync(filename));
-    const body = value.replace(/<!--[\s\S]*?-->/g, "").split("\n");
+    const body = value
+      .replace(/^\[tuvis-manual-source\]:[^\n]*$/gim, "")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .split("\n");
     if (!/^# \S/.test(body[0]) || !body.slice(1).join("\n").trim())
       throw new Error("missing opening title or chapter body: " + filename);
     return value;
@@ -115,7 +134,8 @@ export function checkManualSync(root, strict = false) {
       const current = readChapter("zh", name);
       const en = readChapter("en", name);
       const markers = en.match(/<!--\s*synced-with\b/gi) ?? [];
-      if (!markers.length) {
+      const definitions = en.match(/^\[tuvis-manual-source\]:/gim) ?? [];
+      if (!markers.length && !definitions.length) {
         counts.unverified++;
         console.log(
           "UNVERIFIED " +
@@ -124,11 +144,14 @@ export function checkManualSync(root, strict = false) {
         );
         continue;
       }
-      const stamp = /^<!-- synced-with: ([0-9a-f]{40}|[0-9a-f]{64}) -->$/.exec(
-        en.split("\n")[1]
-      )?.[1];
-      if (!stamp || markers.length !== 1)
-        throw new Error("expected a single full synced-with comment directly after the H1");
+      const stamp =
+        /^\[tuvis-manual-source\]: # \(<!-- synced-with: ([0-9a-f]{40}|[0-9a-f]{64}) -->\)$/.exec(
+          en.split("\n")[1]
+        )?.[1];
+      if (!stamp || markers.length !== 1 || definitions.length !== 1)
+        throw new Error(
+          "expected one complete invisible source definition directly after the H1 (see docs/operations/RELEASE.md)"
+        );
       if (/Full English version is in progress/i.test(en))
         throw new Error("translation is still marked as a placeholder");
       const original = reviewedSource(stamp, name);

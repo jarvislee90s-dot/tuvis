@@ -1,5 +1,5 @@
 # Resource Management
-<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->
+[tuvis-manual-source]: # (<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->)
 
 One unified repository for Skills, MCP servers and plugins — one copy of a resource serves all eight tools, and a health check catches whatever goes wrong.
 

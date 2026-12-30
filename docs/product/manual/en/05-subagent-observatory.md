@@ -1,5 +1,5 @@
 # Sub-agent Observatory
-<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
+[tuvis-manual-source]: # (<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->)
 
 Background sub-agents dispatched by the main session are no longer a black box — names, elapsed time, tokens and the full execution process are visible in real time.
 

@@ -1,5 +1,5 @@
 # FAQ
-<!-- synced-with: 80982ef982c21d25563314adf0ecdcf5665ecef3 -->
+[tuvis-manual-source]: # (<!-- synced-with: 80982ef982c21d25563314adf0ecdcf5665ecef3 -->)
 
 One-sentence answers first; follow the links when you want depth. Groups match the manual's chapter order (product & general → session board → remote access → usage stats).
 

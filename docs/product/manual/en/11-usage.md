@@ -1,5 +1,5 @@
 # Usage Statistics
-<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->
+[tuvis-manual-source]: # (<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->)
 
 One ledger shows at a glance how many tokens each tool burns — collected automatically, read locally, zero telemetry.
 

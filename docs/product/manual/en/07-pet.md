@@ -1,5 +1,5 @@
 # Desktop Pet
-<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
+[tuvis-manual-source]: # (<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->)
 
 Built-in companions live in a corner of your screen, watching sessions for you — status, usage, and voice reminders in one place. Since v0.5.8 the default is **tuvis-3D** (a 3D tech rabbit); you can switch back to **Foxbell** (the fox) any time.
 

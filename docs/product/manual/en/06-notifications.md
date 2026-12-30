@@ -1,5 +1,5 @@
 # Notifications & Reminders
-<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
+[tuvis-manual-source]: # (<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->)
 
 When you are away from the terminal, Tuvis keeps watch for you — three layers of reminders on every state change, so nothing important sinks to the bottom.
 

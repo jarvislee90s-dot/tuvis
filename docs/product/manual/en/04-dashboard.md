@@ -1,5 +1,5 @@
 # Session Dashboard
-<!-- synced-with: 0ba35ea99edd7c76ab6e205cb6767a6984b3a273 -->
+[tuvis-manual-source]: # (<!-- synced-with: 0ba35ea99edd7c76ab6e205cb6767a6984b3a273 -->)
 
 The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one board, traffic-light states telling you at a glance who is waiting for you.
 

@@ -9,11 +9,27 @@ import test from "node:test";
 const source = fileURLToPath(new URL("../", import.meta.url));
 const manual = "docs/product/manual";
 const checker = path.join(source, "scripts/check-manual-sync.mjs");
-const names = Array.from({ length: 13 }, (_, i) => String(i + 1).padStart(2, "0") + "-chapter.md");
+const names = [
+  "01-overview.md",
+  "02-installation.md",
+  "03-quick-start.md",
+  "04-dashboard.md",
+  "05-subagent-observatory.md",
+  "06-notifications.md",
+  "07-pet.md",
+  "08-mobile-remote.md",
+  "09-resources.md",
+  "10-presets.md",
+  "11-usage.md",
+  "12-troubleshooting.md",
+  "13-faq.md",
+];
 const target = names[7];
 const chinese = "# 中文章\n\n正文\n";
 const english = (stamp) =>
-  "# Chapter\n" + (stamp ? "<!-- synced-with: " + stamp + " -->\n" : "") + "\nRead this chapter.\n";
+  "# Chapter\n" +
+  (stamp ? "[tuvis-manual-source]: # (<!-- synced-with: " + stamp + " -->)\n" : "") +
+  "\nRead this chapter.\n";
 
 // Git hooks may export the caller's GIT_INDEX_FILE / GIT_DIR; fixture writes never use them.
 function environment(home) {
@@ -79,9 +95,9 @@ test("only the changed chapter drifts, including unstaged edits; only strict ref
   writeFileSync(file("zh"), chinese + "新步骤\n");
   for (let i = 0; i < 2; i++) {
     const ordinary = check();
-    expectResult(ordinary, 0, /DRIFTED 08-chapter\.md/);
+    expectResult(ordinary, 0, /DRIFTED 08-mobile-remote\.md/);
     assert.equal(ordinary.output.match(/^DRIFTED /gm)?.length, 1);
-    expectResult(check(["--strict"]), 1, /DRIFTED 08-chapter\.md/);
+    expectResult(check(["--strict"]), 1, /DRIFTED 08-mobile-remote\.md/);
     if (i === 0) commit();
   }
   writeFileSync(file("zh"), chinese.replaceAll("\n", "\r\n"));
@@ -96,16 +112,17 @@ test("only the changed chapter drifts, including unstaged edits; only strict ref
 test("unreviewed is not synced; malformed, duplicate or misplaced stamps fail even ordinary", (t) => {
   const { file, stamp, check } = base(t);
   writeFileSync(file("en"), english());
-  expectResult(check(), 0, /UNVERIFIED 08-chapter/);
-  expectResult(check(["--strict"]), 1, /UNVERIFIED 08-chapter/);
+  expectResult(check(), 0, /UNVERIFIED 08-mobile-remote/);
+  expectResult(check(["--strict"]), 1, /UNVERIFIED 08-mobile-remote/);
   for (const bad of [
+    "# Chapter\n<!-- synced-with: " + stamp + " -->\n\nText",
     english("main"),
     english(""),
     english(stamp) + "<!-- synced-with: " + stamp + " -->",
     english() + "<!-- synced-with: " + stamp + " -->",
   ]) {
     writeFileSync(file("en"), bad === english("") ? "# Chapter\n<!-- synced-with: -->\nBody" : bad);
-    expectResult(check(), 1, /INVALID 08-chapter/);
+    expectResult(check(), 1, /INVALID 08-mobile-remote/);
   }
 });
 test("rejects non-commit, unlanded feature and source not in current ancestry", (t) => {
@@ -117,7 +134,7 @@ test("rejects non-commit, unlanded feature and source not in current ancestry", 
   git(root, "update-ref", "refs/heads/" + invented, stamp);
   for (const sha of [tip, blob, "0".repeat(stamp.length), invented]) {
     writeFileSync(file("en"), english(sha));
-    expectResult(check(), 1, /INVALID 08-chapter/);
+    expectResult(check(), 1, /INVALID 08-mobile-remote/);
   }
   writeFileSync(file("en"), english(stamp));
   git(root, "switch", "-qc", "sibling", stamp);
@@ -126,7 +143,7 @@ test("rejects non-commit, unlanded feature and source not in current ancestry", 
   git(root, "update-ref", "refs/remotes/origin/main", sibling);
   git(root, "switch", "-q", "main");
   writeFileSync(file("en"), english(sibling));
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
 });
 test("missing counterpart, deleting both, new chapter with no historical source, empty translation", (t) => {
   const { file, check, stamp, commit } = base(t);
@@ -136,13 +153,37 @@ test("missing counterpart, deleting both, new chapter with no historical source,
   expectResult(check(), 1, /INVALID 14-new chapter/);
   rmSync(file("zh", newName));
   rmSync(file("en", newName));
-  writeFileSync(file("en"), "# Title\n<!-- synced-with: " + stamp + " -->\n");
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  writeFileSync(
+    file("en"),
+    "# Title\n[tuvis-manual-source]: # (<!-- synced-with: " + stamp + " -->)\n"
+  );
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
   rmSync(file("en"));
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
   rmSync(file("zh"));
   commit();
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
+});
+test("never substitutes a DWIM local branch for the exact origin/main ref", (t) => {
+  const { root, stamp, check } = base(t);
+  git(root, "update-ref", "-d", "refs/remotes/origin/main");
+  git(root, "update-ref", "refs/heads/refs/remotes/origin/main", stamp);
+  expectResult(check(), 1, /origin\/main/);
+});
+test("a published chapter remains required after both deletions land on main; new pairs are also discovered", (t) => {
+  const { root, file, stamp, commit, check } = base(t);
+  const extra = "14-new pair.md";
+  writeFileSync(file("zh", extra), chinese);
+  writeFileSync(file("en", extra), english());
+  const newTip = commit();
+  git(root, "update-ref", "refs/remotes/origin/main", newTip);
+  writeFileSync(file("en", extra), english(newTip));
+  expectResult(check(["--strict"]), 0, /14 synced/);
+  git(root, "update-ref", "refs/remotes/origin/main", stamp);
+  rmSync(file("zh"));
+  rmSync(file("en"));
+  git(root, "update-ref", "refs/remotes/origin/main", commit());
+  expectResult(check(["--strict"]), 1, /INVALID 08-mobile-remote/);
 });
 test("a stamped legacy translation placeholder or invalid UTF-8 cannot pass", (t) => {
   const { file, stamp, check } = base(t);
@@ -151,9 +192,9 @@ test("a stamped legacy translation placeholder or invalid UTF-8 cannot pass", (t
     english(stamp) +
       "> 📝 Full English version is in progress — the Chinese page has the complete content."
   );
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
   writeFileSync(file("en"), Buffer.concat([Buffer.from(english(stamp)), Buffer.from([0xff])]));
-  expectResult(check(), 1, /INVALID 08-chapter/);
+  expectResult(check(), 1, /INVALID 08-mobile-remote/);
 });
 test("refuses incomplete history, missing origin/main, and unknown CLI flags", (t) => {
   const { root, check } = base(t);
@@ -182,11 +223,10 @@ test("replacement refs do not substitute source bytes; caller Git environment do
       GIT_CONFIG_VALUE_0: other.root,
     }),
     1,
-    /DRIFTED 08-chapter/
+    /DRIFTED 08-mobile-remote/
   );
 });
-test("strict refusal at the actual release-version entry point leaves HEAD, index, version files and tags untouched", (t) => {
-  const { root, file, commit } = base(t);
+function installReleaseEntry(root) {
   for (const relative of [
     "scripts/release-version.mjs",
     "scripts/check-manual-sync.mjs",
@@ -200,6 +240,40 @@ test("strict refusal at the actual release-version entry point leaves HEAD, inde
     mkdirSync(path.dirname(dest), { recursive: true });
     copyFileSync(path.join(source, relative), dest);
   }
+}
+test("release never combines one checkout’s manual with another checkout’s Git state", (t) => {
+  const a = base(t);
+  const b = base(t);
+  installReleaseEntry(a.root);
+  a.commit();
+  git(a.root, "switch", "-qc", "not-main");
+  const snapshot = (r) => [
+    git(r, "rev-parse", "HEAD"),
+    git(r, "write-tree"),
+    git(r, "tag", "--list"),
+    git(r, "status", "--porcelain"),
+  ];
+  const before = [snapshot(a.root), snapshot(b.root)];
+  const conflicting = [
+    { GIT_DIR: path.join(b.root, ".git"), GIT_WORK_TREE: b.root },
+    { GIT_INDEX_FILE: path.join(b.root, ".git", "index") },
+    { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.worktree", GIT_CONFIG_VALUE_0: b.root },
+  ];
+  for (const extra of conflicting) {
+    const result = launch(
+      a.root,
+      process.execPath,
+      ["scripts/release-version.mjs", "--lang", "en"],
+      extra
+    );
+    expectResult(result, 1, /ambient Git/i);
+    assert.doesNotMatch(result.output, /13 synced|choose a version/i);
+    assert.deepEqual([snapshot(a.root), snapshot(b.root)], before);
+  }
+});
+test("strict refusal at the actual release-version entry point leaves HEAD, index, version files and tags untouched", (t) => {
+  const { root, file, commit } = base(t);
+  installReleaseEntry(root);
   writeFileSync(file("zh"), chinese + "changed\n");
   commit();
   const snapshot = () => [
@@ -218,7 +292,7 @@ test("strict refusal at the actual release-version entry point leaves HEAD, inde
   expectResult(
     launch(root, process.execPath, ["scripts/release-version.mjs", "--lang", "en"]),
     1,
-    /DRIFTED 08-chapter/
+    /DRIFTED 08-mobile-remote/
   );
   assert.deepEqual(snapshot(), before);
 });

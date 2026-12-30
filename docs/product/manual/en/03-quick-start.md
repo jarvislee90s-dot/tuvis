@@ -1,5 +1,5 @@
 # Quick Start
-<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
+[tuvis-manual-source]: # (<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->)
 
 Four steps to get Tuvis running: enable your tools → trust the Hook → see your first card → (optional) remote access from your phone.
 
