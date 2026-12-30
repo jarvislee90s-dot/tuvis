@@ -670,6 +670,8 @@ struct InteractionFacts {
     questions: Vec<QuestionFact>,
     /// 当前活动回合（定向打断的安全阀核对；镜像事实）。
     active_turn_id: Option<String>,
+    /// Epoch/lease generation/mirror revision of the prepublished active turn.
+    stop_frame: Option<(u64, u64, u64)>,
 }
 
 /// J01：组答题写入时绑定的**完整动作身份**（来源 + 成员 key/token）。
@@ -725,6 +727,7 @@ impl InteractionFacts {
                 })
                 .collect(),
             active_turn_id: None,
+            stop_frame: None,
         }
     }
 }
@@ -1070,6 +1073,20 @@ impl AutoRelayFirstPoll {
         );
         result.unwrap_or_else(|_| Poll::Ready(Err("state_unknown".into())))
     }
+}
+
+/// Stop-only per-key policy and owner facts. No transcript or process handles.
+#[derive(Debug, Clone)]
+pub(crate) struct StopIpcFacts {
+    pub connected: bool,
+    pub operation: super::capability::OperationStatus,
+    pub connection_epoch: u64,
+    pub owner_epoch: u64,
+    pub owner_generation: u64,
+    pub write_generation: u64,
+    pub policy_version: u64,
+    pub fresh: bool,
+    pub active_turn: Option<String>,
 }
 
 impl DesktopIpcAdapter {
@@ -3376,6 +3393,10 @@ impl DesktopIpcAdapter {
             queue_paused,
         );
         facts.active_turn_id = mirror.active_turn_id();
+        facts.stop_frame = mirror
+            .lease()
+            .zip(mirror.revision())
+            .map(|(lease, rev)| (lease.epoch, lease.generation, rev));
         self.store_interaction_facts(key, facts);
         self.overlay_question_display_locked(key, Some(mirror), &mut projection);
         (projection, witnesses)
@@ -7158,6 +7179,148 @@ impl DesktopIpcAdapter {
                 .unwrap_or(false),
             Err(_) => true,
         }
+    }
+
+    /// Strict in-memory per-operation policy. Excludes general projection, package
+    /// verification, display fallbacks, subscription, observed() and evidence refresh.
+    fn cached_stop_policy(&self) -> Result<super::capability::OperationStatus, &'static str> {
+        let op = CodexOperation::Interrupt;
+        let shipped = self.current_caps().interrupt;
+        let mut context = OperationContext {
+            target_fresh: true, // the caller independently checks the live connection and owner
+            auto_adapt_enabled: self.adapt_enabled_cached(),
+            ..Default::default()
+        };
+        context.shipped.insert(op, shipped);
+        if !shipped {
+            let (contract, identified, error) = self.current_contract_facts();
+            context.contract_identified = identified;
+            context.contract_error = error;
+            let contract_has_stop = contract.contains_key(&op);
+            context.contract = contract;
+            // Preserve explicit adapt-denied even if the socket has gone away. An
+            // old positive display record is used ONLY to deny, never to allow.
+            if !context.auto_adapt_enabled
+                && self
+                    .inner
+                    .display_support
+                    .try_lock()
+                    .map_err(|_| "stop_state_busy")?
+                    .as_ref()
+                    .is_some_and(|record| {
+                        matches!(
+                            record.support.get(&op),
+                            Some(super::capability::SupportState::Supported)
+                        )
+                    })
+            {
+                return Err(super::reason_code::OPERATION_AUTO_ADAPT_OFF);
+            }
+            if !contract_has_stop {
+                if let Some(target) = self.observed_target() {
+                    if let Some(source) = self
+                        .inner
+                        .observed_operations
+                        .try_lock()
+                        .map_err(|_| "stop_state_busy")?
+                        .clone()
+                    {
+                        let has = source
+                            .peek_fresh(&target, op)
+                            .ok_or("stop_ipc_evidence_unavailable")?;
+                        context.observed.insert(op, has);
+                    }
+                }
+            }
+        }
+        OperationPolicy
+            .evaluate(&context)
+            .operations
+            .remove(&op)
+            .ok_or("stop_policy_unknown")
+    }
+
+    /// Read-only observation for an ordinary Windows Stop. It never starts a follow,
+    /// builds history, refreshes evidence or emits a projection. Contention is not
+    /// evidence of disconnection (in particular it must not authorize a fallback).
+    pub(crate) fn stop_ipc_facts(&self, key: &ThreadKey) -> Result<StopIpcFacts, &'static str> {
+        let _order = self
+            .inner
+            .final_gate_sync
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        if !self.is_remote_admitting() {
+            return Err("stop_writes_disabled");
+        }
+        let epoch = self.connection_epoch();
+        let conn = self.inner.conn.try_lock().map_err(|_| "stop_state_busy")?;
+        let connected = match conn.as_ref() {
+            Some(c) if !c.is_closed() && c.epoch() != epoch => {
+                return Err("stop_target_unverified")
+            }
+            c => c.is_some_and(|c| !c.is_closed()),
+        };
+        let mirrors = self
+            .inner
+            .mirrors
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        let owners = self
+            .inner
+            .owners
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        let owner = owners.current(key);
+        let mirror = mirrors.get(key);
+        let fresh = mirror.is_some_and(|m| {
+            !m.is_stale()
+                && m.raw_state().is_some()
+                && owner.as_ref().is_some_and(|lease| {
+                    &lease.key == key && owners.is_current(lease) && m.lease() == Some(lease)
+                })
+        });
+        let active_turn = if connected && fresh {
+            let (owner, rev) = owner
+                .as_ref()
+                .zip(mirror.and_then(|m| m.revision()))
+                .ok_or("stop_target_unverified")?;
+            let facts = self
+                .inner
+                .interaction_facts
+                .try_lock()
+                .map_err(|_| "stop_state_busy")?;
+            let published = facts
+                .get(key)
+                .filter(|f| !f.stale && f.stop_frame == Some((owner.epoch, owner.generation, rev)))
+                .ok_or("stop_target_unverified")?;
+            if published
+                .active_turn_id
+                .as_ref()
+                .is_some_and(|s| s.len() > 256)
+            {
+                return Err("stop_target_unverified");
+            }
+            published.active_turn_id.clone()
+        } else {
+            None
+        };
+        let owner_epoch = owner.as_ref().map_or(0, |l| l.epoch);
+        let owner_generation = owner.as_ref().map_or(0, |l| l.generation);
+        drop(owners);
+        drop(mirrors);
+        drop(conn);
+        let operation = self.cached_stop_policy()?;
+        Ok(StopIpcFacts {
+            connected,
+            operation,
+            connection_epoch: epoch,
+            owner_epoch,
+            owner_generation,
+            write_generation: self.capture_write_generation(),
+            policy_version: self.static_gate_version(),
+            fresh,
+            active_turn,
+        })
     }
 
     /// 当前 IPC 连接代际。

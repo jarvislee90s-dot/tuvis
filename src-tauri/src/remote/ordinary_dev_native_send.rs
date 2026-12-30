@@ -1375,7 +1375,7 @@ pub(crate) async fn send_info_ordinary(
                 Some(diagnostic_code_for(error)),
             );
             #[cfg(not(test))]
-            if error != EligibilityError::DeviceNotApproved {
+            if cfg!(target_os = "macos") && error != EligibilityError::DeviceNotApproved {
                 if let Some(escape) = probe_ordinary_stop_escape(session, false).await {
                     view["stopEscape"] = serde_json::json!(escape);
                 }
@@ -1413,7 +1413,11 @@ pub(crate) async fn send_info_ordinary(
         eligibility.busy_local_only,
     );
     #[cfg(not(test))]
-    let probed_stop_escape = probe_ordinary_stop_escape(session, busy_local_only).await;
+    let probed_stop_escape = if cfg!(target_os = "macos") {
+        probe_ordinary_stop_escape(session, busy_local_only).await
+    } else {
+        None
+    }; // Windows Stop is resolved separately from the text offer by its caller.
     #[cfg(not(test))]
     let desktop_paused = probed_stop_escape
         .as_ref()

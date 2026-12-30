@@ -250,6 +250,17 @@ impl TargetObservedOperations {
 }
 
 impl ObservedOperationsSource for TargetObservedOperations {
+    fn peek_fresh(&self, target: &ObservedTarget, op: CodexOperation) -> Option<bool> {
+        let request = self.request_state.try_lock().ok()?;
+        if request.target.as_ref() != Some(target) {
+            return None;
+        }
+        let cache = self.cache.try_lock().ok()?;
+        let (cached, at, value) = cache.as_ref()?;
+        (cached == target && at.elapsed() < OBSERVED_TTL)
+            .then(|| value.get(&op).copied().unwrap_or(false))
+    }
+
     fn observed(&self, target: Option<&ObservedTarget>) -> BTreeMap<CodexOperation, bool> {
         // 没有完整目标（缺 probe key 或包 SHA）= 无证据（不猜）。
         let Some(target) = target
@@ -523,6 +534,38 @@ impl InteractionHintStore for StoreInteractionHints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop239_peek_requires_fresh_matching_cached_facts_and_never_refreshes() {
+        use std::sync::atomic::Ordering;
+        let observed = Arc::new(TargetObservedOperations::new(DeviceStore::memory()));
+        observed.arm_background_refresh();
+        let target = ObservedTarget {
+            probe_key: "p".into(),
+            package_sha256: "hash".into(),
+        };
+        let other = ObservedTarget {
+            probe_key: "q".into(),
+            package_sha256: "hash".into(),
+        };
+        let op = CodexOperation::Interrupt;
+        assert_eq!(observed.peek_fresh(&target, op), None);
+        observed.request_state.lock().unwrap().target = Some(target.clone());
+        *observed.cache.lock().unwrap() = Some((
+            target.clone(),
+            std::time::Instant::now(),
+            BTreeMap::from([(op, true)]),
+        ));
+        assert_eq!(observed.peek_fresh(&other, op), None);
+        assert_eq!(observed.peek_fresh(&target, op), Some(true));
+        observed.cache.lock().unwrap().as_mut().unwrap().1 =
+            std::time::Instant::now() - OBSERVED_TTL;
+        assert_eq!(observed.peek_fresh(&target, op), None);
+        let req = observed.request_state.lock().unwrap();
+        assert_eq!(req.target.as_ref(), Some(&target));
+        assert!(req.pending.is_none());
+        assert!(!observed.refreshing.load(Ordering::Acquire));
+    }
+
     use crate::services::codex_desktop_ipc::capability::{ContractMatch, CONTRACT_RULE_VERSION};
     use std::sync::{Arc, Mutex};
 

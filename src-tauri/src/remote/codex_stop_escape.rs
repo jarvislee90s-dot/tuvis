@@ -8,6 +8,8 @@
 //!   `request_user_input` 判为 `interrupted`（保留暂停令牌，避免旧队列自动抢发）；
 //!   其余一律返回 `uncertain`，且不清除 `compat_outstanding`。
 
+pub(crate) mod windows_route;
+
 use serde::Serialize;
 
 use crate::services::codex_desktop_stop::{StopLocateStatus, StopPressOutcome};
@@ -48,6 +50,9 @@ pub enum ComposerControlState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopEscapeInfo {
+    /// Caller-only target. Never put it on the shared SSE projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<windows_route::StopTarget>,
     pub available: bool,
     pub channel: StopEscapeChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +71,7 @@ pub struct StopEscapeInfo {
 impl StopEscapeInfo {
     pub fn desktop_ipc() -> Self {
         Self {
+            target: None,
             available: true,
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
@@ -79,6 +85,7 @@ impl StopEscapeInfo {
 
     pub fn narrow_ui_ready() -> Self {
         Self {
+            target: None,
             available: true,
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
@@ -98,6 +105,7 @@ impl StopEscapeInfo {
             Some(ComposerControlState::Normal)
         };
         Self {
+            target: None,
             available: false,
             channel: StopEscapeChannel::None,
             reason_code: Some(code),

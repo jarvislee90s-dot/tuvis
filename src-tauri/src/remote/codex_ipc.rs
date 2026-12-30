@@ -4293,6 +4293,145 @@ fn audit_result_of_receipt(r: &ActionReceipt) -> String {
 // 端点：GET /codex/thread
 // ============================================================
 
+/// Server assembly only. Neither a URL parameter nor a client flag can select it.
+pub(crate) fn windows_ordinary_stop_session(session: &crate::session::Session) -> bool {
+    session.agent_type == crate::session::AgentType::Codex
+        && session.form == crate::session::ProcessForm::App
+        && windows_ordinary_stop_assembled()
+}
+
+fn windows_ordinary_stop_assembled() -> bool {
+    #[cfg(test)]
+    if STOP239_WINDOWS_ORDINARY_FIXTURE.try_with(|_| ()).is_ok() {
+        return true;
+    }
+    #[cfg(all(
+        windows,
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
+    ))]
+    {
+        crate::remote::ordinary_dev_native_send::assembled()
+    }
+    #[cfg(not(all(
+        windows,
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
+    )))]
+    {
+        false
+    }
+}
+
+/// Server host gate, NOT a client preference and NOT text-send eligibility.
+fn windows_ordinary_stop_host_writable() -> bool {
+    #[cfg(test)]
+    if let Ok(open) = STOP239_WINDOWS_SHARED_GATE.try_with(|open| *open) {
+        return open;
+    }
+    #[cfg(test)]
+    if STOP239_WINDOWS_ORDINARY_FIXTURE.try_with(|_| ()).is_ok() {
+        return true;
+    }
+    #[cfg(all(
+        windows,
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
+    ))]
+    {
+        crate::remote::ordinary_dev_native_send::shared_write_gate_open()
+    }
+    #[cfg(not(all(
+        windows,
+        any(feature = "codex-native-queue-core", all(debug_assertions, test))
+    )))]
+    {
+        false
+    }
+}
+
+/// Same caller-only observation for all three GETs and the staged write gate.
+/// Do not publish a device-bound target on the shared SSE stream.
+pub(crate) async fn windows_ordinary_stop_preview(
+    st: &Arc<RemoteState>,
+    device: Option<&str>,
+    session: &crate::session::Session,
+) -> Option<super::codex_stop_escape::StopEscapeInfo> {
+    use super::codex_stop_escape::{
+        windows_route::{resolve_stop_route, StopScope},
+        StopEscapeInfo,
+    };
+    if !windows_ordinary_stop_session(session) {
+        return None;
+    }
+    let denied = |r: &'static str| Some(StopEscapeInfo::unavailable(r, false));
+    let Some(device) = device.filter(|id| !id.is_empty()) else {
+        return denied("stop_device_unapproved");
+    };
+    if !windows_ordinary_stop_host_writable() {
+        return denied("stop_writes_disabled");
+    }
+    // Bound both queueing and execution. A timed-out blocking worker retains its permit.
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(permit) = PROBES.try_acquire() else {
+        return denied("stop_state_busy");
+    };
+    let st2 = st.clone();
+    let sid = session.id.clone();
+    let did = device.to_owned();
+    let observed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !st2
+            .store
+            .with(|c| super::pairing::device_valid(c, &did, (st2.now_source)()))
+        {
+            return Err("stop_device_unapproved");
+        }
+        let host = super::api::host_id_from_payload(&(st2.host_source)())
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("stop_host_unverified")?;
+        let snap = (st2.fresh_session_snapshot)(super::server::FreshSessionMode::Cached);
+        if snap.degraded {
+            return Err("stop_target_unverified");
+        }
+        let mut matching = snap.data.sessions.iter().filter(|s| s.id == sid);
+        let Some(s) = matching.next() else {
+            return Err("stop_target_unverified");
+        };
+        if matching.next().is_some()
+            || s.agent_type != crate::session::AgentType::Codex
+            || s.form != crate::session::ProcessForm::App
+        {
+            return Err("stop_target_unverified");
+        }
+        let key = resolve_session_thread_key(&st2, s)
+            .filter(|k| k.thread_id == sid)
+            .ok_or("stop_target_unverified")?;
+        let facts = if st2.codex_control.capable {
+            st2.codex_control.adapter.stop_ipc_facts(&key)
+        } else {
+            Err("stop_writes_disabled")
+        };
+        Ok(resolve_stop_route(
+            StopScope {
+                device: &did,
+                host: &host,
+                session: &sid,
+                thread: &key.thread_id,
+            },
+            facts,
+            None,
+            false,
+            || Err("stop_windows_profile_unverified"),
+        )
+        .preview())
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(750), observed).await {
+        Ok(Ok(Ok(v))) if windows_ordinary_stop_host_writable() => Some(v),
+        Ok(Ok(Ok(_))) => denied("stop_writes_disabled"),
+        Ok(Ok(Err(r))) => denied(r),
+        _ => denied("stop_state_busy"),
+    }
+}
+
 /// GET /m/api/v1/codex/thread?session_id=：Session 经服务端 resolve_thread → local
 /// ThreadKey → adapter 投影（ensure 优先取活数据，失败/超时回落只读 stale 投影——
 /// Desktop 不在是常态而非错误）。
@@ -4304,6 +4443,7 @@ fn audit_result_of_receipt(r: &ActionReceipt) -> String {
 /// 404：会话不在快照 / 非 codex / rollout 无 UUID 且会话号非 UUID。
 pub async fn thread_state(
     State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let hub = &st.codex_control;
@@ -4333,29 +4473,39 @@ pub async fn thread_state(
     // T02：发射点盖章 `projectionVersion`（与 SSE 同源；instance = hub 世系身份）。
     let mut payload = projection_json_with_version(&projection, hub.owner_boot());
     if let Some(obj) = payload.as_object_mut() {
-        let operations = hub.adapter.effective_operations(&key).await;
-        let ipc_capable = operations
-            .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
-            .is_some_and(|status| {
-                status.implemented
-                    && status.evidence
-                        != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
-            });
-        let target_busy_or_pending = matches!(
-            session.status,
-            crate::session::SessionStatus::Processing
-                | crate::session::SessionStatus::Thinking
-                | crate::session::SessionStatus::Compacting
-                | crate::session::SessionStatus::Waiting
-        );
-        let stop_escape = if ipc_capable {
-            crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+        let stop_escape = if let Some(info) = windows_ordinary_stop_preview(
+            &st,
+            super::gate::extract_device(&headers).as_deref(),
+            &session,
+        )
+        .await
+        {
+            info
         } else {
-            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
-                session.pid as i32,
-                session.title.as_deref(),
-                target_busy_or_pending,
-            )
+            let operations = hub.adapter.effective_operations(&key).await;
+            let ipc_capable = operations
+                .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+                .is_some_and(|status| {
+                    status.implemented
+                        && status.evidence
+                            != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
+                });
+            let target_busy_or_pending = matches!(
+                session.status,
+                crate::session::SessionStatus::Processing
+                    | crate::session::SessionStatus::Thinking
+                    | crate::session::SessionStatus::Compacting
+                    | crate::session::SessionStatus::Waiting
+            );
+            if ipc_capable {
+                crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+            } else {
+                crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+                    session.pid as i32,
+                    session.title.as_deref(),
+                    target_busy_or_pending,
+                )
+            }
         };
         if let Ok(val) = serde_json::to_value(stop_escape) {
             obj.insert("stopEscape".to_string(), val);
@@ -6689,6 +6839,15 @@ mod ordinary_nq_force_continue_tests {
     }
 
     async fn drive_snapshot(peer: &mut TestPeer, requests: Vec<serde_json::Value>, runtime: &str) {
+        drive_snapshot_with_turn(peer, requests, runtime, "completed").await;
+    }
+
+    async fn drive_snapshot_with_turn(
+        peer: &mut TestPeer,
+        requests: Vec<serde_json::Value>,
+        runtime: &str,
+        turn_status: &str,
+    ) {
         let init = peer.recv().await;
         assert_eq!(init["method"], "initialize");
         peer.send(&serde_json::json!({
@@ -6725,7 +6884,7 @@ mod ordinary_nq_force_continue_tests {
                                 "entitiesByKey": {
                                     "turn:t1": {
                                         "turnId": "t1",
-                                        "status": "completed",
+                                        "status": turn_status,
                                         "items": [{
                                             "id": "u1",
                                             "type": "userMessage",
@@ -6775,6 +6934,7 @@ mod ordinary_nq_force_continue_tests {
     }
 
     struct HandlerFixture {
+        st: Arc<RemoteState>,
         app: axum::Router,
         conn: Arc<StdMutex<Connection>>,
         hub: Arc<CodexControlHub>,
@@ -6908,14 +7068,126 @@ mod ordinary_nq_force_continue_tests {
             dsh_console_mount: None,
             dsh_console_upstream_source: None,
         });
-        let app = router(st);
+        let app = router(st.clone());
         HandlerFixture {
+            st,
             app,
             conn,
             hub,
             store,
             peer,
         }
+    }
+
+    #[tokio::test]
+    async fn stop239_real_ordinary_queue_and_live_ipc_use_readonly_stop_facts() {
+        use super::{
+            stop_escape_status, StopEscapeQuery, STOP239_WINDOWS_ORDINARY_FIXTURE,
+            STOP239_WINDOWS_SHARED_GATE,
+        };
+        use crate::services::codex_desktop_ipc::capability::{
+            CodexOperation, ObservedOperationsSource, ObservedTarget,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Observed {
+            fresh: AtomicBool,
+            refresh: AtomicUsize,
+            peeks: AtomicUsize,
+        }
+        impl ObservedOperationsSource for Observed {
+            fn observed(
+                &self,
+                _: Option<&ObservedTarget>,
+            ) -> std::collections::BTreeMap<CodexOperation, bool> {
+                self.refresh.fetch_add(1, Ordering::SeqCst);
+                Default::default()
+            }
+            fn peek_fresh(&self, target: &ObservedTarget, op: CodexOperation) -> Option<bool> {
+                self.peeks.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(target.probe_key, "stop239-test");
+                assert_eq!(op, CodexOperation::Interrupt);
+                self.fresh.load(Ordering::SeqCst).then_some(true)
+            }
+        }
+        let _serial = ORDINARY_NQ_HANDLER_TEST_LOCK.lock().await;
+        let _runtime = install_test_runtime_guard();
+        let mut f = build_handler_fixture(true);
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: THREAD.into(),
+        };
+        let mut peer = f.peer.take().unwrap();
+        let a = &f.hub.adapter;
+        let (ready, ()) = tokio::join!(
+            a.ensure_thread(&key),
+            drive_snapshot_with_turn(&mut peer, vec![], "active", "inProgress")
+        );
+        assert!(
+            ready.is_ok(),
+            "real connector, owner and in-progress mirror"
+        );
+        assert!(
+            has_active_barrier(&f.store),
+            "original ordinary-native queue remains present"
+        );
+        a.set_auto_adapt_gate(Some(Arc::new(|| true)));
+        a.set_probe_key_override(Some("stop239-test".into()));
+        a.set_package_sha_override(Some("b".repeat(64)));
+        let source = Arc::new(Observed {
+            fresh: AtomicBool::new(true),
+            refresh: AtomicUsize::new(0),
+            peeks: AtomicUsize::new(0),
+        });
+        a.set_observed_operations_source(Some(source.clone()));
+        let stop = |gate: bool| {
+            let st = f.st.clone();
+            async move {
+                let mut h = axum::http::HeaderMap::new();
+                h.insert("cookie", COOKIE.parse().unwrap());
+                let response = STOP239_WINDOWS_ORDINARY_FIXTURE
+                    .scope(
+                        (),
+                        STOP239_WINDOWS_SHARED_GATE.scope(
+                            gate,
+                            stop_escape_status(
+                                axum::extract::State(st),
+                                h,
+                                axum::extract::Query(StopEscapeQuery {
+                                    session_id: THREAD.into(),
+                                }),
+                            ),
+                        ),
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["stopEscape"]["available"], false);
+                assert!(v["stopEscape"].get("target").is_none());
+                v["stopEscape"]["reasonCode"].as_str().unwrap().to_owned()
+            }
+        };
+        let before = f.conn.lock().unwrap().total_changes();
+        assert_eq!(stop(false).await, "stop_writes_disabled");
+        assert_eq!(
+            source.peeks.load(Ordering::SeqCst),
+            0,
+            "host refusal precedes even a cache peek"
+        );
+        assert_eq!(stop(true).await,"stop_formal_target_unverified",
+            "the native text attempt and a valid same-turn IPC candidate coexist, but no formal anchor yet");
+        assert_eq!(source.peeks.load(Ordering::SeqCst), 1);
+        source.fresh.store(false, Ordering::SeqCst);
+        assert_eq!(stop(true).await, "stop_ipc_evidence_unavailable");
+        assert_eq!(source.refresh.load(Ordering::SeqCst), 0);
+        assert_eq!(before, f.conn.lock().unwrap().total_changes());
+        assert!(has_active_barrier(&f.store));
+        assert!(
+            peer.recv_optional(30).await.is_none(),
+            "Stop observation must not send a native frame"
+        );
     }
 
     fn force_continue_req() -> Request<Body> {
@@ -9628,6 +9900,10 @@ pub struct InterruptTurnReq {
     pub session_id: String,
     #[serde(default)]
     pub turn_id: Option<String>,
+    #[serde(default)]
+    pub expected_host_id: Option<String>,
+    #[serde(default)]
+    pub stop_target_token: Option<String>,
     /// T06：前台剩余预算（毫秒；省略 = 30_000，上限夹到 30_000）。
     #[serde(default, rename = "frontBudgetMs")]
     pub front_budget_ms: Option<u64>,
@@ -9972,20 +10248,67 @@ pub async fn interrupt_turn(
     };
     let probe_st = st.clone();
     let probe_sid = session_id.clone();
-    let session =
-        match tokio::task::spawn_blocking(move || find_session_sync(&probe_st, &probe_sid)).await {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("codex/turn/interrupt 会话扫描任务异常: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
+    // If a CLI or another tool with the same public id comes first in the
+    // snapshot, never let it select the legacy interrupt for an ordinary App.
+    let ordinary = windows_ordinary_stop_assembled();
+    let session = match tokio::task::spawn_blocking(move || {
+        if !ordinary {
+            return Ok(find_session_sync(&probe_st, &probe_sid));
+        }
+        let snapshot = (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached);
+        let mut matches = snapshot
+            .data
+            .sessions
+            .into_iter()
+            .filter(|s| s.id == probe_sid);
+        let first = matches.next();
+        let is_app = |s: &crate::session::Session| {
+            s.agent_type == crate::session::AgentType::Codex
+                && s.form == crate::session::ProcessForm::App
         };
+        let first_app = first.as_ref().is_some_and(is_app);
+        if let Some(second) = matches.next() {
+            if first_app || is_app(&second) || matches.any(|s| is_app(&s)) {
+                return Err("stop_target_unverified");
+            }
+        }
+        if first_app && snapshot.degraded {
+            return Err("stop_target_unverified");
+        }
+        Ok(first)
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(r)) => return error_body(StatusCode::CONFLICT, r, None),
+        Err(e) => {
+            log::error!("codex/turn/interrupt 会话扫描任务异常: {e}");
+            return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+        }
+    };
     let Some(session) = session else {
         return not_found();
     };
+    if let Some(preview) = windows_ordinary_stop_preview(&st, Some(&device_id), &session).await {
+        // Never enter the unclaimed legacy writer (or its status-based fallback)
+        // from Windows ordinary. T4 replaces this gate with the shared claim.
+        return error_body(
+            StatusCode::CONFLICT,
+            preview
+                .reason_code
+                .as_deref()
+                .unwrap_or("stop_claim_unavailable"),
+            Some("尚不能安全核对并停止这一轮；请在电脑上核对原会话。未发送停止指令。"),
+        );
+    }
+    if (ordinary
+        && session.agent_type == crate::session::AgentType::Codex
+        && session.form == crate::session::ProcessForm::App)
+        || req.expected_host_id.is_some()
+        || req.stop_target_token.is_some()
+    {
+        return error_body(StatusCode::CONFLICT, "stop_target_unverified", None);
+    }
     let Some(key) = resolve_session_thread(&st, &session) else {
         return not_found();
     };
@@ -10459,47 +10782,52 @@ pub async fn stop_escape_status(
         );
     }
 
-    let mut ipc_capable = false;
-    if let Some(key) = resolve_session_thread(&st, &session) {
-        let operations = st.codex_control.adapter.effective_operations(&key).await;
-        ipc_capable = operations
-            .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
-            .is_some_and(|status| {
-                status.implemented
+    let session_status = session.status.clone();
+    let stop_escape =
+        if let Some(info) = windows_ordinary_stop_preview(&st, Some(&_device_id), &session).await {
+            info
+        } else {
+            let mut ipc_capable = false;
+            if let Some(key) = resolve_session_thread(&st, &session) {
+                let operations = st.codex_control.adapter.effective_operations(&key).await;
+                ipc_capable = operations
+                    .get(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt)
+                    .is_some_and(|status| {
+                        status.implemented
                     && status.evidence
                         != crate::services::codex_desktop_ipc::capability::EvidenceSource::None
-            });
-    }
-
-    let target_busy_or_pending = matches!(
-        session.status,
-        crate::session::SessionStatus::Processing
-            | crate::session::SessionStatus::Thinking
-            | crate::session::SessionStatus::Compacting
-            | crate::session::SessionStatus::Waiting
-    );
-    let session_status = session.status.clone();
-    let stop_escape = if ipc_capable {
-        crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
-    } else {
-        let pid = session.pid as i32;
-        let title_hint = session.title.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::remote::codex_stop_escape::probe_narrow_ui_escape(
-                pid,
-                title_hint.as_deref(),
-                target_busy_or_pending,
-            )
-        })
-        .await
-        {
-            Ok(info) => info,
-            Err(e) => {
-                log::error!("codex/stop-escape 探测任务异常: {e}");
-                return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+                    });
             }
-        }
-    };
+
+            let target_busy_or_pending = matches!(
+                session.status,
+                crate::session::SessionStatus::Processing
+                    | crate::session::SessionStatus::Thinking
+                    | crate::session::SessionStatus::Compacting
+                    | crate::session::SessionStatus::Waiting
+            );
+            if ipc_capable {
+                crate::remote::codex_stop_escape::StopEscapeInfo::desktop_ipc()
+            } else {
+                let pid = session.pid as i32;
+                let title_hint = session.title.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::remote::codex_stop_escape::probe_narrow_ui_escape(
+                        pid,
+                        title_hint.as_deref(),
+                        target_busy_or_pending,
+                    )
+                })
+                .await
+                {
+                    Ok(info) => info,
+                    Err(e) => {
+                        log::error!("codex/stop-escape 探测任务异常: {e}");
+                        return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+                    }
+                }
+            }
+        };
 
     let (barrier_blocked, queue_paused, local_queued_count) = st.store.with(|conn| {
         let blocked = crate::database::dao::codex_actions::native_queue_local_enqueue_blocked_conn(
@@ -13284,5 +13612,175 @@ mod question_skip_loaded_book_tests {
         assert!(!book.mark(1, "t3"));
         assert!(book.mark(2, "t3"));
         assert!(book.contains(2, "t3"));
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! { static STOP239_WINDOWS_ORDINARY_FIXTURE: (); }
+#[cfg(test)]
+tokio::task_local! { static STOP239_WINDOWS_SHARED_GATE: bool; }
+
+#[cfg(test)]
+mod stop239_endpoint_tests {
+    use super::*;
+    use axum::http::header::COOKIE;
+    use serde_json::json;
+
+    const SID: &str = "01999999-aaaa-7bbb-8ccc-111111111111";
+
+    fn session() -> crate::session::Session {
+        serde_json::from_value(json!({
+            "id": SID, "agentType": "codex", "form": "app", "status": "processing",
+            "projectName": "demo", "projectPath": "/fixture", "lastActivityAt": "",
+            "lastMessageSubagentReport":false,"flapFromSubagentActivity":false,
+            "pid": 1, "cpuUsage":0.0, "activeSubagentCount":0, "jumpSupported":false, "unread":false
+        }))
+        .unwrap()
+    }
+    fn state() -> Arc<RemoteState> {
+        let store = DeviceStore::memory();
+        let opencode = Arc::new(crate::services::opencode_native::NativeHub::new(
+            store.clone(),
+        ));
+        let mut fixture = crate::remote::server::test_remote_state_with_native_hub(opencode);
+        fixture.store = store;
+        let mut st = Arc::new(fixture);
+        let state = Arc::get_mut(&mut st).unwrap();
+        let snapshot = || crate::session::SessionsResponse {
+            sessions: vec![session()],
+            total_count: 1,
+            waiting_count: 0,
+        };
+        state.session_source = Box::new(snapshot);
+        state.fresh_session_snapshot = Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot {
+            data: snapshot(),
+            version: 1,
+            epoch: 1,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            window_creations: Default::default(),
+            relay_observations: vec![],
+        });
+        state.home_source = Box::new(|| None);
+        st
+    }
+
+    #[tokio::test]
+    async fn stop239_status_does_not_offer_stop_to_revoked_device() {
+        STOP239_WINDOWS_ORDINARY_FIXTURE
+            .scope((), async {
+                let mut headers = HeaderMap::new();
+                headers.insert(COOKIE, "mam_device=unpaired".parse().unwrap());
+                let response = stop_escape_status(
+                    State(state()),
+                    headers,
+                    Query(StopEscapeQuery {
+                        session_id: SID.into(),
+                    }),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["stopEscape"]["reasonCode"], "stop_device_unapproved");
+                assert_eq!(body["stopEscape"]["available"], false);
+                assert!(body["stopEscape"].get("target").is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stop239_all_caller_gets_agree_and_post_preserves_database() {
+        STOP239_WINDOWS_ORDINARY_FIXTURE
+            .scope((), async {
+                use crate::remote::pairing::{persist_device, NewDevice};
+                let st = state();
+                st.store
+                    .with(|db| {
+                        persist_device(
+                            db,
+                            &NewDevice {
+                                id: "paired-stop".into(),
+                                name: "test".into(),
+                                ua: "fixture".into(),
+                                origin_ip: "127.0.0.1".into(),
+                                paired_at: (st.now_source)(),
+                                via: "lan".into(),
+                            },
+                        )
+                    })
+                    .unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert(COOKIE, "mam_device=paired-stop".parse().unwrap());
+                let queries = std::collections::HashMap::from([
+                    ("session_id".into(), SID.into()),
+                    ("expected_host_id".into(), "test-host-stable".into()),
+                    ("agent_type".into(), "codex".into()),
+                ]);
+                let calls = [
+                    stop_escape_status(
+                        State(st.clone()),
+                        headers.clone(),
+                        Query(StopEscapeQuery {
+                            session_id: SID.into(),
+                        }),
+                    )
+                    .await,
+                    thread_state(State(st.clone()), headers.clone(), Query(queries.clone())).await,
+                    crate::remote::api::session_send_info(
+                        State(st.clone()),
+                        headers.clone(),
+                        Query(queries),
+                    )
+                    .await,
+                ];
+                for response in calls {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let json: serde_json::Value = serde_json::from_slice(
+                        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        json["stopEscape"]["reasonCode"], "stop_writes_disabled",
+                        "{json}"
+                    );
+                    assert_eq!(json["stopEscape"]["available"], false);
+                    assert!(json["stopEscape"].get("target").is_none());
+                }
+                let before = st.store.with(|db| db.total_changes());
+                let body: InterruptTurnReq =
+                    serde_json::from_value(json!({"sessionId":SID,"turnId":"T"})).unwrap();
+                let post = interrupt_turn(State(st.clone()), headers, Ok(Json(body))).await;
+                assert_eq!(post.status(), StatusCode::CONFLICT);
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(post.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(json["error"], "stop_writes_disabled");
+                assert_eq!(
+                    before,
+                    st.store.with(|db| db.total_changes()),
+                    "no Stop audit, hold or claim before dispatch exists"
+                );
+            })
+            .await;
+    }
+
+    #[test]
+    fn stop239_interrupt_request_accepts_only_narrow_frozen_target_fields() {
+        let candidate = json!({"sessionId":SID,"turnId":"t1","expectedHostId":"fixture","stopTargetToken":"nonce"});
+        assert!(serde_json::from_value::<InterruptTurnReq>(candidate.clone()).is_ok());
+        let mut extra = candidate;
+        extra["selector"] = json!("client-supplied");
+        assert!(serde_json::from_value::<InterruptTurnReq>(extra).is_err());
+        assert!(serde_json::from_value::<InterruptTurnReq>(json!({"sessionId":SID})).is_ok());
     }
 }
