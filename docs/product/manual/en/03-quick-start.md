@@ -1,10 +1,11 @@
 # Quick Start
+<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
 
 Four steps to get Tuvis running: enable your tools → trust the Hook → see your first card → (optional) remote access from your phone.
 
 ## Step 1: Enable installed tools
 
-Tuvis auto-detects installed AI coding tools at launch. Go to **Settings → Tools & Health Check** and check the tools you want to monitor and manage.
+Tuvis auto-detects installed AI coding tools at launch. Go to **Settings → Tools & health** and check the tools you want to monitor and manage.
 
 ## Step 2: Trust the Hook entries
 
@@ -12,7 +13,7 @@ Claude Code, Codex CLI, and Kimi Code support the Hook status channel (fresher, 
 
 ![Claude Code's /hooks trust screen](../img/hooks-trust.png)
 
-> 💡 The **Settings → Tools & Health Check → Signal Health** section lets you self-check whether each tool's Hook is really working: a registered tool with no events in its window is listed as a pending item with a one-click copy of the `/hooks` command; unregistered tools state the reason honestly (kimi on macOS shows "the Hook channel is not distributed on this platform; nothing to do"). Tools without Hook support (e.g. OpenCode) skip this step — Tuvis derives their state on its own.
+> 💡 The **Settings → Tools & health → Signal Health** section lets you self-check whether each tool's Hook is really working: a registered tool with no events in its window is listed as a pending item with a one-click copy of the `/hooks` command; unregistered tools state the reason honestly (kimi on macOS shows "the Hook channel is not distributed on this platform; nothing to do"). Tools without Hook support (e.g. OpenCode) skip this step — Tuvis derives their state on its own.
 
 ## Step 3: See your first card
 

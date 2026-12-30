@@ -1,4 +1,5 @@
 # Preset Groups
+<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->
 
 A set of resources becomes a switch — one move readies a whole coding environment, and one click restores it when you are done.
 

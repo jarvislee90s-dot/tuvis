@@ -1,4 +1,5 @@
 # What is Tuvis?
+<!-- synced-with: 80982ef982c21d25563314adf0ecdcf5665ecef3 -->
 
 Tuvis is a desktop board for seeing and steering all your AI agents: open source (MIT), local-first, telemetry-free, available for macOS and Windows.
 

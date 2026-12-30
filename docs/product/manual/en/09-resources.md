@@ -1,4 +1,5 @@
 # Resource Management
+<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->
 
 One unified repository for Skills, MCP servers and plugins — one copy of a resource serves all eight tools, and a health check catches whatever goes wrong.
 
@@ -29,6 +30,33 @@ After you add a server in the MCP section, Tuvis writes each tool's configuratio
 ## Plugin management
 
 The plugin section manages a mix of "files + configuration", and support varies by tool (some tools are file-only or not supported yet) — the UI states each tool's capability boundary honestly.
+
+## Import from a manifest
+
+Resources can be imported in bulk through an extension manifest: after validation passes they all land in the SSOT repository, then get assigned to tools as needed.
+
+## Health check & drift handling
+
+Manual changes on disk — by you or by other tools (extra / missing links and the like) — make the ledger and the disk **drift** apart. The "Health Check" card at the top of the Resources tab lists the differences by group, each fixable in one click:
+
+| Group | Meaning |
+| --- | --- |
+| L1 missing link | The ledger says enabled, but the disk has neither link nor real directory |
+| L2 placeholder | The ledger says enabled, but the disk holds a real directory of the same name |
+| L3 extra link | The disk has a Tuvis link, but the ledger has no enablement record |
+| L4 foreign link | The disk link points at some other target (a user-made external link) |
+
+Items that can be repaired automatically get one-click handling; ones that cannot be handled safely (such as L4, or an L2 whose real directory content disagrees with the ledger) are honestly flagged as "needs manual handling" — your directories are never deleted silently. The **Settings → Tools & health** section holds a read-only summary and a "Run health check now" entry.
+
+> 💡 When a skill "suddenly stops working", run a health check before hunting anything else — most cases are drift caused by links being rebuilt or overwritten by hand.
+
+## Tool toggle management
+
+A dedicated settings section decides which tools Tuvis monitors and manages:
+
+- **Row-style toggle list**: icon + name + installed badge; changes are staged locally and batch-saved, with a confirmation dialog listing the restore/rollback items and an unsaved-changes leave guard;
+- **Unchecking = full restore**: symlinks become real files, MCP entries are removed from the tool's config, and unread cards are cleared; the SSOT repository and the DB assignments are kept, and re-checking rebuilds everything per the original assignments (partial failures auto-rollback — re-saving retries idempotently);
+- **Unchecked tools are fully hidden**: session scanning skips them, notifications are muted, resource/preset UIs hide them, and guarded commands return structured, localized errors.
 
 ## Program location (four CLIs)
 
@@ -65,30 +93,3 @@ Kimi Code supports redirecting its data root with the `KIMI_CODE_HOME` environme
 
 - On macOS, an app launched from the Dock / Spotlight does **not** inherit `export KIMI_CODE_HOME=...` written in shell config files (`.zshrc` and the like);
 - To make it take effect on the GUI side, run `launchctl setenv KIMI_CODE_HOME <path>` and restart Tuvis, or set the variable globally for your user.
-
-## Tool toggle management
-
-A dedicated settings section decides which tools Tuvis monitors and manages:
-
-- **Row-style toggle list**: icon + name + installed badge; changes are staged locally and batch-saved, with a confirmation dialog listing the restore/rollback items and an unsaved-changes leave guard;
-- **Unchecking = full restore**: symlinks become real files, MCP entries are removed from the tool's config, and unread cards are cleared; the SSOT repository and the DB assignments are kept, and re-checking rebuilds everything per the original assignments (partial failures auto-rollback — re-saving retries idempotently);
-- **Unchecked tools are fully hidden**: session scanning skips them, notifications are muted, resource/preset UIs hide them, and guarded commands return structured, localized errors.
-
-## Import from a manifest
-
-Resources can be imported in bulk through an extension manifest: after validation passes they all land in the SSOT repository, then get assigned to tools as needed.
-
-## Health check & drift handling
-
-Manual changes on disk — by you or by other tools (extra / missing links and the like) — make the ledger and the disk **drift** apart. The "Health Check" card at the top of the Resources tab lists the differences by group, each fixable in one click:
-
-| Group | Meaning |
-| --- | --- |
-| L1 missing link | The ledger says enabled, but the disk has neither link nor real directory |
-| L2 placeholder | The ledger says enabled, but the disk holds a real directory of the same name |
-| L3 extra link | The disk has a Tuvis link, but the ledger has no enablement record |
-| L4 foreign link | The disk link points at some other target (a user-made external link) |
-
-Items that can be repaired automatically get one-click handling; ones that cannot be handled safely (such as L4, or an L2 whose real directory content disagrees with the ledger) are honestly flagged as "needs manual handling" — your directories are never deleted silently. The **Settings → Tools & Health Check** section holds a read-only summary and a "Run health check now" entry.
-
-> 💡 When a skill "suddenly stops working", run a health check before hunting anything else — most cases are drift caused by links being rebuilt or overwritten by hand.

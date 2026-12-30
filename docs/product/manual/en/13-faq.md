@@ -1,4 +1,5 @@
 # FAQ
+<!-- synced-with: 80982ef982c21d25563314adf0ecdcf5665ecef3 -->
 
 One-sentence answers first; follow the links when you want depth. Groups match the manual's chapter order (product & general → session board → remote access → usage stats).
 
@@ -44,7 +45,7 @@ No app at all. Enable "Settings → Remote Access", open the `/m`-suffixed addre
 
 ### Why do some metrics show `—` on the usage board?
 
-Metrics whose data cannot be obtained show an empty state rather than 0: "user input (est.)" only exists for claude / codex / kimi; WorkBuddy has no turn concept; dsh's error count and longest single turn depend on raw session logs (retention varies with cleanup policy). Errors are also three per-layer columns plus a separate user-interrupt column — mutually exclusive, so they do not add up. Definitions in [Chapter 11](./11-usage.md).
+Metrics whose data cannot be obtained show an empty state rather than 0: the legacy “user input (est.)” figure only exists for Claude / Codex / Kimi (now retained in the ledger and raw Token CSV, not the dashboard); WorkBuddy has no turn concept; dsh's error count and longest single turn depend on raw session logs (retention varies with cleanup policy). Errors are also reported in three separate layers, with user interrupts in a separate column. Adding these counts is not meaningful. Definitions in [Chapter 11](./11-usage.md).
 
 ### Usage stats are off — why can I still export CSV?
 

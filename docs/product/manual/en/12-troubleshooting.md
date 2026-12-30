@@ -1,4 +1,5 @@
 # Troubleshooting
+<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->
 
 A quick "symptom → possible cause → fix" reference. Entries are grouped by feature area, matching the chapter order of this manual (board & sessions → notifications & health → remote access → installation & data) — find your section first, then act.
 
@@ -8,7 +9,7 @@ A quick "symptom → possible cause → fix" reference. Entries are grouped by f
 
 | Symptom                                                        | Possible cause                                                                              | Fix                                                                                                                           |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| A tool never shows any card on the board                       | The tool is unchecked, or no session of it is actually running                              | Confirm the tool is checked under "Settings → Tools & Health Check"; confirm a session is really open in that tool's terminal |
+| A tool never shows any card on the board                       | The tool is unchecked, or no session of it is actually running                              | Confirm the tool is checked under "Settings → Tools & health"; confirm a session is really open in that tool's terminal |
 | A card's status light is stuck and disagrees with the terminal | The Hook channel is not active, or the tool has no Hook support and state is only estimated | Complete the Hook trust and watch again; perception lag on no-Hook tools is normal; restart Tuvis and check once more         |
 
 ## Notifications & health
@@ -20,12 +21,14 @@ A quick "symptom → possible cause → fix" reference. Entries are grouped by f
 
 ### Signal Health (Hook trust-gate self-check)
 
-A settings section under the "Tools & Health Check" block to verify each tool's Hook channel is actually working:
+A settings section under the "Tools & health" block to verify each tool's Hook channel is actually working:
 
 - Every Hook-capable tool shows registration status, last event time, and pending prompts (data comes from the existing Hook event directory and session-scan snapshots, fetched on open/manual refresh — no background polling)
 - Criterion: registered + an active session exists for the tool + zero events within a 30-second window → shows "enter /hooks in the tool's terminal and trust the Tuvis entry (one-time)" with a one-click copy of the `/hooks` command
 - Unregistered tools get an honest reason (e.g. kimi on macOS shows "the Hook channel is not distributed on this platform; nothing to do") instead of a bare "unregistered"
 - codex has an extra trust gate: Tuvis being registered ≠ events firing — you must run `/hooks` inside the Codex TUI and trust it once (the trust hash lands in your user-level config). After registration Tuvis raises a **persistent in-app action card** instead of a one-shot desktop notification: raising the card ≠ dismissing it; only "Copy command" or "Don't remind me again" clears it, and the card carries the command text as a clipboard fallback
+
+> **Known limitation**: Signal Health uses a 30-second event window. An active session that produces no event for more than 30 seconds during a long operation can briefly show a false reminder. Check the actual state in the tool’s terminal before acting.
 
 ## Remote access
 
@@ -38,7 +41,7 @@ A settings section under the "Tools & Health Check" block to verify each tool's 
 | OpenCode on Windows reads but cannot send | The window does not match any registered operation admission: not a plain `opencode` launch, manual `--server`, a build other than v2.4.3, plugins not loaded, or that operation only holds isolated evidence | Confirm the window runs as a plain `opencode`, the desktop "OpenCode remote control" switch is ready, and program location resolves; `--server` forms are read-only by design; other operations open as the UI reports after on-device proof — do not keep pressing send |
 | "Program location" shows unresolved | The tool is not installed, lives in a non-standard directory, or the manually chosen path no longer works | Confirm the tool actually runs; if it is installed elsewhere, choose its absolute path (OpenCode rejects `.cmd` / `.bat`); clearing the manual choice returns to automatic detection — a broken manual path **never** falls back silently |
 | Usage trend does not change when switching view | In the "all" view stacked / separate fields are disabled and only one total line is drawn | Switch to model / tool / channel / project; both presentation modes become available there. The "all" view only reads the same per-bucket totals |
-| Own-domain connector started, but the domain is unavailable                   | No registered connection yet, or a missing/misconfigured published application route                                                                                                          | Confirm the real connection first; bind the hostname under Routes → Add route → Published application using the wizard’s current local service address, then verify the board response                                                  |
+| Own-domain connector started, but the domain is unavailable                   | No registered connection yet, or a missing/misconfigured published application route                                                                                                          | Check the Public Hostname (subdomain, domain and HTTP service, e.g. `HTTP://localhost:9420`). Use the setup guide: in Routes → Add route → Published application, enter the wizard’s current local service address, then return and verify a public board response                                                  |
 | Tailscale waits for public DNS                                                | Public records are not published yet or a negative cache has not expired                                                                                                                      | Keep it enabled and allow several minutes, potentially around ten. Read-only checks run every minute; avoid repeated reopening. Use overdue troubleshooting; only explicitly confirmed re-enable resets configuration                   |
 | A fixed address shows "not yet effective: address resolves but won't connect" | Transient jitter on the public path to Tailscale's overseas relays (two entries share a facility and often fail together); TUN / system-proxy accelerators on this machine can also interfere | Most recover within 1–2 minutes — Tuvis re-verifies every minute and the address returns on its own; turn off accelerator tools first and wait; only after 10+ minutes use "retry" in the wizard                                        |
 | A ZCode session is visible on the phone but cannot be sent to (reading works) | Unified ZCode control requires the official remote link and authorization; when unauthorized/unconnected, the composer explains the link-state reason in place                                | Keep using messages and files; under Settings → Remote Access → ③ Tool-specific configuration, save the official remote link, click "Authorize", then "Connect" — saved ≠ connected; trust the card state                               |

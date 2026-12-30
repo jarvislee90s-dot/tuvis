@@ -1,4 +1,5 @@
 # Session Dashboard
+<!-- synced-with: 0ba35ea99edd7c76ab6e205cb6767a6984b3a273 -->
 
 The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one board, traffic-light states telling you at a glance who is waiting for you.
 
@@ -7,12 +8,12 @@ The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one
 ## Board layout
 
 - **Top-bar status summary**: "N sessions" on the left is the total card count; when items need your attention, a red "N pending" counter appears on the right.
-- **Four top-level tabs**: Messages (this page) / Resources / Usage / Output Speed — switched within the same main window, and each page keeps its own state; session summaries, filter chips and clear-finished belong to the Messages page, while resource entries live in Resources.
-- **Right of the tab bar**: a "clear finished cards" button lights up when finished cards exist — one click sweeps all green cards away; next to it sits the notification bell (Chapter 6).
+- **Four top-level tabs**: Messages (this page) / Resources / Model Usage / Output Speed — switched within the same main window, and each page keeps its own state; session summaries, filter chips and clear-finished belong to the Messages page, while resource entries live in Resources.
+- **Right of the tab bar**: a "Clear finished cards" button lights up when finished cards exist — one click sweeps all green cards away; next to it sits the notification bell (Chapter 6).
 
 1. Open the main window — it lands on the Messages tab by default;
 2. Check the "pending" counter first; if it is not 0, handle the red cards first;
-3. Cards are read-and-cleared: hit "clear finished cards" to wipe the board.
+3. Cards are read-and-cleared: hit "Clear finished cards" to wipe the board.
 
 ## Session card: four things at a glance
 
@@ -41,18 +42,24 @@ A row of chips above the cards: "All" on the far left, then seven tools (Claude 
 2. When one project has multiple windows and several candidates match, a picker lets you choose the target;
 3. Forms that do not support jumping say so in place — Tuvis never fakes a successful jump.
 
-Terminal support:
+### Supported terminals
 
-| Terminal     | Support                            |
-| ------------ | ---------------------------------- |
-| iTerm2       | ✅ AppleScript                     |
-| Terminal.app | ✅ AppleScript                     |
-| tmux         | ✅ pane selection + terminal focus |
-| Wayland      | ❌ Graceful fallback message       |
+| Terminal | How focus works |
+| --- | --- |
+| iTerm2 | ✅ AppleScript |
+| Terminal.app | ✅ AppleScript |
+| tmux | ✅ Select the pane and focus the terminal |
+| Windows Terminal / conhost | ✅ Resolve the process tree and lock onto the window with a one-time title marker (Windows) |
+| Browser tab (dsh) | ✅ Focus or open the tab (macOS) |
+| Wayland | ❌ An explanation is shown when Tuvis cannot focus the window |
 
-Terminal tools (Claude Code / Codex CLI / OpenCode / Kimi Code) resolve through process-tree and window-content disambiguation; **same-project dual-open jumps land directly**: for Kimi / OpenCode, the window title is matched against the session title (kimi `state.json` title / OpenCode DB title) after normalization — a unique hit locks onto the window, so dual terminals no longer raise a picker. On Windows, resolution also stamps a one-shot identity marker onto the target terminal title (` — Tuvis:xxxxxxxxxxxx`, cleared automatically after focus) for positive locking; markers never stack, and when the card↔terminal pairing is uncertain (same-project multi-open) the app **raises a picker rather than risking the wrong window**, and focus refusals surface an explicit error instead of failing silently.
+### How Tuvis distinguishes terminal windows
 
-Desktop APP tools (Codex APP, WorkBuddy) support deep-link jumps: `codex://threads/<id>`, `workbuddy://chat/<id>` (session-level). The handler is verified before dispatch and foregrounding is verified after; on failure it falls back to APP-level focus (macOS AppleScript / Windows nearest-ancestor) without marking the session read. ZCode is a single-window multi-tab app — its jump simply focuses the unique window (cards carry the host pid, zero ambiguity). dsh's jump focuses (or opens) the dsh web tab in your browser.
+Terminal tools (Claude Code / Codex CLI / OpenCode / Kimi Code) resolve through process-tree and window-content disambiguation; **same-project dual-open jumps land directly**: for Kimi / OpenCode, the window title is matched against the session title (kimi `state.json` title / OpenCode DB title) after normalization — a unique hit locks onto the window, so dual terminals no longer raise a picker. On Windows, resolution also stamps a one-shot identity marker onto the target terminal title (` — TUVIS:xxxxxxxxxxxx`, cleared automatically after focus) for positive locking; markers never stack, and when the card↔terminal pairing is uncertain (same-project multi-open) the app **raises a picker rather than risking the wrong window**, and focus refusals surface an explicit error instead of failing silently.
+
+### Desktop apps: open the session via a deep link
+
+Desktop APP tools (Codex APP, WorkBuddy) support deep-link jumps: `codex://threads/<id>`, `workbuddy://chat/<id>` (session-level). The handler is verified before dispatch and foregrounding is verified after; on failure it falls back to APP-level focus (macOS AppleScript / Windows nearest-ancestor) without marking the session read. ZCode is a single-window multi-tab app — its jump simply focuses the unique window (cards carry the host pid, zero ambiguity).
 
 ## Adaptive refresh
 
