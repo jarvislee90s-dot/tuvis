@@ -2340,6 +2340,195 @@ async fn send_info_with_no_project_does_not_offer_attachment_staging() {
     assert!(v.get("attachmentUploadOnly").is_none(), "{v}");
 }
 
+// 与手机的二进制上传共用一类身份字段，保留裸请求用于缺身份反例。
+fn staging_request(
+    sid: &str,
+    name: &str,
+    cookie: Option<&str>,
+    body: axum::body::Body,
+) -> axum::http::Request<axum::body::Body> {
+    binary_upload(sid, name, cookie, body, "codex_desktop_staging")
+}
+
+fn binary_upload(
+    sid: &str,
+    name: &str,
+    cookie: Option<&str>,
+    body: axum::body::Body,
+    route: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let mut url = reqwest::Url::parse("http://localhost/m/api/v1/session-attachment").unwrap();
+    url.query_pairs_mut()
+        .append_pair("session_id", sid)
+        .append_pair("name", name)
+        .append_pair("interaction_route", route)
+        .append_pair("expected_host_id", TEST_HOST_ID)
+        .append_pair("agent_type", "codex");
+    let uri = format!("{}?{}", url.path(), url.query().unwrap());
+    let mut request =
+        axum::http::Request::post(uri).header("content-type", "application/octet-stream");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    request.body(body).unwrap()
+}
+
+// 每个暂存用例拥有自己的 home，绝对数不会被其它并行测试写入；不接真 Desktop 或真实键盘。
+struct StagingProbe {
+    home: tempfile::TempDir,
+    injections: Arc<AtomicUsize>,
+}
+
+struct StagingInjector(Arc<AtomicUsize>);
+
+impl multi_agents_manager_lib::inject::engine::Injector for StagingInjector {
+    fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("暂存不应发送".into())
+    }
+    fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("暂存不应发键".into())
+    }
+}
+
+fn staging_fixture(sessions: Vec<Session>) -> (Fixture, StagingProbe) {
+    support::setup();
+    let home = tempfile::tempdir().unwrap();
+    let private_home = home.path().to_string_lossy().into_owned();
+    let injections = Arc::new(AtomicUsize::new(0));
+    let conn = shared_conn();
+    seed_device(&conn, "dev-1", "SyntheticPhone");
+    let mut state = fixture_state(conn.clone(), sessions, |store| {
+        Arc::new(CodexControlHub::disabled_with_store(store))
+    });
+    let st = Arc::get_mut(&mut state).unwrap();
+    st.home_source = Box::new(move || Some(private_home.clone()));
+    st.injector = Arc::new(StagingInjector(injections.clone()));
+    let app = router(state.clone());
+    (
+        Fixture {
+            app,
+            state,
+            conn,
+            peer: None,
+        },
+        StagingProbe { home, injections },
+    )
+}
+
+impl StagingProbe {
+    fn assert_no_send(&self, conn: &SharedConn) {
+        assert_eq!(self.injections.load(Ordering::SeqCst), 0, "零注入");
+        let actions: i64 = conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM codex_actions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actions, 0, "零 Codex 派发记录");
+    }
+    fn assert_unwritten(&self, conn: &SharedConn) {
+        assert!(
+            !self.home.path().join(".tuvis/codex-staging").exists(),
+            "不得创建暂存数据或元数据"
+        );
+        self.assert_no_send(conn);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn staging_file_uri(path: &std::path::Path) -> String {
+    let mut url = reqwest::Url::parse("http://localhost/m/api/v1/file").unwrap();
+    url.query_pairs_mut()
+        .append_pair("session_id", THREAD)
+        .append_pair("agent_type", "codex")
+        .append_pair("expected_host_id", TEST_HOST_ID)
+        .append_pair("path", &path.to_string_lossy());
+    format!("{}?{}", url.path(), url.query().unwrap())
+}
+
+/// 裸请求有意不经过正向夹具：设备、主机和工具字段错/缺必须是各自的明确原因。
+#[tokio::test]
+async fn codex_staging_invalid_request_identity_stops_before_any_write() {
+    let project = tempfile::tempdir().unwrap();
+    let mut target = codex_app_session(THREAD);
+    target.project_path = project.path().to_string_lossy().into_owned();
+    let (f, probe) = staging_fixture(vec![target]);
+    for (identity, expected_status, expected_error) in [
+        ("agent_type=codex".to_owned(), 409, "host_changed"),
+        (
+            "expected_host_id=old-host&agent_type=codex".to_owned(),
+            409,
+            "host_changed",
+        ),
+        (
+            format!("expected_host_id={TEST_HOST_ID}"),
+            400,
+            "tool_required",
+        ),
+    ] {
+        let uri = format!("/m/api/v1/session-attachment?session_id={THREAD}&name=x.png&interaction_route=codex_desktop_staging&{identity}");
+        let response = f
+            .app
+            .clone()
+            .oneshot(req_raw("POST", &uri, Some(COOKIE), None))
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            (status, json["error"].as_str()),
+            (expected_status, Some(expected_error))
+        );
+        probe.assert_unwritten(&f.conn);
+    }
+    for cookie in [None, Some(COOKIE)] {
+        if cookie.is_some() {
+            DeviceStore::Owned(f.conn.clone()).with(|conn| revoke_device(conn, "dev-1").unwrap());
+        }
+        let response = f
+            .app
+            .clone()
+            .oneshot(staging_request(
+                THREAD,
+                "x.png",
+                cookie,
+                axum::body::Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        probe.assert_unwritten(&f.conn);
+    }
+    assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+/// 非 Mac 的有效身份必须真正到达平台门；不能因为丢失身份而在更前面误报通过。
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn codex_staging_valid_identity_reaches_unsupported_platform_gate_without_reading() {
+    let (f, probe) = staging_fixture(vec![codex_app_session(THREAD)]);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    let body = axum::body::Body::from_stream(futures::stream::once(async move {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"fixture only"))
+    }));
+    let response = f
+        .app
+        .oneshot(staging_request(THREAD, "x.png", Some(COOKIE), body))
+        .await
+        .unwrap();
+    let status = response.status();
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(
+        (status.as_u16(), &json["error"]),
+        (400, &serde_json::json!("bad_request"))
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    probe.assert_unwritten(&f.conn);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn codex_staging_never_recreates_a_removed_project() {
@@ -2347,17 +2536,17 @@ async fn codex_staging_never_recreates_a_removed_project() {
     let removed = root.path().join("removed project ");
     let mut session = codex_app_session(THREAD);
     session.project_path = removed.to_string_lossy().into_owned();
-    let fixture = fixture_disabled(vec![session]);
-    let request = axum::http::Request::post(format!(
-        "/m/api/v1/session-attachment?session_id={THREAD}&name=sample.txt&interaction_route=codex_desktop_staging"
-    ))
-    .header("cookie", COOKIE)
-    .header("content-type", "application/octet-stream")
-    .body(axum::body::Body::from("p1-sample"))
-    .unwrap();
+    let (fixture, probe) = staging_fixture(vec![session]);
+    let request = staging_request(
+        THREAD,
+        "sample.txt",
+        Some(COOKIE),
+        axum::body::Body::from("p1-sample"),
+    );
     let response = fixture.app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), 404);
     assert!(body_string(response).await.contains("no_cwd"));
+    probe.assert_unwritten(&fixture.conn);
     assert!(!removed.exists());
     assert!(!root.path().join("removed project").exists());
 }
@@ -2390,19 +2579,19 @@ async fn codex_staging_png_roundtrips_and_rejects_ambiguous_or_wrong_session() {
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM////ZwAAHu8E/KPItPcAAAAASUVORK5CYII="
     ).unwrap();
     let post = |session_id: &str, cookie: Option<&str>| {
-        let mut request = axum::http::Request::post(format!(
-            "/m/api/v1/session-attachment?session_id={session_id}&name=sample.png&interaction_route=codex_desktop_staging"
-        )).header("content-type", "application/octet-stream");
-        if let Some(cookie) = cookie {
-            request = request.header("cookie", cookie);
-        }
-        request.body(axum::body::Body::from(png.clone())).unwrap()
+        staging_request(
+            session_id,
+            "sample.png",
+            cookie,
+            axum::body::Body::from(png.clone()),
+        )
     };
-    let multi = fixture_disabled(vec![a.clone(), other.clone()]);
+    let (multi, ambiguous_probe) = staging_fixture(vec![a.clone(), other.clone()]);
     let refusal = multi.app.oneshot(post(THREAD, Some(COOKIE))).await.unwrap();
     assert_eq!(refusal.status(), 403);
     assert!(body_string(refusal).await.contains("ambiguous_session"));
-    let f = fixture_disabled(vec![a.clone(), b.clone()]);
+    ambiguous_probe.assert_unwritten(&multi.conn);
+    let (f, probe) = staging_fixture(vec![a.clone(), b.clone()]);
     seed_device(&f.conn, "dev-2", "OtherPhone");
     assert_eq!(
         f.app
@@ -2436,6 +2625,7 @@ async fn codex_staging_png_roundtrips_and_rejects_ambiguous_or_wrong_session() {
     assert!(!std::path::Path::new(&a.project_path)
         .join(".tuvis-attachments")
         .exists());
+    probe.assert_unwritten(&f.conn);
     let uploaded = f
         .app
         .clone()
@@ -2500,22 +2690,19 @@ async fn codex_staging_png_roundtrips_and_rejects_ambiguous_or_wrong_session() {
         .unwrap();
     assert_eq!(invalid_id.status(), 400);
     // 通用 /file 端点不得绕过受控预览直接读 Tuvis 暂存区明文
-    let staged_abs = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+    let staged_abs = probe
+        .home
+        .path()
         .join(".tuvis")
         .join("codex-staging")
         .join("files")
         .join(attachment_id);
-    let mut bypass_url = reqwest::Url::parse("http://localhost/m/api/v1/file").unwrap();
-    bypass_url
-        .query_pairs_mut()
-        .append_pair("session_id", THREAD)
-        .append_pair("path", &staged_abs.to_string_lossy());
     let generic_bypass = f
         .app
         .clone()
         .oneshot(req(
             "GET",
-            &format!("/m/api/v1/file?{}", bypass_url.query().unwrap()),
+            &staging_file_uri(&staged_abs),
             Some("mam_device=dev-2"),
             None,
         ))
@@ -2547,43 +2734,98 @@ async fn codex_staging_png_roundtrips_and_rejects_ambiguous_or_wrong_session() {
             .as_ref(),
         png
     );
-    for conn in [f.conn, multi.conn] {
-        let actions: i64 = conn
-            .lock()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM codex_actions", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(actions, 0);
-    }
+    probe.assert_no_send(&f.conn);
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn codex_staging_aborted_body_does_not_write_or_dispatch() {
+    assert_aborted_upload("codex_desktop_staging").await;
+}
+
+// 非 Mac 不能穿透平台门。仅用合法 legacy 路由实跑两个分支共用的有界读取，不冒充原生暂存。
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn codex_staging_shared_body_reader_really_observes_abort_on_legacy_route() {
+    assert_aborted_upload("legacy").await;
+}
+
+async fn assert_aborted_upload(route: &str) {
     let root = tempfile::tempdir().unwrap();
     let mut a = codex_app_session(THREAD);
     a.project_path = root.path().to_string_lossy().into_owned();
-    let f = fixture_disabled(vec![a]);
+    let (f, probe) = staging_fixture(vec![a]);
+    let frames = Arc::new(AtomicUsize::new(0));
+    let reads = frames.clone();
+    use futures::StreamExt as _;
     let stream = futures::stream::iter([
         Ok(axum::body::Bytes::from_static(b"partial")),
         Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
             "fixture abort",
         )),
-    ]);
-    let request = axum::http::Request::post(format!(
-        "/m/api/v1/session-attachment?session_id={THREAD}&name=partial.png&interaction_route=codex_desktop_staging"
-    )).header("cookie", COOKIE).header("content-type", "application/octet-stream")
-        .body(axum::body::Body::from_stream(stream)).unwrap();
-    assert!(!f.app.oneshot(request).await.unwrap().status().is_success());
-    assert!(!root.path().join(".tuvis-attachments").exists());
-    let actions: i64 = f
-        .conn
-        .lock()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM codex_actions", [], |row| row.get(0))
+    ])
+    .inspect(move |_| {
+        reads.fetch_add(1, Ordering::SeqCst);
+    });
+    let request = binary_upload(
+        THREAD,
+        "partial.png",
+        Some(COOKIE),
+        axum::body::Body::from_stream(stream),
+        route,
+    );
+    let response = f.app.oneshot(request).await.unwrap();
+    assert_eq!(
+        frames.load(Ordering::SeqCst),
+        2,
+        "须实际读到部分数据和断流错误"
+    );
+    assert_eq!(response.status(), 413);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["error"], "too_large", "现行有界读取的统一回执");
+    probe.assert_unwritten(&f.conn);
+    assert_eq!(
+        std::fs::read_dir(root.path()).unwrap().count(),
+        0,
+        "项目树保持空目录"
+    );
+}
+
+// 撤权发生在入口对设备核验之后、读取请求体时；必须由写前设备复核拒绝。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn codex_staging_revocation_while_reading_a_valid_upload_leaves_no_object() {
+    use base64::Engine as _;
+    let project = tempfile::tempdir().unwrap();
+    let mut target = codex_app_session(THREAD);
+    target.project_path = project.path().to_string_lossy().into_owned();
+    let (f, probe) = staging_fixture(vec![target]);
+    let conn = f.conn.clone();
+    let polled = Arc::new(AtomicBool::new(false));
+    let read = polled.clone();
+    let stream = futures::stream::once(async move {
+        DeviceStore::Owned(conn).with(|db| revoke_device(db, "dev-1").unwrap());
+        read.store(true, Ordering::SeqCst);
+        let png = base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM////ZwAAHu8E/KPItPcAAAAASUVORK5CYII="
+        ).unwrap();
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(png))
+    });
+    let response = f
+        .app
+        .oneshot(staging_request(
+            THREAD,
+            "sample.png",
+            Some(COOKIE),
+            axum::body::Body::from_stream(stream),
+        ))
+        .await
         .unwrap();
-    assert_eq!(actions, 0);
+    assert!(polled.load(Ordering::SeqCst));
+    assert_eq!(response.status(), 403);
+    probe.assert_unwritten(&f.conn);
+    assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
 }
 
 #[cfg(target_os = "macos")]
@@ -2593,42 +2835,44 @@ async fn codex_staging_rejects_non_png_oversize_truncated_sidecar_mismatch_and_r
     let root = tempfile::tempdir().unwrap();
     let mut a = codex_app_session(THREAD);
     a.project_path = root.path().to_string_lossy().into_owned();
-    let f = fixture_disabled(vec![a]);
-    let home = std::path::PathBuf::from((f.state.home_source)().unwrap());
+    let (f, probe) = staging_fixture(vec![a]);
+    let home = probe.home.path();
 
     // 1. 非 PNG（即使后缀不是 .png）必须拒绝（422 invalid_png）
-    let req_txt = axum::http::Request::post(format!(
-        "/m/api/v1/session-attachment?session_id={THREAD}&name=notes.txt&interaction_route=codex_desktop_staging"
-    ))
-    .header("cookie", COOKIE)
-    .header("content-type", "application/octet-stream")
-    .body(axum::body::Body::from(b"plain text".to_vec()))
-    .unwrap();
-    assert_eq!(f.app.clone().oneshot(req_txt).await.unwrap().status(), 422);
+    let req_txt = staging_request(
+        THREAD,
+        "notes.txt",
+        Some(COOKIE),
+        axum::body::Body::from(b"plain text".to_vec()),
+    );
+    let rejected = f.app.clone().oneshot(req_txt).await.unwrap();
+    assert_eq!(rejected.status(), 422);
+    assert!(body_string(rejected).await.contains("invalid_png"));
 
     // 2. 超出统一 PNG 上限（> 5MB）必须拒绝（413）
     let oversize = vec![0u8; (5 * 1024 * 1024) + 1];
-    let req_big = axum::http::Request::post(format!(
-        "/m/api/v1/session-attachment?session_id={THREAD}&name=big.png&interaction_route=codex_desktop_staging"
-    ))
-    .header("cookie", COOKIE)
-    .header("content-type", "application/octet-stream")
-    .body(axum::body::Body::from(oversize))
-    .unwrap();
-    assert_eq!(f.app.clone().oneshot(req_big).await.unwrap().status(), 413);
+    let req_big = staging_request(
+        THREAD,
+        "big.png",
+        Some(COOKIE),
+        axum::body::Body::from(oversize),
+    );
+    let rejected = f.app.clone().oneshot(req_big).await.unwrap();
+    assert_eq!(rejected.status(), 413);
+    assert!(body_string(rejected).await.contains("too_large"));
+    probe.assert_unwritten(&f.conn);
 
     // 3. 长文件名导致截断丢后缀时，合法 PNG 仍按格式事实成功上传并预览为 image/png
     let long_name = format!("{}_final_image.png", "a".repeat(220));
     let png = base64::engine::general_purpose::STANDARD
         .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM////ZwAAHu8E/KPItPcAAAAASUVORK5CYII=")
         .unwrap();
-    let req_long = axum::http::Request::post(format!(
-        "/m/api/v1/session-attachment?session_id={THREAD}&name={long_name}&interaction_route=codex_desktop_staging"
-    ))
-    .header("cookie", COOKIE)
-    .header("content-type", "application/octet-stream")
-    .body(axum::body::Body::from(png.clone()))
-    .unwrap();
+    let req_long = staging_request(
+        THREAD,
+        &long_name,
+        Some(COOKIE),
+        axum::body::Body::from(png.clone()),
+    );
     let up_res = f.app.clone().oneshot(req_long).await.unwrap();
     assert_eq!(up_res.status(), 200);
     let up_json: serde_json::Value = serde_json::from_str(&body_string(up_res).await).unwrap();
@@ -2737,19 +2981,12 @@ async fn codex_staging_rejects_non_png_oversize_truncated_sidecar_mismatch_and_r
 
     // 5d. 暂存对象的硬链接别名：通用 /file 按 inode 拒绝（不只按路径文本）
     let alias = root.path().join("alias.png");
-    if std::fs::hard_link(&data_path, &alias).is_ok() {
+    {
+        std::fs::hard_link(&data_path, &alias).expect("同一临时卷的文件身份断言不可跳过");
         let alias_res = f
             .app
             .clone()
-            .oneshot(req(
-                "GET",
-                &format!(
-                    "/m/api/v1/file?session_id={THREAD}&path={}",
-                    alias.to_string_lossy()
-                ),
-                Some(COOKIE),
-                None,
-            ))
+            .oneshot(req("GET", &staging_file_uri(&alias), Some(COOKIE), None))
             .await
             .unwrap();
         assert_eq!(
@@ -2773,6 +3010,7 @@ async fn codex_staging_rejects_non_png_oversize_truncated_sidecar_mismatch_and_r
         .await
         .unwrap();
     assert_eq!(revoked_res.status(), 403);
+    probe.assert_no_send(&f.conn);
     assert!(!root.path().join(".tuvis-attachments").exists());
 }
 
