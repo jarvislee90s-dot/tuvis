@@ -37,6 +37,17 @@ fn is_terminal_multiplexer(parent_name: &str) -> bool {
     matches!(parent_name.to_lowercase().as_str(), "tmux" | "screen")
 }
 
+/// macOS 上终端宿主（包括 IDE 的独立 shell）可能直接归 launchd 管理。
+/// 只对被旧父链规则挡住的 OpenCode 候选尝试精确复核，不向其它工具扩权。
+#[cfg(target_os = "macos")]
+fn opencode_has_live_terminal(pid: u32) -> bool {
+    use crate::services::opencode_native::platform_target::{
+        process_creation, terminal_presence, TerminalPresence,
+    };
+    process_creation(pid)
+        .is_some_and(|creation| terminal_presence(pid, creation) == TerminalPresence::Live)
+}
+
 /// 归一化候选字符串：统一为 / 分隔、转小写，取 basename，去 Windows .exe 扩展名
 /// （先小写再 strip，保证 "CLAUDE.EXE" 这类大写扩展名也能剥掉）
 fn normalized_base(candidate: &str) -> String {
@@ -160,8 +171,15 @@ fn find_processes_by_names(
 
         // 跳过孤儿进程（仅 CLI 形态检查 — APP 形态由 launchd / 系统启动是正常的）
         if matches!(form, ProcessForm::Cli) && is_orphaned_process(system, process) {
-            warn!("Skipping orphaned CLI: pid={}, cwd={:?}", pid.as_u32(), cwd);
-            continue;
+            #[cfg(target_os = "macos")]
+            let verified =
+                process_names == ["opencode"] && opencode_has_live_terminal(pid.as_u32());
+            #[cfg(not(target_os = "macos"))]
+            let verified = false;
+            if !verified {
+                warn!("Skipping orphaned CLI: pid={}, cwd={:?}", pid.as_u32(), cwd);
+                continue;
+            }
         }
 
         debug!(

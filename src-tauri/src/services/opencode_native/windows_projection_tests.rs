@@ -45,6 +45,8 @@ fn source(runtime: RuntimeKey, port: u16) -> Arc<Source> {
         descriptor,
         client,
         capabilities: BTreeMap::new(),
+        forms_readable: false,
+        permissions_readable: false,
         contract_attachments: false,
         contract_steer: false,
         contract_sha256: String::new(),
@@ -94,6 +96,8 @@ fn registered_source(port: u16, password: &str, version: &str) -> Arc<Source> {
         descriptor,
         client,
         capabilities: evaluate_contract(&openapi),
+        forms_readable: op_contract.forms_readable,
+        permissions_readable: op_contract.permissions_readable,
         contract_attachments: op_contract.attachments,
         contract_steer: op_contract.steer,
         contract_sha256: crate::services::opencode_native::client::contract_sha256(&openapi),
@@ -175,11 +179,16 @@ fn snapshot(
     };
     let binding_token = hub.inner.binding_token(&target);
     Snapshot {
+        native_busy: None,
+        native_idle: None,
+        native_agent: None,
         source_client: Arc::clone(&source.client),
         #[cfg(windows)]
         native_title: None,
         #[cfg(windows)]
         native_updated_at_ms: None,
+        #[cfg(windows)]
+        summary_state: crate::adapter::opencode::OpenCodeSummaryState::Text,
         message_ids: BTreeMap::new(),
         tool_call_ids: BTreeMap::new(),
         question_answers: BTreeMap::new(),

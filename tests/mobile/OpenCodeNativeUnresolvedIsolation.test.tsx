@@ -19,7 +19,7 @@ let sendKey: string;
 const response = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 let posts: Record<string, unknown>[];
 let releases: Array<(value: Response) => void>;
-let actionMode: "unknown" | "pending";
+let actionMode: "unknown" | "pending" | "confirmed";
 let pendingItems: unknown[];
 let outboxItems: unknown[];
 let verifies: string[];
@@ -33,6 +33,8 @@ function installServer(runtimeState: "ready" | "running" = "ready") {
       if (url.endsWith("/opencode/actions") && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posts.push(body);
+        if (actionMode === "confirmed")
+          return response({ actionId: body.actionId, state: "confirmed" });
         if (actionMode === "pending")
           return new Promise<Response>((resolve) => releases.push(resolve));
         return response({ actionId: body.actionId, state: "unconfirmed" });
@@ -80,8 +82,17 @@ function installServer(runtimeState: "ready" | "running" = "ready") {
       if (url.includes("/opencode/outbox"))
         return response({ sessionId: session, revision: 0, paused: false, items: outboxItems });
       if (url.includes("/opencode/actions/")) {
+        if (url.endsWith("/abandon-unconfirmed"))
+          return response({
+            actionId: url.split("/").at(-2),
+            state: "unconfirmed",
+            reasonCode: "user_abandoned",
+          });
         if (url.endsWith("/verify")) verifies.push(url);
-        return response({ actionId: "unresolved", state: "unconfirmed" });
+        return response({
+          actionId: url.split("/").at(url.endsWith("/verify") ? -2 : -1),
+          state: "unconfirmed",
+        });
       }
       throw new Error(`Unexpected request: ${url}`);
     })
@@ -230,6 +241,68 @@ describe("同页未决动作隔离", () => {
     });
     expect(posts).toHaveLength(1);
   });
+
+  it.each([false, true])(
+    "r3_operation_evidence 答题未知后核对不重发，放弃解锁，刷新=%s",
+    async (reload) => {
+      pendingItems = [
+        {
+          kind: "form",
+          id: "form-ui",
+          title: "表单",
+          context_token: "ctx",
+          state: "unknown",
+          fields: [
+            {
+              key: "q0",
+              title: "选择",
+              required: true,
+              kind: { kind: "text", custom: false, options: [{ value: "yes", label: "同意" }] },
+            },
+          ],
+        },
+      ];
+      installServer();
+      const first = render(<OpenCodeNativePanel sessionId={session} />);
+      fireEvent.click((await screen.findAllByTestId("opencode-q-option"))[0]);
+      fireEvent.click(screen.getByTestId("opencode-q-submit"));
+      expect(await screen.findByTestId("opencode-q-receipt")).toHaveAttribute(
+        "data-kind",
+        "unknown"
+      );
+      if (reload) {
+        first.unmount();
+        resetActionAnchorMemoryForTests();
+        render(<OpenCodeNativePanel sessionId={session} />);
+      }
+      const row = await screen.findByTestId("native-action-anchor");
+      fireEvent.click(within(row).getByTestId("native-action-verify"));
+      await waitFor(() => expect(verifies).toHaveLength(1));
+      expect(posts).toHaveLength(1);
+      fireEvent.click(
+        await screen.findByTestId(
+          reload ? "native-action-dismiss-all" : "native-action-verify-dismiss"
+        )
+      );
+      expect(screen.queryByTestId("native-action-verify-note")).toBeNull();
+      expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+      expect(screen.getByTestId("native-action-unknown-disposition")).toBeVisible();
+      expect(posts).toHaveLength(1);
+      fireEvent.click(within(row).getByTestId("native-action-abandon"));
+      await waitFor(() => expect(screen.queryByTestId("native-action-anchor")).toBeNull());
+      if (reload) fireEvent.click((await screen.findAllByTestId("opencode-q-option"))[0]);
+      const button = await screen.findByTestId("opencode-q-submit");
+      expect(button).toBeEnabled();
+      actionMode = "confirmed";
+      fireEvent.click(button);
+      expect(await screen.findByTestId("opencode-q-receipt")).toHaveAttribute(
+        "data-kind",
+        "confirmed"
+      );
+      expect(posts).toHaveLength(2);
+      expect(posts[0].actionId).not.toEqual(posts[1].actionId);
+    }
+  );
 
   it("超过 20 个未决锚后最早动作仍禁止重发", () => {
     for (let i = 0; i < 21; i++) {

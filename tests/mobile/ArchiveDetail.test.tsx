@@ -78,6 +78,8 @@ function installFetch(routes: Record<string, unknown>) {
 describe("ArchiveDetail：归档详情与恢复", () => {
   beforeEach(() => installFetch({}));
   afterEach(() => {
+    sessionStorage.clear();
+    localStorage.clear();
     vi.unstubAllGlobals();
     cleanup();
   });
@@ -146,7 +148,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   // ==== F4 项 4A：pending 待确认态（回执=真实窗口观察，不冒充成功）====
 
-  it("同一会话已有其他恢复时，明确拒绝的请求号不得用于后续核对", async () => {
+  it("409 不证明未发，后续只核对原请求号", async () => {
     const submitted: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -171,13 +173,12 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     await waitFor(() => expect(screen.getByTestId("session-open")).not.toBeDisabled());
     expect(submitted).toHaveLength(1);
     fireEvent.click(screen.getByTestId("session-open"));
-    await waitFor(() =>
-      expect(screen.getByTestId("resume-status")).toHaveTextContent("主机正在打开")
-    );
-    expect(new Set(submitted).size).toBe(2);
-    expect(
-      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/session-open/status"))
-    ).toBe(false);
+    await waitFor(() => expect(screen.getByTestId("session-open")).not.toBeDisabled());
+    expect(submitted).toHaveLength(1);
+    const read = vi
+      .mocked(fetch)
+      .mock.calls.find(([url]) => String(url).includes("/session-open/status"));
+    expect(String(read?.[0])).toContain("restoreAttemptId=" + submitted[0]);
   });
 
   it("OpenCode 旧通道已起窗且无尝试号时留在历史区，不轮询 Windows 状态", async () => {
@@ -332,14 +333,20 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   it("pending 态下放弃入口 → POST 携 abandon:true → abandoned 回执解除 pending", async () => {
     const calls: Array<Record<string, unknown>> = [];
+    let release!: () => void;
+    const firstResponse = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes("/session-open/status")) return Response.json({ status: "pending" });
         if (url.includes("/session-open")) {
+          expect(init?.method).toBe("POST");
           const body = JSON.parse((init?.body as string) ?? "{}");
           calls.push(body);
+          if (calls.length === 1) await firstResponse;
           // 第一次请求 → pending；带 abandon 的请求 → abandoned
           return new Response(
             JSON.stringify(
@@ -367,13 +374,43 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     );
     fireEvent.click(screen.getByTestId("session-open"));
     await screen.findByTestId("session-open-pending-hint");
-    // 放弃入口在 pending 态在场
-    fireEvent.click(screen.getByTestId("session-abandon"));
+    // 在途时已有本端锚和提示，尚未收到旧协议 pending，不能提前放弃。
+    const target = { sessionId: card.sessionId, agentType: "opencode", expectedHostId: HOST_ID };
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ ...target, abandon: false });
+    const key = Object.keys(sessionStorage).find((name) =>
+      name.startsWith("tuvis.archive.restore:")
+    );
+    expect(key).toBeDefined();
+    expect(JSON.parse(sessionStorage.getItem(key!)!)).toMatchObject({
+      attempt: calls[0].restoreAttemptId,
+      legacy: false,
+    });
+    expect(screen.getByTestId("session-open")).toBeDisabled();
+    expect(screen.queryByTestId("session-abandon")).toBeNull();
+
+    await act(async () => release());
+    const abandon = await screen.findByTestId("session-abandon");
+    expect(abandon).toBeEnabled();
+    expect(JSON.parse(sessionStorage.getItem(key!)!)).toMatchObject({
+      attempt: calls[0].restoreAttemptId,
+      legacy: true,
+    });
+    expect(calls).toHaveLength(1);
+    fireEvent.click(abandon);
     // pending 解除：按钮回到「在桌面端打开」，提示行消失
     await waitFor(() =>
       expect(screen.getByTestId("session-open").textContent).toBe("在主机恢复原会话")
     );
     expect(screen.queryByTestId("session-open-pending-hint")).toBeNull();
+    expect(screen.getByTestId("session-open")).toBeEnabled();
+    expect(sessionStorage.getItem(key!)).toBeNull();
+    expect(localStorage.getItem(key!)).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(
+      vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/session-open"))
+    ).toHaveLength(2);
+    expect(calls[1]).toMatchObject(target);
     expect(calls[1]?.abandon).toBe(true);
     expect(calls[1]).not.toHaveProperty("restoreAttemptId");
   });

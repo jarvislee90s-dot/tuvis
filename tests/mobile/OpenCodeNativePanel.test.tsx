@@ -1,3 +1,6 @@
+import { flushSync } from "react-dom";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
+import { listen } from "@tauri-apps/api/event";
 import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 // 任务 9 红测：OpenCode 原生交互区（原生路由的发送 / 上传门 / 内容冻结 / 未知只核对 /
 // 原生 inbox 的 queue-steer 区分与撤回回读 / 草稿存活 / SSE 断线只刷新不提交）。
@@ -14,8 +17,11 @@ import useOpenCodeNative from "@/mobile/useOpenCodeNative";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
-import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
-import OpenCodeNativeQueue from "@/mobile/OpenCodeNativeQueue";
+import OpenCodeNativePanel, {
+  OpenCodeWindowDetachedContext,
+  resetSendAnchorMemoryForTests,
+} from "@/mobile/OpenCodeNativePanel";
+import OpenCodeNativeQueue, { resetQueueControlMemoryForTests } from "@/mobile/OpenCodeNativeQueue";
 import SessionDetail from "@/mobile/SessionDetail";
 import type {
   ActionView,
@@ -268,6 +274,7 @@ interface Routes {
   /** POST /opencode/actions 网络层异常 */
   actionReject?: boolean;
   /** POST /opencode/actions/{id}/verify 回执 */
+  abandonResponse?: () => Response | Promise<Response>;
   verify?: ActionView | (() => ActionView);
   outbox?: OutboxSnapshot;
   verifyStatus?: number;
@@ -290,7 +297,7 @@ interface Routes {
   verifyHang?: boolean;
   /** 附件上传挂起不响应（上传中禁发） */
   attachHang?: boolean;
-  attach?: { path: string; size: number };
+  attach?: { path: string; size: number; objectId?: string };
   /** 上传回非 2xx（500 用例：正文里带一段绝不该上屏的后端原文） */
   attachStatus?: number;
   attachBody?: string;
@@ -354,6 +361,7 @@ function json(body: unknown, status = 200) {
 }
 
 beforeEach(() => {
+  resetSendAnchorMemoryForTests();
   rememberConfirmedHostId("fixture-host");
   routes = {};
   actionBodies = [];
@@ -467,8 +475,16 @@ function installFetch() {
       return json(
         typeof routes.verify === "function"
           ? routes.verify()
-          : (routes.verify ?? { actionId: "act_unknown", state: "confirmed" })
+          : (routes.verify ?? { actionId: url.split("/").at(-2), state: "confirmed" })
       );
+    }
+    if (url.includes("/opencode/actions/") && url.endsWith("/abandon-unconfirmed")) {
+      if (routes.abandonResponse) return routes.abandonResponse();
+      return json({
+        actionId: url.split("/").at(-2),
+        state: "unconfirmed",
+        reasonCode: "user_abandoned",
+      });
     }
     if (url.includes("/opencode/actions/") && url.endsWith("/confirm-unknown")) {
       confirmUnknownCalls += 1;
@@ -507,9 +523,12 @@ function installFetch() {
         return json({ error: "OC_ACTION_NOT_FOUND" }, routes.actionRead);
       }
       if (typeof routes.actionRead === "function") return json(routes.actionRead(id));
-      return json(routes.actionRead ?? { actionId: "act_x", state: "unconfirmed" });
+      return json(routes.actionRead ?? { actionId: id, state: "unconfirmed" });
     }
-    if (url.endsWith("/opencode/actions") && method === "POST") {
+    if (
+      new URL(url, "http://localhost").pathname.endsWith("/opencode/actions") &&
+      method === "POST"
+    ) {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       actionBodies.push(String(init?.body ?? ""));
       if (routes.actionReject) throw new TypeError("actions 网络断开（模拟网络层异常）");
@@ -599,7 +618,7 @@ function installFetch() {
           viewReleases.push(() =>
             resolve(
               routes.viewStatus
-                ? json({ error: "OC_TRANSPORT_FAILED" }, routes.viewStatus)
+                ? json(routes.viewBody ?? { error: "OC_TRANSPORT_FAILED" }, routes.viewStatus)
                 : json(routes.view ?? nativeView())
             )
           );
@@ -700,12 +719,12 @@ function finishUpload(path: string) {
 }
 
 /** 挂起的 actions 放行 */
-async function finishAction(body: unknown) {
+async function finishAction(body: unknown, status = 200) {
   const release = releaseAction;
   releaseAction = null;
   if (!release) throw new Error("没有挂起中的 actions 请求");
   await act(async () => {
-    release(json(body));
+    release(json(body, status));
     await Promise.resolve();
   });
 }
@@ -767,6 +786,1095 @@ function deliveryOf(body: string): string {
 }
 
 describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
+  it.each(["stop", "set_agent"] as const)(
+    "旧无窗兼容 %s 原号放弃挂起时隔离核对，核对挂起时拒绝放弃",
+    async (kind) => {
+      installFetch();
+      routes.view = runningView();
+      routes.agents = {
+        current: "build",
+        options: [
+          { id: "build", name: "Build" },
+          { id: "plan", name: "Plan" },
+        ],
+      };
+      addActionAnchor(
+        "sess-1",
+        {
+          kind,
+          targetId: kind === "stop" ? "sess-1" : "plan",
+          actionId: "race",
+          windowIdentity: "A",
+        },
+        1
+      );
+      resetActionAnchorMemoryForTests();
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      const select = await screen.findByTestId("native-mode-select");
+      if (kind === "set_agent") {
+        const dialog = select.closest("dialog")!;
+        dialog.showModal = () => {
+          dialog.open = true;
+        };
+        fireEvent.click(screen.getByTestId("native-session-options-trigger"));
+      }
+      const prefix = kind === "stop" ? "native-action" : "native-mode-blocked";
+      const area = () =>
+        screen.getByTestId(kind === "stop" ? "native-action-anchor" : "native-mode-switch-blocked");
+      const verify = () => screen.getByTestId(prefix + "-verify");
+      const abandon = () => screen.getByTestId(prefix + "-abandon");
+      let release!: (r: Response) => void;
+      routes.abandonResponse = () =>
+        new Promise((resolve) => {
+          release = resolve;
+        });
+      routes.verify = { actionId: "race", state: "dispatching" };
+      fireEvent.click(abandon());
+      expect(abandon()).toHaveTextContent("放弃中");
+      expect.soft(verify()).toBeDisabled();
+      await act(async () => fireEvent.click(verify()));
+      const seenDispatch = area().textContent?.includes("正在派发");
+      await act(async () => release(json({ error: "OC_READ_BUSY" }, 503)));
+      expect.soft(area()).not.toHaveTextContent(/正在派发.*放弃失败/);
+      expect({ seenDispatch, verifyCalls }).toEqual({ seenDispatch: false, verifyCalls: 0 });
+      expect(verify()).toBeEnabled();
+      routes.verifyHang = true;
+      fireEvent.click(verify());
+      expect(verify()).toHaveTextContent("核对中");
+      expect(abandon()).toBeDisabled();
+      fireEvent.click(abandon());
+      await act(async () => releaseVerify?.(json({ actionId: "race", state: "dispatching" })));
+      expect(area()).toHaveTextContent("正在派发");
+      expect(area()).not.toHaveTextContent(/放弃|重试/);
+      expect(verify()).toBeEnabled();
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/race/abandon-unconfirmed"))
+      ).toHaveLength(1);
+      expect(readActionAnchors("sess-1")).toHaveLength(1);
+      expect(actionBodies).toHaveLength(0);
+    }
+  );
+
+  it("旧无窗兼容 放弃暂未收到404时同号不并发读取在飞证据，其他原号可独立核对", async () => {
+    installFetch();
+    routes.view = writableView([nativeForm()], { runtimeState: "running" });
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "race", windowIdentity: "A" },
+      1
+    );
+    addActionAnchor(
+      "sess-1",
+      { kind: "answer", targetId: "frm_1", actionId: "other", windowIdentity: "B" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    await screen.findByTestId("native-stop");
+    const row = (id: string) =>
+      within(
+        screen.getAllByTestId("native-action-anchor").find((node) => node.dataset.actionId === id)!
+      );
+    let release!: (r: Response) => void;
+    routes.abandonResponse = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    routes.verify = { actionId: "race", state: "dispatching" };
+    fireEvent.click(row("race").getByTestId("native-action-abandon"));
+    await act(async () => fireEvent.click(row("race").getByTestId("native-action-verify")));
+    const sawDispatch = !!row("race").queryByText(/正在派发/);
+    routes.verify = { actionId: "other", state: "unconfirmed" };
+    await act(async () => fireEvent.click(row("other").getByTestId("native-action-verify")));
+    expect(row("other").getByTestId("native-action-verify-unconfirmed")).toBeVisible();
+    await act(async () => release(json({ error: "OC_ACTION_NOT_FOUND" }, 404)));
+    const kept = readActionAnchors("sess-1").map((a) => a.actionId);
+    expect({ sawDispatch, kept, verifyCalls }).toEqual({
+      sawDispatch: false,
+      kept: ["other"],
+      verifyCalls: 1,
+    });
+    expect(screen.getByTestId("native-stop")).toBeEnabled();
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("旧无窗兼容 先核对再尝试放弃，404 不能抢先清掉在飞原锚", async () => {
+    installFetch();
+    routes.view = runningView();
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "race", windowIdentity: "A" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    routes.verifyHang = true;
+    const abandon = vi.fn(() => json({ error: "OC_ACTION_NOT_FOUND" }, 404));
+    routes.abandonResponse = abandon;
+    fireEvent.click(await screen.findByTestId("native-action-verify"));
+    await act(async () => fireEvent.click(screen.getByTestId("native-action-abandon")));
+    await act(async () => releaseVerify?.(json({ actionId: "race", state: "dispatching" })));
+    expect({
+      abandon: abandon.mock.calls.length,
+      kept: readActionAnchors("sess-1").length,
+    }).toEqual({ abandon: 0, kept: 1 });
+    expect(screen.getByTestId("native-action-anchor")).toHaveTextContent("正在派发");
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("旧无窗兼容 放弃超时恢复同号核对，旧404不清后来的在飞证据", async () => {
+    installFetch();
+    routes.view = runningView();
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "race", windowIdentity: "A" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    await screen.findByTestId("native-action-verify");
+    vi.useFakeTimers();
+    let release!: (r: Response) => void;
+    routes.abandonResponse = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    fireEvent.click(screen.getByTestId("native-action-abandon"));
+    expect(screen.getByTestId("native-action-verify")).toBeDisabled();
+    await act(async () => vi.advanceTimersByTimeAsync(10001));
+    expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+    expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
+    routes.verify = { actionId: "race", state: "dispatching" };
+    await act(async () => fireEvent.click(screen.getByTestId("native-action-verify")));
+    await act(async () => release(json({ error: "OC_ACTION_NOT_FOUND" }, 404)));
+    expect(screen.getByTestId("native-action-anchor")).toHaveTextContent("正在派发");
+    expect(screen.queryByTestId("native-action-abandon-error")).toBeNull();
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
+    expect(readActionAnchors("sess-1")).toHaveLength(1);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("旧无窗兼容 同号核对超时恢复放弃，迟回不能解除原锁", async () => {
+    installFetch();
+    routes.view = runningView();
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "race", windowIdentity: "A" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    await screen.findByTestId("native-action-verify");
+    vi.useFakeTimers();
+    routes.verifyHang = true;
+    fireEvent.click(screen.getByTestId("native-action-verify"));
+    expect.soft(screen.getByTestId("native-action-abandon")).toBeDisabled();
+    await act(async () => vi.advanceTimersByTimeAsync(15001));
+    expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+    expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
+    await act(async () => releaseVerify?.(json({ actionId: "race", state: "settled" })));
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
+    expect(readActionAnchors("sess-1")).toHaveLength(1);
+    expect(actionBodies).toHaveLength(0);
+  });
+  it.each([404, 503])(
+    "旧无窗兼容 放弃切窗迟到 %s 不遗留忙态，也不清回页后的新请求",
+    async (status) => {
+      installFetch();
+      routes.view = runningView();
+      addActionAnchor(
+        "sess-1",
+        { kind: "stop", targetId: "sess-1", actionId: "stop-old", windowIdentity: "A" },
+        1
+      );
+      resetActionAnchorMemoryForTests();
+      const legacy = <OpenCodeNativePanel sessionId="sess-1" />;
+      const panel = render(legacy);
+      const releases: Array<(value: Response) => void> = [];
+      routes.abandonResponse = () => new Promise((resolve) => releases.push(resolve));
+      const abandon = () => screen.getByTestId("native-action-abandon");
+      fireEvent.click(await screen.findByTestId("native-action-abandon"));
+      expect(abandon()).toBeDisabled();
+      panel.rerender(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="B" />);
+      await waitFor(() => expect(screen.getByTestId("native-stop")).toBeEnabled());
+      expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+      const late = () =>
+        releases[0](
+          json({ error: status === 404 ? "OC_ACTION_NOT_FOUND" : "OC_READ_BUSY" }, status)
+        );
+      if (status === 503) await act(async () => late());
+      panel.rerender(legacy);
+      await screen.findByTestId("native-action-anchor");
+      expect(abandon()).toBeEnabled();
+      expect(screen.queryByTestId("native-action-abandon-error")).toBeNull();
+      expect(screen.getByTestId("native-stop")).toBeDisabled();
+      expect(verifyCalls + actionReadCalls).toBe(0);
+      routes.verifyStatus = 404;
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-verify")));
+      expect(screen.getByTestId("native-action-verify-not-found")).toBeVisible();
+      fireEvent.click(abandon());
+      expect(releases).toHaveLength(2);
+      if (status === 404) await act(async () => late());
+      expect(abandon()).toBeDisabled();
+      expect(readActionAnchors("sess-1")).toHaveLength(1);
+      await act(async () => releases[1](json({ error: "OC_ACTION_NOT_FOUND" }, 404)));
+      expect(readActionAnchors("sess-1")).toEqual([]);
+      expect(screen.getByTestId("native-stop")).toBeEnabled();
+      expect(actionBodies).toHaveLength(0);
+      fireEvent.click(screen.getByTestId("native-stop"));
+      await waitFor(() => expect(actionBodies).toHaveLength(1));
+    }
+  );
+
+  it.each(["stop", "decide", "answer"] as const)(
+    "旧无窗兼容 %s 仅手动处置原窗同目标，逐号解除后允许新点击",
+    async (kind) => {
+      installFetch();
+      routes.view = writableView(
+        [
+          nativeForm(),
+          {
+            kind: "permission",
+            id: "perm",
+            title: "审批",
+            decisions: ["once", "reject"],
+            context_token: "ctx",
+          },
+        ],
+        { runtimeState: "running" }
+      );
+      const targetId = kind === "stop" ? "sess-1" : kind === "answer" ? "frm_1" : "perm";
+      for (const actionId of ["old-one", "old-two", "unrelated"])
+        addActionAnchor(
+          "sess-1",
+          {
+            kind,
+            actionId,
+            targetId: actionId === "unrelated" ? "else" : targetId,
+            windowIdentity: actionId,
+          },
+          Date.now() - ANCHOR_AUTO_REREAD_MS - 1
+        );
+      resetActionAnchorMemoryForTests();
+      render(<OpenCodeNativePanel sessionId="sess-1" autoVerifyDelayMs={0} />);
+      await screen.findByTestId("opencode-q-submit");
+      fireEvent.click(optionButton("q0", "q0-red"));
+      const control = () =>
+        kind === "stop"
+          ? screen.getByTestId("native-stop")
+          : kind === "answer"
+            ? screen.getByTestId("opencode-q-submit")
+            : screen.getAllByTestId("native-decision")[0];
+      expect(control()).toBeDisabled();
+      expect(screen.getByTestId("native-action-anchor")).toHaveTextContent("原窗口");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(actionReadCalls + verifyCalls).toBe(0);
+      expect(actionBodies).toHaveLength(0);
+      routes.verify = { actionId: "old-one", state: "dispatching", runtimeDead: true };
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-verify")));
+      const row = screen.getByTestId("native-action-anchor");
+      expect(row).toHaveTextContent("只能核对");
+      expect(row).not.toHaveTextContent(/放弃|退回旧输入区/);
+      expect(screen.queryByTestId("native-action-confirm-unknown")).toBeNull();
+      expect(screen.queryByTestId("native-action-abandon")).toBeNull();
+      routes.verify = { actionId: "old-one", state: "settled" };
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-verify")));
+      expect(screen.getByTestId("native-action-anchor")).toHaveAttribute(
+        "data-action-id",
+        "old-two"
+      );
+      expect(control()).toBeDisabled();
+      expect(screen.queryByTestId("native-decision-receipt")).toBeNull();
+      expect(optionButton("q0", "q0-red")).toHaveAttribute("data-selected", "true");
+      routes.abandonResponse = () => json({ error: "OC_READ_BUSY" }, 503);
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-abandon")));
+      expect(control()).toBeDisabled();
+      expect(screen.getByTestId("native-action-abandon-error")).toBeVisible();
+      routes.abandonResponse = () => json({ error: "OC_ACTION_NOT_FOUND" }, 404);
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-abandon")));
+      expect(readActionAnchors("sess-1").map((a) => a.actionId)).toEqual(["unrelated"]);
+      expect(control()).toBeEnabled();
+      expect(actionBodies).toHaveLength(0);
+      fireEvent.click(control());
+      await waitFor(() => expect(actionBodies).toHaveLength(1));
+    }
+  );
+
+  it.each([true, false])("旧无窗兼容 原模式锁仅在可用处显示，名单 %s", async (available) => {
+    installFetch();
+    routes.agents = {
+      current: "build",
+      options: available
+        ? [
+            { id: "build", name: "Build" },
+            { id: "plan", name: "Plan" },
+          ]
+        : [],
+    };
+    addActionAnchor("sess-1", {
+      kind: "set_agent",
+      actionId: "mode-old",
+      targetId: "plan",
+      windowIdentity: "A",
+    });
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    if (available) {
+      const select = await screen.findByTestId("native-mode-select");
+      const dialog = select.closest("dialog")!;
+      dialog.showModal = () => {
+        dialog.open = true;
+      };
+      fireEvent.click(screen.getByTestId("native-session-options-trigger"));
+      expect(select).toHaveValue("build");
+      expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+    } else await screen.findByTestId("native-input");
+    const area = await screen.findByTestId(
+      available ? "native-mode-switch-blocked" : "native-action-anchor"
+    );
+    expect(area).toHaveTextContent("原窗口");
+    const prefix = available ? "native-mode-blocked" : "native-action";
+    routes.abandonResponse = () =>
+      json({ actionId: "mode-old", state: "dispatching", runtimeDead: true });
+    await act(async () => fireEvent.click(screen.getByTestId(prefix + "-abandon")));
+    expect(screen.queryByTestId(prefix + "-abandon")).toBeNull();
+    expect(area).toHaveTextContent("派发");
+    expect.soft(area).not.toHaveTextContent(/放弃|重试|退回旧输入区/);
+    routes.verify = { actionId: "mode-old", state: "unconfirmed", runtimeDead: true };
+    await act(async () => fireEvent.click(screen.getByTestId(prefix + "-verify")));
+    expect(screen.getByTestId(prefix + "-abandon")).toBeEnabled();
+    expect(screen.getByTestId("native-action-confirm-unknown")).toBeVisible();
+    expect(actionBodies).toHaveLength(0);
+    expect(actionReadCalls).toBe(0);
+    expect.soft(area).not.toHaveTextContent(/退回旧输入区/);
+    const confirm = vi.fn((_message: string) => false);
+    vi.stubGlobal("confirm", confirm);
+    await act(async () => fireEvent.click(screen.getByTestId("native-action-confirm-unknown")));
+    expect(confirmUnknownCalls).toBe(0);
+    expect(readActionAnchors("sess-1")).toHaveLength(1);
+    const hint = confirm.mock.calls[0][0];
+    expect.soft(hint).not.toContain("已受理");
+    expect.soft(hint).toMatch(/不代表.*取消/);
+    expect(hint).toMatch(/不再等待.*不会自动重发.*已确认未知/);
+    const englishHint = i18n.t("mobile.openCodeNative.confirmUnknownHint", { lng: "en" });
+    expect.soft(englishHint).not.toMatch(/OpenCode accepted/i);
+    expect(englishHint).toMatch(
+      /stop waiting.*not be resent.*unknown confirmed.*does not mean.*canceled/
+    );
+    confirm.mockReturnValue(true);
+    await act(async () => fireEvent.click(screen.getByTestId("native-action-confirm-unknown")));
+    expect(confirmUnknownCalls).toBe(1);
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/mode-old/confirm-unknown"))
+    ).toHaveLength(1);
+    expect(readActionAnchors("sess-1")).toEqual([]);
+    expect(screen.queryByTestId(prefix + "-verify")).toBeNull();
+    if (available) expect(screen.getByTestId("native-mode-select")).toHaveValue("build");
+  });
+
+  it("旧无窗兼容 原窗停止手动核对迟到不解锁、异窗不读取旧号、当前草稿不被覆盖", async () => {
+    installFetch();
+    routes.view = runningView();
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "stop-old", windowIdentity: "A" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    routes.actionList = [
+      {
+        ...acknowledgedRows(["stop-old"], true)[0],
+        operation: "stop_session",
+        state: "unconfirmed",
+      },
+    ];
+    const panel = render(
+      <OpenCodeNativePanel sessionId="sess-1" windowIdentity="B" autoVerifyDelayMs={0} />
+    );
+    expect(await screen.findByTestId("native-stop")).toBeEnabled();
+    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+    panel.rerender(<OpenCodeNativePanel sessionId="sess-1" autoVerifyDelayMs={0} />);
+    await screen.findByTestId("native-action-anchor");
+    expect(screen.queryByTestId("native-action-confirm-unknown")).toBeNull();
+    expect(actionReadCalls + verifyCalls).toBe(0);
+    routes.verifyHang = true;
+    fireEvent.click(screen.getByTestId("native-action-verify"));
+    await waitFor(() => expect(releaseVerify).not.toBeNull());
+    panel.rerender(
+      <OpenCodeNativePanel sessionId="sess-1" windowIdentity="B" autoVerifyDelayMs={0} />
+    );
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "新窗新稿" } });
+    await act(async () => releaseVerify?.(json({ actionId: "stop-old", state: "settled" })));
+    expect(input).toHaveValue("新窗新稿");
+    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    expect(readActionAnchors("sess-1")).toHaveLength(1);
+    expect(verifyCalls).toBe(1);
+    expect(actionReadCalls).toBe(0);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("旧无窗兼容 历史停止原号活代可放弃，缺权限时死代不确认未知", async () => {
+    installFetch();
+    routes.view = runningView({
+      readCapabilities: { readActionList: true, confirmUnknown: false },
+    });
+    addActionAnchor(
+      "sess-1",
+      { kind: "stop", targetId: "sess-1", actionId: "stop-old", windowIdentity: "A" },
+      1
+    );
+    resetActionAnchorMemoryForTests();
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    await screen.findByTestId("native-action-anchor");
+    for (const runtimeDead of [true, false]) {
+      routes.verify = { actionId: "stop-old", state: "unconfirmed", runtimeDead };
+      await act(async () => fireEvent.click(screen.getByTestId("native-action-verify")));
+      expect(screen.queryByTestId("native-action-confirm-unknown")).toBeNull();
+      expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
+    }
+    await act(async () => fireEvent.click(screen.getByTestId("native-action-abandon")));
+    expect(screen.getByTestId("native-stop")).toBeEnabled();
+    expect(actionBodies).toHaveLength(0);
+    expect(readActionAnchors("sess-1")).toEqual([]);
+  });
+
+  const windowPanel = (windowDetached: boolean) => (
+    <OpenCodeNativePanel
+      sessionId="sess-1"
+      windowIdentity="window-a"
+      windowDetached={windowDetached}
+    />
+  );
+
+  it("会话选项本地派发：空队列无模式可暂停，重复点击只写一次，回读后可恢复", async () => {
+    installFetch();
+    routes.action = (body) => {
+      routes.outbox = {
+        sessionId: "sess-1",
+        revision: actionBodies.length,
+        paused: actionBodies.length === 1,
+        items: [],
+      };
+      return { actionId: String(body.actionId), state: "settled" };
+    };
+    render(windowPanel(false));
+    const trigger = await screen.findByTestId("native-session-options-trigger");
+    expect(screen.queryByTestId("native-mode-select")).toBeNull();
+    expect(screen.queryByTestId("native-outbox")).toBeNull();
+    const toggle = screen.getByTestId("session-options-outbox-pause");
+    const dialog = toggle.closest("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    fireEvent.click(trigger);
+    expect(toggle).toBeVisible();
+    expect(toggle).toHaveTextContent(i18n.t("mobile.openCodeNative.outbox.pause"));
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveTextContent(i18n.t("mobile.openCodeNative.outbox.resume"))
+    );
+    expect(actionBodies).toHaveLength(1);
+    expect(JSON.parse(actionBodies[0])).toMatchObject({
+      bindingToken: "bind_1",
+      operation: { kind: "set_outbox_paused", paused: true, expectedRevision: 0 },
+    });
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveTextContent(i18n.t("mobile.openCodeNative.outbox.pause"))
+    );
+    expect(actionBodies).toHaveLength(2);
+    expect(JSON.parse(actionBodies[1]).operation).toEqual({
+      kind: "set_outbox_paused",
+      paused: false,
+      expectedRevision: 1,
+    });
+  });
+
+  it.each([
+    { paused: undefined },
+    { revision: -1 },
+    { revision: 1.5 },
+    { revision: Number.MAX_SAFE_INTEGER + 1 },
+  ])("会话选项本地派发：不完整快照 %j 不授权", async (invalid) => {
+    installFetch();
+    routes.outbox = {
+      sessionId: "sess-1",
+      revision: 0,
+      paused: false,
+      items: [],
+      ...invalid,
+    } as OutboxSnapshot;
+    render(windowPanel(false));
+    await screen.findByTestId("native-input");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("session-options-outbox-pause")).toBeNull();
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("会话选项本地派发：失联仍能暂停，回执未知跨刷新只核对，恢复需重新取得写权", async () => {
+    installFetch();
+    routes.actionReject = true;
+    const panel = render(windowPanel(false));
+    await screen.findByTestId("session-options-outbox-pause");
+    panel.rerender(windowPanel(true));
+    const pause = screen.getByTestId("session-options-outbox-pause");
+    expect(pause).toBeEnabled();
+    fireEvent.click(pause);
+    await screen.findByTestId("outbox-unknown");
+    expect(actionBodies).toHaveLength(1);
+    expect(JSON.parse(actionBodies[0]).operation.paused).toBe(true);
+    panel.unmount();
+    resetQueueControlMemoryForTests();
+    routes.outbox = { sessionId: "sess-1", revision: 1, paused: true, items: [] };
+    const restored = render(windowPanel(false));
+    const resume = await screen.findByTestId("session-options-outbox-pause");
+    expect(resume).toBeDisabled();
+    expect(screen.getByTestId("outbox-abandon-verification")).toBeEnabled();
+    fireEvent.click(resume);
+    expect(actionBodies).toHaveLength(1);
+    const unknown = screen.getByTestId("outbox-unknown");
+    fireEvent.click(within(unknown).getByText(i18n.t("mobile.openCodeNative.outbox.verify")));
+    await waitFor(() => expect(resume).toBeEnabled());
+    expect(actionBodies).toHaveLength(1);
+    restored.rerender(windowPanel(true));
+    expect(screen.getByTestId("session-options-outbox-pause")).toBeDisabled();
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it("会话选项本地派发：暂停时可暂存，撤回最后一项后按空队列的新修订恢复", async () => {
+    installFetch();
+    routes.outbox = { sessionId: "sess-1", revision: 1, paused: true, items: [] };
+    routes.action = (body) => {
+      const actionId = String(body.actionId);
+      const queued = actionBodies.length === 1;
+      routes.outbox = {
+        sessionId: "sess-1",
+        revision: actionBodies.length + 1,
+        paused: actionBodies.length < 3,
+        items: queued
+          ? [{ actionId, owner: "tuvis", state: "queued", textSummary: "暂存", attachmentCount: 0 }]
+          : [],
+      };
+      return { actionId, state: queued ? "queued" : "settled" };
+    };
+    render(windowPanel(false));
+    await screen.findByTestId("session-options-outbox-pause");
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "暂存" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    const sent = JSON.parse(actionBodies[0]);
+    expect(sent.operation.kind).toBe("send");
+    fireEvent.click(await screen.findByTestId("outbox-retract-" + sent.actionId));
+    await waitFor(() => expect(screen.queryByTestId("native-outbox")).toBeNull());
+    expect(JSON.parse(actionBodies[1]).operation.kind).toBe("retract_outbox");
+    fireEvent.click(screen.getByTestId("session-options-outbox-pause"));
+    await waitFor(() => expect(actionBodies).toHaveLength(3));
+    expect(JSON.parse(actionBodies[2]).operation).toEqual({
+      kind: "set_outbox_paused",
+      paused: false,
+      expectedRevision: 3,
+    });
+  });
+
+  it("失联写门：非空详情刷新未回时保留原文和草稿，复联旧响应不能授权", async () => {
+    installFetch();
+    routes.view = nativeView({
+      messages: [{ seq: 1, kind: "user", role: "user", content: "原窗已发内容", collapsed: false }],
+    });
+    const panel = render(windowPanel(false));
+    await openNativeHistory();
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "原窗草稿" } });
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    routes.viewHangCount = 1;
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(viewReleases).toHaveLength(1));
+    panel.rerender(windowPanel(true));
+    expect(screen.getByText("原窗已发内容")).toBeVisible();
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "失联后改稿" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.click(screen.getByTestId("native-send"));
+    panel.rerender(windowPanel(false));
+    await act(async () => {
+      viewReleases.shift()!();
+    });
+    expect(viewCalls).toBe(2);
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.getByTestId("native-window-stale")).toHaveTextContent("重新读取");
+    expect(actionBodies).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    expect(viewCalls).toBe(3);
+    expect(input).toHaveValue("失联后改稿");
+    fireEvent.click(screen.getByTestId("native-send"));
+    await expectReceipt("confirmed");
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it("失联写门：停止、忙时排队、审批和整组提交关闭，本地答题仍可修改", async () => {
+    installFetch();
+    routes.view = writableView(
+      [
+        nativeForm(),
+        {
+          kind: "permission",
+          id: "perm",
+          title: "审批",
+          decisions: ["once", "reject"],
+          context_token: "ctx",
+        },
+      ],
+      { runtimeState: "running" }
+    );
+    const panel = render(windowPanel(false));
+    expect(await screen.findByTestId("native-stop")).toBeEnabled();
+    fireEvent.click(optionButton("q0", "q0-red"));
+    expect(screen.getByTestId("opencode-q-submit")).toBeEnabled();
+    panel.rerender(windowPanel(true));
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("native-stop"));
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "忙时排队" } });
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    fireEvent.click(optionButton("q0", "q0-blue"));
+    expect(optionButton("q0", "q0-blue")).toHaveAttribute("data-selected", "true");
+    for (const button of [
+      ...screen.getAllByTestId("native-decision"),
+      screen.getByTestId("opencode-q-submit"),
+    ]) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("失联写门：原文件选择器与模式对话失效，同窗新读也不接续旧选择", async () => {
+    installFetch();
+    routes.agents = {
+      current: "build",
+      options: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+    };
+    const panel = render(windowPanel(false));
+    const select = await screen.findByTestId("native-mode-select");
+    const dialog = select.closest("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    fireEvent.click(screen.getByTestId("native-session-options-trigger"));
+    fireEvent.change(select, { target: { value: "plan" } });
+    expect(screen.getByTestId("native-mode-switch")).toBeEnabled();
+    const file = screen.getByTestId("native-file-input");
+    fireEvent.click(screen.getByTestId("native-attach"));
+    panel.rerender(windowPanel(true));
+    expect(screen.getByTestId("native-attach")).toBeDisabled();
+    expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+    expect(dialog.open && dialog.isConnected).toBe(false);
+    panel.rerender(windowPanel(false));
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(screen.getByTestId("native-mode-select")).toBeEnabled());
+    expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+    fireEvent.change(file, { target: { files: [new File(["x"], "old.txt")] } });
+    expect(uploadStarts).toBe(0);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "失联写门：重绑和恢复派发受阻，保留本地撤回，暂停态 %s",
+    async (paused) => {
+      installFetch();
+      routes.outbox = {
+        sessionId: "sess-1",
+        revision: 1,
+        paused,
+        items: [
+          {
+            actionId: "old",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "本地稿",
+            attachmentCount: 0,
+            reasonCode: "OC_BINDING_STALE",
+          },
+        ],
+      };
+      const panel = render(windowPanel(false));
+      const rebind = await screen.findByTestId("outbox-rebind-old");
+      if (paused) {
+        expect(await screen.findByTestId("session-options-outbox-pause")).toBeEnabled();
+        panel.rerender(windowPanel(true));
+        expect(screen.getByTestId("session-options-outbox-pause")).toBeDisabled();
+      } else {
+        const confirm = vi.spyOn(window, "confirm").mockImplementationOnce(() => {
+          flushSync(() => panel.rerender(windowPanel(true)));
+          flushSync(() => panel.rerender(windowPanel(false)));
+          return true;
+        });
+        fireEvent.click(rebind);
+        expect(confirm).toHaveBeenCalledTimes(1);
+        confirm.mockRestore();
+      }
+      expect(actionBodies).toHaveLength(0);
+      expect(screen.getByTestId("outbox-rebind-old")).toBeDisabled();
+      expect(screen.getByTestId("outbox-retract-old")).toBeEnabled();
+    }
+  );
+
+  it("失联写门：已上传附件和普通空闲队列不投递，保留原稿与本地取回", async () => {
+    installFetch();
+    routes.view = nativeView({ runtimeState: "idle", capabilityRevision: "cap" });
+    routes.attach = { objectId: "object", path: "/test/file", size: 1 };
+    routes.outbox = {
+      sessionId: "sess-1",
+      revision: 1,
+      paused: false,
+      items: [
+        {
+          actionId: "local",
+          owner: "tuvis",
+          state: "queued",
+          textSummary: "本地稿",
+          text: "本地稿",
+          attachmentCount: 0,
+          rowRevision: "r1",
+        },
+      ],
+    };
+    const panel = render(windowPanel(false));
+    const priority = await screen.findByTestId("outbox-prioritize-local");
+    expect(priority).toBeEnabled();
+    fireEvent.change(screen.getByTestId("native-file-input"), {
+      target: { files: [new File(["x"], "ok.txt")] },
+    });
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    panel.rerender(windowPanel(true));
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(priority).toBeDisabled();
+    fireEvent.click(priority);
+    expect(screen.getByTestId("outbox-reedit-local")).toBeEnabled();
+    expect(attachmentChip("ok.txt")).toBeVisible();
+    expect(actionBodies).toHaveLength(0);
+    panel.rerender(windowPanel(false));
+    expect(priority).toBeDisabled();
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(priority).toBeEnabled());
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    expect(uploadStarts).toBe(1);
+  });
+
+  it("失联写门：在途原号迟到未确认，刷新后只核对并放弃，原窗重读再发新意图", async () => {
+    installFetch();
+    routes.actionHang = true;
+    const panel = render(windowPanel(false));
+    fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "第一条" } });
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("native-send"));
+    const { actionId } = JSON.parse(actionBodies[0]);
+    panel.rerender(windowPanel(true));
+    await finishAction({ actionId, state: "unconfirmed" });
+    expect(await screen.findByTestId("native-abandon")).toBeEnabled();
+    panel.unmount();
+    resetSendAnchorMemoryForTests();
+    resetActionAnchorMemoryForTests();
+    routes.actionHang = false;
+    routes.verify = { actionId, state: "unconfirmed" };
+    const recovered = render(windowPanel(true));
+    const verify = await screen.findByTestId(/^native-(recovery-)?verify$/);
+    fireEvent.click(verify);
+    await waitFor(() => expect(screen.getByTestId("native-verify")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("native-abandon"));
+    await waitFor(() => expect(screen.queryByTestId("native-abandon")).toBeNull());
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "第二条" } });
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(actionBodies).toHaveLength(1);
+    recovered.rerender(windowPanel(false));
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("native-send"));
+    await expectReceipt("confirmed");
+    expect(actionBodies).toHaveLength(2);
+    expect(JSON.parse(actionBodies[1]).actionId).not.toBe(actionId);
+  });
+
+  it("失联写门：重新配对不沿用旧读取，原窗重读才恢复", async () => {
+    installFetch();
+    const panel = render(windowPanel(false));
+    fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "原稿" } });
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    act(() => advancePairingEpoch());
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(viewCalls).toBe(1);
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    expect(actionBodies).toHaveLength(0);
+    panel.unmount();
+    resetPairingEpochForTests();
+  });
+
+  it("原窗复联：无有效绑定不提供原窗重读，失联期间读取的空不能续用", async () => {
+    installFetch();
+    routes.view = nativeView({ bindingToken: "" });
+    const panel = render(windowPanel(true));
+    await openNativeHistory();
+    panel.rerender(windowPanel(false));
+    expect(screen.getByTestId("native-messages")).toHaveTextContent("无法确认");
+    expect(screen.queryByTestId("native-messages-retry")).toBeNull();
+    expect(viewCalls).toBe(1);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("原窗复联：显式重选读取以发起时的展示代际为准，绑定和写门不受展示标记影响", async () => {
+    installFetch();
+    const { result, rerender } = renderHook(
+      (detached: boolean) =>
+        useOpenCodeNative("sess-1", true, undefined, undefined, undefined, "window-a", detached),
+      { initialProps: false }
+    );
+    await waitFor(() => expect(result.current.view?.bindingToken).toBe("bind_1"));
+    expect(result.current.staleWindowRead).toBe(false);
+    routes.viewHangCount = 1;
+    routes.view = nativeView({ bindingToken: "bind_2" });
+    let reselected!: Promise<boolean>;
+    act(() => {
+      reselected = result.current.reselect("bind_2");
+    });
+    await waitFor(() => expect(viewReleases).toHaveLength(1));
+    rerender(true);
+    rerender(false);
+    await act(async () => {
+      viewReleases.shift()!();
+      expect(await reselected).toBe(true);
+    });
+    expect(result.current.view?.bindingToken).toBe("bind_2");
+    expect(result.current.readFailed).toBe(false);
+    expect(result.current.staleWindowRead).toBe(true);
+    expect(viewCalls).toBe(2);
+    act(() => result.current.refresh());
+    await waitFor(() => expect(result.current.staleWindowRead).toBe(false));
+    expect(viewCalls).toBe(3);
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("原窗复联：连续恢复不续用旧空证据，收起、展开及手动重读不重挂草稿", async () => {
+    installFetch();
+    routes.view = nativeView();
+    const panel = render(windowPanel(false));
+    await openNativeHistory();
+    expect(screen.getByText("原生窗口暂无消息")).toBeVisible();
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "未发草稿" } });
+    for (let cycle = 0; cycle < 2; cycle++) {
+      panel.rerender(windowPanel(true));
+      expect(screen.queryByText("原生窗口暂无消息")).toBeNull();
+      expect(screen.queryByTestId("native-messages-retry")).toBeNull();
+      panel.rerender(windowPanel(false));
+      expect(screen.queryByText("原生窗口暂无消息")).toBeNull();
+      expect(screen.getByTestId("native-messages")).toHaveTextContent("无法确认");
+      expect(screen.getByTestId("native-input")).toBe(input);
+      expect(input).toHaveValue("未发草稿");
+      expect(viewCalls).toBe(cycle + 1);
+      fireEvent.click(screen.getByTestId("native-messages-toggle"));
+      expect(screen.getByTestId("native-messages-toggle")).not.toHaveTextContent("0 条");
+      const notice = screen.getByTestId("native-partial-history");
+      expect(notice).toHaveTextContent("无法确认");
+      fireEvent.click(within(notice).getByRole("button", { name: "重新读取" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("native-messages-toggle")).toHaveTextContent("0 条")
+      );
+      await openNativeHistory();
+      expect(screen.getByText("原生窗口暂无消息")).toBeVisible();
+    }
+    expect(viewCalls).toBe(3);
+    expect(input).toHaveValue("未发草稿");
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(init?.method ?? "GET").toBe("GET");
+      if (String(url).includes("/opencode/view")) {
+        expect(new URL(String(url), "http://localhost").searchParams.get("windowIdentity")).toBe(
+          "window-a"
+        );
+      }
+    }
+  });
+
+  it.each(["失联前", "失联中"])(
+    "原窗复联：%s 发起的空响应晚到，重读失败后只留原重试并可恢复",
+    async (when) => {
+      installFetch();
+      routes.view = nativeView();
+      const panel = render(windowPanel(false));
+      await openNativeHistory();
+      expect(screen.getByText("原生窗口暂无消息")).toBeVisible();
+      routes.viewHangCount = 1;
+      if (when === "失联中") panel.rerender(windowPanel(true));
+      act(() => MockEventSource.latest().emit("revision", "2"));
+      await waitFor(() => expect(viewReleases).toHaveLength(1));
+      if (when === "失联前") panel.rerender(windowPanel(true));
+      panel.rerender(windowPanel(false));
+      routes.view = nativeView({ revision: 2 });
+      await act(async () => {
+        viewReleases.shift()!();
+      });
+      expect(viewCalls).toBe(2);
+      expect(screen.queryByText("原生窗口暂无消息")).toBeNull();
+      expect(screen.getAllByText(/无法确认原窗消息/)).toHaveLength(1);
+      routes.viewStatus = 500;
+      fireEvent.click(screen.getByTestId("native-messages-retry"));
+      expect(await screen.findByTestId("native-retry")).toBeVisible();
+      expect(screen.queryByTestId("native-messages-retry")).toBeNull();
+      expect(screen.queryByText("原生窗口暂无消息")).toBeNull();
+      routes.viewStatus = undefined;
+      routes.view = nativeView({ revision: 3 });
+      fireEvent.click(screen.getByTestId("native-retry"));
+      expect(await screen.findByText("原生窗口暂无消息")).toBeVisible();
+      expect(viewCalls).toBe(4);
+      expect(actionBodies).toHaveLength(0);
+    }
+  );
+
+  it("原窗复联：英文手动读到正文后，前一轮迟到的空响应不得覆盖", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      installFetch();
+      routes.view = nativeView();
+      const panel = render(windowPanel(false));
+      await openNativeHistory();
+      routes.viewHangCount = 1;
+      act(() => MockEventSource.latest().emit("revision", "2"));
+      await waitFor(() => expect(viewReleases).toHaveLength(1));
+      panel.rerender(windowPanel(true));
+      panel.rerender(windowPanel(false));
+      const messages = screen.getByTestId("native-messages");
+      expect(messages).toHaveTextContent("could not be verified");
+      routes.view = nativeView({
+        revision: 3,
+        messages: [{ seq: 1, kind: "user", role: "user", content: "Fresh text", collapsed: false }],
+      });
+      fireEvent.click(within(messages).getByRole("button", { name: "Read again" }));
+      expect(await screen.findByText("Fresh text")).toBeVisible();
+      routes.view = nativeView({ revision: 2 });
+      await act(async () => {
+        viewReleases.shift()!();
+      });
+      expect(messages).toHaveTextContent("Fresh text");
+      expect(messages).not.toHaveTextContent(/No messages|could not be verified/);
+      panel.rerender(windowPanel(true));
+      expect(messages).toHaveTextContent("Fresh text");
+      panel.rerender(windowPanel(false));
+      expect(messages).toHaveTextContent("Fresh text");
+      expect(viewCalls).toBe(3);
+      expect(actionBodies).toHaveLength(0);
+      panel.unmount();
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("zh");
+      });
+    }
+  });
+
+  it.each([
+    ["未读全", { complete: false }],
+    ["旧版缺完整性", { complete: undefined }],
+    ["读取失败", { messagesUnavailable: "OC_READ_BUSY" }],
+    ["超限", { complete: false, partialReason: "OC_RESPONSE_TOO_LARGE" }],
+    ["能力拒读", { capabilities: { read_messages: { allowed: false, evidence: "disabled" } } }],
+    [
+      "决策拒读",
+      { operationDecisions: { read_messages: { compatibility: "supported", allowed: false } } },
+    ],
+    [
+      "取证拒读",
+      {
+        admissionEvidence: {
+          operations: [
+            {
+              operation: "read_messages",
+              contractSupported: false,
+              admissionRecorded: false,
+              allowed: false,
+            },
+          ],
+        },
+      },
+    ],
+  ] satisfies [string, Partial<PublicNativeView>][])(
+    "逐窗内容：%s 时收起和展开均不暗示已空或可切历史",
+    async (_, over) => {
+      installFetch();
+      routes.view = nativeView(over);
+      render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+      const toggle = await screen.findByTestId("native-messages-toggle");
+      expect(toggle).not.toHaveTextContent("0 条");
+      expect(toggle).toHaveTextContent("查看原窗消息");
+      const notice = screen.getByTestId("native-partial-history");
+      expect(notice).not.toHaveTextContent("已保存历史");
+      expect(notice).toHaveTextContent(over.partialReason ? "过大" : /不完整|无法确认/);
+      fireEvent.click(toggle);
+      const messages = screen.getByTestId("native-messages");
+      expect(screen.queryByTestId("native-partial-history")).toBeNull();
+      expect(messages).not.toHaveTextContent("暂无消息");
+      expect(messages).not.toHaveTextContent("已保存历史");
+      expect(messages).toHaveTextContent(/不完整|无法确认|过大/);
+      fireEvent.click(toggle);
+      expect(toggle).not.toHaveTextContent("0 条");
+      expect(screen.getByTestId("native-partial-history")).toBeVisible();
+    }
+  );
+
+  it("逐窗内容：老载荷完整零条仍显示已空，刷新失败后不保留旧空结论", async () => {
+    installFetch();
+    routes.view = nativeView({ operationDecisions: undefined, capabilities: {} });
+    render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+    await openNativeHistory();
+    expect(screen.getByText("原生窗口暂无消息")).toBeVisible();
+    routes.viewStatus = 500;
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    expect(await screen.findByTestId("native-load-error")).toBeVisible();
+    expect(screen.queryByText("原生窗口暂无消息")).toBeNull();
+    expect(screen.getByTestId("native-messages")).toHaveTextContent("无法确认");
+  });
+
+  it("逐窗内容：英文详情保留已读片段，不承诺切换已保存历史", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      installFetch();
+      routes.view = nativeView({
+        complete: false,
+        messages: [
+          { seq: 1, kind: "user", role: "user", content: "Readable part", collapsed: false },
+        ],
+      });
+      render(
+        <OpenCodeNativePanel
+          sessionId="sess-1"
+          windowIdentity="window-a"
+          conversationTarget={document.body}
+          showConversation
+        />
+      );
+      expect(await screen.findByText("Readable part")).toBeVisible();
+      expect(screen.queryByTestId("native-partial-history")).toBeNull();
+      expect(screen.getByTestId("native-messages")).toHaveTextContent(/incomplete/i);
+      expect(screen.getAllByText(/conversation in this window is incomplete/i)).toHaveLength(1);
+      expect(document.body).not.toHaveTextContent(
+        /saved history|saved-history|原生读取|openCodeNative/
+      );
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("zh");
+      });
+    }
+  });
+
   it("英文侧真的渲染：路由声明取 en 文案，不回落中文、不露裸键", async () => {
     // 其余用例一律 pin 中文，英文侧在此之前**从未渲染过**——本用例补的就是这一面。
     const zhNotice = i18n.t("mobile.openCodeNative.route.unclaimed", { lng: "zh" });
@@ -1217,7 +2325,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(actionBodies).toHaveLength(1));
     fireEvent.change(input, { target: { value: "后来输入" } });
-    await finishAction({ actionId: "queued_late", state: "queued" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "queued" });
     expect(await screen.findByTestId("native-receipt-queued")).toBeTruthy();
     expect(input).toHaveValue("后来输入");
   });
@@ -1290,7 +2398,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
 
     // 等待期间用户继续编辑
     fireEvent.change(input, { target: { value: "第二版" } });
-    await finishAction({ actionId: "act_1", state: "confirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" });
 
     expect(await expectReceipt("confirmed")).toBeTruthy();
     expect((screen.getByTestId("native-input") as HTMLTextAreaElement).value).toBe("第二版");
@@ -1304,7 +2412,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     await waitFor(() => expect(actionBodies).toHaveLength(1));
     fireEvent.change(input, { target: { value: "另一个草稿" } });
     fireEvent.change(input, { target: { value: "同一句" } });
-    await finishAction({ actionId: "act_1", state: "confirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" });
     expect(input).toHaveValue("同一句");
     expect(actionBodies).toHaveLength(1);
   });
@@ -1684,7 +2792,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     fireEvent.change(input, { target: { value: "结果不明之二" } });
     fireEvent.click(screen.getByTestId("native-send"));
     await waitFor(() => expect(actionBodies).toHaveLength(1));
-    await finishAction({ actionId: "act_unknown_2", state: "unconfirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "unconfirmed" });
 
     await screen.findByTestId("native-receipt-unconfirmed");
     // 锁写：同一段正文不得以新 actionId 再发一次
@@ -1695,7 +2803,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     expect(actionBodies).toHaveLength(1);
 
     // 出口一：只读核对 → 收敛为已确认，锁解除
-    routes.verify = { actionId: "act_unknown_2", state: "confirmed" };
+    routes.verify = { actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" };
     fireEvent.click(screen.getByTestId("native-verify"));
     await expectReceipt("confirmed");
     expect(verifyCalls).toBe(1);
@@ -1743,7 +2851,7 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
     fireEvent.click(btn);
     fireEvent.click(btn);
     await waitFor(() => expect(actionBodies).toHaveLength(1));
-    await finishAction({ actionId: "act_1", state: "confirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" });
     expect(actionBodies).toHaveLength(1);
     expect(legacySendCalls).toBe(0);
   });
@@ -1773,8 +2881,14 @@ describe("OpenCodeNativePanel：原生路由的发送/核对/队列", () => {
   it("撤回以读回为准：读回仍在队 → 条目保留并如实提示；读回消失 → 条目移除", async () => {
     installFetch();
     routes.info = nativeSendInfo();
-    const item: InboxView = { id: "msg_q", text: "待撤条目", delivery: "queue" };
-    routes.view = nativeView({ inbox: [item] });
+    const item: InboxView = {
+      id: "msg_q",
+      text: "待撤条目",
+      delivery: "queue",
+      objectRevision: "rev-q",
+      attachmentCount: 0,
+    };
+    routes.view = nativeView({ capabilityRevision: "cap-q", inbox: [item] });
     render(<MessageComposer session={{ id: "sess-1" }} />);
     await ensureInboxOpen();
     await screen.findAllByTestId("native-inbox-item");
@@ -2926,7 +4040,7 @@ describe("未确认动作恢复锚：answer/decide 提交后可从锚恢复核�
     // 派发前锚已经落了：确认是「删掉已有的锚」，不是「从未存在」
     expect(readActionAnchors("sess-1")).toHaveLength(1);
 
-    await finishAction({ actionId: "act_1", state: "confirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" });
     const receipt = await screen.findByTestId("opencode-q-receipt");
     expect(receipt.dataset.kind).toBe("confirmed");
 
@@ -2947,7 +4061,7 @@ describe("未确认动作恢复锚：answer/decide 提交后可从锚恢复核�
     expect(readActionAnchors("sess-1")).toHaveLength(1);
 
     await finishAction({
-      actionId: "act_1",
+      actionId: JSON.parse(actionBodies[0]).actionId,
       state: "not_sent",
       reasonCode: "binding_stale",
     });
@@ -3309,6 +4423,81 @@ describe("SessionDetail × 原生路由：不挂旧写控件，也不打旧链�
       unread: false,
     };
   }
+
+  it("原窗复联：工作区对话槽旧空失效，等同窗新投影后原位恢复", async () => {
+    const view = nativeView();
+    installShellFetch({ view });
+    const session = { ...shellSession("opencode"), windowIdentity: "window-a" };
+    const detail = (windowDetached: boolean) => (
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={session}
+        onBack={() => {}}
+        presentation={{ conversation: true, detail: false }}
+        windowDetached={windowDetached}
+      />
+    );
+    const mounted = render(detail(false));
+    expect(await screen.findByText("原生窗口暂无消息")).toBeVisible();
+    const messages = screen.getByTestId("native-messages");
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "保留原文" } });
+    mounted.rerender(detail(true));
+    mounted.rerender(detail(false));
+    expect(screen.getByTestId("native-messages")).toBe(messages);
+    expect(messages).not.toHaveTextContent("暂无消息");
+    expect(within(messages).getByRole("button", { name: "重新读取" })).toBeEnabled();
+    expect(screen.queryByTestId("native-partial-history")).toBeNull();
+    expect(calls.filter((url) => url.includes("/opencode/view"))).toHaveLength(1);
+    view.revision = 2;
+    const events = MockEventSource.instances.find(
+      (e) => e.url.includes("/opencode/events") && !e.closed
+    )!;
+    act(() => events.emit("revision", "2"));
+    expect(await screen.findByText("原生窗口暂无消息")).toBeVisible();
+    expect(screen.queryByTestId("native-messages-retry")).toBeNull();
+    expect(calls.filter((url) => url.includes("/opencode/view"))).toHaveLength(2);
+    expect(calls.some((url) => url.includes("/session-messages"))).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(
+      true
+    );
+    expect(screen.getByTestId("native-input")).toBe(input);
+    expect(input).toHaveValue("保留原文");
+    mounted.unmount();
+  });
+
+  it("逐窗内容：看板确认为空也不能代替当前详情读取，原窗不取已保存历史", async () => {
+    installShellFetch({ view: nativeView({ complete: false }) });
+    const session = {
+      ...shellSession("opencode"),
+      windowIdentity: "window-a",
+      summaryState: "empty" as const,
+    };
+    const detail = render(
+      <SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />
+    );
+    expect(await screen.findByTestId("native-messages-partial")).toHaveTextContent("读取不完整");
+    expect(screen.queryByTestId("native-partial-history")).toBeNull();
+    expect(screen.queryByTestId("native-history-switch")).toBeNull();
+    expect(screen.getByTestId("native-messages")).not.toHaveTextContent(/暂无消息|已保存历史/);
+    expect(calls.some((url) => url.includes("/session-messages"))).toBe(false);
+    detail.unmount();
+  });
+
+  it("浏览器打开 OpenCode 详情不订阅桌面语言事件", async () => {
+    installShellFetch();
+    vi.mocked(listen).mockClear();
+    const detail = render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={shellSession("opencode")}
+        onBack={() => {}}
+      />
+    );
+    await screen.findByTestId("native-input");
+    detail.unmount();
+    expect(listen).not.toHaveBeenCalledWith("language-changed", expect.any(Function));
+  });
 
   it.each([
     ["split", "ready"],
@@ -4456,8 +5645,16 @@ describe("评审 Blocker 2：强制交回的二次确认", () => {
 describe("R5b：原生表单结果回显", () => {
   const FORM_IDS_KEY = "tuvis.opencodeNative.formIds.sess-1.bind_1";
 
+  function currentFormIdsKey() {
+    const keys = Object.keys(sessionStorage).filter((key) =>
+      /^tuvis\.opencodeNative\.formIds\.v2\.[a-f0-9]{64}$/.test(key)
+    );
+    expect(keys).toHaveLength(1);
+    expect(sessionStorage.getItem(FORM_IDS_KEY)).toBeNull();
+    return keys[0];
+  }
   function storedFormIds(): string[] {
-    return JSON.parse(sessionStorage.getItem(FORM_IDS_KEY) ?? "[]") as string[];
+    return JSON.parse(sessionStorage.getItem(currentFormIdsKey()) ?? "[]") as string[];
   }
 
   it("无目标归属的旧索引原样保留，不作为当前目标的结果读取", async () => {
@@ -4510,8 +5707,8 @@ describe("R5b：原生表单结果回显", () => {
     expect(formResultCalls[0]).toContain("/opencode/forms/frm_1");
     expect(formResultCalls[0]).toContain("session_id=sess-1");
     // 答案不进 sessionStorage：只记住 formId。
-    expect(sessionStorage.getItem(FORM_IDS_KEY)).toBe(JSON.stringify(["frm_1"]));
-    expect(sessionStorage.getItem(FORM_IDS_KEY)).not.toContain("q0-blue");
+    expect(sessionStorage.getItem(currentFormIdsKey())).toBe(JSON.stringify(["frm_1"]));
+    expect(sessionStorage.getItem(currentFormIdsKey())).not.toContain("q0-blue");
   });
 
   it("409 后按 formId 回读正式答案（OC_REQUEST_SETTLED → onFormSettled）", async () => {
@@ -4873,7 +6070,7 @@ describe("T5 预算与纯附件", () => {
       target: { files: [new File(["b"], "second.txt")] },
     });
     await waitFor(() => expect(attachmentChip("second.txt").dataset.status).toBe("ready"));
-    await finishAction({ actionId: "act_1", state: "confirmed" });
+    await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "confirmed" });
     expect(screen.getAllByTestId("native-attachment")).toHaveLength(1);
     expect(attachmentChip("second.txt")).toBeTruthy();
   });
@@ -5638,7 +6835,16 @@ describe("跨绑定的迟到动作回执", () => {
         bindingToken,
         revision,
         runtimeState,
-        inbox: [{ id: "msg_same", text: "同 ID 待撤消息", delivery: "queue" }],
+        capabilityRevision: "cap-same",
+        inbox: [
+          {
+            id: "msg_same",
+            text: "同 ID 待撤消息",
+            delivery: "queue",
+            objectRevision: "rev-same",
+            attachmentCount: 0,
+          },
+        ],
         messages: [
           {
             seq: 0,
@@ -6080,7 +7286,7 @@ it("B1 归属已存在时本地撤回仍可用、重绑禁用，既有未知项�
   // 面板自身的发送控件也必须按同一能力表禁用（夹具与生产 source() 的能力门一致）
   expect(screen.getByTestId("native-send")).toBeDisabled();
   // 本地安全控件不产生原生写，不能因 B1 一并封死；重绑仍需归属。
-  // 未暂停时不展示「暂停派发」按钮（仅异常暂停态保留「恢复派发」）。
+  // 队列区不常驻暂停按钮，主动暂停只在会话选项内。
   expect(screen.queryByTestId("outbox-pause")).toBeNull();
   expect(screen.getByTestId("outbox-retract-local1")).not.toBeDisabled();
   expect(screen.getByTestId("outbox-rebind-local1")).toBeDisabled();
@@ -6360,6 +7566,27 @@ describe("停止或恢复派发前绑定失效", () => {
 });
 
 describe("模式切换（后续回合 agent）", () => {
+  it("r3_joint8 共享会话停止后 SSE 只改变活动状态也应恢复模式", async () => {
+    installFetch();
+    routes.agents = {
+      current: "build",
+      options: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+    };
+    routes.view = runningView({ revision: 1 });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    expect(await screen.findByTestId("native-stop")).toBeEnabled();
+    expect(await screen.findByTestId("native-mode-select")).toBeDisabled();
+    routes.view = runningView({ revision: 2, runtimeState: "idle" });
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(screen.queryByTestId("native-stop")).toBeNull());
+    await waitFor(() => expect(screen.getByTestId("native-mode-select")).toBeEnabled());
+    fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "plan" } });
+    expect(screen.getByTestId("native-mode-switch")).toBeEnabled();
+  });
+
   it("手动刷新同一 revision 时重试先前失败的模式读取", async () => {
     installFetch();
     routes.view = nativeView({ revision: 1 });
@@ -6385,6 +7612,56 @@ describe("模式切换（后续回合 agent）", () => {
     expect(await screen.findByTestId("native-mode-current")).toHaveTextContent("Build");
     expect(reads).toBe(2);
   });
+
+  it.each(["running", "unknown", "idle", "invalid"])(
+    "r3_operation_evidence_fix1 模式候选 %s",
+    async (state) => {
+      installFetch();
+      routes.view = nativeView({ runtimeState: state === "invalid" ? "idle" : state });
+      const options = [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ];
+      routes.agents =
+        state === "idle"
+          ? { current: null, unspecified: true, options }
+          : { current: state === "invalid" ? null : "build", options };
+      routes.action = (body) => {
+        routes.agents = { current: "plan", options };
+        return {
+          actionId: String(body.actionId),
+          state: "settled",
+          reasonCode: "agent_configured",
+        };
+      };
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      const select = await screen.findByTestId("native-mode-select");
+      const button = screen.getByTestId("native-mode-switch");
+      if (state === "idle") {
+        expect(select).toHaveValue("");
+        expect(screen.getByTestId("native-mode-current")).toHaveTextContent("未指定");
+        expect(button).toBeDisabled();
+        fireEvent.change(select, { target: { value: "plan" } });
+        expect(button).toBeEnabled();
+        fireEvent.click(button);
+        await waitFor(() => expect(actionBodies).toHaveLength(1));
+        expect(JSON.parse(actionBodies[0]).operation).toMatchObject({
+          kind: "set_agent",
+          agent: "plan",
+        });
+        await waitFor(() =>
+          expect(screen.getByTestId("native-mode-current")).toHaveTextContent("后续回合模式：Plan")
+        );
+        expect(screen.queryByTestId("native-mode-error")).toBeNull();
+      } else {
+        expect(select).toBeDisabled();
+        fireEvent.change(select, { target: { value: "plan" } });
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+        expect(actionBodies).toHaveLength(0);
+      }
+    }
+  );
 
   it("定案后视图刷新失败保留模式并提示读取过期，同 revision 重试恢复", async () => {
     installFetch();
@@ -7194,7 +8471,7 @@ describe("P1 固定服务绑定门", () => {
     expect(actionBodies).toHaveLength(0);
   });
 
-  it("队列组件不再提供预暂停入口（暂停只在发送键上体现）", async () => {
+  it("空队列组件不常驻预暂停入口", async () => {
     installFetch();
     routes.outbox = { sessionId: "sess-1", revision: 3, paused: false, items: [] };
     render(
@@ -7287,6 +8564,11 @@ describe("P1 固定服务绑定门", () => {
     expect(screen.queryByTestId("native-stop")).toBeNull();
     expect(screen.getByTestId("native-send")).toBeTruthy();
     expect(screen.getByTestId("native-send")).not.toBeDisabled();
+    // 归属已核验仍须等本回合空闲才可切换模式。
+    expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+    routes.view = nativeView({ ...routes.view, revision: 2, runtimeState: "idle" });
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(screen.getByTestId("native-mode-select")).toBeEnabled());
     fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "plan" } });
     expect(screen.getByTestId("native-mode-switch")).not.toBeDisabled();
   });
@@ -7437,7 +8719,7 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
       target: { value: "恢复前的草稿" },
     });
     // 制造未收敛锚：发送回执 unconfirmed → 锚保留 + 核对出口
-    routes.action = { actionId: "act_x", state: "unconfirmed" };
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "unconfirmed" });
     fireEvent.click(screen.getByTestId("native-send"));
     expect(await screen.findByTestId("native-receipt-unconfirmed")).toBeTruthy();
 
@@ -7448,7 +8730,7 @@ describe("I2 服务读取失败：旧视图不再被当作当前可写视图", (
     const verifyBtn = screen.getByTestId("native-verify");
     expect(verifyBtn).not.toBeDisabled();
     const before = verifyCalls;
-    routes.verify = { actionId: "act_x", state: "unconfirmed" };
+    routes.verify = { actionId: JSON.parse(actionBodies[0]).actionId, state: "unconfirmed" };
     fireEvent.click(verifyBtn);
     await waitFor(() => expect(verifyCalls).toBeGreaterThan(before));
 
@@ -7670,6 +8952,7 @@ describe("权限规则写入", () => {
     title: "允许读取 secret.env",
     decisions: ["once", "always", "reject"],
     context_token: "ctx_always",
+    savePatterns: ["secret.env"],
   };
 
   it("永久授权放行时显示红卡与三个决定，提交后锁定并显示永久授权回执", async () => {
@@ -9218,7 +10501,7 @@ describe("输入区单键与附件问号（用户口径）", () => {
     expect(screen.getByTestId("native-send")).toBeDisabled();
   });
 
-  it("暂停框已删除：已暂停快照下不渲染暂停标题/恢复按钮，也不再有暂停入口", async () => {
+  it("暂停框已删除：已暂停快照下不常驻暂停标题或恢复按钮", async () => {
     installFetch();
     routes.info = nativeSendInfo();
     routes.view = nativeView();
@@ -9227,7 +10510,7 @@ describe("输入区单键与附件问号（用户口径）", () => {
     const input = await screen.findByTestId("native-input");
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
 
-    // 暂停只体现在发送键区：整块暂停说明与恢复按钮都不再常驻，也没有独立暂停入口。
+    // 整块暂停说明与恢复按钮都不常驻，控制入口在会话选项内。
     expect(screen.queryByText("本地派发已暂停")).toBeNull();
     expect(screen.queryByTestId("native-pause-entry")).toBeNull();
     // 无待发项 ⇒ 队列区整块不渲染，因此也没有恢复文字链（暂停态改由发送键体现）。
@@ -9891,5 +11174,1797 @@ describe("OpenCode 原生路径第二轮返工回归（Bug 2/4/5/6）", () => {
       expect(screen.getByTestId("native-mode-current")).toHaveTextContent("plan");
     });
     expect(screen.queryByTestId("native-mode-error")).toBeNull();
+  });
+});
+
+describe("macOS 归属与 Unix 服务桥诊断摘要（后端真实状态词对齐）", () => {
+  it.each([
+    {
+      label: "未登记构建 + observed + connected",
+      evidence: {
+        observerState: "observed",
+        h02Applicable: false,
+        verificationState: "unexecuted",
+        bridgeState: "connected",
+        reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+      },
+      observerKey: "mobile.openCodeNative.route.macAdmissionEvidence.observerObserved",
+      verificationKey: "mobile.openCodeNative.route.macAdmissionEvidence.buildUnverified",
+      bridgeKey: "mobile.openCodeNative.route.macAdmissionEvidence.bridgeConnected",
+    },
+    {
+      label: "已登记构建 + observed + unexecuted + absent",
+      evidence: {
+        observerState: "observed",
+        h02Applicable: true,
+        verificationState: "unexecuted",
+        bridgeState: "absent",
+        reasonCode: null,
+      },
+      observerKey: "mobile.openCodeNative.route.macAdmissionEvidence.observerObserved",
+      verificationKey: "mobile.openCodeNative.route.macAdmissionEvidence.stateUnexecuted",
+      bridgeKey: "mobile.openCodeNative.route.macAdmissionEvidence.bridgeOnlyUnavailable",
+    },
+    {
+      label: "缺少 boot + disconnected",
+      evidence: {
+        observerState: "observed_no_boot",
+        h02Applicable: false,
+        verificationState: "unexecuted",
+        bridgeState: "disconnected",
+        reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+      },
+      observerKey: "mobile.openCodeNative.route.macAdmissionEvidence.observerNoBoot",
+      verificationKey: "mobile.openCodeNative.route.macAdmissionEvidence.buildUnverified",
+      bridgeKey: "mobile.openCodeNative.route.macAdmissionEvidence.bridgeDisconnected",
+    },
+    {
+      label: "未观察到窗口 + bridge error",
+      evidence: {
+        observerState: "unobserved",
+        h02Applicable: false,
+        verificationState: "unexecuted",
+        bridgeState: "error",
+        reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+      },
+      observerKey: "mobile.openCodeNative.route.macAdmissionEvidence.observerUnobserved",
+      verificationKey: "mobile.openCodeNative.route.macAdmissionEvidence.buildUnverified",
+      bridgeKey: "mobile.openCodeNative.route.macAdmissionEvidence.bridgeError",
+    },
+    {
+      label: "插件重载 + 桥身份冲突",
+      evidence: {
+        observerState: "reloaded",
+        h02Applicable: false,
+        verificationState: "unexecuted",
+        bridgeState: "conflict",
+        reasonCode: "OC_BINDING_STALE",
+      },
+      observerKey: "mobile.openCodeNative.route.macAdmissionEvidence.observerReloaded",
+      verificationKey: "mobile.openCodeNative.route.macAdmissionEvidence.liveWindowFailed",
+      bridgeKey: "mobile.openCodeNative.route.macAdmissionEvidence.bridgeConflict",
+    },
+  ])("$label：不落入未知兜底", async ({ evidence, observerKey, verificationKey, bridgeKey }) => {
+    installFetch();
+    routes.view = nativeView({
+      serviceId: "svc-mac",
+      servicePid: 34705,
+      serviceUrl: "http://127.0.0.1:49374",
+      directory: "/Users/me/test",
+      routeReasonCode: evidence.reasonCode,
+      macosAdmissionEvidence: evidence,
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const toggle = await screen.findByTestId("native-connection-details-toggle");
+    fireEvent.click(toggle);
+    const block = await screen.findByTestId("native-macos-admission-evidence");
+    expect(block).toHaveTextContent(i18n.t(observerKey));
+    expect(block).toHaveTextContent(i18n.t(verificationKey));
+    expect(block).toHaveTextContent(i18n.t(bridgeKey));
+    expect(block).not.toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.macAdmissionEvidence.observer", {
+        state: i18n.t("mobile.openCodeNative.route.macAdmissionEvidence.stateUnknown"),
+      })
+    );
+    expect(block).not.toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.macAdmissionEvidence.bridge", {
+        state: i18n.t("mobile.openCodeNative.route.macAdmissionEvidence.stateUnknown"),
+      })
+    );
+  });
+});
+
+describe("R2-WP4 S1–S8 端到端连接诊断面板", () => {
+  const fullStages = (
+    overrides: Partial<
+      Record<
+        string,
+        { status: "ok" | "fail" | "pending" | "idle" | "skipped" | "closed"; reasonCode?: string }
+      >
+    > = {}
+  ) =>
+    [
+      { id: "S1", key: "observer", status: "ok" as const },
+      { id: "S2", key: "launch_form", status: "ok" as const, reasonCode: "managed" },
+      { id: "S3", key: "tcp_peer", status: "ok" as const, reasonCode: "peer_matched" },
+      { id: "S4", key: "service_discovery", status: "ok" as const },
+      { id: "S5", key: "service_bridge", status: "ok" as const, reasonCode: "bridge_confirmed" },
+      { id: "S6", key: "key_and_contract", status: "ok" as const, reasonCode: "ready" },
+      { id: "S7", key: "remote_view_sse", status: "ok" as const, reasonCode: "view_synced" },
+      { id: "S8", key: "action_pipeline", status: "idle" as const },
+    ].map((stage) => ({ ...stage, ...(overrides[stage.id] ?? {}) }));
+
+  const stage8 = () =>
+    screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S8"]');
+  it.each(["zh", "en"])("T12g2 %s 未确认中性展示，确证拒绝仍是失败", async (language) => {
+    await i18n.changeLanguage(language);
+    try {
+      installFetch();
+      routes.view = nativeView({
+        connectivityStages: fullStages({
+          S8: { status: "fail", reasonCode: "upstream_sent_unconfirmed" },
+        }),
+      });
+      const serialized = JSON.stringify(routes.view);
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      expect(stage8()).toHaveAttribute("data-stage-status", "fail");
+      expect(stage8()).toHaveTextContent(language === "zh" ? "待核对" : "Needs verification");
+      expect(stage8()).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.connectivity.reasons.upstream_sent_unconfirmed")
+      );
+      expect(stage8()).not.toHaveTextContent(/✕|✓|失败|Failed/);
+      expect(stage8()?.querySelector(".text-red-600")).toBeNull();
+      expect(JSON.stringify(routes.view)).toBe(serialized);
+      routes.view = nativeView({
+        revision: 2,
+        connectivityStages: fullStages({ S8: { status: "fail", reasonCode: "d24_blocked" } }),
+      });
+      await act(async () => MockEventSource.latest().emit("revision", "2"));
+      await waitFor(() => expect(stage8()).toHaveTextContent("✕"));
+      expect(stage8()).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.connectivity.statuses.fail")
+      );
+      expect(actionBodies).toHaveLength(0);
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it.each([200, 409, 503])("T12g2 %i 迟到回包不得反盖 SSE 已确认的队首", async (status) => {
+    installFetch();
+    routes.view = nativeView({
+      connectivityStages: fullStages({ S8: { status: "pending", reasonCode: "queued_busy" } }),
+    });
+    routes.actionHang = true;
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    expect(stage8()).toHaveAttribute("data-stage-status", "pending");
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "一次" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    routes.view = nativeView({
+      revision: 2,
+      connectivityStages: fullStages({ S8: { status: "ok", reasonCode: "confirmed" } }),
+    });
+    await act(async () => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "ok"));
+    const reads = viewCalls;
+    await act(async () => MockEventSource.latest().emit("revision", "2"));
+    expect(viewCalls).toBe(reads);
+    routes.viewHangCount = 1;
+    await finishAction(
+      {
+        actionId: JSON.parse(actionBodies[0]).actionId,
+        state: "queued",
+        error: "OC_GATE_SEMANTICS_UNPROVEN",
+        connectivityStages: fullStages({
+          S8:
+            status === 200
+              ? { status: "pending", reasonCode: "queued_busy" }
+              : { status: "fail", reasonCode: "preflight_blocked" },
+        }),
+      },
+      status
+    );
+    expect(stage8()).toHaveAttribute("data-stage-status", "ok");
+    expect(stage8()).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.confirmed")
+    );
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it("T12g2 同基线新撤回先返回，较早发送不能覆盖其拒绝", async () => {
+    installFetch();
+    routes.view = nativeView({ connectivityStages: fullStages() });
+    routes.outbox = {
+      sessionId: "sess-1",
+      revision: 1,
+      paused: false,
+      items: [
+        {
+          actionId: "old",
+          owner: "tuvis",
+          state: "queued",
+          textSummary: "旧稿",
+          attachmentCount: 0,
+        },
+      ],
+    };
+    routes.actionHang = true;
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "一次" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    routes.actionStatus = 503;
+    routes.actionBody = {
+      error: "OC_READ_BUSY",
+      connectivityStages: fullStages({ S8: { status: "fail", reasonCode: "preflight_blocked" } }),
+    };
+    fireEvent.click(await screen.findByTestId("outbox-retract-old"));
+    await waitFor(() => expect(actionBodies).toHaveLength(2));
+    await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "fail"));
+    routes.viewHangCount = 1;
+    await finishAction({
+      actionId: JSON.parse(actionBodies[0]).actionId,
+      state: "confirmed",
+      connectivityStages: fullStages({ S8: { status: "ok", reasonCode: "confirmed" } }),
+    });
+    expect(stage8()).toHaveAttribute("data-stage-status", "fail");
+    expect(actionBodies).toHaveLength(2);
+  });
+
+  it.each(["full", "partial", "absent"])(
+    "T12g2 新读错误 %s 不混入过去成功阶段，正文仍在且写门关闭",
+    async (mode) => {
+      installFetch();
+      routes.view = {
+        ...nativeView({
+          messages: [
+            {
+              seq: 0,
+              role: "assistant",
+              kind: "assistant",
+              content: "原窗口保留正文",
+              collapsed: false,
+            },
+          ],
+        }),
+        connectivityStages: fullStages({ S8: { status: "ok", reasonCode: "confirmed" } }),
+      };
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      expect(stage8()).toHaveAttribute("data-stage-status", "ok");
+      fireEvent.click(screen.getByTestId("native-messages-toggle"));
+      const failed = fullStages({
+        S3: { status: "fail", reasonCode: "proxy_forwards_to_opencode" },
+        S5: { status: "fail", reasonCode: "bridge_not_started" },
+        S8: { status: "skipped" },
+      });
+      routes.viewStatus = 500;
+      routes.viewBody = {
+        error: "OC_TRANSPORT_FAILED",
+        connectivityStages:
+          mode === "full"
+            ? failed
+            : mode === "partial"
+              ? failed.filter((s) => s.id === "S5")
+              : undefined,
+      };
+      await act(async () => MockEventSource.latest().emit("revision", "2"));
+      await screen.findByTestId("native-retry");
+      expect(screen.getByText("原窗口保留正文")).toBeVisible();
+      expect(screen.getByTestId("native-send")).toBeDisabled();
+      const block = screen.queryByTestId("native-connectivity-stages");
+      if (mode === "absent") expect(block).toBeNull();
+      else {
+        expect(block?.querySelector('[data-stage-id="S5"]')).toHaveAttribute(
+          "data-stage-status",
+          "fail"
+        );
+        if (mode === "full")
+          expect(block?.querySelector('[data-stage-id="S3"]')).toHaveAttribute(
+            "data-stage-status",
+            "fail"
+          );
+        else expect(block?.querySelectorAll("[data-stage-id]")).toHaveLength(1);
+      }
+      expect(actionBodies).toHaveLength(0);
+    }
+  );
+
+  it("T12g2 断线错误带有较新 S8，旧确认不能取代它，恢复后以正式读为准", async () => {
+    installFetch();
+    routes.view = nativeView({
+      connectivityStages: fullStages({ S8: { status: "ok", reasonCode: "confirmed" } }),
+    });
+    routes.actionHang = true;
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "只写一次" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    routes.viewStatus = 500;
+    routes.viewBody = {
+      error: "OC_TRANSPORT_FAILED",
+      connectivityStages: fullStages({
+        S8: { status: "fail", reasonCode: "upstream_sent_unconfirmed" },
+      }),
+    };
+    await act(async () => MockEventSource.latest().emit("revision", "2"));
+    await screen.findByTestId("native-retry");
+    expect(stage8()).toHaveTextContent("待核对");
+    await finishAction(
+      {
+        error: "OC_GATE_SEMANTICS_UNPROVEN",
+        connectivityStages: fullStages({ S8: { status: "fail", reasonCode: "d24_blocked" } }),
+      },
+      409
+    );
+    expect(stage8()).toHaveTextContent("待核对");
+    routes.viewStatus = undefined;
+    routes.view = nativeView({
+      revision: 2,
+      connectivityStages: fullStages({ S8: { status: "pending", reasonCode: "acknowledged" } }),
+    });
+    fireEvent.click(screen.getByTestId("native-retry"));
+    await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "pending"));
+    expect(stage8()).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.acknowledged")
+    );
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it("T12g2 新点击淘汰上次预检，旧版无 S8 时不伪造新结果", async () => {
+    installFetch();
+    routes.view = nativeView({ connectivityStages: fullStages() });
+    routes.actionStatus = 409;
+    routes.actionBody = {
+      error: "OC_GATE_SEMANTICS_UNPROVEN",
+      connectivityStages: fullStages({ S8: { status: "fail", reasonCode: "d24_blocked" } }),
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "草稿" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "fail"));
+    routes.actionStatus = undefined;
+    routes.actionHang = true;
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(2));
+    expect(stage8()).toHaveAttribute("data-stage-status", "idle");
+    await finishAction({ actionId: JSON.parse(actionBodies[1]).actionId, state: "unconfirmed" });
+    expect(stage8()).toHaveAttribute("data-stage-status", "idle");
+    expect(actionBodies).toHaveLength(2);
+  });
+
+  it("T12g2 独立答题的同基线 200 待核对仍保留恢复锚", async () => {
+    installFetch();
+    routes.view = writableView([nativeForm()], { connectivityStages: fullStages() });
+    routes.actionHang = true;
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    fireEvent.click(optionButton("q0", "q0-red"));
+    fireEvent.click(screen.getByTestId("opencode-q-submit"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    const { actionId } = JSON.parse(actionBodies[0]);
+    await finishAction({
+      actionId,
+      state: "unconfirmed",
+      connectivityStages: fullStages({
+        S8: { status: "fail", reasonCode: "upstream_sent_unconfirmed" },
+      }),
+    });
+    expect(stage8()).toHaveTextContent("待核对");
+    expect(screen.getByTestId("opencode-q-receipt")).toHaveAttribute("data-kind", "unknown");
+    expect(readActionAnchors("sess-1").map((a) => a.actionId)).toEqual([actionId]);
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it.each(["binding", "window"])("T12g2 切换 %s 后旧 409 不得污染新目标", async (target) => {
+    installFetch();
+    routes.view = nativeView({ connectivityStages: fullStages() });
+    routes.actionHang = true;
+    const panel = (id: string) => <OpenCodeNativePanel sessionId="sess-1" windowIdentity={id} />;
+    const mounted = render(panel("first"));
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "旧稿" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    routes.view = nativeView({
+      revision: 2,
+      bindingToken: "bind_B",
+      connectivityStages: fullStages({ S8: { status: "pending", reasonCode: "acknowledged" } }),
+    });
+    if (target === "window") mounted.rerender(panel("second"));
+    else await act(async () => MockEventSource.latest().emit("revision", "2"));
+    await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "pending"));
+    await finishAction(
+      {
+        error: "OC_GATE_SEMANTICS_UNPROVEN",
+        connectivityStages: fullStages({ S8: { status: "fail", reasonCode: "d24_blocked" } }),
+      },
+      409
+    );
+    expect(stage8()).toHaveAttribute("data-stage-status", "pending");
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it.each(["unconfirmed", "answer", "acknowledged", "queued", "wrong-id", "error"])(
+    "T12g2 F1 实际无阶段 %s 不沿用上次确认",
+    async (kind) => {
+      installFetch();
+      const answer = kind === "answer";
+      const stages = fullStages({ S8: { status: "ok", reasonCode: "confirmed" } });
+      routes.view = answer
+        ? writableView([nativeForm()], { connectivityStages: stages })
+        : nativeView({ connectivityStages: stages });
+      routes.actionHang = true;
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      expect(stage8()).toHaveAttribute("data-stage-status", "ok");
+      if (answer) {
+        fireEvent.click(optionButton("q0", "q0-red"));
+        fireEvent.click(screen.getByTestId("opencode-q-submit"));
+      } else {
+        fireEvent.change(screen.getByTestId("native-input"), { target: { value: "当次正文" } });
+        fireEvent.click(screen.getByTestId("native-send"));
+      }
+      await waitFor(() => expect(actionBodies).toHaveLength(1));
+      const { actionId } = JSON.parse(actionBodies[0]);
+      routes.viewHangCount = 1;
+      await finishAction(
+        kind === "error"
+          ? { error: "OC_TRANSPORT_FAILED" }
+          : {
+              actionId: kind === "wrong-id" ? "not-mine" : actionId,
+              state: answer ? "unconfirmed" : kind === "wrong-id" ? "confirmed" : kind,
+            },
+        kind === "error" ? 500 : 200
+      );
+      if (answer) {
+        expect(screen.getByTestId("opencode-q-receipt")).toHaveAttribute("data-kind", "unknown");
+        expect(readActionAnchors("sess-1").map((a) => a.actionId)).toEqual([actionId]);
+      } else if (kind === "unconfirmed" || kind === "wrong-id" || kind === "error") {
+        expect(sessionStorage.getItem("tuvis.opencodeNative.action.sess-1")).toBe(actionId);
+        expect(screen.getByTestId("native-input")).toHaveValue("当次正文");
+      }
+      expect(stage8()).toBeNull();
+      expect(
+        screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S3"]')
+      ).toHaveAttribute("data-stage-status", "ok");
+      if (kind === "unconfirmed") {
+        expect(viewCalls).toBe(1);
+        routes.viewHangCount = 0;
+        routes.view = { ...routes.view!, revision: 2 };
+        await act(async () => MockEventSource.latest().emit("revision", "2"));
+        await waitFor(() => expect(stage8()).toHaveAttribute("data-stage-status", "ok"));
+      }
+      expect(actionBodies).toHaveLength(1);
+    }
+  );
+
+  it.each(["detach", "pair", "epoch"])(
+    "T12g2 F1 旧读 %s 迟到错误保留新本地撤回诊断，新读失败再替换",
+    async (mode) => {
+      installFetch();
+      routes.view = nativeView({ connectivityStages: fullStages() });
+      routes.outbox = {
+        sessionId: "sess-1",
+        revision: 1,
+        paused: false,
+        items: [
+          {
+            actionId: "old",
+            owner: "tuvis",
+            state: "queued",
+            textSummary: "未发",
+            attachmentCount: 0,
+          },
+        ],
+      };
+      const panel = (detached = false, epoch = 0) => (
+        <OpenCodeWindowDetachedContext.Provider
+          value={{ windowDetached: detached, windowReadEpoch: epoch }}
+        >
+          <OpenCodeNativePanel sessionId="sess-1" windowIdentity={"f1-" + mode} />
+        </OpenCodeWindowDetachedContext.Provider>
+      );
+      const mounted = render(panel());
+      try {
+        fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+        routes.viewHangCount = 1;
+        await act(async () => MockEventSource.latest().emit("revision", "2"));
+        await waitFor(() => expect(viewReleases).toHaveLength(1));
+        if (mode === "pair") act(() => advancePairingEpoch());
+        else if (mode === "epoch") mounted.rerender(panel(false, 1));
+        else {
+          mounted.rerender(panel(true));
+          mounted.rerender(panel());
+        }
+        routes.actionStatus = 503;
+        routes.actionBody = {
+          error: "OC_READ_BUSY",
+          connectivityStages: fullStages({
+            S8: { status: "fail", reasonCode: "preflight_blocked" },
+          }),
+        };
+        fireEvent.click(await screen.findByTestId("outbox-retract-old"));
+        await waitFor(() =>
+          expect(stage8()).toHaveTextContent(
+            i18n.t("mobile.openCodeNative.route.connectivity.reasons.preflight_blocked")
+          )
+        );
+        routes.viewStatus = mode === "pair" ? 409 : 500;
+        routes.viewBody = {
+          error: "OC_TRANSPORT_FAILED",
+          connectivityStages: fullStages({
+            S3: { status: "fail", reasonCode: "proxy_forwards_to_opencode" },
+            S5: { status: "fail", reasonCode: "bridge_not_started" },
+            S8: { status: "fail", reasonCode: "d24_blocked" },
+          }),
+        };
+        await act(async () => viewReleases.shift()!());
+        await screen.findByTestId("native-retry");
+        expect(screen.getByTestId("native-send")).toBeDisabled();
+        expect(stage8()).toHaveTextContent(
+          i18n.t("mobile.openCodeNative.route.connectivity.reasons.preflight_blocked")
+        );
+        expect(
+          screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S5"]')
+        ).toBeNull();
+        expect(viewCalls).toBe(2);
+        fireEvent.click(screen.getByTestId("native-retry"));
+        await waitFor(() =>
+          expect(stage8()).toHaveTextContent(
+            i18n.t("mobile.openCodeNative.route.connectivity.reasons.d24_blocked")
+          )
+        );
+        for (const id of ["S3", "S5"])
+          expect(
+            screen
+              .getByTestId("native-connectivity-stages")
+              .querySelector('[data-stage-id="' + id + '"]')
+          ).toHaveAttribute("data-stage-status", "fail");
+        expect(viewCalls).toBe(3);
+        expect(actionBodies).toHaveLength(1);
+      } finally {
+        mounted.unmount();
+        resetPairingEpochForTests();
+      }
+    }
+  );
+
+  it.each(["zh", "en"])("T12g2 F1 %s 过期物理证据标为上次读取，恢复时去除", async (language) => {
+    await i18n.changeLanguage(language);
+    try {
+      installFetch();
+      routes.view = nativeView({
+        attributionTrack: "physical_v2",
+        admissionEvidence: {
+          version: 1,
+          bridge: "confirmed",
+          ownership: "verified",
+          generationReady: true,
+        },
+        connectivityStages: fullStages(),
+      });
+      const panel = (windowDetached = false) => (
+        <OpenCodeNativePanel
+          sessionId="sess-1"
+          windowIdentity="window-a"
+          windowDetached={windowDetached}
+        />
+      );
+      const mounted = render(panel());
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      const evidence = () => screen.getByTestId("native-admission-evidence");
+      const label = language === "zh" ? "上次读取" : "Previous reading";
+      expect(evidence()).not.toHaveTextContent(label);
+      expect(evidence()).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.admissionEvidence.bridgeConfirmed")
+      );
+      mounted.rerender(panel(true));
+      expect(within(evidence()).getByText(new RegExp(label))).toBeVisible();
+      mounted.rerender(panel());
+      routes.viewStatus = 500;
+      await act(async () => MockEventSource.latest().emit("revision", "2"));
+      await screen.findByTestId("native-retry");
+      expect(within(evidence()).getByText(new RegExp(label))).toBeVisible();
+      routes.viewStatus = undefined;
+      fireEvent.click(screen.getByTestId("native-retry"));
+      await waitFor(() => expect(evidence()).not.toHaveTextContent(label));
+      expect(actionBodies).toHaveLength(0);
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it.each(["old", "current"])("T12g2 F1 读忙截止只展示 %s 请求自身代次", async (mode) => {
+    installFetch();
+    routes.view = nativeView({ connectivityStages: fullStages() });
+    const panel = (windowDetached = false) => (
+      <OpenCodeNativePanel
+        sessionId="sess-1"
+        windowIdentity="busy-window"
+        windowDetached={windowDetached}
+      />
+    );
+    const mounted = render(panel());
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    vi.useFakeTimers();
+    try {
+      routes.viewStatus = 503;
+      routes.viewBody = {
+        error: "OC_READ_BUSY",
+        connectivityStages: fullStages({
+          S5: { status: "fail", reasonCode: "bridge_not_started" },
+        }),
+      };
+      await act(async () => MockEventSource.latest().emit("revision", "2"));
+      expect(viewCalls).toBe(2);
+      expect(screen.getByTestId("native-send")).toBeDisabled();
+      if (mode === "old") {
+        mounted.rerender(panel(true));
+        mounted.rerender(panel());
+      }
+      routes.viewStatus = undefined;
+      routes.viewHangCount = 1;
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.getByTestId("native-retry")).toBeVisible();
+      expect(screen.getByTestId("native-send")).toBeDisabled();
+      const block = screen.queryByTestId("native-connectivity-stages");
+      if (mode === "old") expect(block).toBeNull();
+      else
+        expect(block?.querySelector('[data-stage-id="S5"]')).toHaveAttribute(
+          "data-stage-status",
+          "fail"
+        );
+      expect(viewCalls).toBe(3);
+      expect(actionBodies).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["zh", "en"])("T12g2 F1 %s 无阶段回包也撤下旧失败和旧结案", async (language) => {
+    await i18n.changeLanguage(language);
+    try {
+      installFetch();
+      routes.view = nativeView({
+        connectivityStages: fullStages({
+          S8:
+            language === "zh"
+              ? { status: "fail", reasonCode: "d24_blocked" }
+              : { status: "closed", reasonCode: "settled" },
+        }),
+      });
+      routes.actionHang = true;
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      expect(stage8()).toHaveAttribute("data-stage-status", language === "zh" ? "fail" : "closed");
+      fireEvent.change(screen.getByTestId("native-input"), { target: { value: "保留" } });
+      fireEvent.click(screen.getByTestId("native-send"));
+      await waitFor(() => expect(actionBodies).toHaveLength(1));
+      await finishAction({ actionId: JSON.parse(actionBodies[0]).actionId, state: "unconfirmed" });
+      expect(stage8()).toBeNull();
+      expect(viewCalls).toBe(1);
+      expect(actionBodies).toHaveLength(1);
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("1. 200 OK 可写态携带 peer_matched_with_proxy_exempt 时渲染可折叠连接详情与 S1–S8", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      bindingRequired: false,
+      connectivityStages: fullStages({
+        S3: { status: "ok", reasonCode: "peer_matched_with_proxy_exempt" },
+      }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const toggle = await screen.findByTestId("native-connection-details-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    const block = await screen.findByTestId("native-connectivity-stages");
+    expect(block.querySelectorAll("[data-stage-id]")).toHaveLength(8);
+    expect(block.querySelector('[data-stage-id="S3"]')).toHaveAttribute("data-stage-status", "ok");
+    expect(block).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.peer_matched_with_proxy_exempt")
+    );
+  });
+
+  it("2. 200 OK 只读降级态精确展示 S3 代理转发失败与 S5 服务桥未启动，且 S4/S7 正常", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      routeReasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+      bindingRequired: true,
+      connectivityStages: fullStages({
+        S3: { status: "fail", reasonCode: "proxy_forwards_to_opencode" },
+        S5: { status: "fail", reasonCode: "bridge_not_started" },
+      }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const block = await screen.findByTestId("native-connectivity-stages");
+    expect(block.querySelector('[data-stage-id="S3"]')).toHaveAttribute(
+      "data-stage-status",
+      "fail"
+    );
+    expect(block.querySelector('[data-stage-id="S4"]')).toHaveAttribute("data-stage-status", "ok");
+    expect(block.querySelector('[data-stage-id="S5"]')).toHaveAttribute(
+      "data-stage-status",
+      "fail"
+    );
+    expect(block.querySelector('[data-stage-id="S7"]')).toHaveAttribute("data-stage-status", "ok");
+    expect(block).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.proxy_forwards_to_opencode")
+    );
+    expect(block).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.bridge_not_started")
+    );
+  });
+
+  it("3. 409 加载错误（view === null）仍渲染可折叠连接详情与 S1–S8", async () => {
+    installFetch();
+    routes.viewStatus = 409;
+    routes.viewBody = {
+      error: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+      reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+      reason: "tcp_peer_rejected:multi_opencode_peers",
+      connectivityStages: fullStages({
+        S3: { status: "fail", reasonCode: "multi_opencode_peers" },
+        S4: { status: "skipped" },
+        S5: { status: "skipped" },
+        S6: { status: "skipped" },
+        S7: { status: "skipped" },
+      }),
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    await screen.findByTestId("native-load-error");
+    const toggle = await screen.findByTestId("native-connection-details-toggle");
+    fireEvent.click(toggle);
+    const block = await screen.findByTestId("native-connectivity-stages");
+    expect(block.querySelectorAll("[data-stage-id]")).toHaveLength(8);
+    expect(block.querySelector('[data-stage-id="S3"]')).toHaveAttribute(
+      "data-stage-status",
+      "fail"
+    );
+    expect(block.querySelector('[data-stage-id="S4"]')).toHaveAttribute(
+      "data-stage-status",
+      "skipped"
+    );
+    expect(block).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.multi_opencode_peers")
+    );
+  });
+
+  it("4. 动作返回错误携带 S8=fail(d24_blocked) 时立即更新面板 S8 状态", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      bindingRequired: false,
+      connectivityStages: fullStages(),
+    });
+    routes.actionStatus = 409;
+    routes.actionBody = {
+      error: "OC_GATE_SEMANTICS_UNPROVEN",
+      reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+      reason: "blocked by D24",
+      connectivityStages: fullStages({
+        S8: { status: "fail", reasonCode: "d24_blocked" },
+      }),
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "hello world" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    await waitFor(() => {
+      const block = screen.getByTestId("native-connectivity-stages");
+      expect(block.querySelector('[data-stage-id="S8"]')).toHaveAttribute(
+        "data-stage-status",
+        "fail"
+      );
+      expect(block).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.connectivity.reasons.d24_blocked")
+      );
+    });
+  });
+
+  it("4b. 基线 S8 已是非 idle（ok/confirmed）时，动作错误仍立即覆盖为 fail(d24_blocked)", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      bindingRequired: false,
+      connectivityStages: fullStages({
+        S8: { status: "ok", reasonCode: "confirmed" },
+      }),
+    });
+    routes.actionStatus = 409;
+    routes.actionBody = {
+      error: "OC_GATE_SEMANTICS_UNPROVEN",
+      reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+      reason: "blocked by D24",
+      connectivityStages: fullStages({
+        S8: { status: "fail", reasonCode: "d24_blocked" },
+      }),
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const initialBlock = await screen.findByTestId("native-connectivity-stages");
+    expect(initialBlock.querySelector('[data-stage-id="S8"]')).toHaveAttribute(
+      "data-stage-status",
+      "ok"
+    );
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "hello world" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => {
+      const block = screen.getByTestId("native-connectivity-stages");
+      expect(block.querySelector('[data-stage-id="S8"]')).toHaveAttribute(
+        "data-stage-status",
+        "fail"
+      );
+      expect(block).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.connectivity.reasons.d24_blocked")
+      );
+    });
+  });
+
+  it("修订预检失败只覆盖本次 S8，下一次 GET 恢复原窗回执", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      bindingRequired: false,
+      connectivityStages: fullStages({ S8: { status: "ok", reasonCode: "confirmed" } }),
+    });
+    routes.actionStatus = 409;
+    routes.actionBody = {
+      error: "OC_BINDING_STALE",
+      reasonCode: "OC_BINDING_STALE",
+      reason: "the capability revision changed",
+      connectivityStages: fullStages().map(({ id, key }) =>
+        id === "S8"
+          ? { id, key, status: "fail", reasonCode: "preflight_blocked" }
+          : { id, key, status: "skipped" }
+      ),
+    };
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const s8 = () =>
+      screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S8"]');
+    expect(s8()).toHaveAttribute("data-stage-status", "ok");
+    routes.viewHangCount = 1;
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() =>
+      expect(s8()).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.route.connectivity.reasons.preflight_blocked")
+      )
+    );
+    await waitFor(() => expect(viewReleases).toHaveLength(1));
+    expect(
+      screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S3"]')
+    ).toHaveAttribute("data-stage-status", "ok");
+    act(() => viewReleases.shift()!());
+    await waitFor(() => expect(s8()).toHaveAttribute("data-stage-status", "ok"));
+  });
+
+  it("r3_diagnostics prefers Mac physical evidence and keeps idle distinct from eligibility", async () => {
+    installFetch();
+    const evidence = {
+      version: 1,
+      launchForm: "managed",
+      serviceTopology: "registered",
+      bridge: "absent",
+      ownership: "unverified",
+      generationReady: false,
+      contractSha256: "abc123",
+    } as const;
+    routes.view = nativeView({
+      route: "opencode_native",
+      attributionTrack: "physical_v2",
+      windowsAdmissionEvidence: { ...evidence, generationReady: true },
+      admissionEvidence: evidence,
+      connectivityStages: fullStages({ S8: { status: "idle" } }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    expect(screen.queryByText(/Windows 准入/)).toBeNull();
+    const block = screen.getByTestId("native-admission-evidence");
+    expect(block).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.admissionEvidence.notReady")
+    );
+    expect(block).not.toHaveTextContent("未安装");
+    expect(screen.getByTestId("native-connectivity-stages")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.connectivity.reasons.idle")
+    );
+  });
+
+  it("r3_diagnostics keeps Windows evidence but does not promote a shared window or leak raw bridge errors", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      routeReasonCode: "OC_WINDOW_SCOPE_SHARED",
+      windowsAdmissionEvidence: {
+        bridge: "failed",
+        bridgeReason: "/Users/private/secret",
+        ownership: "verified",
+        generationReady: true,
+        operations: [
+          { operation: "send", allowed: true, contractSupported: true, admissionRecorded: true },
+        ],
+      },
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const block = screen.getByTestId("native-windows-admission-evidence");
+    expect(block).not.toHaveTextContent("/Users/private");
+    expect(within(block).getByTestId("native-admission-op-send")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.errors.windowScopeShared")
+    );
+  });
+
+  it("r3_diagnostics a Send-only refusal does not hide an independently available operation", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      bindingRequired: false,
+      routeReasonCode: "OC_CONTRACT_MISSING",
+      operationDecisions: { stop_session: { compatibility: "supported", allowed: true } },
+      admissionEvidence: {
+        bridge: "confirmed",
+        ownership: "verified",
+        generationReady: true,
+        operations: [
+          {
+            operation: "stop_session",
+            allowed: true,
+            contractSupported: true,
+            admissionRecorded: false,
+          },
+        ],
+      },
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    expect(screen.getByTestId("native-admission-op-stop_session")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.admissionEvidence.operationRow", {
+        operation: "stop_session",
+        contract: i18n.t("mobile.openCodeNative.route.admissionEvidence.yes"),
+        admission: i18n.t("mobile.openCodeNative.route.admissionEvidence.no"),
+        allowed: i18n.t("mobile.openCodeNative.route.admissionEvidence.yes"),
+      })
+    );
+  });
+
+  it.each([
+    ["read_messages", "messagesUnavailable"],
+    ["read_agents", "agentsUnavailable"],
+    ["read_inbox", "inboxUnavailable"],
+    ["read_pending", "pendingUnavailable"],
+  ])(
+    "r3_diagnostics_fix1 %s failure and stale refresh cannot claim availability",
+    async (operation, failure) => {
+      installFetch();
+      const other = operation === "read_messages" ? "read_agents" : "read_messages";
+      const row = (key: string) => ({
+        operation: key,
+        allowed: true,
+        contractSupported: true,
+        admissionRecorded: false,
+      });
+      const cap = { allowed: true, evidence: "contract" };
+      routes.view = nativeView({
+        route: "opencode_native",
+        [failure]: "OC_TRANSPORT_FAILED",
+        capabilities: { [operation]: cap, [other]: cap },
+        admissionEvidence: { operations: [row(operation), row(other)] },
+      });
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      const check = (key: string, allowed: boolean) =>
+        expect(screen.getByTestId("native-admission-op-" + key)).toHaveTextContent(
+          i18n.t("mobile.openCodeNative.route.admissionEvidence.operationRow", {
+            operation: key,
+            contract: i18n.t("mobile.openCodeNative.route.admissionEvidence.yes"),
+            admission: i18n.t("mobile.openCodeNative.route.admissionEvidence.no"),
+            allowed: i18n.t(
+              allowed
+                ? "mobile.openCodeNative.route.admissionEvidence.yes"
+                : "mobile.openCodeNative.route.admissionEvidence.no"
+            ),
+          })
+        );
+      check(operation, false);
+      check(other, true);
+      routes.viewStatus = 500;
+      act(() => MockEventSource.latest().emit("revision", "43"));
+      await screen.findByTestId("native-load-error");
+      check(other, false);
+    }
+  );
+
+  it.each(["dispatching", "acknowledged", "settled"] as const)(
+    "r3_diagnostics_fix1 S8 %s is not confirmed",
+    async (reasonCode) => {
+      installFetch();
+      const status = reasonCode === "settled" ? "closed" : "pending";
+      routes.view = nativeView({
+        route: "opencode_native",
+        connectivityStages: fullStages({ S8: { status, reasonCode } }),
+      });
+      render(<OpenCodeNativePanel sessionId="sess-1" />);
+      fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+      const row = screen
+        .getByTestId("native-connectivity-stages")
+        .querySelector('[data-stage-id="S8"]');
+      expect(row).toHaveAttribute("data-stage-status", status);
+      expect(row).toHaveTextContent(
+        i18n.t(`mobile.openCodeNative.route.connectivity.reasons.${reasonCode}`)
+      );
+    }
+  );
+
+  it("r3_diagnostics_fix2 independent /agents read failure and recovery", async () => {
+    installFetch();
+    const base = nativeView({
+      revision: 1,
+      route: "opencode_native",
+      capabilities: { read_agents: { allowed: true, evidence: "contract" } },
+      admissionEvidence: {
+        operations: [
+          {
+            operation: "read_agents",
+            allowed: true,
+            contractSupported: true,
+            admissionRecorded: false,
+          },
+        ],
+      },
+    });
+    routes.view = base;
+    routes.agentsStatus = 500;
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/opencode/agents?"))).toBe(
+        true
+      )
+    );
+    const row = () => screen.getByTestId("native-admission-op-read_agents");
+    const copy = (allowed: boolean) =>
+      i18n.t("mobile.openCodeNative.route.admissionEvidence.operationRow", {
+        operation: "read_agents",
+        contract: i18n.t("mobile.openCodeNative.route.admissionEvidence.yes"),
+        admission: i18n.t("mobile.openCodeNative.route.admissionEvidence.no"),
+        allowed: i18n.t(
+          allowed
+            ? "mobile.openCodeNative.route.admissionEvidence.yes"
+            : "mobile.openCodeNative.route.admissionEvidence.no"
+        ),
+      });
+    await waitFor(() => expect(row()).toHaveTextContent(copy(false)));
+    expect(row()).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.route.admissionEvidence.readUnavailable")
+    );
+    routes.agentsStatus = undefined;
+    routes.agents = { current: "build", options: [{ id: "build", name: "Build" }] };
+    routes.view = { ...base, revision: 2 };
+    act(() => MockEventSource.latest().emit("revision", "2"));
+    await screen.findByTestId("native-mode-current");
+    await waitFor(() => expect(row()).toHaveTextContent(copy(true)));
+    expect(actionBodies).toHaveLength(0);
+  });
+
+  it("r3_diagnostics_fix2 generic settlement does not claim a read-only outcome", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      connectivityStages: fullStages({ S8: { status: "closed", reasonCode: "settled" } }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    expect(
+      screen.getByTestId("native-connectivity-stages").querySelector('[data-stage-id="S8"]')
+    ).not.toHaveTextContent(/只读结案|read-only verification/i);
+  });
+
+  it.each([
+    ["ok", "local_outbox_applied"],
+    ["ok", "agent_switched"],
+    ["ok", "interrupted"],
+    ["closed", "unknown_archived"],
+    ["fail", "upstream_sent_unconfirmed"],
+  ] as const)("r3_diagnostics_fix2 S8 %s renders %s separately", async (status, reasonCode) => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      connectivityStages: fullStages({ S8: { status, reasonCode } }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const row = screen
+      .getByTestId("native-connectivity-stages")
+      .querySelector('[data-stage-id="S8"]');
+    expect(row).toHaveAttribute("data-stage-status", status);
+    expect(row).toHaveTextContent(
+      i18n.t(`mobile.openCodeNative.route.connectivity.reasons.${reasonCode}`)
+    );
+  });
+
+  it("5. Minor #4：仅 S6=fail(OC_BINDING_KEY_UNAVAILABLE) 且无 dead admissionEvidence.reasonCode 时仍显示钥匙串重试横幅", async () => {
+    installFetch();
+    routes.view = nativeView({
+      route: "opencode_native",
+      routeReasonCode: null,
+      bindingRequired: true,
+      admissionEvidence: {
+        version: 1,
+        launchForm: "managed",
+        serviceTopology: "registered",
+        bridge: "unknown",
+        ownership: "verified",
+        generationReady: false,
+        contractSha256: "abc123",
+      },
+      connectivityStages: fullStages({
+        S5: { status: "skipped" },
+        S6: { status: "fail", reasonCode: "OC_BINDING_KEY_UNAVAILABLE" },
+      }),
+    });
+    render(<OpenCodeNativePanel sessionId="sess-1" />);
+    fireEvent.click(await screen.findByTestId("native-connection-details-toggle"));
+    const banner = await screen.findByTestId("native-binding-key-unavailable");
+    expect(banner).toBeInTheDocument();
+    expect(screen.getByTestId("native-binding-key-retry")).toBeInTheDocument();
+  });
+});
+
+it("r3_window_write_scope 同会话多窗仍可核对和取稿，暂停恢复和原生发送保持关闭", async () => {
+  installFetch();
+  routes.view = nativeView({
+    route: "opencode_native",
+    bindingRequired: false,
+    routeReasonCode: "OC_WINDOW_SCOPE_SHARED",
+    capabilities: {
+      send: { allowed: false, evidence: "", reasonCode: "OC_WINDOW_SCOPE_SHARED" },
+    },
+  });
+  routes.outbox = {
+    sessionId: "sess-1",
+    revision: 3,
+    paused: true,
+    items: [
+      {
+        actionId: "local1",
+        owner: "tuvis",
+        state: "queued",
+        textSummary: "待发",
+        reasonCode: "OC_WINDOW_SCOPE_SHARED",
+        attachmentCount: 0,
+      },
+      {
+        actionId: "native1",
+        owner: "native",
+        state: "unconfirmed",
+        textSummary: "结果未知",
+        attachmentCount: 0,
+      },
+    ],
+  };
+  routes.verify = { actionId: "native1", state: "unconfirmed" } as ActionView;
+  render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+  const queue = await screen.findByTestId("native-outbox");
+  expect(screen.getByTestId("native-send")).toBeDisabled();
+  expect(screen.getByTestId("outbox-pause")).toBeDisabled();
+  expect(screen.getByTestId("outbox-retract-local1")).toBeEnabled();
+  expect(screen.getByTestId("outbox-rebind-local1")).toBeDisabled();
+  expect(within(queue).getByText(/多窗|多个窗口/)).toBeVisible();
+  expect(screen.getByTestId("native-send-blocked")).toHaveTextContent(/多窗|多个窗口/);
+  fireEvent.click(screen.getByTestId("outbox-verify-native1"));
+  await waitFor(() => expect(verifyCalls).toBe(1));
+  expect(actionBodies).toHaveLength(0);
+});
+
+it("r3_shared_session 明示已核实共享的影响，诊断不能授权被拒操作", async () => {
+  installFetch();
+  routes.view = nativeView({
+    route: "opencode_native",
+    attributionTrack: "physical_v2",
+    bindingRequired: false,
+    admissionEvidence: { sharedSession: true },
+    operationDecisions: { send: { compatibility: "supported", allowed: false } },
+  });
+  render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+  expect(await screen.findByText(/此操作影响该会话的所有窗口/)).toBeVisible();
+  fireEvent.change(screen.getByTestId("native-input"), { target: { value: "共享消息" } });
+  expect(screen.getByTestId("native-send")).toBeDisabled();
+});
+
+it("r3_shared_session 允许原窗新鲜操作并提示共享附件类型", async () => {
+  installFetch();
+  routes.view = nativeView({
+    route: "opencode_native",
+    attributionTrack: "physical_v2",
+    bindingRequired: false,
+    admissionEvidence: { sharedSession: true },
+    operationDecisions: {
+      send: { compatibility: "supported", allowed: true },
+      attachments: { compatibility: "supported", allowed: true },
+    },
+  });
+  render(<OpenCodeNativePanel sessionId="sess-1" windowIdentity="window-a" />);
+  expect(await screen.findByText(/此操作影响该会话的所有窗口/)).toBeVisible();
+  fireEvent.change(screen.getByTestId("native-input"), { target: { value: "共享消息" } });
+  expect(screen.getByTestId("native-send")).toBeEnabled();
+  expect(screen.getByTestId("native-file-input")).toHaveAttribute("accept", "text/plain,image/png");
+});
+
+it("同窗模式修订变化先撤旧名单，迟到的旧读取不启用新修订", async () => {
+  installFetch();
+  const options = [
+    { id: "build", name: "Build" },
+    { id: "plan", name: "Plan" },
+  ];
+  routes.view = nativeView({ revision: 1, capabilityRevision: "cap-first" });
+  routes.agents = { current: "plan", options };
+  const fallback = fetchMock;
+  const pending: ((response: Response) => void)[] = [];
+  let reads = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/opencode/agents?") && ++reads > 1) {
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      }
+      return fallback(input, init);
+    })
+  );
+  render(<OpenCodeNativePanel sessionId="sess-1" />);
+  expect(await screen.findByTestId("native-mode-current")).toHaveTextContent("Plan");
+  fireEvent.change(screen.getByTestId("native-mode-select"), { target: { value: "build" } });
+  routes.view = nativeView({ revision: 2, capabilityRevision: "cap-second" });
+  act(() => MockEventSource.latest().emit("revision", "2"));
+  await waitFor(() => expect(pending.length).toBe(1));
+  expect(screen.queryByTestId("native-mode-current")).toBeNull();
+  expect(screen.queryByTestId("native-mode-switch")).toBeNull();
+  routes.view = nativeView({ revision: 3, capabilityRevision: "cap-third" });
+  act(() => MockEventSource.latest().emit("revision", "3"));
+  await waitFor(() => expect(pending.length).toBe(2));
+  await act(async () => pending[0](json({ current: "plan", options })));
+  expect(screen.queryByTestId("native-mode-current")).toBeNull();
+  expect(actionBodies).toHaveLength(0);
+  await act(async () => pending[1](json({ current: "build", options })));
+  expect(await screen.findByTestId("native-mode-current")).toHaveTextContent("Build");
+  expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+});
+
+it.each(["before", "during"])("图文取稿保留输入框附件和等待期间的新稿 %s", async (timing) => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  try {
+    const input = await renderNative({
+      capabilityRevision: "cap-original",
+      inbox: [
+        { id: "m", text: "图文正文", attachmentCount: 2, delivery: "queue", objectRevision: "obj" },
+      ],
+    });
+    routes.actionHang = true;
+    const attach = async () => {
+      fireEvent.change(screen.getByTestId("native-file-input"), {
+        target: { files: [new File(["abc"], "mine.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(attachmentChip("mine.txt").dataset.status).toBe("ready"));
+    };
+    if (timing === "before") await attach();
+    fireEvent.click(await screen.findByTestId("inbox-reedit-m"));
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    expect(confirm).toHaveBeenCalledTimes(timing === "before" ? 2 : 1);
+    if (timing === "during") await attach();
+    routes.view = nativeView({ capabilityRevision: "cap-original", inbox: [] });
+    await finishAction({
+      actionId: JSON.parse(actionBodies[0]).actionId,
+      state: "settled",
+      reasonCode: "inbox_cancelled",
+    });
+    expect(attachmentChip("mine.txt")).toBeVisible();
+    expect(input).toHaveValue(timing === "before" ? "图文正文" : "");
+    expect(actionBodies).toHaveLength(1);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+describe("逐窗首建回执", () => {
+  const request = {
+    kind: "permission" as const,
+    id: "first-permission",
+    title: "读取示例文件",
+    decisions: ["once", "reject"],
+    context_token: "first-context",
+  };
+  type Kind = "send" | "stop" | "decide" | "mode";
+  const panel = (windowDetached = false, autoVerifyDelayMs?: number) => (
+    <OpenCodeNativePanel
+      sessionId="sess-1"
+      windowIdentity="first-window"
+      autoVerifyDelayMs={autoVerifyDelayMs}
+      windowDetached={windowDetached}
+    />
+  );
+  async function start(
+    kind: Kind,
+    over: Partial<PublicNativeView> = {},
+    autoVerifyDelayMs?: number
+  ) {
+    installFetch();
+    routes.view = writableView(kind === "decide" ? [request] : [], {
+      routeVersion: null,
+      bindingRequired: false,
+      attributionTrack: "physical_v2",
+      serviceId: "first-service",
+      servicePid: 9102,
+      serviceUrl: "http://fixture.invalid",
+      directory: "/fixture/first",
+      admissionEvidence: { ownership: "verified", version: 1 },
+      capabilityRevision: "cap-before",
+      objectRevision: "round-before",
+      runtimeState: kind === "stop" ? "running" : "ready",
+      ...over,
+    });
+    routes.actionHang = true;
+    routes.agents = {
+      current: "build",
+      options: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+    };
+    const mounted = render(panel(false, autoVerifyDelayMs));
+    await waitForNativeView();
+    if (kind === "mode") {
+      fireEvent.change(await screen.findByTestId("native-mode-select"), {
+        target: { value: "plan" },
+      });
+      fireEvent.click(screen.getByTestId("native-mode-switch"));
+    } else if (kind === "decide")
+      fireEvent.click((await screen.findAllByTestId("native-decision"))[0]);
+    else if (kind === "stop") fireEvent.click(await screen.findByTestId("native-stop"));
+    else {
+      fireEvent.change(await screen.findByTestId("native-input"), { target: { value: "首稿" } });
+      fireEvent.click(screen.getByTestId("native-send"));
+    }
+    await waitFor(() => expect(actionBodies).toHaveLength(1));
+    return { actionId: JSON.parse(actionBodies[0]).actionId as string, mounted };
+  }
+  async function claim(over: Partial<PublicNativeView> = {}) {
+    const revision = routes.view!.revision + 1;
+    routes.view = {
+      ...routes.view!,
+      revision,
+      routeVersion: 1,
+      capabilityRevision: "cap-after",
+      ...over,
+    };
+    const before = viewCalls;
+    await act(async () => MockEventSource.latest().emit("revision", String(revision)));
+    expect(viewCalls).toBeGreaterThan(before);
+  }
+  for (const order of ["SSE先", "POST先"]) {
+    it.each([
+      ["send", "native-receipt-not-sent"],
+      ["decide", "native-decision-receipt"],
+      ["mode", "native-mode-error"],
+      ["stop", "native-stop-result"],
+    ] as const)(order + " %s 零写出保留本人拒绝反馈", async (kind, testId) => {
+      const { actionId } = await start(kind);
+      if (order === "SSE先") await claim();
+      await finishAction({ actionId, state: "not_sent", reasonCode: "OC_ACTION_CONFLICT" });
+      if (order === "POST先") await claim();
+      expect(screen.queryByTestId(testId)).toBeInTheDocument();
+      if (kind === "send") expect(screen.getByTestId("native-input")).toHaveValue("首稿");
+      expect(readActionAnchors("sess-1")).toEqual([]);
+      expect(actionBodies).toHaveLength(1);
+    });
+    it(order + " 停止定案按原回合反馈，下一回合清理", async () => {
+      const { actionId } = await start("stop");
+      if (order === "SSE先") await claim({ runtimeState: "ready" });
+      await finishAction({ actionId, state: "settled", reasonCode: "interrupted" });
+      if (order === "POST先") await claim({ runtimeState: "ready" });
+      expect(screen.queryByTestId("native-stop-result")).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.stop.interrupted")
+      );
+      await claim({ runtimeState: "running", objectRevision: "round-next" });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    });
+  }
+  it("SSE先 模式定案后按最新正式读更新", async () => {
+    const { actionId } = await start("mode");
+    await claim();
+    expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Build");
+    routes.agents = { ...routes.agents!, current: "plan" };
+    await finishAction({ actionId, state: "settled", reasonCode: "agent_switched" });
+    expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Plan");
+  });
+  it("SSE先 审批定案主动重读并移除已结卡", async () => {
+    const { actionId } = await start("decide");
+    await claim();
+    expect(screen.getByTestId("native-pending-permission")).toBeInTheDocument();
+    const reads = viewCalls;
+    routes.view = { ...routes.view!, pending: [] };
+    await finishAction({ actionId, state: "settled" });
+    expect(viewCalls).toBeGreaterThan(reads);
+    expect(screen.queryByTestId("native-pending-permission")).toBeNull();
+    expect(screen.queryAllByTestId("native-decision")).toHaveLength(0);
+  });
+
+  it.each(["stop", "mode", "decide", "send"] as const)("SSE先 %s 需核对且不重发", async (kind) => {
+    const { actionId } = await start(kind);
+    await claim();
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    if (kind === "stop") {
+      expect(screen.queryByTestId("native-stop-result")).toHaveTextContent(
+        i18n.t("mobile.openCodeNative.stop.readbackFailed")
+      );
+      fireEvent.click(screen.getByTestId("native-stop-dismiss"));
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    }
+    if (kind === "mode")
+      expect(screen.queryByTestId("native-mode-unconfirmed")).toBeInTheDocument();
+    if (kind === "decide")
+      expect(screen.queryByTestId("native-decision-receipt")).toHaveAttribute(
+        "data-kind",
+        "unknown"
+      );
+    if (kind === "send") {
+      expect(screen.getByTestId("native-verify")).toBeEnabled();
+      expect(screen.getByTestId("native-input")).toHaveValue("首稿");
+    } else expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+    expect(actionBodies).toHaveLength(1);
+  });
+  it.each(["confirmed", "acknowledged"] as const)("SSE先 发送 %s 只消费原稿", async (state) => {
+    const { actionId } = await start("send");
+    await claim();
+    fireEvent.change(screen.getByTestId("native-input"), { target: { value: "新稿" } });
+    await finishAction({ actionId, state, nativeId: "msg_original" });
+    expect(screen.getByTestId("native-input")).toHaveValue("新稿");
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    expect(actionBodies).toHaveLength(1);
+  });
+  it.each([
+    { routeVersion: 2 },
+    { serviceId: "other" },
+    { bindingRequired: true },
+    { admissionEvidence: { ownership: "verified", sharedSession: true } },
+    { directory: "" },
+  ])("不能用不完整或变化的身份续接 %j", async (over) => {
+    const { actionId } = await start("stop");
+    await claim(over);
+    await finishAction({ actionId, state: "settled", reasonCode: "interrupted" });
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    expect(actionBodies).toHaveLength(1);
+  });
+  it("同 ID 新审批不能借旧决定", async () => {
+    const { actionId } = await start("decide");
+    await claim({ pending: [{ ...request, context_token: "different" }] });
+    await finishAction({ actionId, state: "settled" });
+    expect(screen.queryByTestId("native-decision-receipt")).toBeNull();
+  });
+  it("窗失联恢复不接续旧操作", async () => {
+    const { actionId, mounted } = await start("stop");
+    mounted.rerender(panel(true));
+    mounted.rerender(panel());
+    await claim();
+    await finishAction({ actionId, state: "settled" });
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+  });
+
+  it.each(["stop", "mode", "decide"] as const)(
+    "首建后已放弃的 %s 不被在途 POST 复活",
+    async (kind) => {
+      const { actionId } = await start(kind);
+      await claim();
+      fireEvent.click(await screen.findByTestId("native-action-abandon"));
+      await waitFor(() => expect(screen.queryByTestId("native-action-anchor")).toBeNull());
+      await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+      expect(screen.queryByTestId("native-mode-unconfirmed")).toBeNull();
+      expect(screen.queryByTestId("native-decision-receipt")).toBeNull();
+      expect(actionBodies).toHaveLength(1);
+    }
+  );
+  it("首建后先行原号核对定案，迟回不能覆盖", async () => {
+    const { actionId } = await start("stop");
+    await claim();
+    routes.verify = { actionId, state: "settled", reasonCode: "already_idle" };
+    fireEvent.click(await screen.findByTestId("native-action-verify"));
+    expect(await screen.findByTestId("native-stop-result")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.stop.idle")
+    );
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    expect(screen.getByTestId("native-stop-result")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.stop.idle")
+    );
+    expect(actionBodies).toHaveLength(1);
+  });
+  it("配对代际变化拒收原回执", async () => {
+    const { actionId, mounted } = await start("stop");
+    await claim();
+    try {
+      act(() => {
+        advancePairingEpoch();
+      });
+      await finishAction({ actionId, state: "settled" });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    } finally {
+      mounted.unmount();
+      resetPairingEpochForTests();
+    }
+  });
+  it("同令牌手动重选不能接续未返回的停止", async () => {
+    routes.actionList = acknowledgedRows(["prior"], true);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      const { actionId } = await start("stop");
+      await act(async () =>
+        fireEvent.click(await screen.findByTestId("native-reselect-owned-button"))
+      );
+      expect(nativeRouteBodies).toHaveLength(1);
+      await claim();
+      await finishAction({ actionId, state: "settled" });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+  it("拒绝后下一次发送使用新修订和新 ID", async () => {
+    const { actionId } = await start("send");
+    await claim();
+    await finishAction({ actionId, state: "not_sent", reasonCode: "OC_ACTION_CONFLICT" });
+    fireEvent.click(screen.getByTestId("native-send"));
+    await waitFor(() => expect(actionBodies).toHaveLength(2));
+    const next = JSON.parse(actionBodies[1]);
+    expect(next.actionId).not.toBe(actionId);
+    const post = fetchMock.mock.calls.find(([, init]) => init?.body === actionBodies[1]);
+    expect(new Headers(post?.[1].headers).get("x-opencode-capability-revision")).toBe("cap-after");
+    await finishAction({ actionId: next.actionId, state: "confirmed" });
+    expect(screen.getByTestId("native-input")).toHaveValue("");
+    expect(screen.queryByTestId("native-receipt-not-sent")).toBeNull();
+  });
+  it("未提交的模式候选随建行撤销", async () => {
+    const { actionId } = await start("decide");
+    fireEvent.change(await screen.findByTestId("native-mode-select"), {
+      target: { value: "plan" },
+    });
+    expect(screen.getByTestId("native-mode-switch")).toBeEnabled();
+    await claim();
+    expect(screen.getByTestId("native-mode-select")).toHaveValue("build");
+    expect(screen.getByTestId("native-mode-switch")).toBeDisabled();
+    await finishAction({ actionId, state: "settled" });
+    expect(actionBodies).toHaveLength(1);
+  });
+
+  it("首建已读拒绝后再换同号审批，不沿用旧反馈", async () => {
+    const { actionId } = await start("decide");
+    await claim();
+    await finishAction({ actionId, state: "not_sent", reasonCode: "OC_ACTION_CONFLICT" });
+    expect(screen.getByTestId("native-decision-receipt")).toBeInTheDocument();
+    await claim({ pending: [{ ...request, context_token: "different" }] });
+    expect(screen.queryByTestId("native-decision-receipt")).toBeNull();
+  });
+  it("首建后原回合未决，进入新回合不在新回合显示原回执，原号仍可核对", async () => {
+    const { actionId } = await start("stop");
+    await claim();
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    await claim({ objectRevision: "new-round", runtimeState: "running" });
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    expect(screen.getByTestId("native-action-verify")).toHaveAttribute("data-action-id", actionId);
+    routes.verify = { actionId, state: "settled", reasonCode: "interrupted" };
+    fireEvent.click(screen.getByTestId("native-action-verify"));
+    await screen.findByTestId("native-action-verify-success");
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+  });
+  it("首建后窗已离开，旧 POST 不再触发补读", async () => {
+    const { actionId, mounted } = await start("mode");
+    await claim();
+    mounted.unmount();
+    const before = viewCalls;
+    await finishAction({ actionId, state: "settled", reasonCode: "agent_switched" });
+    expect(viewCalls).toBe(before);
+  });
+
+  async function verifyLater(button: string) {
+    routes.verifyHang = true;
+    fireEvent.click(await screen.findByTestId(button));
+    await waitFor(() => expect(releaseVerify).not.toBeNull());
+  }
+  async function verifyResult(result: ActionView) {
+    const release = releaseVerify;
+    if (!release) throw new Error("核对未发送");
+    releaseVerify = null;
+    await act(async () => {
+      release(json(result));
+    });
+    expect(verifyCalls).toBe(1);
+    expect(actionBodies).toHaveLength(1);
+  }
+  it.each(["手动", "自动", "跨首建"] as const)(
+    "%s核对模式先定案后按正式名单更新，迟回不覆盖",
+    async (order) => {
+      routes.verifyHang = true;
+      const { actionId } = await start("mode", {}, order === "自动" ? 40 : undefined);
+      if (order === "跨首建") await verifyLater("native-action-verify");
+      await claim();
+      if (order === "手动") await verifyLater("native-action-verify");
+      if (order === "自动") await waitFor(() => expect(releaseVerify).not.toBeNull());
+      expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Build");
+      const reads = viewCalls;
+      routes.agents = { ...routes.agents!, current: "plan" };
+      await verifyResult({ actionId, state: "settled", reasonCode: "agent_configured" });
+      expect(viewCalls).toBe(reads + 1);
+      expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Plan");
+      expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+      await finishAction({ actionId, state: "settled", reasonCode: "agent_configured" });
+      expect(viewCalls).toBe(reads + 1);
+      expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Plan");
+    }
+  );
+  it("模式核对定案后名单仍为 Build，不能用请求值冒充当前模式", async () => {
+    const { actionId } = await start("mode");
+    await claim();
+    await verifyLater("native-action-verify");
+    const reads = viewCalls;
+    await verifyResult({ actionId, state: "settled", reasonCode: "agent_configured" });
+    expect(viewCalls).toBe(reads + 1);
+    expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Build");
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    expect(screen.queryByTestId("native-mode-unconfirmed")).toBeNull();
+  });
+  it.each(["unconfirmed", "settled"] as const)(
+    "停止先核对未知并关闭，迟到 %s 不恢复提示",
+    async (state) => {
+      const { actionId } = await start("stop");
+      await claim();
+      await verifyLater("native-action-verify");
+      await verifyResult({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+      fireEvent.click(screen.getByTestId("native-stop-dismiss"));
+      await finishAction({
+        actionId,
+        state,
+        reasonCode: state === "settled" ? "interrupted" : "readback_failed",
+      });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+      if (state === "unconfirmed") {
+        expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+        expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
+      } else expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+      await claim({ objectRevision: "round-next" });
+      expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    }
+  );
+  it.each([false, true])("发送核对跨首建只消费冻结原稿，新稿=%s", async (changed) => {
+    const { actionId } = await start("send");
+    await finishAction({ actionId, state: "unconfirmed" });
+    await verifyLater("native-verify");
+    await claim();
+    if (changed)
+      fireEvent.change(screen.getByTestId("native-input"), { target: { value: "新稿" } });
+    await verifyResult({ actionId, state: "confirmed" });
+    expect(screen.getByTestId("native-input")).toHaveValue(changed ? "新稿" : "");
+    expect(screen.queryByTestId("native-verify")).toBeNull();
+    expect(screen.queryByTestId("native-recovery-verify")).toBeNull();
+  });
+  it.each(["native-action-verify", "native-decision-verify"])(
+    "审批 %s 跨首建核对定案后主动补读",
+    async (button) => {
+      const { actionId } = await start("decide");
+      await finishAction({ actionId, state: "unconfirmed" });
+      await verifyLater(button);
+      await claim();
+      const reads = viewCalls;
+      expect(screen.getByTestId("native-pending-permission")).toBeInTheDocument();
+      routes.view = { ...routes.view!, pending: [] };
+      await verifyResult({ actionId, state: "settled" });
+      expect(viewCalls).toBeGreaterThan(reads);
+      expect(screen.queryByTestId("native-pending-permission")).toBeNull();
+      expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+    }
+  );
+  it("停止核对跨首建，同回合定案清锚", async () => {
+    const { actionId } = await start("stop");
+    await finishAction({ actionId, state: "unconfirmed" });
+    await verifyLater("native-action-verify");
+    await claim();
+    await verifyResult({ actionId, state: "settled", reasonCode: "already_idle" });
+    expect(screen.getByTestId("native-stop-result")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.stop.idle")
+    );
+    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+  });
+  it.each(["OC_STORE_FAILED", "OC_TRANSPORT_TIMEOUT", "OC_ACTION_CONFLICT", "not_sent"])(
+    "停止 %s 仅确信未写出时提示失败",
+    async (reason) => {
+      const { actionId } = await start("stop");
+      await claim();
+      if (reason === "not_sent")
+        await finishAction({ actionId, state: "not_sent", reasonCode: null });
+      else
+        await act(async () => {
+          releaseAction!(json({ error: reason, reasonCode: reason }, 409));
+        });
+      const note = screen.getByTestId("native-stop-result");
+      if (reason === "OC_ACTION_CONFLICT") {
+        expect(note).toHaveTextContent("停止失败");
+        expect(screen.queryByTestId("native-action-anchor")).toBeNull();
+      } else {
+        expect(note).toHaveTextContent(i18n.t("mobile.openCodeNative.stop.unknown"));
+        expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+        expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
+      }
+      expect(actionBodies).toHaveLength(1);
+    }
+  );
+  it.each(["mode", "stop", "decide", "send"] as const)("%s 核对跨真实换代仍隔离", async (kind) => {
+    const { actionId } = await start(kind);
+    await finishAction({ actionId, state: "unconfirmed" });
+    await verifyLater(kind === "send" ? "native-verify" : "native-action-verify");
+    await claim({ routeVersion: 2 });
+    const reads = viewCalls;
+    await verifyResult({
+      actionId,
+      state: "settled",
+      reasonCode: kind === "mode" ? "agent_configured" : "interrupted",
+    });
+    expect(viewCalls).toBe(reads);
+    expect(screen.queryByTestId("native-stop-result")).toBeNull();
+    if (kind === "send") expect(screen.getByTestId("native-input")).toHaveValue("首稿");
+    else expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+  });
+
+  it("模式同号定案后的补读失败，用户重试后只读正式值", async () => {
+    const { actionId } = await start("mode");
+    await claim();
+    await verifyLater("native-action-verify");
+    routes.viewStatus = 503;
+    await verifyResult({ actionId, state: "settled", reasonCode: "agent_configured" });
+    expect(screen.getByTestId("native-mode-read-stale")).toBeInTheDocument();
+    expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Build");
+    routes.viewStatus = undefined;
+    routes.agents = { ...routes.agents!, current: "plan" };
+    fireEvent.click(screen.getByTestId("native-retry"));
+    await waitFor(() =>
+      expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Plan")
+    );
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    expect(screen.queryByTestId("native-mode-unconfirmed")).toBeNull();
+    expect(actionBodies).toHaveLength(1);
+  });
+  it("跨首建核对挂起后已放弃，只保留新模式", async () => {
+    const { actionId } = await start("mode");
+    await finishAction({ actionId, state: "unconfirmed", reasonCode: "readback_failed" });
+    await verifyLater("native-action-verify");
+    await claim();
+    fireEvent.click(screen.getByTestId("native-action-abandon"));
+    await waitFor(() => expect(screen.queryByTestId("native-action-anchor")).toBeNull());
+    const reads = viewCalls;
+    await verifyResult({ actionId, state: "settled", reasonCode: "agent_configured" });
+    expect(viewCalls).toBe(reads);
+    expect(screen.getByTestId("native-mode-current")).toHaveTextContent("Build");
+  });
+  it("跨首建核对错号不得清原发送锁", async () => {
+    const { actionId } = await start("send");
+    await finishAction({ actionId, state: "unconfirmed" });
+    await verifyLater("native-verify");
+    await claim();
+    await verifyResult({ actionId: "unrelated", state: "confirmed" });
+    expect(screen.getByTestId("native-input")).toHaveValue("首稿");
+    expect(screen.getByTestId("native-verify")).toBeEnabled();
+    expect(screen.getByTestId("native-send")).toBeDisabled();
   });
 });

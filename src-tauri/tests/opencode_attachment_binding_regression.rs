@@ -86,6 +86,7 @@ struct Shared {
     prompts: StdMutex<Vec<serde_json::Value>>,
     /// R2 冒名旋钮：非 0 时 `/api/info` 自报该 pid（登记滞留不变 = 同端口冒名形态）。
     info_pid: AtomicUsize,
+    probe_title: StdMutex<String>,
 }
 
 /// 手写回环 HTTP/1.1 假 peer。
@@ -108,11 +109,19 @@ impl Peer {
             directory: directory.to_string_lossy().into_owned(),
             conditional_form: StdMutex::new(None),
             endpoint: format!("http://127.0.0.1:{port}"),
-            contract: std::fs::read_to_string(format!(
-                "{}/tests/fixtures/opencode-native/openapi.contract.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .expect("读取 openapi 契约夹具"),
+            contract: {
+                // 此夹具的原生正例均验证上传。只补文件形状，保留其余契约。
+                let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+                    "fixtures/opencode-native/openapi.contract.json"
+                ))
+                .unwrap();
+                let full: serde_json::Value =
+                    serde_json::from_str(include_str!("fixtures/opencode-native/per-op-full.json"))
+                        .unwrap();
+                let files = "/paths/~1api~1session~1{sessionID}~1prompt/post/requestBody/content/application~1json/schema/properties/files";
+                *doc.pointer_mut(files).unwrap() = full.pointer(files).unwrap().clone();
+                doc.to_string()
+            },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
@@ -136,6 +145,7 @@ impl Peer {
             form_detail_release: tokio::sync::Notify::new(),
             prompts: StdMutex::new(Vec::new()),
             info_pid: AtomicUsize::new(0),
+            probe_title: StdMutex::new("probe:tuvis".to_string()),
         });
         let accepted = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -258,7 +268,8 @@ async fn serve_one(mut stream: tokio::net::TcpStream, shared: Arc<Shared>) {
     if method == "GET" && path.starts_with("/api/session/") {
         shared.session_reads.fetch_add(1, Ordering::SeqCst);
     }
-    if method != "GET" {
+    let is_probe_write = path == "/api/session" || path == "/api/session/ses_probe_tuvis";
+    if method != "GET" && !is_probe_write {
         shared.writes.fetch_add(1, Ordering::SeqCst);
         if path.starts_with("/api/session/ses-b/") {
             shared.b_writes.fetch_add(1, Ordering::SeqCst);
@@ -350,6 +361,41 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
             serde_json::json!({"data":[{"id":agent,"name":agent,"mode":"primary"}]}).to_string(),
         );
     }
+    if method == "POST" && path == "/api/session" {
+        let body: serde_json::Value = serde_json::from_str(body_text).unwrap_or_default();
+        if body.get("title").and_then(serde_json::Value::as_str) == Some("probe:tuvis") {
+            return (
+                200,
+                serde_json::json!({ "data": { "id": "ses_probe_tuvis" } }).to_string(),
+            );
+        }
+    }
+    if path == "/api/session/ses_probe_tuvis" {
+        if method == "GET" {
+            let title = shared.probe_title.lock().unwrap().clone();
+            return (
+                200,
+                serde_json::json!({ "data": { "id": "ses_probe_tuvis", "title": title } })
+                    .to_string(),
+            );
+        }
+        if method == "PATCH" {
+            let body: serde_json::Value = serde_json::from_str(body_text).unwrap_or_default();
+            let title = body
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let next = if let Some(rest) = title.strip_prefix("chal:") {
+                let nonce = rest.split(':').next().unwrap_or("");
+                let now = chrono::Utc::now().timestamp_millis();
+                format!("ack:{nonce}:8801:{now}")
+            } else {
+                title.to_string()
+            };
+            *shared.probe_title.lock().unwrap() = next;
+            return (204, String::new());
+        }
+    }
     let Some(rest) = path.strip_prefix("/api/session/") else {
         return (404, "{}".to_string());
     };
@@ -359,6 +405,7 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
         "id": session_id,
         "agent": if is_b { "agent-b-secret" } else { "agent-a" },
         "location": { "directory": shared.directory },
+        "time": { "idle": 1_793_289_224_800i64 },
     })
     .to_string();
     match parts.next() {
@@ -733,14 +780,36 @@ impl Fixture {
                 None,
             )
         } else {
-            NativeHub::with_coordinator_sources(
+            let mut hub = NativeHub::with_coordinator_sources(
                 DeviceStore::Owned(conn.clone()),
                 DiscoveryInput {
                     state_file,
                     home: temp.path().to_path_buf(),
                 },
                 Arc::new(|_pid: u32| Some(PEER_STARTED_AT_MS)),
-            )
+            );
+            let h02 =
+                multi_agents_manager_lib::services::opencode_native::attribution_evidence::H02_ANCHOR_SHA256
+                    .to_string();
+            let tui_sha = h02.clone();
+            hub.arm_binding_gate_for_tests(
+                Arc::new(|sid: &str| {
+                    (sid == "ses-1").then_some(
+                        multi_agents_manager_lib::services::opencode_native::LockedWindow {
+                            pid: 8801,
+                            started_at_ms: PEER_STARTED_AT_MS,
+                            boot: Some("boot-attach-fixture".to_owned()),
+                        },
+                    )
+                }),
+                Arc::new(|pid: u32| (pid == 8801).then_some(PEER_STARTED_AT_MS)),
+                Arc::new(move |_| Some(tui_sha.clone())),
+                Arc::new(move |_| Some(h02.clone())),
+                5_000,
+                10,
+                temp.path().to_path_buf(),
+            );
+            hub
         });
         let injector = SpyInjector::arc();
         let sessions_for_state = sessions.clone();
@@ -1105,7 +1174,12 @@ async fn body_of(resp: axum::http::Response<axum::body::Body>) -> String {
     .expect("utf8")
 }
 
-async fn upload(f: &Fixture, tool: &str, token: Option<&str>) -> (u16, String) {
+async fn upload(
+    f: &Fixture,
+    tool: &str,
+    token: Option<&str>,
+    capability_revision: Option<&str>,
+) -> (u16, String) {
     let route = if token.is_some() {
         "&interaction_route=opencode_native"
     } else {
@@ -1119,6 +1193,9 @@ async fn upload(f: &Fixture, tool: &str, token: Option<&str>) -> (u16, String) {
         .header("cookie", COOKIE);
     if let Some(token) = token {
         request = request.header("x-opencode-expected-binding", token);
+    }
+    if let Some(cap) = capability_revision {
+        request = request.header("x-opencode-capability-revision", cap);
     }
     let response = f
         .app
@@ -1176,12 +1253,13 @@ async fn native_upload_after_scan_change(hidden: bool) {
     assert_eq!(status, 200, "先选中可信注入的 A: {view}");
     assert_eq!(view["route"], "opencode_native");
     let token = view["bindingToken"].as_str().unwrap().to_owned();
+    let cap = view["capabilityRevision"].as_str().unwrap().to_owned();
     *f.scan_override.lock().unwrap() = Some(if hidden {
         vec![]
     } else {
         vec![opencode_session("ses-1", &other)]
     });
-    let (status, body) = upload(&f, "opencode", Some(&token)).await;
+    let (status, body) = upload(&f, "opencode", Some(&token), Some(&cap)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
     assert_eq!(
         std::fs::read(other.join(".git/info/exclude")).unwrap(),
@@ -1207,7 +1285,8 @@ async fn native_upload_preserves_trailing_space_in_original_directory() {
     assert_eq!(status, 200, "先选中可信注入的 A: {view}");
     assert_eq!(view["route"], "opencode_native");
     let token = view["bindingToken"].as_str().unwrap();
-    let (status, body) = upload(&f, "opencode", Some(token)).await;
+    let cap = view["capabilityRevision"].as_str().unwrap();
+    let (status, body) = upload(&f, "opencode", Some(token), Some(cap)).await;
     assert_uploaded_to_a(&f, &other, status, &body, "opencode");
 }
 
@@ -1239,7 +1318,7 @@ async fn shared_upload_adds_missing_git_exclude(agent: AgentType, tool: &str) {
         _ => AgentType::Codex,
     };
     *f.scan_override.lock().unwrap() = Some(vec![session]);
-    let (status, body) = upload(&f, tool, None).await;
+    let (status, body) = upload(&f, tool, None, None).await;
     assert_eq!(status, 200, "{tool} 共享上传应成功: {body}");
     assert_eq!(
         std::fs::read(project.join(".tuvis-attachments/ses-1/sample.txt")).unwrap(),
@@ -1265,4 +1344,53 @@ async fn claude_shared_upload_adds_missing_rule_to_existing_exclude() {
 #[tokio::test]
 async fn codex_shared_upload_adds_missing_rule_to_existing_exclude() {
     shared_upload_adds_missing_git_exclude(AgentType::Codex, "codex").await;
+}
+
+#[tokio::test]
+async fn macos_native_upload_sets_0400_and_issues_upload_object_record() {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::single(Switch::On).await;
+    prepare_git(&f.dir);
+    let (status, view) = f.view("ses-1").await;
+    assert_eq!(status, 200, "先选中可信注入的 A: {view}");
+    assert_eq!(view["route"], "opencode_native");
+    let token = view["bindingToken"].as_str().unwrap();
+    let cap = view["capabilityRevision"].as_str().unwrap();
+    let (status, body) = upload(&f, "opencode", Some(token), Some(cap)).await;
+    assert_eq!(status, 200, "原生上传应成功: {body}");
+
+    let path = f.dir.join(".tuvis-attachments/ses-1/sample.txt");
+    let canonical_path = path.canonicalize().expect("canonical uploaded file");
+    let mode = std::fs::metadata(&canonical_path)
+        .expect("uploaded file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o400,
+        "macOS opencode_native 上传文件应为 0400 只读权限"
+    );
+
+    let expected_sha: String = Sha256::digest(b"attachment bytes")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let copy_path = canonical_path.to_string_lossy().into_owned();
+    let record = f
+        .state
+        .store
+        .with(|conn| {
+            multi_agents_manager_lib::database::dao::opencode_upload_objects::find_by_copy_path(
+                conn, &copy_path,
+            )
+        })
+        .expect("query opencode_upload_objects")
+        .expect("opencode_upload_objects 应签发记录");
+    assert_eq!(record.copy_path, copy_path);
+    assert_eq!(record.sha256, expected_sha);
+    assert_eq!(record.session_id, "ses-1");
+    assert_eq!(record.size_bytes, b"attachment bytes".len() as i64);
+    assert!(record.expires_at > record.created_at);
 }

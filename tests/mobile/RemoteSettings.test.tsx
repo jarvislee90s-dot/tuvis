@@ -463,7 +463,7 @@ interface AppFetchCounters {
   messageReads: number;
 }
 
-function installAppFetch(counters: AppFetchCounters) {
+function installAppFetch(counters: AppFetchCounters, snapshot = sessionsPayload()) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -490,7 +490,7 @@ function installAppFetch(counters: AppFetchCounters) {
         );
       }
       if (url.pathname.endsWith("/m/api/v1/sessions")) {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
+        return new Response(JSON.stringify(snapshot), { status: 200 });
       }
       if (url.pathname.endsWith("/session-messages/guarded")) {
         counters.messageReads += 1;
@@ -691,6 +691,29 @@ describe("C11 主机事件连续发生时的焦点", () => {
 });
 
 describe("T07 App 集成：设置页面层", () => {
+  it("零窗时通过看板设置找回原设备待发，进入设置不自动读取", async () => {
+    const empty = { ...sessionsPayload(), sessions: [], totalCount: 0 };
+    installSse(empty);
+    installAppFetch({ messageReads: 0 }, empty);
+    render(<App />);
+    await screen.findByTestId("board-settings-menu");
+    await openSettings();
+    const button = await screen.findByTestId("oc-owned-open");
+    expect(vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes("owned-pending"))).toBe(
+      false
+    );
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.some(([u]) =>
+            String(u).endsWith("owned-pending?expected_host_id=board-test-host")
+          )
+      ).toBe(true)
+    );
+  });
+
   it("关闭设置后恢复同一会话、草稿、滚动、文件筛选与预览目标；Board 常驻未卸载", async () => {
     const counters: AppFetchCounters = { messageReads: 0 };
     installSse(sessionsPayload());

@@ -441,3 +441,84 @@ describe("C13 地址/滚动缓存隔离与打开来源", () => {
     expect(fileUrls[0].searchParams.has("message_id")).toBe(false);
   });
 });
+
+it("逐窗同 SID 同路径 A→B→A 的定位和阅读位置互不串，换绑后重新开始", async () => {
+  rememberConfirmedHostId(HOST_A);
+  installFetch({ file: () => textFile() });
+  const path = "/tmp/proj/read.txt";
+  async function check(
+    windowIdentity: string,
+    expectedBinding: string,
+    top: number,
+    messageId?: string,
+    save?: number
+  ) {
+    const session = makeSession({ agentType: "opencode", windowIdentity });
+    const onLocate = vi.fn();
+    const preview = render(
+      <FilePreview
+        session={session}
+        expectedBinding={expectedBinding}
+        filePath={path}
+        mode="fullscreen"
+        address={
+          save
+            ? {
+                sessionId: session.id,
+                agentType: session.agentType,
+                hostId: HOST_A,
+                path,
+                messageId,
+              }
+            : undefined
+        }
+        onLocate={onLocate}
+      />
+    );
+    await screen.findByTestId("preview-code");
+    const content = screen.getByTestId("preview-content");
+    expect(content.scrollTop).toBe(top);
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(onLocate.mock.calls[0][0].messageId).toBe(messageId);
+    if (save) {
+      content.scrollTop = save;
+      fireEvent.scroll(content);
+    }
+    preview.unmount();
+  }
+  await check("A", "one", 0, "first", 410);
+  await check("B", "one", 0);
+  await check("B", "one", 0, "second", 180);
+  await check("A", "one", 410, "first");
+  await check("A", "two", 0);
+  await check("B", "one", 180, "second");
+});
+
+it("显式窗口和会话窗口冲突时不发预览请求，不采信冲突的地址主机", async () => {
+  rememberConfirmedHostId(HOST_A);
+  const { fileUrls } = installFetch({ file: () => textFile() });
+  const session = makeSession({ agentType: "opencode", windowIdentity: "A" });
+  const ui = render(
+    <FilePreview
+      session={session}
+      windowIdentity="B"
+      expectedBinding="one"
+      filePath="x"
+      mode="fullscreen"
+    />
+  );
+  await screen.findByTestId("preview-error");
+  expect(fileUrls).toHaveLength(0);
+  ui.rerender(
+    <FilePreview
+      session={session}
+      expectedHostId={HOST_A}
+      address={{ sessionId: session.id, agentType: "opencode", hostId: HOST_B, path: "x" }}
+      expectedBinding="one"
+      filePath="x"
+      mode="fullscreen"
+    />
+  );
+  await act(async () => {});
+  expect(fileUrls).toHaveLength(0);
+});

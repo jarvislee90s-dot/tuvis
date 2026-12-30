@@ -44,6 +44,8 @@ export interface SerializablePreview {
   /** 打开时冻结的完整地址与配对代际；旧快照可缺省。 */
   address?: ArtifactAddress | null;
   openFrom?: "message" | "tree";
+  /** 逐窗点击的完整读取身份，仅保留在本页内存工作区。 */
+  fileOwner?: string;
   pairingEpoch?: number;
 }
 

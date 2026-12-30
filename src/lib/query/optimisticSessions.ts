@@ -23,12 +23,18 @@ import type { QueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Session, SessionsResponse } from "@/types/session";
+import { openCodeWindowKey, type SessionKey } from "@/lib/sessionWindow";
 
 export const SESSIONS_QUERY_KEY = ["sessions"] as const;
 
-export type SessionKey = { id: string; agentType: string };
+export type { SessionKey };
 
-export const sessionKey = (s: SessionKey): string => `${s.agentType}:${s.id}`;
+function ticketTarget({ id, agentType, windowIdentity }: SessionKey): SessionKey {
+  return windowIdentity ? { id, agentType, windowIdentity } : { id, agentType };
+}
+
+export const sessionKey = (s: SessionKey): string =>
+  openCodeWindowKey(s) ?? `${s.agentType}:${s.id}`;
 
 /** 镜像后端 `green_card_is_data_driven`（codex/zcode/dsh 的 App 形态绿灯聚合卡） */
 const DATA_DRIVEN_GREEN_TOOLS = new Set(["codex", "zcode", "dsh"]);
@@ -247,7 +253,7 @@ function setPendingEntry(target: SessionKey, mode: PendingMode, owner: symbol): 
  * 同一会话重复点击时，新票根只接管该目标；旧批次的其余目标继续沿用原 epoch 等待器。
  */
 export function markPendingSession(target: SessionKey, mode: PendingMode): PendingMutationTicket {
-  const ticket = makeTicket([{ id: target.id, agentType: target.agentType }]);
+  const ticket = makeTicket([ticketTarget(target)]);
   cancelSupersededWaiters(ticket);
   if (setPendingEntry(target, mode, ticket.owner)) emitPending();
   return ticket;
@@ -343,7 +349,7 @@ export function applyOptimisticSessionMutation(
   sessions: Session[]
 ): PendingMutationTicket | null {
   if (sessions.length === 0) return null;
-  const ticket = makeTicket(sessions.map((s) => ({ id: s.id, agentType: s.agentType })));
+  const ticket = makeTicket(sessions.map(ticketTarget));
   cancelSupersededWaiters(ticket);
 
   const behaviors = new Map<string, SessionDismissBehavior>();
@@ -401,7 +407,7 @@ export function applyOptimisticSessionRead(
   target: SessionKey
 ): PendingMutationTicket {
   const key = sessionKey(target);
-  const ticket = makeTicket([{ id: target.id, agentType: target.agentType }]);
+  const ticket = makeTicket([ticketTarget(target)]);
   cancelSupersededWaiters(ticket);
   if (setPendingEntry(target, "read", ticket.owner)) emitPending();
 

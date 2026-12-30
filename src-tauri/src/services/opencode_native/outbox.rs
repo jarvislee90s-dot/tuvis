@@ -66,13 +66,16 @@ impl Drop for OutboxReadyGuard {
         if let Some(hub) = self.hub.upgrade() {
             // ready 的发布/清除与监听撤销共用同一终验锁；这里只做同步 CAS，
             // 无 await、无回调、不取 DB 锁。
-            let _gate = hub.ownership_gate();
+            let gate = hub.ownership_gate();
             let _ = hub.outbox_runtime().ready_token.compare_exchange(
                 self.token,
                 0,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
+            drop(gate);
+            #[cfg(any(windows, target_os = "macos"))]
+            hub.retire_stale_s8_reads();
         }
     }
 }
@@ -87,7 +90,7 @@ pub(crate) struct OutboxRuntime {
     task: Mutex<Option<(u64, u64, tokio::task::JoinHandle<()>)>>,
     /// 逐 scope 的轻量退避：针对 `Active`/`Unknown` 队首记录 `(head_action_id, next_allowed, streak)`，
     /// 避免在 1 Hz tick 下无限高频空转观察。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     scope_backoff: Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
 }
 
@@ -132,11 +135,13 @@ impl NativeHub {
             self.outbox_runtime().ready_token.store(0, Ordering::SeqCst);
             self.outbox_runtime().epoch.fetch_add(1, Ordering::SeqCst);
         });
+        #[cfg(any(windows, target_os = "macos"))]
+        self.retire_stale_s8_reads();
     }
 
     /// 只停止**指定监听令牌启动**的 worker。旧装配收尾只允许回收自己那一代，
     /// 不能把新一代已发布的 worker 一起停掉。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn stop_outbox_for_listener(&self, listener_token: u64) {
         if listener_token == 0 {
             return;
@@ -152,6 +157,12 @@ impl NativeHub {
         self.store().with(|_| {
             let _gate = self.ownership_gate();
             let runtime = self.outbox_runtime();
+            // 新监听已经接替时，旧 worker 会因令牌不匹配自然退出。
+            // 此时再推进 epoch 会误杀正在等待它退出的新代恢复任务。
+            #[cfg(target_os = "macos")]
+            if matches!(self.http_bound_token(), current if current != 0 && current != listener_token) {
+                return;
+            }
             let current_epoch = runtime.epoch.load(Ordering::SeqCst);
             let owns = slot.as_ref().is_some_and(|(epoch, token, _)| {
                 *token == listener_token && *epoch == current_epoch
@@ -165,13 +176,16 @@ impl NativeHub {
             }
             runtime.epoch.fetch_add(1, Ordering::SeqCst);
         });
+        drop(slot);
+        self.retire_stale_s8_reads();
     }
 
     /// 等指定监听的 worker 真正退出。
     ///
     /// worker 可能已 claim 或已写出：**绝不 abort、绝不把超时当作安全排空**。等待期
     /// 句柄始终留在槽内，超时只返回错误；重试仍等待同一个任务（同一退出凭据）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn wait_outbox_listener_stopped(
         &self,
         listener_token: u64,
@@ -308,11 +322,62 @@ pub struct OutboxView {
     pub row_revision: Option<String>,
 }
 
-/// 从冻结的 `command_json` 取回完整正文（仅 Send 形态；其它操作/坏 JSON 为 None）。
+/// 从冻结的 `command_json` 取回完整正文（兼容 `FrozenSend` 与裸 `NativeCommand`）。
 fn outbox_command_text(raw: Option<&str>) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw?).ok()?;
-    let text = value.pointer("/operation/text")?.as_str()?;
+    let text = value
+        .pointer("/send/text")
+        .or_else(|| value.pointer("/command/operation/text"))
+        .or_else(|| value.pointer("/operation/text"))?
+        .as_str()?;
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// 旧无逐窗绑定待处理项 DTO（B9 / B10）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyOutboxItem {
+    pub action_id: String,
+    pub state: super::types::ActionState,
+    pub operation: String,
+    pub text_summary: String,
+    pub attachment_count: u64,
+    pub reason_code: Option<String>,
+    pub paused: bool,
+    pub is_owner: bool,
+    pub owner_revoked: bool,
+    pub live_dispatching: bool,
+    pub can_withdraw_to_draft: bool,
+    pub can_archive_revoked: bool,
+}
+
+impl From<crate::database::dao::opencode_outbox::LegacyUnscopedItem> for LegacyOutboxItem {
+    fn from(value: crate::database::dao::opencode_outbox::LegacyUnscopedItem) -> Self {
+        Self {
+            action_id: value.action_id,
+            state: value.state,
+            operation: value.operation,
+            text_summary: value.text_summary,
+            attachment_count: value.attachment_count,
+            reason_code: value.reason_code,
+            paused: value.paused,
+            is_owner: value.is_owner,
+            owner_revoked: value.owner_revoked,
+            live_dispatching: value.live_dispatching,
+            can_withdraw_to_draft: value.can_withdraw_to_draft,
+            can_archive_revoked: value.can_archive_revoked,
+        }
+    }
+}
+
+/// 独立「撤回并取回草稿」响应 DTO（B10）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyWithdrawResponse {
+    pub action_id: String,
+    pub state: super::types::ActionState,
+    pub reason_code: String,
+    pub draft_text: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -322,6 +387,11 @@ pub struct OutboxSnapshot {
     pub revision: u64,
     pub paused: bool,
     pub items: Vec<OutboxView>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fifo_pending: bool,
+    /// B9：旧无逐窗 `scope` / `windows_send_binding` 的遗留未决项（向后兼容数组，默认空）。
+    #[serde(default)]
+    pub legacy_items: Vec<LegacyOutboxItem>,
 }
 
 impl NativeHub {
@@ -345,27 +415,47 @@ impl NativeHub {
         session_id: &str,
         directory: &str,
     ) -> Result<OutboxSnapshot, super::types::NativeError> {
+        self.outbox_view_for_target_inner(None, session_id, directory)
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn outbox_view_for_target_for_device(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        directory: &str,
+    ) -> Result<OutboxSnapshot, super::types::NativeError> {
+        self.outbox_view_for_target_inner(Some(device_id), session_id, directory)
+    }
+
+    fn outbox_view_for_target_inner(
+        &self,
+        device_id: Option<&str>,
+        session_id: &str,
+        directory: &str,
+    ) -> Result<OutboxSnapshot, super::types::NativeError> {
         // **只读视图不触发任何恢复/写库**（2026-12-03 架构裁决）：`action_store()`
         // 现在是零 IO 构造，这里也不再回退到 `with_epoch`/恢复路径。
         let _ = self.action_store();
         self.store().with(|conn| {
+            if let Some(device) = device_id {
+                if !crate::remote::pairing::device_valid_checked(conn, device, chrono::Utc::now().timestamp_millis())? {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
             let (revision,paused)=crate::database::dao::opencode_outbox::target_state_conn(conn,session_id,directory)?;
-            let mut statement=conn.prepare("SELECT o.action_id,o.text_summary,o.attachment_count,o.command_json FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE o.session_id=?1 AND a.directory=?2 ORDER BY o.seq")?;
-            let rows=statement.query_map(rusqlite::params![session_id,directory],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?)))?;
+            let mut statement=conn.prepare("SELECT o.action_id,o.text_summary,o.attachment_count,o.command_json FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id WHERE o.session_id=?1 AND a.directory=?2
+                AND (?3 IS NULL OR (a.device_id=?3 AND a.windows_send_binding IS NULL AND a.attribution_track IS NOT 'physical_v2'
+                    AND NOT EXISTS(SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=a.action_id)))
+                ORDER BY o.seq")?;
+            let rows=statement.query_map(rusqlite::params![session_id,directory,device_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?)))?;
             let mut items=Vec::new();
             for row in rows {
                 let (action_id,text_summary,attachment_count,command_json)=row?;
                 if let Some(action)=crate::database::dao::opencode_actions::get_action_conn(conn,&action_id)? {
                     let local=matches!(action.state,super::types::ActionState::Queued|super::types::ActionState::NotSent);
                     let owner=if local {"tuvis"} else {"native"};
-                    let row_revision=Some(super::types::compute_outbox_row_revision(
-                        owner,
-                        &format!("{session_id}:{directory}"),
-                        &action_id,
-                        &format!("{}:{}:{}:{}", action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory),
-                        &format!("{:?}", action.state),
-                        command_json.as_deref().unwrap_or(&action.payload_sha256),
-                    ));
+                    let row_revision=crate::database::dao::opencode_outbox::compute_current_outbox_row_revision_conn(conn,&action_id,false)?;
                     items.push(OutboxView {action_id,owner,state:action.state,text_summary,text:outbox_command_text(command_json.as_deref()),attachment_count:attachment_count as u64,reason_code:action.reason_code,row_revision});
                 }
             }
@@ -375,27 +465,98 @@ impl NativeHub {
             // 这里把它们作为本地项（owner=tuvis）呈现：正文不可得（账本只存指纹）⇒
             // text_summary 留空，由前端以受控文案如实标注「正文未知」，不冒充原文。
             // 撤回出口见 `execute_local_outbox_pinned` / `retract_in_transaction`。
-            let mut orphans=conn.prepare("SELECT a.action_id FROM opencode_native_actions a WHERE a.session_id=?1 AND a.directory=?2 AND a.state='not_sent' AND a.reason_code IS NULL AND NOT EXISTS (SELECT 1 FROM opencode_outbox o WHERE o.action_id=a.action_id) ORDER BY a.created_at ASC, a.action_id ASC")?;
-            let orphan_rows=orphans.query_map(rusqlite::params![session_id,directory],|r|r.get::<_,String>(0))?;
+            let mut orphans=conn.prepare("SELECT a.action_id FROM opencode_native_actions a WHERE a.session_id=?1 AND a.directory=?2 AND a.state='not_sent' AND a.reason_code IS NULL
+                AND (?3 IS NULL OR (a.device_id=?3 AND a.windows_send_binding IS NULL AND a.attribution_track IS NOT 'physical_v2'
+                    AND NOT EXISTS(SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id=a.action_id)))
+                AND NOT EXISTS (SELECT 1 FROM opencode_outbox o WHERE o.action_id=a.action_id) ORDER BY a.created_at ASC, a.action_id ASC")?;
+            let orphan_rows=orphans.query_map(rusqlite::params![session_id,directory,device_id],|r|r.get::<_,String>(0))?;
             for row in orphan_rows {
                 let action_id=row?;
                 if let Some(action)=crate::database::dao::opencode_actions::get_action_conn(conn,&action_id)? {
-                    let row_revision=Some(super::types::compute_outbox_row_revision(
-                        "tuvis",
-                        &format!("{session_id}:{directory}"),
-                        &action_id,
-                        &format!("{}:{}:{}:{}", action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory),
-                        &format!("{:?}", action.state),
-                        &action.payload_sha256,
-                    ));
+                    let row_revision=crate::database::dao::opencode_outbox::compute_current_outbox_row_revision_conn(conn,&action_id,false)?;
                     items.push(OutboxView {action_id,owner:"tuvis",state:action.state,text_summary:String::new(),text:None,attachment_count:0,reason_code:action.reason_code,row_revision});
                 }
             }
-            Ok::<_,rusqlite::Error>(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items})
+            let legacy_items = match device_id {
+                Some(dev) => crate::database::dao::opencode_outbox::list_legacy_unscoped_items_with_epoch_conn(
+                    conn,
+                    dev,
+                    session_id,
+                    Some(self.action_store().epoch()),
+                    chrono::Utc::now().timestamp_millis(),
+                )?
+                .into_iter()
+                .filter(|row| row.is_owner)
+                .map(LegacyOutboxItem::from)
+                .collect(),
+                None => Vec::new(),
+            };
+            Ok::<_,rusqlite::Error>(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items,legacy_items,fifo_pending:false})
         }).map_err(|_|super::types::NativeError::new(super::actions::action_codes::STORE_FAILED,"outbox unavailable"))
     }
 
-    #[cfg(windows)]
+    /// 独立「撤回并取回草稿」入口（B10）：仅撤回缺失逐窗绑定的旧 `queued` 发送行，
+    /// 绝不放宽 `rebind_outbox`。
+    pub fn withdraw_legacy_queued_to_draft(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        action_id: &str,
+    ) -> Result<LegacyWithdrawResponse, super::types::NativeError> {
+        use super::actions::action_codes;
+        use super::types::{codes, NativeError};
+        use crate::database::dao::opencode_outbox::{
+            withdraw_legacy_queued_to_draft_in_transaction, LegacyWithdrawOutcome,
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        self.store().with(|conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|_| NativeError::new(action_codes::STORE_FAILED, "outbox unavailable"))?;
+            match crate::remote::pairing::device_valid_checked(&tx, device_id, now) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(NativeError::new(
+                        codes::OC_UNAUTHORIZED,
+                        "device is no longer paired",
+                    ))
+                }
+                Err(_) => {
+                    return Err(NativeError::new(
+                        codes::OC_READ_BUSY,
+                        "device authorization is not readable",
+                    ))
+                }
+            }
+            let outcome = withdraw_legacy_queued_to_draft_in_transaction(
+                &tx, device_id, session_id, action_id, now,
+            )
+            .map_err(|_| NativeError::new(action_codes::STORE_FAILED, "outbox unavailable"))?;
+            match outcome {
+                LegacyWithdrawOutcome::Withdrawn(res) => {
+                    tx.commit().map_err(|_| {
+                        NativeError::new(action_codes::STORE_FAILED, "outbox unavailable")
+                    })?;
+                    Ok(LegacyWithdrawResponse {
+                        action_id: res.action_id,
+                        state: res.state,
+                        reason_code: res.reason_code,
+                        draft_text: res.draft_text,
+                    })
+                }
+                LegacyWithdrawOutcome::NotFound => Err(NativeError::new(
+                    action_codes::NOT_FOUND,
+                    "native action not found",
+                )),
+                LegacyWithdrawOutcome::NotEligible => Err(NativeError::new(
+                    action_codes::CONFLICT,
+                    "only legacy unscoped queued send items can be withdrawn to draft",
+                )),
+            }
+        })
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn windows_outbox_view(
         &self,
         device: &str,
@@ -447,31 +608,41 @@ impl NativeHub {
                     .map_err(|_| failed(rusqlite::Error::IntegralValueOutOfRange(2, attachment_count)))?;
                 if let Some(action) = actions::get_action_conn(conn, &action_id).map_err(failed)? {
                     let owner = if matches!(action.state, ActionState::Queued | ActionState::NotSent) { "tuvis" } else { "native" };
-                    let target_route = format!(
-                        "{}:{}:{}:{}:{}",
-                        action.service_id,
-                        action.runtime_pid,
-                        action.runtime_started_at_ms,
-                        action.directory,
-                        credential.route_version.map(|v| v.to_string()).unwrap_or_default()
-                    );
-                    let row_revision = Some(super::types::compute_outbox_row_revision(
-                        owner,
-                        &credential.scope,
-                        &action_id,
-                        &target_route,
-                        &format!("{:?}", action.state),
-                        command_json.as_deref().unwrap_or(&action.payload_sha256),
-                    ));
+                    let row_revision = queue::compute_current_outbox_row_revision_conn(conn, &action_id, true)
+                        .map_err(failed)?;
+                    let reason_code=if action.state==ActionState::Queued && queue::queue_continuity(conn,&action_id).map_err(failed)?.manual_only
+                        && !super::actions::permanently_blocked_queued_reason(action.reason_code.as_deref()){
+                        Some("previous_dispatch_manual_only".to_string())
+                    }else{action.reason_code};
                     items.push(OutboxView { action_id, owner,
-                        state: action.state, text_summary, text: outbox_command_text(command_json.as_deref()), attachment_count, reason_code: action.reason_code, row_revision });
+                        state: action.state, text_summary, text: outbox_command_text(command_json.as_deref()), attachment_count, reason_code, row_revision });
                 }
             }
-            Ok(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items})
+            let legacy_items = queue::list_legacy_unscoped_items_with_epoch_conn(
+                conn,
+                device,
+                session_id,
+                Some(self.action_store().epoch()),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(failed)?
+            .into_iter()
+            .filter(|row| row.is_owner)
+            .map(LegacyOutboxItem::from)
+            .collect();
+            #[cfg(target_os = "macos")]
+            let fifo_pending = credential.identity.window_identity.is_some()
+                && credential.identity.project_id.is_some()
+                && credential.route_version.is_some()
+                && credential.identity.current_route(conn).map_err(failed)? == Some(credential.route_version)
+                && queue::scoped_fifo_pending(conn,session_id,&credential.scope,credential.route_version).map_err(failed)?;
+            #[cfg(not(target_os = "macos"))]
+            let fifo_pending = false;
+            Ok(OutboxSnapshot {session_id:session_id.to_owned(),revision,paused,items,legacy_items,fifo_pending})
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn windows_outbox_worker_scopes(
         &self,
     ) -> Result<Vec<(String, String, String)>, super::types::NativeError> {
@@ -516,25 +687,23 @@ impl NativeHub {
             for row in rows {
                 let (scope, session_id, directory, head_action_id, head_state, head_reason) = row?;
                 if head_state == "dispatching"
-                    || matches!(
-                        head_reason.as_deref(),
-                        Some(
-                            super::types::codes::OC_ROUTE_WINDOW_MISMATCH
-                                | super::types::codes::OC_ATTACHMENT_REFUSED
-                        )
-                    )
+                    || super::actions::permanently_blocked_queued_reason(head_reason.as_deref())
                 {
                     continue;
                 }
-                let previous = crate::database::dao::opencode_outbox::previous_turn_state_in_transaction(
+                let previous = crate::database::dao::opencode_outbox::candidate_previous_turn(
                     conn,
                     &session_id,
                     &directory,
                     &head_action_id,
-                    Some(&scope),
+                    &scope,
                 )?;
                 // 仅被明确中断的队首停止轮询；Active/Unknown 仍唤醒以便 flush 执行
                 // 只读观察并持久化自然结束/中断证据，实际派发仍由 flush 与 claim 双重校验。
+                #[cfg(all(test, target_os = "macos"))]
+                if previous == PreviousTurn::Interrupted {
+                    skip_probe::skipped(&head_action_id, &scope);
+                }
                 if previous != PreviousTurn::Interrupted {
                     out.push((scope, session_id, directory, head_action_id, previous));
                 }
@@ -598,7 +767,7 @@ impl NativeHub {
 
     /// 生产入口：worker 只服务本次 HTTP 监听；令牌失效/换代即退出，
     /// 绝不跨监听继续消费队列（只读页面因此可与写就绪独立判定）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn start_outbox_for_listener(
         self: &Arc<Self>,
         sessions: Arc<dyn Fn() -> Vec<crate::session::Session> + Send + Sync>,
@@ -610,13 +779,19 @@ impl NativeHub {
         self.start_outbox_gated(sessions, Some(listener_token), None);
     }
 
-    pub(crate) fn outbox_previous_worker_running(&self, expected_epoch: u64) -> bool {
+    pub(crate) fn outbox_previous_worker_running(
+        &self,
+        expected_epoch: u64,
+        listener: u64,
+    ) -> bool {
         self.outbox_runtime()
             .task
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .is_some_and(|(epoch, _, task)| *epoch != expected_epoch && !task.is_finished())
+            .is_some_and(|(epoch, token, task)| {
+                (*epoch != expected_epoch || *token != listener) && !task.is_finished()
+            })
     }
 
     pub(crate) fn resume_outbox_at_epoch(
@@ -625,6 +800,10 @@ impl NativeHub {
         listener_token: u64,
         expected_epoch: u64,
     ) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if listener_token == 0 {
+            return;
+        }
         self.start_outbox_gated(
             sessions,
             (listener_token != 0).then_some(listener_token),
@@ -654,7 +833,13 @@ impl NativeHub {
             if worker_listener == 0 || self.http_bound_token() != worker_listener {
                 return StartOutboxDecision::Refused;
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            if listener_token.is_some()
+                && (worker_listener == 0 || self.http_bound_token() != worker_listener)
+            {
+                return StartOutboxDecision::Refused;
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             let _ = &listener_token;
             let epoch = runtime.epoch.load(Ordering::SeqCst);
             if expected_epoch.is_some_and(|expected| expected != epoch) {
@@ -708,11 +893,11 @@ impl NativeHub {
                     return;
                 }
                 if listener_token.is_some() {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if hub.http_bound_token() != worker_listener {
                         return;
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let _ = &listener_token;
                 }
                 hub.outbox_runtime()
@@ -735,16 +920,24 @@ impl NativeHub {
                     return;
                 }
                 if listener_token.is_some() {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if hub.http_bound_token() != listener_token.unwrap_or(0) {
                         return;
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let _ = &listener_token;
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
+                hub.refresh_deferred_s8();
+                #[cfg(any(windows, target_os = "macos"))]
                 if hub.windows_native_entry_available() {
-                    if let Ok(scopes) = hub.windows_outbox_worker_scopes() {
+                    #[cfg(all(test, target_os = "macos"))]
+                    let result = skip_probe::WORKER.sync_scope((worker_listener, epoch), || {
+                        hub.windows_outbox_worker_scopes()
+                    });
+                    #[cfg(not(all(test, target_os = "macos")))]
+                    let result = hub.windows_outbox_worker_scopes();
+                    if let Ok(scopes) = result {
                         for (scope, id, directory) in scopes {
                             if hub.outbox_runtime().epoch.load(Ordering::SeqCst) != epoch {
                                 return;
@@ -760,20 +953,33 @@ impl NativeHub {
                             if hub.http_bound_token() != worker_listener {
                                 return;
                             }
+                            #[cfg(target_os = "macos")]
+                            if listener_token.is_some() && hub.http_bound_token() != worker_listener
+                            {
+                                return;
+                            }
                             let card = super::actions::session_card(&id, &directory);
-                            if let Err(error) =
-                                hub.flush_outbox_scoped(&card, epoch, Some(&scope)).await
+                            if let Err(error) = hub
+                                .flush_outbox_for_worker(
+                                    &card,
+                                    epoch,
+                                    Some(&scope),
+                                    worker_listener,
+                                )
+                                .await
                             {
                                 log::debug!("OpenCode scoped outbox retained: {}", error.code);
                             }
                         }
                     }
+                    #[cfg(windows)]
                     continue;
                 }
                 // H1（后台不能清除拒绝原因后悄悄投递）：带永久拒绝原因的排队项
                 //（换窗 CAS 拒绝 / 附件内容证据拒绝）不计入 pending、不唤醒循环——
                 // 跳过语义与 flush 逐项查询同源，二者都必须排除同一原因集合。
-                let pending=hub.store().with(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE a.state='queued' AND t.paused=0 AND (a.reason_code IS NULL OR (a.reason_code<>?1 AND a.reason_code<>?2)) AND o.command_json IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1'))",[crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH,crate::services::opencode_native::types::codes::OC_ATTACHMENT_REFUSED],|r|r.get::<_,bool>(0)).unwrap_or(false));
+                // D26 / 双端防双消费：旧单槽循环严格排除已进入逐窗作用域的记录。
+                let pending=hub.store().with(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE a.state='queued' AND a.windows_send_binding IS NULL AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id) AND t.paused=0 AND (a.reason_code IS NULL OR (a.reason_code<>?1 AND a.reason_code<>?2 AND a.reason_code<>?3)) AND o.command_json IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1'))",[crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH,crate::services::opencode_native::types::codes::OC_ATTACHMENT_REFUSED,crate::services::opencode_native::types::codes::OC_WINDOW_SCOPE_SHARED],|r|r.get::<_,bool>(0)).unwrap_or(false));
                 if !pending {
                     continue;
                 }
@@ -784,8 +990,8 @@ impl NativeHub {
                 // 持久待发项的原目标不随看板下卡而消失；逐会话用最早排队行的
                 // 目录恢复寻址，flush 仍逐项核验原服务代际和设备，不以此授权写入。
                 let queued = hub.store().with(|conn| {
-                    let mut stmt = conn.prepare("SELECT a.session_id,a.directory FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE a.state='queued' AND t.paused=0 AND (a.reason_code IS NULL OR (a.reason_code<>?1 AND a.reason_code<>?2)) AND o.command_json IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq")?;
-                    let rows = stmt.query_map([crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH,crate::services::opencode_native::types::codes::OC_ATTACHMENT_REFUSED], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+                    let mut stmt = conn.prepare("SELECT a.session_id,a.directory FROM opencode_outbox o JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id JOIN opencode_outbox_targets t ON t.session_id=a.session_id AND t.directory=a.directory WHERE a.state='queued' AND a.windows_send_binding IS NULL AND NOT EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id) AND t.paused=0 AND (a.reason_code IS NULL OR (a.reason_code<>?1 AND a.reason_code<>?2 AND a.reason_code<>?3)) AND o.command_json IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key='opencode.outbox_target_schema_version' AND value='1') ORDER BY o.seq")?;
+                    let rows = stmt.query_map([crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH,crate::services::opencode_native::types::codes::OC_ATTACHMENT_REFUSED,crate::services::opencode_native::types::codes::OC_WINDOW_SCOPE_SHARED], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
                     rows.collect::<Result<Vec<_>, _>>()
                 });
                 if let Ok(queued) = queued {
@@ -897,6 +1103,13 @@ impl PreviousTurn {
     }
 }
 
+/// 原窗自动续派与跨窗队首候选共用的冻结契约门。瞬时读失败不等于契约失配。
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn frozen_contract_matches(saved: Option<&str>, live: &str) -> bool {
+    let live = live.trim();
+    !live.is_empty() && saved.map(str::trim) == Some(live)
+}
+
 /// 逐回合自动派发判定（T6 / A09）。
 pub(crate) fn auto_dispatchable(
     previous: PreviousTurn,
@@ -954,3 +1167,6 @@ mod turn_dispatch_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod skip_probe;

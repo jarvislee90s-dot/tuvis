@@ -1,10 +1,14 @@
 //! OpenCode Windows 本机桥。管道只证明服务插件身份，不承载业务写。
 
 use super::super::types::DiscoveryInput;
-use super::{BridgePaths, BridgeStatus};
+use super::{BridgeConfirmError, BridgePaths, BridgeStatus, PeerBridgeStatus};
 use crate::services::dsh_control::local_ipc::{IpcClientConnection, IpcListener, WinPipeListener};
 use crate::services::dsh_control::windows_security::{
     create_private_dir, create_private_file, verify_private,
+};
+use crate::services::opencode_native::bridge_core::{
+    generate_nonce_hex, native_creation_state_for_pid, now_ms, parse_protocol_version,
+    prepare_incarnation_handoff, verify_v2_ready_frame, HandshakeProtocol, RetiredIncarnationStore,
 };
 use crate::services::opencode_native::windows_target::process_creation;
 use serde::Deserialize;
@@ -426,27 +430,42 @@ struct Peer {
     retired_incarnations: HashSet<String>,
     location: std::path::PathBuf,
     connection: Arc<dyn IpcClientConnection>,
+    protocol: HandshakeProtocol,
+    /// `registered` 在发 `registered` 帧前发布以消除客户端收到回执时查 `status()` 的竞态；
+    /// `ack_sent` 仅在 `registered` 写成功后置真，驱动确认资格与旧代退役判定。
     registered: AtomicBool,
+    ack_sent: AtomicBool,
     confirm: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// 注册握手在途被取消或超时则关闭候选连接，不影响已提交的 peer。
+/// 注册握手在途被取消或超时则关闭候选连接，并按指针身份回滚未提交的 peer，不影响已提交旧代。
 struct PendingRegistration<'a> {
     runtime: &'a BridgeRuntime,
     id: u64,
     connection: Arc<dyn IpcClientConnection>,
+    peer_slot: Option<(u32, Arc<Peer>)>,
     committed: bool,
 }
 impl Drop for PendingRegistration<'_> {
     fn drop(&mut self) {
+        if !self.committed {
+            if let Some((pid, peer)) = self.peer_slot.take() {
+                peer.registered.store(false, Ordering::SeqCst);
+                let mut peers = self.runtime.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if peers
+                    .get(&pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &peer))
+                {
+                    peers.remove(&pid);
+                }
+            }
+            Arc::clone(&self.connection).close();
+        }
         let mut pending = self
             .runtime
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !self.committed {
-            Arc::clone(&self.connection).close();
-        }
         pending.remove(&self.id);
     }
 }
@@ -458,73 +477,6 @@ pub(in crate::services::opencode_native) struct WindowsBridgeConfirmation {
     session_id: String,
     directory: std::path::PathBuf,
 }
-
-/// 桥归属预检的结构化失败原因。
-///
-/// [`BridgeConfirmError::code`] 是对外稳定诊断词：只描述失败类别，不含路径、
-/// PID、令牌或会话内容，因此可以安全写入日志与只读投影取证。确认失败一律保持
-/// 拒绝语义，code 只用于诊断。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::services::opencode_native) enum BridgeConfirmError {
-    /// 当前已登记 peer 中没有请求的服务代际。
-    PeerAbsent,
-    /// 规范化会话目录超时。
-    DirectoryCheckTimeout,
-    /// 会话目录无法规范化（不存在或不可读）。
-    SessionDirectoryInvalid,
-    /// 确认期间 peer 换代、撤销或连接关闭。
-    PeerChanged,
-    /// 确认请求写入失败。
-    SendFailed,
-    /// 确认回执读取失败（连接关闭或移交失败）。
-    ReplyUnavailable,
-    /// 回执不是合法 JSON。
-    ReplyInvalid,
-    /// 回执类型或 requestId 与请求不符。
-    ReplyMismatch,
-    /// 回执合法但未证明会话归属（ok=false、ID/目录不符或确认已失效）。
-    SessionNotConfirmed,
-    /// 整个确认流程未在超时内完成。
-    ConfirmationTimeout,
-}
-
-impl BridgeConfirmError {
-    /// 对外稳定失败码；只描述类别，可安全写入日志与只读取证。
-    pub(in crate::services::opencode_native) fn code(self) -> &'static str {
-        match self {
-            Self::PeerAbsent => "bridge_peer_absent",
-            Self::DirectoryCheckTimeout => "directory_check_timeout",
-            Self::SessionDirectoryInvalid => "session_directory_invalid",
-            Self::PeerChanged => "peer_changed",
-            Self::SendFailed => "send_failed",
-            Self::ReplyUnavailable => "reply_unavailable",
-            Self::ReplyInvalid => "reply_invalid",
-            Self::ReplyMismatch => "reply_mismatch",
-            Self::SessionNotConfirmed => "session_not_confirmed",
-            Self::ConfirmationTimeout => "confirmation_timeout",
-        }
-    }
-}
-
-impl std::fmt::Display for BridgeConfirmError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 保留既有子串，避免打乱已有诊断断言与用户可见文案。
-        formatter.write_str(match self {
-            Self::PeerAbsent => "OpenCode bridge peer is absent",
-            Self::DirectoryCheckTimeout => "OpenCode bridge directory check timed out",
-            Self::SessionDirectoryInvalid => "invalid session directory",
-            Self::PeerChanged => "OpenCode bridge peer changed",
-            Self::SendFailed => "OpenCode bridge send failed",
-            Self::ReplyUnavailable => "OpenCode bridge reply unavailable",
-            Self::ReplyInvalid => "invalid OpenCode bridge reply",
-            Self::ReplyMismatch => "OpenCode bridge reply did not match request",
-            Self::SessionNotConfirmed => "OpenCode bridge session not confirmed",
-            Self::ConfirmationTimeout => "OpenCode bridge confirmation did not complete",
-        })
-    }
-}
-
-impl std::error::Error for BridgeConfirmError {}
 
 /// 会话目录比较助手：只用于「是否同一目录」判定，不放宽任何身份或归属条件。
 ///
@@ -596,6 +548,8 @@ pub struct BridgeRuntime {
     endpoint: String,
     /// 与启动守卫同一条进程级所有权记录；仅受检释放成功后移除。
     owner: Arc<EndpointRecord>,
+    retired_store: RetiredIncarnationStore,
+    handoff_lock: tokio::sync::Mutex<()>,
     peers: Mutex<HashMap<u32, Arc<Peer>>>,
     pending: Mutex<HashMap<u64, Arc<dyn IpcClientConnection>>>,
     next_pending: std::sync::atomic::AtomicU64,
@@ -633,16 +587,51 @@ impl BridgeRuntime {
         _input: DiscoveryInput,
         _process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_for_listener(paths, _input, _process_fact, 0, 0).await
+        #[cfg(test)]
+        {
+            return Self::start_for_listener_with_retired_store(
+                paths,
+                _input,
+                _process_fact,
+                0,
+                0,
+                RetiredIncarnationStore::in_memory(),
+            )
+            .await;
+        }
+        #[cfg(not(test))]
+        {
+            Self::start_for_listener(paths, _input, _process_fact, 0, 0).await
+        }
     }
 
     /// 生产入口：把端点 owner 绑定到 (Hub 身份, 监听 token)，供停服受检回收。
     pub(crate) async fn start_for_listener(
         paths: BridgePaths,
+        input: DiscoveryInput,
+        process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
+        owner_hub: u64,
+        listener_token: u64,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_for_listener_with_retired_store(
+            paths,
+            input,
+            process_fact,
+            owner_hub,
+            listener_token,
+            RetiredIncarnationStore::global(),
+        )
+        .await
+    }
+
+    /// 附着显式持久退役存储的启动入口（供 `NativeHub` 注入独立 SQLite 存储）。
+    pub(crate) async fn start_for_listener_with_retired_store(
+        paths: BridgePaths,
         _input: DiscoveryInput,
         _process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
         owner_hub: u64,
         listener_token: u64,
+        retired_store: RetiredIncarnationStore,
     ) -> Result<Arc<Self>, String> {
         create_private_dir(&paths.dir)
             .map_err(|_| "OpenCode bridge cannot protect its directory")?;
@@ -678,10 +667,15 @@ impl BridgeRuntime {
                 return Err(fail_after_bind(ownership, message).await);
             }
         };
+        if let Err(error) = retired_store.prune_with_probe(native_creation_state_for_pid) {
+            log::warn!("opencode windows bridge retired prune skipped: {error}");
+        }
         let runtime = Arc::new(Self {
             listener,
             endpoint,
             owner: Arc::clone(&record),
+            retired_store,
+            handoff_lock: tokio::sync::Mutex::new(()),
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_pending: std::sync::atomic::AtomicU64::new(1),
@@ -761,6 +755,7 @@ impl BridgeRuntime {
             runtime: self,
             id,
             connection: Arc::clone(connection),
+            peer_slot: None,
             committed: false,
         };
         let pid = connection.peer_os().pid;
@@ -772,21 +767,27 @@ impl BridgeRuntime {
             .map_err(|_| "OpenCode bridge hello unavailable")?;
         let hello: Hello =
             serde_json::from_str(&raw).map_err(|_| "invalid OpenCode bridge hello")?;
+        let protocol = parse_protocol_version(u64::from(hello.protocol))?;
         if hello.kind != "hello"
             || hello.pid != pid
             || hello.token != token
             || hello.incarnation.is_empty()
             || hello.incarnation.len() > 128
             || !hello.location.is_absolute()
-            || !matches!(hello.protocol, 1 | 2)
         {
             return Err("OpenCode bridge hello does not match the accepted pipe".into());
         }
         verify_pipe_peer(pid, creation)?;
-        let nonce = if hello.protocol == 2 {
-            let mut random = [0u8; 16];
-            rand::fill(&mut random);
-            let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        // 预查持久退役表：已退役旧代际（无论 v1/v2）跨重启零复活。
+        if self
+            .retired_store
+            .is_retired(pid, creation, &hello.incarnation)
+            .map_err(|error| format!("OpenCode bridge retired query failed: {error}"))?
+        {
+            return Err("OpenCode bridge plugin generation is retired".into());
+        }
+        let nonce = if protocol == HandshakeProtocol::V2Nonce {
+            let nonce = generate_nonce_hex();
             let prepare = serde_json::json!({"type": "prepare", "nonce": nonce}).to_string();
             connection
                 .send(&prepare)
@@ -798,73 +799,97 @@ impl BridgeRuntime {
                 .map_err(|_| "OpenCode bridge ready unavailable")?;
             let ready: serde_json::Value =
                 serde_json::from_str(&ready).map_err(|_| "invalid OpenCode bridge ready")?;
-            if ready.get("type").and_then(serde_json::Value::as_str) != Some("ready")
-                || ready.get("nonce").and_then(serde_json::Value::as_str) != Some(nonce.as_str())
-            {
+            if !verify_v2_ready_frame(&ready, &nonce) {
                 return Err("OpenCode bridge ready did not match".into());
             }
             Some(nonce)
         } else {
             None
         };
+        // v1 旧插件不授予写资格；延后至 handoff_lock 完成停机/超时/退役/同代 v2 保护与交接提交后再发送 registered。
         // 新 peer 的确认锁在发布前取得，保证 registered 先于 confirm_session。
         let confirm = Arc::new(tokio::sync::Mutex::new(()));
         let _registration_permit = Arc::clone(&confirm).lock_owned().await;
-        let (peer, previous) = {
-            let mut peers = self
-                .peers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.is_stopped() || tokio::time::Instant::now() >= deadline {
-                return Err("OpenCode bridge stopped or registration timed out".into());
-            }
-            peers.retain(|&pid, peer| match process_creation(pid) {
-                Some(current) if current != peer.creation => {
-                    Arc::clone(&peer.connection).close();
-                    false
+        // 串行化代际交接（仅在 check + DB 退役提交 + 发布期间持锁，不跨网络发送 registered）。
+        let (peer, replaced_old, handoff) = {
+            let _handoff = tokio::time::timeout_at(deadline, self.handoff_lock.lock())
+                .await
+                .map_err(|_| "OpenCode bridge stopped or registration timed out")?;
+            let (previous, old_incarnation, mut retired) = {
+                let mut peers = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.is_stopped() || tokio::time::Instant::now() >= deadline {
+                    return Err("OpenCode bridge stopped or registration timed out".into());
                 }
-                // 查询失败不证明进程退出：保留退休代际，避免旧插件重新获得归属。
-                _ => true,
-            });
-            if self.is_stopped() || tokio::time::Instant::now() >= deadline {
-                return Err("OpenCode bridge stopped or registration timed out".into());
-            }
-            let mut retired = HashSet::new();
-            if let Some(previous) = peers.get(&pid) {
-                if previous.retired_incarnations.contains(&hello.incarnation) {
-                    return Err("OpenCode bridge plugin generation is retired".into());
-                }
-                retired.clone_from(&previous.retired_incarnations);
-                if previous.incarnation != hello.incarnation {
-                    if retired.len() >= 64 {
-                        return Err("OpenCode bridge plugin requires process restart".into());
+                peers.retain(|&pid, peer| match process_creation(pid) {
+                    Some(current) if current != peer.creation => {
+                        Arc::clone(&peer.connection).close();
+                        false
                     }
-                    retired.insert(previous.incarnation.clone());
+                    // 查询失败不证明进程退出：保留退休代际，避免旧插件重新获得归属。
+                    _ => true,
+                });
+                if self.is_stopped() || tokio::time::Instant::now() >= deadline {
+                    return Err("OpenCode bridge stopped or registration timed out".into());
+                }
+                let mut retired = HashSet::new();
+                let mut old_incarnation: Option<String> = None;
+                if let Some(previous) = peers.get(&pid) {
+                    if previous.retired_incarnations.contains(&hello.incarnation) {
+                        return Err("OpenCode bridge plugin generation is retired".into());
+                    }
+                    // 无论 v2 是否已瞬断，v1 一律不得取代或退役 v2 代际。
+                    if previous.creation == creation
+                        && previous.protocol == HandshakeProtocol::V2Nonce
+                        && protocol == HandshakeProtocol::V1Legacy
+                    {
+                        return Err("OpenCode bridge v1 plugin cannot replace v2 peer".into());
+                    }
+                    retired.clone_from(&previous.retired_incarnations);
+                    // 仅退役已完成回执确认（ack_sent=true）的旧代，未提交候选不得被退休。
+                    if previous.creation == creation
+                        && previous.ack_sent.load(Ordering::SeqCst)
+                        && previous.incarnation != hello.incarnation
+                    {
+                        old_incarnation = Some(previous.incarnation.clone());
+                    }
+                }
+                (peers.get(&pid).cloned(), old_incarnation, retired)
+            };
+            if self.is_stopped()
+                || connection.is_closed()
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Err("OpenCode bridge registration changed".into());
+            }
+            // 先持久化提交旧代退役（确认 DB 提交成功），再发布新代。
+            let handoff = prepare_incarnation_handoff(
+                &self.retired_store,
+                pid,
+                creation,
+                old_incarnation.as_deref(),
+                &hello.incarnation,
+                now_ms(),
+                protocol,
+            )?;
+            if handoff.retired_old {
+                if let Some(old) = old_incarnation {
+                    retired.insert(old);
                 }
             }
-            // 候选不替换当前连接；回执失败或取消时保留现有归属。
-            let previous = peers.get(&pid).cloned();
             let peer = Arc::new(Peer {
                 creation,
                 incarnation: hello.incarnation,
                 retired_incarnations: retired,
                 location: hello.location,
                 connection: Arc::clone(connection),
+                protocol,
                 registered: AtomicBool::new(false),
+                ack_sent: AtomicBool::new(false),
                 confirm,
             });
-            (peer, previous)
-        };
-        if self.is_stopped() || connection.is_closed() || tokio::time::Instant::now() >= deadline {
-            return Err("OpenCode bridge registration changed".into());
-        }
-        if nonce.is_none() {
-            connection
-                .send("{\"type\":\"registered\"}")
-                .await
-                .map_err(|_| "OpenCode bridge registration reply failed")?;
-        }
-        {
             let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             let unchanged = match (peers.get(&pid), previous.as_ref()) {
                 (None, None) => true,
@@ -879,19 +904,80 @@ impl BridgeRuntime {
                 return Err("OpenCode bridge registration changed".into());
             }
             if nonce.is_none() {
-                peer.registered.store(true, Ordering::SeqCst);
+                peer.registered.store(true, Ordering::Release);
+                peer.ack_sent.store(true, Ordering::Release);
             }
-            if let Some(old) = peers.insert(pid, Arc::clone(&peer)) {
+            let replaced_old = peers.insert(pid, Arc::clone(&peer));
+            if nonce.is_none() {
+                // v1 已在锁内提交并置位，立即解除 PendingRegistration 回滚，防止 250ms retire 等待期间被取消摘除。
+                pending.committed = true;
+            } else {
+                pending.peer_slot = Some((pid, Arc::clone(&peer)));
+            }
+            (peer, replaced_old, handoff)
+        };
+        if let Some(old) = replaced_old {
+            if !Arc::ptr_eq(&old, &peer) {
+                if handoff.retired_old
+                    && old.ack_sent.load(Ordering::SeqCst)
+                    && old.creation == creation
+                    && old.incarnation != peer.incarnation
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        old.connection.send("{\"type\":\"retire\"}"),
+                    )
+                    .await;
+                }
                 Arc::clone(&old.connection).close();
             }
         }
         if let Some(nonce) = nonce {
+            // 发 registered 前仅核验槽位。回执成功且修订落库后再发布可用状态。
+            {
+                let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_stopped()
+                    || connection.is_closed()
+                    || tokio::time::Instant::now() >= deadline
+                    || !peers
+                        .get(&pid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &peer))
+                {
+                    return Err("OpenCode bridge registration changed".into());
+                }
+            }
             let frame = serde_json::json!({"type": "registered", "nonce": nonce}).to_string();
-            connection
-                .send(&frame)
+            if connection.send(&frame).await.is_err() {
+                peer.registered.store(false, Ordering::SeqCst);
+                let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if peers
+                    .get(&pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &peer))
+                {
+                    peers.remove(&pid);
+                }
+                drop(peers);
+                Arc::clone(connection).close();
+                return Err("OpenCode bridge registration reply failed".into());
+            }
+            let _handoff = tokio::time::timeout_at(deadline, self.handoff_lock.lock())
                 .await
-                .map_err(|_| "OpenCode bridge registration reply failed")?;
-            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                .map_err(|_| "OpenCode bridge registration timed out")?;
+            if self.is_stopped()
+                || connection.is_closed()
+                || tokio::time::Instant::now() >= deadline
+                || !self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &peer))
+            {
+                return Err("OpenCode bridge registration changed".into());
+            }
+            handoff.confirm(&self.retired_store, pid, creation, &peer.incarnation)?;
+            // DB 提交不持 peers 锁。回到槽内再核验并发布写资格。
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_stopped()
                 || connection.is_closed()
                 || tokio::time::Instant::now() >= deadline
@@ -899,11 +985,38 @@ impl BridgeRuntime {
                     .get(&pid)
                     .is_some_and(|current| Arc::ptr_eq(current, &peer))
             {
+                peer.registered.store(false, Ordering::SeqCst);
+                if peers
+                    .get(&pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &peer))
+                {
+                    peers.remove(&pid);
+                }
                 return Err("OpenCode bridge registration changed".into());
             }
-            peer.registered.store(true, Ordering::SeqCst);
+            peer.ack_sent.store(true, Ordering::Release);
+            peer.registered.store(true, Ordering::Release);
+            pending.committed = true;
+        } else {
+            // 仅在全部 handoff_lock 核验与退役提交通过后才向 v1 发出只读降级回执，与 v2 拒收保证对齐。
+            if connection
+                .send("{\"type\":\"registered\",\"readOnly\":true,\"upgradeRequired\":true}")
+                .await
+                .is_err()
+            {
+                peer.registered.store(false, Ordering::SeqCst);
+                let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if peers
+                    .get(&pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &peer))
+                {
+                    peers.remove(&pid);
+                }
+                drop(peers);
+                Arc::clone(connection).close();
+                return Err("OpenCode bridge registration reply failed".into());
+            }
         }
-        pending.committed = true;
         Ok(())
     }
 
@@ -927,6 +1040,18 @@ impl BridgeRuntime {
             .filter(|p| p.creation == peer.creation)
             .cloned()
             .ok_or(BridgeConfirmError::PeerAbsent)?;
+        // v1 旧插件不得授予任何新写确认。
+        if connection.protocol != HandshakeProtocol::V2Nonce {
+            return Err(BridgeConfirmError::SessionNotConfirmed);
+        }
+        // 二次核查持久退役表；已退役或 DB 读错一律 fail-closed。
+        if !matches!(
+            self.retired_store
+                .is_retired(peer.pid, peer.creation, &connection.incarnation),
+            Ok(false)
+        ) {
+            return Err(BridgeConfirmError::PeerChanged);
+        }
         let pin = WindowsBridgeConfirmation {
             pid: peer.pid,
             peer: connection,
@@ -1018,19 +1143,52 @@ impl BridgeRuntime {
         &self,
         pin: &WindowsBridgeConfirmation,
     ) -> bool {
+        pin.peer.protocol == HandshakeProtocol::V2Nonce && self.peer_current(pin.pid, &pin.peer)
+    }
+
+    /// 逐窗诊断只认目标进程本代已完成握手的连接，业务写仍需会话确认。
+    pub(crate) fn peer_status(
+        &self,
+        target: super::super::peer_target::VerifiedPeer,
+    ) -> PeerBridgeStatus {
+        let candidate = self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&target.pid)
+            .filter(|peer| peer.creation == target.creation)
+            .cloned();
+        let Some(peer) = candidate.filter(|peer| self.peer_current(target.pid, peer)) else {
+            return PeerBridgeStatus::Disconnected;
+        };
+        match peer.protocol {
+            HandshakeProtocol::V2Nonce => PeerBridgeStatus::ConfirmedV2,
+            HandshakeProtocol::V1Legacy => PeerBridgeStatus::V1UpgradeRequired,
+        }
+    }
+
+    fn peer_current(&self, pid: u32, peer: &Arc<Peer>) -> bool {
         if self.proof_revoked.load(Ordering::SeqCst)
-            || !pin.peer.registered.load(Ordering::SeqCst)
-            || pin.peer.connection.is_closed()
-            || verify_pipe_peer(pin.pid, pin.peer.creation).is_err()
+            || !peer.ack_sent.load(Ordering::SeqCst)
+            || !peer.registered.load(Ordering::SeqCst)
+            || peer.connection.is_closed()
+            || verify_pipe_peer(pid, peer.creation).is_err()
         {
+            return false;
+        }
+        if !matches!(
+            self.retired_store
+                .is_retired(pid, peer.creation, &peer.incarnation),
+            Ok(false)
+        ) {
             return false;
         }
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         !self.is_stopped()
-            && !pin.peer.connection.is_closed()
+            && !peer.connection.is_closed()
             && peers
-                .get(&pin.pid)
-                .is_some_and(|peer| Arc::ptr_eq(peer, &pin.peer))
+                .get(&pid)
+                .is_some_and(|current| Arc::ptr_eq(current, peer))
     }
 
     pub(in crate::services::opencode_native) fn confirmation_matches(
@@ -1115,26 +1273,44 @@ impl BridgeRuntime {
     }
 
     pub async fn status(&self) -> BridgeStatus {
-        let peers = self
+        let snapshot = self
             .peers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut live = peers.iter().filter(|(&pid, peer)| {
-            peer.registered.load(Ordering::SeqCst)
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&pid, peer)| (pid, Arc::clone(peer)))
+            .collect();
+        let mut live = self
+            .retired_store
+            .retain_unretired(snapshot, |(pid, peer)| {
+                (*pid, peer.creation, peer.incarnation.as_str())
+            });
+        live.retain(|(pid, peer)| process_creation(*pid) == Some(peer.creation));
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(pid, peer)| {
+            !self.is_stopped()
+                && !self.proof_revoked.load(Ordering::SeqCst)
+                && peer.registered.load(Ordering::SeqCst)
+                && peer.ack_sent.load(Ordering::SeqCst)
                 && !peer.connection.is_closed()
-                && process_creation(pid) == Some(peer.creation)
+                && peers
+                    .get(pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, peer))
         });
-        let first = live.next();
-        let live_peer_count = usize::from(first.is_some()) + live.count();
-        let only = first.filter(|_| live_peer_count == 1);
+        let live_peer_count = live.len();
+        let v1_upgrade_required = live
+            .iter()
+            .any(|(_, peer)| peer.protocol == HandshakeProtocol::V1Legacy);
+        let only = (live_peer_count == 1).then(|| &live[0]);
         // 签收只说明管道可用，不是已关联业务 RuntimeKey 的写凭证。
         BridgeStatus {
             attested: false,
             runtime: None,
             incarnation: only.map(|(_, peer)| peer.incarnation.clone()),
             location: only.map(|(_, peer)| peer.location.to_string_lossy().into_owned()),
-            peer_pid: only.map(|(&pid, _)| pid),
+            peer_pid: only.map(|(pid, _)| *pid),
             live_peer_count,
+            v1_upgrade_required,
             last_error: None,
         }
     }

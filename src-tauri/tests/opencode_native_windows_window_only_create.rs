@@ -674,6 +674,7 @@ fn build_fixture_configured(
         session_source: Box::new(empty),
         board_snapshot_source: Some(Box::new(|| {
             multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: SessionsResponse {
                     sessions: Vec::new(),
                     total_count: 0,

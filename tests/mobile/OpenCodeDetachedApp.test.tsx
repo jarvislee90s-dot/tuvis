@@ -143,6 +143,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("逐窗内容：工作区标题只随原窗补齐，失联不借用兄弟窗标题", async () => {
+  render(<App />);
+  await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
+  const row = { id: "same", agentType: "opencode", windowIdentity: "a", pid: 81, title: null };
+  act(() => {
+    controls.board.onPaired();
+    controls.board.onHostIdentity("fixture-host");
+    controls.board.onOpenSession(row);
+  });
+  const bar = screen.getByTestId("workspace-bar");
+  expect(bar).toHaveTextContent("Title unknown");
+  const live = { ...row, title: "Source title" };
+  act(() => controls.board.onSessionsChanged([live]));
+  expect(bar).toHaveTextContent("Source title");
+  expect(bar).not.toHaveTextContent("Title unknown");
+  const other = { ...live, windowIdentity: "b", title: "Other title" };
+  act(() => controls.board.onSessionsChanged([other]));
+  expect(bar).toHaveTextContent("Source title");
+  expect(bar).not.toHaveTextContent("Other title");
+  expect(controls.detail.windowDetached).toBe(true);
+});
+
 it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态", async () => {
   render(<App />);
   await waitFor(() => expect(controls.board.onPaired).toBeTypeOf("function"));
@@ -170,9 +192,9 @@ it("同 SID 换窗时顶栏只采用目标窗口的目录、PID 和未知状态"
       status: "idle",
     })
   );
-  expect(screen.getByText("project-A")).toBeTruthy();
+  expect(screen.getByText("project-A · Title unknown")).toBeVisible();
   act(() => controls.board.onOpenSession({ ...row, windowIdentity: "b", pid: 82 }));
-  expect(screen.queryByText("project-A")).toBeNull();
+  expect(screen.queryByText("project-A", { exact: false })).toBeNull();
   expect(
     screen.getByText(i18n.t("mobile.status.windowLabel", { pid: 82 }), { exact: false })
   ).toBeTruthy();

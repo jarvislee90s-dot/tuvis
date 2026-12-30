@@ -2,7 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WindowsQueueIdentity {
     pub target: crate::services::opencode_native::types::NativeTarget,
@@ -20,7 +20,7 @@ pub(crate) struct WindowsQueueIdentity {
     pub project_id: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl WindowsQueueIdentity {
     pub(crate) fn scope(&self) -> rusqlite::Result<(String, String)> {
         let json = serde_json::to_string(self)
@@ -74,7 +74,7 @@ impl WindowsQueueIdentity {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(value.as_bytes())
@@ -83,7 +83,7 @@ fn digest(value: &str) -> String {
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowsQueueCredential {
     pub identity: WindowsQueueIdentity,
@@ -91,7 +91,7 @@ pub(crate) struct WindowsQueueCredential {
     pub route_version: Option<i64>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn register_windows_credential(
     conn: &Connection,
     device: &str,
@@ -118,7 +118,7 @@ pub(crate) fn register_windows_credential(
 /// 既有行的 `paused`/`revision`——暂停态只从同一 scope 继承，绝不按裸
 /// `(session_id, directory)` 跨窗猜测（旧 `opencode_outbox_targets` 行不参与）。
 /// 返回完整窗身份的摘要（scope）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ensure_windows_scope_in_transaction(
     conn: &Connection,
     identity: &WindowsQueueIdentity,
@@ -141,7 +141,7 @@ pub(crate) fn ensure_windows_scope_in_transaction(
 ///
 /// 旧命名空间凭据（`window_identity`/`project_id` 缺失时代）不会被提升为新身份，
 /// 只会被原样保留（其只读语义不变）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn activate_verified_windows_credential(
     conn: &Connection,
     device: &str,
@@ -478,7 +478,7 @@ pub(crate) fn record_rebind_evidence_in_transaction(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_credential(
     conn: &Connection,
     device: &str,
@@ -508,7 +508,7 @@ pub(crate) fn windows_credential(
     }))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn set_windows_paused(
     conn: &Connection,
     scope: &str,
@@ -520,6 +520,26 @@ pub(crate) fn set_windows_paused(
     };
     Ok(conn.execute("UPDATE opencode_windows_queue_scopes SET paused=?2,revision=revision+1 WHERE scope=?1 AND revision=?3",
         params![scope,paused,revision])? == 1)
+}
+
+/// 新正文若入队，现存同窗同路由的每一条 queued / dispatching 都比它早。
+/// 与 claim_where_fragment 的 FIFO 条件一致。只投影布尔值，不给出其他设备的行。
+#[cfg(target_os = "macos")]
+pub(crate) fn scoped_fifo_pending(
+    conn: &Connection,
+    session: &str,
+    scope: &str,
+    route_version: Option<i64>,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opencode_outbox o
+         JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
+         JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
+         WHERE o.session_id=?1 AND x.scope=?2 AND x.route_version IS ?3
+           AND a.state IN ('queued','dispatching'))",
+        params![session, scope, route_version],
+        |row| row.get(0),
+    )
 }
 
 pub(crate) type WindowsActionScope<'a> = (&'a str, Option<i64>);
@@ -550,7 +570,7 @@ pub(crate) fn windows_action_scope(
 ///
 /// 旧命名空间凭据（`window_identity`/`project_id` 缺失时代）不参与本次复核：
 /// 它们无法表达逐窗身份，既不冒充本窗证据，也不因历史格式被判成漂移。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_post_write_anchors_current(
     conn: &Connection,
     identity: &WindowsQueueIdentity,
@@ -852,6 +872,39 @@ pub(crate) fn get_turn_evidence_conn(
     .optional()
 }
 
+/// 逐窗 FIFO 仍优先保留未发和未决项。已实际认领的旧终态若被同上游后续
+/// 正式消息接替，则按派发序核对该消息，避免用本窗旧消息卡住另一窗的新回合。
+/// 回合取证、自动派发预检和事务内复核共用这个选择，不为旧库猜测次序。
+pub(crate) fn scoped_previous_action(
+    conn: &Connection,
+    id: &str,
+    scope: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "WITH prior AS (
+            SELECT o.action_id,o.upstream_v1,o.dispatch_seq_v1,a.state
+            FROM opencode_outbox cur
+            JOIN opencode_native_actions me ON me.action_id=cur.action_id
+            JOIN opencode_outbox o ON o.session_id=cur.session_id AND o.seq<cur.seq
+            JOIN opencode_native_actions a ON a.action_id=o.action_id AND a.session_id=o.session_id
+            JOIN opencode_windows_queue_actions x ON x.action_id=o.action_id
+            WHERE cur.action_id=?1 AND a.directory=me.directory AND x.scope=?2
+              AND a.state<>'not_sent' AND a.reason_code IS NOT ?3
+              AND NOT (a.state IN ('acknowledged','unconfirmed') AND a.device_id=me.device_id AND a.reason_code IS 'user_abandoned')
+            ORDER BY o.seq DESC LIMIT 1
+        )
+        SELECT coalesce((
+            SELECT n.action_id FROM opencode_outbox n JOIN opencode_native_actions b USING(action_id,session_id)
+            WHERE prior.state IN ('confirmed','unknown_confirmed') AND n.upstream_v1=prior.upstream_v1
+              AND n.upstream_v1=(SELECT upstream_v1 FROM opencode_outbox WHERE action_id=?1)
+              AND n.dispatch_seq_v1>prior.dispatch_seq_v1 AND n.action_id<>?1
+              AND b.state NOT IN ('not_sent','not_accepted')
+            ORDER BY n.dispatch_seq_v1 DESC LIMIT 1
+        ),prior.action_id) FROM prior",
+        params![id,scope,OUTBOX_RETRACTED], |r|r.get(0),
+    ).optional()
+}
+
 /// T6（A09）：同一事务内读取指定队列行之前的上一回合终态。
 ///
 /// 规则：
@@ -882,19 +935,21 @@ pub(crate) fn previous_turn_state_in_transaction(
     let Some((current_seq, own_previous_turn_id, own_terminal, current_device_id)) = current else {
         return Ok(PreviousTurn::Unknown);
     };
+    // 原停止请求已经取得写权。即使本行原先没有等待对象，也不能让更早的
+    // 自然结束证据代替本次停止结果。手动选择未发项另走独立的原行 CAS。
+    if matches!(
+        own_terminal.as_deref(),
+        Some("stop_requested" | "interrupted" | "manual_only")
+    ) {
+        return Ok(PreviousTurn::from_evidence(own_terminal.as_deref()));
+    }
     let prev: Option<(String, Option<String>, Option<String>)> = if let Some(scope) = scope {
+        let previous = scoped_previous_action(conn, action_id, scope)?;
         conn.query_row(
-            "SELECT a.state, o.started_turn_id, o.turn_terminal_evidence \
-             FROM opencode_outbox o \
-             JOIN opencode_native_actions a ON a.action_id = o.action_id AND a.session_id = o.session_id \
-             JOIN opencode_windows_queue_actions x ON x.action_id = o.action_id \
-             WHERE o.session_id = ?1 AND a.directory = ?2 AND x.scope = ?3 \
-               AND o.seq < ?4 \
-               AND a.state <> 'not_sent' \
-               AND a.reason_code IS NOT ?5 \
-               AND NOT (a.state IN ('acknowledged', 'unconfirmed') AND a.device_id = ?6 AND a.reason_code IS 'user_abandoned') \
-             ORDER BY o.seq DESC LIMIT 1",
-            params![session_id, directory, scope, current_seq, OUTBOX_RETRACTED, &current_device_id],
+            "SELECT a.state,o.started_turn_id,o.turn_terminal_evidence
+            FROM opencode_outbox o JOIN opencode_native_actions a USING(action_id,session_id)
+            WHERE o.action_id=?1 AND o.session_id=?2 AND a.directory=?3",
+            params![previous, session_id, directory],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
@@ -980,6 +1035,58 @@ pub(crate) fn get_frozen_evidence_conn(
     .optional()
 }
 
+/// 读取 `opencode_outbox` 行上冻结的 `attribution_track` 可空值（7B / B12）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn get_attribution_track_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT attribution_track FROM opencode_outbox WHERE action_id = ?1",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// 在调用方事务内一次性冻结 `opencode_outbox` 行的 `attribution_track`（禁止跨轨覆盖）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_attribution_track_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    track: &str,
+) -> rusqlite::Result<bool> {
+    if !super::opencode_actions::is_valid_attribution_track(track) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "invalid attribution_track value".to_owned(),
+        ));
+    }
+    let updated = conn.execute(
+        "UPDATE opencode_outbox SET attribution_track = ?2 \
+         WHERE action_id = ?1 AND attribution_track IS NULL",
+        params![action_id, track],
+    )?;
+    if updated == 1 {
+        return Ok(true);
+    }
+    let existing = get_attribution_track_conn(conn, action_id)?;
+    Ok(existing.as_deref() == Some(track))
+}
+
+/// 独立事务一次性冻结 `opencode_outbox` 行的 `attribution_track`（已冻结不同轨道时返回 `Ok(false)`）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_attribution_track_conn(
+    conn: &Connection,
+    action_id: &str,
+    track: &str,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let ok = set_attribution_track_in_transaction(&tx, action_id, track)?;
+    tx.commit()?;
+    Ok(ok)
+}
+
 /// 只读；没有会话状态行时默认允许派发，不为 GET 创建修订。仅测试消费；
 /// 生产读取走 [`target_state_conn`]（目标级状态）。
 #[cfg(test)]
@@ -1059,7 +1166,7 @@ pub(crate) fn retract_in_transaction(
 }
 
 /// 逐窗撤回（Windows 原生队列专用）：只清逐窗 scope 行，不回退旧目录队列修订。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retract_scoped_in_transaction(
     conn: &Connection,
     device_id: &str,
@@ -1080,8 +1187,26 @@ fn retract_impl(
     // reserve 已落但 claim 从未发生 = **从未出网**）同样可撤回——撤回 = 写入放弃
     // 理由，零网络写，且使其脱离未决谓词（不再挡显式重选）。可撤回集因此是：
     // ① 常规排队项（queued + 冻结载荷在案）；② 无 outbox 行的 not_sent(NULL) 孤儿。
+    // 撤回控制行单独结算，原发送行不经过 apply_finish_conn。先固定原设备
+    // 尚未认领的预留，原行墓碑和附件释放共用调用方的逐窗事务。
+    #[cfg(target_os = "macos")]
+    let reserved = if scoped {
+        super::opencode_actions::get_action_conn(conn, action_id)?.filter(|row| {
+            row.device_id == device_id
+                && row.session_id == session_id
+                && row.operation == "send"
+                && row.state == crate::services::opencode_native::types::ActionState::NotSent
+                && row.reason_code.is_none()
+        })
+    } else {
+        None
+    };
     let changed = conn.execute("UPDATE opencode_native_actions SET state='not_sent',reason_code='outbox_retracted',updated_at=?4 WHERE action_id=?1 AND device_id=?2 AND session_id=?3 AND ((state='queued' AND EXISTS (SELECT 1 FROM opencode_outbox o WHERE o.action_id=?1 AND o.command_json IS NOT NULL)) OR (state='not_sent' AND reason_code IS NULL))", params![action_id,device_id,session_id,chrono::Utc::now().timestamp_millis()])?;
     if changed == 1 {
+        #[cfg(target_os = "macos")]
+        if let Some(row) = reserved.as_ref() {
+            super::opencode_upload_objects::release_unsent_intent(conn, row)?;
+        }
         conn.execute(
             "UPDATE opencode_outbox SET command_json=NULL WHERE action_id=?1",
             [action_id],
@@ -1217,7 +1342,7 @@ pub(crate) fn enqueue_scoped_frozen_capturing_evidence(
 /// `attachment_sha256` 是本端已核验的每份冻结副本内容摘要（与 `attachment_paths`
 /// 一一对应）：随冻结载荷持久化，供队列重投/冷恢复按同一份内容证据复验。带附件
 /// 而证据条数不符时拒绝入队（fail-closed，绝不写「无证据可复验」的排队项）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_windows_frozen_capturing_evidence(
     tx: &rusqlite::Transaction<'_>,
@@ -1393,7 +1518,9 @@ fn enqueue_with_window_guards(
             return Ok((false, None));
         }
     }
-    let inserted = tx.execute("INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES (?1,?2,?3,?4,?5)", params![command.action_id,command.session_id,json,send.text.chars().take(120).collect::<String>(),send.attachment_paths.len() as i64])?;
+    // 只复制预留时的代次。旧预留在重配后继续处理时不得取得本次授权。
+    let inserted = tx.execute("INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,device_gap_v1)
+        SELECT ?1,?2,?3,?4,?5,reserve_gap_v1 FROM opencode_native_actions WHERE action_id=?1 AND session_id=?2", params![command.action_id,command.session_id,json,send.text.chars().take(120).collect::<String>(),send.attachment_paths.len() as i64])?;
     // 队列行必须恰好写入 1 行：唯一键冲突/触发器吞行都不得当作成功。
     if inserted != 1 {
         return Err(rusqlite::Error::StatementChangedRows(inserted));
@@ -1500,6 +1627,64 @@ pub(crate) fn claim_scoped_prioritized_in_transaction(
     )
 }
 
+/// 只读核对。取原行的属主和保存代次，不依赖状态、正文或是否已取得 claim。
+/// 普通续期不会改变行修订，重复断档即使同为手动处理也必须换修订。
+pub(crate) struct QueueContinuity {
+    pub interrupted: bool,
+    pub manual_only: bool,
+    current: Option<i64>,
+    saved: Option<i64>,
+}
+
+pub(crate) fn queue_continuity(conn: &Connection, id: &str) -> rusqlite::Result<QueueContinuity> {
+    conn.query_row(
+        "SELECT d.validity_gap, CASE WHEN o.action_id IS NULL THEN a.reserve_gap_v1 ELSE o.device_gap_v1 END AS saved_gap,
+                o.turn_terminal_evidence IS 'manual_only'
+         FROM opencode_native_actions a LEFT JOIN opencode_outbox o USING(action_id,session_id)
+         LEFT JOIN remote_devices d ON d.id=a.device_id WHERE a.action_id=?1",
+        [id], |row| {
+            let current: Option<i64> = row.get(0)?;
+            let saved: Option<i64> = row.get(1)?;
+            let interrupted = current.is_none_or(|gap| gap < 0) || current != saved;
+            Ok(QueueContinuity { interrupted, manual_only: interrupted || row.get::<_,bool>(2)?, current, saved })
+        },
+    )
+}
+
+/// 历史回合证据本身不因重配而改变。所有自动候选（含跨窗）先过原属主连续性门。
+pub(crate) fn automatic_previous_turn(
+    conn: &Connection,
+    session_id: &str,
+    directory: &str,
+    action_id: &str,
+    scope: Option<&str>,
+) -> rusqlite::Result<crate::services::opencode_native::outbox::PreviousTurn> {
+    if queue_continuity(conn, action_id)?.interrupted {
+        return Ok(crate::services::opencode_native::outbox::PreviousTurn::Interrupted);
+    }
+    previous_turn_state_in_transaction(conn, session_id, directory, action_id, scope)
+}
+
+/// 枚举候选只隔离能明确归因于当前行的代次类型错误。数据库故障原样上抛，
+/// 单项核对与实际派发仍走严格读取，保留 OC_STORE_FAILED，绝不视为撤权。
+pub(crate) fn candidate_previous_turn(
+    conn: &Connection,
+    session_id: &str,
+    directory: &str,
+    action_id: &str,
+    scope: &str,
+) -> rusqlite::Result<crate::services::opencode_native::outbox::PreviousTurn> {
+    match automatic_previous_turn(conn, session_id, directory, action_id, Some(scope)) {
+        Err(rusqlite::Error::InvalidColumnType(_, name, _))
+            if matches!(name.as_str(), "validity_gap" | "saved_gap") =>
+        {
+            log::debug!("OpenCode queue candidate retained: invalid device continuity evidence");
+            Ok(crate::services::opencode_native::outbox::PreviousTurn::Interrupted)
+        }
+        result => result,
+    }
+}
+
 /// 按与 `outbox_view_for_target` / `windows_outbox_view` 完全相同的规则重算某条 outbox 行的 `rowRevision`。
 pub(crate) fn compute_current_outbox_row_revision_conn(
     conn: &Connection,
@@ -1525,41 +1710,46 @@ pub(crate) fn compute_current_outbox_row_revision_conn(
         "native"
     };
     let payload_digest = command_json.as_deref().unwrap_or(&action.payload_sha256);
-    if scoped {
+    let mut target_route = format!(
+        "{}:{}:{}:{}",
+        action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory
+    );
+    let scope = if scoped {
         let Some((scope, route_version)) = windows_action_scope(conn, action_id)? else {
             return Ok(None);
         };
-        let target_route = format!(
-            "{}:{}:{}:{}:{}",
-            action.service_id,
-            action.runtime_pid,
-            action.runtime_started_at_ms,
-            action.directory,
-            route_version.map(|v| v.to_string()).unwrap_or_default()
-        );
-        Ok(Some(compute_outbox_row_revision(
-            owner,
-            &scope,
-            action_id,
-            &target_route,
-            &format!("{:?}", action.state),
-            payload_digest,
-        )))
+        target_route.push(':');
+        target_route.push_str(&route_version.map(|v| v.to_string()).unwrap_or_default());
+        scope
     } else {
-        let scope = format!("{}:{}", action.session_id, action.directory);
-        let target_route = format!(
-            "{}:{}:{}:{}",
-            action.service_id, action.runtime_pid, action.runtime_started_at_ms, action.directory
-        );
-        Ok(Some(compute_outbox_row_revision(
-            owner,
-            &scope,
-            action_id,
-            &target_route,
-            &format!("{:?}", action.state),
-            payload_digest,
-        )))
+        format!("{}:{}", action.session_id, action.directory)
+    };
+    if owner == "tuvis" {
+        let continuity = queue_continuity(conn, action_id)?;
+        if continuity.interrupted {
+            target_route.push_str(&format!(
+                ":validity:{:?}:{:?}",
+                continuity.saved, continuity.current
+            ));
+        }
+        if scoped && continuity.manual_only {
+            let watermark: i64 = conn.query_row(
+                "SELECT coalesce(max(dispatch_seq_v1),0) FROM opencode_outbox
+                 WHERE upstream_v1=(SELECT upstream_v1 FROM opencode_outbox WHERE action_id=?1)",
+                [action_id],
+                |row| row.get(0),
+            )?;
+            target_route.push_str(&format!(":manual_only:{watermark}"));
+        }
     }
+    Ok(Some(compute_outbox_row_revision(
+        owner,
+        &scope,
+        action_id,
+        &target_route,
+        &format!("{:?}", action.state),
+        payload_digest,
+    )))
 }
 
 /// F4：插队认领事务内同时复核当前设备有效性及目标行的冻结修订证据。
@@ -1622,7 +1812,7 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
     require_device_valid: bool,
 ) -> rusqlite::Result<bool> {
     use crate::services::opencode_native::types::codes::{
-        OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH,
+        OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH, OC_WINDOW_SCOPE_SHARED,
     };
     if require_device_valid
         && !crate::remote::pairing::device_valid_checked(conn, device_id, now_ms)?
@@ -1673,6 +1863,12 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
             return Ok(false);
         }
     }
+    if expected_row_revision.is_none()
+        && require_device_valid
+        && queue_continuity(conn, action_id)?.interrupted
+    {
+        return Ok(false);
+    }
     if let Some(expected_row) = expected_row_revision {
         let current_row = compute_current_outbox_row_revision_conn(conn, action_id, scoped)?;
         if expected_row.is_empty()
@@ -1706,7 +1902,7 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
             );
             return Ok(false);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let identity_json: Option<String> = conn
                 .query_row(
@@ -1771,7 +1967,7 @@ pub(crate) fn claim_scoped_prioritized_with_row_revision_in_transaction(
         "UPDATE opencode_native_actions SET state='dispatching', dispatch_epoch=?5, updated_at=?6, reason_code=NULL \
          WHERE action_id=?1 AND device_id=?2 AND session_id=?3 AND directory=?4 AND state='queued' \
            AND reason_code IS NOT ?7 \
-           AND reason_code IS NOT ?8 \
+           AND reason_code IS NOT ?8 AND reason_code IS NOT '{OC_WINDOW_SCOPE_SHARED}' \
            AND NOT EXISTS (SELECT 1 FROM opencode_native_claims c WHERE c.action_id=?1) \
            AND NOT EXISTS (SELECT 1 FROM opencode_outbox o_prev \
                            JOIN opencode_native_actions a_prev \
@@ -1870,15 +2066,15 @@ pub(crate) fn set_queued_reason_in_transaction(
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     use crate::services::opencode_native::types::codes::{
-        OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH,
+        OC_ATTACHMENT_REFUSED, OC_ROUTE_WINDOW_MISMATCH, OC_WINDOW_SCOPE_SHARED,
     };
     // 永久阻断原因（换窗 / 附件证据）不可被后台记因、清因或改因覆盖：只允许用户
     // 显式 rebind_outbox 的替换撤回清除（`retract_in_transaction`，不走本函数）。
     // `reason_code IS NOT ?` 是 null-safe 比较（NULL 行照常可写）。
     let changed = tx.execute(
         "UPDATE opencode_native_actions SET reason_code=?2,updated_at=?3
-        WHERE action_id=?1 AND state='queued' AND reason_code IS NOT ?2 AND reason_code IS NOT ?4 AND reason_code IS NOT ?5",
-        params![action_id, reason, now_ms, OC_ROUTE_WINDOW_MISMATCH, OC_ATTACHMENT_REFUSED],
+        WHERE action_id=?1 AND state='queued' AND reason_code IS NOT ?2 AND reason_code IS NOT ?4 AND reason_code IS NOT ?5 AND reason_code IS NOT ?6",
+        params![action_id, reason, now_ms, OC_ROUTE_WINDOW_MISMATCH, OC_ATTACHMENT_REFUSED, OC_WINDOW_SCOPE_SHARED],
     )?;
     // 逐窗行已由状态/原因触发器推进所属 scope，不可再改旧目录队列修订。
     if changed != 0 && windows_action_scope(tx, action_id)?.is_none() {
@@ -1887,6 +2083,337 @@ pub(crate) fn set_queued_reason_in_transaction(
             AND a.session_id=opencode_outbox_targets.session_id AND a.directory=opencode_outbox_targets.directory)", [action_id])?;
     }
     Ok(())
+}
+
+/// 旧无逐窗绑定队列项（B9 / B10）：供「旧版遗留待处理」可见区同源展示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyUnscopedItem {
+    pub action_id: String,
+    pub state: crate::services::opencode_native::types::ActionState,
+    pub operation: String,
+    pub text_summary: String,
+    pub attachment_count: u64,
+    pub reason_code: Option<String>,
+    pub paused: bool,
+    pub is_owner: bool,
+    pub owner_revoked: bool,
+    pub live_dispatching: bool,
+    pub can_withdraw_to_draft: bool,
+    pub can_archive_revoked: bool,
+}
+
+/// 独立「撤回并取回草稿」的结果（B10：绝不放宽 `rebind_outbox`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyWithdrawResult {
+    pub action_id: String,
+    pub state: crate::services::opencode_native::types::ActionState,
+    pub reason_code: String,
+    pub draft_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LegacyWithdrawOutcome {
+    Withdrawn(LegacyWithdrawResult),
+    NotFound,
+    NotEligible,
+}
+
+fn legacy_command_draft_text(raw: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw?).ok()?;
+    let text = value
+        .pointer("/send/text")
+        .or_else(|| value.pointer("/command/operation/text"))
+        .or_else(|| value.pointer("/operation/text"))?
+        .as_str()?;
+    Some(text.to_owned())
+}
+
+/// 列出缺失逐窗 `scope` 与 `windows_send_binding` 的全部非终态旧项（B9）。
+#[allow(dead_code)]
+pub(crate) fn list_legacy_unscoped_items_conn(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+) -> rusqlite::Result<Vec<LegacyUnscopedItem>> {
+    list_legacy_unscoped_items_with_epoch_conn(
+        conn,
+        device_id,
+        session_id,
+        None,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// 可指定时间戳与当前运行代次的 [`list_legacy_unscoped_items_conn`]（确定性单测 / 事务内同刻查询）。
+#[cfg(test)]
+pub(crate) fn list_legacy_unscoped_items_at_conn(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<LegacyUnscopedItem>> {
+    list_legacy_unscoped_items_with_epoch_conn(conn, device_id, session_id, None, now_ms)
+}
+
+pub(crate) fn list_legacy_unscoped_items_with_epoch_conn(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    live_epoch: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<LegacyUnscopedItem>> {
+    use crate::services::opencode_native::types::ActionState;
+    struct LegacyRow {
+        action_id: String,
+        row_device_id: String,
+        state_str: String,
+        operation: String,
+        reason_code: Option<String>,
+        text_summary: String,
+        attachment_count: i64,
+        command_json: Option<String>,
+        target_paused: Option<i64>,
+        owner_valid: bool,
+        dispatch_epoch: Option<String>,
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.action_id, a.device_id, a.state, a.operation, a.reason_code, \
+                COALESCE(o.text_summary, ''), COALESCE(o.attachment_count, 0), \
+                o.command_json, t.paused, \
+                EXISTS ( \
+                  SELECT 1 FROM remote_devices rd \
+                  WHERE rd.id = a.device_id \
+                    AND rd.revoked = 0 \
+                    AND (?2 - rd.last_seen_at) <= ?3 \
+                ) AS owner_valid, \
+                a.dispatch_epoch \
+         FROM opencode_native_actions a \
+         LEFT JOIN opencode_outbox o \
+           ON o.action_id = a.action_id AND o.session_id = a.session_id \
+         LEFT JOIN opencode_outbox_targets t \
+           ON t.session_id = a.session_id AND t.directory = a.directory \
+         WHERE a.session_id = ?1 \
+           AND a.windows_send_binding IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id \
+           ) \
+           AND NOT ( \
+             COALESCE(a.attribution_track, '') = 'physical_v2' \
+             AND (a.windows_send_binding IS NOT NULL \
+                  OR EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id)) \
+           ) \
+           AND ( \
+             a.state IN ('queued', 'dispatching', 'acknowledged', 'unconfirmed') \
+             OR (a.state = 'not_sent' AND a.reason_code IS NULL) \
+           ) \
+         ORDER BY o.seq IS NULL, o.seq, a.created_at, a.action_id",
+    )?;
+    let _ = device_id;
+    let rows = stmt.query_map(
+        params![session_id, now_ms, crate::remote::pairing::DEVICE_TTL_MS],
+        |r| {
+            Ok(LegacyRow {
+                action_id: r.get(0)?,
+                row_device_id: r.get(1)?,
+                state_str: r.get(2)?,
+                operation: r.get(3)?,
+                reason_code: r.get(4)?,
+                text_summary: r.get(5)?,
+                attachment_count: r.get(6)?,
+                command_json: r.get(7)?,
+                target_paused: r.get(8)?,
+                owner_valid: r.get(9)?,
+                dispatch_epoch: r.get(10)?,
+            })
+        },
+    )?;
+    let mut items = Vec::new();
+    for row in rows {
+        let row = row?;
+        let state = match row.state_str.as_str() {
+            "not_sent" => ActionState::NotSent,
+            "queued" => ActionState::Queued,
+            "dispatching" => ActionState::Dispatching,
+            "acknowledged" => ActionState::Acknowledged,
+            "unconfirmed" => ActionState::Unconfirmed,
+            _ => continue,
+        };
+        let is_owner = row.row_device_id == device_id;
+        let owner_revoked = !row.owner_valid;
+        let paused = if state == ActionState::Queued {
+            row.target_paused.unwrap_or(1) != 0
+        } else {
+            false
+        };
+        let live_dispatching = state == ActionState::Dispatching
+            && live_epoch.is_some_and(|ep| row.dispatch_epoch.as_deref() == Some(ep));
+        let can_withdraw_to_draft = is_owner
+            && state == ActionState::Queued
+            && row.operation == "send"
+            && row.command_json.is_some();
+        let can_archive_revoked = owner_revoked
+            && state != ActionState::Dispatching
+            && row.operation != "prioritize_outbox";
+        items.push(LegacyUnscopedItem {
+            action_id: row.action_id,
+            state,
+            operation: row.operation,
+            text_summary: if is_owner {
+                row.text_summary
+            } else {
+                String::new()
+            },
+            attachment_count: if is_owner {
+                row.attachment_count.max(0) as u64
+            } else {
+                0
+            },
+            reason_code: row.reason_code,
+            paused,
+            is_owner,
+            owner_revoked,
+            live_dispatching,
+            can_withdraw_to_draft,
+            can_archive_revoked,
+        });
+    }
+    Ok(items)
+}
+
+/// 事务内执行独立「撤回并取回草稿」（B10）：
+/// 仅限属主设备 + 同会话 + 旧无逐窗 `scope` / `windows_send_binding` +
+/// `operation = 'send'` + `state = 'queued'` + 冻结载荷在案。
+/// 绝不放宽 `rebind_outbox` 的任何校验。
+pub(crate) fn withdraw_legacy_queued_to_draft_in_transaction(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    action_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LegacyWithdrawOutcome> {
+    use crate::services::opencode_native::types::ActionState;
+    struct LegacyWithdrawCandidate {
+        device_id: String,
+        session_id: String,
+        state: String,
+        operation: String,
+        binding: Option<String>,
+        command_json: Option<String>,
+        has_scope: bool,
+    }
+    let row = conn
+        .query_row(
+            "SELECT a.device_id, a.session_id, a.state, a.operation, a.windows_send_binding, \
+                    o.command_json, \
+                    EXISTS ( \
+                      SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id \
+                    ) AS has_scope \
+             FROM opencode_native_actions a \
+             LEFT JOIN opencode_outbox o \
+               ON o.action_id = a.action_id AND o.session_id = a.session_id \
+             WHERE a.action_id = ?1",
+            [action_id],
+            |r| {
+                Ok(LegacyWithdrawCandidate {
+                    device_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    state: r.get(2)?,
+                    operation: r.get(3)?,
+                    binding: r.get(4)?,
+                    command_json: r.get(5)?,
+                    has_scope: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(candidate) = row else {
+        return Ok(LegacyWithdrawOutcome::NotFound);
+    };
+    if candidate.device_id != device_id || candidate.session_id != session_id {
+        return Ok(LegacyWithdrawOutcome::NotFound);
+    }
+    if candidate.state != "queued"
+        || candidate.operation != "send"
+        || candidate.binding.is_some()
+        || candidate.has_scope
+    {
+        return Ok(LegacyWithdrawOutcome::NotEligible);
+    }
+    let Some(draft_text) = legacy_command_draft_text(candidate.command_json.as_deref()) else {
+        return Ok(LegacyWithdrawOutcome::NotEligible);
+    };
+    let changed = conn.execute(
+        "UPDATE opencode_native_actions \
+         SET state = 'not_sent', reason_code = ?4, updated_at = ?5 \
+         WHERE action_id = ?1 AND device_id = ?2 AND session_id = ?3 \
+           AND state = 'queued' AND operation = 'send' AND windows_send_binding IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = ?1 \
+           ) \
+           AND NOT ( \
+             COALESCE(attribution_track, '') = 'physical_v2' \
+             AND (windows_send_binding IS NOT NULL \
+                  OR EXISTS (SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = ?1)) \
+           )",
+        params![action_id, device_id, session_id, OUTBOX_RETRACTED, now_ms],
+    )?;
+    if changed != 1 {
+        return Ok(LegacyWithdrawOutcome::NotEligible);
+    }
+    conn.execute(
+        "UPDATE opencode_outbox SET command_json = NULL WHERE action_id = ?1",
+        [action_id],
+    )?;
+    conn.execute(
+        "UPDATE opencode_outbox_targets SET revision = revision + 1 WHERE EXISTS ( \
+           SELECT 1 FROM opencode_native_actions a \
+           WHERE a.action_id = ?1 \
+             AND a.session_id = opencode_outbox_targets.session_id \
+             AND a.directory = opencode_outbox_targets.directory \
+         )",
+        [action_id],
+    )?;
+    conn.execute(
+        "DELETE FROM opencode_native_claims WHERE action_id = ?1",
+        [action_id],
+    )?;
+    let device_name = crate::remote::pairing::device_name(conn, device_id);
+    crate::database::dao::write_audit::record_conn_checked(
+        conn,
+        now_ms,
+        device_id,
+        &device_name,
+        "opencode",
+        session_id,
+        "opencode_native",
+        "withdraw_legacy",
+        &format!("action_id={action_id}"),
+        OUTBOX_RETRACTED,
+    )?;
+    Ok(LegacyWithdrawOutcome::Withdrawn(LegacyWithdrawResult {
+        action_id: action_id.to_owned(),
+        state: ActionState::NotSent,
+        reason_code: OUTBOX_RETRACTED.to_owned(),
+        draft_text,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn withdraw_legacy_queued_to_draft_conn(
+    conn: &Connection,
+    device_id: &str,
+    session_id: &str,
+    action_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<LegacyWithdrawOutcome> {
+    let tx = conn.unchecked_transaction()?;
+    let outcome = withdraw_legacy_queued_to_draft_in_transaction(
+        &tx, device_id, session_id, action_id, now_ms,
+    )?;
+    if matches!(outcome, LegacyWithdrawOutcome::Withdrawn(_)) {
+        tx.commit()?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -2323,7 +2850,7 @@ mod tests {
             },
         )
         .unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let identity = super::WindowsQueueIdentity {
                 target: crate::services::opencode_native::types::NativeTarget {
@@ -2413,6 +2940,43 @@ mod tests {
             .unwrap());
             assert_eq!(action_snapshot(&conn, id), row);
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_window_write_scope_shared_queue_retains_draft_and_retracts_only_original_row() {
+        use crate::services::opencode_native::types::codes::OC_WINDOW_SCOPE_SHARED;
+        let mut conn = queued_fixture();
+        add_scoped_row(&conn, "scoped", "queued", None);
+        let legacy = action_snapshot(&conn, "a");
+        let tx = conn.transaction().unwrap();
+        super::set_queued_reason_in_transaction(&tx, "scoped", Some(OC_WINDOW_SCOPE_SHARED), 10)
+            .unwrap();
+        super::set_queued_reason_in_transaction(&tx, "scoped", None, 11).unwrap();
+        let before = action_snapshot(&tx, "scoped");
+        assert_eq!(
+            super::frozen_json(&tx, "scoped").unwrap().as_deref(),
+            Some("payload")
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT reason_code FROM opencode_native_actions WHERE action_id='scoped'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            OC_WINDOW_SCOPE_SHARED
+        );
+        assert!(!super::claim_scoped_prioritized_in_transaction(
+            &tx, "d", "s", "/project", "scoped", "new", 30, true
+        )
+        .unwrap());
+        assert!(!super::retract_scoped_in_transaction(&tx, "other", "s", "scoped").unwrap());
+        assert_eq!(action_snapshot(&tx, "scoped"), before);
+        assert!(super::retract_scoped_in_transaction(&tx, "d", "s", "scoped").unwrap());
+        assert_eq!(super::frozen_json(&tx, "scoped").unwrap(), None);
+        assert_eq!(action_snapshot(&tx, "a"), legacy);
+        tx.commit().unwrap();
     }
 
     #[test]
@@ -3085,7 +3649,13 @@ mod tests {
         )
         .unwrap();
 
-        // Insert expired device 'd' (DEVICE_TTL_MS = 30 days)
+        // 本例单独核验设备有效性，提供与当前设备一致的逐行冻结代次。
+        conn.execute(
+            "UPDATE opencode_outbox SET device_gap_v1=0 WHERE action_id='a'",
+            [],
+        )
+        .unwrap();
+        // Insert expired device 'd'
         let expired_seen = 1_000_i64 - crate::remote::pairing::DEVICE_TTL_MS - 1;
         let now = 1_000_i64;
         conn.execute(
@@ -3694,7 +4264,7 @@ mod tests {
         )
         .unwrap();
         let make_identity = |svc: &str, pid: u32, started: i64, win: &str| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let id = super::WindowsQueueIdentity {
                     target: crate::services::opencode_native::types::NativeTarget {
@@ -3718,7 +4288,7 @@ mod tests {
                 };
                 serde_json::to_string(&id).unwrap()
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 serde_json::json!({
                     "serviceId": svc,
@@ -3738,7 +4308,7 @@ mod tests {
             rusqlite::params![identity_old, identity_new],
         )
         .unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             crate::database::migration::ensure_windows_window_routes_shape(&conn).unwrap();
             conn.execute(
@@ -3838,5 +4408,333 @@ mod tests {
             .unwrap(),
             "same-scope un-abandoned row must still block scope_new prioritize"
         );
+    }
+
+    #[test]
+    fn wp5_legacy_unscoped_listing_and_withdraw_to_draft_strict_guards() {
+        use super::*;
+        use crate::database::dao::opencode_actions as actions;
+        use crate::services::opencode_native::types::ActionState;
+
+        let now = 1_700_000_000_000i64;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        for (id, revoked) in [("dev-owner", 0), ("dev-other", 0), ("dev-rev", 1)] {
+            conn.execute(
+                "INSERT INTO remote_devices(id, name, ua, origin_ip, fingerprint, via, first_paired_at, last_seen_at, revoked) \
+                 VALUES (?1, ?1, 'ua', '127.0.0.1', ?1, 'lan', ?2, ?2, ?3)",
+                params![id, now, revoked],
+            )
+            .unwrap();
+        }
+        let seed = |action_id: &str,
+                    device: &str,
+                    op: &str,
+                    state: &str,
+                    reason: Option<&str>,
+                    binding: Option<&str>,
+                    cmd_json: Option<&str>,
+                    with_scope: bool| {
+            conn.execute(
+                "INSERT INTO opencode_native_actions \
+                 (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+                  directory, operation, payload_sha256, state, reason_code, windows_send_binding, \
+                  created_at, updated_at) \
+                 VALUES (?1, ?2, 's', 'svc', 1, 100, '/proj', ?3, 'sha', ?4, ?5, ?6, 1, 1)",
+                params![action_id, device, op, state, reason, binding],
+            )
+            .unwrap();
+            if cmd_json.is_some() || state == "queued" {
+                conn.execute(
+                    "INSERT INTO opencode_outbox(action_id, session_id, command_json, text_summary, attachment_count) \
+                     VALUES (?1, 's', ?2, 'legacy summary', 0)",
+                    params![action_id, cmd_json],
+                )
+                .unwrap();
+            }
+            if with_scope {
+                conn.execute(
+                    "INSERT OR IGNORE INTO opencode_windows_queue_scopes(scope, identity_json, revision, paused) \
+                     VALUES ('sc-1', '{\"window_identity\":\"win-1\"}', 1, 0)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO opencode_windows_queue_actions(action_id, scope, route_version) \
+                     VALUES (?1, 'sc-1', 1)",
+                    [action_id],
+                )
+                .unwrap();
+            }
+        };
+        let payload = serde_json::json!({
+            "command": {
+                "operation": { "kind": "send", "text": "完整旧草稿正文内容" }
+            },
+            "attachment_paths": [],
+            "send": { "text": "完整旧草稿正文内容" }
+        })
+        .to_string();
+        seed(
+            "leg-queued",
+            "dev-owner",
+            "send",
+            "queued",
+            None,
+            None,
+            Some(&payload),
+            false,
+        );
+        seed(
+            "leg-rebind",
+            "dev-owner",
+            "rebind_outbox",
+            "queued",
+            None,
+            None,
+            Some(&payload),
+            false,
+        );
+        seed(
+            "leg-orphan",
+            "dev-owner",
+            "send",
+            "not_sent",
+            None,
+            None,
+            None,
+            false,
+        );
+        seed(
+            "rev-unc",
+            "dev-rev",
+            "send",
+            "unconfirmed",
+            Some("timeout"),
+            None,
+            None,
+            false,
+        );
+        seed(
+            "new-scoped",
+            "dev-owner",
+            "send",
+            "queued",
+            None,
+            None,
+            Some(&payload),
+            true,
+        );
+        seed(
+            "new-bound",
+            "dev-owner",
+            "send",
+            "queued",
+            None,
+            Some("{}"),
+            Some(&payload),
+            false,
+        );
+        seed(
+            "term-retracted",
+            "dev-owner",
+            "send",
+            "not_sent",
+            Some(OUTBOX_RETRACTED),
+            None,
+            None,
+            false,
+        );
+
+        let items = list_legacy_unscoped_items_at_conn(&conn, "dev-owner", "s", now).unwrap();
+        let ids: Vec<&str> = items.iter().map(|i| i.action_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["leg-queued", "leg-rebind", "leg-orphan", "rev-unc"]
+        );
+        assert!(items[0].can_withdraw_to_draft);
+        assert!(items[0].paused);
+        assert!(!items[1].can_withdraw_to_draft);
+        assert!(!items[2].can_withdraw_to_draft);
+        assert!(items[3].owner_revoked);
+        assert!(items[3].can_archive_revoked);
+        assert_eq!(items[3].text_summary, "");
+
+        // 非属主拒绝且不泄露存在性
+        assert_eq!(
+            withdraw_legacy_queued_to_draft_conn(&conn, "dev-other", "s", "leg-queued", now)
+                .unwrap(),
+            LegacyWithdrawOutcome::NotFound
+        );
+        // 新 scoped 行、windows_send_binding 行、rebind_outbox 行一律拒绝
+        for rejected in ["new-scoped", "new-bound", "leg-rebind", "leg-orphan"] {
+            assert_eq!(
+                withdraw_legacy_queued_to_draft_conn(&conn, "dev-owner", "s", rejected, now)
+                    .unwrap(),
+                LegacyWithdrawOutcome::NotEligible,
+                "must reject {rejected}"
+            );
+        }
+        // 合法旧 queued 行撤回并取回完整原文、清空 command_json、落 outbox_retracted、解除重选屏障
+        let withdrawn =
+            withdraw_legacy_queued_to_draft_conn(&conn, "dev-owner", "s", "leg-queued", now)
+                .unwrap();
+        match withdrawn {
+            LegacyWithdrawOutcome::Withdrawn(res) => {
+                assert_eq!(res.action_id, "leg-queued");
+                assert_eq!(res.state, ActionState::NotSent);
+                assert_eq!(res.reason_code, OUTBOX_RETRACTED);
+                assert_eq!(res.draft_text, "完整旧草稿正文内容");
+            }
+            other => panic!("expected Withdrawn, got {other:?}"),
+        }
+        let stored_cmd: Option<String> = conn
+            .query_row(
+                "SELECT command_json FROM opencode_outbox WHERE action_id='leg-queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_cmd, None);
+        let row = actions::get_action_conn(&conn, "leg-queued")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, ActionState::NotSent);
+        assert_eq!(row.reason_code.as_deref(), Some(OUTBOX_RETRACTED));
+        // 重选屏障不再包含已撤回的 leg-queued
+        let remaining_after =
+            list_legacy_unscoped_items_at_conn(&conn, "dev-owner", "s", now).unwrap();
+        assert!(remaining_after.iter().all(|i| i.action_id != "leg-queued"));
+
+        // 活代际 dispatching 的已撤权旧行必须标记 live_dispatching 且禁止归档
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, reason_code, dispatch_epoch, \
+              windows_send_binding, created_at, updated_at) \
+             VALUES ('rev-live-disp', 'dev-rev', 's', 'svc', 1, 100, '/proj', 'send', 'sha', \
+                     'dispatching', NULL, 'ep-live', NULL, 2, 2)",
+            [],
+        )
+        .unwrap();
+        let with_ep = list_legacy_unscoped_items_with_epoch_conn(
+            &conn,
+            "dev-owner",
+            "s",
+            Some("ep-live"),
+            now,
+        )
+        .unwrap();
+        let live_item = with_ep
+            .iter()
+            .find(|i| i.action_id == "rev-live-disp")
+            .expect("rev-live-disp must be visible");
+        assert!(live_item.owner_revoked);
+        assert!(live_item.live_dispatching);
+        assert!(!live_item.can_archive_revoked);
+    }
+
+    #[test]
+    fn b12_outbox_attribution_track_freezes_without_cross_track_overwrite() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO opencode_outbox (action_id, session_id, command_json, text_summary, attachment_count) \
+             VALUES ('ob-b12', 's', '{}', 'hi', 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            super::get_attribution_track_conn(&conn, "ob-b12").unwrap(),
+            None
+        );
+        assert!(super::set_attribution_track_conn(&conn, "ob-b12", "invalid").is_err());
+        assert!(super::set_attribution_track_conn(
+            &conn,
+            "ob-b12",
+            super::super::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2
+        )
+        .unwrap());
+        assert_eq!(
+            super::get_attribution_track_conn(&conn, "ob-b12")
+                .unwrap()
+                .as_deref(),
+            Some(super::super::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+        assert!(!super::set_attribution_track_conn(
+            &conn,
+            "ob-b12",
+            super::super::opencode_actions::ATTRIBUTION_TRACK_H02_LEGACY
+        )
+        .unwrap());
+        assert_eq!(
+            super::get_attribution_track_conn(&conn, "ob-b12")
+                .unwrap()
+                .as_deref(),
+            Some(super::super::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+    }
+
+    #[test]
+    fn c4_list_legacy_unscoped_excludes_scoped_and_binds_params() {
+        use super::*;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO remote_devices (id, name, first_paired_at, last_seen_at, revoked) \
+             VALUES ('dev-1', 'Phone', 1000, 1000, 0)",
+            [],
+        )
+        .unwrap();
+        // 1) 未带作用域的旧队列行：应出现在 legacyItems，且参数绑定 ?2/?3 正常生效。
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, created_at, updated_at, dispatch_epoch) \
+             VALUES ('act-legacy', 'dev-1', 'ses-c4', 'svc', 1, 1, '/p', 'send', 'h1', 'queued', 10, 10, 'ep1')",
+            [],
+        )
+        .unwrap();
+        // 2) 带 windows_send_binding 的逐窗行：不得出现在 legacyItems。
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, created_at, updated_at, windows_send_binding, attribution_track) \
+             VALUES ('act-scoped-binding', 'dev-1', 'ses-c4', 'svc', 1, 1, '/p', 'send', 'h2', 'queued', 11, 11, '{\"version\":2}', 'physical_v2')",
+            [],
+        )
+        .unwrap();
+        // 3) 仅在 opencode_windows_queue_actions 注册的逐窗行：同样不得出现在 legacyItems。
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, created_at, updated_at, attribution_track) \
+             VALUES ('act-scoped-row', 'dev-1', 'ses-c4', 'svc', 1, 1, '/p', 'send', 'h3', 'queued', 12, 12, 'physical_v2')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_scopes (scope, identity_json, paused, revision) \
+             VALUES ('scope-1', '{}', 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO opencode_windows_queue_actions (action_id, scope, route_version) \
+             VALUES ('act-scoped-row', 'scope-1', 1)",
+            [],
+        )
+        .unwrap();
+
+        let items =
+            list_legacy_unscoped_items_with_epoch_conn(&conn, "dev-1", "ses-c4", Some("ep1"), 1500)
+                .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].action_id, "act-legacy");
+        assert!(items[0].is_owner);
+        assert!(!items[0].owner_revoked);
     }
 }

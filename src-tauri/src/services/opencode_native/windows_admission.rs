@@ -62,32 +62,19 @@
 //! 同连接终验（见 [`admitted`]、[`local_queue_admitted`] 与 [`hub_decision`] 的
 //! 边界说明）。
 
+use super::managed_admission::{self, hub_decision_with};
 use super::types::NativeOperationId;
 
-/// 启动形态取自窗口参数，与服务凭据来源分别判断。
-/// 托管登记服务（非显式 `--server`）。
-pub(crate) const LAUNCH_MANAGED: &str = "managed";
-/// 启动形态词：用户显式 `--server` 连接的本机服务（argv + 进程环境凭据）。
-///
-/// 本批已退出生产准入登记，但识别逻辑与隔离测试保留。
-pub(crate) const LAUNCH_EXPLICIT: &str = "explicit";
+/// 复用跨平台共享模块 `managed_admission` 的启动形态、平台词与写操作判定。
+pub(crate) use super::managed_admission::{
+    is_managed_write_operation, platform_word, LAUNCH_EXPLICIT, LAUNCH_MANAGED,
+};
 
 /// v2.4.3 TUI 与服务构建 SHA-256（取证拓扑中为同一 `opencode` 二进制）。
 const V243_SHA256: &str = "fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a";
 /// v2.4.3 规范化 OpenAPI 文档的 SHA-256。
 const V243_CONTRACT_SHA256: &str =
     "3ae9fd566ced0f8c62ed6fd03778aea15be05b42124cccba630be0f184bc8359";
-
-/// 平台词（编译期事实；登记条目按字面匹配，避免把 macOS 证据误用到 Windows）。
-pub(crate) fn platform_word() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
-}
 
 /// 一条 Windows 归属/写语义证据（探测报告 §7.1 的机制结论 + 产品桥正例）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,25 +141,8 @@ pub(crate) fn registry() -> &'static [WindowsAdmissionEntry] {
     }]
 }
 
-/// 本地队列形态（Queue `Send` 之外的 Windows 本地控制族）。
-///
-/// **刻意不进入** `NativeOperationId::ALL`：13 项线协议与前后端 JSON 能力键集
-/// 保持不变；这些形态只在 Windows 准入层与执行层做独立子准入。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum WindowsLocalQueueForm {
-    /// 忙时插队：`Send` + `DeliveryKind::Steer`。
-    Steer,
-    /// 队列项优先派发（不改变上游投递形态）。
-    Prioritize,
-    /// 队列项重绑到用户显式确认的新目标。
-    Rebind,
-}
-
-impl WindowsLocalQueueForm {
-    /// 全部本地形态（稳定顺序；测试穷举用）。
-    #[cfg(test)]
-    const ALL: [Self; 3] = [Self::Steer, Self::Prioritize, Self::Rebind];
-}
+/// 本地队列形态别名：复用跨平台共享 `managed_admission::LocalQueueForm`。
+pub(crate) type WindowsLocalQueueForm = managed_admission::LocalQueueForm;
 
 /// 一条本地队列子准入证据（与主表同维度的构建/形态匹配；操作维度换成队列形态）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,98 +298,13 @@ fn match_local_entry(
         .contains(&(facts.launch_form, facts.service_topology, form))
 }
 
-/// 统一 Windows Hub 判定的**已证事实**输入（纯值，不做任何 I/O）。
-///
-/// 调用方（`windows_projection`）必须在明确选中的原窗与实际接收连接上取得这些
-/// 事实：窗口/服务创建代际、argv 得出的启动形态、服务拓扑、双构建完整 SHA-256
-/// 与规范化契约摘要。`generation_ready` 只是本代 outbox 消费者状态，**不能**作为
-/// 授权来源；它既不参与 `admitted` 的成立，也不能把未登记的构建组合变成已登记。
-pub(crate) struct WindowsHubFacts<'a> {
-    /// 明确选中的窗口 pid 与创建代际（同 SID 的其它窗不能代签）。
-    pub window_pid: u32,
-    pub window_creation: u64,
-    /// 该会话当前唯一窗口是否就是上面的窗口；false = 缺选择/多窗，一律拒绝。
-    pub selected_window_unique: bool,
-    /// 已证实际接收服务的 pid 与创建代际。
-    pub service_pid: u32,
-    pub service_creation: u64,
-    /// 取证读取前后是否仍能证明「双方创建代际未变」。
-    pub service_creation_matches: bool,
-    /// 窗口 argv 得出的启动形态（`managed` / `explicit`）；`None` = argv 不可证。
-    pub launch_form: Option<&'a str>,
-    /// 服务拓扑（`registered` / `independent`）。
-    pub service_topology: &'a str,
-    pub tui_sha256: Option<&'a str>,
-    pub service_sha256: Option<&'a str>,
-    pub contract_sha256: Option<&'a str>,
-    /// 本代消费者 ready；只随结论带出，不参与授权。
-    pub generation_ready: bool,
-}
+/// 统一 Windows Hub 判定输入别名：复用跨平台共享 `managed_admission::ManagedHubFacts`。
+pub(crate) type WindowsHubFacts<'a> = managed_admission::ManagedHubFacts<'a>;
 
-/// 统一判定结论。`admitted` 是基于实时归属与完整构建摘要的兼容位（不再要求历史
-/// 登记匹配）；`admission_recorded` 仅表示历史构建证据表是否登记过该组合（诊断用）。
-/// `generation_ready` 只是消费者状态，不能据此认定任何一次业务写已获授权。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowsHubDecision {
-    /// 实时受控目标与操作位：Windows + `managed` + `registered` + 唯一选窗 +
-    /// 双方创建代际匹配 + 完整双构建与契约摘要 + 支持的托管写操作/本地形态。
-    pub admitted: bool,
-    /// 历史诊断位：历史构建证据表是否登记过该 `(平台, 形态, 拓扑, 双 SHA, 契约, 操作)`。
-    pub admission_recorded: bool,
-    pub selected_window_unique: bool,
-    pub service_creation_matches: bool,
-    pub launch_form: Option<String>,
-    pub service_topology: String,
-    pub tui_sha256: Option<String>,
-    pub service_sha256: Option<String>,
-    pub contract_sha256: Option<String>,
-    /// 只读事实：本代 outbox 消费者是否 ready（不参与 `admitted`）。
-    pub generation_ready: bool,
-}
+/// 统一 Windows Hub 判定结论别名：复用跨平台共享 `managed_admission::ManagedHubDecision`。
+pub(crate) type WindowsHubDecision = managed_admission::ManagedHubDecision;
 
-/// 摘要必须是完整的 64 位小写 hex SHA-256。
-fn complete_digest(s: Option<&str>) -> bool {
-    s.is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
-
-/// 实时受控托管目标检查：取消历史构建摘要匹配，但严格保留平台、启动形态、
-/// 登记拓扑、唯一选窗、进程创建代际与三份完整 SHA-256 摘要完整性。
-fn tracked_managed_target(f: &WindowsHubFacts<'_>) -> bool {
-    platform_word() == "windows"
-        && f.launch_form == Some(LAUNCH_MANAGED)
-        && f.service_topology == "registered"
-        && f.selected_window_unique
-        && f.window_pid != 0
-        && f.window_creation != 0
-        && f.service_pid != 0
-        && f.service_creation != 0
-        && f.service_creation_matches
-        && complete_digest(f.tui_sha256)
-        && complete_digest(f.service_sha256)
-        && complete_digest(f.contract_sha256)
-}
-
-/// 托管 A 主表支持的 9 个写操作；读操作与未识别操作一律不从写准入放行。
-pub(crate) fn is_managed_write_operation(operation: NativeOperationId) -> bool {
-    matches!(
-        operation,
-        NativeOperationId::Send
-            | NativeOperationId::PermissionOnce
-            | NativeOperationId::PermissionReject
-            | NativeOperationId::PermissionAlways
-            | NativeOperationId::AnswerGroup
-            | NativeOperationId::StopSession
-            | NativeOperationId::SetAgent
-            | NativeOperationId::Retract
-            | NativeOperationId::PromoteInbox
-    )
-}
-
-/// 统一 Windows Hub 判定（纯函数；fail-closed）。
+/// 统一 Windows Hub 判定（委托跨平台共享 `managed_admission::hub_decision_with`）。
 ///
 /// 缺选择、同 SID 多窗、双方创建代际不可证、argv 形态不可证、任一 SHA/契约缺失
 /// 或格式非法、或非 `managed + registered` → `admitted = false`。历史登记表只写入
@@ -432,6 +317,7 @@ pub(crate) fn hub_decision(
 ) -> WindowsHubDecision {
     hub_decision_with(
         facts,
+        "windows",
         is_managed_write_operation(operation),
         |launch_form, topology, tui, service, contract| {
             admitted(
@@ -447,8 +333,7 @@ pub(crate) fn hub_decision(
     )
 }
 
-/// 统一 Windows Hub 的**本地队列形态**判定（与 [`hub_decision`] 共用同一套
-/// 实时事实门；历史本地登记表仅作为诊断字段 `admission_recorded` 输出）。
+/// 统一 Windows Hub 的**本地队列形态**判定（委托跨平台共享 `managed_admission::hub_decision_with`）。
 ///
 /// 具体形态的契约支持（如 `Steer` 需要 `contract.steer`）仍由调用方结合
 /// `evaluate_operation_contract` 逐项核验。
@@ -456,15 +341,10 @@ pub(crate) fn hub_decision_local(
     facts: &WindowsHubFacts<'_>,
     form: WindowsLocalQueueForm,
 ) -> WindowsHubDecision {
-    let supported_form = matches!(
-        form,
-        WindowsLocalQueueForm::Steer
-            | WindowsLocalQueueForm::Prioritize
-            | WindowsLocalQueueForm::Rebind
-    );
     hub_decision_with(
         facts,
-        supported_form,
+        "windows",
+        managed_admission::is_supported_local_queue_form(form),
         |launch_form, topology, tui, service, contract| {
             local_queue_admitted(
                 platform_word(),
@@ -479,98 +359,11 @@ pub(crate) fn hub_decision_local(
     )
 }
 
-/// [`hub_decision`] 与 [`hub_decision_local`] 共用的唯一事实门与结论构造。
-fn hub_decision_with(
-    facts: &WindowsHubFacts<'_>,
-    live_operation_supported: bool,
-    evaluate_recorded: impl FnOnce(&str, &str, &str, &str, &str) -> bool,
-) -> WindowsHubDecision {
-    let launch_form = facts.launch_form.map(str::to_owned);
-    let service_topology = facts.service_topology.to_owned();
-    let tui_sha256 = facts.tui_sha256.map(str::to_owned);
-    let service_sha256 = facts.service_sha256.map(str::to_owned);
-    let contract_sha256 = facts.contract_sha256.map(str::to_owned);
-    let tracked = tracked_managed_target(facts);
-    let admission_recorded = tracked
-        && match (
-            facts.launch_form,
-            facts.tui_sha256,
-            facts.service_sha256,
-            facts.contract_sha256,
-        ) {
-            (Some(launch_form), Some(tui_sha256), Some(service_sha256), Some(contract_sha256)) => {
-                evaluate_recorded(
-                    launch_form,
-                    facts.service_topology,
-                    tui_sha256,
-                    service_sha256,
-                    contract_sha256,
-                )
-            }
-            _ => false,
-        };
-    let admitted = tracked && live_operation_supported;
-    WindowsHubDecision {
-        admitted,
-        admission_recorded,
-        selected_window_unique: facts.selected_window_unique,
-        service_creation_matches: facts.service_creation_matches,
-        launch_form,
-        service_topology,
-        tui_sha256,
-        service_sha256,
-        contract_sha256,
-        generation_ready: facts.generation_ready,
-    }
-}
+/// `/view` 的 Windows 只读取证摘要别名：复用跨平台共享 `managed_admission::AdmissionEvidence`。
+pub(crate) type WindowsAdmissionEvidence = managed_admission::AdmissionEvidence;
 
-/// `/view` 的 Windows 只读取证摘要。**不是写授权**：它只描述本端已取得的启动
-/// 形态、服务拓扑、TUI/服务构建完整 SHA-256、规范化契约摘要、逐操作支持与
-/// 桥/归属预检状态。地址、路径、PID、口令、令牌一律不出现。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsAdmissionEvidence {
-    /// 摘要结构版本（读取方可据此忽略未知字段，不表示能力承诺）。
-    pub version: u8,
-    /// 启动形态词：`managed` / `explicit`；argv 不可证 = null。
-    pub launch_form: Option<String>,
-    /// 服务拓扑词：`registered` / `independent`。
-    pub service_topology: String,
-    /// TUI 构建完整 SHA-256（小写 hex）；取不到 = null。
-    pub tui_sha256: Option<String>,
-    /// 实际接收服务构建完整 SHA-256；取不到 = null。
-    pub service_sha256: Option<String>,
-    /// 规范化 OpenAPI 文档的 SHA-256；摘要产生前必须已读取契约。
-    pub contract_sha256: String,
-    /// 逐操作事实（契约声明与准入登记），**不是**实际业务写授权。
-    pub operations: Vec<WindowsAdmissionOperation>,
-    /// 桥归属只读预检：`confirmed` / `absent` / `failed`。
-    pub bridge: String,
-    /// 桥归属预检失败原因码（仅 `bridge == "failed"` 时出现）。只描述失败类别，
-    /// 不含路径、PID、令牌或会话内容；成功/缺席时不序列化。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bridge_reason: Option<String>,
-    /// 连接归属只读预检：`verified` / `unverified`（只描述连接与代际互证，
-    /// 不表示写准入已成立）。
-    pub ownership: String,
-    /// 摘要生成时本代 outbox 消费者是否 ready；只是消费者状态，不能授权。
-    pub generation_ready: bool,
-}
-
-/// 单个操作的只读事实：契约是否声明可用、该构建组合是否已登记、视图是否放行。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsAdmissionOperation {
-    /// 稳定操作词（与 `NativeOperationId::as_str` 同源）。
-    pub operation: String,
-    /// 规范化契约是否声明本端实际消费的路径/形状。
-    pub contract_supported: bool,
-    /// 该构建组合 + 形态 + 拓扑 + 操作是否已登记产品级证据（读操作恒 false，
-    /// 因为读不依赖写准入）。
-    pub admission_recorded: bool,
-    /// 视图能力是否放行 = 契约声明 ∧（读操作或已登记）。仍不是业务写授权。
-    pub allowed: bool,
-}
+/// 单个操作的只读事实别名：复用跨平台共享 `managed_admission::AdmissionOperation`。
+pub(crate) type WindowsAdmissionOperation = managed_admission::AdmissionOperation;
 
 #[cfg(test)]
 mod tests {

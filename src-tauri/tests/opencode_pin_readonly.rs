@@ -59,7 +59,7 @@ struct Shared {
     directory: String,
     conditional_form: StdMutex<Option<serde_json::Value>>,
     endpoint: String,
-    contract: String,
+    contract: StdMutex<String>,
     requests: AtomicUsize,
     session_reads: AtomicUsize,
     writes: AtomicUsize,
@@ -92,6 +92,7 @@ struct Shared {
     prompts: StdMutex<Vec<serde_json::Value>>,
     /// R2 冒名旋钮：非 0 时 `/api/info` 自报该 pid（登记滞留不变 = 同端口冒名形态）。
     info_pid: AtomicUsize,
+    probe_title: StdMutex<String>,
 }
 
 /// 手写回环 HTTP/1.1 假 peer。
@@ -151,7 +152,7 @@ impl Peer {
                     contract["components"]["schemas"][name] =
                         product["components"]["schemas"][name].clone();
                 }
-                contract.to_string()
+                StdMutex::new(contract.to_string())
             },
             requests: AtomicUsize::new(0),
             session_reads: AtomicUsize::new(0),
@@ -178,6 +179,7 @@ impl Peer {
             form_detail_release: tokio::sync::Notify::new(),
             prompts: StdMutex::new(Vec::new()),
             info_pid: AtomicUsize::new(0),
+            probe_title: StdMutex::new("probe:tuvis".to_string()),
         });
         let accepted = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -376,7 +378,7 @@ async fn serve_one(mut stream: tokio::net::TcpStream, shared: Arc<Shared>) {
 /// 因此 send 的写后回读可以真的定性为 Confirmed（不是靠测试自证）。
 fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, String) {
     if path == "/openapi.json" {
-        return (200, shared.contract.clone());
+        return (200, shared.contract.lock().unwrap().clone());
     }
     if path == "/api/info" {
         let reported = match shared.info_pid.load(Ordering::SeqCst) {
@@ -404,6 +406,41 @@ fn reply(shared: &Shared, method: &str, path: &str, body_text: &str) -> (u16, St
             })
             .to_string(),
         );
+    }
+    if method == "POST" && path == "/api/session" {
+        let body: serde_json::Value = serde_json::from_str(body_text).unwrap_or_default();
+        if body.get("title").and_then(serde_json::Value::as_str) == Some("probe:tuvis") {
+            return (
+                200,
+                serde_json::json!({ "data": { "id": "ses_probe_tuvis" } }).to_string(),
+            );
+        }
+    }
+    if path == "/api/session/ses_probe_tuvis" {
+        if method == "GET" {
+            let title = shared.probe_title.lock().unwrap().clone();
+            return (
+                200,
+                serde_json::json!({ "data": { "id": "ses_probe_tuvis", "title": title } })
+                    .to_string(),
+            );
+        }
+        if method == "PATCH" {
+            let body: serde_json::Value = serde_json::from_str(body_text).unwrap_or_default();
+            let title = body
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let next = if let Some(rest) = title.strip_prefix("chal:") {
+                let nonce = rest.split(':').next().unwrap_or("");
+                let now = chrono::Utc::now().timestamp_millis();
+                format!("ack:{nonce}:8801:{now}")
+            } else {
+                title.to_string()
+            };
+            *shared.probe_title.lock().unwrap() = next;
+            return (204, String::new());
+        }
     }
     let Some(rest) = path.strip_prefix("/api/session/") else {
         return (404, "{}".to_string());
@@ -722,13 +759,32 @@ struct Fixture {
 impl Fixture {
     /// `build` 拿到**已 realpath** 的项目目录（会话卡片与假 peer 必须同值，绑定才成立）。
     async fn new(switch: Switch, build: impl FnOnce(&Path) -> Vec<Session>) -> Self {
-        Self::new_with_ownership_gate(switch, build, false).await
+        Self::new_with_mode(switch, build, false, false).await
     }
 
     async fn new_with_ownership_gate(
         switch: Switch,
         build: impl FnOnce(&Path) -> Vec<Session>,
         production_gate: bool,
+    ) -> Self {
+        Self::new_with_mode(switch, build, production_gate, false).await
+    }
+
+    async fn single_with_gate(switch: Switch) -> Self {
+        Self::new_with_mode(
+            switch,
+            |dir| vec![opencode_session("ses-1", dir)],
+            false,
+            true,
+        )
+        .await
+    }
+
+    async fn new_with_mode(
+        switch: Switch,
+        build: impl FnOnce(&Path) -> Vec<Session>,
+        production_gate: bool,
+        arm_gate: bool,
     ) -> Self {
         support::setup();
         let temp = tempfile::tempdir().expect("临时目录");
@@ -789,14 +845,36 @@ impl Fixture {
                 None,
             )
         } else {
-            NativeHub::with_coordinator_sources(
+            let mut hub = NativeHub::with_coordinator_sources(
                 DeviceStore::Owned(conn.clone()),
                 DiscoveryInput {
                     state_file,
                     home: temp.path().to_path_buf(),
                 },
                 Arc::new(|_pid: u32| Some(PEER_STARTED_AT_MS)),
-            )
+            );
+            if arm_gate {
+                let h02 = multi_agents_manager_lib::services::opencode_native::attribution_evidence::H02_ANCHOR_SHA256.to_string();
+                let tui_sha = h02.clone();
+                hub.arm_binding_gate_for_tests(
+                    Arc::new(|sid: &str| {
+                        (sid == "ses-1").then_some(
+                            multi_agents_manager_lib::services::opencode_native::LockedWindow {
+                                pid: 8801,
+                                started_at_ms: PEER_STARTED_AT_MS,
+                                boot: Some("boot-pin-fixture".to_owned()),
+                            },
+                        )
+                    }),
+                    Arc::new(|pid: u32| (pid == 8801).then_some(PEER_STARTED_AT_MS)),
+                    Arc::new(move |_| Some(tui_sha.clone())),
+                    Arc::new(move |_| Some(h02.clone())),
+                    5_000,
+                    10,
+                    temp.path().to_path_buf(),
+                );
+            }
+            hub
         });
         let injector = SpyInjector::arc();
         let sessions_for_state = sessions.clone();
@@ -1289,6 +1367,12 @@ async fn readonly_unproven_fixture() -> (Fixture, String) {
     assert_eq!(view["serviceId"], PEER_SERVICE_ID);
     assert_ne!(view["route"], "opencode_native", "不得认领未证的归属");
     assert_eq!(view["routeReasonCode"], "OC_INSTANCE_OWNERSHIP_UNVERIFIED");
+    // F4 安全不变量：归属未证且无锁窗时，compute_mac_capability_revision 必须 fail-closed 返回 null，
+    // 不得签发可写 capabilityRevision（也不落 observed_revisions 缓存）。
+    assert!(
+        view["capabilityRevision"].is_null(),
+        "归属未证的只读投影按 F4 不得签发 capabilityRevision：{view}"
+    );
     assert_eq!(f.route_state("ses-1"), None);
     let token = view["bindingToken"]
         .as_str()
@@ -1336,12 +1420,15 @@ async fn readonly_unproven_attachment_upload_rejects_without_changing_project() 
         ),
         "归属未证的上传必须拒绝且不能改项目或 exclude；响应 {body}"
     );
-    assert!(body.contains("OC_INSTANCE_OWNERSHIP_UNVERIFIED"), "{body}");
+    // F4 fail-closed 链路：归属未证的只读投影未签发 capabilityRevision 且未落 observed_revisions
+    // 缓存，故入口修订门（api.rs）在缓冲请求体之前即以精确的 OC_BINDING_STALE 拒绝
+    // （归属未证本身已在 readonly_unproven_fixture 与能力表测试中严格断言）。
+    assert!(body.contains("OC_BINDING_STALE"), "{body}");
     assert_eq!(f.peer.writes(), 0);
 }
 
 async fn attachment_request(f: &Fixture, query: &str, binding: Option<&str>) -> (u16, String) {
-    attachment_request_for(f, "opencode", query, binding).await
+    attachment_request_with_cap(f, "opencode", query, binding, None).await
 }
 
 async fn attachment_request_for(
@@ -1349,6 +1436,16 @@ async fn attachment_request_for(
     tool: &str,
     query: &str,
     binding: Option<&str>,
+) -> (u16, String) {
+    attachment_request_with_cap(f, tool, query, binding, None).await
+}
+
+async fn attachment_request_with_cap(
+    f: &Fixture,
+    tool: &str,
+    query: &str,
+    binding: Option<&str>,
+    capability_revision: Option<&str>,
 ) -> (u16, String) {
     let mut request = axum::http::Request::builder()
         .method("POST")
@@ -1358,6 +1455,9 @@ async fn attachment_request_for(
         .header("cookie", COOKIE);
     if let Some(token) = binding {
         request = request.header("x-opencode-expected-binding", token);
+    }
+    if let Some(cap) = capability_revision {
+        request = request.header("x-opencode-capability-revision", cap);
     }
     let response = f
         .app
@@ -1419,15 +1519,28 @@ async fn attachment_native_only_rejects_implicit_legacy_without_disk_writes() {
 
 #[tokio::test]
 async fn attachment_native_route_with_matching_binding_uploads() {
-    let f = Fixture::single(Switch::On).await;
+    let f = Fixture::single_with_gate(Switch::On).await;
+    {
+        let mut contract = f.peer.shared.contract.lock().unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&contract).unwrap();
+        let full: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/opencode-native/per-op-full.json"))
+                .unwrap();
+        let files="/paths/~1api~1session~1{sessionID}~1prompt/post/requestBody/content/application~1json/schema/properties/files";
+        *doc.pointer_mut(files).unwrap() = full.pointer(files).unwrap().clone();
+        *contract = doc.to_string();
+    }
     let (status, view) = f.view("ses-1").await;
     assert_eq!(status, 200, "{view}");
     assert_eq!(view["route"], "opencode_native");
     let token = view["bindingToken"].as_str().unwrap();
-    let (status, body) = attachment_request(
+    let cap = view["capabilityRevision"].as_str().unwrap();
+    let (status, body) = attachment_request_with_cap(
         &f,
+        "opencode",
         "session_id=ses-1&name=sample.txt&interaction_route=opencode_native",
         Some(token),
+        Some(cap),
     )
     .await;
     assert_eq!(status, 200, "原绑定的原生上传：{body}");
@@ -1606,7 +1719,10 @@ async fn readonly_pause_does_not_authorize_resume_without_ownership() {
     let resume = serde_json::json!({"actionId":"unowned_resume","sessionId":"ses-1","bindingToken":token,"operation":{"kind":"set_outbox_paused","paused":false,"expectedRevision":1}}).to_string();
     let (status, body) = post(&f.app, "/m/api/v1/opencode/actions", COOKIE, resume).await;
     assert_eq!(status, 409, "恢复派发仍须证明归属：{body}");
-    assert!(body.contains("OC_INSTANCE_OWNERSHIP_UNVERIFIED"), "{body}");
+    // F4 fail-closed 链路：归属未证的只读投影未签发 capabilityRevision 且未落 observed_revisions
+    // 缓存，故动作入口修订门（remote/opencode_native.rs）以精确的 OC_BINDING_STALE 拒绝
+    // （归属未证本身已在 readonly_unproven_fixture 与能力表测试中严格断言）。
+    assert!(body.contains("OC_BINDING_STALE"), "{body}");
     let (status, snapshot) =
         get_with_binding(&f, "/m/api/v1/opencode/outbox?session_id=ses-1", &token).await;
     assert_eq!(status, 200, "同一 binding 必须能读取暂停状态：{snapshot}");
@@ -1715,17 +1831,32 @@ async fn readonly_unproven_local_queue_item_can_be_retracted() {
     let (f, token) = readonly_unproven_fixture().await;
     f.seed_action("readonly_queued", "ses-1", "queued");
     f.state.store.with(|c| c.execute("INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count) VALUES ('readonly_queued','ses-1','{}','queued',0)", []).unwrap());
-    let (status, body) = post(
-        &f.app,
+    let (status, outbox_before) =
+        get_with_binding(&f, "/m/api/v1/opencode/outbox?session_id=ses-1", &token).await;
+    assert_eq!(status, 200);
+    let row_rev = outbox_before["items"][0]["rowRevision"]
+        .as_str()
+        .expect("outbox rowRevision")
+        .to_owned();
+    let mut r = req(
+        "POST",
         "/m/api/v1/opencode/actions",
-        COOKIE,
-        serde_json::json!({
-            "actionId":"readonly_retract", "sessionId":"ses-1", "bindingToken":token,
-            "operation":{"kind":"retract_outbox","targetActionId":"readonly_queued"}
-        })
-        .to_string(),
-    )
-    .await;
+        Some(COOKIE),
+        Some(
+            serde_json::json!({
+                "actionId":"readonly_retract", "sessionId":"ses-1", "bindingToken":token,
+                "operation":{"kind":"retract_outbox","targetActionId":"readonly_queued"}
+            })
+            .to_string(),
+        ),
+    );
+    r.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-opencode-outbox-row-revision"),
+        axum::http::HeaderValue::from_str(&row_rev).unwrap(),
+    );
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    let status = resp.status();
+    let body = body_of(resp).await;
     assert_eq!(status, 200, "{body}");
     let (status, outbox) =
         get_with_binding(&f, "/m/api/v1/opencode/outbox?session_id=ses-1", &token).await;

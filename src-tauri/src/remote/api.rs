@@ -24,7 +24,7 @@ pub(super) mod claude_stop;
 
 use super::server::{CleanupStream, FreshSessionMode, RemoteState};
 use crate::services::opencode_native::policy;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::services::opencode_native::projection::WindowsBoundDisplayMetadata;
 
 /// `/events` SSE 的统一流类型：正常流与「注册后未证实授权」空流共用同一返回类型。
@@ -151,13 +151,13 @@ fn apply_board_hidden(
     st: &Arc<RemoteState>,
     mut resp: crate::session::SessionsResponse,
     // 扫描行产生时冻结的代际；只消费，不按当前 pid 重查。
-    #[cfg(windows)] frozen_creations: &HashMap<u32, u64>,
-    // 经核验且实际合成的逐窗卡身份，与最终 DTO 打标使用同一集合。
-    #[cfg(windows)] window_keys: &WindowsWindowKeys,
+    #[cfg(any(windows, target_os = "macos"))] frozen_creations: &HashMap<u32, u64>,
+    // 同帧已核验的逐窗卡身份，与最终 DTO 打标使用同一集合。
+    #[cfg(any(windows, target_os = "macos"))] window_keys: &WindowsWindowKeys,
 ) -> crate::session::SessionsResponse {
     resp = apply_candidate_scope_to_sessions(resp);
     let hidden: std::collections::HashSet<String> = (st.board_hidden_ids)().into_iter().collect();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let protected_windows: std::collections::HashSet<(String, u32, u64)> = if hidden.is_empty() {
         std::collections::HashSet::new()
     } else {
@@ -172,7 +172,7 @@ fn apply_board_hidden(
     resp.sessions.retain(|s| {
         // 同 SID 的其它终端/B2 会话不因原生窗口被软归档而连带隐藏；只有本轮仍
         // 可见的原生窗口键受保护，旧窗口换代后不继承保护。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if s.agent_type == crate::session::AgentType::OpenCode
             && frozen_creations.get(&s.pid).is_some_and(|creation| {
                 protected_windows.contains(&(s.id.clone(), s.pid, *creation))
@@ -683,53 +683,13 @@ pub async fn sessions(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
     // 闭包捕获 state 的 Arc（Send + Sync + 'static）：在阻塞线程池内读取快照或
     // 调用注入源，避免同步扫描与身份采集进入 async worker。
     let st = st.clone();
-    let response = tokio::task::spawn_blocking(move || {
-        // GET 与 SSE 共用同一注入源；缺失时明确失败，绝不回落日常扫描。
-        let snapshot = (st.board_snapshot_source.as_ref().ok_or(())?)();
-        #[cfg(windows)]
-        // 身份只来自这份 payload 自己的冻结证据，不事后按当前 pid 重查。
-        let (resp, window_keys, row_creations, synthesized) = {
-            // 先过滤扫描行，再追加逐窗卡：原生卡不受裸 SID 软归档影响。
-            let filtered = apply_board_hidden(
-                &st,
-                snapshot.data,
-                &snapshot.window_creations,
-                &HashMap::new(),
-            );
-            windows_mobile_snapshot(&st, filtered, &snapshot.window_creations)
-        };
-        #[cfg(not(windows))]
-        let (resp, _snapshot_version, _window_creations) =
-            (snapshot.data, snapshot.version, snapshot.window_creations);
-        #[cfg(not(windows))]
-        let resp = apply_board_hidden(&st, resp);
-        // C7：配对不确定打标（spec §5）——进程缝与快照同段取得（生产同为 sysinfo
-        // 同步重活）；打标在 Value 层做，Session 结构体与其构造点零改动
-        let ambiguous = pairing_ambiguous_set(&st);
-        let mut value = tag_pairing_ambiguous(resp, &ambiguous);
-        attach_host_id(&st, &mut value);
-        value["version"] = serde_json::json!(snapshot.version);
-        value["bootId"] = serde_json::json!(super::boot_id());
-        #[cfg(windows)]
-        let value = {
-            let tagged =
-                tag_windows_window_identities(value, &window_keys, &row_creations, &synthesized);
-            if tagged.is_ok() {
-                st.opencode_native
-                    .mark_windows_seen(synthesized.published, &synthesized.protected);
-            }
-            tagged
-        };
-        #[cfg(not(windows))]
-        let value = Ok::<_, ()>(value);
-        value
-    })
-    .await
-    .unwrap_or_else(|e| {
-        // 任务失败不代表权威空看板，保留客户端已有快照并允许重试。
-        log::error!("远程会话扫描任务异常: {e}");
-        Err(())
-    });
+    let response = tokio::task::spawn_blocking(move || board_frame(&st, true))
+        .await
+        .unwrap_or_else(|e| {
+            // 任务失败不代表权威空看板，保留客户端已有快照并允许重试。
+            log::error!("远程会话扫描任务异常: {e}");
+            Err(())
+        });
     match response {
         Ok(response) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -743,12 +703,41 @@ pub async fn sessions(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
     }
 }
 
-/// 空快照 JSON（与 SessionsResponse camelCase 序列化同形）：快照序列化理论不可达失败
-/// （C 风格字段无 map 键/浮点 NaN）时的防御性降级——前端拿到合法空载荷而非空串
-/// （空串会让 JSON.parse 抛错、看板卡死）
-const EMPTY_SESSIONS_JSON: &str = r#"{"sessions":[],"totalCount":0,"waitingCount":0}"#;
+/// GET、SSE 首帧和补帧只消费一次冻结源。调用方在阻塞池执行过滤和主机信息读取。
+fn board_frame(st: &Arc<RemoteState>, pairing: bool) -> Result<serde_json::Value, ()> {
+    let snapshot = if let Some(data) = super::nq_a_session_source() {
+        crate::adapter::scan_bus::RemoteSessionSnapshot {
+            data,
+            opencode_windows: Default::default(),
+            window_creations: Default::default(),
+            version: 1,
+        }
+    } else {
+        (st.board_snapshot_source.as_ref().ok_or(())?)()
+    };
+    let version = snapshot.version;
+    #[cfg(any(windows, target_os = "macos"))]
+    let (resp, keys, creations, source) = windows_mobile_snapshot(st, snapshot)?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let resp = apply_board_hidden(st, snapshot.data);
+    let mut value = if pairing {
+        tag_pairing_ambiguous(resp, &pairing_ambiguous_set(st))
+    } else {
+        serde_json::to_value(resp).map_err(|_| ())?
+    };
+    attach_host_id(st, &mut value);
+    value["version"] = serde_json::json!(version);
+    value["bootId"] = serde_json::json!(super::boot_id());
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        value = tag_windows_window_identities(value, &keys, &creations, &source)?;
+        st.opencode_native
+            .mark_windows_seen(source.published, &source.protected);
+    }
+    Ok(value)
+}
 
-/// 空快照 Value（C7 打标路径的防御性降级）：与 [`EMPTY_SESSIONS_JSON`] 同形——
+/// 空快照 Value（C7 打标路径的防御性降级）。
 /// 前端拿到合法空载荷而非空串/Null（JSON.parse 不抛错、看板不卡死）
 fn empty_sessions_value() -> serde_json::Value {
     serde_json::json!({ "sessions": [], "totalCount": 0, "waitingCount": 0 })
@@ -859,27 +848,12 @@ fn tag_pairing_ambiguous(
     v
 }
 
-/// SSE 首帧/补刷快照单点（Task 1）：NQ 生产候选直接取 A 专用源，绝不调用
-/// `scan_bus::ensure_fresh`（那会触发通用历史扫描并打开 B / 另一工具正文）。
-/// 普通实例逐字沿用既有 `ensure_fresh` 路径与 version 口径。
-#[allow(dead_code)]
-fn sse_snapshot_and_version(_st: &Arc<RemoteState>) -> (crate::session::SessionsResponse, u64) {
-    if let Some(resp) = super::nq_a_session_source() {
-        return (resp, 1);
-    }
-    let snap = crate::adapter::scan_bus::ensure_fresh(
-        std::time::Duration::from_secs(2),
-        std::time::Duration::from_secs(3),
-    );
-    (snap.data.clone(), snap.version)
-}
-
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type WindowsWindowOwners = std::collections::HashMap<(String, u32), Vec<u64>>;
 
 /// 冻结身份是否属于某个原生窗口代际。只比较事件/行自带创建时刻与 fresh/seen，
 /// 绝不按 pid 重查当前进程——pid 复用时那会把旧数据补成新代际。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_owner_contains(
     owners: &WindowsWindowOwners,
     key: &(String, u32),
@@ -894,7 +868,7 @@ fn windows_owner_contains(
 ///
 /// 同 SID 的新终端（不同 pid，或 pid 复用但创建时刻不同）属于新的进程代际，必须
 /// 照常下发跃迁；不能只按 SID 记「见过」。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn should_suppress_windows_transition(
     session_id: &str,
     event_pid: u32,
@@ -914,7 +888,7 @@ fn should_suppress_windows_transition(
 ///
 /// 判据是 (session, pid, 进程启动时刻)：只比 SID 会误伤同 SID 的新终端，只比 pid
 /// 会误伤 pid 复用。fresh（当前观察）与 seen（曾发出过带身份卡）都要按代际比对。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn row_is_native_generation(
     session: &crate::session::Session,
     session_creation: Option<u64>,
@@ -931,7 +905,7 @@ fn row_is_native_generation(
 
 /// 看板行分流：原生窗口已覆盖的**同一进程代际**才替换；同 SID 的新终端、pid 复用
 /// 的新进程、以及从未有窗口证据的 B2 入口都必须保留。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn retain_b2_board_rows(
     sessions: &mut Vec<crate::session::Session>,
     row_creations: &HashMap<u32, u64>,
@@ -945,7 +919,7 @@ fn retain_b2_board_rows(
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_observed_card(
     window: &crate::monitor::opencode_observation::WindowsOpened,
     metadata: Option<&WindowsBoundDisplayMetadata>,
@@ -1025,129 +999,145 @@ fn windows_observed_card(
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type WindowsWindowKeys = HashMap<(String, u32), (String, u64)>;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
-struct WindowsSynthesizedRows {
+struct FrozenWindowRows {
     total: usize,
     rows: HashMap<usize, (String, u32, String, u64)>,
-    /// 合成卡是否拿到可信的原生 `runtime_state`（unknown/缺席=false）。
+    /// 窗口卡是否拿到可信的原生 `runtime_state`（unknown/缺席=false）。
     /// 前端用显式布尔判断「回合状态是否已知」，不再按活动时间反推。
     runtime_known: HashMap<usize, bool>,
+    summary_states: HashMap<usize, crate::adapter::opencode::OpenCodeSummaryState>,
+    revisions: HashMap<usize, u64>,
+    disconnected: HashSet<usize>,
     published: Vec<((String, u32), u64)>,
     protected: Vec<(String, u32)>,
 }
 
-#[cfg(windows)]
-fn windows_mobile_snapshot(
-    st: &Arc<RemoteState>,
-    mut resp: crate::session::SessionsResponse,
-    // 发布该份 `resp` 时冻结的 pid→创建时刻。必须与 `resp` 同源：
-    // 这里绝不按当前 pid 重查，否则 pid 复用会把新进程身份补到旧行上。
-    frozen_creations: &HashMap<u32, u64>,
-) -> (
+#[cfg(any(windows, target_os = "macos"))]
+type MobileSnapshot = (
     crate::session::SessionsResponse,
     WindowsWindowKeys,
     HashMap<u32, u64>,
-    WindowsSynthesizedRows,
-) {
-    use crate::session::SessionStatus;
-    let windows = st.opencode_native.windows_opened_sessions(None);
-    // Task 6：冷缓存首次出卡前，对「无缓存且未在飞」的窗口做一次**整次请求单一
-    // 绝对 300ms 截止**的预拉等待（详见
-    // `windows_wait_for_cold_display_prefetch`）——快速命中时本次快照即带原生
-    // 标题/回合状态；超时/失败按已有缓存（无缓存即未知）出卡，不挂起不报错。
-    // 已缓存或仅定时复核到期的窗口不进入等待，正常快照路径零额外开销。本函数在
-    // spawn_blocking 阻塞线程上执行，故用同步有界轮询版（不是 async 等待）。
-    st.opencode_native
-        .windows_wait_for_cold_display_prefetch(&windows);
-    // WindowsOpened 已在观察产生时冻结 FILETIME；此处不再按 pid 重查进程身份。
-    let fresh: WindowsWindowOwners = windows
-        .iter()
-        .map(|window| {
-            (
-                (window.session_id.clone(), window.pid),
-                vec![window.process_creation],
-            )
-        })
-        .collect();
-    // 扫描行的代际取**行产生时冻结、随快照发布**的那份（与 resp 同源）；不在此重查。
-    let row_creations = frozen_creations.clone();
-    let seen = st.opencode_native.windows_seen_windows();
-    // 只替换「有原生窗口证据」的旧扫描行：失效窗口不得退回裸 SID；未装观察器 /
-    // 原生关闭 / 新开终端的既有 B2 入口必须原样保留。
-    retain_b2_board_rows(&mut resp.sessions, &row_creations, &fresh, &seen);
+    FrozenWindowRows,
+);
+
+/// 逐行核对已冻结的来源。活动集合仅供展示，不作为任何操作的选窗或准入依据。
+#[cfg(any(windows, target_os = "macos"))]
+fn windows_mobile_snapshot(
+    st: &Arc<RemoteState>,
+    snapshot: crate::adapter::scan_bus::RemoteSessionSnapshot,
+) -> Result<MobileSnapshot, ()> {
+    use crate::session::{AgentType, SessionStatus};
+    let crate::adapter::scan_bus::RemoteSessionSnapshot {
+        data,
+        window_creations: creations,
+        opencode_windows: windows,
+        version,
+    } = snapshot;
     let mut keys = HashMap::new();
-    let mut synthesized = HashMap::new();
-    let mut runtime_known = HashMap::new();
-    let mut protected = Vec::with_capacity(windows.len());
-    let mut published = Vec::with_capacity(windows.len());
-    for window in &windows {
-        // 窗口代际不证明默认数据库归属；展示字段只取已发布并复核的同窗快照，
-        // 缺失时保持未知。
-        let metadata = st.opencode_native.windows_bound_display_metadata(window);
-        // `runtime_state` 只有 running/idle/idle:* 才算已知；unknown/缺席保持未知，
-        // 与「有没有标题/活动时间」完全解耦。
-        let known = metadata.as_ref().is_some_and(|metadata| {
-            !metadata.runtime_state.trim().is_empty() && metadata.runtime_state != "unknown"
-        });
-        if let Some(card) = windows_observed_card(window, metadata.as_ref()) {
-            protected.push((window.session_id.clone(), window.pid));
-            published.push((
-                (window.session_id.clone(), window.pid),
-                window.process_creation,
-            ));
-            keys.insert(
-                (window.session_id.clone(), window.pid),
-                (window.identity.clone(), window.process_creation),
-            );
-            runtime_known.insert(resp.sessions.len(), known);
-            synthesized.insert(
-                resp.sessions.len(),
-                (
-                    window.session_id.clone(),
-                    window.pid,
-                    window.identity.clone(),
-                    window.process_creation,
-                ),
-            );
-            resp.sessions.push(card);
+    let mut identities = HashSet::new();
+    for w in &windows.active {
+        if windows.unstable
+            || w.revision != version
+            || w.identity.is_empty()
+            || w.boot.is_empty()
+            || w.process_creation == 0
+            || creations.get(&w.pid) != Some(&w.process_creation)
+            || !identities.insert(w.identity.clone())
+            || keys
+                .insert(
+                    (w.session_id.clone(), w.pid),
+                    (w.identity.clone(), w.process_creation),
+                )
+                .is_some()
+            || data
+                .sessions
+                .iter()
+                .filter(|row| {
+                    row.agent_type == AgentType::OpenCode
+                        && row.id == w.session_id
+                        && row.pid == w.pid
+                })
+                .count()
+                != 1
+        {
+            return Err(());
         }
     }
-    // 冷启动预拉：对仍无缓存的新窗口排队一次轻量原生读取（非阻塞、同窗键去重）；
-    // 本次响应先按已有缓存出卡，下一拍看板即拿到原生标题。
-    st.opencode_native
-        .windows_schedule_display_prefetch(&windows);
-    // 保护集严格 = 当前 fresh 观察键 ∪ 最近一次快照实际返回的逐窗卡键。
-    // 本次无窗口时列表为空，不会把历史 SID 误当作 fresh。
-    protected.extend(fresh.keys().cloned());
-    protected.sort();
-    protected.dedup();
-    // 仅在序列化与来源核验成功后登记本次发布。
+    let mut resp = apply_board_hidden(st, data, &creations, &keys);
+    // 仅对未绑定的旧 B2 扫描行应用 seen。绝不让已发原窗退回同代裸 SID 卡。
+    let mut seen = st.opencode_native.windows_seen_windows();
+    for (key, (_, creation)) in &keys {
+        if let Some(generations) = seen.get_mut(key) {
+            generations.retain(|old| old != creation);
+        }
+    }
+    retain_b2_board_rows(&mut resp.sessions, &creations, &HashMap::new(), &seen);
     resp.total_count = resp.sessions.len();
     resp.waiting_count = resp
         .sessions
         .iter()
-        .filter(|s| s.status == SessionStatus::Waiting)
+        .filter(|row| row.status == SessionStatus::Waiting)
         .count();
-    let synthesized = WindowsSynthesizedRows {
-        total: resp.sessions.len(),
-        rows: synthesized,
-        runtime_known,
-        published,
-        protected,
+
+    let mut source = FrozenWindowRows::default();
+    let mut record = |index, w: &crate::adapter::opencode::OpenCodeWindow| {
+        source.rows.insert(
+            index,
+            (
+                w.session_id.clone(),
+                w.pid,
+                w.identity.clone(),
+                w.process_creation,
+            ),
+        );
+        source.runtime_known.insert(index, w.runtime_state_known);
+        source.summary_states.insert(index, w.summary_state);
+        source.revisions.insert(index, w.revision);
+        source
+            .published
+            .push(((w.session_id.clone(), w.pid), w.process_creation));
+        source.protected.push((w.session_id.clone(), w.pid));
     };
-    (resp, keys, row_creations, synthesized)
+    for (index, row) in resp.sessions.iter().enumerate() {
+        if let Some(w) = windows.for_session(row) {
+            record(index, w);
+        }
+    }
+    // 失联只延续上次发布的可见内容，不进入活动数，不按 SID 或 PID 重新搜索观察器。
+    for (w, row) in windows.disconnected {
+        if w.revision != version
+            || row.agent_type != AgentType::OpenCode
+            || w.pid != row.pid
+            || w.session_id != row.id
+            || w.identity.is_empty()
+            || w.boot.is_empty()
+            || w.process_creation == 0
+            || !identities.insert(w.identity.clone())
+        {
+            return Err(());
+        }
+        if candidate_scope_allows_session("opencode", &row.id) {
+            let index = resp.sessions.len();
+            record(index, &w);
+            source.disconnected.insert(index);
+            resp.sessions.push(row);
+        }
+    }
+    source.total = resp.sessions.len();
+    Ok((resp, keys, creations, source))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tag_windows_window_identities(
     mut snapshot: serde_json::Value,
     _keys: &WindowsWindowKeys,
     row_creations: &HashMap<u32, u64>,
-    synthesized: &WindowsSynthesizedRows,
+    synthesized: &FrozenWindowRows,
 ) -> Result<serde_json::Value, ()> {
     let Some(sessions) = snapshot
         .get_mut("sessions")
@@ -1155,7 +1145,7 @@ fn tag_windows_window_identities(
     else {
         return Err(());
     };
-    // 来源记录错位时不能把合成卡降级成裸 SID 卡；返回空快照等待重读。
+    // 逐行来源错位时拒绝该帧，不能降级为裸 SID 卡。
     let aligned = synthesized.total == sessions.len()
         && synthesized
             .rows
@@ -1207,8 +1197,17 @@ fn tag_windows_window_identities(
             session["windowCreationKey"] = serde_json::Value::String(creation.to_string());
             // 回合状态是否已知：显式布尔（unknown/缺席 = false），前端不得再用
             // lastActivityAt 是否为空来反推。
+            if let Some(revision) = synthesized.revisions.get(&index) {
+                session["windowRevision"] = serde_json::json!(revision);
+            }
+            if synthesized.disconnected.contains(&index) {
+                session["windowDisconnected"] = serde_json::json!(true);
+            }
             if let Some(known) = synthesized.runtime_known.get(&index) {
                 session["runtimeStateKnown"] = serde_json::Value::Bool(*known);
+            }
+            if let Some(summary) = synthesized.summary_states.get(&index) {
+                session["summaryState"] = serde_json::json!(summary);
             }
         } else {
             if let Some(creation) = row_creations.get(&pid) {
@@ -1229,7 +1228,7 @@ fn tag_windows_window_identities(
 /// GET /m/api/v1/events（M3 Task 6，C1 后半）：SSE 实时通道。
 /// - 首帧 = 看板注入源交付的全量会话快照，与 GET /sessions 同源且不触发补扫，
 ///   帧内携带 `version`（扫描总线发布版本，
-///   **供客户端快照对账/纠偏**）；此后只推跃迁边沿（watcher 是唯一去重点，铁律 4——
+///   **供客户端快照对账/纠偏**）；此后原窗变化送新快照，其它工具送跃迁边沿（watcher 是唯一去重点，铁律 4——
 ///   本层不独立去重、来一条推一条）；
 /// - gate 由 nest 内层 layer 结构性覆盖（本端点注册在 api_router 内），无需另加 middleware；
 /// - 心跳用 `Sse::keep_alive(KeepAlive::default())`：axum 自带 15s 空注释帧
@@ -1253,6 +1252,7 @@ pub async fn events_with_owner(
     // 落进 broadcast 缓冲（容量 64）并在快照帧之后依次送出；若反序，快照与订阅之间
     // 发生的跃迁会永久丢失（重连后的看板状态与真实脱节）
     let rx = st.watcher_tx.subscribe();
+    let window_updates = crate::adapter::scan_bus::subscribe_window_updates();
     // M4 T0a：gate 已过闸，此处必能取到设备 id（防御性 None 时跳过注册只服务）
     let device = super::gate::extract_device(&headers).unwrap_or_default();
     // R6：订阅之后、快照 await **之前**注册——注册守卫 Drop 即反注册：
@@ -1285,48 +1285,15 @@ pub async fn events_with_owner(
     // 不再有「吊销要等补扫上限（≤3s）结束才生效」的窗口
     let (snapshot_json, handshake_closed) = tokio::select! {
         res = tokio::task::spawn_blocking(move || {
-            let (snap_data, snap_version, snap_window_creations) =
-                if let Some(resp) = super::nq_a_session_source() {
-                    (resp, 1u64, std::collections::HashMap::new())
-                } else {
-                    let snapshot = (st_snap.board_snapshot_source.as_ref()?)();
-                    (snapshot.data, snapshot.version, snapshot.window_creations)
-                };
-            #[cfg(windows)]
-            let (value, window_keys, row_creations, synthesized) = {
-                let filtered = apply_board_hidden(&st_snap, snap_data, &snap_window_creations, &HashMap::new());
-                windows_mobile_snapshot(&st_snap, filtered, &snap_window_creations)
-            };
-            #[cfg(not(windows))]
-            let (value, _window_creations) = (snap_data, snap_window_creations);
-            #[cfg(not(windows))]
-            let value = apply_board_hidden(&st_snap, value);
-
-            let host_id=host_id_from_payload(&(st_snap.host_source)());
-            let mut frame=snapshot_frame_for_test(value,snap_version,host_id.as_str());
-            frame["bootId"] = serde_json::json!(super::boot_id());
-            #[cfg(windows)]
-            let frame = {
-                let tagged = tag_windows_window_identities(frame, &window_keys, &row_creations, &synthesized);
-                if tagged.is_ok() {
-                    st_snap.opencode_native.mark_windows_seen(synthesized.published, &synthesized.protected);
-                }
-                tagged.ok()
-            };
-            #[cfg(not(windows))]
-            let frame = Some(frame);
-            frame.map(|frame| serde_json::to_string(&frame).unwrap_or_else(|e| {
-                log::warn!("SSE 快照序列化失败，降级为空快照: {e}");
-                EMPTY_SESSIONS_JSON.to_string()
-            }))
+            board_frame(&st_snap, false).ok().map(|frame| frame.to_string())
         }) => match res {
             Ok(Some(snapshot)) => (snapshot, false),
             Ok(None) => (String::new(), true),
             Err(e) => {
                 log::error!("SSE 快照等待异常: {e}");
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 { (String::new(), true) }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 { (snapshot_frame_for_test(crate::session::SessionsResponse {
                     sessions: Vec::new(), total_count: 0, waiting_count: 0,
                 }, 0,None).to_string(), false) }
@@ -1364,78 +1331,107 @@ pub async fn events_with_owner(
     let initial = futures::stream::once(async move {
         Ok(sse::Event::default().event("snapshot").data(snapshot_json))
     });
-    #[cfg(windows)]
+    // 原窗变更包括新增、退役、标题和摘要，单靠状态跃迁无法表达。watch 合并积压，
+    // 与 broadcast 丢事件走同一个受限重读入口。按实际下发的全帧推进水位。
+    let updates = tokio_stream::wrappers::WatchStream::from_changes(window_updates).map(|_| None);
+    let edges = BroadcastStream::new(rx).map(Result::ok);
     let st_events = st.clone();
-    let transitions = BroadcastStream::new(rx).filter_map(move |msg| {
-        let host_id = host_id.clone();
-        #[cfg(windows)]
-        let st_events = st_events.clone();
-        async move {
-            // Lagged（消费者落后超通道容量）与 Closed 均非致命：broadcast 丢最旧事件是
-            // 通道语义（宁可缺边沿也不阻塞 watcher 生产端）；重连时的全量快照负责校正。
-            let e = msg.ok()?;
-            // Task 4A：候选范围内只转发批准会话的跃迁（快照已同源过滤）
-            // 旧跃迁帧不携带 CLI/App 形态，同 ID CLI 帧不能出现在仅批准 App 的候选。
-            if !candidate_scope_allows_session(&e.agent_type, &e.session_id) {
-                return None;
-            }
-            if e.snapshot_version
-                .zip(snapshot_version)
-                .is_some_and(|(event, baseline)| event <= baseline)
-            {
-                return None;
-            }
-            // 只抑制「与原生窗口同一冻结进程代际」的裸 SID 跃迁；None 无法确认
-            // 归属也抑制。事件自带 windowCreation，绝不在消费时重查 pid。
-            #[cfg(windows)]
-            if e.agent_type == "opencode" {
-                let pid = e.pid?;
-                let fresh: WindowsWindowOwners = st_events
-                    .opencode_native
-                    .windows_opened_sessions(Some(&e.session_id))
-                    .into_iter()
-                    .map(|window| {
-                        (
-                            (window.session_id, window.pid),
-                            vec![window.process_creation],
-                        )
-                    })
-                    .collect();
-                let seen = st_events.opencode_native.windows_seen_windows();
-                if should_suppress_windows_transition(
-                    &e.session_id,
-                    pid,
-                    e.window_creation,
-                    &fresh,
-                    &seen,
-                ) {
+    let mut floor = snapshot_version;
+    let transitions = futures::stream::select(edges, updates)
+        .then(move |msg| {
+            let host_id = host_id.clone();
+            let st_events = st_events.clone();
+            let device = device.clone();
+            async move {
+                let Some(e) = msg else {
+                    let source = st_events.clone();
+                    let frame = tokio::task::spawn_blocking(move || board_frame(&source, false))
+                        .await
+                        .ok()?
+                        .ok()?;
+                    if super::server::sse_device_state(&st_events, &device)
+                        != super::server::SseDeviceState::Current
+                    {
+                        return None;
+                    }
+                    let version = frame.get("version")?.as_u64()?;
+                    return Some((
+                        Some(version),
+                        true,
+                        sse::Event::default()
+                            .event("snapshot")
+                            .data(frame.to_string()),
+                    ));
+                };
+                // Task 4A：候选范围内只转发批准会话的跃迁（快照已同源过滤）
+                // 旧跃迁帧不携带 CLI/App 形态，同 ID CLI 帧不能出现在仅批准 App 的候选。
+                if !candidate_scope_allows_session(&e.agent_type, &e.session_id) {
                     return None;
                 }
-            }
-            let encoded = serde_json::to_value(&e).and_then(|mut value| {
-                value["hostId"] = host_id;
-                if e.snapshot_version.is_some() {
-                    value["bootId"] = serde_json::json!(super::boot_id());
-                }
-                #[cfg(windows)]
+                // 逐窗由完整快照通知；裸 B2 沿用行自身的进程代际，禁止查当前观察。
+                #[cfg(any(windows, target_os = "macos"))]
                 if e.agent_type == "opencode" {
-                    if let Some(creation) = e.window_creation {
-                        value["windowCreationKey"] =
-                            serde_json::Value::String(creation.to_string());
+                    let pid = e.pid?;
+                    let fresh = WindowsWindowOwners::new();
+                    let seen = st_events.opencode_native.windows_seen_windows();
+                    if should_suppress_windows_transition(
+                        &e.session_id,
+                        pid,
+                        e.window_creation,
+                        &fresh,
+                        &seen,
+                    ) {
+                        return None;
                     }
                 }
-                serde_json::to_string(&value)
-            });
-            match encoded {
-                Ok(data) => Some(Ok(sse::Event::default().event("transition").data(data))),
-                Err(err) => {
-                    // 不产出空 data 帧：前端 JSON.parse("") 会抛错且该帧无信息量
-                    log::warn!("跃迁事件序列化失败，丢弃该帧: {err}");
-                    None
+                let encoded = serde_json::to_value(&e).and_then(|mut value| {
+                    value["hostId"] = host_id;
+                    if e.snapshot_version.is_some() {
+                        value["bootId"] = serde_json::json!(super::boot_id());
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if e.agent_type == "opencode" {
+                        if let Some(creation) = e.window_creation {
+                            value["windowCreationKey"] =
+                                serde_json::Value::String(creation.to_string());
+                        }
+                    }
+                    serde_json::to_string(&value)
+                });
+                match encoded {
+                    Ok(data) => Some((
+                        e.snapshot_version,
+                        false,
+                        sse::Event::default().event("transition").data(data),
+                    )),
+                    Err(err) => {
+                        // 不产出空 data 帧：前端 JSON.parse("") 会抛错且该帧无信息量
+                        log::warn!("跃迁事件序列化失败，丢弃该帧: {err}");
+                        None
+                    }
                 }
             }
-        }
-    });
+        })
+        .filter_map(move |message| {
+            let event = message.and_then(|(version, full, event)| {
+                // 握手帧覆盖其版本及以前全部边沿。后续补帧可能早于同版 watcher，
+                // 只淘汰旧版边沿、同版重复全帧，允许同版的真实通知继续下发。
+                if version
+                    .zip(snapshot_version)
+                    .is_some_and(|(event, initial)| event <= initial)
+                    || version
+                        .zip(floor)
+                        .is_some_and(|(event, latest)| event < latest || (full && event == latest))
+                {
+                    return None;
+                }
+                if full {
+                    floor = version;
+                }
+                Some(Ok(event))
+            });
+            futures::future::ready(event)
+        });
     // 正常握手：take_until 在吊销/停止信号到达或 Sender drop 时终止流；
     // 握手中途已吊销：返回空流（不轮询已完成的 close_rx）
     let inner: SseStream = if handshake_closed {
@@ -2219,9 +2215,11 @@ pub async fn channel_info(
 ///   服务只读投影（与 `/view` 同一解析），消息流与已验原生 `directory` 均来自该
 ///   窗，**不调用** `st.path_source`（同 SID 双窗绝不跨库/跨窗串数据）。
 ///   `windowIdentity` 一旦出现（含空串/空白）就必须同时满足 `agent_type=opencode`
-///   且 trim 后非空，否则 400；参数完全未携带时既有行为不变。
+///   且无首尾空白。绑定不能单独声明；无窗无绑定时保留旧行为。
 pub async fn guarded_session_files(
     State(st): State<Arc<RemoteState>>,
+    axum::Extension(policy_source): axum::Extension<super::server::CandidatePolicySource>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
@@ -2229,16 +2227,59 @@ pub async fn guarded_session_files(
         .get("expected_host_id")
         .map(String::as_str)
         .unwrap_or("");
+    // 逐窗读的所有主机和候选查询都走有界阻塞池，不能先穿过通用同步查询。
+    if params
+        .get("agent_type")
+        .is_some_and(|agent| agent.trim() == "opencode")
+    {
+        if let Some(identity) = opencode_file_window("opencode", &params, raw.as_deref(), &headers)?
+        {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = (identity, policy_source);
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                if expected.is_empty() {
+                    return Err(StatusCode::CONFLICT);
+                }
+                let sid = params
+                    .get("session_id")
+                    .map(|sid| sid.trim())
+                    .filter(|sid| !sid.is_empty())
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                let limit = params
+                    .get("limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(200);
+                if let Err(response) =
+                    opencode_file_access(&st, &policy_source, sid, expected).await
+                {
+                    return Ok(response);
+                }
+                return windows_opencode_session_files(
+                    &st,
+                    &headers,
+                    sid,
+                    identity,
+                    limit,
+                    &policy_source,
+                    expected,
+                )
+                .await;
+            }
+        }
+    }
     if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
         return Err(StatusCode::CONFLICT);
     }
-    session_files(State(st), headers, Query(params)).await
+    session_files(st, params).await
 }
 
-pub async fn session_files(
-    State(st): State<Arc<RemoteState>>,
-    headers: axum::http::HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+async fn session_files(
+    st: Arc<RemoteState>,
+    params: HashMap<String, String>,
 ) -> Result<Response, StatusCode> {
     let host_id = host_id_from_payload(&(st.host_source)());
     if let Some(expected) = params.get("expected_host_id") {
@@ -2269,24 +2310,8 @@ pub async fn session_files(
         .get("limit")
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
-    // 非 Windows 无逐窗分支：保留提取器参数形态（axum handler 签名统一）。
-    #[cfg(not(windows))]
-    let _ = &headers;
-    // P3-4b：OpenCode 逐窗文件面。只认窗口身份 + 同窗同服务投影，绝不读默认库。
-    // 「参数缺席」与「参数出现但无效」严格区分：一旦声明 windowIdentity（含空串/
-    // 空白），就必须同时满足 `agent_type=opencode` 且 trim 后非空；任一不成立按
-    // 参数错误拒绝，不得落入下方 `find_request_session` / `st.path_source` 的默认
-    // 路径源。参数完全缺席时才保持旧行为（非逐窗客户端）。
-    if let Some(raw_identity) = params.get("windowIdentity") {
-        let identity = raw_identity.trim();
-        if agent != "opencode" || identity.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        #[cfg(windows)]
-        return windows_opencode_session_files(&st, &headers, &sid, identity, limit).await;
-        // 非 Windows 无逐窗分支：合法声明也沿用既有默认路径（平台不支持逐窗）。
-        #[cfg(not(windows))]
-        let _ = identity;
+    if params.contains_key("windowIdentity") {
+        return Err(StatusCode::BAD_REQUEST);
     }
     // path_source 不可 clone（Box<dyn Fn>）：整体 move 进阻塞线程池调用（与
     // session_messages handler 的写法一致）
@@ -2354,34 +2379,125 @@ pub async fn session_files(
         .into_response())
 }
 
-/// `/session-files` 的 Windows 逐窗分支（P3-4b）：条目与 `file_key` 全部由该窗
+/// HashMap 会覆盖重复参数。已声明逐窗身份时必须唯一，单独声明绑定也不能降级到裸 SID。
+fn opencode_file_window<'a>(
+    agent: &str,
+    params: &'a HashMap<String, String>,
+    raw: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<&'a str>, StatusCode> {
+    let Some(identity) = params.get("windowIdentity") else {
+        if agent == "opencode" && headers.contains_key("x-opencode-expected-binding") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok(None);
+    };
+    if agent != "opencode" || identity.trim().is_empty() || identity.trim() != identity {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (key, _) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        if matches!(
+            key.as_ref(),
+            "windowIdentity" | "session_id" | "agent_type" | "expected_host_id" | "path"
+        ) && !seen.insert(key)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(Some(identity))
+}
+
+/// 获取原主机和两层候选事实。超时不会取消 spawn_blocking，名额由工作线程持有至退出。
+#[cfg(any(windows, target_os = "macos"))]
+async fn opencode_file_access(
+    st: &Arc<RemoteState>,
+    policy_source: &super::server::CandidatePolicySource,
+    sid: &str,
+    expected: &str,
+) -> Result<(), Response> {
+    use crate::services::opencode_native::codes;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let busy = || {
+        json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":codes::OC_READ_BUSY,"reasonCode":codes::OC_READ_BUSY}),
+        )
+    };
+    let st = st.clone();
+    let policy = policy_source.clone();
+    let sid = sid.to_owned();
+    let lookup = async {
+        let permit = SLOTS.acquire().await.map_err(|_| busy())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if !candidate_scope_allows_session("opencode", &sid)
+                || !matches!(
+                    policy(),
+                    super::candidate_read_scope::CandidatePolicy::Absent
+                )
+            {
+                return None;
+            }
+            Some(host_id_from_payload(&(st.host_source)()))
+        })
+        .await
+        .map_err(|_| busy())
+    };
+    let host = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+        .await
+        .map_err(|_| busy())??
+        .ok_or_else(|| StatusCode::FORBIDDEN.into_response())?;
+    match host.as_str() {
+        Some(value) if value == expected => Ok(()),
+        Some(_) => Err(json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"host_changed","reasonCode":"host_changed"}),
+        )),
+        None => Err(json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"host_unverified","reasonCode":"host_unverified"}),
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+tokio::task_local! {
+    pub(crate) static FILE_DELIVERY_BARRIER: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+async fn pause_file_delivery_for_tests() {
+    if let Ok(pair) = FILE_DELIVERY_BARRIER.try_with(Arc::clone) {
+        pair.0.notify_one();
+        pair.1.notified().await;
+    }
+}
+
+/// `/session-files` 的 Windows / macOS 逐窗分支（P3-4b / D26）：条目与 `file_key` 全部由该窗
 /// 已验消息流/`directory` 产出，`st.path_source` 在本分支不可达——同 SID 双窗
 /// 绝不经默认 SQLite 串数据。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn windows_opencode_session_files(
     st: &Arc<RemoteState>,
     headers: &axum::http::HeaderMap,
     sid: &str,
     identity: &str,
     limit: usize,
+    policy_source: &super::server::CandidatePolicySource,
+    host_id: &str,
 ) -> Result<Response, StatusCode> {
-    let ctx =
-        match super::opencode_native::windows_files_read_context(st, headers, sid, Some(identity))
-            .await
-        {
-            Ok(ctx) => ctx,
-            Err(response) => return Ok(response),
-        };
+    let ctx = match super::opencode_native::windows_files_read_context(st, headers, sid, identity)
+        .await
+    {
+        Ok(ctx) => ctx,
+        Err(response) => return Ok(response),
+    };
     // 投影必须仍是解析出的这一窗会话（同 SID 双窗不得混用另一窗消息流）。
     if ctx.session.id != sid || ctx.session.agent_type != crate::session::AgentType::OpenCode {
         return Ok(super::opencode_native::windows_session_unverified_response());
     }
-    log::debug!(
-        "opencode 逐窗 session-files: session={} window={} messages={}",
-        ctx.session.id,
-        ctx.window_identity,
-        ctx.messages.len()
-    );
+    log::debug!("opencode 逐窗文件列表消息数 {}", ctx.messages.len());
     // 档位语义与既有入口对齐（clamp [1,1000]）：只吃最近 limit 条消息；窗口外还有
     // 更早消息、或该窗投影自身只读到部分历史，都如实标 truncated。
     let limit = limit.clamp(1, 1000);
@@ -2390,28 +2506,26 @@ async fn windows_opencode_session_files(
     let directory = ctx.directory;
     let messages = ctx.messages;
     let files = tokio::task::spawn_blocking(move || {
-        let cwd = Some(directory.as_str());
-        let mut files =
-            crate::remote::files::extract_file_entries_from_messages(&messages[start..], cwd);
-        for entry in &mut files {
-            entry.file_key = Some(crate::file_identity::file_identity_key(
-                &entry.path,
-                cwd,
-                cfg!(windows),
-            ));
-        }
-        files
+        crate::remote::files::extract_file_entries_from_messages(&messages[start..], &directory)
     })
     .await
-    .map_err(|e| {
-        log::error!("逐窗文件路径提取任务异常: {e}");
+    .map_err(|_| {
+        log::error!("逐窗文件路径提取任务异常");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    Ok((
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "files": files, "truncated": truncated,"hostId":host_id_from_payload(&(st.host_source)()) })),
-    )
-        .into_response())
+    #[cfg(all(test, target_os = "macos"))]
+    pause_file_delivery_for_tests().await;
+    let response = json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "files": files, "truncated": truncated, "hostId":host_id }),
+    );
+    if let Err(response) = opencode_file_access(st, policy_source, sid, host_id).await {
+        return Ok(response);
+    }
+    if let Err(response) = ctx.delivery.verify(st).await {
+        return Ok(response);
+    }
+    Ok(response)
 }
 
 /// GET /m/api/v1/session-subagents?agent_type=&session_id=（spec §5.2 + 观察台 §二）
@@ -2624,6 +2738,7 @@ pub async fn read_file(
     axum::Extension(roots): axum::Extension<crate::remote::files::ProtectedFileRoots>,
     axum::Extension(policy_source): axum::Extension<super::server::CandidatePolicySource>,
     axum::Extension(raw_sessions_source): axum::Extension<super::server::RawFileSessionSource>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
@@ -2658,6 +2773,44 @@ pub async fn read_file(
     else {
         return Ok(bad_request_reason("missing_agent_type"));
     };
+    let window = if agent_type == "opencode" {
+        opencode_file_window(&agent_type, &params, raw.as_deref(), &headers)?
+    } else {
+        None
+    };
+    if let Some(identity) = window {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(response) =
+            opencode_file_access(&st, &policy_source, &sid, &expected_host_id).await
+        {
+            return Ok(response);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let path = params.get("path").ok_or(StatusCode::BAD_REQUEST)?.clone();
+        // Win32 普通路径会折叠组件尾空格或句点，不能把它当作原始文件名。
+        #[cfg(windows)]
+        if std::path::Path::new(&path).components().any(|part| {
+            matches!(part, std::path::Component::Normal(value) if value.to_string_lossy().ends_with([' ', '.']))
+        }) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        return windows_read_scoped_file(
+            st,
+            roots,
+            headers,
+            sid,
+            path,
+            identity,
+            (&policy_source, &expected_host_id),
+        )
+        .await;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = identity;
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     // C13 / I7 / T09 Major 1：身份失败三分，不共用 host_changed：
     // ① 客户端缺 expected_host_id → 上面 400 missing_expected_host_id（可重新确认补上）；
     // ② 服务器自己拿不出 hostId → 503 host_unverified（**不是**换主机：不能据此让
@@ -2682,23 +2835,9 @@ pub async fn read_file(
             serde_json::json!({ "error": "host_changed", "reasonCode": "host_changed" }),
         ));
     }
-    // 逐窗（P3-4b）：「参数出现」即声明窗口身份——空白一律 400，不进入全局
-    // `session_source` 猜 cwd。非空时走已核验逐窗分支（窗口失效/归属不符由该
-    // 分支受控 404/409，不回退默认路径）。参数完全缺席保持旧行为。
-    if let Some(raw_identity) = params.get("windowIdentity") {
-        let identity = raw_identity.trim();
-        if agent_type != "opencode" || identity.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        #[cfg(windows)]
-        return windows_read_scoped_file(st, roots, headers, sid, path, identity.to_owned()).await;
-        // 非 Windows 无逐窗分支：合法声明也沿用既有默认路径（平台不支持逐窗）。
-        #[cfg(not(windows))]
-        let _ = identity;
+    if agent_type != "opencode" && params.contains_key("windowIdentity") {
+        return Err(StatusCode::BAD_REQUEST);
     }
-    // 非 Windows 无逐窗分支：保留提取器参数形态（axum handler 签名统一）。
-    #[cfg(not(windows))]
-    let _ = &headers;
     // R05（复审 P2）：DSH 文件预览按实例限定——同 ID 跨实例不串 cwd。
     let instance = params
         .get("instanceId")
@@ -2792,41 +2931,32 @@ pub async fn read_file(
     file_read_response(outcome)
 }
 
-/// `/file` 的 Windows 逐窗分支（P3-4b）：相对路径只在**该窗已验原生 directory**
+/// `/file` 的 Windows / macOS 逐窗分支（P3-4b）：相对路径只在**该窗已验原生 directory**
 /// 下解析；读取前后各复核设备（撤销即拒），窗口/归属问题受控 404/409，绝不回退
 /// 全局 `session_source` 猜 cwd。安全边界同 D22：无目录级/敏感黑名单二次准入，
 /// 身份由已授权连接总闸门 + 读取前后 `device_valid_checked` + 已验 `directory`
 /// 承担，读取侧仍走普通文件检查、只读语义、20 MiB 上限与响应头沙箱。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn windows_read_scoped_file(
     st: Arc<RemoteState>,
     roots: crate::remote::files::ProtectedFileRoots,
     headers: axum::http::HeaderMap,
     sid: String,
     path: String,
-    identity: String,
+    identity: &str,
+    (policy_source, expected_host_id): (&super::server::CandidatePolicySource, &str),
 ) -> Result<Response, StatusCode> {
-    let ctx = match super::opencode_native::windows_files_read_context(
-        &st,
-        &headers,
-        &sid,
-        Some(&identity),
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(response) => return Ok(response),
-    };
+    let ctx =
+        match super::opencode_native::windows_files_read_context(&st, &headers, &sid, identity)
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(response) => return Ok(response),
+        };
     // 投影必须仍是本次请求的会话（同 SID 双窗不得借用另一窗会话卡）。
     if ctx.session.id != sid {
         return Ok(super::opencode_native::windows_session_unverified_response());
     }
-    log::debug!(
-        "opencode 逐窗 file 读取: session={} window={}",
-        ctx.session.id,
-        ctx.window_identity
-    );
-    let device_id = ctx.device_id;
     let directory = ctx.directory;
     let read_st = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -2837,7 +2967,7 @@ async fn windows_read_scoped_file(
                 return FileReadOutcome::Rejected(crate::remote::files::FileRejectReason::Sensitive)
             }
         };
-        match crate::remote::files::read_file_safe_with_roots(
+        match crate::remote::files::read_opencode_window_file(
             &directory,
             &path,
             home.as_deref(),
@@ -2848,17 +2978,20 @@ async fn windows_read_scoped_file(
         }
     })
     .await
-    .map_err(|e| {
-        log::error!("逐窗文件读取任务异常: {e}");
+    .map_err(|_| {
+        log::error!("逐窗文件读取任务异常");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    // 无续期复核：读取期间被撤销的设备不能拿到已读出的私有内容（dsh/media 同规）。
-    if let Some(response) =
-        super::opencode_native::windows_read_device_check(st.as_ref(), &device_id)
-    {
+    #[cfg(all(test, target_os = "macos"))]
+    pause_file_delivery_for_tests().await;
+    let result = file_read_response(outcome);
+    if let Err(response) = opencode_file_access(&st, policy_source, &sid, expected_host_id).await {
         return Ok(response);
     }
-    file_read_response(outcome)
+    if let Err(response) = ctx.delivery.verify(&st).await {
+        return Ok(response);
+    }
+    result
 }
 
 pub(super) fn file_read_response(outcome: FileReadOutcome) -> Result<Response, StatusCode> {
@@ -4538,7 +4671,7 @@ pub(super) fn unique_file_session(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn find_opencode_window_session(
     st: &Arc<RemoteState>,
     session_id: &str,
@@ -4546,7 +4679,7 @@ pub(crate) fn find_opencode_window_session(
 ) -> Option<crate::session::Session> {
     let mut matches = st
         .opencode_native
-        .windows_opened_sessions(Some(session_id))
+        .windows_opened_sessions_checked(session_id)?
         .into_iter()
         .filter(|window| window.identity == identity);
     let window = matches.next()?;
@@ -7019,12 +7152,14 @@ pub(crate) async fn legacy_target_preflight(
     // 阻塞证据面一次取齐（观察注册表 + 进程事实 + 登记文件 + argv），绝不占 async 线程。
     let blocking = tokio::task::spawn_blocking(move || -> Option<FrozenLegacyEvidence> {
         // ① 当前打开窗口：唯一匹配卡片 pid，且实例创建时刻与实时值一致。
-        let windows = hub.windows_opened_sessions(Some(&sid));
-        let mut matches = windows.into_iter().filter(|window| window.pid == card_pid);
-        let window = matches.next()?;
-        if matches.next().is_some() {
+        let windows = hub.windows_opened_sessions_checked(&sid)?;
+        if windows.len() != 1 {
             return None;
         }
+        let window = windows
+            .into_iter()
+            .next()
+            .filter(|window| window.pid == card_pid)?;
         let boot = window.boot.clone().filter(|value| !value.is_empty())?;
         if crate::services::opencode_native::process_creation(window.pid)
             != Some(window.process_creation)
@@ -7495,7 +7630,7 @@ pub async fn session_send_info(
         .get("agentType")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(identity) = params.get("windowIdentity").cloned() {
         let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
             return forbidden_defense();
@@ -7551,7 +7686,7 @@ pub async fn session_send_info(
             serde_json::json!({
                 "injectable": injectable, "interactionRoute": "opencode_native",
                 "readCapabilities": read_capabilities,
-                "openCodeRouting": { "policy": "native_only", "platform": "windows",
+                "openCodeRouting": { "policy": "native_only", "platform": std::env::consts::OS,
                     "connection": if injectable { "ready" } else if ready { "read_only" } else { "unavailable" },
                     "nativeOwned": native_owned, "legacyAllowed": false,
                     "reasonCode": if injectable {
@@ -8024,7 +8159,7 @@ pub async fn session_send_info(
                 "readCapabilities": {"readActionList": false, "reselect": false, "confirmUnknown": false},
                 "openCodeRouting": {
                     "policy": if legacy { "legacy_compatible" } else { "native_only" },
-                    "platform": "windows", "connection": "read_only", "nativeOwned": false,
+                    "platform": std::env::consts::OS, "connection": "read_only", "nativeOwned": false,
                     "legacyAllowed": legacy, "reasonCode": "OC_INSTANCE_OWNERSHIP_UNVERIFIED"
                 }
             }),
@@ -9159,6 +9294,16 @@ pub async fn session_attachment(
         .get("x-opencode-expected-binding")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty());
+    // 单次派发和撤回确认均不得用于附件上传。
+    if expected_tool == "opencode"
+        && (headers.contains_key(
+            crate::services::opencode_native::types::HEADER_PREVIOUS_DISPATCH_REVISION,
+        ) || headers.contains_key(
+            crate::services::opencode_native::types::HEADER_INBOX_ATTACHMENT_CONFIRMATION,
+        ))
+    {
+        return bad_request();
+    }
     // T4（A04）：OpenCode 原生附件签发/预检入口一次性解析修订号请求头。
     let observed_revisions = if requested_route == "opencode_native" {
         match crate::remote::opencode_native::parse_observed_revisions(&headers) {
@@ -9181,21 +9326,27 @@ pub async fn session_attachment(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    #[cfg(target_os = "macos")]
+    let mut mac_click = None;
     if let Some(observed) = observed_revisions.as_ref() {
-        let current = binding
-            .and_then(|token| {
-                st.opencode_native
-                    .observed_revisions_for(&device_id, &sid, token)
-            })
-            .map(|snapshot| snapshot.capability_revision);
+        let current = binding.and_then(|token| {
+            st.opencode_native
+                .observed_revisions_for(&device_id, &sid, token)
+        });
         if !crate::services::opencode_native::types::same_revision(
             observed.capability_revision.as_deref(),
-            current.as_deref(),
+            current
+                .as_ref()
+                .map(|snapshot| snapshot.capability_revision.as_str()),
         ) {
             return json_no_store(
                 StatusCode::CONFLICT,
                 serde_json::json!({ "error": "OC_BINDING_STALE" }),
             );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            mac_click = current.and_then(|snapshot| snapshot.legacy);
         }
     }
     use crate::services::dsh_control::production::UploadAdmission;
@@ -9416,6 +9567,8 @@ pub async fn session_attachment(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let mut macos_upload_scope = None;
     if session.agent_type == crate::session::AgentType::OpenCode {
         let route = match st
             .store
@@ -9457,6 +9610,25 @@ pub async fn session_attachment(
                     serde_json::json!({ "error": "OC_BINDING_STALE" }),
                 );
             }
+            #[cfg(target_os = "macos")]
+            match st
+                .opencode_native
+                .capture_macos_upload_scope(
+                    target,
+                    route.as_ref().unwrap().route_version,
+                    mac_click,
+                )
+                .await
+            {
+                Ok(scope) => macos_upload_scope = Some(scope),
+                Err(error) => {
+                    return json_no_store(
+                        StatusCode::CONFLICT,
+                        serde_json::json!({"error":error.code}),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Err(error) = st.opencode_native.verify_target_identity(target).await {
                 return json_no_store(
                     StatusCode::CONFLICT,
@@ -9573,28 +9745,148 @@ pub async fn session_attachment(
                 );
                 return Ok(Some(StagedOrProjectAttachment::TuvisStaged(meta)));
             }
-            let (path, exclude_warning) =
-                match crate::remote::attachments::write_attachment_with_exclude_warning(
+            #[cfg(target_os = "macos")]
+            let check_upload = |conn: &rusqlite::Connection| -> std::io::Result<()> {
+                use crate::remote::attachments::{NativePublishRefusal, NativeWriteError};
+                let Some(scope) = macos_upload_scope.as_ref() else {
+                    return Ok(());
+                };
+                if !crate::remote::pairing::device_valid_checked(
+                    conn,
+                    &device_id,
+                    (write_state.now_source)(),
+                )
+                .map_err(std::io::Error::other)?
+                {
+                    return Err(std::io::Error::other(NativeWriteError::Refused(
+                        NativePublishRefusal::DeviceRevoked,
+                    )));
+                }
+                write_state
+                    .opencode_native
+                    .verify_macos_upload_scope(conn, scope)
+                    .map_err(|error| {
+                        std::io::Error::other(NativeWriteError::Refused(upload_scope_refusal(
+                            &error.code,
+                        )))
+                    })
+            };
+            #[cfg(target_os = "macos")]
+            let saved = if macos_upload_scope.is_some() {
+                crate::remote::attachments::write_attachment_unix(
                     &write_cwd,
                     &write_sid,
                     &write_name,
                     &write_body,
-                ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        endpoint_audit(
-                            &write_state,
-                            &device_id,
-                            &device_name,
-                            &tool,
-                            &write_sid,
-                            &write_name,
-                            "attachment",
-                            "failed",
-                        );
-                        return Err(error);
-                    }
-                };
+                    false,
+                    &|| write_state.store.with(check_upload),
+                )
+            } else {
+                crate::remote::attachments::write_attachment_with_exclude_warning(
+                    &write_cwd,
+                    &write_sid,
+                    &write_name,
+                    &write_body,
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let saved = crate::remote::attachments::write_attachment_with_exclude_warning(
+                &write_cwd,
+                &write_sid,
+                &write_name,
+                &write_body,
+            );
+            let (path, exclude_warning) = match saved {
+                Ok(result) => result,
+                Err(error) => {
+                    endpoint_audit(
+                        &write_state,
+                        &device_id,
+                        &device_name,
+                        &tool,
+                        &write_sid,
+                        &write_name,
+                        "attachment",
+                        "failed",
+                    );
+                    return Err(error);
+                }
+            };
+            // I5 / F4：macOS opencode_native 非逐窗上传同样收紧为 0400 并签发
+            // opencode_upload_objects 行；任一步失败必须删除刚刚写入的副本并 fail-closed。
+            #[cfg(target_os = "macos")]
+            if let Some(scope) = &macos_upload_scope {
+                let target_meta = scope.metadata.clone();
+                let target = &scope.target;
+                let service_id = target.runtime.service_id.clone();
+                let runtime_pid = i64::from(target.runtime.pid);
+                let runtime_started_at_ms = target.runtime.started_at_ms;
+                let directory = target.directory.to_string_lossy().into_owned();
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+                let issue_result = (|| -> std::io::Result<()> {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+                    let canonical_path = std::fs::canonicalize(&path)?;
+                    let canonical_root = std::fs::canonicalize(&write_cwd)?;
+                    let file_meta = std::fs::metadata(&canonical_path)?;
+                    let root_meta = std::fs::metadata(&canonical_root)?;
+                    let size_bytes = i64::try_from(write_body.len())
+                        .map_err(|_| std::io::Error::other("attachment size overflow"))?;
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let record =
+                        crate::database::dao::opencode_upload_objects::UploadObjectRecord {
+                            object_id: random_object_id(),
+                            device_id: device_id.clone(),
+                            session_id: write_sid.clone(),
+                            window_identity: target_meta.window_identity,
+                            window_pid: target_meta.window_pid,
+                            window_creation: target_meta.window_creation,
+                            window_boot: target_meta.window_boot,
+                            service_id,
+                            runtime_pid,
+                            runtime_started_at_ms,
+                            service_creation: target_meta.service_creation,
+                            address: target_meta.address,
+                            directory: directory.clone(),
+                            location: directory,
+                            project_id: None,
+                            copy_path: canonical_path.to_string_lossy().into_owned(),
+                            volume_serial: format!("{:08x}", file_meta.dev() as u32),
+                            file_id: format!("{:016x}", file_meta.ino()),
+                            root_volume_serial: format!("{:08x}", root_meta.dev() as u32),
+                            root_file_id: format!("{:016x}", root_meta.ino()),
+                            size_bytes,
+                            sha256: sha256_hex(&write_body),
+                            created_at: now,
+                            expires_at: now + NATIVE_UPLOAD_OBJECT_TTL_MS,
+                            consumed_at: None,
+                            consumed_by_action_id: None,
+                        };
+                    write_state.store.with(|conn| {
+                        let tx = conn
+                            .unchecked_transaction()
+                            .map_err(std::io::Error::other)?;
+                        check_upload(&tx)?;
+                        crate::database::dao::opencode_upload_objects::issue_object(&tx, &record)
+                            .map_err(std::io::Error::other)?;
+                        tx.commit().map_err(std::io::Error::other)
+                    })
+                })();
+                if let Err(error) = issue_result {
+                    let _ = std::fs::remove_file(&path);
+                    endpoint_audit(
+                        &write_state,
+                        &device_id,
+                        &device_name,
+                        &tool,
+                        &write_sid,
+                        &write_name,
+                        "attachment",
+                        "failed",
+                    );
+                    return Err(error);
+                }
+            }
             record_saved_attachment(
                 &write_state,
                 (&device_id, &device_name),
@@ -9616,6 +9908,27 @@ pub async fn session_attachment(
         Ok(Ok(Some(result))) => result,
         Ok(Ok(None)) => return forbidden_defense(),
         Ok(Err(e)) => {
+            if let Some(super::attachments::NativeWriteError::Refused(reason)) =
+                e.get_ref().and_then(|error| error.downcast_ref())
+            {
+                match reason {
+                    super::attachments::NativePublishRefusal::DeviceRevoked => {
+                        return forbidden_defense()
+                    }
+                    super::attachments::NativePublishRefusal::Scope(code) => {
+                        return json_no_store(
+                            StatusCode::CONFLICT,
+                            serde_json::json!({"error":code}),
+                        )
+                    }
+                    super::attachments::NativePublishRefusal::StoreUnavailable => {
+                        return json_no_store(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"error":"internal"}),
+                        )
+                    }
+                }
+            }
             log::error!("session-attachment 落盘失败: {e}");
             return json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -9789,7 +10102,7 @@ pub async fn session_attachment_preview(
 /// 不以裸 SID 的普通扫描结果决定 404——B1 / 新窗会话可能只被逐窗观察看见（扫描
 /// 行缺席），但它们与 `/view` 是同一个会话。只读：不建路由、不写库、不触网；
 /// 上传授权仍由 `windows_upload_queue_identity` 按已发布绑定完整核验。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(
     clippy::result_large_err,
     reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
@@ -9827,7 +10140,7 @@ async fn native_window_upload_session(
 /// 非 Windows 没有逐窗投影：维持既有裸 SID 解析，随后由
 /// [`native_upload_identity`] 以 `OC_RUNTIME_UNVERIFIED` 受控拒绝，不把逐窗请求
 /// 降级成 legacy 授权。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[allow(
     clippy::result_large_err,
     reason = "保留 Axum 错误响应的状态、头与正文，由调用方原样返回。"
@@ -9869,6 +10182,14 @@ async fn native_window_upload_session(
 /// 解析逐字段全等，任一变化都按绑定失效拒绝。
 #[derive(PartialEq, Eq)]
 struct NativeUploadIdentity {
+    #[cfg(any(windows, target_os = "macos"))]
+    shared_session: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    membership_revision: String,
+    #[cfg(any(windows, target_os = "macos"))]
+    frozen: crate::database::dao::opencode_outbox::WindowsQueueIdentity,
+    #[cfg(any(windows, target_os = "macos"))]
+    route_version: Option<i64>,
     session_id: String,
     window_identity: String,
     project_id: Option<String>,
@@ -9884,17 +10205,25 @@ struct NativeUploadIdentity {
     location: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn native_upload_identity(
     hub: &crate::services::opencode_native::NativeHub,
     session: &crate::session::Session,
     window_identity: &str,
+    device_id: &str,
+    observed_revision: &str,
     binding: &str,
 ) -> Result<NativeUploadIdentity, crate::services::opencode_native::types::NativeError> {
     use crate::services::opencode_native::types::{codes, NativeError};
     // 只读：身份来自已发布并再次核验的同窗绑定（不建路由、不写库、不触网）。
-    let identity = hub
-        .windows_upload_queue_identity(session, window_identity, binding)
+    let (identity, membership_revision, shared_session) = hub
+        .windows_upload_queue_identity(
+            session,
+            window_identity,
+            device_id,
+            observed_revision,
+            binding,
+        )
         .await?;
     const WINDOW_CHANGED: &str = "the selected native window changed";
     // 入口已按非空核对过；这里仍 fail closed，绝不把空身份写进授权行。
@@ -9908,7 +10237,16 @@ async fn native_upload_identity(
         .map_err(|_| NativeError::new(codes::OC_BINDING_STALE, WINDOW_CHANGED))?;
     let service_creation = i64::try_from(identity.service_creation)
         .map_err(|_| NativeError::new(codes::OC_BINDING_STALE, WINDOW_CHANGED))?;
+    let route_version = hub
+        .store()
+        .with(|conn| identity.current_route(conn))
+        .map_err(|_| NativeError::new(codes::OC_READ_BUSY, WINDOW_CHANGED))?
+        .ok_or_else(|| NativeError::new(codes::OC_BINDING_STALE, WINDOW_CHANGED))?;
     Ok(NativeUploadIdentity {
+        shared_session,
+        membership_revision,
+        route_version,
+        frozen: identity.clone(),
         session_id: identity.target.session_id,
         window_identity,
         project_id: identity.project_id,
@@ -9925,11 +10263,13 @@ async fn native_upload_identity(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn native_upload_identity(
     _hub: &crate::services::opencode_native::NativeHub,
     _session: &crate::session::Session,
     _window_identity: &str,
+    _device_id: &str,
+    _observed_revision: &str,
     _binding: &str,
 ) -> Result<NativeUploadIdentity, crate::services::opencode_native::types::NativeError> {
     // 逐窗身份只存在于 Windows 逐窗投影；其它平台维持受控拒绝，不把逐窗请求
@@ -9947,7 +10287,18 @@ struct NativeSignedUpload {
     sha256: String,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn upload_scope_refusal(code: &str) -> super::attachments::NativePublishRefusal {
+    use crate::services::opencode_native::types::codes;
+    super::attachments::NativePublishRefusal::Scope(match code {
+        codes::OC_WINDOW_SCOPE_SHARED => codes::OC_WINDOW_SCOPE_SHARED,
+        codes::OC_READ_BUSY => codes::OC_READ_BUSY,
+        _ => codes::OC_BINDING_STALE,
+    })
+}
+
 enum NativeUploadFailure {
+    Scope(String),
     Io(std::io::Error),
     Forbidden,
     Store,
@@ -10000,18 +10351,42 @@ async fn native_window_attachment(
     body: axum::body::Bytes,
     observed_revisions: Option<crate::services::opencode_native::types::ObservedRevisions>,
 ) -> Response {
-    let identity =
-        match native_upload_identity(&st.opencode_native, &session, &window_identity, &binding)
-            .await
-        {
-            Ok(identity) => identity,
-            Err(error) => {
-                return json_no_store(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": error.code }),
-                );
-            }
-        };
+    let Some(observed_revision) = observed_revisions
+        .as_ref()
+        .and_then(|r| r.capability_revision.as_deref())
+    else {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"OC_BINDING_STALE"}),
+        );
+    };
+    let identity = match native_upload_identity(
+        &st.opencode_native,
+        &session,
+        &window_identity,
+        &device_id,
+        observed_revision,
+        &binding,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": error.code }),
+            );
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if identity.shared_session
+        && !crate::services::opencode_native::actions::shared_attachment_supported(&body, &raw_name)
+    {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({"error": "OC_ATTACHMENT_REFUSED"}),
+        );
+    }
     // 目录必须来自已核验身份且是现存绝对目录；不接受客户端任何路径输入。
     if !identity.directory.is_absolute() || !identity.directory.is_dir() {
         return json_no_store(
@@ -10045,6 +10420,13 @@ async fn native_window_attachment(
     let write_device = device_id.clone();
     let write_dir = identity.directory.clone();
     let write_session_id = identity.session_id.clone();
+    #[cfg(any(windows, target_os = "macos"))]
+    let publish_scope = (
+        identity.membership_revision.clone(),
+        identity.frozen.clone(),
+        identity.route_version,
+        binding.clone(),
+    );
     let prepared = tokio::task::spawn_blocking(
         move || -> Result<NativePreparedUpload, NativeUploadFailure> {
             // 到期对象清理只是尽力而为：失败不阻断本次签发（授权行本身仍受
@@ -10064,14 +10446,34 @@ async fn native_window_attachment(
                 let store = Arc::clone(&write_store);
                 move || -> Result<(), crate::remote::attachments::NativePublishRefusal> {
                     use crate::remote::attachments::NativePublishRefusal;
-                    store
-                        .store
-                        .with(|conn| {
-                            crate::remote::pairing::device_valid_checked(conn, &write_device, now)
-                        })
+                    store.store.with(|conn| {
+                        if !crate::remote::pairing::device_valid_checked(
+                            conn,
+                            &write_device,
+                            (store.now_source)(),
+                        )
                         .map_err(|_| NativePublishRefusal::StoreUnavailable)?
-                        .then_some(())
-                        .ok_or(NativePublishRefusal::DeviceRevoked)
+                        {
+                            return Err(NativePublishRefusal::DeviceRevoked);
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        {
+                            use crate::services::opencode_native::types::codes;
+                            let (membership_revision, frozen, version, token) = &publish_scope;
+                            if frozen
+                                .current_route(conn)
+                                .map_err(|_| NativePublishRefusal::StoreUnavailable)?
+                                != Some(*version)
+                            {
+                                return Err(NativePublishRefusal::Scope(codes::OC_BINDING_STALE));
+                            }
+                            store
+                                .opencode_native
+                                .verify_window_upload_scope(token, frozen, membership_revision)
+                                .map_err(|error| upload_scope_refusal(&error.code))?;
+                        }
+                        Ok(())
+                    })
                 }
             };
             let copy = crate::remote::attachments::write_native_window_attachment(
@@ -10085,6 +10487,9 @@ async fn native_window_attachment(
                 crate::remote::attachments::NativeWriteError::Io(error) => {
                     NativeUploadFailure::Io(error)
                 }
+                crate::remote::attachments::NativeWriteError::Refused(
+                    crate::remote::attachments::NativePublishRefusal::Scope(code),
+                ) => NativeUploadFailure::Scope(code.to_owned()),
                 crate::remote::attachments::NativeWriteError::Refused(
                     crate::remote::attachments::NativePublishRefusal::DeviceRevoked,
                 ) => NativeUploadFailure::Forbidden,
@@ -10123,6 +10528,9 @@ async fn native_window_attachment(
     .await;
     let prepared = match prepared {
         Ok(Ok(prepared)) => prepared,
+        Ok(Err(NativeUploadFailure::Scope(code))) => {
+            return json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": code }));
+        }
         Ok(Err(NativeUploadFailure::Io(error))) => {
             log::error!("session-attachment 原生逐窗落盘失败: {error}");
             return json_no_store(
@@ -10155,26 +10563,32 @@ async fn native_window_attachment(
     // 路由、实时桥确认、原窗唯一性、服务代际仍当前）。任何失败或身份漂移都经
     // 回滚守卫删除本次副本且不建对象行——已有路由但桥失效时，手机按钮关闭，
     // 直接请求上传同样失败关闭。
-    let identity =
-        match native_upload_identity(&st.opencode_native, &session, &window_identity, &binding)
-            .await
-        {
-            Ok(current) if current == identity => current,
-            Ok(_) => {
-                discard_native_prepared_upload(prepared).await;
-                return json_no_store(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": "OC_BINDING_STALE" }),
-                );
-            }
-            Err(error) => {
-                discard_native_prepared_upload(prepared).await;
-                return json_no_store(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": error.code }),
-                );
-            }
-        };
+    let identity = match native_upload_identity(
+        &st.opencode_native,
+        &session,
+        &window_identity,
+        &device_id,
+        observed_revision,
+        &binding,
+    )
+    .await
+    {
+        Ok(current) if current == identity => current,
+        Ok(_) => {
+            discard_native_prepared_upload(prepared).await;
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "OC_BINDING_STALE" }),
+            );
+        }
+        Err(error) => {
+            discard_native_prepared_upload(prepared).await;
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": error.code }),
+            );
+        }
+    };
     // F4：签发对象前（DB 锁外）再次核对入口观测修订号，防止读取正文/异步核验期间漂移。
     if let Some(observed) = observed_revisions.as_ref() {
         let current = st
@@ -10246,11 +10660,34 @@ async fn native_window_attachment(
                     .map_err(|_| NativeUploadFailure::Store)?;
                 // gate 放行后设备仍可能被吊销：与本事务同一连接再核验一次。
                 // 读库失败（`Err`）按存储故障拒绝，不冒充「设备无效」。
-                let device_valid =
-                    crate::remote::pairing::device_valid_checked(&tx, &record.device_id, now)
-                        .map_err(|_| NativeUploadFailure::Store)?;
+                let device_valid = crate::remote::pairing::device_valid_checked(
+                    &tx,
+                    &record.device_id,
+                    (store.now_source)(),
+                )
+                .map_err(|_| NativeUploadFailure::Store)?;
                 if !device_valid {
                     return Err(NativeUploadFailure::Forbidden);
+                }
+                // 文件落盘到签发间可能等待库锁。最终核验只读原窗和原服务，不执行网络请求。
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if identity
+                        .frozen
+                        .current_route(&tx)
+                        .map_err(|_| NativeUploadFailure::Store)?
+                        != Some(identity.route_version)
+                    {
+                        return Err(NativeUploadFailure::Scope("OC_BINDING_STALE".into()));
+                    }
+                    store
+                        .opencode_native
+                        .verify_window_upload_scope(
+                            &binding,
+                            &identity.frozen,
+                            &identity.membership_revision,
+                        )
+                        .map_err(|error| NativeUploadFailure::Scope(error.code))?;
                 }
                 crate::database::dao::opencode_upload_objects::issue_object(&tx, &record)
                     .map_err(|_| NativeUploadFailure::Store)?;
@@ -10269,6 +10706,9 @@ async fn native_window_attachment(
         .await;
     let signed = match signed {
         Ok(Ok(signed)) => signed,
+        Ok(Err(NativeUploadFailure::Scope(code))) => {
+            return json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": code }));
+        }
         Ok(Err(NativeUploadFailure::Io(error))) => {
             log::error!("session-attachment 原生逐窗落盘失败: {error}");
             return json_no_store(
@@ -10389,8 +10829,26 @@ fn attachment_object_identity(
     Ok((format!("{volume:08x}"), format!("{index:016x}")))
 }
 
-/// 非 Windows：没有 Windows 卷/文件 id 语义，给**确定性非空**回退（同一路径恒定）。
-#[cfg(not(windows))]
+/// macOS：与 `write_native_window_attachment` 同口径，取 `(dev, ino)` 物理身份。
+#[cfg(target_os = "macos")]
+fn attachment_object_identity(
+    file: &std::fs::File,
+    _path: &std::path::Path,
+) -> std::io::Result<(String, String)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    let volume = meta.dev() as u32;
+    let ino = meta.ino();
+    if ino == 0 {
+        return Err(std::io::Error::other(
+            "attachment file identity unavailable",
+        ));
+    }
+    Ok((format!("{volume:08x}"), format!("{ino:016x}")))
+}
+
+/// 其它平台：没有 Windows 卷/文件 id 语义，给**确定性非空**回退（同一路径恒定）。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn attachment_object_identity(
     _file: &std::fs::File,
     path: &std::path::Path,
@@ -18996,9 +19454,35 @@ enum OpenOutcome {
     Failed(String),
 }
 
-/// 查询本设备发起的 Windows 历史恢复；只观察，不改变占位或审计。
+#[cfg(target_os = "macos")]
+fn restore_attempt_state(
+    st: &RemoteState,
+    device: &str,
+    attempt: &str,
+    sid: &str,
+) -> Result<Option<String>, ()> {
+    st.store
+        .try_with(|conn| {
+            crate::database::dao::opencode_creates::restore_state(conn, device, attempt, sid)
+        })
+        .and_then(Result::ok)
+        .ok_or(())
+}
+
+#[cfg(target_os = "macos")]
+fn restore_response(attempt: &str, status: &str) -> Response {
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({"status":status, "restoreAttemptId":attempt}),
+    )
+}
+
+/// 查询本设备发起的历史恢复，只复核已冻结的真实窗口身份。
 pub async fn session_open_status(
     State(st): State<Arc<RemoteState>>,
+    #[cfg(target_os = "macos")] listener: Option<
+        axum::Extension<super::server::OpenCodeLifecycleListener>,
+    >,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -19025,7 +19509,82 @@ pub async fn session_open_status(
         .ok()
         .flatten()
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let status = {
+        let epoch = super::opencode_native::lifecycle_epoch(&st, listener);
+        let authorized =
+            || super::opencode_native::require_lifecycle_write(&st, &device, epoch).is_ok();
+        if !authorized() {
+            return forbidden_defense();
+        }
+        match restore_attempt_state(&st, &device, &attempt, &sid) {
+            Ok(Some(state)) if state == "pending" => {
+                let args = (sid.clone(), device.clone(), attempt.clone());
+                let current = tokio::task::spawn_blocking(move || {
+                    crate::inject::restore_pending::history_status(&args.0, &args.1, &args.2)
+                })
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+                if !authorized()
+                    || !matches!(restore_attempt_state(&st, &device, &attempt, &sid), Ok(Some(state)) if state == "pending")
+                {
+                    return restore_response(&attempt, "pending");
+                }
+                Some(current)
+            }
+            Ok(Some(state)) => return restore_response(&attempt, &state),
+            Ok(None) => {
+                // B 无持久记录，仅返回找回 A 的只读提示；不将 B 解释成 A 或代为结束。
+                if let Some(host) = params.get("expectedHostId").filter(|host| {
+                    attempt.len() == 32
+                        && attempt
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && confirmed_host_guard(&st, host).is_none()
+                }) {
+                    // 查询与扫描/交付共用单飞门，避免 B 尚未建行时给出替换提示。
+                    let Some(_flight) = RemoteRestoreFlight::acquire(&sid) else {
+                        return json_no_store(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({"error":"not_found"}),
+                        );
+                    };
+                    if let Some(original) =
+                        crate::inject::restore_pending::recoverable_history_attempt(
+                            &sid, &device, host,
+                        )
+                    {
+                        if original != attempt
+                            && matches!(
+                                restore_attempt_state(&st, &device, &attempt, &sid),
+                                Ok(None)
+                            )
+                            && matches!(restore_attempt_state(&st, &device, &original, &sid), Ok(Some(state)) if state == "pending")
+                            && authorized()
+                        {
+                            return json_no_store(
+                                StatusCode::NOT_FOUND,
+                                serde_json::json!({
+                                    "error":"not_found", "restoreAttemptId":attempt, "sessionId":sid,
+                                    "expectedHostId":host,"recoverableAttemptId":original
+                                }),
+                            );
+                        }
+                    }
+                }
+                None
+            }
+            Err(()) => {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error":"OC_STORE_FAILED"}),
+                )
+            }
+        }
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let status: Option<Option<String>> = {
         let _ = (sid, device);
         None
@@ -19047,15 +19606,15 @@ pub async fn session_open_status(
 }
 
 // 远程 attempt 在扫描之前按 SID 单飞，独立于恢复核心的派发闸。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static REMOTE_RESTORE_FLIGHTS: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct RemoteRestoreFlight(String);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl RemoteRestoreFlight {
     fn acquire(sid: &str) -> Option<Self> {
         let mut flights = REMOTE_RESTORE_FLIGHTS
@@ -19065,7 +19624,7 @@ impl RemoteRestoreFlight {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for RemoteRestoreFlight {
     fn drop(&mut self) {
         REMOTE_RESTORE_FLIGHTS
@@ -19090,6 +19649,9 @@ impl Drop for RemoteRestoreFlight {
 pub async fn session_open(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
+    #[cfg(target_os = "macos")] listener: Option<
+        axum::Extension<super::server::OpenCodeLifecycleListener>,
+    >,
     Json(req): Json<SessionOpenReq>,
 ) -> Response {
     // ① 参数校验（trim 判空——与 session-send 同口径）
@@ -19128,11 +19690,81 @@ pub async fn session_open(
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) || (restore_attempt.is_some() && req.abandon)
+    }) || (!cfg!(target_os = "macos") && restore_attempt.is_some() && req.abandon)
     {
         return bad_request();
     }
-    // 仅 Windows 的恢复尝试链消费（non-Windows 无 attempt 核销面）。
+    #[cfg(target_os = "macos")]
+    let launch_guard = (
+        st.clone(),
+        device_id.clone(),
+        super::opencode_native::lifecycle_epoch(&st, listener),
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(attempt) = restore_attempt.as_deref() {
+        let authorized = || {
+            super::opencode_native::require_lifecycle_write(&st, &device_id, launch_guard.2).is_ok()
+        };
+        if !authorized() {
+            return forbidden_defense();
+        }
+        match restore_attempt_state(&st, &device_id, attempt, &sid) {
+            Ok(Some(state)) => {
+                if !req.abandon || state != "pending" {
+                    return restore_response(attempt, &state);
+                }
+                if crate::inject::restore_pending::abandon_history(
+                    &sid,
+                    &device_id,
+                    attempt,
+                    || {
+                        matches!(
+                            st.store.try_with(|conn| {
+                                if super::opencode_native::require_lifecycle_write_conn(
+                                    &st,
+                                    &device_id,
+                                    launch_guard.2,
+                                    conn,
+                                )
+                                .is_err()
+                                {
+                                    return false;
+                                }
+                                matches!(
+                                    crate::database::dao::opencode_creates::finish_restore(
+                                        conn,
+                                        &device_id,
+                                        attempt,
+                                        &sid,
+                                        "abandoned"
+                                    ),
+                                    Ok(true)
+                                )
+                            }),
+                            Some(true)
+                        )
+                    },
+                ) {
+                    return restore_response(attempt, "abandoned");
+                }
+                return restore_response(attempt, "pending");
+            }
+            Ok(None) if req.abandon => {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"error":"not_found"}),
+                )
+            }
+            Err(()) => {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error":"OC_STORE_FAILED"}),
+                )
+            }
+            Ok(None) => {}
+        }
+    }
+    // Windows 通过 tracked spawn 拿根锚，macOS 单独使用交付时的直接进程。
     #[cfg(windows)]
     let attempt_device = device_id.clone();
     let response_attempt = restore_attempt.clone();
@@ -19143,6 +19775,19 @@ pub async fn session_open(
     {
         return bad_request();
     }
+    // 连无 attempt 的旧 macOS 请求也必须在扫描前单飞。只读状态和显式结束已在上方分流。
+    #[cfg(target_os = "macos")]
+    let remote_flight = if requested_tool.as_deref() == Some("opencode") && !req.abandon {
+        let Some(flight) = RemoteRestoreFlight::acquire(&sid) else {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({"error":"OC_RESTORE_PENDING"}),
+            );
+        };
+        Some(flight)
+    } else {
+        None
+    };
     #[cfg(windows)]
     let remote_flight = if let Some(attempt) = restore_attempt.as_deref() {
         match RemoteRestoreFlight::acquire(&sid) {
@@ -19173,7 +19818,7 @@ pub async fn session_open(
     let outcome =
         match tokio::task::spawn_blocking(move || -> Result<(String, OpenOutcome), String> {
             // 放在 worker 内，调用方断连不会提前释放扫描与派发的单飞权。
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="macos"))]
             let _remote_flight = remote_flight;
             #[cfg(windows)]
             if let Some(attempt) = restore_attempt.as_deref() {
@@ -19285,6 +19930,25 @@ pub async fn session_open(
             let guarded_store = probe_st.store.clone();
             let guarded_sid = session.id.clone();
             let is_opencode = session.agent_type == crate::session::AgentType::OpenCode;
+            #[cfg(target_os = "macos")]
+            let mut request = super::opencode_native::delivery_request(
+                &probe_st,
+                &launch_guard.1,
+                restore_attempt.clone(),
+                launch_guard.2,
+            );
+            #[cfg(target_os = "macos")]
+            {
+                request.history_host = Some(req.expected_host_id.trim().to_owned());
+            }
+            #[cfg(target_os = "macos")]
+            let owner = request.owner();
+            #[cfg(target_os = "macos")]
+            let reserved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(target_os = "macos")]
+            let dispatch_reserved = reserved.clone();
+            #[cfg(target_os = "macos")]
+            let original_owner = owner.clone();
             let guard_delivery = move |spec: &crate::inject::resume::SpawnSpec| {
                 if !is_opencode {
                     return spawner(spec);
@@ -19296,7 +19960,31 @@ pub async fn session_open(
                 match guarded_store
                     .with(|conn| opencode_creates::contains_session(conn, &guarded_sid))
                 {
-                    Ok(false) => spawner(spec),
+                    Ok(false) => {
+                        #[cfg(target_os = "macos")]
+                        super::opencode_native::require_lifecycle_write(
+                            &launch_guard.0,
+                            &launch_guard.1,
+                            launch_guard.2,
+                        )
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                        #[cfg(target_os = "macos")]
+                        if let Some((device, attempt)) = &owner {
+                            use std::sync::atomic::Ordering;
+                            // 只有本次交付链明确未到终端时，才能在同一占位内尝试原有次选宿主。
+                            if !dispatch_reserved.load(Ordering::Acquire) {
+                                if !matches!(guarded_store.try_with(|conn| opencode_creates::reserve_restore(conn,device,attempt,&guarded_sid)),Some(Ok(true))) {
+                                    return Err("OC_READ_BUSY: history attempt reservation unavailable".into());
+                                }
+                                dispatch_reserved.store(true,Ordering::Release);
+                            } else if !matches!(guarded_store.try_with(|conn| opencode_creates::restore_state(conn,device,attempt,&guarded_sid)),Some(Ok(Some(state))) if state == "pending") {
+                                return Err("OC_READ_BUSY: original history attempt unavailable".into());
+                            }
+                            super::opencode_native::require_lifecycle_write(&launch_guard.0,device,launch_guard.2)
+                                .map_err(|e| format!("{}: {}",e.code,e.message))?;
+                        }
+                        spawner(spec)
+                    }
                     _ => Err("OC_RESTORE_PENDING: Check the original creation record".to_owned()),
                 }
             };
@@ -19348,7 +20036,7 @@ pub async fn session_open(
                 && session.agent_type == crate::session::AgentType::OpenCode
             {
                 use crate::services::opencode_native::{
-                    client::NativeClient, discovery::bind_session, projection::segment,
+                    discovery::bind_session, lifecycle, projection::segment,
                 };
                 let verified = (|| -> Result<_, String> {
                     let directory =
@@ -19366,15 +20054,20 @@ pub async fn session_open(
                     let service = hub
                         .discover_create_service(path)
                         .map_err(|error| error.message)?;
-                    let client =
-                        NativeClient::for_create(service.clone()).map_err(|error| error.message)?;
+                    let client = lifecycle::client(&service).map_err(|error| error.message)?;
                     let sid = segment(&session.id).map_err(|error| error.message)?;
                     let native = tokio::runtime::Handle::current()
                         .block_on(async {
                             let info = client.read_json("/api/info", &[]).await?;
+                            lifecycle::verify_restore_contract(&client).await?;
                             let record = client
                                 .read_json(&format!("/api/session/{sid}"), &[])
                                 .await?;
+                            #[cfg(target_os = "macos")]
+                            {
+                                request.location = lifecycle::location::Location::capture(
+                                    &client, &record, sid, &directory.path, None)?;
+                            }
                             bind_session(&session, &service, &info, &record)
                         })
                         .map_err(|error| error.message)?;
@@ -19388,6 +20081,9 @@ pub async fn session_open(
                         hub,
                         &service,
                         &directory,
+                        &client,
+                        #[cfg(target_os = "macos")]
+                        request,
                     )
                 })();
                 verified
@@ -19398,6 +20094,15 @@ pub async fn session_open(
                     abandon,
                 )
             };
+            #[cfg(target_os = "macos")]
+            if let Some((device,attempt)) = original_owner {
+                if flow.is_err() && reserved.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = probe_st.store.try_with(|conn| crate::database::dao::opencode_creates::finish_restore(conn,&device,&attempt,&session.id,"not_sent"));
+                }
+                if matches!(flow,Ok(crate::inject::restore_pending::RestoreFlow::PendingRefused)) && !crate::inject::restore_pending::windows_history_attempt_exists(&session.id,&device,&attempt) {
+                    return Err("OC_RESTORE_PENDING".into());
+                }
+            }
             #[cfg(windows)]
             if windows_history
                 && matches!(
@@ -19474,12 +20179,12 @@ pub async fn session_open(
             return json_no_store(status, body);
         }
     };
-    // 仅对确实属于该设备和会话的 Windows 收据回显，旧路径保持原契约。
-    #[cfg(windows)]
+    // 只回显本设备和本会话的原收据。
+    #[cfg(any(windows, target_os = "macos"))]
     let response_attempt = response_attempt.filter(|attempt| {
         crate::inject::restore_pending::windows_history_attempt_exists(&sid, &device_id, attempt)
     });
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let response_attempt: Option<String> = {
         let _ = response_attempt;
         None
@@ -27497,7 +28202,7 @@ mod tests {
             &keys,
             &rows,
             // 对齐但无逐行来源：旧行保留自己的代际，不取得新身份。
-            &super::WindowsSynthesizedRows {
+            &super::FrozenWindowRows {
                 total: 1,
                 rows: std::collections::HashMap::new(),
                 ..Default::default()
@@ -31148,21 +31853,17 @@ mod windows_board_tests {
             opencode_native: std::sync::Arc::clone(&hub),
         });
 
-        // 生产分层：快照组装在 spawn_blocking 阻塞线程上跑（冷启动等待是同步
-        // 有界轮询），预拉任务由同一 runtime 的 tokio worker 推进。
         let state_for_snapshot = std::sync::Arc::clone(&state);
-        let frozen = HashMap::from([(pid, creation)]);
-        let (snapshot, _keys, _row_creations, synthesized) =
-            tokio::task::spawn_blocking(move || {
-                let resp = crate::session::SessionsResponse {
-                    sessions: Vec::new(),
-                    total_count: 0,
-                    waiting_count: 0,
-                };
-                super::windows_mobile_snapshot(&state_for_snapshot, resp, &frozen)
-            })
-            .await
-            .expect("快照组装必须正常收尾");
+        let (snapshot, keys, row_creations, synthesized) = tokio::task::spawn_blocking(move || {
+            let frame = state_for_snapshot
+                .opencode_native
+                .board_snapshot_for_tests(1);
+            super::windows_mobile_snapshot(&state_for_snapshot, frame).unwrap()
+        })
+        .await
+        .expect("快照组装必须正常收尾");
+        assert_eq!(row_creations[&pid], creation);
+        assert_eq!(keys.len(), 1);
 
         let native_card = snapshot
             .sessions
@@ -31206,6 +31907,9 @@ mod windows_board_tests {
             boot: Some("boot-native".into()),
         };
         let metadata = WindowsBoundDisplayMetadata {
+            project_id: None,
+            summary_unavailable: false,
+            summary_state: crate::adapter::opencode::OpenCodeSummaryState::Text,
             title: Some("真实标题".into()),
             last_message: Some("最新消息".into()),
             last_message_role: Some("assistant".into()),
@@ -31264,7 +31968,7 @@ mod windows_board_tests {
     /// 同 SID 的 B2 扫描行不得被当作原生卡：身份只落在逐行来源记录命中的合成卡上，
     /// 另一进程的行保留自己的冻结代际且不带 `windowIdentity`。
     ///
-    /// 生产顺序：保留下来的扫描行在前，`windows_mobile_snapshot` 合成卡后追加，
+    /// 夹具里 B2 在前，原生卡在后，
     /// 来源表按下标记录合成行（total 与行数一致）。
     #[test]
     fn tagging_marks_only_the_native_card_not_a_shared_sid_scan_row() {
@@ -31278,7 +31982,7 @@ mod windows_board_tests {
             ("opaque-native".to_string(), NATIVE_CREATION),
         )]);
         let row_creations = HashMap::from([(B2_PID, B2_CREATION)]);
-        let synthesized = super::WindowsSynthesizedRows {
+        let synthesized = super::FrozenWindowRows {
             total: 2,
             rows: HashMap::from([(
                 1,
@@ -31349,7 +32053,7 @@ mod windows_board_tests {
             ("opaque-native".to_string(), NATIVE_CREATION),
         )]);
         let row_creations = HashMap::from([(PID, OLD_CREATION)]);
-        let synthesized = super::WindowsSynthesizedRows {
+        let synthesized = super::FrozenWindowRows {
             total: 2,
             rows: HashMap::from([(
                 1,
@@ -31414,7 +32118,7 @@ mod windows_board_tests {
             row.clone(),
             &keys,
             &row_creations,
-            &super::WindowsSynthesizedRows {
+            &super::FrozenWindowRows {
                 total: 1,
                 rows: HashMap::new(),
                 ..Default::default()
@@ -31432,7 +32136,7 @@ mod windows_board_tests {
             row,
             &keys,
             &row_creations,
-            &super::WindowsSynthesizedRows {
+            &super::FrozenWindowRows {
                 total: 2,
                 rows: HashMap::new(),
                 ..Default::default()
@@ -31442,7 +32146,7 @@ mod windows_board_tests {
     }
 
     /// 软归档（看板叉）隐藏同 SID 的 B2 扫描行时，已核验的原生窗口卡必须保留：
-    /// 生产顺序是「先隐藏过滤扫描行，再追加逐窗卡」，原生卡不参与 SID 隐藏。
+    /// 生产按冻结身份保护原生卡，同 SID 的普通行仍受软归档过滤。
     #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
@@ -31537,18 +32241,14 @@ mod windows_board_tests {
             "前置：必须已采到一扇核验窗口"
         );
 
-        let mut hidden_row = board_session(SID, pid, AgentType::OpenCode);
+        let mut hidden_row = board_session(SID, pid + 1, AgentType::OpenCode);
         hidden_row.title = Some("被归档的 B2 标题".into());
         hidden_row.last_message = Some("被归档的 B2 摘要".into());
-        let seeded = crate::adapter::scan_bus::RemoteSessionSnapshot {
-            data: crate::session::SessionsResponse {
-                sessions: vec![hidden_row],
-                total_count: 1,
-                waiting_count: 0,
-            },
-            window_creations: HashMap::from([(pid, creation)]),
-            version: FIXTURE_VERSION,
-        };
+        let mut seeded = hub.board_snapshot_for_tests(FIXTURE_VERSION);
+        assert_eq!(seeded.data.sessions.len(), 1);
+        seeded.data.sessions.push(hidden_row);
+        seeded.data.total_count = 2;
+        seeded.window_creations.insert(pid + 1, creation + 1);
         let state = std::sync::Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
@@ -31762,11 +32462,14 @@ mod windows_board_tests {
         const FIXTURE_VERSION: u64 = 73;
         let board_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let board_calls_for_source = std::sync::Arc::clone(&board_calls);
-        let seeded_rows = std::sync::Arc::new(std::sync::Mutex::new(scan()));
-        let seeded_rows_for_source = std::sync::Arc::clone(&seeded_rows);
-        let seeded_creations =
-            std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(pid, creation)])));
-        let seeded_creations_for_source = std::sync::Arc::clone(&seeded_creations);
+        let bare = |data, window_creations| crate::adapter::scan_bus::RemoteSessionSnapshot {
+            data,
+            window_creations,
+            version: FIXTURE_VERSION,
+            opencode_windows: Default::default(),
+        };
+        let seeded = std::sync::Arc::new(std::sync::Mutex::new(bare(scan(), HashMap::new())));
+        let seeded_source = seeded.clone();
         let state = std::sync::Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
@@ -31775,17 +32478,7 @@ mod windows_board_tests {
             session_source: Box::new(scan),
             board_snapshot_source: Some(Box::new(move || {
                 board_calls_for_source.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                crate::adapter::scan_bus::RemoteSessionSnapshot {
-                    data: seeded_rows_for_source
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                    window_creations: seeded_creations_for_source
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                    version: FIXTURE_VERSION,
-                }
+                seeded_source.lock().unwrap().clone()
             })),
             fresh_session_snapshot: Box::new(move |_| scan().into()),
             pairing_counter: Box::new(Vec::new),
@@ -31828,7 +32521,7 @@ mod windows_board_tests {
 
         // 没有观察时合法新终端必须原样保留；有观察后同代际扫描行才让位。
         let (unobserved, unobserved_keys, _, _) =
-            super::windows_mobile_snapshot(&state, scan(), &HashMap::new());
+            super::windows_mobile_snapshot(&state, bare(scan(), HashMap::new())).unwrap();
         assert_eq!(unobserved.sessions.len(), 1, "未观察窗口的 B2 入口必须保留");
         assert!(unobserved_keys.is_empty());
         assert!(
@@ -31843,8 +32536,13 @@ mod windows_board_tests {
 
         // 冻结身份：pid → 本测试进程的 FILETIME（模拟发布快照时冻结的那份）。
         let frozen = HashMap::from([(pid, creation)]);
+        let frame = state
+            .opencode_native
+            .board_snapshot_for_tests(FIXTURE_VERSION);
+        assert_eq!(frame.opencode_windows.active.len(), 1);
+        *seeded.lock().unwrap() = frame.clone();
         let (snapshot, keys, row_creations, synthesized) =
-            super::windows_mobile_snapshot(&state, scan(), &frozen);
+            super::windows_mobile_snapshot(&state, frame).unwrap();
         assert!(
             state.opencode_native.windows_seen_windows().is_empty(),
             "构造快照不得登记 seen"
@@ -31874,7 +32572,7 @@ mod windows_board_tests {
             }]}),
             &keys,
             &row_creations,
-            &super::WindowsSynthesizedRows {
+            &super::FrozenWindowRows {
                 total: 1,
                 rows: HashMap::new(),
                 ..Default::default()
@@ -31891,7 +32589,7 @@ mod windows_board_tests {
             }]}),
             &keys,
             &row_creations,
-            &super::WindowsSynthesizedRows {
+            &super::FrozenWindowRows {
                 total: 1,
                 rows: HashMap::new(),
                 ..Default::default()
@@ -31934,7 +32632,7 @@ mod windows_board_tests {
         // 旧观察退出：同 SID 同 pid 的扫描行仍属于已发布旧代际，不得退回裸 SID。
         std::fs::remove_file(&registration_path).unwrap();
         let (stale, stale_keys, _, stale_synthesized) =
-            super::windows_mobile_snapshot(&state, scan(), &frozen);
+            super::windows_mobile_snapshot(&state, bare(scan(), frozen.clone())).unwrap();
         assert!(
             stale.sessions.is_empty(),
             "失效原生卡不得回流裸 SID: {stale:?}"
@@ -31962,7 +32660,8 @@ mod windows_board_tests {
         let mut new_frozen = frozen.clone();
         new_frozen.insert(new_pid, new_creation);
         let (new_snapshot, new_keys, new_row_creations, new_synthesized) =
-            super::windows_mobile_snapshot(&state, new_scan.clone(), &new_frozen);
+            super::windows_mobile_snapshot(&state, bare(new_scan.clone(), new_frozen.clone()))
+                .unwrap();
         assert_eq!(new_snapshot.sessions.len(), 1, "同 SID 新 pid 必须保留");
         assert_eq!(new_snapshot.sessions[0].pid, new_pid);
         assert!(new_keys.is_empty());
@@ -32044,7 +32743,7 @@ mod windows_board_tests {
             "pause 不得清 seen"
         );
         let (reopened, reopened_keys, _, _) =
-            super::windows_mobile_snapshot(&state, scan(), &frozen);
+            super::windows_mobile_snapshot(&state, bare(scan(), frozen.clone())).unwrap();
         assert!(
             reopened.sessions.is_empty(),
             "远控重开首帧仍应抑制旧代际裸行"
@@ -32059,8 +32758,7 @@ mod windows_board_tests {
 
         // 首帧播种到仍合法在场的“同 SID 新终端”那一代：旧原生窗口已失效，
         // 裸旧行必须继续被抑制，新终端则携带自己的代际出板。
-        *seeded_rows.lock().unwrap_or_else(|e| e.into_inner()) = new_scan.clone();
-        *seeded_creations.lock().unwrap_or_else(|e| e.into_inner()) = new_frozen.clone();
+        *seeded.lock().unwrap() = bare(new_scan.clone(), new_frozen.clone());
         let seeded_pid = new_pid;
         let seeded_creation = new_creation;
 
@@ -32441,19 +33139,13 @@ mod windows_board_tests {
             "前置：旧代必须在 seen 中"
         );
 
-        // 播种两份快照：旧代行与当前代行都带各自的标题/摘要，但生产快照不得
-        // 迁移这些展示字段；两轮断言一律为 null。两行同 SID + 同 PID，唯一差别
-        // 是随快照发布的冻结创建时刻（决定身份与是否出卡）。
+        // 旧代裸行不能从新观察补卡。新代必须有独立冻结的行和身份，不移植默认库字段。
         let mut old_row = board_session(SID, pid, crate::session::AgentType::OpenCode);
         old_row.title = Some("旧代标题-不得出现".into());
         old_row.last_message = Some("旧代摘要-不得出现".into());
         old_row.last_activity_at = "2026-11-30T01:00:00Z".into();
-        let mut new_row = board_session(SID, pid, crate::session::AgentType::OpenCode);
-        new_row.title = Some("当前代标题-也不得上屏".into());
-        new_row.last_message = Some("当前代摘要-也不得上屏".into());
-        new_row.last_activity_at = "2026-11-30T02:00:00Z".into();
-
         let seeded_old = crate::adapter::scan_bus::RemoteSessionSnapshot {
+            opencode_windows: Default::default(),
             data: crate::session::SessionsResponse {
                 sessions: vec![old_row],
                 total_count: 1,
@@ -32462,16 +33154,9 @@ mod windows_board_tests {
             window_creations: HashMap::from([(pid, old_creation)]),
             version: FIXTURE_VERSION,
         };
-        let seeded_new = crate::adapter::scan_bus::RemoteSessionSnapshot {
-            data: crate::session::SessionsResponse {
-                sessions: vec![new_row],
-                total_count: 1,
-                waiting_count: 0,
-            },
-            window_creations: HashMap::from([(pid, new_creation)]),
-            version: FIXTURE_VERSION,
-        };
-
+        let seeded_new = hub.board_snapshot_for_tests(FIXTURE_VERSION + 1);
+        assert_eq!(seeded_new.opencode_windows.active.len(), 1);
+        assert_eq!(seeded_new.window_creations[&pid], new_creation);
         // 订阅前显式播种为「当前代」那一份；两条路径只消费这份快照源。
         let seeded = std::sync::Arc::new(std::sync::Mutex::new(seeded_old.clone()));
         let source_for_state = std::sync::Arc::clone(&seeded);
@@ -32545,6 +33230,7 @@ mod windows_board_tests {
         // 生产快照不再从扫描行迁移展示字段：无论旧代、当前代还是同键行，
         // 原生卡标题/摘要都必须为 null，默认库内容不得冒充原生卡。
         for rows in [seeded_old, seeded_new] {
+            let expected_version = rows.version;
             *seeded.lock().unwrap() = rows;
             let get = super::sessions(axum::extract::State(state.clone())).await;
             let get = axum::response::IntoResponse::into_response(get);
@@ -32576,6 +33262,19 @@ mod windows_board_tests {
                 .unwrap();
             let sse: serde_json::Value = serde_json::from_str(data).unwrap();
             for snapshot in [get, sse] {
+                assert_eq!(snapshot["version"], expected_version);
+                if expected_version == FIXTURE_VERSION {
+                    assert_eq!(
+                        snapshot["sessions"],
+                        serde_json::json!([]),
+                        "旧代行不得由新观察补位"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    snapshot["sessions"][0]["windowIdentity"],
+                    opened[0].identity
+                );
                 let cards = snapshot["sessions"].as_array().unwrap();
                 assert_eq!(cards.len(), 1, "{snapshot}");
                 let card = &cards[0];
@@ -32614,6 +33313,7 @@ mod windows_board_tests {
         ));
         let seeded = std::sync::Arc::new(std::sync::Mutex::new(
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: crate::session::SessionsResponse {
                     sessions: vec![
                         board_session("wire-opencode", 900_001, AgentType::OpenCode),
@@ -32865,5 +33565,79 @@ mod macos_codex_route_truth_table_tests {
             choose_macos_codex_new_route(false, false, true, Some("desktop_ipc")),
             MacosCodexNewRoute::LegacyIpcFallback
         );
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod d26_window_tests {
+    use std::collections::HashMap;
+
+    #[test]
+    fn d26_two_windows_same_session_emit_distinct_identities() {
+        const SID: &str = "ses_d26_dual_window";
+        const W1_PID: u32 = 7101;
+        const W2_PID: u32 = 7102;
+        const W1_CREATION: u64 = 1_700_000_000_101_000;
+        const W2_CREATION: u64 = 1_700_000_000_202_000;
+        let card1 = super::windows_observed_card(
+            &crate::monitor::opencode_observation::WindowsOpened {
+                session_id: SID.to_string(),
+                directory: Some("/tmp/d26-w1".to_string()),
+                identity: "win-id-1".to_string(),
+                pid: W1_PID,
+                process_creation: W1_CREATION,
+                boot: Some("boot-1".to_string()),
+            },
+            None,
+        )
+        .expect("W1 card");
+        let card2 = super::windows_observed_card(
+            &crate::monitor::opencode_observation::WindowsOpened {
+                session_id: SID.to_string(),
+                directory: Some("/tmp/d26-w2".to_string()),
+                identity: "win-id-2".to_string(),
+                pid: W2_PID,
+                process_creation: W2_CREATION,
+                boot: Some("boot-2".to_string()),
+            },
+            None,
+        )
+        .expect("W2 card");
+        let keys = HashMap::from([
+            (
+                (SID.to_string(), W1_PID),
+                ("win-id-1".to_string(), W1_CREATION),
+            ),
+            (
+                (SID.to_string(), W2_PID),
+                ("win-id-2".to_string(), W2_CREATION),
+            ),
+        ]);
+        let synthesized = super::FrozenWindowRows {
+            total: 2,
+            rows: HashMap::from([
+                (
+                    0,
+                    (SID.to_string(), W1_PID, "win-id-1".to_string(), W1_CREATION),
+                ),
+                (
+                    1,
+                    (SID.to_string(), W2_PID, "win-id-2".to_string(), W2_CREATION),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let snapshot = serde_json::json!({ "sessions": [card1, card2] });
+        let tagged =
+            super::tag_windows_window_identities(snapshot, &keys, &HashMap::new(), &synthesized)
+                .expect("tag two windows");
+        let sessions = tagged["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 2, "同 SID 双窗必须输出两张独立卡");
+        assert_ne!(sessions[0]["windowIdentity"], sessions[1]["windowIdentity"]);
+        assert_ne!(sessions[0]["windowCreation"], sessions[1]["windowCreation"]);
+        assert_eq!(sessions[0]["windowIdentity"], "win-id-1");
+        assert_eq!(sessions[1]["windowIdentity"], "win-id-2");
+        assert_eq!(sessions[0]["windowCreation"], W1_CREATION);
+        assert_eq!(sessions[1]["windowCreation"], W2_CREATION);
     }
 }

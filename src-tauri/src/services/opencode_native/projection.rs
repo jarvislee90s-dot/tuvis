@@ -7,7 +7,7 @@
 //!   `write_once` 都不引用。投影层自己**不建** `reqwest::Client`——唯一 HTTP 通道是
 //!   任务 3 的 [`NativeClient`]。
 //! * **代际优先**：每次投影都重读登记文件；`RuntimeKey` 变化即新代际：旧连接作废、
-//!   旧 SSE 停止、投影缓存清空。一个代际最多一条 SSE 上游，事件只触发**只读重建**。
+//!   旧 SSE 停止、投影缓存清空。每代最多一条投影 SSE，事件只触发**只读重建**。本次审批的临时取证流不参与投影。
 //! * **证据分级**：分页读只有走到游标耗尽才算完整；部分历史可以展示，但
 //!   [`NativeHub::delivery_evidence`] 为 false，调用方不得用「列表里没有某 id」证明
 //!   未投递。pending 读失败或回执目录不是本会话时，返回受控错误，**不**降级成空列表。
@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+#[cfg(any(windows, target_os = "macos"))]
+use crate::adapter::opencode::OpenCodeSummaryState;
 use crate::remote::attachments::attachment_dir;
 use crate::remote::content::SessionMessage;
 use crate::remote::pairing::DeviceStore;
@@ -81,7 +83,7 @@ const MODEL_LIST_PATH: &str = "/api/model";
 const MESSAGE_LIMIT_LADDER: [usize; 5] = [20, 10, 5, 2, 1];
 /// 单页消息条数（服务端 `limit`，任务 0 已证分页参数）：取阶梯首档，避免两处常量漂移。
 const MESSAGE_LIMIT: usize = MESSAGE_LIMIT_LADDER[0];
-/// 单次投影最多翻的页数：20 页 × 20 条 = 400 条，超过即按「部分历史」处理。
+/// 基础投影预算 20 页。仅已核验的 macOS 托管原窗允许沿严格游标链继续补齐。
 const MAX_MESSAGE_PAGES: usize = 20;
 /// 单次投影最多发出的页请求数：成功页预算 × 阶梯长度。降档重试不占页预算，但总量
 /// 有界，不会因为服务端持续回超限或游标异常而无限重试。
@@ -98,6 +100,82 @@ fn agent_id_shape_ok(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn session_agent(root: &Value, contract: Option<&Value>) -> Result<Option<String>, NativeError> {
+    match root.get("agent") {
+        None if contract.is_some_and(super::contract::session_agent_optional) => Ok(None),
+        Some(Value::String(id)) if agent_id_shape_ok(id) => Ok(Some(id.clone())),
+        _ => Err(contract_missing("invalid current session agent")),
+    }
+}
+
+// 逐窗 GET 已有本次契约。共享动作和历史路径仅在需要判断缺省语义时补读原连接。
+pub(super) async fn checked_session_agent(
+    root: &Value,
+    client: &NativeClient,
+    digest: &str,
+) -> Result<Option<String>, NativeError> {
+    if root.get("agent").is_some() {
+        return session_agent(root, None);
+    }
+    let doc = client.read_json(OPENAPI_PATH, &[]).await?;
+    if super::client::contract_sha256(&doc) != digest {
+        return Err(contract_missing("session agent contract changed"));
+    }
+    session_agent(root, Some(&doc))
+}
+
+pub(super) fn primary_agents(
+    list: &Value,
+    directory: &str,
+) -> Result<Vec<NativeAgentOption>, NativeError> {
+    if list.pointer("/location/directory").and_then(Value::as_str) != Some(directory) {
+        return Err(NativeError::new(
+            codes::OC_DIRECTORY_MISMATCH,
+            "agent list directory mismatch",
+        ));
+    }
+    let invalid = || contract_missing("agent list is invalid");
+    let agents = list
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut options = Vec::new();
+    for agent in agents {
+        let id = agent
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let name = agent
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let hidden = agent
+            .get("hidden")
+            .and_then(Value::as_bool)
+            .ok_or_else(invalid)?;
+        let mode = agent
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        if !ids.insert(id) || !matches!(mode, "primary" | "subagent" | "all") {
+            return Err(invalid());
+        }
+        if !hidden && mode == "primary" && agent_id_shape_ok(id) {
+            options.push(NativeAgentOption {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: agent
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+    }
+    Ok(options)
 }
 
 fn contract_missing(message: &str) -> NativeError {
@@ -121,7 +199,7 @@ fn detached() -> NativeError {
 /// 这一层失败必须整包拒绝：拿不到可信的会话绑定，就没有任何可发布的正文基础。
 /// 仅 Windows 逐窗投影（`windows_projection`）的附属读路径使用；本文件的正文投影
 /// 直接用 [`session_binding_mismatch`]。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn session_binding_mismatch_for_children() -> NativeError {
     session_binding_mismatch()
 }
@@ -131,6 +209,15 @@ fn session_binding_mismatch() -> NativeError {
         codes::OC_DIRECTORY_MISMATCH,
         "native session binding does not match the bound directory",
     )
+}
+
+/// 同一个物理目录可以有不同的 OpenCode location。逐窗详情与看板预取共用逐字校验。
+fn require_native_directory(expected: &str, actual: Option<&str>) -> Result<(), NativeError> {
+    if actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(session_binding_mismatch())
+    }
 }
 
 /// 阶段 (b)：**带作用域的附属读**（pending 列表）失败——回执缺 `location` 回显，
@@ -263,6 +350,29 @@ fn production_generation_fact_with(
             }
         }
     }
+}
+
+/// macOS 非逐窗 `opencode_native` 附件上传签发 `opencode_upload_objects` 时使用的目标元数据。
+#[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MacosUploadTargetMeta {
+    pub window_identity: String,
+    pub window_pid: i64,
+    pub window_creation: i64,
+    pub window_boot: String,
+    pub address: String,
+    pub service_creation: i64,
+}
+
+/// 无逐窗参数的已绑定上传。捕获门返回的原窗，发布及签发时不允许重新选窗。
+#[cfg(target_os = "macos")]
+pub(crate) struct MacosUploadScope {
+    pub target: NativeTarget,
+    pub metadata: MacosUploadTargetMeta,
+    route_version: i64,
+    source: Arc<Source>,
+    window: Option<super::binding_gate::LockedWindow>,
+    click: Arc<MacClick>,
 }
 
 /// H2 源 A：sysinfo 单 pid 刷新（macOS 底层 = sysctl `KERN_PROC_PID`）。
@@ -739,7 +849,7 @@ fn production_explicit_scan(session_id: &str) -> Vec<(u32, Vec<String>)> {
     matched
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_target_unverified() -> NativeError {
     NativeError::new(
         codes::OC_RUNTIME_UNVERIFIED,
@@ -747,7 +857,7 @@ fn windows_target_unverified() -> NativeError {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_socket_addr(
     url: &reqwest::Url,
     observed_ip: std::net::IpAddr,
@@ -771,8 +881,25 @@ fn windows_socket_addr(
         .then(|| std::net::SocketAddr::new(ip, url.port_or_known_default().unwrap_or(80)))
 }
 
+/// 预读当前存活的已登记服务身份提示 `(addr, pid)`，供 `established_service_peer_detailed`
+/// 识别合法登记服务；最终凭据与归属校验仍由调用方在选出 `actual` 后严格复核。
+#[cfg(any(windows, target_os = "macos"))]
+fn windows_registered_identity_hint(
+    input: &super::types::DiscoveryInput,
+    process_fact: &dyn Fn(u32) -> Option<i64>,
+) -> Option<(std::net::SocketAddr, u32)> {
+    let bytes = std::fs::read(&input.state_file).ok()?;
+    let descriptor = discover(input, &|_| Ok(bytes.clone()), process_fact).ok()?;
+    let addr = windows_socket_addr(
+        &descriptor.endpoint,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    )
+    .filter(|addr| addr.port() != 0)?;
+    Some((addr, descriptor.runtime.pid))
+}
+
 /// 一次读取登记快照；无法判断其与当前服务关系时拒绝，不能回退显式凭据。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_registered_for_peer(
     input: &super::types::DiscoveryInput,
     process_fact: &dyn Fn(u32) -> Option<i64>,
@@ -797,56 +924,9 @@ fn windows_registered_for_peer(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_explicit_endpoint(pid: u32) -> Result<Option<reqwest::Url>, NativeError> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-
-    let mut system = System::new();
-    let pid = Pid::from_u32(pid);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
-    let process = system.process(pid).ok_or_else(windows_target_unverified)?;
-    let executable = process
-        .exe()
-        .and_then(Path::file_stem)
-        .and_then(|stem| stem.to_str());
-    if !executable.is_some_and(|stem| stem.eq_ignore_ascii_case("opencode"))
-        || process.cmd().is_empty()
-    {
-        return Err(windows_target_unverified());
-    }
-    let mut args = process.cmd().iter().skip(1).map(|arg| arg.to_str());
-    let mut server = None;
-    while let Some(arg) = args.next() {
-        let arg = arg.ok_or_else(windows_target_unverified)?;
-        if arg == "--" {
-            break;
-        }
-        if arg == "--standalone" || arg.starts_with("--standalone=") {
-            return Err(windows_target_unverified());
-        }
-        let endpoint = if arg == "--server" {
-            Some(
-                args.next()
-                    .flatten()
-                    .ok_or_else(windows_target_unverified)?,
-            )
-        } else {
-            arg.strip_prefix("--server=")
-        };
-        if let Some(endpoint) = endpoint {
-            if server.is_some() {
-                return Err(windows_target_unverified());
-            }
-            server = Some(reqwest::Url::parse(endpoint).map_err(|_| windows_target_unverified())?);
-        }
-    }
-    Ok(server)
+    super::platform_target::explicit_endpoint(pid)
 }
 
 /// 生产显式形态凭据读取：**客户端**进程环境的 `OPENCODE_PASSWORD`。
@@ -1139,8 +1219,14 @@ async fn model_display_name(
 }
 
 /// 只读原始权限规则：不排序、不合并、不推断默认 effect；形状不完整时 known=false。
-fn permission_rules_from(native: &Value) -> (Vec<super::types::NativePermissionRule>, bool) {
-    let Some(value) = native.get("data").and_then(|data| data.get("permissions")) else {
+pub(super) fn permission_rules_from(
+    native: &Value,
+) -> (Vec<super::types::NativePermissionRule>, bool) {
+    let root = native
+        .get("data")
+        .filter(|inner| inner.is_object())
+        .unwrap_or(native);
+    let Some(value) = root.get("permissions") else {
         // Session.Info.permissions 可选；缺席表示没有额外规则。
         return (Vec::new(), true);
     };
@@ -1148,23 +1234,42 @@ fn permission_rules_from(native: &Value) -> (Vec<super::types::NativePermissionR
         return (Vec::new(), false);
     };
     let mut rules = Vec::new();
-    for item in items.iter().take(100) {
+    for item in items {
         let action = item.get("action").and_then(Value::as_str);
         let resource = item.get("resource").and_then(Value::as_str);
         let effect = item.get("effect").and_then(Value::as_str);
         let (Some(action), Some(resource), Some(effect)) = (action, resource, effect) else {
             return (Vec::new(), false);
         };
-        if action.is_empty() || resource.is_empty() || effect.is_empty() {
+        if action.trim().is_empty()
+            || resource.trim().is_empty()
+            || !matches!(effect, "allow" | "deny" | "ask")
+        {
             return (Vec::new(), false);
+        }
+        // 显示最多一百条，仍须完整验证其余规则。
+        if rules.len() == 100 {
+            continue;
         }
         rules.push(super::types::NativePermissionRule {
             action: action.chars().take(128).collect(),
             resource: resource.chars().take(256).collect(),
-            effect: effect.chars().take(32).collect(),
+            effect: effect.to_owned(),
         });
     }
     (rules, true)
+}
+
+// 每次以这份会话事实收紧操作，不能改写同服务其他窗口共用的契约。
+fn restrict_unknown_rules(capabilities: &mut Capabilities, known: bool) {
+    if !known {
+        if let Some(cap) = capabilities.get_mut(&NativeOperationId::PermissionAlways) {
+            if cap.allowed {
+                cap.allowed = false;
+                cap.reason_code = Some(codes::OC_CONTRACT_MISSING.to_owned());
+            }
+        }
+    }
 }
 
 /// argv 解析（显式形态证据）：可执行名必须是 `opencode`，提取 `--server <url>` 与
@@ -1336,7 +1441,7 @@ struct PendingForm {
     content_hash: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct LocalQueueAdmission {
     pub(super) steer_admitted: bool,
@@ -1344,12 +1449,103 @@ pub(super) struct LocalQueueAdmission {
     pub(super) rebind_admitted: bool,
 }
 
+/// 仅用于展示。原生记录可能被合并或完全不产生可见消息，需在丢弃原页前核对。
+fn summary_page_valid(
+    page: &Value,
+    items: &[Value],
+    sid: &str,
+    limit: usize,
+    descending: bool,
+) -> bool {
+    if page
+        .get("sessionID")
+        .is_some_and(|id| id.as_str() != Some(sid))
+        || page.get("error").is_some_and(|error| !error.is_null())
+    {
+        return false;
+    }
+    if items.is_empty() {
+        return matches!(next_cursor(page), PageCursor::End)
+            && page.pointer("/cursor/previous").is_none_or(Value::is_null);
+    }
+    if items.len() > limit || !summary_ordered(items, descending) {
+        return false;
+    }
+    let mut ids = HashMap::new();
+    for item in items {
+        if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind.trim().is_empty())
+            || item
+                .get("sessionID")
+                .is_some_and(|id| id.as_str() != Some(sid))
+        {
+            return false;
+        }
+        if let Some(id) = item.get("id") {
+            let Some(id) = id.as_str().filter(|id| !id.trim().is_empty()) else {
+                return false;
+            };
+            if ids.insert(id, item).is_some_and(|old| old != item) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn summary_ordered(items: &[Value], descending: bool) -> bool {
+    let times = items
+        .iter()
+        .filter_map(|item| item.pointer("/time/created").and_then(Value::as_i64));
+    times
+        .clone()
+        .zip(times.skip(1))
+        .all(|(a, b)| if descending { a >= b } else { a <= b })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn summary_message(messages: &[SessionMessage]) -> Option<&SessionMessage> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m.kind.as_str(), "assistant" | "user") && !m.content.trim().is_empty())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn summary_state(
+    valid: bool,
+    complete: bool,
+    records: &[Value],
+    messages: &[SessionMessage],
+) -> OpenCodeSummaryState {
+    if !valid {
+        OpenCodeSummaryState::Unknown
+    } else if records.is_empty() {
+        if complete {
+            OpenCodeSummaryState::Empty
+        } else {
+            OpenCodeSummaryState::Unknown
+        }
+    } else if summary_message(messages).is_some() {
+        OpenCodeSummaryState::Text
+    } else {
+        OpenCodeSummaryState::NoText
+    }
+}
+
 /// 一次成功投影的完整快照（watch 发布的修订号与它对应）。
 struct Snapshot {
+    #[cfg(any(windows, target_os = "macos"))]
+    summary_state: OpenCodeSummaryState,
+    native_busy: Option<i64>,
+    native_idle: Option<i64>,
+    native_agent: Option<String>,
     source_client: Arc<NativeClient>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native_title: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native_updated_at_ms: Option<i64>,
     message_ids: BTreeMap<i64, String>,
     tool_call_ids: BTreeMap<i64, String>,
@@ -1361,7 +1557,7 @@ struct Snapshot {
     contract_steer: bool,
     #[allow(dead_code)]
     contract_sha256: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     local_queue_admission: Option<LocalQueueAdmission>,
     messages: Vec<SessionMessage>,
     /// R5c：原生 user 消息附件，按消息 `seq` 关联。
@@ -1400,12 +1596,22 @@ struct Snapshot {
 /// [`SessionMessage`] 没有 `id` 字段，而 `Confirmed` 的唯一确定性依据正是原生 id
 /// 出现在消息列表里——所以任务 7 的回读必须能拿到原始记录。
 struct RawSnapshot {
-    #[cfg(windows)]
+    retract: RetractRead,
+    #[cfg(any(windows, target_os = "macos"))]
+    summary_valid: bool,
+    #[cfg(target_os = "macos")]
+    creation: super::lifecycle::location::CreationObservation,
+    #[cfg(target_os = "macos")]
+    initial_mode: Option<String>,
+    native_busy: Option<i64>,
+    native_idle: Option<i64>,
+    native_agent: Option<String>,
+    native_directory: Option<String>,
     native_project_id: Option<String>,
     source_client: Arc<NativeClient>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native_title: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native_updated_at_ms: Option<i64>,
     /// `Some(code)` = 待处理列表读取失败（正文仍可信，见 `Snapshot::pending_unavailable`）。
     pending_unavailable: Option<String>,
@@ -1422,10 +1628,11 @@ struct RawSnapshot {
     capabilities: Capabilities,
     contract_attachments: bool,
     contract_steer: bool,
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     contract_sha256: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     local_queue_admission: Option<LocalQueueAdmission>,
+    ambiguous_first_ids: HashSet<String>,
     records: Vec<Value>,
     /// 已投影消息（与 `records` 同源）：`refresh` 直接复用，避免对同一页投影两次。
     messages: Vec<SessionMessage>,
@@ -1453,6 +1660,18 @@ struct RawSnapshot {
 /// 一次只读重建的结果：绑定令牌（换代际/换会话/换目录即变）、逐操作能力、
 /// pending（含当前 context token）、inbox、以及带原生 id 的消息记录。
 pub(crate) struct DispatchSnapshot {
+    pub(super) retract: RetractRead,
+    #[cfg(target_os = "macos")]
+    pub(crate) creation: super::lifecycle::location::CreationObservation,
+    #[cfg(target_os = "macos")]
+    pub(crate) initial_mode: Option<String>,
+    /// 仅从已发布成员证据派生，用于收紧模式、附件与会话串行范围。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) shared_session: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) window_scope_revision: Option<String>,
+    pub native_directory: Option<String>,
+    pub native_project_id: Option<String>,
     pub(crate) source_client: Arc<NativeClient>,
     /// **读取产物的监听代际**：由读路径在发起/完成读取时捕获，随证据一起交回。
     /// 调用方不得在 await 返回后重读当前 epoch 给旧结果贴新标签。
@@ -1470,6 +1689,7 @@ pub(crate) struct DispatchSnapshot {
     /// 当前 binding token：命令携带的令牌必须与它逐字相等。
     pub binding_token: String,
     /// 原始消息记录（带原生 `id`）。
+    pub(crate) ambiguous_first_ids: HashSet<String>,
     pub records: Vec<Value>,
     /// 分页是否读到游标耗尽：只有 true 时「列表里没有」才可作否定证据。
     pub complete: bool,
@@ -1495,9 +1715,32 @@ pub(crate) struct Source {
     pub(crate) descriptor: ServiceDescriptor,
     pub(crate) client: Arc<NativeClient>,
     pub(crate) capabilities: Capabilities,
+    pub(crate) forms_readable: bool,
+    pub(crate) permissions_readable: bool,
     pub(crate) contract_attachments: bool,
     pub(crate) contract_steer: bool,
     pub(crate) contract_sha256: String,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Source {
+    // 只替换本次读所需的契约事实，沿用原连接和原描述符，不改共享槽或其它窗口的准入。
+    fn with_contract(
+        &self,
+        contract: &super::contract::operation::OperationContract,
+        digest: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            descriptor: self.descriptor.clone(),
+            client: Arc::clone(&self.client),
+            capabilities: contract.operations.clone(),
+            forms_readable: contract.forms_readable,
+            permissions_readable: contract.permissions_readable,
+            contract_attachments: contract.attachments,
+            contract_steer: contract.steer,
+            contract_sha256: digest,
+        })
+    }
 }
 
 /// 一条下游订阅所依赖的固定来源与上游实例。
@@ -1531,7 +1774,7 @@ impl Entry {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct WindowsWindowKey {
     session_id: String,
@@ -1573,26 +1816,33 @@ pub struct CandidatePreview {
 /// 预览凭据有效期（毫秒）：只覆盖「看完就确认」的短窗口，过期必须重新预览。
 const CANDIDATE_PREVIEW_TTL_MS: i64 = 60_000;
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "initial_mode.rs"]
+pub(super) mod initial_mode;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "windows_projection.rs"]
 mod windows_projection;
 /// 仅测试：跨文件共享的「内存假服务」串行锁（看板冷启动集成用例与投影单测互斥）。
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) use windows_projection::windows_projection_test_serial_for_tests;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub(crate) use windows_projection::ArchiveScan;
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) use windows_projection::VerifiedWindowRoute;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use windows_projection::WindowsBoundDisplayMetadata;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) use windows_projection::WindowsDispatchReady;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use windows_projection::WindowsReadSubscription;
+#[cfg(any(windows, target_os = "macos"))]
 pub use windows_projection::WindowsSubscriptionState;
 
 #[derive(Default)]
 pub(crate) struct State {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     windows_sources: HashMap<RuntimeKey, windows_projection::WindowsSourceState>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     windows_source_revision: u64,
     source: Option<Arc<Source>>,
     /// source 安装或失效时递增，防迟到的固定读取覆盖更新的来源。
@@ -1618,28 +1868,113 @@ impl Drop for ViewGuard<'_> {
 }
 
 /// Hub 身份只用于 Windows 命名管道的端点所有权归属；Unix socket 桥没有
-/// (owner, listener) 归属模型，非 Windows 不保留该字段，避免死代码。
-#[cfg(windows)]
+/// (owner, listener) 归属模型，macOS 仅在测试中使用此字段隔离展示假服务。
+#[cfg(any(windows, all(test, target_os = "macos")))]
 static NEXT_HUB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "macos")))]
 fn next_hub_id() -> u64 {
     NEXT_HUB_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 仅供诊断。票据在等待动作许可前取得，只有新尝试在返回时才能发布。
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy)]
+pub(crate) struct S8Ticket {
+    action: Option<[u8; 32]>,
+    window: [u8; 32],
+    binding: [u8; 32],
+    pub(super) generation: (u64, u64, u64),
+    order: u64,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+struct S8Cache {
+    // 只在账本锁忙后暂存查询主键和摘要。按原窗（首次）或动作（核对）合并。
+    reads: std::collections::VecDeque<S8Read>,
+    pending: HashSet<[u8; 32]>,
+    entries: HashMap<[u8; 32], (S8Ticket, super::connectivity::ConnectivityStage)>,
+    next: u64,
+    floor: u64,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) struct S8Read {
+    pub(super) generation: (u64, u64, u64),
+    pub(super) action: String,
+    pub(super) owner_action: [u8; 32],
+    pub(super) receipt: Option<(S8Ticket, bool)>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl S8Read {
+    pub(super) fn new(
+        generation: (u64, u64, u64),
+        device: &str,
+        action: &str,
+        receipt: Option<(S8Ticket, bool)>,
+    ) -> Self {
+        Self {
+            generation,
+            action: action.to_owned(),
+            owner_action: s8_window(device, action),
+            receipt,
+        }
+    }
+
+    pub(super) fn owned_by(&self, device: &str) -> bool {
+        self.owner_action == s8_window(device, &self.action)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn s8_window(sid: &str, identity: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash_text(&mut hash, sid);
+    hash_text(&mut hash, identity);
+    hash.finalize().into()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl S8Ticket {
+    pub(super) fn new(
+        generation: (u64, u64, u64),
+        order: u64,
+        sid: &str,
+        identity: &str,
+        token: &str,
+    ) -> Self {
+        Self {
+            action: None,
+            window: s8_window(sid, identity),
+            binding: Sha256::digest(token).into(),
+            generation,
+            order,
+        }
+    }
+    pub(super) fn for_action(mut self, device: &str, action: &str) -> Self {
+        self.action = Some(s8_window(device, action));
+        self
+    }
 }
 
 struct HubInner {
     /// 进程内唯一的 Hub 身份：只用于桥端点所有权归属（跨 Hub 同数值监听 token
     /// 不能互相回收），不参与任何写权凭证。
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "macos")))]
     hub_id: u64,
     // 仅底层协调器测试可绕过产品归属门；不代表真实实例证明。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
     coordinator_test_only: bool,
-    #[cfg(all(windows, feature = "opencode-coordinator-tests"))]
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        feature = "opencode-coordinator-tests"
+    ))]
     windows_send_test_evidence: Mutex<Option<(u32, u32, bool, HashSet<NativeOperationId>)>>,
     /// 安装级绑定密钥缓存；只在生产构建从系统凭据库装载。
     #[cfg(all(
-        windows,
+        any(windows, target_os = "macos"),
         not(test),
         not(feature = "opencode-coordinator-tests"),
         not(debug_assertions)
@@ -1703,6 +2038,12 @@ struct HubInner {
     generation_fact: GenerationFact,
     /// 同目录多 service 保守闸：true = 无法证明固定执行者，原生写拒绝。
     service_conflict: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    launch_fixture: OnceLock<std::path::PathBuf>,
+    #[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+    delivery_facts: OnceLock<Arc<dyn super::lifecycle::delivery::DeliveryFacts>>,
+    #[cfg(all(test, target_os = "macos"))]
+    launch_pids: OnceLock<Vec<sysinfo::Pid>>,
     /// 显式连接形态（argv `--server`+`--session`，无登记文件）的 argv 扫描与环境读取。
     /// 登记存在时从不使用；判定规则与普通形态相同（pid/urls 互证，版本无锚跳过）。
     explicit_scan: ExplicitScan,
@@ -1721,9 +2062,7 @@ struct HubInner {
     /// 只按 session_id 分锁；其他工具与路径不取本锁。表项随会话 id 首次出现而建、
     /// 不回收——单条目是 `Arc<RwLock<()>>`，量级 = 历史会话数，可接受。
     legacy_permits: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
-    /// 同一 action ID 的入口串行；弱引用防止历史 ID 持续占用锁对象。
-    action_permits: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     windows_read_permits: Mutex<HashMap<WindowsWindowKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// 候选预览凭据（candidate binding token → pin）：确认时把登记对象固定为预览目标。
     candidate_pins: Mutex<HashMap<String, CandidatePin>>,
@@ -1747,26 +2086,34 @@ struct HubInner {
     /// 已发布桥的所属代际。桥只发布到创建它的生命周期代际，读取/停机均先核对此值。
     ownership: std::sync::Mutex<OwnershipState>,
     observed_revisions: Mutex<ObservedRevisionCache>,
+    observation_order: AtomicU64,
+    #[cfg(any(windows, target_os = "macos"))]
+    last_s8_stages: Mutex<S8Cache>,
+    /// R2-WP4：按 `(session_id, window_identity_or_empty)` 记忆最近一次已输出诊断摘要，用于视图轮询去重。
+    last_connectivity_sigs: Mutex<HashMap<(String, String), String>>,
+    /// R2-WP4：按 `(session_id, window_identity_or_empty)` 记忆最近一次 TCP 对端匹配是否豁免了本机代理。
+    #[cfg(any(windows, target_os = "macos"))]
+    last_proxy_exempted: Mutex<HashMap<(String, String), bool>>,
     /// 每个 hub 的同代启动闸：BridgeRuntime::start 在闸内串行，后到者复用已发布 runtime。
     bridge_start: tokio::sync::Mutex<()>,
-    /// Windows 的真实 HTTP 已绑定代际（0 = 未绑定）。它挂在 hub 上，避免另建全局真相。
-    #[cfg(windows)]
+    /// Windows / macOS 的真实 HTTP 已绑定代际（0 = 未绑定）。它挂在 hub 上，避免另建全局真相。
+    #[cfg(any(windows, target_os = "macos"))]
     bridge_listener: std::sync::atomic::AtomicU64,
-    /// 当前在线令牌所属的桥启停代际；仅 Windows 所有权提交使用。
-    #[cfg(windows)]
+    /// 当前在线令牌所属的桥启停代际；仅所有权提交使用。
+    #[cfg(any(windows, target_os = "macos"))]
     http_bound_active: std::sync::atomic::AtomicU64,
     /// 当前在线监听令牌（0 = 未发布）。与 `bridge_listener` 的代际分开：一个代际
     /// 可以跨 reload 保持不变，而令牌标识“哪一次 bind 的任务”。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     http_bound_token: std::sync::atomic::AtomicU64,
     /// 停止方撤销到的最新监听令牌：令牌 ≤ 该水位的任务一律不得发布。用单调水位
     /// 而不是集合，既覆盖「停止方看到令牌尚为 0、绑定任务随后返回」，也不会让
     /// 旧水位的迟到清理误伤后来更大的新令牌。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     http_bound_stopped: std::sync::atomic::AtomicU64,
     /// 每次 bind 先取得的唯一监听令牌；0 是“从未 bind”的保留值。已停止但尚未
     /// activate 的任务也保留非零身份，从而能与后来新监听的清理交错明确区分。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     http_bound_tokens: std::sync::atomic::AtomicU64,
     /// bind 回执共享状态：同一 token 的成功/失败/取消结果可被多个启动调用者
     /// 同时等待；结果首次写入后不再改变。
@@ -1783,7 +2130,7 @@ struct HubInner {
     ///
     /// 看板快照据此只替换「有窗口证据」的旧扫描行：失效窗口不得退回裸 SID，
     /// 而从未有窗口证据的 B2 终端会话（未装观察器/原生关闭/新开终端）照常保留。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     windows_seen_windows:
         Mutex<std::collections::HashMap<(String, u32), windows_projection::SeenGenerations>>,
     /// 按**完整窗键**（session_id / pid / 进程创建时刻 / boot）索引的轻量展示元数据。
@@ -1792,7 +2139,7 @@ struct HubInner {
     /// 回收，但标题/摘要/运行态仍留在这里，看板不必等用户点详情或发消息才出标题。
     /// 只保存「已发布并复核」或预拉成功的数据；有界容量 + LRU 逐出，窗口消失或
     /// 服务真实换代（预拉/已发布证据给出新代际）时才失效。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     windows_display_metadata: Mutex<windows_projection::WindowsDisplayMetadataCache>,
     /// **echo-challenge 归属写门**（H03）运行态。`None` = 门未装配（**仅注入构造
     /// `with_sources` / `with_coordinator_sources` 的既有用例**；生产构造 `new`
@@ -1821,8 +2168,11 @@ struct HubInner {
     /// （pid 泛用）；装门测试注入桩。归属语义由 TUI 与服务共同表现（复审 M2-1），
     /// 登记组合必须核对两个构建。
     service_binary_sha: super::attribution_evidence::ServiceBinarySha,
-    /// N2 SHA 每代际缓存：(锚定进程 pid, 启动毫秒) → SHA 小写 hex。键 = 进程代际
-    /// 身份（PID 复用换启动时刻即新键）——同代际进程存活期二进制不变，命中零开销；
+    /// 每个 hub 单独读取内核创建代际，避免夹具中的合成 PID 访问宿主机。
+    #[cfg(target_os = "macos")]
+    binary_creation: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>,
+    /// N2 SHA 每代际缓存：(锚定进程 pid, 启动毫秒, 内核创建代际) → SHA 小写 hex。键 = 进程代际
+    /// 身份（PID 复用换启动时刻即新键）——同代际成功摘要命中后仍须复核进程代际；
     /// **只缓存成功值**：失败形态可能瞬态（读失败/超时），下一轮重算，绝不把一次
     /// 失败钉死整个代际（可用性与 fail-closed 的平衡，见模块文档）。
     semantic_sha_cache: Mutex<HashMap<(u32, i64, u64), String>>,
@@ -1851,7 +2201,7 @@ struct PinnedWindowBinding {
 /// 所有权叶锁保护的纯内存状态。
 pub(crate) struct OwnershipState {
     slot: Option<OwnedBridge>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     receipts: HashMap<u64, Arc<HttpBindReceipt>>,
 }
 
@@ -1859,7 +2209,7 @@ pub(crate) struct OwnershipState {
 #[derive(Clone)]
 struct OwnedBridge {
     /// 本次桥启动所属的 HTTP 监听代际；监听退出据此回收自己的桥。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     listener_epoch: u64,
     /// 桥发布时的启停代际；仅用于拒绝被更旧的启动顶替。
     epoch: u64,
@@ -1869,9 +2219,51 @@ struct OwnedBridge {
 /// T4（A04）：按 `(device_id, session_id, binding_token)` 缓存的最近一次已发布修订快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachedRevisionSnapshot {
+    pub previous_dispatch_revision: Option<String>,
     pub capability_revision: String,
     pub turn_object_revision: Option<String>,
-    pub inbox_revisions: BTreeMap<String, String>,
+    pub inbox_revisions: BTreeMap<String, (String, usize)>,
+    #[cfg(target_os = "macos")]
+    pub(crate) legacy: Option<Arc<MacClick>>,
+    publication: u64,
+}
+
+/// 仅留在内存。原页冻结的目标和两进程创建代际必须一直有效至实际写入。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MacClick {
+    target: NativeTarget,
+    window: super::binding_gate::LockedWindow,
+    processes: [(u32, u64); 2],
+    route_version: i64,
+}
+
+#[cfg(target_os = "macos")]
+impl MacClick {
+    /// 与 physical_v2 隔离，不将单槽的服务级 binding 单独当作窗身份。
+    pub(crate) fn s8_identity(&self) -> String {
+        let mut hash = Sha256::new();
+        hash_text(&mut hash, "h02");
+        hash_text(
+            &mut hash,
+            &crate::monitor::opencode_observation::windows_window_key(
+                &self.window,
+                self.processes[0].1,
+            ),
+        );
+        hash.update(self.processes[1].1.to_be_bytes());
+        hash.update(self.route_version.to_be_bytes());
+        format!("h02:{}", short_hex(hash))
+    }
+}
+
+/// 只用于旧 macOS 路由的单次读取，在准入前冻结，发布前再核对。
+#[cfg(target_os = "macos")]
+pub(crate) struct MacRevisionAnchor {
+    snapshot: Arc<Snapshot>,
+    window: super::binding_gate::LockedWindow,
+    processes: [(u32, u64); 2],
+    route_version: i64,
 }
 
 const MAX_OBSERVED_REVISIONS: usize = 256;
@@ -1909,6 +2301,11 @@ impl ObservedRevisionCache {
     }
 }
 
+pub(crate) type ProbeAuthorization<'a> = dyn Fn(&ServiceDescriptor, &super::binding_gate::LockedWindow) -> Result<(), NativeError>
+    + Send
+    + Sync
+    + 'a;
+
 /// 原生只读投影中枢。
 ///
 /// `new` 只建立一个惰性容器：不发现服务、不建连接、不起任务；第一次 `view`/`watch`
@@ -1936,13 +2333,91 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// 同进程可有多个独立 Hub 连接同一账本。仅共享当前守卫的存活事实，
+/// 不缓存结论、写权限或已结束的请求关系。内存库只匹配同一连接。
+#[derive(PartialEq, Eq, Hash)]
+enum RecoveryLedger {
+    File(String),
+    Private(usize),
+}
+impl RecoveryLedger {
+    fn of(conn: &rusqlite::Connection) -> Self {
+        match conn.path() {
+            Some(path) if !path.is_empty() => Self::File(path.to_owned()),
+            _ => Self::Private(std::ptr::from_ref(conn).addr()),
+        }
+    }
+}
+// 第一条创建请求写入 Opening 后，收据仍可能处于预备阶段。这里只跟踪在途
+// 生命周期，不授予写权；同一账本的不同 Hub 也不能替原处理器改写这一行。
+#[cfg(target_os = "macos")]
+type OpeningKey = (RecoveryLedger, String);
+#[cfg(target_os = "macos")]
+static OPENING_REQUESTS: std::sync::LazyLock<Mutex<HashSet<Arc<OpeningKey>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(target_os = "macos")]
+pub(crate) struct OpeningGuard(Arc<OpeningKey>);
+
+#[cfg(target_os = "macos")]
+impl OpeningGuard {
+    pub(crate) fn acquire(conn: &rusqlite::Connection, first_action: &str) -> Option<Self> {
+        let key = Arc::new((RecoveryLedger::of(conn), first_action.to_owned()));
+        let inserted = OPENING_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        // 未取得资格时不能构造临时守卫，否则 Drop 会释放竞争方的标记。
+        if inserted {
+            Some(Self(key))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn active(conn: &rusqlite::Connection, first_action: &str) -> bool {
+        let key = (RecoveryLedger::of(conn), first_action.to_owned());
+        OPENING_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        OPENING_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+struct ActiveLedgerPair {
+    ledger: RecoveryLedger,
+    target: String,
+    control: String,
+}
+static ACTIVE_LEDGER_PAIRS: Mutex<Vec<Arc<ActiveLedgerPair>>> = Mutex::new(Vec::new());
+
+pub(crate) fn ledger_pair_in_flight(
+    conn: &rusqlite::Connection,
+    target: &str,
+    control: &str,
+) -> bool {
+    let ledger = RecoveryLedger::of(conn);
+    ACTIVE_LEDGER_PAIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|pair| pair.ledger == ledger && pair.target == target && pair.control == control)
+}
+
 /// 插队共同认领对的 RAII 标记：派发收敛（成功/失败/取消/被丢弃）时 Drop 释放。
 /// 只有 `register_prioritize_pair` 会建立它——这保证 verify 看到的是**本次**认领，
 /// 而不是账本里历史 `request_key` 残留的旧关系。
 pub(crate) struct PrioritizePairGuard {
     inner: Arc<HubInner>,
-    target: String,
-    control: String,
+    pair: Arc<ActiveLedgerPair>,
 }
 
 impl Drop for PrioritizePairGuard {
@@ -1954,11 +2429,16 @@ impl Drop for PrioritizePairGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 只摘除仍属于本次认领的那一条：后起的同目标认领不得被旧守卫误删。
         if pairs
-            .get(&self.target)
-            .is_some_and(|control| control == &self.control)
+            .get(&self.pair.target)
+            .is_some_and(|control| control == &self.pair.control)
         {
-            pairs.remove(&self.target);
+            pairs.remove(&self.pair.target);
         }
+        drop(pairs);
+        ACTIVE_LEDGER_PAIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|pair| !Arc::ptr_eq(pair, &self.pair));
     }
 }
 
@@ -2008,7 +2488,8 @@ pub const ROUTE_DECLINED_RETURNED: &str = "returned_to_legacy";
 
 /// 单个监听 token 的真实 bind 结果。多个启动调用者共享同一实例；结果首次写入后
 /// 不可覆盖（取消 guard 晚到也不能把成功改写成失败）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct HttpBindReceipt {
     result: Mutex<Option<Result<(), String>>>,
     /// 本代受检释放确认（**与停止水位分离**）。
@@ -2022,7 +2503,8 @@ pub(crate) struct HttpBindReceipt {
     ready: tokio::sync::Notify,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl HttpBindReceipt {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -2303,35 +2785,67 @@ impl ClaimPostCommitHold {
 impl NativeHub {
     /// T4（A04）：记录某设备在某会话/绑定令牌上最近一次已发布的修订快照。
     pub(crate) fn record_observed_revisions(&self, device_id: &str, view: &PublicNativeView) {
-        let Some(capability_revision) = view.capability_revision.clone() else {
-            return;
+        self.cache_observed_revisions(
+            device_id,
+            view,
+            self.begin_view_observation(),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+    }
+
+    pub(crate) fn begin_view_observation(&self) -> u64 {
+        self.inner.observation_order.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn cache_observed_revisions(
+        &self,
+        device_id: &str,
+        view: &PublicNativeView,
+        publication: u64,
+        #[cfg(target_os = "macos")] legacy: Option<Arc<MacClick>>,
+    ) -> bool {
+        let key = (
+            device_id.to_owned(),
+            view.session_id.clone(),
+            view.binding_token.clone(),
+        );
+        let mut snapshot = CachedRevisionSnapshot {
+            publication,
+            ..Default::default()
         };
-        let inbox_revisions = view
-            .inbox
-            .iter()
-            .filter_map(|item| {
-                item.object_revision
-                    .as_ref()
-                    .map(|rev| (item.id.clone(), rev.clone()))
-            })
-            .collect();
-        let snapshot = CachedRevisionSnapshot {
-            capability_revision,
-            turn_object_revision: view.object_revision.clone(),
-            inbox_revisions,
-        };
-        self.inner
+        if let Some(revision) = &view.capability_revision {
+            snapshot.capability_revision = revision.clone();
+            snapshot.previous_dispatch_revision = view.previous_dispatch_revision.clone();
+            snapshot.turn_object_revision = view.object_revision.clone();
+            snapshot.inbox_revisions = view
+                .inbox
+                .iter()
+                .filter_map(|item| {
+                    item.object_revision
+                        .as_ref()
+                        .map(|rev| (item.id.clone(), (rev.clone(), item.attachment_count)))
+                })
+                .collect();
+            #[cfg(target_os = "macos")]
+            {
+                snapshot.legacy = legacy;
+            }
+        }
+        let mut cache = self
+            .inner
             .observed_revisions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (
-                    device_id.to_owned(),
-                    view.session_id.clone(),
-                    view.binding_token.clone(),
-                ),
-                snapshot,
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        // 失效也留有界的顺序标记，迟到的成功和失败都不能覆盖后发 GET 已发布的结果。
+        if cache
+            .get(&key)
+            .is_some_and(|newer| newer.publication > publication)
+        {
+            return false;
+        }
+        cache.insert(key, snapshot);
+        true
     }
 
     /// R8（P1-5）：读取当前 macOS/非 Windows 共享投影中的绑定三元组 `(binding_token, service_id, service_pid)`，
@@ -2351,6 +2865,141 @@ impl NativeHub {
         ))
     }
 
+    /// 只读取得原绑定。沿用选择时的锁序（store → state），回调内不得访问内核或再取 store。
+    #[cfg(target_os = "macos")]
+    fn with_mac_revision_pin<T>(
+        &self,
+        view: &PublicNativeView,
+        version: i64,
+        use_pin: impl FnOnce(&Arc<Snapshot>, super::binding_gate::LockedWindow) -> Option<T>,
+    ) -> Option<T> {
+        use crate::database::dao::{opencode_actions as routes, opencode_pinned_windows as pins};
+        let sid = &view.session_id;
+        self.inner.store.with(|conn| {
+            let tx = conn.unchecked_transaction().ok()?;
+            let route = routes::route_conn(&tx, sid).ok()??;
+            if route.route_state != routes::ROUTE_ACTIVE || route.route_version != version {
+                return None;
+            }
+            let row = pins::pinned_window_conn(&tx, sid).ok()??;
+            let window = super::binding_gate::LockedWindow {
+                pid: u32::try_from(row.window_pid).ok()?,
+                started_at_ms: row.window_started_at_ms,
+                boot: row.window_boot.clone(),
+            };
+            let state = self.inner.state_lock();
+            let entry = state.sessions.get(sid)?;
+            let snapshot = entry.snapshot.as_ref()?;
+            let source = state.source.as_ref()?;
+            let target = &snapshot.target;
+            if entry.revision != view.revision
+                || view.binding_token != snapshot.binding_token
+                || target.session_id != *sid
+                || source.descriptor.runtime != target.runtime
+                || !Arc::ptr_eq(&source.client, &snapshot.source_client)
+                || source.client.is_invalidated()
+                || !route.same_runtime(target)
+                || window.boot.as_deref().is_none_or(str::is_empty)
+                || row != HubInner::pinned_row_for(target, &window)
+            {
+                return None;
+            }
+            use_pin(snapshot, window)
+        })
+    }
+
+    /// 原绑定可从持久层恢复，不补写内存 pin、不选择其它窗口。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_revision_anchor(
+        &self,
+        view: &PublicNativeView,
+        version: Option<i64>,
+    ) -> Option<MacRevisionAnchor> {
+        let route_version = version?;
+        let (snapshot, window) =
+            self.with_mac_revision_pin(view, route_version, |snapshot, window| {
+                Some((Arc::clone(snapshot), window))
+            })?;
+        let target = &snapshot.target;
+        if self
+            .inner
+            .pinned_windows
+            .lock()
+            .ok()?
+            .get(&view.session_id)
+            .is_some_and(|pin| pin.target != *target || pin.window != window)
+        {
+            return None;
+        }
+        self.inner
+            .verify_legacy_window_scope(target, &window)
+            .ok()?;
+        let processes = self
+            .inner
+            .mac_binary_processes(window.pid, target.runtime.pid)?;
+        Some(MacRevisionAnchor {
+            snapshot,
+            window,
+            processes,
+            route_version,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_mac_revision(
+        &self,
+        device_id: &str,
+        view: &mut PublicNativeView,
+        anchor: Option<MacRevisionAnchor>,
+        publication: u64,
+    ) -> Option<Arc<MacClick>> {
+        let published = anchor.and_then(|before| {
+            let value = self.compute_mac_capability_revision(
+                device_id,
+                view,
+                Some(before.route_version),
+                &before,
+            )?;
+            let target = &before.snapshot.target;
+            self.inner
+                .verify_legacy_window_scope(target, &before.window)
+                .ok()?;
+            if self
+                .inner
+                .mac_binary_processes(before.window.pid, target.runtime.pid)?
+                != before.processes
+            {
+                return None;
+            }
+            view.capability_revision = Some(value);
+            // 耗时的进程核验完成后，末次检查与发布共用 store、state 锁，防止 detach 之后复活旧观察。
+            self.with_mac_revision_pin(view, before.route_version, |snapshot, window| {
+                if !Arc::ptr_eq(&before.snapshot, snapshot) || before.window != window {
+                    return None;
+                }
+                let click = MacClick {
+                    target: target.clone(),
+                    window,
+                    processes: before.processes,
+                    route_version: before.route_version,
+                };
+                let click = Arc::new(click);
+                self.cache_observed_revisions(
+                    device_id,
+                    view,
+                    publication,
+                    Some(Arc::clone(&click)),
+                )
+                .then_some(click)
+            })
+        });
+        if published.is_none() {
+            view.capability_revision = None;
+            self.cache_observed_revisions(device_id, view, publication, None);
+        }
+        published
+    }
+
     /// T4/F4（A04）：基于 macOS/非 Windows 当前 `HubInner` 真实源、已锁窗口身份、双构建摘要
     /// 与完整操作契约（含规范化 OpenAPI 契约摘要）计算 `capabilityRevision`。
     /// 任一关键锚点（TUI 构建摘要、服务构建摘要、规范化 OpenAPI 摘要）缺失时 fail closed 返回 `None`。
@@ -2360,6 +3009,7 @@ impl NativeHub {
         device_id: &str,
         view: &PublicNativeView,
         route_version: Option<i64>,
+        #[cfg(target_os = "macos")] anchor: &MacRevisionAnchor,
     ) -> Option<String> {
         let (
             listener_generation,
@@ -2406,24 +3056,21 @@ impl NativeHub {
             return None;
         }
         // F4：纳入实际已锁窗口的 pid / started_at_ms / boot，禁止退化为静态桌面标志。
-        let pinned = self
+        #[cfg(target_os = "macos")]
+        let window = &anchor.window;
+        #[cfg(not(target_os = "macos"))]
+        let window = &self
             .inner
             .pinned_windows
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&view.session_id)
-            .cloned();
-        let (window_pid, window_started_at_ms, window_boot) = pinned
-            .as_ref()
-            .map(|p| {
-                (
-                    Some(p.window.pid),
-                    p.window.started_at_ms,
-                    p.window.boot.as_deref().unwrap_or_default(),
-                )
-            })
-            .unwrap_or((None, 0, ""));
-        let window_pid_str = window_pid.map(|p| p.to_string()).unwrap_or_default();
+            .ok()?
+            .get(&view.session_id)?
+            .window
+            .clone();
+        let window_pid = window.pid;
+        let window_started_at_ms = window.started_at_ms;
+        let window_boot = window.boot.as_deref().unwrap_or_default();
+        let window_pid_str = window_pid.to_string();
         let window_started_str = window_started_at_ms.to_string();
         let window_binding = super::types::revision_digest(
             "oc-mac-window-binding-v1",
@@ -2437,17 +3084,18 @@ impl NativeHub {
                 &window_pid_str,
                 &window_started_str,
                 window_boot,
+                #[cfg(target_os = "macos")]
+                &anchor.processes[0].1.to_string(),
             ],
         );
         // F4：双构建摘要分别从真实 TUI 进程与服务进程取样；任一不可证时 fail closed 返回 None，
         // 绝不静默用空串冒充可写 capability_revision。
-        let tui_sha256 = window_pid
-            .and_then(|pid| (self.inner.tui_binary_sha)(pid))
-            .filter(|s| !s.is_empty())?;
-        let service_sha256 = view
-            .service_pid
-            .and_then(|pid| (self.inner.service_binary_sha)(pid))
-            .filter(|s| !s.is_empty())?;
+        let tui_sha256 = self
+            .inner
+            .tui_binary_sha_cached(window_pid, window_started_at_ms)?;
+        let service_sha256 = self
+            .inner
+            .service_binary_sha_cached(view.service_pid?, service_started_at_ms)?;
         // F4：契约摘要包含规范化 OpenAPI 摘要、操作表、逐操作裁决、子能力（附件/改投）及服务版本。
         let capabilities_json = serde_json::to_string(&view.capabilities).unwrap_or_default();
         let decisions_json = serde_json::to_string(&view.operation_decisions).unwrap_or_default();
@@ -2472,6 +3120,9 @@ impl NativeHub {
             service_id: view.service_id.as_deref().unwrap_or_default(),
             service_pid: view.service_pid.unwrap_or_default(),
             service_started_at_ms,
+            #[cfg(target_os = "macos")]
+            service_creation: anchor.processes[1].1,
+            #[cfg(not(target_os = "macos"))]
             service_creation: service_started_at_ms.max(0) as u64,
             project_id: &project_id,
             directory: view.directory.as_deref().unwrap_or_default(),
@@ -2482,6 +3133,842 @@ impl NativeHub {
             rule_revision: super::types::ADMISSION_RULE_REVISION,
         };
         Some(super::types::compute_capability_revision(&input))
+    }
+
+    /// 旧显式组合仍需原窗同代，同 SID 新窗的出现不能由原窗 ACK 排除。
+    /// 不持有账本锁以外的状态锁，不重新发现或选择接收服务。
+    #[cfg(target_os = "macos")]
+    pub(in crate::services::opencode_native) fn verify_legacy_window_scope(
+        &self,
+        target: &NativeTarget,
+        locked: &super::binding_gate::LockedWindow,
+    ) -> Result<(), NativeError> {
+        self.inner.verify_legacy_window_scope(target, locked)
+    }
+
+    /// 返回真实观察窗口对应的 7B 归属轨道（无观察/歧义返回 `None`）。
+    #[cfg(not(windows))]
+    pub(in crate::services::opencode_native) fn macos_track_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        {
+            let hint_pid = (self.inner.gate_locked_window)(session_id).map(|w| w.pid);
+            match super::macos_send::resolve_macos_window_track(
+                &self.inner.input,
+                &|path| self.inner.read_service_registration(path),
+                &*self.inner.process_fact,
+                session_id,
+                hint_pid,
+            ) {
+                super::macos_send::MacosTrackResolution::PhysicalV2 { .. } => {
+                    Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2)
+                }
+                super::macos_send::MacosTrackResolution::H02Legacy => {
+                    Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_H02_LEGACY)
+                }
+                super::macos_send::MacosTrackResolution::ReadOnly(_)
+                | super::macos_send::MacosTrackResolution::NoObservation => None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = session_id;
+            None
+        }
+    }
+
+    /// 供 macOS 非逐窗 `opencode_native` 附件上传签发 `opencode_upload_objects` 行使用。
+    /// 若存在已验证 `PhysicalV2` 观察窗口，写入真实窗口与服务代际元数据；
+    /// 否则写入诚实的非空占位标识，避免伪造窗口身份同时满足 `issue_object` 非空约束。
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn capture_macos_upload_scope(
+        &self,
+        target: &NativeTarget,
+        route_version: i64,
+        click: Option<Arc<MacClick>>,
+    ) -> Result<MacosUploadScope, NativeError> {
+        let stale = || {
+            NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the observed upload target changed",
+            )
+        };
+        let click = click.ok_or_else(stale)?;
+        self.store()
+            .with(|conn| self.verify_mac_click(conn, &click, target))?;
+        let window = self.verify_target_identity_capturing(target).await?;
+        if window.as_ref() != Some(&click.window) || route_version != click.route_version {
+            return Err(stale());
+        }
+        let source = self
+            .inner
+            .source_for_session_pinned(&target.session_id, Some(target))
+            .await?;
+        if source.descriptor.runtime != target.runtime {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the original upload service changed",
+            ));
+        }
+        self.store()
+            .with(|conn| self.verify_mac_click(conn, &click, target))?;
+        // 旧显式路径同样要求原契约、文件能力和两路待办，不把归属回声当作附件授权。
+        let openapi = source.client.read_json(OPENAPI_PATH, &[]).await?;
+        if super::client::contract_sha256(&openapi) != source.contract_sha256 {
+            return Err(stale());
+        }
+        if !source.contract_attachments
+            || !capability_allowed(&source.capabilities, NativeOperationId::Send)
+        {
+            return Err(contract_missing("attachment contract is unavailable"));
+        }
+        let session =
+            super::actions::session_card(&target.session_id, &target.directory.to_string_lossy());
+        let raw = self
+            .inner
+            .refresh_raw_from_source(&session, Some(target), Arc::clone(&source), None)
+            .await?;
+        if raw.pending_unavailable.is_some() || !raw.pending.is_empty() {
+            return Err(NativeError::new(
+                super::actions::action_codes::STATE,
+                "pending state blocks upload",
+            ));
+        }
+        self.store()
+            .with(|conn| self.verify_mac_click(conn, &click, target))?;
+        Ok(MacosUploadScope {
+            target: target.clone(),
+            metadata: self.macos_upload_target_metadata(target),
+            click,
+            route_version,
+            source,
+            window,
+        })
+    }
+
+    /// 在调用者已有的设备库连接上读同一份路由及 pin，不重入 DeviceStore、不发探针。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn verify_macos_upload_scope(
+        &self,
+        conn: &rusqlite::Connection,
+        scope: &MacosUploadScope,
+    ) -> Result<(), NativeError> {
+        use crate::database::dao::{opencode_actions as actions, opencode_pinned_windows};
+        let target = &scope.target;
+        let stale = || {
+            NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the original upload target changed",
+            )
+        };
+        let unavailable = |_| NativeError::new(codes::OC_READ_BUSY, "upload scope unavailable");
+        self.inner.ensure_live()?;
+        if !actions::route_conn(conn, &target.session_id)
+            .map_err(unavailable)?
+            .is_some_and(|row| {
+                row.route_state == actions::ROUTE_ACTIVE
+                    && row.route_version == scope.route_version
+                    && row.same_runtime(target)
+            })
+            || !self
+                .inner
+                .state_lock()
+                .source
+                .as_ref()
+                .is_some_and(|source| {
+                    Arc::ptr_eq(source, &scope.source) && !source.client.is_invalidated()
+                })
+            || target.directory.canonicalize().ok().as_ref() != Some(&target.directory)
+            || self.macos_upload_target_metadata(target) != scope.metadata
+        {
+            return Err(stale());
+        }
+        if !scope.source.descriptor.explicit {
+            let registered = discover(
+                &self.inner.input,
+                &|path| self.inner.read_service_registration(path),
+                &*self.inner.process_fact,
+            )?;
+            if !same_service_descriptor(&registered, &scope.source.descriptor) {
+                return Err(stale());
+            }
+        }
+        if let Some(locked) = &scope.window {
+            let pinned = opencode_pinned_windows::pinned_window_conn(conn, &target.session_id)
+                .map_err(unavailable)?;
+            if pinned.as_ref() != Some(&HubInner::pinned_row_for(target, locked)) {
+                return Err(stale());
+            }
+            self.verify_legacy_window_scope(target, locked)?;
+        }
+        self.verify_mac_click(conn, &scope.click, target)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_upload_target_metadata(
+        &self,
+        target: &NativeTarget,
+    ) -> MacosUploadTargetMeta {
+        let hint_pid = (self.inner.gate_locked_window)(&target.session_id).map(|w| w.pid);
+        match super::macos_send::resolve_macos_window_track(
+            &self.inner.input,
+            &|path| self.inner.read_service_registration(path),
+            &*self.inner.process_fact,
+            &target.session_id,
+            hint_pid,
+        ) {
+            super::macos_send::MacosTrackResolution::PhysicalV2 {
+                tui_pid,
+                tui_creation_us,
+                tui_boot,
+                peer,
+                descriptor,
+                ..
+            } => MacosUploadTargetMeta {
+                window_identity: format!("{tui_pid}:{tui_creation_us}:{tui_boot}"),
+                window_pid: i64::from(tui_pid),
+                window_creation: i64::try_from(tui_creation_us).unwrap_or(0),
+                window_boot: tui_boot,
+                address: descriptor.endpoint.to_string(),
+                service_creation: i64::try_from(peer.creation).unwrap_or(0),
+            },
+            _ => MacosUploadTargetMeta {
+                window_identity: "macos-non-windowed".to_owned(),
+                window_pid: 0,
+                window_creation: 0,
+                window_boot: "unknown".to_owned(),
+                address: format!("runtime://{}", target.runtime.service_id),
+                service_creation: self
+                    .inner
+                    .binary_process_creation(target.runtime.pid)
+                    .and_then(|c| i64::try_from(c).ok())
+                    .unwrap_or(0),
+            },
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn s8_generation(&self, listener: Option<u64>) -> (u64, u64, u64) {
+        (
+            listener.unwrap_or_else(|| self.http_bound_token()),
+            self.inner.epoch(),
+            self.outbox_runtime().epoch.load(Ordering::SeqCst),
+        )
+    }
+
+    /// 显式身份已经通过原设备的队列凭据核对。缺省身份只能由已发布的唯一绑定补齐。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn s8_ticket(
+        &self,
+        generation: (u64, u64, u64),
+        sid: &str,
+        identity: Option<&str>,
+        token: &str,
+    ) -> Option<S8Ticket> {
+        if generation.0 == 0 || token.is_empty() {
+            return None;
+        }
+        let derived;
+        let identity = match identity {
+            Some(id) if !id.is_empty() => id,
+            Some(_) => return None,
+            None => {
+                derived = self.s8_bound_window(sid, token)?;
+                &derived
+            }
+        };
+        Some(S8Ticket::new(
+            generation,
+            self.s8_order()?,
+            sid,
+            identity,
+            token,
+        ))
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn s8_order(&self) -> Option<u64> {
+        let mut cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.next = cache.next.checked_add(1)?;
+        Some(cache.next)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn record_s8_stage(
+        &self,
+        ticket: S8Ticket,
+        stage: super::connectivity::ConnectivityStage,
+    ) {
+        if self.update_s8(ticket, stage, false) {
+            self.notify_s8(ticket, stage);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn current_s8_action(&self, device: &str, action: &str) -> Option<S8Ticket> {
+        let digest = s8_window(device, action);
+        let cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.entries.values().find_map(|(ticket, _)| {
+            (ticket.action == Some(digest) && ticket.generation == self.s8_generation(None))
+                .then_some(*ticket)
+        })
+    }
+
+    // 仅在 S8 锁内读取原子代际。停用先撤销消费证明，再在所有权、账本及任务锁外清理；
+    // 旧 stop 迟到时按此刻仍有效的代际保留新消费者的补读。
+    #[cfg(any(windows, target_os = "macos"))]
+    fn s8_read_generation(&self) -> Option<(u64, u64, u64)> {
+        let generation = self.s8_generation(None);
+        let runtime = self.outbox_runtime();
+        (generation.0 != 0
+            && runtime.enabled.load(Ordering::SeqCst)
+            && runtime.ready_token.load(Ordering::SeqCst) == generation.0)
+            .then_some(generation)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn retire_stale_s8_reads(&self) {
+        let mut cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.s8_read_generation();
+        cache.reads.retain(|read| Some(read.generation) == current);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn defer_s8_read(&self, read: S8Read) {
+        let mut cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.s8_read_generation();
+        if current != Some(read.generation) {
+            return;
+        }
+        cache.reads.retain(|old| Some(old.generation) == current);
+        if let Some((ticket, _)) = read.receipt {
+            if ticket.order
+                <= cache
+                    .entries
+                    .get(&ticket.window)
+                    .map_or(cache.floor, |(last, _)| last.order)
+            {
+                return;
+            }
+        }
+        for old in &mut cache.reads {
+            match (old.receipt, read.receipt) {
+                (Some((a, _)), Some((b, _))) if a.window == b.window => {
+                    if a.order < b.order {
+                        *old = read;
+                    }
+                    return;
+                }
+                (None, None) if old.owner_action == read.owner_action => return,
+                _ => {}
+            }
+        }
+        if cache.reads.len() < 512 {
+            cache.reads.push_back(read);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn take_s8_reads(&self) -> Vec<S8Read> {
+        let mut cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.reads.is_empty() {
+            return Vec::new();
+        }
+        let current = self.s8_read_generation();
+        cache.reads.retain(|read| Some(read.generation) == current);
+        let count = cache.reads.len().min(8);
+        cache.reads.drain(..count).collect()
+    }
+
+    // 已有票只能在原票仍占据当前窗口时结算。调用方在账本锁内读取真实行并更新，解锁后再通知。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn update_s8(
+        &self,
+        ticket: S8Ticket,
+        stage: super::connectivity::ConnectivityStage,
+        settle: bool,
+    ) -> bool {
+        let mut cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ticket.generation != self.s8_generation(None) {
+            return false;
+        }
+        let prior = cache.entries.get(&ticket.window);
+        if settle {
+            if !prior.is_some_and(|(last, _)| {
+                last.order == ticket.order
+                    && last.action == ticket.action
+                    && ticket.action.is_some()
+            }) {
+                return false;
+            }
+        } else if ticket.order <= prior.map_or(cache.floor, |(last, _)| last.order) {
+            return false;
+        }
+        let changed = !prior.is_some_and(|(last, old)| {
+            last.generation == ticket.generation && last.binding == ticket.binding && old == &stage
+        });
+        if cache.entries.len() >= 512 && prior.is_none() {
+            cache.floor = cache.next;
+            cache.entries.clear();
+            cache.pending.clear();
+            cache.reads.clear();
+        }
+        if changed {
+            cache.pending.insert(ticket.window);
+        }
+        cache.entries.insert(ticket.window, (ticket, stage));
+        cache.pending.contains(&ticket.window)
+    }
+
+    /// 正常视图要求绑定一致。失去服务证据的 GET 只保留同窗拒绝，不借用成功或未知结果。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn last_s8_stage(
+        &self,
+        sid: &str,
+        identity: Option<&str>,
+        binding: Option<&str>,
+    ) -> super::connectivity::ConnectivityStage {
+        let idle = super::connectivity::ConnectivityStage::s8_idle();
+        let derived;
+        let identity = match identity {
+            Some(id) if !id.is_empty() => id,
+            Some(_) => return idle,
+            None => {
+                let Some(id) = binding.and_then(|token| self.s8_bound_window(sid, token)) else {
+                    return idle;
+                };
+                derived = id;
+                &derived
+            }
+        };
+        let cache = self
+            .inner
+            .last_s8_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((ticket, stage)) = cache.entries.get(&s8_window(sid, identity)) else {
+            return idle;
+        };
+        if ticket.generation != self.s8_generation(None) {
+            return idle;
+        }
+        match binding {
+            Some(token)
+                if !token.is_empty()
+                    && ticket.binding == <[u8; 32]>::from(Sha256::digest(token)) =>
+            {
+                *stage
+            }
+            None if stage.reason_code == Some("preflight_blocked") => *stage,
+            _ => idle,
+        }
+    }
+
+    /// R2-WP4：输出 `/opencode/view` 连接诊断日志（存在 `fail` 必打 `warn!`，全绿且未变化时仅打 `debug!` 防刷屏）。
+    pub(crate) fn log_view_connectivity(
+        &self,
+        session_id: &str,
+        window_identity: Option<&str>,
+        track: &str,
+        stages: &[super::connectivity::ConnectivityStage],
+    ) {
+        let summary = super::connectivity::format_connectivity_summary(stages);
+        let has_fail = stages.iter().any(|s| s.status == "fail");
+        let key = (
+            session_id.to_owned(),
+            window_identity.unwrap_or_default().to_owned(),
+        );
+        let changed = {
+            let mut map = self
+                .inner
+                .last_connectivity_sigs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = map.get(&key).map(String::as_str);
+            let is_changed = prev != Some(summary.as_str());
+            if is_changed {
+                if map.len() >= 512 && !map.contains_key(&key) {
+                    map.clear();
+                }
+                map.insert(key, summary);
+            }
+            is_changed
+        };
+        if has_fail || changed {
+            super::connectivity::log_connectivity_stages("view", track, stages);
+        }
+    }
+
+    /// R2-WP4：记录指定 `(session_id, window_identity)` 最近一次 TCP 对端是否通过本机代理豁免匹配。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn record_proxy_exempted(
+        &self,
+        session_id: &str,
+        window_identity: Option<&str>,
+        exempted: bool,
+    ) {
+        let key = (
+            session_id.to_owned(),
+            window_identity.unwrap_or_default().to_owned(),
+        );
+        let mut map = self
+            .inner
+            .last_proxy_exempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 512 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, exempted);
+    }
+
+    /// R2-WP4：读取指定 `(session_id, window_identity)` 最近一次 TCP 对端本机代理豁免事实。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn last_proxy_exempted(
+        &self,
+        session_id: &str,
+        window_identity: Option<&str>,
+    ) -> bool {
+        let key = (
+            session_id.to_owned(),
+            window_identity.unwrap_or_default().to_owned(),
+        );
+        self.inner
+            .last_proxy_exempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// macOS 7B 双轨分流后的视图准入产物。
+    ///
+    /// 返回 `(attribution_track, admission_evidence, macos_admission_evidence, route_reason_override)`。
+    #[cfg(not(windows))]
+    pub(crate) fn apply_mac_view_admission(
+        &self,
+        view: &mut PublicNativeView,
+        declined_reason: Option<&str>,
+        bridge_status: Option<&BridgeStatus>,
+    ) -> (
+        Option<&'static str>,
+        Option<super::managed_admission::AdmissionEvidence>,
+        Option<super::types::MacosAdmissionEvidence>,
+        Option<&'static str>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let hint_pid = (self.inner.gate_locked_window)(&view.session_id).map(|w| w.pid);
+            let resolution = super::macos_send::resolve_macos_window_track(
+                &self.inner.input,
+                &|path| self.inner.read_service_registration(path),
+                &*self.inner.process_fact,
+                &view.session_id,
+                hint_pid,
+            );
+            match resolution {
+                super::macos_send::MacosTrackResolution::PhysicalV2 {
+                    tui_pid,
+                    tui_creation_us,
+                    peer,
+                    descriptor,
+                    ..
+                } => {
+                    let key_err =
+                        match super::binding_key_macos::check_published_macos_binding_key_state(
+                            &self.inner.store,
+                        ) {
+                            Ok(()) => None,
+                            Err(_) => Some(codes::OC_BINDING_KEY_UNAVAILABLE),
+                        };
+                    let (contract_sha256, raw_caps, raw_attachments) = self
+                        .inner
+                        .state_lock()
+                        .source
+                        .as_ref()
+                        .map(|s| {
+                            (
+                                s.contract_sha256.clone(),
+                                Some(s.capabilities.clone()),
+                                Some(s.contract_attachments),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let tui_sha = super::macos_process::process_executable_sha256(tui_pid);
+                    let srv_sha = super::macos_process::process_executable_sha256(peer.pid);
+                    let (rev_snapshot, rev_error): (
+                        Option<crate::database::dao::opencode_actions::RevocationSnapshot>,
+                        Option<&'static str>,
+                    ) = match (tui_sha.as_deref(), srv_sha.as_deref()) {
+                        (Some(t), Some(s)) if !contract_sha256.is_empty() => {
+                            match self.action_store().try_lookup_revocations_batch(
+                                "macos",
+                                super::peer_target::LAUNCH_MANAGED,
+                                t,
+                                s,
+                                &contract_sha256,
+                            ) {
+                                Ok(Some(snap)) => (Some(snap), None),
+                                Ok(None) => (None, Some(codes::OC_READ_BUSY)),
+                                Err(_) => (None, Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)),
+                            }
+                        }
+                        _ => (None, Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)),
+                    };
+                    let facts = super::managed_admission::ManagedHubFacts {
+                        window_pid: tui_pid,
+                        window_creation: tui_creation_us,
+                        selected_window_unique:
+                            super::macos_send::is_observed_window_unique_with_fact(
+                                tui_pid,
+                                &view.session_id,
+                                &*self.inner.process_fact,
+                            ),
+                        service_pid: peer.pid,
+                        service_creation: peer.creation,
+                        service_creation_matches: super::macos_process::process_creation(peer.pid)
+                            == Some(peer.creation)
+                            && super::macos_process::process_creation(tui_pid)
+                                == Some(tui_creation_us),
+                        launch_form: Some(super::peer_target::LAUNCH_MANAGED),
+                        service_topology: "registered",
+                        tui_sha256: tui_sha.as_deref(),
+                        service_sha256: srv_sha.as_deref(),
+                        contract_sha256: (!contract_sha256.is_empty())
+                            .then_some(contract_sha256.as_str()),
+                        generation_ready: self.windows_bound_ready().is_some(),
+                    };
+                    let effective_declined = key_err.or(declined_reason).or(rev_error);
+                    let evidence = super::macos_send::build_macos_physical_admission_evidence(
+                        view,
+                        &facts,
+                        bridge_status,
+                        Some(&descriptor.runtime),
+                        rev_snapshot.as_ref(),
+                        effective_declined,
+                        None,
+                        raw_caps.as_ref(),
+                        raw_attachments,
+                    );
+                    return (
+                        Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2),
+                        Some(evidence),
+                        None,
+                        key_err,
+                    );
+                }
+                super::macos_send::MacosTrackResolution::ReadOnly(err) => {
+                    let key_err =
+                        match super::binding_key_macos::check_published_macos_binding_key_state(
+                            &self.inner.store,
+                        ) {
+                            Ok(()) => None,
+                            Err(_) => Some(codes::OC_BINDING_KEY_UNAVAILABLE),
+                        };
+                    let (contract_sha256, raw_caps, raw_attachments) = self
+                        .inner
+                        .state_lock()
+                        .source
+                        .as_ref()
+                        .map(|s| {
+                            (
+                                s.contract_sha256.clone(),
+                                Some(s.capabilities.clone()),
+                                Some(s.contract_attachments),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let facts = super::managed_admission::ManagedHubFacts {
+                        window_pid: 0,
+                        window_creation: 0,
+                        selected_window_unique: false,
+                        service_pid: 0,
+                        service_creation: 0,
+                        service_creation_matches: false,
+                        launch_form: None,
+                        service_topology: "registered",
+                        tui_sha256: None,
+                        service_sha256: None,
+                        contract_sha256: (!contract_sha256.is_empty())
+                            .then_some(contract_sha256.as_str()),
+                        generation_ready: self.windows_bound_ready().is_some(),
+                    };
+                    let evidence = super::macos_send::build_macos_physical_admission_evidence(
+                        view,
+                        &facts,
+                        bridge_status,
+                        None,
+                        None,
+                        Some(key_err.unwrap_or(&err.code)),
+                        None,
+                        raw_caps.as_ref(),
+                        raw_attachments,
+                    );
+                    return (
+                        Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2),
+                        Some(evidence),
+                        None,
+                        key_err,
+                    );
+                }
+                super::macos_send::MacosTrackResolution::H02Legacy => {
+                    let evidence =
+                        self.apply_mac_admission_and_evidence(view, declined_reason, bridge_status);
+                    return (
+                        Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_H02_LEGACY),
+                        None,
+                        Some(evidence),
+                        None,
+                    );
+                }
+                super::macos_send::MacosTrackResolution::NoObservation => {}
+            }
+        }
+        let evidence = self.apply_mac_admission_and_evidence(view, declined_reason, bridge_status);
+        (None, None, Some(evidence), None)
+    }
+
+    /// macOS 7B 动作执行前守卫（单一核心路线：全部允许操作统一回到 `actions.rs`）：
+    /// - 查询冻结轨道失败或取值损坏时 fail-closed 拒写（绝不吞错）；
+    /// - 已冻结 `physical_v2` 的动作若当前观察不再是 `PhysicalV2`，直接拒写（绝不跨轨回退 H02）；
+    /// - `PhysicalV2` 下的 D24 禁止操作与不可读/歧义窗口在进入 `actions.rs` 前直接拒写；
+    /// - 其余全部 `physical_v2` 操作（含忙时排队、`PrioritizeOutbox(Idle)`、`RebindOutbox`、
+    ///   `PermissionAlways`、`AnswerGroup`、`StopSession`、`SetAgent`、`Retract`）返回 `None`，
+    ///   由共享 `execute_pinned_with_revisions` 单一业务核心完成完整前置校验、冻结、回读与落账。
+    #[cfg(not(windows))]
+    pub(crate) async fn guard_macos_physical_execute(
+        &self,
+        session: &Session,
+        command: &super::types::NativeCommand,
+    ) -> Option<Result<super::types::ActionView, NativeError>> {
+        let is_pure_local = matches!(
+            &command.operation,
+            super::types::NativeOperation::RetractOutbox(_)
+        ) || matches!(&command.operation, super::types::NativeOperation::SetOutboxPaused(p) if p.paused);
+        // 1. 先核对已落库动作的冻结轨道；DB 读失败或取值损坏一律 fail-closed。
+        let (frozen, raw_track) = match self
+            .action_store()
+            .effective_attribution_track_raw(&command.action_id)
+        {
+            Ok(pair) => pair,
+            Err(err) => return Some(Err(err)),
+        };
+        if raw_track.is_some() && frozen.is_none() {
+            return Some(Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "corrupted attribution_track value; refusing cross-track execution",
+            )));
+        }
+        if frozen == Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_H02_LEGACY) {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let hint_pid = (self.inner.gate_locked_window)(&session.id).map(|w| w.pid);
+            let resolution = super::macos_send::resolve_macos_window_track(
+                &self.inner.input,
+                &|path| self.inner.read_service_registration(path),
+                &*self.inner.process_fact,
+                &session.id,
+                hint_pid,
+            );
+            // C8：纯本地队列控制（暂停/撤回本地未发项）绝不因原窗关闭或钥匙串锁定而拦截。
+            if is_pure_local {
+                return None;
+            }
+            // 已冻结为 physical_v2 的动作，严禁跨轨落回 H02。
+            if frozen == Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2)
+            {
+                return match resolution {
+                    super::macos_send::MacosTrackResolution::PhysicalV2 { .. } => {
+                        if super::actions::is_running_steer_or_promote(&command.operation) {
+                            Some(Err(NativeError::d24_blocked()))
+                        } else if !is_pure_local
+                            && super::binding_key_macos::check_published_macos_binding_key_state(
+                                &self.inner.store,
+                            )
+                            .is_err()
+                        {
+                            Some(Err(NativeError::new(
+                                codes::OC_BINDING_KEY_UNAVAILABLE,
+                                "binding key unavailable",
+                            )))
+                        } else {
+                            None
+                        }
+                    }
+                    super::macos_send::MacosTrackResolution::ReadOnly(err) => Some(Err(err)),
+                    super::macos_send::MacosTrackResolution::H02Legacy
+                    | super::macos_send::MacosTrackResolution::NoObservation => {
+                        Some(Err(NativeError::new(
+                            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                            "physical_v2 frozen action cannot fall back to h02_legacy",
+                        )))
+                    }
+                };
+            }
+            match resolution {
+                super::macos_send::MacosTrackResolution::PhysicalV2 { .. } => {
+                    if super::actions::is_running_steer_or_promote(&command.operation) {
+                        return Some(Err(NativeError::d24_blocked()));
+                    }
+                    if !is_pure_local
+                        && super::binding_key_macos::check_published_macos_binding_key_state(
+                            &self.inner.store,
+                        )
+                        .is_err()
+                    {
+                        return Some(Err(NativeError::new(
+                            codes::OC_BINDING_KEY_UNAVAILABLE,
+                            "binding key unavailable",
+                        )));
+                    }
+                    // 进入共享核心 actions.rs 执行。
+                    None
+                }
+                super::macos_send::MacosTrackResolution::ReadOnly(err) => {
+                    if is_pure_local {
+                        None
+                    } else {
+                        Some(Err(err))
+                    }
+                }
+                super::macos_send::MacosTrackResolution::H02Legacy
+                | super::macos_send::MacosTrackResolution::NoObservation => None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (session, is_pure_local);
+            None
+        }
     }
 
     /// F7（A15–A17）：在只读路径（零探针写、零标题更新）基于已选窗口、插件 boot、
@@ -2588,12 +4075,12 @@ impl NativeHub {
                 match window {
                     None => ("unobserved", false, Some(codes::OC_GATE_SEMANTICS_UNPROVEN)),
                     Some(window) => {
-                        if self
-                            .inner
-                            .reject_reloaded_window(target, Some(&window))
-                            .is_err()
-                        {
-                            ("reloaded", false, Some(codes::OC_BINDING_STALE))
+                        if let Err(error) = self.inner.verify_legacy_window_scope(target, &window) {
+                            if error.code == codes::OC_WINDOW_SCOPE_SHARED {
+                                ("observed", false, Some(codes::OC_WINDOW_SCOPE_SHARED))
+                            } else {
+                                ("unobserved", false, Some(codes::OC_BINDING_STALE))
+                            }
                         } else {
                             let obs = if window.boot.is_some() {
                                 "observed"
@@ -2771,21 +4258,71 @@ impl NativeHub {
         let Some(window) = lookup(&snapshot.target.session_id) else {
             return Err(super::attribution_evidence::unproven_error());
         };
-        let Some(tui_sha) = self
-            .inner
-            .tui_binary_sha_cached(window.pid, window.started_at_ms)
-            .filter(|s| !s.is_empty())
-        else {
+        #[cfg(target_os = "macos")]
+        let (tui_sha, service_sha, launch_form) = {
+            if self.macos_track_for_session(&snapshot.target.session_id)
+                == Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2)
+            {
+                let t = super::macos_process::process_executable_sha256(window.pid)
+                    .or_else(|| {
+                        self.inner
+                            .tui_binary_sha_cached(window.pid, window.started_at_ms)
+                    })
+                    .filter(|s| !s.is_empty());
+                let s =
+                    super::macos_process::process_executable_sha256(source.descriptor.runtime.pid)
+                        .or_else(|| {
+                            self.inner.service_binary_sha_cached(
+                                source.descriptor.runtime.pid,
+                                source.descriptor.runtime.started_at_ms,
+                            )
+                        })
+                        .filter(|s| !s.is_empty());
+                (t, s, super::peer_target::LAUNCH_MANAGED)
+            } else {
+                let lf = if source.descriptor.explicit {
+                    super::attribution_evidence::LAUNCH_EXPLICIT
+                } else {
+                    super::attribution_evidence::LAUNCH_MANAGED
+                };
+                (
+                    self.inner
+                        .tui_binary_sha_cached(window.pid, window.started_at_ms)
+                        .filter(|s| !s.is_empty()),
+                    self.inner
+                        .service_binary_sha_cached(
+                            source.descriptor.runtime.pid,
+                            source.descriptor.runtime.started_at_ms,
+                        )
+                        .filter(|s| !s.is_empty()),
+                    lf,
+                )
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (tui_sha, service_sha, launch_form) = {
+            let lf = if source.descriptor.explicit {
+                super::attribution_evidence::LAUNCH_EXPLICIT
+            } else {
+                super::attribution_evidence::LAUNCH_MANAGED
+            };
+            (
+                self.inner
+                    .tui_binary_sha_cached(window.pid, window.started_at_ms)
+                    .filter(|s| !s.is_empty()),
+                self.inner
+                    .service_binary_sha_cached(
+                        source.descriptor.runtime.pid,
+                        source.descriptor.runtime.started_at_ms,
+                    )
+                    .filter(|s| !s.is_empty()),
+                lf,
+            )
+        };
+        let Some(tui_sha) = tui_sha else {
             return Err(super::attribution_evidence::unproven_error());
         };
-        let Some(service_sha) = self
-            .inner
-            .service_binary_sha_cached(
-                source.descriptor.runtime.pid,
-                source.descriptor.runtime.started_at_ms,
-            )
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(service_sha) = service_sha else {
             return Err(super::attribution_evidence::unproven_error());
         };
         let contract_sha = if !snapshot.contract_sha256.is_empty() {
@@ -2796,11 +4333,6 @@ impl NativeHub {
         if contract_sha.is_empty() {
             return Err(super::attribution_evidence::unproven_error());
         }
-        let launch_form = if source.descriptor.explicit {
-            super::attribution_evidence::LAUNCH_EXPLICIT
-        } else {
-            super::attribution_evidence::LAUNCH_MANAGED
-        };
         match self.action_store().try_lookup_revocations_batch(
             super::attribution_evidence::platform_word(),
             launch_form,
@@ -2828,16 +4360,31 @@ impl NativeHub {
         }
     }
 
-    /// F7（A15–A17）：macOS 真实写路径上的 Unix 桥旁证冲突检查——桥缺席/断开/未认证
-    /// 不额外封禁；仅当已认证且 `runtime != target.runtime` 时停写（`OC_BINDING_STALE`）。
+    /// F7（A15–A17）：macOS 真实写路径上的 Unix 桥检查——
+    /// - `physical_v2`：桥为**硬门禁**（必须 v2 握手、`!v1_upgrade_required` 且 `runtime == target.runtime`）；
+    /// - `h02_legacy` / 无观察夹具：保留既有旁证语义（缺席不封禁，身份冲突停写）。
     #[cfg(not(windows))]
     pub(in crate::services::opencode_native) async fn check_macos_bridge_conflict(
         &self,
         target: &NativeTarget,
     ) -> Result<(), NativeError> {
+        let is_physical_v2 = self.macos_track_for_session(&target.session_id)
+            == Some(crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2);
         let Some(status) = self.bridge_status().await else {
+            if is_physical_v2 {
+                return Err(NativeError::new(
+                    codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                    "unix bridge v2 is required for physical_v2 writes",
+                ));
+            }
             return Ok(());
         };
+        if is_physical_v2 && (status.v1_upgrade_required || !status.attested) {
+            return Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "unix bridge v2 attestation is required for physical_v2 writes",
+            ));
+        }
         if status.attested
             && status
                 .runtime
@@ -2847,6 +4394,12 @@ impl NativeHub {
             return Err(NativeError::new(
                 codes::OC_BINDING_STALE,
                 "the native bridge identity conflicts with the bound service runtime",
+            ));
+        }
+        if is_physical_v2 && status.runtime.as_ref() != Some(&target.runtime) {
+            return Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                "unix bridge runtime does not match bound service runtime",
             ));
         }
         Ok(())
@@ -2962,16 +4515,112 @@ impl NativeHub {
         session_id: &str,
         binding_token: &str,
     ) -> Option<CachedRevisionSnapshot> {
+        let key = (
+            device_id.to_owned(),
+            session_id.to_owned(),
+            binding_token.to_owned(),
+        );
+        let current = || {
+            self.inner
+                .observed_revisions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        };
+        let snapshot = current().filter(|s| !s.capability_revision.is_empty())?;
+        #[cfg(target_os = "macos")]
+        if let Some(click) = &snapshot.legacy {
+            // 不持缓存锁取库锁或访问内核，返回前再次确认观察未被更新。
+            self.store()
+                .with(|conn| self.verify_mac_click(conn, click, &click.target))
+                .ok()?;
+            if current()? != snapshot {
+                return None;
+            }
+        }
+        Some(snapshot)
+    }
+
+    /// 调用方传入已有连接，既能核验提交事务内的状态，也能在发包前独立复核。
+    #[cfg(target_os = "macos")]
+    pub(super) fn verify_mac_click(
+        &self,
+        conn: &rusqlite::Connection,
+        click: &MacClick,
+        target: &NativeTarget,
+    ) -> Result<(), NativeError> {
+        use crate::database::dao::{opencode_actions as routes, opencode_pinned_windows as pins};
+        let stale =
+            || NativeError::new(codes::OC_BINDING_STALE, "the original click target changed");
+        if target != &click.target
+            || !routes::route_conn(conn, &target.session_id)
+                .map_err(|_| stale())?
+                .is_some_and(|r| {
+                    r.route_state == routes::ROUTE_ACTIVE
+                        && r.same_runtime(target)
+                        && r.route_version == click.route_version
+                })
+            || pins::pinned_window_conn(conn, &target.session_id).map_err(|_| stale())?
+                != Some(HubInner::pinned_row_for(target, &click.window))
+            || self
+                .inner
+                .mac_binary_processes(click.window.pid, target.runtime.pid)
+                != Some(click.processes)
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// 测试仅注入定位器的显式输入；文件校验、版本探测与生产使用相同代码。
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    pub fn set_launch_fixture(&self, path: std::path::PathBuf) {
         self.inner
-            .observed_revisions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(
-                device_id.to_owned(),
-                session_id.to_owned(),
-                binding_token.to_owned(),
-            ))
-            .cloned()
+            .launch_fixture
+            .set(path)
+            .expect("one launch fixture per hub");
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn restrict_launch_pids(&self, pids: Vec<u32>) {
+        self.inner
+            .launch_pids
+            .set(pids.into_iter().map(sysinfo::Pid::from_u32).collect())
+            .unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn launch_service_is_unique(&self, expected_pid: u32) -> bool {
+        #[cfg(test)]
+        if let Some(selection) = self.inner.launch_pids.get() {
+            let (pids, unreadable) = service_roster(sysinfo::ProcessesToUpdate::Some(selection));
+            return sole_service_is(&pids, unreadable, expected_pid);
+        }
+        production_sole_service_is(expected_pid)
+    }
+
+    pub(super) fn launch_program(&self) -> Result<std::path::PathBuf, NativeError> {
+        use crate::linker::program_locator;
+        let locate = || {
+            #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+            if let Some(path) = self.inner.launch_fixture.get() {
+                return program_locator::resolve_program(
+                    "opencode",
+                    &program_locator::LocatorInput {
+                        home: None,
+                        path_env: "",
+                        explicit: Some(path),
+                        opencode_binary_env: None,
+                        npm_bin_dir: None,
+                    },
+                );
+            }
+            program_locator::resolve_tool_program("opencode")
+        };
+        locate()
+            .map(|p| p.launch_entry)
+            .map_err(|e| NativeError::new(e.code, "OpenCode launch program is unavailable"))
     }
 
     /// 新会话尚无 TUI 关联证据，只能使用唯一且已登记的后台服务。
@@ -2988,13 +4637,14 @@ impl NativeHub {
     }
 
     /// 起窗前读取服务自身身份，不能只凭登记文件认定服务存活。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn verify_create_service_info(
         &self,
         directory: &Path,
         descriptor: &ServiceDescriptor,
     ) -> Result<(), NativeError> {
-        use super::windows_target::{process_creation, VerifiedPeer};
+        use super::platform_target::{process_creation, VerifiedPeer};
         self.verify_create_generation(directory, descriptor)?;
         let ip = descriptor
             .endpoint
@@ -3017,22 +4667,25 @@ impl NativeHub {
     }
 
     /// 新建首页尚无 SID，以进程和已登记服务的真实连接核对归属。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn verify_create_window_peer(
         &self,
         directory: &Path,
         original: &ServiceDescriptor,
         pid: u32,
-        creation_filetime: u64,
+        creation_raw: u64,
     ) -> Result<(), NativeError> {
-        use super::windows_target::{established_service_peer, process_creation};
+        use super::platform_target::{
+            established_service_peer_detailed, process_creation, process_creation_to_unix_ms,
+            PeerSelectionOutcome,
+        };
         self.verify_create_generation(directory, original)?;
-        let creation_ms = (creation_filetime / 10_000)
-            .checked_sub(11_644_473_600_000)
-            .ok_or_else(windows_target_unverified)?;
+        let creation_ms =
+            process_creation_to_unix_ms(creation_raw).ok_or_else(windows_target_unverified)?;
         if original.explicit
             || windows_explicit_endpoint(pid)?.is_some()
-            || (creation_filetime == 0 || process_creation(pid) != Some(creation_filetime))
+            || (creation_raw == 0 || process_creation(pid) != Some(creation_raw))
             || !crate::monitor::opencode_observation::windows_creation_observer_ready(
                 pid,
                 creation_ms,
@@ -3040,14 +4693,24 @@ impl NativeHub {
         {
             return Err(windows_target_unverified());
         }
-        let (address, service_pid) =
-            established_service_peer(pid).ok_or_else(windows_target_unverified)?;
+        let registered_hint = windows_socket_addr(
+            &original.endpoint,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        )
+        .filter(|addr| addr.port() != 0)
+        .map(|addr| (addr, original.runtime.pid));
+        let PeerSelectionOutcome::Unique { peer: selected, .. } =
+            established_service_peer_detailed(pid, registered_hint, None)
+        else {
+            return Err(windows_target_unverified());
+        };
+        let (address, service_pid) = (selected.endpoint, selected.pid);
         let expected = windows_socket_addr(&original.endpoint, address.ip())
             .ok_or_else(windows_target_unverified)?;
         if address != expected
             || service_pid != original.runtime.pid
             || (self.inner.process_fact)(service_pid) != Some(original.runtime.started_at_ms)
-            || (creation_filetime == 0 || process_creation(pid) != Some(creation_filetime))
+            || (creation_raw == 0 || process_creation(pid) != Some(creation_raw))
         {
             return Err(windows_target_unverified());
         }
@@ -3095,6 +4758,52 @@ impl NativeHub {
             .collect())
     }
 
+    #[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+    pub fn set_delivery_facts_for_tests(
+        &self,
+        facts: Arc<dyn super::lifecycle::delivery::DeliveryFacts>,
+    ) {
+        assert!(self.inner.delivery_facts.set(facts).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn delivery_facts(&self) -> Arc<dyn super::lifecycle::delivery::DeliveryFacts> {
+        #[cfg(feature = "opencode-coordinator-tests")]
+        if let Some(facts) = self.inner.delivery_facts.get() {
+            return facts.clone();
+        }
+        Arc::new(super::lifecycle::delivery::SystemFacts)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn delivery_membership(&self, sid: &str) -> u128 {
+        self.inner.observation.membership_revision(sid)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn delivery_windows(
+        &self,
+        sid: &str,
+    ) -> Option<Vec<crate::monitor::opencode_observation::WindowsOpened>> {
+        let (opened, unresolved) = self
+            .inner
+            .observation
+            .windows_write_set_checked(&self.inner.input.home, sid)?;
+        (!unresolved).then_some(opened)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn delivery_window(
+        &self,
+        sid: &str,
+        pid: u32,
+        key: &str,
+    ) -> Option<(super::binding_gate::LockedWindow, u64)> {
+        self.inner
+            .observation
+            .windows_opened_window(sid, pid, Some(key))
+    }
+
     pub(crate) fn registration_file(&self) -> &Path {
         &self.inner.input.state_file
     }
@@ -3117,8 +4826,18 @@ impl NativeHub {
         let observation = Arc::clone(&inner.observation);
         inner.gate_locked_window =
             Arc::new(move |session_id| observation.find_opened_window(session_id, None, false));
-        inner.gate_tui_fact =
-            Arc::new(crate::monitor::opencode_observation::production_process_fact);
+        inner.gate_tui_fact = Arc::new(|pid| {
+            #[cfg(target_os = "macos")]
+            {
+                use super::platform_target::{
+                    process_creation, terminal_presence, TerminalPresence,
+                };
+                if terminal_presence(pid, process_creation(pid)?) != TerminalPresence::Live {
+                    return None;
+                }
+            }
+            crate::monitor::opencode_observation::production_process_fact(pid)
+        });
         // G3 建形、H2 深化：生产三形态代际事实（macOS = sysinfo + libproc 双源
         // 交叉，四证据齐备才构成正向死亡证明；单源缺席/读取失败一律 fail-closed）。
         inner.generation_fact = Arc::new(production_generation_fact);
@@ -3322,6 +5041,27 @@ impl NativeHub {
             .generation_fact = generation_fact;
     }
 
+    #[cfg(all(target_os = "macos", any(test, feature = "opencode-coordinator-tests")))]
+    pub fn set_binary_creation_for_tests(
+        &mut self,
+        creation: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>,
+    ) {
+        Arc::get_mut(&mut self.inner)
+            .expect("test hub must not be shared")
+            .binary_creation = creation;
+    }
+
+    /// 清空本夹具中指定进程的成功缓存，让已经冻结的合法点击实际经过冷态解析。
+    #[cfg(all(target_os = "macos", any(test, feature = "opencode-coordinator-tests")))]
+    pub fn evict_binary_sha_for_tests(&self, pid: u32) {
+        for cache in [
+            &self.inner.semantic_sha_cache,
+            &self.inner.service_sha_cache,
+        ] {
+            cache.lock().unwrap().retain(|key, _| key.0 != pid);
+        }
+    }
+
     /// 仅测试：装配 echo-challenge 归属写门并注入全部环境缝（锁定窗口查询、TUI 进程
     /// 事实、窗口/轮询/控制文件根/时钟）。生产装配见 [`NativeHub::new`]；本入口不改变
     /// 判定分支——三件套评估与 fail-closed 编排走的都是 `binding_gate` 生产路径。
@@ -3344,6 +5084,11 @@ impl NativeHub {
         );
         inner.gate_locked_window = locked_window;
         inner.gate_tui_fact = tui_fact;
+        #[cfg(target_os = "macos")]
+        {
+            // 默认是隔离夹具中的稳定合成代际。真实进程夹具显式装回内核事实。
+            inner.binary_creation = Arc::new(|pid| Some(1_700_000_000_000_000 + u64::from(pid)));
+        }
         inner.tui_binary_sha = tui_binary_sha;
         inner.service_binary_sha = service_binary_sha;
         inner.binding_gate = Some(Arc::new(super::binding_gate::GateRuntime::with(
@@ -3354,29 +5099,27 @@ impl NativeHub {
         )));
     }
 
-    /// 启动生产服务插件桥：监听 `~/.tuvis/opencode-bridge/bridge.sock`，等待
-    /// OpenCode 服务内安装的插件连接。安装/重载插件由 GUI 命令负责；本方法只启动
-    /// 认证端。已有桥时幂等。R2 起桥只提供状态/诊断，不再是写门。
-    pub async fn start_production_bridge(&self) -> Result<(), String> {
-        let listener_token = {
-            #[cfg(windows)]
-            {
-                self.http_bound_token()
-            }
-            #[cfg(not(windows))]
-            {
-                0
-            }
-        };
-        self.start_production_bridge_for_listener(listener_token)
-            .await
+    /// 安装或重载只认命令开始时已绑定的监听；关闭后等待期间不能借用新代。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn begin_bridge_command(&self, desired: bool) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ownership = self.ownership_gate();
+        let token = self.http_bound_token();
+        if token == 0 {
+            return None;
+        }
+        let epoch = self.inner.bridge_generation.fetch_add(1, SeqCst) + 1;
+        self.inner.bridge_desired.store(desired, SeqCst);
+        Self::revoke_proof_locked(&ownership);
+        Some((token, epoch))
     }
 
     pub(crate) async fn start_production_bridge_for_listener(
         &self,
         listener_token: u64,
+        generation: u64,
     ) -> Result<(), String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if listener_token == 0 {
             return Err("HTTP listener is not bound".into());
         }
@@ -3390,6 +5133,7 @@ impl NativeHub {
             input,
             Arc::new(production_process_fact),
             listener_token,
+            generation,
         )
         .await
     }
@@ -3404,31 +5148,42 @@ impl NativeHub {
         if self.inner.isolated_observation_unavailable() {
             return Err("isolated hub requires a verified bridge backend".into());
         }
+        if !self.bridge_desired() {
+            return Ok(());
+        }
         let listener_token = {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 self.http_bound_token()
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 0
             }
         };
-        self.start_bridge_with_token(paths, input, process_fact, listener_token)
-            .await
+        self.start_bridge_with_token(
+            paths,
+            input,
+            process_fact,
+            listener_token,
+            self.bridge_epoch(),
+        )
+        .await
     }
 
-    async fn start_bridge_with_token(
+    pub(crate) async fn start_bridge_with_token(
         &self,
         paths: BridgePaths,
         input: super::types::DiscoveryInput,
         process_fact: ProcessFact,
         listener_token: u64,
+        generation: u64,
     ) -> Result<(), String> {
-        let generation = self.bridge_epoch();
+        if self.inner.isolated_observation_unavailable() {
+            return Err("isolated hub requires a verified bridge backend".into());
+        }
         if !self.bridge_desired() {
-            // 远控关闭/卸载后：只更新配置，不建管道。
-            return Ok(());
+            return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
         // 远控在线时桥只能发布给持有当前监听令牌的任务；零令牌说明本次不是
         // 一次已 bind 的监听，不能先建管道。
@@ -3456,7 +5211,7 @@ impl NativeHub {
         if !self.bridge_desired() || self.bridge_epoch() != generation {
             return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.http_bound_token() != listener_token {
             return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
@@ -3465,9 +5220,9 @@ impl NativeHub {
             self.ownership_gate().slot.clone()
         };
         if let Some(existing) = existing {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let same_listener = existing.listener_epoch == listener_token;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let same_listener = true;
             if same_listener && existing.epoch == generation && !existing.runtime.is_stopped() {
                 return Ok(());
@@ -3485,24 +5240,27 @@ impl NativeHub {
         if !self.bridge_desired() || self.bridge_epoch() != generation {
             return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.http_bound_token() != listener_token {
             return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
         }
+        let retired_store =
+            super::bridge_core::RetiredIncarnationStore::from_device_store(self.store().clone());
         #[cfg(windows)]
-        let runtime = BridgeRuntime::start_for_listener(
+        let runtime = BridgeRuntime::start_for_listener_with_retired_store(
             paths,
             input,
             process_fact,
             self.inner.hub_id,
             listener_token,
+            retired_store,
         )
         .await?;
-        // 非 Windows 的 Unix socket 桥没有端点所有权/监听撤销语义（shutdown 删除
-        // socket 即受检释放），沿用既有三参构造；hub_id 与监听令牌只服务 Windows
-        // 命名管道的 (owner, listener) 双重身份回收。
+        // 非 Windows 的 Unix socket 桥没有监听令牌回收语义，但共用同一套 SQLite 持久退役表。
         #[cfg(not(windows))]
-        let runtime = BridgeRuntime::start(paths, input, process_fact).await?;
+        let runtime =
+            BridgeRuntime::start_with_retired_store(paths, input, process_fact, retired_store)
+                .await?;
         // 安装与代际复核是同一次生命周期状态提交：迟到的 runtime 只能回收自己，
         // 不能替换/摘除此前已发布的新代 runtime。
         // 临界区内只做内存交换，**不 await**：被顶掉的旧实例带出临界区后再回收。
@@ -3513,22 +5271,22 @@ impl NativeHub {
             // 只允许「替换同监听中比自己更旧的实例」：更新代际或更新监听的 runtime
             // 都表明本次是迟到启动，必须放弃并回收自己，绝不能顶掉新桥。
             let listener_matches = {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     slot.as_ref()
                         .is_none_or(|owned| owned.listener_epoch == listener_token)
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     true
                 }
             };
             let listener_current = {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     self.http_bound_token() == listener_token
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     let _ = listener_token;
                     true
@@ -3545,7 +5303,7 @@ impl NativeHub {
                 let displaced = slot.replace(OwnedBridge {
                     // 重载只推进启停代际，HTTP 监听令牌不变；桥的监听所有权必须
                     // 单独锚定，旧监听退出时才不会漏掉重载后新建的桥。
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     listener_epoch: listener_token,
                     epoch: generation,
                     runtime: Arc::clone(&runtime),
@@ -3569,6 +5327,33 @@ impl NativeHub {
             .slot
             .as_ref()
             .map(|owned| Arc::clone(&owned.runtime))
+    }
+
+    /// 设置页只读快照。等待握手快照期间，监听或桥可能已换代。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) async fn bridge_diagnostics(&self) -> (Option<BridgeStatus>, bool) {
+        let token = self.http_bound_token();
+        if token == 0 {
+            return (None, false);
+        }
+        let runtime = self.bridge_runtime();
+        let status = match &runtime {
+            Some(runtime) => Some(runtime.status().await),
+            None => None,
+        };
+        let ownership = self.ownership_gate();
+        let current = ownership.slot.as_ref().is_some_and(|owned| {
+            owned.listener_epoch == token
+                && self.http_bound_token() == token
+                && !owned.runtime.is_stopped()
+                && runtime
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &owned.runtime))
+        });
+        (
+            status.filter(|_| current),
+            self.windows_bound_ready() == Some(token),
+        )
     }
 
     pub async fn bridge_status(&self) -> Option<BridgeStatus> {
@@ -3634,7 +5419,7 @@ impl NativeHub {
         let _ = token;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn reserve_http_bound_token(&self) -> u64 {
         let mut ownership = self.ownership_gate();
         loop {
@@ -3737,7 +5522,7 @@ impl NativeHub {
     /// 已持 ownership gate 时的发布实现（自然首启与同代重入共用）。
     ///
     /// 调用方必须已持锁：本函数只做内存读写，不取任何锁、不 await。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn publish_http_bound_locked(&self, token: u64) -> u64 {
         if token == 0 {
             return 0;
@@ -3807,13 +5592,14 @@ impl NativeHub {
     /// 注意：本函数只记录**停止意图**。HTTP/worker/桥可能仍未退出，因此它
     /// **不是**释放确认；回执裁剪只认 `HttpBindReceipt::release_confirmed`
     /// （由受检释放闭包置位），不能用水位代签。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn revoke_http_bound_token(&self, token: u64) {
         if token == 0 {
             return;
         }
         let ownership = self.ownership_gate();
         // 叶锁内仅按监听身份撤销原子证明。
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(owned) = ownership
             .slot
             .as_ref()
@@ -3821,6 +5607,7 @@ impl NativeHub {
         {
             owned.runtime.revoke_proof();
         }
+
         self.inner
             .http_bound_stopped
             .fetch_max(token, std::sync::atomic::Ordering::SeqCst);
@@ -3847,6 +5634,8 @@ impl NativeHub {
                 std::sync::atomic::Ordering::SeqCst,
             );
         }
+        drop(ownership);
+        self.retire_stale_s8_reads();
     }
 
     /// bind 成功后激活本次远控监听（自然首启 / 同代重入）。
@@ -3863,12 +5652,58 @@ impl NativeHub {
         self.activate_http_bound_token(token)
     }
 
-    #[cfg(windows)]
+    /// 受检释放失败时槽仍持有原令牌。只允许认领已经撤销且没有新监听接替的桥，
+    /// 无句柄重试不得把仍在线的另一个监听当成遗留项。
+    #[cfg(target_os = "macos")]
+    fn pending_macos_release_locked(&self, ownership: &OwnershipState) -> Option<u64> {
+        ownership
+            .slot
+            .as_ref()
+            .filter(|owned| {
+                owned.listener_epoch != 0
+                    && self.http_bound_token() == 0
+                    && owned.runtime.is_stopped()
+            })
+            .map(|owned| owned.listener_epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pending_macos_release(&self) -> Option<u64> {
+        self.pending_macos_release_locked(&self.ownership_gate())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_macos_listener(&self, token: u64) -> Result<u64, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ownership = self.ownership_gate();
+        if self.pending_macos_release_locked(&ownership).is_some() {
+            return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+        }
+        if self.inner.http_bound_tokens.load(SeqCst) != token || self.http_bound_token() == token {
+            return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
+        }
+        let epoch = self.publish_http_bound_locked(token);
+        if epoch == 0 {
+            return Err(BRIDGE_LIFECYCLE_SUPERSEDED.into());
+        }
+        Self::revoke_proof_locked(&ownership);
+        drop(ownership);
+        self.retire_stale_s8_reads();
+        Ok(epoch)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn publish_http_listener_once(&self, token: u64) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        let _state_guard = self.ownership_gate();
-        self.inner.http_bound_token.load(SeqCst) != token
-            && self.publish_http_bound_locked(token) != 0
+        let published = {
+            let _state_guard = self.ownership_gate();
+            self.inner.http_bound_token.load(SeqCst) != token
+                && self.publish_http_bound_locked(token) != 0
+        };
+        if published {
+            self.retire_stale_s8_reads();
+        }
+        published
     }
 
     /// 清空本代 HTTP 绑定事实；旧监听退出不能清掉新一代的已绑定标记。
@@ -3876,10 +5711,12 @@ impl NativeHub {
     /// 同 `revoke_http_bound_token`：推进的水位只是「本代不再在线」，不代表
     /// HTTP/worker/桥已受检释放——`release_confirmed` 由 DrainWork 释放闭包
     /// 单独置位，二者不得混用。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn clear_http_bound(&self, token: u64) {
         let ownership = self.ownership_gate();
         // 叶锁内仅按监听身份撤销原子证明。
+        #[cfg(windows)]
         if let Some(owned) = ownership
             .slot
             .as_ref()
@@ -3887,6 +5724,8 @@ impl NativeHub {
         {
             owned.runtime.revoke_proof();
         }
+        #[cfg(not(windows))]
+        let _ = &ownership;
         use std::sync::atomic::Ordering::SeqCst;
         if token != 0
             && self
@@ -3899,6 +5738,8 @@ impl NativeHub {
             self.inner.bridge_listener.store(0, SeqCst);
             self.inner.http_bound_active.store(0, SeqCst);
         }
+        drop(ownership);
+        self.retire_stale_s8_reads();
     }
 
     /// 当前在线监听的**代际**；0 表示 bind 尚未成功或监听已经退出。
@@ -3914,7 +5755,7 @@ impl NativeHub {
     }
 
     /// 当前在线监听的**令牌**；0 表示没有仍有效的监听任务。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn http_bound_token(&self) -> u64 {
         let token = self
             .inner
@@ -3926,7 +5767,7 @@ impl NativeHub {
         token
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn http_listener_token_live(&self, token: u64) -> bool {
         if token == 0
             || self
@@ -4155,7 +5996,7 @@ impl NativeHub {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn reopen_bridge_for_listener(&self, epoch: u64, token: u64) -> Option<u64> {
         use std::sync::atomic::Ordering::SeqCst;
         let _state_guard = self.ownership_gate();
@@ -4228,7 +6069,7 @@ impl NativeHub {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub async fn stop_http_listener_bridge_checked(
         &self,
         listener_epoch: u64,
@@ -4262,12 +6103,14 @@ impl NativeHub {
             owned.listener_epoch == listener_epoch && owned.epoch <= self.bridge_epoch()
         });
         if let Some(owned) = owned {
+            #[cfg(windows)]
             owned.runtime.revoke();
             tokio::time::timeout(BRIDGE_SHUTDOWN_WAIT, owned.runtime.shutdown_checked())
                 .await
                 .map_err(|_| "OPENCODE_BRIDGE_SHUTDOWN_TIMEOUT".to_string())??;
             self.remove_bridge_if_same(&owned);
         }
+        #[cfg(windows)]
         super::bridge::release_retired_for_owner(self.inner.hub_id, listener_epoch).await?;
         Ok(())
     }
@@ -4278,13 +6121,13 @@ impl NativeHub {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// 叶锁内仅撤销原子证明；非 Windows 保持原有空操作。
+    /// 叶锁内仅撤销原子证明，释放连接在闸外完成。
     fn revoke_proof_locked(ownership: &OwnershipState) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(owned) = ownership.slot.as_ref() {
             owned.runtime.revoke_proof();
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = ownership;
     }
 
@@ -4362,6 +6205,7 @@ impl NativeHub {
                 Some(candidate_client),
                 Some(lookup),
                 previewed.is_some(),
+                None,
             )
             .await
     }
@@ -4374,7 +6218,7 @@ impl NativeHub {
         target: &super::types::NativeTarget,
     ) -> Result<Option<super::binding_gate::LockedWindow>, NativeError> {
         self.inner
-            .verify_write_authority_using(target, None, None, false)
+            .verify_write_authority_using(target, None, None, false, None)
             .await
     }
 
@@ -4388,13 +6232,14 @@ impl NativeHub {
         &self,
         target: &super::types::NativeTarget,
         client: &Arc<NativeClient>,
+        probe: Option<&ProbeAuthorization<'_>>,
     ) -> Result<Option<super::binding_gate::LockedWindow>, NativeError> {
         // G1 捕获形态：直通 `verify_write_authority_using`（不经 `verify_write_authority`
         // 的 `map(|_| ())` 丢弃臂），把本轮回声验证通过的锁定窗口身份交给派发链，
         // 供最终派发事务做窗口 CAS。门未装配（测试逃逸）时 None ⇒ 不加窗条件，
         // 与既有语义逐字一致。
         self.inner
-            .verify_write_authority_using(target, Some(client), None, false)
+            .verify_write_authority_using(target, Some(client), None, false, probe)
             .await
     }
 
@@ -4452,11 +6297,9 @@ impl NativeHub {
     /// 仅测试：在派发链「写权链（回声验证）通过后、最终 claim/入队前」装配单次闸，
     /// 返回句柄供测试等待/放行（G1 换窗并发回归的确定性注入点）。生产恒直通。
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
-    pub fn arm_dispatch_preclaim_hold_for_tests(&mut self) -> Arc<DispatchPreclaimHold> {
+    pub fn arm_dispatch_preclaim_hold_for_tests(&self) -> Arc<DispatchPreclaimHold> {
         let hold = Arc::new(DispatchPreclaimHold::new());
-        Arc::get_mut(&mut self.inner)
-            .expect("test hub must not be shared")
-            .dispatch_preclaim_test_hold = Mutex::new(Some(Arc::clone(&hold)));
+        *self.inner.dispatch_preclaim_test_hold.lock().unwrap() = Some(Arc::clone(&hold));
         hold
     }
 
@@ -4580,14 +6423,17 @@ impl NativeHub {
         let generation_fact = generation_fact_from_two_state(Arc::clone(&process_fact));
         Self {
             inner: Arc::new(HubInner {
-                #[cfg(windows)]
+                #[cfg(any(windows, all(test, target_os = "macos")))]
                 hub_id: next_hub_id(),
                 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
                 coordinator_test_only: false,
-                #[cfg(all(windows, feature = "opencode-coordinator-tests"))]
+                #[cfg(all(
+                    any(windows, target_os = "macos"),
+                    feature = "opencode-coordinator-tests"
+                ))]
                 windows_send_test_evidence: Mutex::new(None),
                 #[cfg(all(
-                    windows,
+                    any(windows, target_os = "macos"),
                     not(test),
                     not(feature = "opencode-coordinator-tests"),
                     not(debug_assertions)
@@ -4624,6 +6470,12 @@ impl NativeHub {
                 input,
                 process_fact,
                 generation_fact,
+                #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+                launch_fixture: OnceLock::new(),
+                #[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+                delivery_facts: OnceLock::new(),
+                #[cfg(all(test, target_os = "macos"))]
+                launch_pids: OnceLock::new(),
                 service_conflict: service_conflict
                     .unwrap_or_else(|| Arc::new(production_service_conflict)),
                 explicit_scan,
@@ -4635,8 +6487,7 @@ impl NativeHub {
                 views: AtomicUsize::new(0),
                 state: Mutex::new(State::default()),
                 legacy_permits: Mutex::new(HashMap::new()),
-                action_permits: Mutex::new(HashMap::new()),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 windows_read_permits: Mutex::new(HashMap::new()),
                 candidate_pins: Mutex::new(HashMap::new()),
                 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
@@ -4652,31 +6503,37 @@ impl NativeHub {
                 http_bind_test_hold: Mutex::new(None),
                 ownership: std::sync::Mutex::new(OwnershipState {
                     slot: None,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     receipts: HashMap::new(),
                 }),
                 observed_revisions: Mutex::new(ObservedRevisionCache::default()),
+                observation_order: AtomicU64::new(0),
+                #[cfg(any(windows, target_os = "macos"))]
+                last_s8_stages: Mutex::new(S8Cache::default()),
+                last_connectivity_sigs: Mutex::new(HashMap::new()),
+                #[cfg(any(windows, target_os = "macos"))]
+                last_proxy_exempted: Mutex::new(HashMap::new()),
                 bridge_start: tokio::sync::Mutex::new(()),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 bridge_listener: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 http_bound_active: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 http_bound_token: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 http_bound_stopped: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 http_bound_tokens: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(any(test, feature = "opencode-coordinator-tests"))]
                 bridge_listener_slot: std::sync::Mutex::new(None),
                 bridge_desired: std::sync::atomic::AtomicBool::new(true),
                 bridge_generation: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 windows_seen_windows: Mutex::new(std::collections::HashMap::<
                     (String, u32),
                     windows_projection::SeenGenerations,
                 >::new()),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 windows_display_metadata: Mutex::new(Default::default()),
                 // 写门默认未装配；`new`（生产）构造后立即装配，
                 // `arm_binding_gate_for_tests` 是测试装配的唯一入口。
@@ -4693,25 +6550,38 @@ impl NativeHub {
                 service_binary_sha: Arc::new(
                     super::attribution_evidence::production_tui_binary_sha,
                 ),
+                #[cfg(target_os = "macos")]
+                binary_creation: Arc::new(super::platform_target::process_creation),
                 semantic_sha_cache: Mutex::new(HashMap::new()),
                 service_sha_cache: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    /// 获取同一动作 ID 的入口锁；已无使用者的弱引用按需清理。
+    /// 同一账本的独立 Hub 必须串行同一 ID。只在取得连接身份时持库锁，
+    /// 不在锁内等待许可，弱引用随下一次获取回收。
     pub(crate) fn action_permit(&self, action_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut permits = self
-            .inner
-            .action_permits
+        self.store()
+            .with(|conn| Self::action_permit_conn(conn, action_id))
+    }
+
+    pub(crate) fn action_permit_conn(
+        conn: &rusqlite::Connection,
+        action_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        type Permits = HashMap<(RecoveryLedger, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
+        static PERMITS: OnceLock<Mutex<Permits>> = OnceLock::new();
+        let key = (RecoveryLedger::of(conn), action_id.to_owned());
+        let mut permits = PERMITS
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         permits.retain(|_, permit| permit.strong_count() > 0);
-        if let Some(permit) = permits.get(action_id).and_then(std::sync::Weak::upgrade) {
+        if let Some(permit) = permits.get(&key).and_then(std::sync::Weak::upgrade) {
             return permit;
         }
         let permit = Arc::new(tokio::sync::Mutex::new(()));
-        permits.insert(action_id.to_string(), Arc::downgrade(&permit));
+        permits.insert(key, Arc::downgrade(&permit));
         permit
     }
 
@@ -4747,6 +6617,7 @@ impl NativeHub {
     /// 两行都认领成功的派发才调用；返回的守卫在派发收敛/取消/失败时释放。
     pub(crate) fn register_prioritize_pair(
         &self,
+        conn: &rusqlite::Connection,
         target: &str,
         control: &str,
     ) -> PrioritizePairGuard {
@@ -4755,10 +6626,18 @@ impl NativeHub {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(target.to_string(), control.to_string());
+        let pair = Arc::new(ActiveLedgerPair {
+            ledger: RecoveryLedger::of(conn),
+            target: target.to_owned(),
+            control: control.to_owned(),
+        });
+        ACTIVE_LEDGER_PAIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pair.clone());
         PrioritizePairGuard {
             inner: Arc::clone(&self.inner),
-            target: target.to_string(),
-            control: control.to_string(),
+            pair,
         }
     }
 
@@ -4800,7 +6679,7 @@ impl NativeHub {
     /// 终验与写入，换代就不可能被夹在中间。调用方**不得**在持锁期间 await 或发
     /// 网络请求——本访问器只用于纯内存校验 + 本地账本写入。
     /// 仅 Windows 动作结算出口（`opencode_native::actions` 的 `windows_action_exit`）使用。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn inner_state_lock_for_settlement(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state_lock()
     }
@@ -4872,7 +6751,7 @@ impl NativeHub {
         snapshot: &DispatchSnapshot,
     ) -> Result<(), NativeError> {
         self.inner.ensure_epoch(snapshot.read_epoch)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if snapshot.source_client.verified_peer().is_some() {
             return self.windows_reread_dispatch_pending(snapshot).await;
         }
@@ -4940,7 +6819,10 @@ impl NativeHub {
 
     // 实际调用方 actions.rs 的 windows_send_action_result 为 #[cfg(windows)]，且调用点 cfg(any(test, feature))，
     // 按实际引用收紧到 all(windows, any(test, feature))：非 Windows lib 不再编译此死方法。
-    #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        any(test, feature = "opencode-coordinator-tests")
+    ))]
     pub(crate) fn run_windows_action_before_settle_hook(&self) {
         let hook = self
             .inner
@@ -5009,6 +6891,16 @@ impl NativeHub {
         self.inner.ensure_live()?;
         let raw = self.inner.refresh_raw_pinned(session, expected).await?;
         Ok(DispatchSnapshot {
+            #[cfg(target_os = "macos")]
+            initial_mode: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            shared_session: false,
+            #[cfg(target_os = "macos")]
+            window_scope_revision: None,
+            native_directory: raw.native_directory,
+            native_project_id: raw.native_project_id,
+            #[cfg(target_os = "macos")]
+            creation: raw.creation,
             source_client: raw.source_client,
             read_epoch: self.inner.epoch(),
             target: raw.target,
@@ -5017,6 +6909,8 @@ impl NativeHub {
             contract_steer: raw.contract_steer,
             contract_sha256: raw.contract_sha256,
             binding_token: raw.binding_token,
+            retract: raw.retract,
+            ambiguous_first_ids: raw.ambiguous_first_ids,
             records: raw.records,
             complete: raw.complete,
             pending: raw.pending,
@@ -5042,7 +6936,7 @@ impl NativeHub {
         token: &str,
     ) -> Option<NativeTarget> {
         // Windows 的视图发布在按窗口分槽的来源表里，不走单槽 `state.sessions`。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some((_, target)) = self.cached_windows_context_for_binding(session_id, token) {
             return Some(target);
         }
@@ -5057,7 +6951,7 @@ impl NativeHub {
         session_id: &str,
         token: &str,
     ) -> Option<(Session, NativeTarget)> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(context) = self.cached_windows_context_for_binding(session_id, token) {
             return Some(context);
         }
@@ -5370,7 +7264,7 @@ impl NativeHub {
                 "agent view session directory mismatch",
             ));
         }
-        let current = root.get("agent").and_then(Value::as_str).map(str::to_owned);
+        let current = checked_session_agent(root, &source.client, &source.contract_sha256).await?;
         let model = session_model_from(&value);
         let query = [(
             SCOPE_QUERY_KEY.to_string(),
@@ -5404,51 +7298,7 @@ impl NativeHub {
                 "agent list directory mismatch",
             ));
         }
-        let agents = list
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| NativeError::new(codes::OC_CONTRACT_MISSING, "agent list is invalid"))?;
-        if agents.iter().any(|agent| {
-            agent.get("id").and_then(Value::as_str).is_none()
-                || agent.get("name").and_then(Value::as_str).is_none()
-                || agent.get("hidden").and_then(Value::as_bool).is_none()
-                || !matches!(
-                    agent.get("mode").and_then(Value::as_str),
-                    Some("primary" | "subagent" | "all")
-                )
-        }) {
-            return Err(NativeError::new(
-                codes::OC_CONTRACT_MISSING,
-                "agent list is invalid",
-            ));
-        }
-        let options = agents
-            .iter()
-            .filter(|agent| agent.get("mode").and_then(Value::as_str) == Some("primary"))
-            .filter(|agent| agent.get("hidden").and_then(Value::as_bool) != Some(true))
-            .filter(|agent| {
-                agent
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(agent_id_shape_ok)
-            })
-            .filter_map(|agent| {
-                let id = agent.get("id")?.as_str()?.to_string();
-                let name = agent
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_string();
-                Some(NativeAgentOption {
-                    id,
-                    name,
-                    description: agent
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                })
-            })
-            .collect();
+        let options = primary_agents(&list, directory)?;
         // 展示名解析也是**额外一次读**：必须发生在身份终验**之前**，否则目录读回后服务
         // 换代，这份展示名就不再被任何终验覆盖（挂在旧代际上的展示信息）。
         let model_name = match model.as_ref() {
@@ -5482,6 +7332,7 @@ impl NativeHub {
             ));
         }
         Ok(NativeAgentView {
+            unspecified: current.is_none(),
             current,
             options,
             model,
@@ -6082,6 +7933,8 @@ impl NativeHub {
                         descriptor,
                         client,
                         capabilities: op_contract.operations,
+                        forms_readable: op_contract.forms_readable,
+                        permissions_readable: op_contract.permissions_readable,
                         contract_attachments: op_contract.attachments,
                         contract_steer: op_contract.steer,
                         contract_sha256: super::client::contract_sha256(&openapi),
@@ -6241,7 +8094,7 @@ impl NativeHub {
                     return Ok(None);
                 }
                 let claimed =
-                    crate::database::dao::opencode_actions::claim_route_and_pin_in_transaction(
+                    crate::database::dao::opencode_actions::claim_route_and_pin_for_actor_in_transaction(
                         &tx,
                         &target,
                         true,
@@ -6249,6 +8102,7 @@ impl NativeHub {
                         true,
                         Some(&route_before),
                         pinned_row.as_ref(),
+                        candidate.map(|(_, dev)| dev),
                     )?;
                 if !claimed {
                     return Ok(None);
@@ -6528,27 +8382,47 @@ pub(crate) fn production_service_conflict(_directory: &Path) -> bool {
 }
 
 /// 恢复裸启动除了不能有多个服务，还要证明可见的唯一服务就是本次核验的登记进程。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn production_sole_service_is(expected_pid: u32) -> bool {
     let (pids, unreadable) = production_service_roster();
-    !unreadable && pids.as_slice() == [expected_pid]
+    sole_service_is(&pids, unreadable, expected_pid)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn sole_service_is(pids: &[u32], unreadable: bool, expected_pid: u32) -> bool {
+    !unreadable && pids == [expected_pid]
 }
 
 fn production_service_roster() -> (Vec<u32>, bool) {
-    let system = sysinfo::System::new_all();
-    // J6：排除候选 .app 内内嵌 serve。Windows 的构建输出目录不是 .app，不能用
-    // 共同祖先路径排除真实 CLI 服务。
-    let self_exe = std::env::current_exe().ok();
-    let is_candidate_bundle_serve = |process: &sysinfo::Process| -> bool {
-        !cfg!(windows)
-            && self_exe
-                .as_ref()
-                .and_then(|own| {
-                    process
-                        .exe()
-                        .map(|exe| exe.starts_with(own.ancestors().nth(3).unwrap_or(own.as_path())))
-                })
-                .unwrap_or(false)
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(owned) = crate::adapter::r3_launch_scope() {
+        if owned.is_empty() {
+            return (Vec::new(), true);
+        }
+        return service_roster(sysinfo::ProcessesToUpdate::Some(&owned));
+    }
+    service_roster(sysinfo::ProcessesToUpdate::All)
+}
+
+fn service_roster(selection: sysinfo::ProcessesToUpdate<'_>) -> (Vec<u32>, bool) {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        selection,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_exe(sysinfo::UpdateKind::Always),
+    );
+    // J6 只排除实际应用包内的内嵌服务，debug 构建目录没有该资格。
+    let own = std::env::current_exe().ok();
+    let bundle = own
+        .as_deref()
+        .and_then(|path| path.ancestors().nth(3))
+        .filter(|path| {
+            cfg!(target_os = "macos") && path.extension().is_some_and(|ext| ext == "app")
+        });
+    let is_candidate_bundle_serve = |process: &sysinfo::Process| {
+        bundle.is_some_and(|root| process.exe().is_some_and(|exe| exe.starts_with(root)))
     };
     let mut pids = Vec::new();
     let mut unreadable = false;
@@ -6810,7 +8684,10 @@ impl HubInner {
         let row = self
             .store
             .with(|conn| {
-                crate::database::dao::opencode_pinned_windows::ensure_table_conn(conn)?;
+                // 旧库首次读不得迁移。缺表等同无持久 pin，active 路由仍由下游严格拒绝。
+                if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='opencode_native_pinned_windows')", [], |r| r.get::<_, bool>(0))? {
+                    return Ok(None);
+                }
                 crate::database::dao::opencode_pinned_windows::pinned_window_conn(
                     conn,
                     &target.session_id,
@@ -6958,6 +8835,55 @@ impl HubInner {
             }
             _ => Arc::clone(&self.gate_locked_window),
         }
+    }
+
+    #[cfg(not(windows))]
+    fn verify_legacy_window_scope(
+        &self,
+        target: &NativeTarget,
+        locked: &super::binding_gate::LockedWindow,
+    ) -> Result<(), NativeError> {
+        if (self.gate_tui_fact)(locked.pid) != Some(locked.started_at_ms) {
+            return Err(NativeError::new(
+                codes::OC_GATE_PID_UNVERIFIED,
+                "locked tui exited or regenerated",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (windows, unresolved) = self
+                .observation
+                .windows_write_set_checked(&self.input.home, &target.session_id)
+                .ok_or_else(|| {
+                    NativeError::new(codes::OC_READ_BUSY, "window observations changed")
+                })?;
+            // 同 SID 存在未决观察时，先证明原窗仍是当前窗。仅原窗失联不能
+            // 声称原窗已观察到，也不能据此提示用户去关闭另一扇窗。
+            if unresolved
+                && !windows
+                    .iter()
+                    .any(|w| w.pid == locked.pid && w.boot == locked.boot)
+            {
+                return Err(NativeError::new(
+                    codes::OC_BINDING_STALE,
+                    "the selected window is no longer observed",
+                ));
+            }
+            if unresolved || windows.iter().any(|w| w.pid != locked.pid) {
+                return Err(super::managed_admission::shared_window_scope());
+            }
+        }
+        let current = (self.gate_locked_window)(&target.session_id);
+        if current.as_ref().is_some_and(|w| w.pid != locked.pid) {
+            return Err(super::managed_admission::shared_window_scope());
+        }
+        if current.as_ref() != Some(locked) {
+            return Err(NativeError::new(
+                codes::OC_BINDING_STALE,
+                "the original window no longer observes this session",
+            ));
+        }
+        self.reject_reloaded_window(target, Some(locked))
     }
 
     /// 新鲜的同窗观察只可否定旧插件身份。换窗、进程换代或无观察仍走既有写门。
@@ -7165,71 +9091,70 @@ impl HubInner {
         Ok(())
     }
 
-    /// 构建 SHA 的每代际缓存：键 = 锚定进程身份 (pid, 启动毫秒)。同代际进程存活期
-    /// 二进制不变 → 只算一次；PID 复用换启动时刻即新键。**只缓存成功值**：失败形态
-    /// 可能瞬态（读失败/超时），下一轮重算——绝不让一次失败钉死整个代际的可用性
-    ///（fail-closed 每轮保持，恢复即放行，见 T4/单测 `admission_resolution_failure_
-    /// is_fail_closed_and_not_cached`）。
-    pub(super) fn tui_binary_sha_cached(&self, pid: u32, started_at_ms: i64) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    fn mac_binary_processes(&self, window: u32, service: u32) -> Option<[(u32, u64); 2]> {
+        Some([
+            (window, self.binary_process_creation(window)?),
+            (service, self.binary_process_creation(service)?),
+        ])
+    }
+
+    fn binary_process_creation(&self, pid: u32) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            (self.binary_creation)(pid).filter(|creation| *creation != 0)
+        }
+        #[cfg(windows)]
+        {
+            super::platform_target::process_creation(pid)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = pid;
+            Some(0)
+        }
+    }
+
+    /// 缓存成功值。读镜像和命中缓存都要在返回前复核原生创建代际。
+    fn binary_sha_cached(
+        &self,
+        pid: u32,
+        started_at_ms: i64,
+        cache: &Mutex<HashMap<(u32, i64, u64), String>>,
+        resolve: &super::attribution_evidence::TuiBinarySha,
+    ) -> Option<String> {
         if self.isolated_observation_unavailable() {
             return None;
         }
-        let mut cache = self
-            .semantic_sha_cache
+        let mut cache = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        #[cfg(windows)]
-        let creation = super::windows_target::process_creation(pid)?;
-        #[cfg(not(windows))]
-        let creation = 0;
+        let creation = self.binary_process_creation(pid)?;
         let key = (pid, started_at_ms, creation);
-        if let Some(sha) = cache.get(&key) {
-            #[cfg(windows)]
-            if super::windows_target::process_creation(pid) != Some(creation) {
-                return None;
-            }
-            return Some(sha.clone());
-        }
-        let sha = (self.tui_binary_sha)(pid)?;
-        #[cfg(windows)]
-        if super::windows_target::process_creation(pid) != Some(creation) {
+        let sha = cache.get(&key).cloned().or_else(|| resolve(pid))?;
+        if sha.is_empty() || self.binary_process_creation(pid) != Some(creation) {
             return None;
         }
-        cache.insert(key, sha.clone());
+        cache.entry(key).or_insert_with(|| sha.clone());
         Some(sha)
     }
 
-    /// M2 服务构建 SHA 的每代际缓存：键 = 服务进程 (pid, 启动毫秒)——与 TUI 缓存
-    ///（`semantic_sha_cache`）分表：两者是不同进程，键语义不同（服务代际锚 =
-    /// descriptor.runtime；TUI 代际锚 = 锁定窗口身份），同代际只算一次、只缓存
-    /// 成功值的惯例逐字同源（失败瞬态不钉死代际，见 `tui_binary_sha_cached`）。
+    pub(super) fn tui_binary_sha_cached(&self, pid: u32, started_at_ms: i64) -> Option<String> {
+        self.binary_sha_cached(
+            pid,
+            started_at_ms,
+            &self.semantic_sha_cache,
+            &self.tui_binary_sha,
+        )
+    }
+
     pub(super) fn service_binary_sha_cached(&self, pid: u32, started_at_ms: i64) -> Option<String> {
-        if self.isolated_observation_unavailable() {
-            return None;
-        }
-        let mut cache = self
-            .service_sha_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        #[cfg(windows)]
-        let creation = super::windows_target::process_creation(pid)?;
-        #[cfg(not(windows))]
-        let creation = 0;
-        let key = (pid, started_at_ms, creation);
-        if let Some(sha) = cache.get(&key) {
-            #[cfg(windows)]
-            if super::windows_target::process_creation(pid) != Some(creation) {
-                return None;
-            }
-            return Some(sha.clone());
-        }
-        let sha = (self.service_binary_sha)(pid)?;
-        #[cfg(windows)]
-        if super::windows_target::process_creation(pid) != Some(creation) {
-            return None;
-        }
-        cache.insert(key, sha.clone());
-        Some(sha)
+        self.binary_sha_cached(
+            pid,
+            started_at_ms,
+            &self.service_sha_cache,
+            &self.service_binary_sha,
+        )
     }
 
     /// **写权链**（H03 C1 接通）：三互证前置 → echo-challenge 归属证明 → ACK 后终验。
@@ -7246,7 +9171,7 @@ impl HubInner {
         target: &super::types::NativeTarget,
         client: Option<&Arc<NativeClient>>,
     ) -> Result<(), NativeError> {
-        self.verify_write_authority_using(target, client, None, false)
+        self.verify_write_authority_using(target, client, None, false, None)
             .await
             .map(|_| ())
     }
@@ -7265,8 +9190,230 @@ impl HubInner {
         client: Option<&Arc<NativeClient>>,
         lookup: Option<super::binding_gate::LockedWindowLookup>,
         require_current_window: bool,
+        probe: Option<&ProbeAuthorization<'_>>,
     ) -> Result<Option<super::binding_gate::LockedWindow>, NativeError> {
         let descriptor = self.verify_service_preconditions(target).await?;
+        #[cfg(target_os = "macos")]
+        if self.binding_gate.is_some() {
+            // C5：若已存在固定/锁定窗口，physical_v2 绝不得静默切向同 SID 另一窗口。
+            let locked_lookup = match lookup.as_ref() {
+                Some(lookup) => lookup.clone(),
+                None => self.locked_window_for_write(target),
+            };
+            let frozen_locked = locked_lookup(target.session_id.as_str());
+            let hint_pid = frozen_locked.as_ref().map(|w| w.pid);
+            match super::macos_send::resolve_macos_window_track(
+                &self.input,
+                &|path| self.read_service_registration(path),
+                &*self.process_fact,
+                target.session_id.as_str(),
+                hint_pid,
+            ) {
+                super::macos_send::MacosTrackResolution::ReadOnly(err) => {
+                    return Err(err);
+                }
+                super::macos_send::MacosTrackResolution::PhysicalV2 {
+                    tui_pid,
+                    tui_creation_us,
+                    tui_boot,
+                    tui_started_ms,
+                    peer,
+                    descriptor: resolved_desc,
+                } => {
+                    // C5：严格校验解析出的窗口与锁定窗口的 pid / started_at_ms / boot 完全一致。
+                    if let Some(expected_locked) = frozen_locked.as_ref() {
+                        if expected_locked.pid != tui_pid
+                            || expected_locked.started_at_ms != tui_started_ms
+                            || expected_locked.boot.as_deref() != Some(tui_boot.as_str())
+                        {
+                            return Err(NativeError::new(
+                                codes::OC_ROUTE_WINDOW_MISMATCH,
+                                "physical_v2 resolved window does not match locked window",
+                            ));
+                        }
+                    }
+                    // 单一核心物理归属终验：不查 H02 登记表、不发 echo 探针。
+                    if super::binding_key_macos::check_published_macos_binding_key_state(
+                        &self.store,
+                    )
+                    .is_err()
+                    {
+                        return Err(NativeError::new(
+                            codes::OC_BINDING_KEY_UNAVAILABLE,
+                            "binding key unavailable",
+                        ));
+                    }
+                    if resolved_desc.runtime != target.runtime {
+                        return Err(NativeError::new(
+                            codes::OC_GENERATION_MISMATCH,
+                            "physical_v2 service runtime mismatch",
+                        ));
+                    }
+                    if !super::macos_send::is_observed_window_unique_with_fact(
+                        tui_pid,
+                        &target.session_id,
+                        &*self.process_fact,
+                    ) {
+                        return Err(NativeError::new(
+                            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                            "window observation is not unique for session",
+                        ));
+                    }
+                    let bridge = self
+                        .ownership
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .slot
+                        .as_ref()
+                        .map(|owned| Arc::clone(&owned.runtime))
+                        .ok_or_else(|| {
+                            NativeError::new(
+                                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                                "unix bridge v2 is required for physical_v2 writes",
+                            )
+                        })?;
+                    let confirmed = bridge
+                        .confirm_session_for(peer, &target.session_id, &target.directory)
+                        .await?;
+                    if confirmed.runtime != target.runtime || confirmed.location != target.directory
+                    {
+                        return Err(NativeError::new(
+                            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                            "bridge v2 confirmation mismatch",
+                        ));
+                    }
+                    let tui_sha = super::macos_process::process_executable_sha256(tui_pid)
+                        .ok_or_else(|| {
+                            NativeError::new(
+                                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                                "tui executable sha256 unavailable",
+                            )
+                        })?;
+                    let srv_sha = super::macos_process::process_executable_sha256(peer.pid)
+                        .ok_or_else(|| {
+                            NativeError::new(
+                                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                                "service executable sha256 unavailable",
+                            )
+                        })?;
+                    let _ = (tui_sha, srv_sha);
+                    // 同连接 acceptor 终验 + 重读 /api/info。
+                    let mut conn = super::client::VerifiedHttpConnection::connect(peer).await?;
+                    let mut info_url = resolved_desc.endpoint.clone();
+                    info_url.set_path(INFO_PATH);
+                    let req = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|_| {
+                            NativeError::new(
+                                codes::OC_TRANSPORT_FAILED,
+                                "build info request failed",
+                            )
+                        })?
+                        .get(info_url)
+                        .basic_auth("opencode", Some(&resolved_desc.password))
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .build()
+                        .map_err(|_| {
+                            NativeError::new(codes::OC_ENDPOINT_INVALID, "invalid info request")
+                        })?;
+                    let (status, bytes) = conn
+                        .exchange_checked(
+                            req,
+                            std::time::Duration::from_secs(5),
+                            super::client::MAX_RESPONSE_BYTES,
+                            || Ok(()),
+                        )
+                        .await?;
+                    if !(200..300).contains(&status) {
+                        return Err(NativeError::new(codes::OC_HTTP_STATUS, "/api/info failed"));
+                    }
+                    let info: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                        NativeError::new(codes::OC_RESPONSE_INVALID, "invalid /api/info json")
+                    })?;
+                    super::discovery::verify_service_info(&info, &resolved_desc)?;
+                    if super::macos_process::process_creation(peer.pid) != Some(peer.creation)
+                        || super::macos_process::process_creation(tui_pid) != Some(tui_creation_us)
+                    {
+                        return Err(NativeError::new(
+                            codes::OC_GENERATION_MISMATCH,
+                            "process microsecond creation drifted during verification",
+                        ));
+                    }
+                    let locked = super::binding_gate::LockedWindow {
+                        pid: tui_pid,
+                        started_at_ms: tui_started_ms,
+                        boot: Some(tui_boot),
+                    };
+                    if require_current_window {
+                        self.recheck_previewed_window(target, &locked)?;
+                    } else {
+                        self.reject_reloaded_window(target, Some(&locked))?;
+                    }
+                    return Ok(Some(locked));
+                }
+                super::macos_send::MacosTrackResolution::H02Legacy => {}
+                super::macos_send::MacosTrackResolution::NoObservation => {
+                    // 缺实时原窗证据不能仅凭持久 pin 触发旧回声探针。
+                    if frozen_locked.is_some()
+                        && (self.gate_locked_window)(&target.session_id).is_none()
+                    {
+                        return Err(NativeError::new(
+                            codes::OC_BINDING_STALE,
+                            "the original window is no longer observed",
+                        ));
+                    }
+                    // 已存在持久化 `physical_v2` 记录的会话，观察瞬态过期/缺席时必须
+                    // fail-closed 拒写，严禁隐式滑回旧 H02 路径。
+                    let has_physical_v2 = self
+                        .store
+                        .with(|conn| -> rusqlite::Result<bool> {
+                            let has_table = |name: &str| -> rusqlite::Result<bool> {
+                                conn.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                                    [name],
+                                    |r| r.get(0),
+                                )
+                            };
+                            let in_actions = if has_table("opencode_native_actions")? {
+                                conn.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM opencode_native_actions WHERE session_id=?1 AND attribution_track=?2)",
+                                    rusqlite::params![
+                                        target.session_id.as_str(),
+                                        crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2,
+                                    ],
+                                    |r| r.get(0),
+                                )?
+                            } else {
+                                false
+                            };
+                            if in_actions {
+                                return Ok(true);
+                            }
+                            if has_table("opencode_outbox")? {
+                                conn.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM opencode_outbox WHERE session_id=?1 AND attribution_track=?2)",
+                                    rusqlite::params![
+                                        target.session_id.as_str(),
+                                        crate::database::dao::opencode_actions::ATTRIBUTION_TRACK_PHYSICAL_V2,
+                                    ],
+                                    |r| r.get(0),
+                                )
+                            } else {
+                                Ok(false)
+                            }
+                        })
+                        .unwrap_or(true);
+                    if has_physical_v2 {
+                        return Err(NativeError::new(
+                            codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                            "physical_v2 observation unavailable",
+                        ));
+                    }
+                }
+            }
+        }
         match self.binding_gate.as_ref() {
             Some(gate) => {
                 // M2（复审「准入与实际回声分两次选窗」）：锁定窗口解析提到准入
@@ -7304,6 +9451,17 @@ impl HubInner {
                         "the target session is the binding gate probe",
                     ));
                 }
+                if let Some(check) = probe {
+                    check(
+                        &descriptor,
+                        locked_window.as_ref().ok_or_else(|| {
+                            NativeError::new(
+                                codes::OC_BINDING_STALE,
+                                "original first-message window missing",
+                            )
+                        })?,
+                    )?;
+                }
                 let transport = super::binding_gate::GateTransport::for_client(
                     Arc::clone(&client),
                     target.directory.clone(),
@@ -7317,12 +9475,18 @@ impl HubInner {
                         &target.directory,
                         locked_window.as_ref(),
                         &self.gate_tui_fact,
-                        |locked| {
-                            if require_current_window {
-                                self.recheck_previewed_window(target, locked)
-                            } else {
-                                self.reject_reloaded_window(target, Some(locked))
+                        |locked, step| {
+                            if step == super::binding_gate::ProbeStep::Acquired {
+                                if require_current_window {
+                                    self.recheck_previewed_window(target, locked)?;
+                                } else {
+                                    self.reject_reloaded_window(target, Some(locked))?;
+                                }
                             }
+                            if let Some(check) = probe {
+                                check(&descriptor, locked)?;
+                            }
+                            Ok(())
                         },
                     )
                     .await?;
@@ -7340,6 +9504,10 @@ impl HubInner {
                         codes::OC_GATE_PID_UNVERIFIED,
                         "locked tui exited or regenerated after the ack",
                     ));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(locked) = &verified_window {
+                    self.verify_legacy_window_scope(target, locked)?;
                 }
                 Ok(verified_window)
             }
@@ -7405,7 +9573,7 @@ impl HubInner {
             state.source_revision = state.source_revision.wrapping_add(1);
         }
         state.sessions.clear();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         state.windows_sources.clear();
     }
 
@@ -7502,6 +9670,8 @@ impl HubInner {
                 descriptor,
                 client,
                 capabilities: op_contract.operations,
+                forms_readable: op_contract.forms_readable,
+                permissions_readable: op_contract.permissions_readable,
                 contract_attachments: op_contract.attachments,
                 contract_steer: op_contract.steer,
                 contract_sha256: super::client::contract_sha256(&openapi),
@@ -7535,6 +9705,30 @@ impl HubInner {
             // 单槽路径没有 Windows 窗口关联，不得将窗口核对退化为裸 session id。
             return Err(windows_target_unverified());
         }
+        #[cfg(target_os = "macos")]
+        if self.binding_gate.is_some() {
+            // 7B 双轨硬互斥：真实观察窗口先定 argv 与物理回环对端；managed+registered
+            // 唯一走物理归属链（任一步失败直接拒写，绝不回退 discover_explicit_service）。
+            let hint_pid = (self.gate_locked_window)(session_id).map(|w| w.pid);
+            match super::macos_send::resolve_macos_window_track(
+                &self.input,
+                &|path| self.read_service_registration(path),
+                &*self.process_fact,
+                session_id,
+                hint_pid,
+            ) {
+                super::macos_send::MacosTrackResolution::PhysicalV2 { descriptor, .. } => {
+                    return Ok(*descriptor);
+                }
+                super::macos_send::MacosTrackResolution::ReadOnly(err) => {
+                    return Err(err);
+                }
+                super::macos_send::MacosTrackResolution::H02Legacy => {
+                    return self.discover_explicit_service(session_id).await;
+                }
+                super::macos_send::MacosTrackResolution::NoObservation => {}
+            }
+        }
         match discover(
             &self.input,
             &|path| self.read_service_registration(path),
@@ -7548,7 +9742,30 @@ impl HubInner {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    async fn read_discovered_info(
+        descriptor: &ServiceDescriptor,
+        peer: super::platform_target::VerifiedPeer,
+        created: Option<(&ServiceDescriptor, u64)>,
+    ) -> Result<Value, NativeError> {
+        if let Some((original, creation)) = created {
+            if !same_service_descriptor(original, descriptor)
+                || descriptor.explicit
+                || peer.creation != creation
+                || peer.pid != original.runtime.pid
+                || windows_socket_addr(&original.endpoint, peer.address.ip()) != Some(peer.address)
+            {
+                return Err(NativeError::new(
+                    codes::OC_GENERATION_MISMATCH,
+                    "the delivered OpenCode service changed before its first read",
+                ));
+            }
+        }
+        let client = NativeClient::new_windows_at(descriptor.clone(), peer)?;
+        client.read_json(INFO_PATH, &[]).await
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     async fn discover_windows_window(
         &self,
         session_id: &str,
@@ -7556,27 +9773,79 @@ impl HubInner {
     ) -> Result<
         (
             ServiceDescriptor,
-            super::windows_target::VerifiedPeer,
+            super::platform_target::VerifiedPeer,
             Value,
         ),
         NativeError,
     > {
-        use super::windows_target::{
-            credential_source, established_service_peer, process_creation, CredentialSource,
-            VerifiedPeer,
+        self.discover_windows_window_for(session_id, window, None)
+            .await
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    async fn discover_windows_window_for(
+        &self,
+        session_id: &str,
+        window: &super::binding_gate::LockedWindow,
+        created: Option<(&ServiceDescriptor, u64)>,
+    ) -> Result<
+        (
+            ServiceDescriptor,
+            super::platform_target::VerifiedPeer,
+            Value,
+        ),
+        NativeError,
+    > {
+        use super::platform_target::{
+            credential_source, established_service_peer_detailed, peer_reject_reason_word,
+            process_creation, CredentialSource, PeerSelectionOutcome, VerifiedPeer,
         };
 
         if self.isolated_observation_unavailable() {
             return Err(windows_target_unverified());
         }
         let tui_creation = process_creation(window.pid).ok_or_else(windows_target_unverified)?;
-        let actual = established_service_peer(window.pid).ok_or_else(windows_target_unverified)?;
+        let explicit = windows_explicit_endpoint(window.pid)?;
+        let registered_hint = windows_registered_identity_hint(&self.input, &*self.process_fact);
+        let explicit_hint = explicit.as_ref().and_then(|url| {
+            windows_socket_addr(url, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        });
+        let selected =
+            match established_service_peer_detailed(window.pid, registered_hint, explicit_hint) {
+                PeerSelectionOutcome::Unique { peer: selected, .. } => selected,
+                PeerSelectionOutcome::Rejected(reason) => {
+                    #[cfg(target_os = "macos")]
+                    return Err(NativeError::new(
+                        codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                        &format!("tcp_peer_rejected:{}", peer_reject_reason_word(reason)),
+                    ));
+                    #[cfg(windows)]
+                    {
+                        let _ = reason;
+                        return Err(windows_target_unverified());
+                    }
+                }
+            };
+        let actual = (selected.endpoint, selected.pid);
         let peer = VerifiedPeer {
             address: actual.0,
             pid: actual.1,
             creation: process_creation(actual.1).ok_or_else(windows_target_unverified)?,
         };
-        let explicit = windows_explicit_endpoint(window.pid)?;
+        // 登记/凭据可能属于旧服务，发现会在进入后续终验前失败。保留这一拍
+        // 已证的唯一对端，仅在与当前读取原锚冲突时额外校验原窗代际和登记。
+        #[cfg(target_os = "macos")]
+        windows_projection::record_read_peer(session_id, window, tui_creation, peer, || {
+            process_creation(window.pid) == Some(tui_creation)
+                && self
+                    .observed_window_for_pid(session_id, window.pid)
+                    .as_ref()
+                    == Some(window)
+                && crate::monitor::opencode_observation::windows_registration_current(
+                    &self.input.home,
+                    window,
+                )
+        });
         let registered = windows_registered_for_peer(&self.input, &*self.process_fact, actual.0)?;
         let registered_identity = registered.as_ref().and_then(|descriptor| {
             windows_socket_addr(&descriptor.endpoint, actual.0.ip())
@@ -7619,8 +9888,7 @@ impl HubInner {
         if !still_current() {
             return Err(windows_target_unverified());
         }
-        let client = NativeClient::new_windows_at(descriptor.clone(), peer)?;
-        let info = client.read_json(INFO_PATH, &[]).await?;
+        let info = Self::read_discovered_info(&descriptor, peer, created).await?;
         if descriptor.explicit {
             let (pid, version) =
                 super::discovery::explicit_service_identity(&info, &descriptor.endpoint)?;
@@ -7638,28 +9906,77 @@ impl HubInner {
         Ok((descriptor, peer, info))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn windows_window_observed(
         &self,
         session_id: &str,
         window: &super::binding_gate::LockedWindow,
         tui_creation: u64,
-        peer: super::windows_target::VerifiedPeer,
+        peer: super::platform_target::VerifiedPeer,
     ) -> bool {
-        use super::windows_target::{established_service_peer, process_creation};
-        use crate::monitor::opencode_observation::windows_registration_current;
+        self.windows_window_peer_match(session_id, window, tui_creation, peer) == Some(true)
+    }
 
-        if self.isolated_observation_unavailable() {
-            return false;
-        }
-        process_creation(window.pid) == Some(tui_creation)
-            && process_creation(peer.pid) == Some(peer.creation)
-            && self
+    /// 只把唯一且已核验的不同对端判为 Some(false)。未解不能授权，也不证明已切换。
+    #[cfg(any(windows, target_os = "macos"))]
+    fn windows_window_peer_match(
+        &self,
+        session_id: &str,
+        window: &super::binding_gate::LockedWindow,
+        tui_creation: u64,
+        peer: super::platform_target::VerifiedPeer,
+    ) -> Option<bool> {
+        use super::platform_target::{
+            established_service_peer_detailed, process_creation, PeerSelectionOutcome,
+        };
+        use crate::monitor::opencode_observation::windows_registration_current;
+        if self.isolated_observation_unavailable()
+            || process_creation(window.pid) != Some(tui_creation)
+            || self
                 .observed_window_for_pid(session_id, window.pid)
                 .as_ref()
-                == Some(window)
-            && windows_registration_current(&self.input.home, window)
-            && established_service_peer(window.pid) == Some((peer.address, peer.pid))
+                != Some(window)
+            || !windows_registration_current(&self.input.home, window)
+        {
+            return None;
+        }
+        let before = process_creation(peer.pid);
+        let PeerSelectionOutcome::Unique { peer: selected, .. } =
+            established_service_peer_detailed(window.pid, Some((peer.address, peer.pid)), None)
+        else {
+            return None;
+        };
+        if process_creation(window.pid) != Some(tui_creation) {
+            return None;
+        }
+        let actual = process_creation(selected.pid)?;
+        if selected.pid != peer.pid || selected.endpoint != peer.address || actual != peer.creation
+        {
+            // 合成 PTY 在内核事实已取到、尚未交给调用方时切回原连接。
+            #[cfg(all(test, target_os = "macos"))]
+            if self.input.home.join("hold-peer-conflict").exists() {
+                std::fs::write(self.input.home.join("peer-conflict"), "").unwrap();
+                let start = std::time::Instant::now();
+                while self.input.home.join("hold-peer-conflict").exists() {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            windows_projection::record_read_peer(
+                session_id,
+                window,
+                tui_creation,
+                super::platform_target::VerifiedPeer {
+                    pid: selected.pid,
+                    address: selected.endpoint,
+                    creation: actual,
+                },
+                || true,
+            );
+            return Some(false);
+        }
+        (before == Some(peer.creation)).then_some(true)
     }
 
     /// 显式形态服务发现（R0 §4d）：**客户端证据**（argv 端点 + 客户端环境凭据）与
@@ -7951,10 +10268,22 @@ impl HubInner {
 
     fn snapshot_from_raw(raw: RawSnapshot) -> Snapshot {
         Snapshot {
+            #[cfg(any(windows, target_os = "macos"))]
+            summary_state: summary_state(
+                raw.summary_valid
+                    && raw.messages_unavailable.is_none()
+                    && capability_allowed(&raw.capabilities, NativeOperationId::ReadMessages),
+                raw.complete,
+                &raw.records,
+                &raw.messages,
+            ),
+            native_busy: raw.native_busy,
+            native_idle: raw.native_idle,
+            native_agent: raw.native_agent,
             source_client: raw.source_client,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             native_title: raw.native_title,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             native_updated_at_ms: raw.native_updated_at_ms,
             message_ids: raw.message_ids,
             tool_call_ids: raw.tool_call_ids,
@@ -7965,7 +10294,7 @@ impl HubInner {
             contract_attachments: raw.contract_attachments,
             contract_steer: raw.contract_steer,
             contract_sha256: raw.contract_sha256,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             local_queue_admission: raw.local_queue_admission,
             messages: raw.messages,
             files: raw.files,
@@ -8025,6 +10354,24 @@ impl HubInner {
         source: Arc<Source>,
         binding_scope: Option<&str>,
     ) -> Result<RawSnapshot, NativeError> {
+        self.refresh_raw_from_source_checked(
+            session,
+            expected,
+            source,
+            binding_scope,
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    async fn refresh_raw_from_source_checked(
+        &self,
+        session: &Session,
+        expected: Option<&NativeTarget>,
+        source: Arc<Source>,
+        binding_scope: Option<&str>,
+        check_session: impl Fn(&Value, bool) -> Result<(), NativeError>,
+    ) -> Result<RawSnapshot, NativeError> {
         if expected.is_some_and(|target| {
             target.runtime != source.descriptor.runtime || target.session_id != session.id
         }) {
@@ -8036,7 +10383,29 @@ impl HubInner {
         let info = source.client.read_json(INFO_PATH, &[]).await?;
         let session_path = format!("/api/session/{}", segment(&session.id)?);
         let native = source.client.read_json(&session_path, &[]).await?;
-        let target = bind_session(session, &source.descriptor, &info, &native)?;
+        // 会话绑定可能先因位置不同失败。原窗核对必须在该错误返回前得到同一条服务事实。
+        let bound = bind_session(session, &source.descriptor, &info, &native);
+        if bound.is_ok()
+            || bound.as_ref().is_err_and(|error| {
+                matches!(
+                    error.code.as_str(),
+                    codes::OC_DIRECTORY_MISMATCH | codes::OC_DIRECTORY_UNRESOLVED
+                )
+            })
+        {
+            let directory_changed = match &bound {
+                Ok(actual) => expected.is_some_and(|old| old.directory != actual.directory),
+                Err(error) => error.code == codes::OC_DIRECTORY_MISMATCH,
+            };
+            check_session(
+                native
+                    .get("data")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(&native),
+                directory_changed,
+            )?;
+        }
+        let target = bound?;
         let project_id = native
             .get("data")
             .filter(|value| value.is_object())
@@ -8044,7 +10413,7 @@ impl HubInner {
             .get("projectID")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty());
-        let native_scope = if cfg!(windows) {
+        let native_scope = if cfg!(any(windows, target_os = "macos")) {
             native
                 .get("data")
                 .filter(|data| data.is_object())
@@ -8056,8 +10425,8 @@ impl HubInner {
         };
         // 卡片来自原会话行。相同物理目录不代表同一个 OpenCode 位置。
         // 这是**会话绑定**层：失败即整包拒绝，不给任何正文。
-        if binding_scope.is_some() && native_scope != Some(session.project_path.as_str()) {
-            return Err(session_binding_mismatch());
+        if binding_scope.is_some() {
+            require_native_directory(&session.project_path, native_scope)?;
         }
         if expected.is_some_and(|expected| expected != &target) {
             return Err(NativeError::new(
@@ -8069,9 +10438,18 @@ impl HubInner {
         let model = session_model_from(&native);
         let capabilities = &source.capabilities;
         let mut messages_unavailable = None;
-        let (records, complete, oversize_stopped) =
+        // 展示分页仍按原契约整体报错。撤回反证逐页留在调用者，后页错误不能抹掉前页事实。
+        let mut retract = RetractRead::default();
+        let (records, complete, oversize_stopped, ambiguous_first_ids, page_evidence) =
             if capability_allowed(capabilities, NativeOperationId::ReadMessages) {
-                match read_records(&source.client, &target).await {
+                match read_projection_records(
+                    &source.client,
+                    &target,
+                    &mut retract,
+                    binding_scope.is_some() && !source.descriptor.explicit,
+                )
+                .await
+                {
                     Ok(result) => result,
                     Err(error)
                         if is_session_binding_failure(&error)
@@ -8081,12 +10459,12 @@ impl HubInner {
                     }
                     Err(error) => {
                         messages_unavailable = Some(error.code);
-                        (Vec::new(), false, false)
+                        (Vec::new(), false, false, HashSet::new(), Default::default())
                     }
                 }
             } else {
                 // 关掉只读消息：不给历史，也不声称「读完整」（不可作投递证据）。
-                (Vec::new(), false, false)
+                (Vec::new(), false, false, HashSet::new(), Default::default())
             };
         // D-N5-4：超限终止是可归因事实，与预算耗尽等其它部分原因如实区分。
         let partial_reason = if oversize_stopped {
@@ -8094,10 +10472,72 @@ impl HubInner {
         } else {
             None
         };
-        let runtime_state = if messages_unavailable.is_some() {
-            "unknown".to_string()
+        let activity = super::actions::session_activity_for_write(&native, &session.id);
+        // 正式活动戳优先于可能滞后的最后一条消息。这里只判当前忙闲，
+        // 不生成自然结束记录，队列仍按原回合的正式终态证据决定能否续派。
+        let runtime_state = match activity {
+            Ok(true) => "running".to_owned(),
+            Ok(false) => {
+                let state = runtime_state(&records);
+                if state.starts_with("idle:") {
+                    state
+                } else {
+                    "idle".to_owned()
+                }
+            }
+            Err(_) if messages_unavailable.is_some() => "unknown".to_owned(),
+            Err(_)
+                if complete
+                    && records.is_empty()
+                    && super::actions::is_session_time_unstarted(&native, &session.id) =>
+            {
+                "idle".to_owned()
+            }
+            Err(_) => runtime_state(&records),
+        };
+        #[cfg(target_os = "macos")]
+        let initial_mode = if binding_scope.is_some()
+            && !source.descriptor.explicit
+            && page_evidence.strict_tail
+            && complete
+            && !records.is_empty()
+            && activity.is_err()
+            && capability_allowed(capabilities, NativeOperationId::ReadAgents)
+        {
+            if let Some(read) =
+                initial_mode::readback(&source.client, &target, &native, &records, None).await
+            {
+                let after = &read.after;
+                let moved = after["id"] == session.id
+                    && (after["projectID"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
+                        .is_some_and(|id| project_id.is_some_and(|p| p != id))
+                        || after["location"]["directory"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|loc| {
+                                Some(loc) != native_scope
+                                    || Path::new(loc)
+                                        .canonicalize()
+                                        .is_ok_and(|d| d != target.directory)
+                            }));
+                check_session(after, moved)?;
+                if moved {
+                    return Err(session_binding_mismatch_for_children());
+                }
+                read.proof
+            } else {
+                None
+            }
         } else {
-            runtime_state(&records)
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let runtime_state = if initial_mode.is_some() {
+            "idle".to_owned()
+        } else {
+            runtime_state
         };
         let scoped_binding =
             binding_scope
@@ -8118,8 +10558,8 @@ impl HubInner {
         let mut permissions_unavailable = None;
         let mut permissions_trusted = false;
         let mut pending = Vec::new();
-        // Windows 有经核验的运行时目标。双列表 OpenAPI 汇总能力不能隐藏仍可读的一路。
-        if cfg!(windows) || capability_allowed(capabilities, NativeOperationId::ReadPending) {
+        // 两份列表独立取证。只有需要两路都可信的动作才使用聚合 ReadPending。
+        if source.forms_readable {
             match read_forms(&source.client, &target, &binding_token, native_scope).await {
                 Ok((forms, trusted)) => {
                     pending.extend(forms);
@@ -8130,12 +10570,17 @@ impl HubInner {
                 Err(error) if is_session_binding_failure(&error) => return Err(error),
                 Err(error) => forms_unavailable = Some(error.code),
             }
+        } else {
+            forms_unavailable = Some(codes::OC_CONTRACT_MISSING.to_owned());
+        }
+        if source.permissions_readable {
             match read_permissions(
                 &source.client,
                 &target,
                 &binding_token,
                 capabilities,
                 native_scope,
+                project_id,
             )
             .await
             {
@@ -8149,17 +10594,32 @@ impl HubInner {
                 Err(error) if is_session_binding_failure(&error) => return Err(error),
                 Err(error) => permissions_unavailable = Some(error.code),
             }
-        }
-        if !cfg!(windows) && !capability_allowed(capabilities, NativeOperationId::ReadPending) {
-            forms_unavailable = Some(codes::OC_CONTRACT_MISSING.to_owned());
+        } else {
             permissions_unavailable = Some(codes::OC_CONTRACT_MISSING.to_owned());
         }
         let pending_unavailable = forms_unavailable
             .clone()
             .or_else(|| permissions_unavailable.clone());
         let mut inbox_unavailable = None;
+        retract.valid &= capability_allowed(capabilities, NativeOperationId::ReadInbox);
         let inbox = if capability_allowed(capabilities, NativeOperationId::ReadInbox) {
-            match read_inbox(&source.client, &target).await {
+            // 空会话必须同时是首个空页、合法尾游标和可信会话。普通回合不以历史完整性为准入条件。
+            let empty = complete && records.is_empty() && page_evidence.summary_valid;
+            let turn = if messages_unavailable.is_none() {
+                inbox_turn_revision(&native, &target.session_id, empty)
+            } else {
+                None
+            };
+            retract.valid &= turn.is_some() && !oversize_stopped;
+            match read_inbox(
+                &source.client,
+                &target,
+                &records,
+                turn.as_deref(),
+                &mut retract,
+            )
+            .await
+            {
                 Ok(items) => items,
                 Err(error)
                     if is_session_binding_failure(&error)
@@ -8176,11 +10636,34 @@ impl HubInner {
             Vec::new()
         };
         let agents_unavailable = None;
+        let mut capabilities = source.capabilities.clone();
+        restrict_unknown_rules(&mut capabilities, permission_rules_known);
         Ok(RawSnapshot {
-            #[cfg(windows)]
+            retract,
+            #[cfg(any(windows, target_os = "macos"))]
+            summary_valid: page_evidence.summary_valid,
+            #[cfg(target_os = "macos")]
+            creation: super::lifecycle::location::CreationObservation::capture(
+                native.get("data").unwrap_or(&native),
+            ),
+            #[cfg(target_os = "macos")]
+            initial_mode,
+            native_busy: super::actions::session_busy_stamp(&native),
+            native_idle: activity.is_ok().then_some(&native).and_then(|native| {
+                native
+                    .get("data")
+                    .unwrap_or(native)
+                    .pointer("/time/idle")
+                    .and_then(Value::as_i64)
+            }),
+            // 只比较正式会话模式，消息里的 agent 表示历史回合，不能代替当前设置。
+            native_agent: session_agent(native.get("data").unwrap_or(&native), None)
+                .ok()
+                .flatten(),
+            native_directory: native_scope.map(str::to_owned),
             native_project_id: project_id.map(str::to_owned),
             source_client: Arc::clone(&source.client),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             native_title: native
                 .get("data")
                 .filter(|v| v.is_object())
@@ -8189,7 +10672,7 @@ impl HubInner {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             native_updated_at_ms: native
                 .get("data")
                 .filter(|v| v.is_object())
@@ -8207,13 +10690,14 @@ impl HubInner {
             question_answers: projection.question_answers,
             session: session.clone(),
             target,
-            capabilities: source.capabilities.clone(),
+            capabilities,
             contract_attachments: source.contract_attachments,
             contract_steer: source.contract_steer,
             contract_sha256: source.contract_sha256.clone(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             local_queue_admission: None,
             records,
+            ambiguous_first_ids,
             messages: projection.messages,
             files,
             complete,
@@ -8323,6 +10807,12 @@ impl HubInner {
                 && prev.inbox_unavailable == snapshot.inbox_unavailable
                 && prev.agents_unavailable == snapshot.agents_unavailable
                 && prev.inbox == snapshot.inbox
+                && prev.contract_sha256 == snapshot.contract_sha256
+                && prev.permission_rules_known == snapshot.permission_rules_known
+                && prev.permission_rules == snapshot.permission_rules
+                && prev.native_idle == snapshot.native_idle
+                && prev.native_busy == snapshot.native_busy
+                && prev.native_agent == snapshot.native_agent
                 && prev.runtime_state == snapshot.runtime_state
                 && prev.binding_token == snapshot.binding_token;
             // Windows 的标题/更新时间不参与消息投影，但它们是看板与详情顶栏的
@@ -8344,6 +10834,8 @@ impl HubInner {
             revision
         };
         let mut effective_capabilities = snapshot.capabilities.clone();
+        // 逐窗读可能重新叠加了最新契约，发布决定词前再与动态授权取交集。
+        restrict_unknown_rules(&mut effective_capabilities, snapshot.permission_rules_known);
         if binding_required {
             for operation in [
                 NativeOperationId::Send,
@@ -8368,6 +10860,9 @@ impl HubInner {
             .forms_unavailable
             .as_deref()
             .or(snapshot.permissions_unavailable.as_deref())
+            .or_else(|| {
+                (!snapshot.pending.is_empty()).then_some(super::actions::action_codes::STATE)
+            })
         {
             if let Some(capability) = effective_capabilities.get_mut(&NativeOperationId::Send) {
                 if capability.allowed {
@@ -8400,6 +10895,20 @@ impl HubInner {
                 }
             }
         }
+        // D24（2026-12-25 用户裁决）：未取得可靠、终端可见且真正生效的原生 steer
+        // 语义证据前，收紧 PromoteInbox 能力（保留既有更具体的拒绝原因码）。
+        if !super::NATIVE_STEER_SEMANTICS_PROVEN {
+            if let Some(capability) =
+                effective_capabilities.get_mut(&NativeOperationId::PromoteInbox)
+            {
+                if capability.allowed {
+                    capability.allowed = false;
+                }
+                if capability.reason_code.is_none() {
+                    capability.reason_code = Some(codes::OC_GATE_SEMANTICS_UNPROVEN.to_owned());
+                }
+            }
+        }
         let operation_decisions =
             build_operation_decisions(&effective_capabilities, snapshot.as_ref());
         // 审批决定词与本次发布的能力表同源：Windows 的 `effective_capabilities`
@@ -8413,23 +10922,10 @@ impl HubInner {
             &snapshot.target.session_id,
             &snapshot.runtime_state,
             turn_id,
+            snapshot.native_busy,
         );
-        let inbox = snapshot
-            .inbox
-            .iter()
-            .map(|item| {
-                let mut item = item.clone();
-                item.object_revision = Some(super::types::compute_inbox_object_revision(
-                    &snapshot.target.session_id,
-                    &item.id,
-                    &item.text,
-                    item.delivery,
-                    &item.state,
-                    turn_id,
-                ));
-                item
-            })
-            .collect();
+        // 公开视图、派发快照和临写前复读使用同一份条目修订，避免丢掉附件事实。
+        let inbox = snapshot.inbox.clone();
         PublicNativeView {
             message_ids: snapshot.message_ids.clone(),
             session_id: snapshot.target.session_id.clone(),
@@ -8453,7 +10949,11 @@ impl HubInner {
                     );
                 #[cfg(not(windows))]
                 let capabilities = super::types::NativeReadCapabilities {
-                    read_agents: cfg!(target_os = "macos"),
+                    read_agents: cfg!(target_os = "macos")
+                        && snapshot
+                            .capabilities
+                            .get(&NativeOperationId::ReadAgents)
+                            .is_some_and(|capability| capability.allowed),
                     read_action_list: cfg!(target_os = "macos"),
                     read_outbox: cfg!(target_os = "macos"),
                     verify_action: cfg!(target_os = "macos"),
@@ -8491,6 +10991,9 @@ impl HubInner {
             files: snapshot.files.clone(),
             tool_call_ids: snapshot.tool_call_ids.clone(),
             capability_revision: None,
+            initial_mode_only: None,
+            previous_dispatch_revision: None,
+            previous_dispatch_reason: None,
             object_revision,
             question_answers: snapshot.question_answers.clone(),
         }
@@ -8963,6 +11466,23 @@ impl HubInner {
     }
 }
 
+#[derive(Default)]
+struct PageEvidence {
+    #[cfg(target_os = "macos")]
+    strict_tail: bool,
+    summary_valid: bool,
+}
+
+#[cfg(target_os = "macos")]
+async fn read_records(
+    client: &NativeClient,
+    target: &NativeTarget,
+) -> Result<(Vec<Value>, bool, bool, HashSet<String>, bool), NativeError> {
+    let (records, complete, oversize, conflicts, evidence) =
+        read_projection_records(client, target, &mut RetractRead::default(), false).await?;
+    Ok((records, complete, oversize, conflicts, evidence.strict_tail))
+}
+
 /// 全量/分页消息读：按原生 id 去重（后到者覆盖），权威终止才算完整。
 ///
 /// 首页**非超限**失败即失败（连会话是否可读都无法确认）；后续页失败保留已读部分并标记
@@ -8990,27 +11510,31 @@ impl HubInner {
 /// 读回**原始记录**（分页去重前的原生形态）：只有原始记录带原生 `id`，
 /// 而 `Confirmed` 的唯一依据正是这个 id 出现在消息列表里。
 ///
-/// 第三返回值 = 超限终止标注（D-N5-4，语义见 [`read_records_with`]）。
-async fn read_records(
+/// 第三项为超限终止标注，第四项为合并前已见冲突的首句 ID。
+async fn read_projection_records(
     client: &NativeClient,
     target: &NativeTarget,
-) -> Result<(Vec<Value>, bool, bool), NativeError> {
+    retract: &mut RetractRead,
+    managed_window: bool,
+) -> Result<(Vec<Value>, bool, bool, HashSet<String>, PageEvidence), NativeError> {
     read_records_with(
         client,
         target,
         MAX_MESSAGE_PAGES,
         MAX_MESSAGE_PAGE_ATTEMPTS,
         MAX_RESPONSE_BYTES,
+        retract,
+        managed_window,
     )
     .await
 }
 
-/// [`read_records`] 的可注入预算版本（生产固定 20 页 / 100 次尝试 / 32 MiB 整包）：
+/// [`read_projection_records`] 的可注入预算版本（生产固定 20 页 / 100 次尝试 / 32 MiB 整包）：
 /// `page_budget` 是成功页数上限，`attempt_budget` 是页请求总数上限（含降档重试），
 /// `response_budget` 是单页响应体预算。
 ///
 /// 响应预算单列出来只为一个目的：让「超限 → 折半 → 继续」能在几 MB 的小夹具上被证明，
-/// 不必生成 >32 MiB 的真实响应。生产调用方见 [`read_records`]。
+/// 不必生成 >32 MiB 的真实响应。生产调用方见 [`read_projection_records`]。
 /// 返回值第三项 = **枚举因「单页超限且降到 limit=1 仍超限」终止**（D-N5-4）：
 /// 视图据此把「部分内容过大未载入」与预算耗尽等其它部分历史原因区分开，如实标注。
 async fn read_records_with(
@@ -9019,13 +11543,23 @@ async fn read_records_with(
     page_budget: usize,
     attempt_budget: usize,
     response_budget: usize,
-) -> Result<(Vec<Value>, bool, bool), NativeError> {
+    retract: &mut RetractRead,
+    _managed_window: bool,
+) -> Result<(Vec<Value>, bool, bool, HashSet<String>, PageEvidence), NativeError> {
     let path = format!("/api/session/{}/message", segment(&target.session_id)?);
+    let mut summary_valid = true;
+    retract.valid = true;
     let mut records: Vec<Value> = Vec::new();
+    let mut ambiguous_first_ids = HashSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut complete = false;
     let mut oversize_stopped = false;
+    // 单独记录 v2.6.6 的原始页形态。展示去重、宽松末页与 complete 均不代签这份证明。
+    #[cfg(target_os = "macos")]
+    let mut strict = true;
+    #[cfg(target_os = "macos")]
+    let mut strict_tail = false;
     let mut cursor: Option<String> = None;
     let mut limit = MESSAGE_LIMIT;
     let mut pages = 0usize;
@@ -9061,27 +11595,64 @@ async fn read_records_with(
             }
             // 401：凭据已作废，任何一页都得上抛；其它错误只让本次读变成「部分历史」。
             Err(err) if cursor.is_none() || err.code == codes::OC_UNAUTHORIZED => return Err(err),
-            Err(_) => break,
+            Err(_) => {
+                retract.valid = false;
+                break;
+            }
         };
         pages += 1;
+        retract.observe_page(&page, &target.session_id);
         let items = page
             .get("data")
             .and_then(Value::as_array)
             .ok_or_else(|| contract_missing("native message page has no data array"))?;
+        if !items.is_empty() || records.is_empty() {
+            summary_valid &= summary_page_valid(&page, items, &target.session_id, limit, false);
+        }
         // 终止条件按优先级：空页（true）→ 无新增记录（false）→ 文档尾页形状（true）
         // → 存在但畸形的游标（false）→ 重复 token（false）→ 20 页预算（false）。
         // 空页最高优先：这一页带不带 token 都不再追。
+        #[cfg(target_os = "macos")]
+        if strict {
+            strict &= strict_message_cursor(&page, items.is_empty());
+            strict_tail = strict && items.is_empty();
+        }
         if items.is_empty() {
             complete = true;
             break;
         }
         let before = records.len();
+        // 保留正式消息的原始冲突证据。跨页完全相同的重叠不算重复写；
+        // 展示仍按原先的“后到覆盖”规则，绝不从上游自报字段推断唯一性。
+        let mut in_page = HashSet::new();
         for item in items {
+            // 跨页完全相同的重叠可去重，同一 id 的冲突只作废看板摘要。
+            if let Some(index) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| seen.get(id))
+            {
+                summary_valid &= records[*index] == *item;
+            }
+            if let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| cfg!(target_os = "macos") && id.starts_with("msg_act_create_"))
+            {
+                if !in_page.insert(id) || seen.get(id).is_some_and(|&i| records[i] != *item) {
+                    ambiguous_first_ids.insert(id.to_owned());
+                }
+            }
             merge_record(&mut records, &mut seen, item);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            strict &= records.len() == before + items.len();
         }
         // 没有新增记录 = 服务端没有前进（重复页/忽略游标）：只能按部分历史收场
         // （`complete` 初始即 false，这里不再重复赋值）。
         if records.len() == before {
+            retract.valid = false;
             break;
         }
         match next_cursor(&page) {
@@ -9095,10 +11666,42 @@ async fn read_records_with(
             PageCursor::Next(next) => {
                 // 重复 token 立即停止：绝不靠翻页预算兜底。
                 if !seen_cursors.insert(next.to_string()) {
+                    retract.valid = false;
                     break;
                 }
                 if pages >= page_budget {
-                    // 预算耗尽：循环自然结束，`complete` 保持 false。
+                    #[cfg(target_os = "macos")]
+                    if _managed_window
+                        && client.verified_peer().is_some()
+                        && strict
+                        && summary_valid
+                        && retract.valid
+                        && pages == MAX_MESSAGE_PAGES
+                        && attempts == pages
+                        && before == (MAX_MESSAGE_PAGES - 1) * MESSAGE_LIMIT
+                    {
+                        let suffix = read_strict_suffix(
+                            client,
+                            target,
+                            &records,
+                            next.to_owned(),
+                            seen_cursors,
+                            attempt_budget
+                                .min(MAX_MESSAGE_PAGE_ATTEMPTS)
+                                .saturating_sub(attempts),
+                        );
+                        match tokio::time::timeout(Duration::from_secs(2), suffix).await {
+                            Ok(Ok(Some((rows, evidence)))) => {
+                                records.extend(rows);
+                                retract.delivered.extend(evidence.delivered);
+                                retract.present.extend(evidence.present);
+                                complete = true;
+                                strict_tail = true;
+                            }
+                            Ok(Err(e)) if e.code == codes::OC_UNAUTHORIZED => return Err(e),
+                            _ => retract.valid = false,
+                        }
+                    }
                     break;
                 }
                 cursor = Some(next.to_string());
@@ -9107,7 +11710,109 @@ async fn read_records_with(
             }
         }
     }
-    Ok((records, complete, oversize_stopped))
+    // 分页边界也检查时间顺序。重复页的同一条重叠先按正式规则去重。
+    summary_valid &= summary_ordered(&records, false);
+    Ok((
+        records,
+        complete,
+        oversize_stopped,
+        ambiguous_first_ids,
+        PageEvidence {
+            #[cfg(target_os = "macos")]
+            strict_tail,
+            summary_valid,
+        },
+    ))
+}
+
+/// 仅沿已核验原窗的同一升序链补读。补段单独暂存，缺尾、冲突或耗尽预算均整段丢弃。
+#[cfg(target_os = "macos")]
+async fn read_strict_suffix(
+    client: &NativeClient,
+    target: &NativeTarget,
+    prefix: &[Value],
+    mut cursor: String,
+    mut cursors: HashSet<String>,
+    attempts_left: usize,
+) -> Result<Option<(Vec<Value>, RetractRead)>, NativeError> {
+    let mut ids = HashSet::new();
+    let mut last = 0;
+    let mut valid = |row: &Value| {
+        let Some(id) = RetractRead::row_id(row, &target.session_id) else {
+            return false;
+        };
+        let Some(created) = row.pointer("/time/created").and_then(Value::as_i64) else {
+            return false;
+        };
+        if created <= 0 || created < last || !ids.insert(id.to_owned()) {
+            return false;
+        }
+        last = created;
+        true
+    };
+    if !prefix.iter().all(&mut valid) {
+        return Ok(None);
+    }
+    let path = format!("/api/session/{}/message", segment(&target.session_id)?);
+    let mut rows = Vec::new();
+    let mut evidence = RetractRead {
+        valid: true,
+        ..Default::default()
+    };
+    let mut short = prefix.len() < MAX_MESSAGE_PAGES * MESSAGE_LIMIT;
+    let mut remaining = 8 * 1024 * 1024;
+    for _ in 0..attempts_left {
+        let query = [
+            ("limit".to_owned(), MESSAGE_LIMIT.to_string()),
+            ("cursor".to_owned(), cursor),
+        ];
+        let mut page = client
+            .read_json_charged(&path, &query, &mut remaining)
+            .await?;
+        evidence.observe_page(&page, &target.session_id);
+        let Some(items) = page["data"].as_array() else {
+            return Ok(None);
+        };
+        if !evidence.valid
+            || !strict_message_cursor(&page, items.is_empty())
+            || !summary_page_valid(&page, items, &target.session_id, MESSAGE_LIMIT, false)
+        {
+            return Ok(None);
+        }
+        if items.is_empty() {
+            return Ok(Some((rows, evidence)));
+        }
+        if short || !items.iter().all(&mut valid) {
+            return Ok(None);
+        }
+        short = items.len() < MESSAGE_LIMIT;
+        let PageCursor::Next(next) = next_cursor(&page) else {
+            return Ok(None);
+        };
+        if !cursors.insert(next.to_owned()) {
+            return Ok(None);
+        }
+        cursor = next.to_owned();
+        if let Value::Array(items) = page["data"].take() {
+            rows.extend(items);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn strict_message_cursor(page: &Value, empty: bool) -> bool {
+    let cursor = &page["cursor"];
+    cursor.as_object().is_some_and(|o| o.len() == 2)
+        && ["previous", "next"].iter().all(|k| {
+            cursor.get(*k).is_some_and(|v| {
+                if empty {
+                    v.is_null()
+                } else {
+                    v.as_str().is_some_and(|s| !s.trim().is_empty())
+                }
+            })
+        })
 }
 
 /// 降档阶梯的下一档：`20→10→5→2→1`；已是 1（或不在阶梯上）⇒ 没有更小的档。
@@ -9119,30 +11824,41 @@ fn next_limit(current: usize) -> Option<usize> {
 }
 
 /// 一页回执给出的游标语义。
-enum PageCursor<'a> {
-    /// 文档尾页形状：游标字段缺失或为标量 `null`。本页即尾页。
+pub(in crate::services::opencode_native) enum PageCursor<'a> {
+    /// 文档尾页形状：游标字段缺失、标量 `null`，或对象形态的权威尾页
+    /// `{ "previous": null | "<non-empty>", "next": null }`（仅此两键）。本页即尾页。
     End,
     /// 有效 token：可继续翻页。
     Next(&'a str),
-    /// 游标字段**存在但畸形**（空串/数字/布尔/数组，或对象的 `next` 缺失/为 null/
-    /// 非字符串）：既不是「无游标」也不能证明读到尾部，按未完成终止。
+    /// 游标字段**存在但畸形**（空串/数字/布尔/数组，或对象缺 `previous`、
+    /// `previous` 类型不合法、多出未知键、`next` 缺失/空串/非字符串等）：
+    /// 既不是「无游标」也不能证明读到尾部，按未完成终止。
     Empty,
 }
 
-/// 一页回执的 next 游标：标量 `cursor`（Windows 2.2.2）或 `cursor.next`（Mac 2.0.22）。
+/// 一页回执的 next 游标：标量 `cursor`（Windows 2.2.2）或 `cursor.next`（Mac 2.0.22 / 2.6.x）。
 ///
 /// 标量形态在 Windows 实测里是唯一被接受的参数；deepObject 形态只作为**回执**出现。
 /// 两种形态归一为同一规则：
-/// * 字段缺失或 `cursor: null`（文档尾页形状）⇒ [`PageCursor::End`]；
+/// * 字段缺失、`cursor: null`，或恰好含 `previous`（`null` 或非空字符串）与
+///   `next: null` 两键的对象 ⇒ [`PageCursor::End`]；
 /// * 非空标量字符串 / 对象里非空字符串 `next` ⇒ [`PageCursor::Next`]；
-/// * 其余**存在但畸形**的形态（空串、数字、布尔、数组、`next` 缺失/null/非字符串）
+/// * 其余**存在但畸形**的形态（空串、数字、布尔、数组、`{}`、`{"next": null}`、
+///   `{"previous": "", "next": null}`、额外字段、`next` 非字符串等）
 ///   ⇒ [`PageCursor::Empty`]——不能证明读完，绝不当作尾页。
-fn next_cursor(page: &Value) -> PageCursor<'_> {
+pub(in crate::services::opencode_native) fn next_cursor(page: &Value) -> PageCursor<'_> {
     match page.get("cursor") {
         None | Some(Value::Null) => PageCursor::End,
         Some(Value::String(token)) if !token.is_empty() => PageCursor::Next(token),
         Some(Value::Object(cursor)) => match cursor.get("next") {
             Some(Value::String(next)) if !next.is_empty() => PageCursor::Next(next),
+            Some(Value::Null)
+                if cursor.len() == 2
+                    && (matches!(cursor.get("previous"), Some(Value::Null))
+                        || matches!(cursor.get("previous"), Some(Value::String(prev)) if !prev.is_empty())) =>
+            {
+                PageCursor::End
+            }
             _ => PageCursor::Empty,
         },
         _ => PageCursor::Empty,
@@ -9177,6 +11893,12 @@ async fn reread_pending_lists(
     source: &Source,
     native_scope: Option<&str>,
 ) -> Result<(), NativeError> {
+    if !capability_allowed(&snapshot.capabilities, NativeOperationId::ReadPending) {
+        return Err(NativeError::new(
+            codes::OC_CONTRACT_MISSING,
+            "pending lists unavailable",
+        ));
+    }
     let forms = read_forms(
         &snapshot.source_client,
         &snapshot.target,
@@ -9190,13 +11912,21 @@ async fn reread_pending_lists(
         &snapshot.binding_token,
         &source.capabilities,
         native_scope,
+        snapshot.native_project_id.as_deref(),
     )
     .await;
     for result in [forms, permissions] {
-        if !result?.1 {
+        let (items, trusted) = result?;
+        if !trusted {
             return Err(NativeError::new(
                 codes::OC_DIRECTORY_MISMATCH,
                 "pending native state has no trusted scope",
+            ));
+        }
+        if !items.is_empty() {
+            return Err(NativeError::new(
+                super::actions::action_codes::STATE,
+                "new pending item blocks dispatch",
             ));
         }
     }
@@ -9236,38 +11966,88 @@ async fn read_forms(
 
 /// pending 审批：会话级端点优先，不可用时回退全局读（必须带绑定目录）。
 ///
-/// 审批的**权威状态就是「还在不在这份列表里」**（任务 0：`reply` 204 后 pending 清空），
-/// 因此投影与派发路径都以本函数的列表为审批的当前事实。但「不在列表里」只有在列表
-/// **完整可信**时才是「请求已消失」：任一不可证归属项都会把可信度降为 false（R3），
-/// 调用方（`decide_outcome`/`verify_decide`）不得据此落 Confirmed/Settled。
+/// 可信列表只证明请求是否仍待处理。原生正式决定还必须来自本次审批的连续事件流。
+async fn permission_document(
+    client: &NativeClient,
+    target: &NativeTarget,
+    native_scope: Option<&str>,
+) -> Result<Value, NativeError> {
+    let path = format!("/api/session/{}/permission", segment(&target.session_id)?);
+    match client.read_json(&path, &[]).await {
+        Ok(value) => Ok(value),
+        Err(err) if err.code == codes::OC_UNAUTHORIZED => Err(err),
+        Err(_) => scoped_read(client, target, GLOBAL_PERMISSION_PATH, native_scope).await,
+    }
+}
+
+/// 写前重读与视图共用全局回退、目录校验和唯一性规则，只返回当前会话的原始对象。
+pub(super) async fn read_permission_entry(
+    snapshot: &DispatchSnapshot,
+    request_id: &str,
+) -> Result<Option<Value>, NativeError> {
+    let value = permission_document(
+        &snapshot.source_client,
+        &snapshot.target,
+        snapshot.native_directory.as_deref(),
+    )
+    .await?;
+    let (_, trusted) = permissions_from(&value, &snapshot.target.session_id)?;
+    if !trusted {
+        return Err(row_scope_unproven());
+    }
+    let mut rows = value["data"]
+        .as_array()
+        .ok_or_else(row_scope_unproven)?
+        .iter()
+        .filter(|item| item["id"] == request_id);
+    let first = rows.next();
+    if rows.next().is_some()
+        || first.is_some_and(|item| {
+            item["sessionID"] != snapshot.target.session_id
+                || ["decision", "reply", "state"]
+                    .iter()
+                    .any(|field| item.get(field).is_some())
+        })
+    {
+        return Err(row_scope_unproven());
+    }
+    Ok(first.cloned())
+}
+
+pub(super) async fn form_still_pending(
+    snapshot: &DispatchSnapshot,
+    form_id: &str,
+    token: &str,
+) -> Result<bool, NativeError> {
+    let (forms, trusted) = read_forms(
+        &snapshot.source_client,
+        &snapshot.target,
+        &snapshot.binding_token,
+        snapshot.native_directory.as_deref(),
+    )
+    .await?;
+    Ok(trusted && forms.iter().any(|f|matches!(f, PendingView::Form{id,context_token,..} if id==form_id && context_token==token)))
+}
+
 async fn read_permissions(
     client: &NativeClient,
     target: &NativeTarget,
     binding_token: &str,
     capabilities: &Capabilities,
     native_scope: Option<&str>,
+    project_id: Option<&str>,
 ) -> Result<(Vec<PendingView>, bool), NativeError> {
-    let session = format!("/api/session/{}", segment(&target.session_id)?);
-    let (permissions, trusted) = match client
-        .read_json(&format!("{session}/permission"), &[])
-        .await
-    {
-        Ok(value) => permissions_from(&value, &target.session_id)?,
-        Err(err) if err.code == codes::OC_UNAUTHORIZED => return Err(err),
-        Err(_) => permissions_from(
-            &scoped_read(client, target, GLOBAL_PERMISSION_PATH, native_scope).await?,
-            &target.session_id,
-        )?,
-    };
+    let value = permission_document(client, target, native_scope).await?;
+    let (permissions, trusted) = permissions_from(&value, &target.session_id)?;
     let decisions = allowed_decisions(capabilities);
     let views = permissions
         .into_iter()
         .map(|permission| PendingView::Permission {
-            context_token: context_token(
+            context_token: permission_context_token(
                 binding_token,
-                "permission",
+                project_id,
                 &permission.id,
-                &permission.title,
+                &permission.scope,
             ),
             id: permission.id,
             title: permission.title,
@@ -9278,13 +12058,36 @@ async fn read_permissions(
     Ok((views, trusted))
 }
 
+/// 与公开 FormSpec 的兼容哈希分开。点击令牌还覆盖题组标题、完整题干和原始字段，
+/// 只排除由 pending 到 answered 必然变化的 state。
+pub(super) fn parse_bound_form(value: &Value) -> Result<FormSpec, NativeError> {
+    let mut spec = parse_form(value)?;
+    let root = value.get("data").filter(|v| v.is_object()).unwrap_or(value);
+    let mut keys = std::collections::HashSet::new();
+    if spec.fields.is_empty()
+        || spec
+            .fields
+            .iter()
+            .any(|f| f.key.is_empty() || !keys.insert(f.key.as_str()))
+    {
+        return Err(NativeError::new(
+            codes::OC_FORM_INVALID,
+            "ambiguous native form fields",
+        ));
+    }
+    spec.content_hash = super::actions::sha256_text(
+        &serde_json::json!([spec.content_hash, root.get("title"), root.get("fields")]).to_string(),
+    );
+    Ok(spec)
+}
+
 /// 表单详情（派发期权威读）：解析产物 + 权威状态。
 ///
 /// 只有 detail 端点带 `state.status`（列表读没有，见 [`forms_from`] 注释）：这是「表单
 /// 是否已定案」的**唯一**权威来源。`PendingView::Form.state` 恒为 `"unknown"`，
 /// 绝不可拿它当派发依据。
 pub(crate) struct FormDetail {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub session_id: String,
     /// 解析产物（`id` + `content_hash` + 字段）：内容锚与投影同源。
     pub spec: FormSpec,
@@ -9311,7 +12114,7 @@ pub(crate) async fn read_form_detail(
         segment(form_id)?
     );
     let value = client.read_json(&path, &[]).await?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let session_id = value
         .get("data")
         .filter(|inner| inner.is_object())
@@ -9321,7 +12124,7 @@ pub(crate) async fn read_form_detail(
         .filter(|sid| *sid == target.session_id)
         .ok_or_else(row_scope_unproven)?
         .to_owned();
-    let spec = parse_form(&value)?;
+    let spec = parse_bound_form(&value)?;
     if spec.id != form_id {
         return Err(NativeError::new(
             codes::OC_FORM_INVALID,
@@ -9337,7 +12140,7 @@ pub(crate) async fn read_form_detail(
         .filter(|answer| !answer.is_null())
         .cloned();
     Ok(FormDetail {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         session_id,
         spec,
         tool_link: form_tool_link(&value)
@@ -9538,7 +12341,11 @@ fn pending_with_effective_decisions(
             } => PendingView::Permission {
                 id: id.clone(),
                 title: title.clone(),
-                decisions: decisions.clone(),
+                decisions: decisions
+                    .iter()
+                    .filter(|word| word.as_str() != "always" || !save_patterns.is_empty())
+                    .cloned()
+                    .collect(),
                 context_token: context_token.clone(),
                 save_patterns: save_patterns.clone(),
             },
@@ -9556,7 +12363,11 @@ fn build_operation_decisions(
     for id in NativeOperationId::ALL {
         let decision = match capabilities.get(&id) {
             Some(cap) => {
-                let compatibility = if cap.allowed {
+                // 待办读取失败是当前发送前提不满足，不能把仍兼容的文字契约报成不支持。
+                let blocked_by_pending = id == NativeOperationId::Send
+                    && snapshot.pending_unavailable.is_some()
+                    && capability_allowed(&snapshot.capabilities, id);
+                let compatibility = if cap.allowed || blocked_by_pending {
                     Compatibility::Supported
                 } else {
                     match cap.reason_code.as_deref() {
@@ -9589,7 +12400,9 @@ fn build_operation_decisions(
     // 纵深防御：授权规则回读未知时，不放行 permission_always。
     if !snapshot.permission_rules_known {
         if let Some(decision) = decisions.get_mut(NativeOperationId::PermissionAlways.as_str()) {
-            if decision.allowed {
+            if decision.allowed
+                || decision.reason_code.as_deref() == Some(codes::OC_CONTRACT_MISSING)
+            {
                 decision.allowed = false;
                 decision.compatibility = Compatibility::Unknown;
                 decision.reason_code = Some(codes::OC_CONTRACT_MISSING.to_owned());
@@ -9649,31 +12462,52 @@ fn build_operation_decisions(
     } else if let Some(ref code) = pending_blocked {
         (false, Some(code.clone()), Compatibility::Supported)
     } else {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            match &send_decision {
-                Some(send) if send.allowed => match snapshot.local_queue_admission {
-                    Some(local) if local.steer_admitted => (true, None, Compatibility::Supported),
-                    Some(_) => (
-                        false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                        Compatibility::Supported,
-                    ),
+            if cfg!(windows) || snapshot.source_client.verified_peer().is_some() {
+                match &send_decision {
+                    Some(send) if send.allowed => match snapshot.local_queue_admission {
+                        Some(local) if local.steer_admitted => {
+                            if super::NATIVE_STEER_SEMANTICS_PROVEN {
+                                (true, None, Compatibility::Supported)
+                            } else {
+                                (
+                                    false,
+                                    Some(codes::OC_GATE_SEMANTICS_UNPROVEN.to_owned()),
+                                    Compatibility::Unknown,
+                                )
+                            }
+                        }
+                        Some(_) => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Supported,
+                        ),
+                        None => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Unknown,
+                        ),
+                    },
+                    Some(send) => (false, send.reason_code.clone(), send.compatibility),
                     None => (
                         false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
                         Compatibility::Unknown,
                     ),
-                },
-                Some(send) => (false, send.reason_code.clone(), send.compatibility),
-                None => (
-                    false,
-                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
-                    Compatibility::Unknown,
-                ),
+                }
+            } else {
+                match &send_decision {
+                    Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                    None => (
+                        false,
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             match &send_decision {
                 Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
@@ -9713,33 +12547,52 @@ fn build_operation_decisions(
     } else if let Some(ref code) = pending_blocked {
         (false, Some(code.clone()), Compatibility::Supported)
     } else {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            match &send_decision {
-                Some(send) if send.allowed => match snapshot.local_queue_admission {
-                    Some(local) if local.prioritize_admitted => {
-                        (true, None, Compatibility::Supported)
-                    }
-                    Some(_) => (
-                        false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                        Compatibility::Supported,
-                    ),
+            if cfg!(windows) || snapshot.source_client.verified_peer().is_some() {
+                match &send_decision {
+                    Some(send) if send.allowed => match snapshot.local_queue_admission {
+                        Some(local) if local.prioritize_admitted => {
+                            if super::NATIVE_STEER_SEMANTICS_PROVEN {
+                                (true, None, Compatibility::Supported)
+                            } else {
+                                (
+                                    false,
+                                    Some(codes::OC_GATE_SEMANTICS_UNPROVEN.to_owned()),
+                                    Compatibility::Unknown,
+                                )
+                            }
+                        }
+                        Some(_) => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Supported,
+                        ),
+                        None => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Unknown,
+                        ),
+                    },
+                    Some(send) => (false, send.reason_code.clone(), send.compatibility),
                     None => (
                         false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
                         Compatibility::Unknown,
                     ),
-                },
-                Some(send) => (false, send.reason_code.clone(), send.compatibility),
-                None => (
-                    false,
-                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
-                    Compatibility::Unknown,
-                ),
+                }
+            } else {
+                match &send_decision {
+                    Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                    None => (
+                        false,
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             match &send_decision {
                 Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
@@ -9779,31 +12632,44 @@ fn build_operation_decisions(
                 .map_or(Compatibility::Unknown, |d| d.compatibility),
         )
     } else {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            match &send_decision {
-                Some(send) if send.allowed => match snapshot.local_queue_admission {
-                    Some(local) if local.rebind_admitted => (true, None, Compatibility::Supported),
-                    Some(_) => (
-                        false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
-                        Compatibility::Supported,
-                    ),
+            if cfg!(windows) || snapshot.source_client.verified_peer().is_some() {
+                match &send_decision {
+                    Some(send) if send.allowed => match snapshot.local_queue_admission {
+                        Some(local) if local.rebind_admitted => {
+                            (true, None, Compatibility::Supported)
+                        }
+                        Some(_) => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Supported,
+                        ),
+                        None => (
+                            false,
+                            Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                            Compatibility::Unknown,
+                        ),
+                    },
+                    Some(send) => (false, send.reason_code.clone(), send.compatibility),
                     None => (
                         false,
-                        Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED.to_owned()),
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
                         Compatibility::Unknown,
                     ),
-                },
-                Some(send) => (false, send.reason_code.clone(), send.compatibility),
-                None => (
-                    false,
-                    Some(codes::OC_CONTRACT_MISSING.to_owned()),
-                    Compatibility::Unknown,
-                ),
+                }
+            } else {
+                match &send_decision {
+                    Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
+                    None => (
+                        false,
+                        Some(codes::OC_CONTRACT_MISSING.to_owned()),
+                        Compatibility::Unknown,
+                    ),
+                }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             match &send_decision {
                 Some(send) => (send.allowed, send.reason_code.clone(), send.compatibility),
@@ -9824,6 +12690,23 @@ fn build_operation_decisions(
         },
     );
 
+    // D24（2026-12-25 用户裁决）：在未取得可靠、终端可见且真正生效的原生 steer
+    // 语义证据前，promote_inbox / steer / prioritize_outbox 统一关闭且不得保持
+    // Compatibility::Supported（前端映射为 hidden 而非 disabled）。
+    if !super::NATIVE_STEER_SEMANTICS_PROVEN {
+        for key in ["promote_inbox", "steer", "prioritize_outbox"] {
+            if let Some(decision) = decisions.get_mut(key) {
+                decision.allowed = false;
+                if decision.compatibility == Compatibility::Supported {
+                    decision.compatibility = Compatibility::Unknown;
+                }
+                if decision.reason_code.is_none() {
+                    decision.reason_code = Some(codes::OC_GATE_SEMANTICS_UNPROVEN.to_owned());
+                }
+            }
+        }
+    }
+
     decisions
 }
 
@@ -9843,6 +12726,7 @@ fn forms_from(value: &Value, session_id: &str) -> Result<(Vec<PendingForm>, bool
         .and_then(Value::as_array)
         .ok_or_else(|| contract_missing("native pending forms have no data array"))?;
     let mut forms = Vec::with_capacity(items.len());
+    let mut ids = HashSet::new();
     let mut trusted = true;
     for item in items {
         match ownership_of(item, session_id) {
@@ -9853,7 +12737,7 @@ fn forms_from(value: &Value, session_id: &str) -> Result<(Vec<PendingForm>, bool
                 continue;
             }
         }
-        let Ok(spec) = parse_form(item) else {
+        let Ok(spec) = parse_bound_form(item) else {
             trusted = false;
             continue;
         };
@@ -9862,6 +12746,10 @@ fn forms_from(value: &Value, session_id: &str) -> Result<(Vec<PendingForm>, bool
             .and_then(Value::as_str)
             .unwrap_or(&spec.id)
             .to_string();
+        if spec.id.trim().is_empty() || !ids.insert(spec.id.clone()) {
+            trusted = false;
+            continue;
+        }
         forms.push(PendingForm {
             id: spec.id,
             title,
@@ -9903,10 +12791,36 @@ fn ownership_of(item: &Value, session_id: &str) -> Ownership {
     }
 }
 
+pub(super) fn permission_context_token(
+    binding: &str,
+    project: Option<&str>,
+    id: &str,
+    scope: &str,
+) -> String {
+    context_token(
+        binding,
+        "permission",
+        id,
+        &serde_json::json!([project, scope]).to_string(),
+    )
+}
+
+pub(super) fn permission_scope(item: &Value) -> String {
+    serde_json::json!([
+        item.get("sessionID"),
+        item.get("projectID"),
+        item.get("action"),
+        item.get("resources"),
+        item.get("save")
+    ])
+    .to_string()
+}
+
 struct PendingPermission {
+    scope: String,
     id: String,
     title: String,
-    /// 原生条目 `save` 数组的字符串元素（缺失/非数组/非字符串一律忽略）。
+    /// 原生条目 `save` 须为完整的非空字符串数组，畸形时不提供永久授权。
     /// 它是「永久允许」真正落盘的规则模式来源；`resources` 只是本次请求的资源。
     save_patterns: Vec<String>,
 }
@@ -9926,6 +12840,7 @@ fn permissions_from(
         .and_then(Value::as_array)
         .ok_or_else(|| contract_missing("native pending permissions have no data array"))?;
     let mut permissions = Vec::with_capacity(items.len());
+    let mut ids = HashSet::new();
     let mut trusted = true;
     for item in items {
         match ownership_of(item, session_id) {
@@ -9950,26 +12865,21 @@ fn permissions_from(
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        // 永久规则模式：条目 `save` 数组（字符串数组）。缺失/非数组/非字符串忽略；
+        // 永久规则模式：缺失或任一条目畸形就不展示可保存范围，避免只展示部分模式。
         // 与 `resources` 分开保留——always 比对的是模式，不是本次请求的资源。
-        let save_patterns: Vec<String> = item
-            .get("save")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let save_patterns = super::actions::save_patterns_of(item);
         let title = match (action, resources.is_empty()) {
             (Some(action), false) => format!("{action} {}", resources.join(", ")),
             (Some(action), true) => action.to_string(),
             (None, false) => resources.join(", "),
             (None, true) => id.to_string(),
         };
+        if !ids.insert(id) {
+            trusted = false;
+            continue;
+        }
         permissions.push(PendingPermission {
+            scope: permission_scope(item),
             id: id.to_string(),
             title,
             save_patterns,
@@ -10013,7 +12923,7 @@ async fn scoped_read(
 }
 
 /// 当前运行回合（busy turn）的标识：仅在 `running` 态取最后一条消息 ID。
-/// 不含时间戳/轮询计数，确保同一回合重复读得到完全一致的 `objectRevision`。
+/// 另由正式 time.busy 防止消息滞留期间旧点击命中新回合，不使用轮询时间。
 fn busy_turn_id(snapshot: &Snapshot) -> Option<&str> {
     if snapshot.runtime_state != "running" {
         return None;
@@ -10025,13 +12935,104 @@ fn busy_turn_id(snapshot: &Snapshot) -> Option<&str> {
         .map(String::as_str)
 }
 
-/// inbox：`payload.text`（原生形态）与顶层 `text` 都接受；未知 delivery 词不猜。
-///
-/// 派发路径经投影间接消费本函数的结果（`DispatchSnapshot::inbox`）：撤回的 204 不是
-/// 证据，**回读**才是。
+/// 用原生会话时间、位置与项目锁定回合。消息页可能截断，不能把当前页最后一条当作回合。
+/// 只有创建时间而未开始回合时，额外要求同会话单页已证空。
+fn inbox_turn_revision(native: &Value, sid: &str, empty: bool) -> Option<String> {
+    let root = native.get("data").unwrap_or(native);
+    // 200 也可能明确拒读，不能用同时返回的旧会话对象签署撤回。
+    if [native, root]
+        .iter()
+        .any(|v| v.get("error").is_some_and(|error| !error.is_null()))
+    {
+        return None;
+    }
+    let running = match super::actions::session_activity_for_write(native, sid) {
+        Ok(running) => running,
+        Err(_) if empty && super::actions::is_session_time_unstarted(native, sid) => false,
+        Err(_) => return None,
+    };
+    let time = &root["time"];
+    Some(super::types::revision_digest(
+        "oc-inbox-turn-v2",
+        &[
+            sid,
+            if running { "running" } else { "idle" },
+            &root["projectID"].to_string(),
+            &root["location"]["directory"].to_string(),
+            &time["created"].to_string(),
+            &time["busy"].to_string(),
+            &time["idle"].to_string(),
+        ],
+    ))
+}
+
+/// 仅检查 Prompt.FileAttachment 的事实。既不打开来源 URI，也不保留附件副本。
+fn valid_inbox_file(file: &Value) -> bool {
+    use base64::Engine as _;
+    let Some(source) = file.get("source").and_then(Value::as_object) else {
+        return false;
+    };
+    let source_valid = match source.get("type").and_then(Value::as_str) {
+        Some("inline") => source.len() == 1,
+        Some("uri") => {
+            source.len() == 2
+                && source
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    };
+    source_valid
+        && file
+            .get("mime")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        && file
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|s| base64::engine::general_purpose::STANDARD.decode(s).is_ok())
+        && ["name", "description"]
+            .iter()
+            .all(|key| file.get(*key).is_none_or(Value::is_string))
+        && file
+            .get("mention")
+            .is_none_or(|m| m["text"].is_string() && m["start"].is_number() && m["end"].is_number())
+}
+
+/// 旧形态顶层文字、新形态 payload 共享校验。重复字段必须同值，缺失和 null 分开处理。
+fn inbox_user_fields(item: &Value) -> Option<(&str, usize)> {
+    if item.get("payload").is_some_and(|p| !p.is_object()) {
+        return None;
+    }
+    let field = |key: &str| {
+        let top = item.get(key);
+        let nested = item["payload"].get(key);
+        if top.is_some() && nested.is_some() && top != nested {
+            return None;
+        }
+        Some(top.or(nested))
+    };
+    let text = field("text")??.as_str()?;
+    let count = match field("files")? {
+        None => 0,
+        Some(value) => {
+            let files = value.as_array()?;
+            if !files.iter().all(valid_inbox_file) {
+                return None;
+            }
+            files.len()
+        }
+    };
+    (!text.trim().is_empty() || count > 0).then_some((text, count))
+}
+
 async fn read_inbox(
     client: &NativeClient,
     target: &NativeTarget,
+    records: &[Value],
+    turn: Option<&str>,
+    retract: &mut RetractRead,
 ) -> Result<Vec<InboxView>, NativeError> {
     let value = client
         .read_json(
@@ -10039,57 +13040,314 @@ async fn read_inbox(
             &[],
         )
         .await?;
+    retract.observe_inbox(&value, &target.session_id);
+    project_inbox(value, target, records, turn)
+}
+
+pub(super) fn project_inbox(
+    mut value: Value,
+    target: &NativeTarget,
+    records: &[Value],
+    turn: Option<&str>,
+) -> Result<Vec<InboxView>, NativeError> {
+    // serde_json 启用了 preserve_order。只规范对象键，不改变文件数组顺序。
+    value.sort_all_objects();
     let items = value
         .get("data")
         .and_then(Value::as_array)
         .ok_or_else(|| contract_missing("native inbox has no data array"))?;
+    if value
+        .get("sessionID")
+        .is_some_and(|sid| sid != &target.session_id)
+        || value.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Err(contract_missing("native inbox response is ambiguous"));
+    }
+    let recorded: HashSet<_> = records
+        .iter()
+        .flat_map(|record| [record.get("id"), record.pointer("/info/id")])
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut ids = HashSet::new();
     let mut inbox = Vec::with_capacity(items.len());
     for item in items {
-        // inbox 是**持久待处理工作队列**，真实项带 `type`：`user` = 用户待发消息；
-        // `synthetic`（模式提醒等系统注入）、`compaction`（压缩任务）、`move`（迁移）
-        // 都是内部工作项，**不得**出现在手机待发列表里——否则用户会看到
-        // `<system-reminder> You are in Plan mode …` 这种系统提示词，还以为是自己发的内容。
-        // 未知/缺失 type 同样跳过：宁可少列，也不把内部注入当用户消息展示。
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        if kind != "user" {
+        // DELETE 只按 ID 定位，系统项与用户项重号也有歧义。
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if !ids.insert(id) {
+                return Err(contract_missing("native inbox item is ambiguous"));
+            }
+        }
+        if item["type"] != "user" {
             continue;
         }
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| contract_missing("native inbox item has no id"))?;
-        let text =
-            text_of(item).ok_or_else(|| contract_missing("native inbox item has no text"))?;
+        let id = item["id"]
+            .as_str()
+            .filter(|id| segment(id).is_ok())
+            .ok_or_else(|| contract_missing("native inbox item has no valid id"))?;
+        if item
+            .get("sessionID")
+            .is_some_and(|sid| sid != &target.session_id)
+            || item
+                .pointer("/payload/sessionID")
+                .is_some_and(|sid| sid != &target.session_id)
+            || item.pointer("/payload/id").is_some_and(|other| other != id)
+            || item
+                .pointer("/payload/delivery")
+                .is_some_and(|other| other != &item["delivery"])
+            || item
+                .get("time")
+                .is_some_and(|time| !time["created"].is_number())
+        {
+            return Err(contract_missing("native inbox item identity is invalid"));
+        }
+        let (text, attachment_count) = inbox_user_fields(item)
+            .ok_or_else(|| contract_missing("native inbox payload is ambiguous"))?;
         let delivery = match item.get("delivery").and_then(Value::as_str) {
             Some("queue") => DeliveryKind::Queue,
             Some("steer") => DeliveryKind::Steer,
             _ => return Err(contract_missing("native inbox delivery word is not known")),
         };
-        let state = inbox_state_word(&InboxView {
-            id: id.to_string(),
-            text: text.to_string(),
-            delivery,
-            state: String::new(),
-            object_revision: None,
-        })
-        .to_string();
-        let object_revision = Some(super::types::compute_inbox_object_revision(
-            &target.session_id,
-            id,
-            text,
-            delivery,
-            &state,
-            None,
-        ));
+        let object_revision = turn.filter(|_| !recorded.contains(id)).map(|turn| {
+            super::types::compute_inbox_object_revision(&target.session_id, item, turn)
+        });
         inbox.push(InboxView {
+            retract_block: None,
+            retract_receipt_available: None,
             id: id.to_string(),
             text: text.to_string(),
+            attachment_count,
             delivery,
-            state,
+            state: inbox_state_word(delivery).into(),
             object_revision,
         });
     }
     Ok(inbox)
+}
+
+/// 展示会合并跨页记录并隐藏系统项。撤回需在丢弃原始包之前分别留下
+/// 可独立证明的消费、仍在原队列的 ID，以及本次是否读错。缺证与反证不能互换。
+#[derive(Default)]
+pub(super) struct RetractRead {
+    pub(super) valid: bool,
+    pub(super) delivered: HashSet<String>,
+    pub(super) present: HashSet<String>,
+}
+
+impl RetractRead {
+    fn envelope<'a>(page: &'a Value, sid: &str) -> Option<&'a Vec<Value>> {
+        if !page["error"].is_null() || page.get("sessionID").is_some_and(|id| id != sid) {
+            return None;
+        }
+        page["data"].as_array()
+    }
+
+    fn row_id<'a>(row: &'a Value, sid: &str) -> Option<&'a str> {
+        let id = row["id"].as_str().filter(|id| segment(id).is_ok())?;
+        (row.get("sessionID").is_none_or(|s| s == sid)
+            && row.pointer("/info/sessionID").is_none_or(|s| s == sid)
+            && row.pointer("/info/id").is_none_or(|other| other == id))
+        .then_some(id)
+    }
+
+    pub(super) fn observe_page(&mut self, page: &Value, sid: &str) {
+        let Some(rows) = Self::envelope(page, sid) else {
+            self.valid = false;
+            return;
+        };
+        self.valid &= !matches!(next_cursor(page), PageCursor::Empty);
+        for row in rows {
+            let Some(id) = Self::row_id(row, sid) else {
+                self.valid = false;
+                continue;
+            };
+            if !Self::message_valid(row) {
+                self.valid = false;
+                continue;
+            }
+            if row["type"] == "user" {
+                self.delivered.insert(id.to_owned());
+            } else {
+                // 同 ID 但不是用户消息也与取消冲突，不能说已经投递。
+                self.present.insert(id.to_owned());
+            }
+        }
+    }
+
+    // 2.6.6 的会话内失败属于消息内容。只有三种消息声明了 Session.StructuredError。
+    fn message_valid(row: &Value) -> bool {
+        let Some(kind) = row["type"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let error = &row["error"];
+        if error.is_null() {
+            return match kind {
+                "user" => row["text"].is_string(),
+                "compaction" => row["status"] != "failed",
+                _ => true,
+            };
+        }
+        if !row["time"]["created"].is_number()
+            || !error["type"].is_string()
+            || !error["message"].is_string()
+            || !error.as_object().is_some_and(|o| {
+                o.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "type" | "message" | "status" | "response" | "retryAfterMs"
+                    )
+                })
+            })
+            || error
+                .get("status")
+                .is_some_and(|v| !v.as_u64().is_some_and(|n| (100..=599).contains(&n)))
+            || error
+                .get("retryAfterMs")
+                .is_some_and(|v| !v.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991))
+            || error.get("response").is_some_and(|v| {
+                !v["body"].is_string() || !v.as_object().is_some_and(|o| o.len() == 1)
+            })
+        {
+            return false;
+        }
+        match kind {
+            "idle" => matches!(
+                row["outcome"].as_str(),
+                Some("succeeded" | "interrupted" | "failed")
+            ),
+            "assistant" => {
+                row["agent"].is_string()
+                    && row["model"]["id"].is_string()
+                    && row["model"]["providerID"].is_string()
+                    && row["content"].is_array()
+            }
+            "compaction" => {
+                row["status"] == "failed"
+                    && matches!(row["reason"].as_str(), Some("auto" | "manual"))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn observe_inbox(&mut self, value: &Value, sid: &str) {
+        let Some(rows) = Self::envelope(value, sid) else {
+            self.valid = false;
+            return;
+        };
+        for row in rows {
+            let Some(id) = Self::row_id(row, sid) else {
+                self.valid = false;
+                continue;
+            };
+            if !row["error"].is_null()
+                || !matches!(
+                    row["type"].as_str(),
+                    Some("user" | "synthetic" | "compaction" | "move")
+                )
+            {
+                self.valid = false;
+                continue;
+            }
+            self.present.insert(id.to_owned());
+        }
+    }
+}
+
+/// 从原会话 GET 只保留回合与作用域摘要。只有创建时间时，临写前还须同连接严格证空。
+pub(super) struct InboxCheck {
+    turn: String,
+    requires_empty: bool,
+    pub(super) read_messages: bool,
+}
+
+impl InboxCheck {
+    pub(super) fn new(
+        native: &Value,
+        sid: &str,
+        capabilities: &Capabilities,
+    ) -> Result<Self, NativeError> {
+        let read_messages = capability_allowed(capabilities, NativeOperationId::ReadMessages);
+        let requires_empty = super::actions::is_session_time_unstarted(native, sid);
+        let turn = inbox_turn_revision(native, sid, read_messages)
+            .ok_or_else(|| contract_missing("native inbox turn is not established"))?;
+        Ok(Self {
+            turn,
+            requires_empty,
+            read_messages,
+        })
+    }
+
+    pub(super) fn message_query() -> [(String, String); 2] {
+        [
+            ("limit".into(), MESSAGE_LIMIT.to_string()),
+            ("order".into(), "desc".into()),
+        ]
+    }
+
+    /// 历史只作已消费反证，不能从未命中推断未投递。缺契约时不探消息接口。
+    pub(super) fn current_revision(
+        &self,
+        target: &NativeTarget,
+        item_id: &str,
+        page: Option<Value>,
+        inbox: Value,
+    ) -> Result<Option<String>, NativeError> {
+        if self.read_messages != page.is_some() {
+            return Err(contract_missing(
+                "native inbox message check is unavailable",
+            ));
+        }
+        let (records, empty) = if let Some(page) = page.as_ref() {
+            let records = page
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| contract_missing("native message page has no data array"))?;
+            let mut read = RetractRead {
+                valid: true,
+                ..Default::default()
+            };
+            read.observe_page(page, &target.session_id);
+            if !read.valid {
+                return Err(contract_missing("native message page is ambiguous"));
+            }
+            let empty = records.is_empty()
+                && matches!(next_cursor(page), PageCursor::End)
+                && page.pointer("/cursor/previous").is_none_or(Value::is_null);
+            (records.as_slice(), empty)
+        } else {
+            (&[][..], false)
+        };
+        if self.requires_empty && !empty {
+            return Ok(None);
+        }
+        Ok(project_inbox(inbox, target, records, Some(&self.turn))?
+            .into_iter()
+            .find(|item| item.id == item_id)
+            .and_then(|item| item.object_revision))
+    }
+}
+
+/// 预留后、以及旧单槽路径认领前，始终按原目标复读。逐窗末次核对由封存连接执行。
+pub(super) async fn current_inbox_revision(
+    snapshot: &DispatchSnapshot,
+    native: &Value,
+    item_id: &str,
+) -> Result<Option<String>, NativeError> {
+    let client = &snapshot.source_client;
+    let target = &snapshot.target;
+    let check = InboxCheck::new(native, &target.session_id, &snapshot.capabilities)?;
+    let path = format!("/api/session/{}", segment(&target.session_id)?);
+    let page = if check.read_messages {
+        Some(
+            client
+                .read_json(&format!("{path}/message"), &InboxCheck::message_query())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let inbox = client.read_json(&format!("{path}/inbox"), &[]).await?;
+    check.current_revision(target, item_id, page, inbox)
 }
 
 /// inbox 项的状态词（前端文案的唯一分派依据）。
@@ -10097,8 +13355,8 @@ async fn read_inbox(
 /// 用户现场教训（2026-11-22）：`steer` 项已被受理、正在交给当前回合，却被统一写成
 /// 「排队中（agent 空闲后处理）」，看起来像消息没发出去。两种投递方式必须给不同的词：
 /// `queue` 才是在排队等待，`steer` 是已受理并在当前回合交付。
-fn inbox_state_word(item: &InboxView) -> &'static str {
-    match item.delivery {
+fn inbox_state_word(delivery: DeliveryKind) -> &'static str {
+    match delivery {
         DeliveryKind::Queue => "waiting",
         DeliveryKind::Steer => "steering",
     }
@@ -10182,6 +13440,24 @@ mod tests {
             "ses_test",
             "http://127.0.0.1:49374"
         ));
+    }
+
+    #[test]
+    fn r3_joint8_unknown_effect() {
+        for rules in [
+            json!([{"action":"read","resource":"*","effect":"unknown"}]),
+            json!(null),
+        ] {
+            assert!(!permission_rules_from(&json!({"permissions":rules})).1);
+        }
+    }
+
+    #[test]
+    fn r3_joint8_invisible_bad_rule() {
+        let mut items = vec![json!({"action":"read","resource":"file","effect":"ask"}); 100];
+        assert!(permission_rules_from(&json!({"permissions":items})).1);
+        items.push(json!({"action":"read"}));
+        assert!(!permission_rules_from(&json!({"data":{"permissions":items}})).1);
     }
 
     #[test]
@@ -10451,6 +13727,8 @@ mod tests {
         cursor_stuck: bool,
         /// 指定下标页的 `next` 游标覆盖（造「重复 token」剧本）。
         cursor_override: HashMap<usize, Value>,
+        /// 指定下标页的原始 `cursor` JSON 覆盖（不经 `CursorShape` 包装，测试畸形与多页对象形态）。
+        raw_cursor_override: HashMap<usize, Value>,
         /// 该下标页返回 500（用于「部分历史」）。
         page_failure: Option<usize>,
         /// 该下标页返回 401（凭据代际消失，必须上抛）。
@@ -10552,6 +13830,7 @@ mod tests {
                 cursor_shape: CursorShape::DeepObject,
                 cursor_stuck: false,
                 cursor_override: HashMap::new(),
+                raw_cursor_override: HashMap::new(),
                 page_failure: None,
                 page_unauthorized: None,
                 oversize_trigger_limit: None,
@@ -10937,17 +14216,21 @@ mod tests {
         let Some(page) = script.pages.get(index) else {
             return (500, "{}".to_string());
         };
-        let next = match script.cursor_override.get(&index) {
-            Some(value) => value.clone(),
-            None if index + 1 < script.pages.len() => Value::String(format!("c{}", index + 1)),
-            None => Value::Null,
-        };
-        let mut body = match script.cursor_shape {
-            CursorShape::Scalar => json!({ "data": page, "cursor": next }),
-            CursorShape::DeepObject => json!({
-                "data": page,
-                "cursor": { "previous": Value::Null, "next": next },
-            }),
+        let mut body = if let Some(raw_cursor) = script.raw_cursor_override.get(&index) {
+            json!({ "data": page, "cursor": raw_cursor.clone() })
+        } else {
+            let next = match script.cursor_override.get(&index) {
+                Some(value) => value.clone(),
+                None if index + 1 < script.pages.len() => Value::String(format!("c{}", index + 1)),
+                None => Value::Null,
+            };
+            match script.cursor_shape {
+                CursorShape::Scalar => json!({ "data": page, "cursor": next }),
+                CursorShape::DeepObject => json!({
+                    "data": page,
+                    "cursor": { "previous": Value::Null, "next": next },
+                }),
+            }
         };
         // 超限剧本：只靠填充把响应体撑过测试预算，不伪造畸形 JSON。
         let padding = index >= script.oversize_from_cursor
@@ -11141,6 +14424,211 @@ mod tests {
             },
             process_fact(),
         )
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    async fn start_s8_worker(hub: &Arc<NativeHub>, listener: u64) {
+        hub.start_outbox_for_listener(Arc::new(Vec::new), listener);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.outbox_runtime().ready_token.load(Ordering::SeqCst) != listener {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn s8_read_count(hub: &NativeHub) -> usize {
+        hub.inner.last_s8_stages.lock().unwrap().reads.len()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f3_pause_and_shutdown_retire_without_another_tick() {
+        for shutdown in [false, true] {
+            let fixture = fixture();
+            let hub = Arc::new(hub(&fixture, 9999));
+            let token = hub.reserve_http_bound_token();
+            assert!(hub.publish_http_listener_once(token));
+            start_s8_worker(&hub, token).await;
+            let generation = hub.s8_generation(None);
+            hub.defer_s8_read(S8Read::new(generation, "owner", "action", None));
+            assert_eq!(s8_read_count(&hub), 1);
+            if shutdown {
+                hub.shutdown();
+            } else {
+                hub.pause();
+            }
+            assert_eq!(s8_read_count(&hub), 0);
+            hub.defer_s8_read(S8Read::new(generation, "owner", "late", None));
+            hub.defer_s8_read(S8Read::new(
+                hub.s8_generation(None),
+                "owner",
+                "inactive",
+                None,
+            ));
+            assert_eq!(s8_read_count(&hub), 0);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f3_worker_stop_and_late_release_are_scoped() {
+        let fixture = fixture();
+        let hub = Arc::new(hub(&fixture, 9999));
+        let old = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(old));
+        start_s8_worker(&hub, old).await;
+        let previous = hub.s8_generation(None);
+        hub.defer_s8_read(S8Read::new(previous, "owner", "old", None));
+        assert_eq!(s8_read_count(&hub), 1);
+        hub.stop_outbox_for_listener(old);
+        assert_eq!(s8_read_count(&hub), 0);
+        hub.wait_outbox_listener_stopped(old, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let next = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(next));
+        start_s8_worker(&hub, next).await;
+        hub.defer_s8_read(S8Read::new(hub.s8_generation(None), "owner", "new", None));
+        assert_eq!(s8_read_count(&hub), 1);
+        hub.stop_outbox_for_listener(old);
+        hub.revoke_http_bound_token(old);
+        hub.defer_s8_read(S8Read::new(previous, "owner", "late", None));
+        assert_eq!(s8_read_count(&hub), 1);
+        hub.clear_http_bound(next);
+        assert_eq!(s8_read_count(&hub), 0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f3_replaced_listener_cannot_retain_or_accept_old_reads() {
+        let fixture = fixture();
+        let hub = Arc::new(hub(&fixture, 9999));
+        let old = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(old));
+        start_s8_worker(&hub, old).await;
+        let previous = hub.s8_generation(None);
+        hub.defer_s8_read(S8Read::new(previous, "owner", "old", None));
+        assert_eq!(s8_read_count(&hub), 1);
+        let next = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(next));
+        assert_eq!(s8_read_count(&hub), 0);
+        hub.defer_s8_read(S8Read::new(
+            hub.s8_generation(None),
+            "owner",
+            "not_ready",
+            None,
+        ));
+        assert_eq!(s8_read_count(&hub), 0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f3_unstarted_listener_rejects_deferred_keys() {
+        let fixture = fixture();
+        let hub = hub(&fixture, 9999);
+        let token = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(token));
+        hub.defer_s8_read(S8Read::new(
+            hub.s8_generation(None),
+            "owner",
+            "inactive",
+            None,
+        ));
+        assert_eq!(s8_read_count(&hub), 0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f2_deferred_reads_are_bounded_and_retired() {
+        let fixture = fixture();
+        let hub = Arc::new(hub(&fixture, 9999));
+        let listener = hub.reserve_http_bound_token();
+        assert!(hub.publish_http_listener_once(listener));
+        start_s8_worker(&hub, listener).await;
+        let generation = hub.s8_generation(None);
+        let read = |id: &str| S8Read::new(generation, "owner", id, None);
+        for index in 0..520 {
+            let action = format!("act_{index}");
+            hub.defer_s8_read(read(&action));
+            hub.defer_s8_read(read(&action));
+        }
+        assert_eq!(hub.inner.last_s8_stages.lock().unwrap().reads.len(), 512);
+        let first = hub.take_s8_reads();
+        assert_eq!(first.len(), 8);
+        assert_eq!(first[0].action, "act_0");
+        for item in first {
+            hub.defer_s8_read(item);
+        }
+        assert_eq!(hub.take_s8_reads()[0].action, "act_8");
+        hub.revoke_http_bound_token(listener);
+        assert_eq!(s8_read_count(&hub), 0);
+        assert!(hub.take_s8_reads().is_empty());
+        hub.defer_s8_read(read("expired"));
+        assert!(hub.take_s8_reads().is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn s8_f1_capacity_preserves_new_window_order() {
+        use crate::services::opencode_native::connectivity::ConnectivityStage;
+        let pending = ConnectivityStage {
+            id: "S8",
+            key: "action_pipeline",
+            status: "pending",
+            reason_code: Some("queued_busy"),
+        };
+        let failed = ConnectivityStage {
+            id: "S8",
+            key: "action_pipeline",
+            status: "fail",
+            reason_code: Some("claim_conflict"),
+        };
+        for reverse in [false, true] {
+            let fixture = fixture();
+            let hub = Arc::new(hub(&fixture, 9999));
+            let listener = hub.reserve_http_bound_token();
+            assert!(hub.publish_http_listener_once(listener));
+            start_s8_worker(&hub, listener).await;
+            let sign = |window: &str| {
+                hub.s8_ticket(hub.s8_generation(None), "sid", Some(window), "binding")
+                    .unwrap()
+            };
+            let read = |window: &str| hub.last_s8_stage("sid", Some(window), Some("binding"));
+            for i in 0..512 {
+                hub.record_s8_stage(sign(&format!("old{i}")), pending);
+            }
+            assert_eq!(read("old0"), pending);
+            assert_eq!(hub.inner.last_s8_stages.lock().unwrap().entries.len(), 512);
+            let first = sign("new");
+            let second = sign("new");
+            assert_eq!((first.order, second.order), (513, 514));
+            let late = sign("old0");
+            let _read_only = sign("new");
+            hub.defer_s8_read(S8Read::new(
+                hub.s8_generation(None),
+                "owner",
+                "action",
+                Some((late, false)),
+            ));
+            assert_eq!(hub.inner.last_s8_stages.lock().unwrap().reads.len(), 1);
+            if reverse {
+                hub.record_s8_stage(second, failed);
+                hub.record_s8_stage(first, pending);
+            } else {
+                hub.record_s8_stage(first, pending);
+                assert_eq!(read("new"), pending);
+                hub.record_s8_stage(second, failed);
+            }
+            assert_eq!(read("new"), failed);
+            assert!(hub.take_s8_reads().is_empty());
+            hub.record_s8_stage(late, failed);
+            assert_eq!(read("old0"), ConnectivityStage::s8_idle());
+            assert_eq!(hub.inner.last_s8_stages.lock().unwrap().entries.len(), 1);
+            hub.revoke_http_bound_token(listener);
+        }
     }
 
     /// Fix-round-3 负例：argv 回环端点返回 302 指向「外部目标」替身 ⇒ 身份读
@@ -12205,8 +15693,7 @@ mod tests {
                 ],
                 vec![user_message("msg_c", "第三句", 3)],
             ];
-            // 尾页用标量 `cursor:null`（文档形状）；对象里的 `next:null` 属于「存在但
-            // 畸形」，读路径会保守判不完整（不是这里要测的部分历史语义）。
+            // 尾页用标量 `cursor:null`（文档形状）；对象形态尾页须恰好含 `previous` 与 `next:null`。
             script.cursor_shape = CursorShape::Scalar;
             script.page_failure = Some(1);
         });
@@ -12230,6 +15717,114 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn r3_board_snapshot_summary_view_uses_raw_page_before_projection() {
+        use windows_projection::display_metadata_from_snapshot;
+        use OpenCodeSummaryState::*;
+        let fixture = fixture();
+        let project = fixture.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        let hub = hub(&fixture, peer.port);
+        let message = user_message("m1", "内容", 2);
+        for (pages, expected) in [
+            (vec![vec![]], Empty),
+            (vec![vec![json!({"type":"idle"})]], NoText),
+            (vec![vec![json!({"type":"agent-switched"})]], NoText),
+            (
+                vec![vec![
+                    json!({"type":"assistant","content":[{"type":"tool","id":"call","name":"task"}]}),
+                ]],
+                NoText,
+            ),
+            (
+                vec![vec![json!({"type":"user","files":[{"name":"file"}]})]],
+                NoText,
+            ),
+            (vec![vec![message.clone()]], Text),
+            (vec![vec![message.clone()], vec![message.clone()]], Text),
+            (
+                vec![vec![message.clone()], vec![user_message("m1", "冲突", 2)]],
+                Unknown,
+            ),
+            (
+                vec![vec![message.clone(), user_message("m2", "倒序", 1)]],
+                Unknown,
+            ),
+            (
+                vec![
+                    vec![message.clone()],
+                    vec![user_message("m2", "跨页倒序", 1)],
+                ],
+                Unknown,
+            ),
+            (
+                vec![vec![
+                    json!({"type":"user","sessionID":"foreign","text":"异窗"}),
+                ]],
+                Unknown,
+            ),
+            (vec![vec![], vec![message.clone()]], Unknown),
+        ] {
+            peer.set(|script| script.pages = pages);
+            let snapshot = hub.inner.refresh(&fixture.card).await.unwrap();
+            let metadata = display_metadata_from_snapshot(&snapshot, "project", None);
+            assert_eq!(metadata.summary_state, expected);
+            assert_eq!(
+                metadata.last_message.as_deref(),
+                (expected == Text).then_some("内容")
+            );
+        }
+        peer.set(|script| {
+            script.pages = vec![vec![]];
+            script.page_failure = Some(0);
+        });
+        let failed = hub.inner.refresh(&fixture.card).await.unwrap();
+        assert_eq!(failed.summary_state, Unknown);
+        assert!(failed.messages_unavailable.is_some());
+        peer.set(|script| script.page_failure = None);
+        let mut raw = hub.inner.refresh_raw(&fixture.card).await.unwrap();
+        assert!(raw.complete && raw.records.is_empty() && raw.messages_unavailable.is_none());
+        raw.capabilities.remove(&NativeOperationId::ReadMessages);
+        assert_eq!(HubInner::snapshot_from_raw(raw).summary_state, Unknown);
+        let mut raw = hub.inner.refresh_raw(&fixture.card).await.unwrap();
+        raw.complete = false;
+        assert_eq!(HubInner::snapshot_from_raw(raw).summary_state, Unknown);
+        assert_eq!(peer.non_get(), 0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn r3_board_snapshot_summary_display_denial_does_not_change_regular_read_status() {
+        let fixture = fixture();
+        let project = fixture.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        let client = native_client(peer.port);
+        for (status, code) in [
+            (403, codes::OC_UNAUTHORIZED),
+            (500, codes::OC_TRANSPORT_FAILED),
+            (401, codes::OC_UNAUTHORIZED),
+        ] {
+            peer.set(|script| script.info_status = status);
+            let before = peer.total();
+            let err =
+                windows_projection::read_display_json(&client, INFO_PATH, &[], MAX_RESPONSE_BYTES)
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(peer.total(), before + 1);
+            assert_eq!(client.is_invalidated(), status == 401);
+            if status != 401 {
+                assert_eq!(
+                    client.read_json(INFO_PATH, &[]).await.unwrap_err().code,
+                    codes::OC_HTTP_STATUS
+                );
+                assert_eq!(peer.total(), before + 2);
+            }
+        }
+        assert_eq!(peer.non_get(), 0);
     }
 
     /// G6：空页即使还带着 cursor 也是终止信号（不能继续追 token）。
@@ -12439,11 +16034,140 @@ mod tests {
         assert_malformed_cursor_stops_incomplete(json!(42), CursorShape::DeepObject).await;
     }
 
-    /// G6：`cursor.next:null` 也是存在但畸形；文档尾页是 `cursor:null`/缺字段，
-    /// 不能把「对象里没有有效 next」当成读完。
+    /// 构造一页合法记录 + 一个**原始畸形**的 `cursor` JSON 回执：读路径必须原地停止、
+    /// 保留已读记录、`complete=false`，且不得作投递证据。
+    async fn assert_raw_malformed_cursor_stops_incomplete(raw_cursor: Value) {
+        let fixture = fixture();
+        let project = fixture.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        peer.set(|script| {
+            script.pages = vec![
+                vec![user_message("msg_a", "a", 1)],
+                vec![user_message("msg_b", "b", 2)],
+            ];
+            script.raw_cursor_override.insert(0, raw_cursor);
+        });
+        let hub = hub(&fixture, peer.port);
+
+        let view = hub.view(&fixture.card).await.expect("投影");
+        assert_eq!(view.messages.len(), 1, "畸形游标之前的记录必须保留");
+        assert_eq!(
+            message_requests(&peer).len(),
+            1,
+            "畸形游标必须原地终止，不得拿它再发一轮"
+        );
+        assert!(!view.complete, "畸形游标不能证明读到尾页");
+        assert!(
+            !hub.delivery_evidence(SESSION_ID),
+            "畸形游标终止不得作投递证据"
+        );
+    }
+
+    /// G6：缺少 `previous` 的 `{"next": null}` 及其他畸形对象游标都必须停在未完成状态；
+    /// 只有恰好含 `previous`（`null` 或非空字符串）与 `next: null` 的对象才是权威尾页。
     #[tokio::test]
     async fn object_cursor_with_null_next_stops_incomplete() {
-        assert_malformed_cursor_stops_incomplete(Value::Null, CursorShape::DeepObject).await;
+        for raw_cursor in [
+            json!({ "next": null }),
+            json!({}),
+            json!({ "previous": "", "next": null }),
+            json!({ "previous": 123, "next": null }),
+            json!({ "previous": null, "next": null, "extra": true }),
+            json!({ "previous": null, "next": "" }),
+        ] {
+            assert_raw_malformed_cursor_stops_incomplete(raw_cursor).await;
+        }
+    }
+
+    /// G6：单页非空且对象尾页为 `{"previous": null, "next": null}` ⇒ `complete=true`
+    /// 且可作投递证据。
+    #[tokio::test]
+    async fn deepobject_single_page_tail_cursor_is_complete() {
+        let fixture = fixture();
+        let project = fixture.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        peer.set(|script| {
+            script.cursor_shape = CursorShape::DeepObject;
+            script.pages = vec![vec![user_message("msg_only", "only", 1)]];
+            script
+                .raw_cursor_override
+                .insert(0, json!({ "previous": null, "next": null }));
+        });
+        let hub = hub(&fixture, peer.port);
+
+        let view = hub.view(&fixture.card).await.expect("投影");
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(message_requests(&peer).len(), 1);
+        assert!(view.complete, "权威对象尾页必须标记为完整");
+        assert!(
+            hub.delivery_evidence(SESSION_ID),
+            "权威对象尾页完整读必须可作投递证据"
+        );
+    }
+
+    /// G6：多页非空对象游标（3 页，尾页 `{"previous": "c2", "next": null}`）⇒
+    /// 全部记录合并、`complete=true`、可作投递证据。
+    #[tokio::test]
+    async fn deepobject_multi_page_tail_cursor_merges_all_and_completes() {
+        let fixture = fixture();
+        let project = fixture.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        peer.set(|script| {
+            script.cursor_shape = CursorShape::DeepObject;
+            script.pages = vec![
+                vec![user_message("msg_1", "one", 1)],
+                vec![user_message("msg_2", "two", 2)],
+                vec![user_message("msg_3", "three", 3)],
+            ];
+            script
+                .raw_cursor_override
+                .insert(0, json!({ "previous": null, "next": "c1" }));
+            script
+                .raw_cursor_override
+                .insert(1, json!({ "previous": "c1", "next": "c2" }));
+            script
+                .raw_cursor_override
+                .insert(2, json!({ "previous": "c2", "next": null }));
+        });
+        let hub = hub(&fixture, peer.port);
+
+        let view = hub.view(&fixture.card).await.expect("投影");
+        assert_eq!(view.messages.len(), 3, "三页记录必须全部合并");
+        assert_eq!(
+            view.messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two", "three"]
+        );
+        assert_eq!(message_requests(&peer).len(), 3);
+        assert!(view.complete, "三页权威对象尾页必须标记为完整");
+        assert!(
+            hub.delivery_evidence(SESSION_ID),
+            "三页完整读必须可作投递证据"
+        );
+    }
+
+    #[test]
+    fn r3_operation_evidence_duplicate_pending_ids_are_not_trusted() {
+        let permission = json!({"sessionID":SESSION_ID,"id":"p","action":"read","resources":["fixture"],"save":["fixture"]});
+        let form = json!({"sessionID":SESSION_ID,"id":"f","title":"Group","fields":[{"key":"q","type":"string","title":"Color"}]});
+        assert!(
+            permissions_from(&json!({"data":[permission]}), SESSION_ID)
+                .unwrap()
+                .1
+        );
+        assert!(
+            !permissions_from(&json!({"data":[permission,permission]}), SESSION_ID)
+                .unwrap()
+                .1
+        );
+        assert!(forms_from(&json!({"data":[form]}), SESSION_ID).unwrap().1);
+        assert!(
+            !forms_from(&json!({"data":[form,form]}), SESSION_ID)
+                .unwrap()
+                .1
+        );
     }
 
     /// G6：游标分类矩阵——只有真正的尾页形状才是 `End`；存在但畸形一律 `Empty`。
@@ -12452,6 +16176,14 @@ mod tests {
         assert!(matches!(next_cursor(&json!({})), PageCursor::End));
         assert!(matches!(
             next_cursor(&json!({ "cursor": null })),
+            PageCursor::End
+        ));
+        assert!(matches!(
+            next_cursor(&json!({ "cursor": { "previous": null, "next": null } })),
+            PageCursor::End
+        ));
+        assert!(matches!(
+            next_cursor(&json!({ "cursor": { "previous": "prev_1", "next": null } })),
             PageCursor::End
         ));
         assert!(matches!(
@@ -12469,13 +16201,121 @@ mod tests {
             json!({ "cursor": ["c1"] }),
             json!({ "cursor": {} }),
             json!({ "cursor": { "next": null } }),
+            json!({ "cursor": { "previous": "", "next": null } }),
+            json!({ "cursor": { "previous": 123, "next": null } }),
+            json!({ "cursor": { "previous": null, "next": null, "extra": 1 } }),
             json!({ "cursor": { "next": 7 } }),
             json!({ "cursor": { "next": "" } }),
+            json!({ "cursor": { "previous": null, "next": "" } }),
         ] {
             assert!(
                 matches!(next_cursor(&page), PageCursor::Empty),
                 "存在但畸形的游标必须按 Empty 处理：{page}"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r3_create_restore_cf1_view_permit_switch_never_reads_second_service() {
+        use crate::services::opencode_native::platform_target::{process_creation, VerifiedPeer};
+        let f = fixture();
+        let a = Peer::start(Script::new(&f.project)).await;
+        let b = Peer::start(Script::new(&f.project)).await;
+        let hub = hub(&f, a.port);
+        let pid = std::process::id();
+        let creation = process_creation(pid).unwrap();
+        let descriptor = |port| ServiceDescriptor {
+            runtime: RuntimeKey {
+                service_id: SERVICE_ID.into(),
+                pid,
+                started_at_ms: (creation / 1_000_000 * 1000) as i64,
+            },
+            endpoint: reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            password: PASSWORD.into(),
+            version: "2.0.22".into(),
+            explicit: false,
+        };
+        let key = WindowsWindowKey {
+            session_id: SESSION_ID.into(),
+            pid,
+            started_at_ms: STARTED_AT_MS,
+            boot: "same".into(),
+        };
+        let hold = Arc::new(BridgeStartHold::new());
+        windows_projection::WINDOWS_VIEW_PERMIT_HOLDS
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::downgrade(&hold));
+        let registered = std::sync::atomic::AtomicU16::new(a.port);
+        let original = descriptor(a.port);
+        let read = async {
+            let (_guard, _revision) = hub.inner.acquire_view_permit(&key).await;
+            let current = registered.load(Ordering::SeqCst);
+            let peer = VerifiedPeer {
+                address: ([127, 0, 0, 1], current).into(),
+                pid,
+                creation,
+            };
+            HubInner::read_discovered_info(&descriptor(current), peer, Some((&original, creation)))
+                .await
+        };
+        let change = async {
+            hold.started.notified().await;
+            registered.store(b.port, Ordering::SeqCst);
+            hold.release.notify_one();
+        };
+        let (result, ()) = tokio::join!(read, change);
+        assert_eq!(b.total(), 0, "wrong service was contacted");
+        assert_eq!(result.unwrap_err().code, codes::OC_GENERATION_MISMATCH);
+        let peer = VerifiedPeer {
+            address: ([127, 0, 0, 1], a.port).into(),
+            pid,
+            creation,
+        };
+        assert!(
+            HubInner::read_discovered_info(&original, peer, Some((&original, creation + 1)))
+                .await
+                .is_err()
+        );
+        assert_eq!(a.total(), 0);
+        HubInner::read_discovered_info(&original, peer, Some((&original, creation)))
+            .await
+            .unwrap();
+        assert_eq!(a.total(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r3_create_restore_cf1_cross_page_overlap_preserves_only_consistent_first_ids() {
+        let f = fixture();
+        let project = f.project.canonicalize().unwrap();
+        let peer = Peer::start(Script::new(&project)).await;
+        let id = "msg_act_create_overlap";
+        for conflict in [false, true] {
+            let mut first = user_message(id, "a", 1);
+            first["ambiguous_first_ids"] = json!(false);
+            let mut second = first.clone();
+            if conflict {
+                second["text"] = json!("different");
+            }
+            peer.set(|script| {
+                script.pages = vec![vec![first], vec![second, user_message("msg_b", "b", 2)]]
+            });
+            let (rows, complete, _, ambiguous, _) = read_records_with(
+                &native_client(peer.port),
+                &native_target(&project),
+                2,
+                10,
+                1024 * 1024,
+                &mut Default::default(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(complete);
+            assert_eq!(ambiguous.contains(id), conflict);
         }
     }
 
@@ -12490,7 +16330,7 @@ mod tests {
                 user_message("msg_a", "a", 1),
                 user_message("msg_a", "a-latest", 2),
             ]];
-            // 单页即尾页：用标量 `cursor:null`（对象 `next:null` 现在是畸形，见 next_cursor）。
+            // 单页即尾页：使用标量 `cursor:null` 形态（对象权威尾页见 `deepobject_single_page_tail_cursor_is_complete`）。
             script.cursor_shape = CursorShape::Scalar;
         });
         let hub = hub(&fixture, peer.port);
@@ -12579,10 +16419,17 @@ mod tests {
         let client = native_client(peer.port);
         let target = native_target(&project);
 
-        let (records, complete, _oversize) =
-            read_records_with(&client, &target, 2, 10, 1024 * 1024)
-                .await
-                .expect("降档后必须读成功");
+        let (records, complete, _oversize, _, _) = read_records_with(
+            &client,
+            &target,
+            2,
+            10,
+            1024 * 1024,
+            &mut Default::default(),
+            false,
+        )
+        .await
+        .expect("降档后必须读成功");
 
         assert_eq!(records.len(), 2, "页预算 2：两个成功页各一条记录");
         assert!(!complete, "页预算耗尽停止 = 不完整");
@@ -12649,12 +16496,14 @@ mod tests {
         let client = native_client(peer.port);
         let target = native_target(&project);
 
-        let (records, complete, _oversize) = read_records_with(
+        let (records, complete, _oversize, _, _) = read_records_with(
             &client,
             &target,
             MAX_MESSAGE_PAGES,
             MAX_MESSAGE_PAGE_ATTEMPTS,
             1024 * 1024,
+            &mut Default::default(),
+            false,
         )
         .await
         .expect("limit=1 仍超限只停止，不上抛错误");
@@ -12692,7 +16541,7 @@ mod tests {
         let text = "x".repeat(5 * 1024 * 1024);
         peer.set(|script| {
             script.pages = vec![vec![user_message("msg_big", &text, 1)]];
-            script.cursor_shape = CursorShape::Scalar; // 尾页 = 标量 null
+            script.cursor_shape = CursorShape::Scalar; // 标量尾页 `cursor:null`
         });
         let hub = hub(&fixture, peer.port);
 
@@ -12730,17 +16579,19 @@ mod tests {
         record["files"] = json!([{ "name": "big.bin", "data": data }]);
         peer.set(|script| {
             script.pages = vec![vec![record]];
-            script.cursor_shape = CursorShape::Scalar; // 尾页 = 标量 null
+            script.cursor_shape = CursorShape::Scalar; // 标量尾页 `cursor:null`
         });
         let client = native_client(peer.port);
         let target = native_target(&project);
 
-        let (records, complete, _oversize) = read_records_with(
+        let (records, complete, _oversize, _, _) = read_records_with(
             &client,
             &target,
             MAX_MESSAGE_PAGES,
             MAX_MESSAGE_PAGE_ATTEMPTS,
             MAX_RESPONSE_BYTES,
+            &mut Default::default(),
+            false,
         )
         .await
         .expect("合法 22.4 MB 附件必须在真实 32 MiB 预算内读回");
@@ -12815,12 +16666,14 @@ mod tests {
         let client = native_client(peer.port);
         let target = native_target(&project);
 
-        let (records, complete, _oversize) = read_records_with(
+        let (records, complete, _oversize, _, _) = read_records_with(
             &client,
             &target,
             MAX_MESSAGE_PAGES,
             MAX_MESSAGE_PAGE_ATTEMPTS,
             1024 * 1024,
+            &mut Default::default(),
+            false,
         )
         .await
         .expect("首页超限只降档，不上抛错误");
@@ -13368,12 +17221,12 @@ mod tests {
         assert_eq!(s.delivery, DeliveryKind::Steer);
         // 状态词必须可区分（不是同一句「排队中」）：queue=等待消费，steer=已受理正在交付。
         assert_eq!(
-            inbox_state_word(&q),
+            inbox_state_word(q.delivery),
             "waiting",
             "queue 项应表达「等待被消费」"
         );
         assert_eq!(
-            inbox_state_word(&s),
+            inbox_state_word(s.delivery),
             "steering",
             "steer 项应表达「已受理、正在交付当前回合」，不能与 queue 同词"
         );
@@ -15039,6 +18892,8 @@ mod tests {
                 client: Arc::new(NativeClient::new(descriptor.clone()).unwrap()),
                 descriptor,
                 capabilities: old.capabilities.clone(),
+                forms_readable: old.forms_readable,
+                permissions_readable: old.permissions_readable,
                 contract_attachments: old.contract_attachments,
                 contract_steer: old.contract_steer,
                 contract_sha256: old.contract_sha256.clone(),
@@ -15405,6 +19260,8 @@ mod tests {
                 descriptor: old.descriptor.clone(),
                 client: Arc::new(NativeClient::new(old.descriptor.clone()).unwrap()),
                 capabilities: old.capabilities.clone(),
+                forms_readable: old.forms_readable,
+                permissions_readable: old.permissions_readable,
                 contract_attachments: old.contract_attachments,
                 contract_steer: old.contract_steer,
                 contract_sha256: old.contract_sha256.clone(),
@@ -16910,6 +20767,89 @@ mod tests {
         (knob, calls, value)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_macos_sha_generation_cache_is_bound_to_kernel_creation() {
+        for service in [false, true] {
+            let fixture = fixture();
+            let (sha, calls, value) = counting_sha_knob();
+            let mut hub = admission_hub(
+                &fixture,
+                opened_window(TUI_PID, TUI_STARTED_AT_MS),
+                sha.clone(),
+                sha,
+            );
+            let raw = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000_001));
+            let creation = raw.clone();
+            hub.set_binary_creation_for_tests(Arc::new(move |_| {
+                Some(creation.load(Ordering::SeqCst))
+            }));
+            let resolve = || {
+                if service {
+                    hub.inner
+                        .service_binary_sha_cached(TUI_PID, TUI_STARTED_AT_MS)
+                } else {
+                    hub.inner.tui_binary_sha_cached(TUI_PID, TUI_STARTED_AT_MS)
+                }
+            };
+            assert_eq!(resolve(), None);
+            *value.lock().unwrap() = "first".into();
+            assert_eq!(resolve().as_deref(), Some("first"));
+            *value.lock().unwrap() = "second".into();
+            assert_eq!(resolve().as_deref(), Some("first"));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            raw.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(resolve().as_deref(), Some("second"), "同毫秒新代不能借缓存");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            raw.store(0, Ordering::SeqCst);
+            assert_eq!(resolve(), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_macos_sha_generation_rechecked_on_hits_and_misses() {
+        for service in [false, true] {
+            for hit in [false, true] {
+                let fixture = fixture();
+                let (sha, calls, value) = counting_sha_knob();
+                *value.lock().unwrap() = "first".into();
+                let mut hub = admission_hub(
+                    &fixture,
+                    opened_window(TUI_PID, TUI_STARTED_AT_MS),
+                    sha.clone(),
+                    sha,
+                );
+                let step = Arc::new(AtomicUsize::new(0));
+                let calls_to_os = step.clone();
+                hub.set_binary_creation_for_tests(Arc::new(move |_| {
+                    match calls_to_os.fetch_add(1, Ordering::SeqCst) {
+                        0..=2 => Some(1_700_000_000_000_001),
+                        3..=5 => Some(1_700_000_000_000_002),
+                        _ => None,
+                    }
+                }));
+                let resolve = || {
+                    if service {
+                        hub.inner
+                            .service_binary_sha_cached(TUI_PID, TUI_STARTED_AT_MS)
+                    } else {
+                        hub.inner.tui_binary_sha_cached(TUI_PID, TUI_STARTED_AT_MS)
+                    }
+                };
+                if hit {
+                    assert_eq!(resolve().as_deref(), Some("first"));
+                }
+                step.store(2, Ordering::SeqCst);
+                assert_eq!(resolve(), None, "构建取证途中换代必须拒绝");
+                *value.lock().unwrap() = "second".into();
+                assert_eq!(resolve().as_deref(), Some("second"));
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(resolve(), None, "创建代际未知不能命中缓存");
+            }
+        }
+    }
+
     // 独占的虚构 PID 避免触及真实进程；各测试使用不同 PID，且不清空共享夹具表。
     #[cfg(windows)]
     fn windows_sha_generation_test(pid: u32, service: bool, change_during_read: bool) {
@@ -17563,11 +21503,16 @@ mod tests {
             let mut session = super::super::actions::session_card("ses-rework", "/tmp/rework");
             session.status = crate::session::SessionStatus::Idle;
             Snapshot {
+                native_busy: None,
+                native_idle: None,
+                native_agent: None,
                 source_client: client,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 native_title: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 native_updated_at_ms: None,
+                #[cfg(any(windows, target_os = "macos"))]
+                summary_state: Default::default(),
                 message_ids: BTreeMap::new(),
                 tool_call_ids: BTreeMap::new(),
                 question_answers: BTreeMap::new(),
@@ -17577,7 +21522,7 @@ mod tests {
                 contract_attachments: attachments,
                 contract_steer: steer,
                 contract_sha256: String::new(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
                     steer_admitted: s,
                     prioritize_admitted: p,
@@ -17628,7 +21573,8 @@ mod tests {
         );
         assert!(decisions["rebind_outbox"].allowed);
 
-        // 具备子能力但 pending 暂不可读时，steer / prioritize / rebind 为 Supported + 禁用。
+        // 具备子能力但 pending 暂不可读时：rebind_outbox 保持 Supported + 禁用；
+        // D24 下未证原生 steer 语义，steer / prioritize_outbox 降为 Unknown + 禁用（保留具体原因码）。
         let pending_err = snapshot_for(
             true,
             true,
@@ -17636,11 +21582,11 @@ mod tests {
             Some((true, true, true)),
         );
         let decisions = build_operation_decisions(&pending_err.capabilities, &pending_err);
-        for key in ["steer", "prioritize_outbox", "rebind_outbox"] {
+        for key in ["steer", "prioritize_outbox"] {
             assert_eq!(
                 decisions[key].compatibility,
-                Compatibility::Supported,
-                "{key} 应保持 Supported"
+                Compatibility::Unknown,
+                "{key} 在 D24 未证 steer 语义下应为 Unknown"
             );
             assert!(!decisions[key].allowed, "{key} 在 pending 不可读时不得放行");
             assert_eq!(
@@ -17648,15 +21594,42 @@ mod tests {
                 Some(codes::OC_READ_BUSY)
             );
         }
+        assert_eq!(
+            decisions["rebind_outbox"].compatibility,
+            Compatibility::Supported,
+            "rebind_outbox 应保持 Supported"
+        );
+        assert!(
+            !decisions["rebind_outbox"].allowed,
+            "rebind_outbox 在 pending 不可读时不得放行"
+        );
+        assert_eq!(
+            decisions["rebind_outbox"].reason_code.as_deref(),
+            Some(codes::OC_READ_BUSY)
+        );
 
-        // Windows 独立子登记：steer=false, prioritize=true, rebind=true 各自独立生效。
+        // Windows 独立子登记：D24 未证 steer 语义前 steer / prioritize_outbox 均为 Unknown + 禁用，
+        // 且原因码区分归属未证（steer=false → OC_INSTANCE_OWNERSHIP_UNVERIFIED）与
+        // D24 语义未证（prioritize=true → OC_GATE_SEMANTICS_UNPROVEN）；rebind_outbox 仍独立放行。
         #[cfg(windows)]
         {
             let split = snapshot_for(true, true, None, Some((false, true, true)));
             let decisions = build_operation_decisions(&split.capabilities, &split);
-            assert_eq!(decisions["steer"].compatibility, Compatibility::Supported);
+            assert_eq!(decisions["steer"].compatibility, Compatibility::Unknown);
             assert!(!decisions["steer"].allowed);
-            assert!(decisions["prioritize_outbox"].allowed);
+            assert_eq!(
+                decisions["steer"].reason_code.as_deref(),
+                Some(codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED)
+            );
+            assert_eq!(
+                decisions["prioritize_outbox"].compatibility,
+                Compatibility::Unknown
+            );
+            assert!(!decisions["prioritize_outbox"].allowed);
+            assert_eq!(
+                decisions["prioritize_outbox"].reason_code.as_deref(),
+                Some(codes::OC_GATE_SEMANTICS_UNPROVEN)
+            );
             assert!(decisions["rebind_outbox"].allowed);
         }
     }
@@ -17690,11 +21663,16 @@ mod tests {
                 super::super::actions::session_card("ses-rework-fc", "/tmp/rework-fc");
             session.status = crate::session::SessionStatus::Idle;
             Snapshot {
+                native_busy: None,
+                native_idle: None,
+                native_agent: None,
                 source_client: client,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 native_title: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 native_updated_at_ms: None,
+                #[cfg(any(windows, target_os = "macos"))]
+                summary_state: Default::default(),
                 message_ids: BTreeMap::new(),
                 tool_call_ids: BTreeMap::new(),
                 question_answers: BTreeMap::new(),
@@ -17704,7 +21682,7 @@ mod tests {
                 contract_attachments: true,
                 contract_steer: true,
                 contract_sha256: String::new(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 local_queue_admission: local_queue.map(|(s, p, r)| LocalQueueAdmission {
                     steer_admitted: s,
                     prioritize_admitted: p,
@@ -17948,6 +21926,9 @@ mod tests {
                 files: BTreeMap::new(),
                 tool_call_ids: BTreeMap::new(),
                 capability_revision: None,
+                initial_mode_only: None,
+                previous_dispatch_revision: None,
+                previous_dispatch_reason: None,
                 object_revision: None,
                 question_answers: BTreeMap::new(),
             }
@@ -18043,12 +22024,17 @@ mod tests {
                     descriptor: descriptor.clone(),
                     client: Arc::new(NativeClient::new(descriptor).unwrap()),
                     capabilities: caps.clone(),
+                    forms_readable: true,
+                    permissions_readable: true,
                     contract_attachments: true,
                     contract_steer: true,
                     contract_sha256: "contract-f7".to_owned(),
                 }));
                 let mut entry = Entry::new();
                 entry.snapshot = Some(Arc::new(Snapshot {
+                    native_busy: None,
+                    native_idle: None,
+                    native_agent: None,
                     source_client: Arc::new(
                         NativeClient::new(ServiceDescriptor {
                             endpoint: reqwest::Url::parse("http://127.0.0.1:4096").unwrap(),
@@ -18059,6 +22045,12 @@ mod tests {
                         })
                         .unwrap(),
                     ),
+                    #[cfg(any(windows, target_os = "macos"))]
+                    native_title: None,
+                    #[cfg(any(windows, target_os = "macos"))]
+                    native_updated_at_ms: None,
+                    #[cfg(any(windows, target_os = "macos"))]
+                    summary_state: Default::default(),
                     message_ids: BTreeMap::new(),
                     tool_call_ids: BTreeMap::new(),
                     question_answers: BTreeMap::new(),
@@ -18068,6 +22060,8 @@ mod tests {
                     contract_attachments: true,
                     contract_steer: true,
                     contract_sha256: "contract-f7".to_owned(),
+                    #[cfg(any(windows, target_os = "macos"))]
+                    local_queue_admission: None,
                     messages: Vec::new(),
                     files: BTreeMap::new(),
                     complete: true,
@@ -18110,6 +22104,7 @@ mod tests {
                 location: None,
                 peer_pid: None,
                 live_peer_count: 1,
+                v1_upgrade_required: false,
                 last_error: None,
             };
             let mut v_conflict = make_view(caps.clone());
@@ -18151,5 +22146,66 @@ mod tests {
             assert!(!v_revoked.operation_decisions["stop_session"].allowed);
             assert!(v_revoked.capabilities[&NativeOperationId::ReadMessages].allowed);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn c8_guard_macos_physical_execute_allows_pure_local_when_frozen_physical_v2() {
+        let store = DeviceStore::memory();
+        store
+            .with(|conn| {
+                conn.execute(
+                    "INSERT INTO opencode_native_actions \
+                     (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+                      directory, operation, payload_sha256, state, created_at, updated_at, attribution_track) \
+                     VALUES ('act-c8-local', 'dev-1', 'ses-c8', 'svc', 1, 1, '/p', 'set_outbox_paused', 'h', 'not_sent', 1, 1, 'physical_v2')",
+                    [],
+                )
+            })
+            .unwrap();
+        let hub = NativeHub::with_sources(
+            store,
+            DiscoveryInput {
+                state_file: PathBuf::from("nonexistent-c8-state.json"),
+                home: PathBuf::from("nonexistent-c8-home"),
+            },
+            Arc::new(|_| None),
+            None,
+            None,
+        );
+        let session = super::super::actions::session_card("ses-c8", "/p");
+        let cmd_pause = super::super::types::NativeCommand {
+            action_id: "act-c8-local".into(),
+            session_id: "ses-c8".into(),
+            binding_token: "tok".into(),
+            operation: super::super::types::NativeOperation::SetOutboxPaused(
+                super::super::types::OutboxPausePayload {
+                    paused: true,
+                    expected_revision: 0,
+                },
+            ),
+        };
+        assert!(
+            hub.guard_macos_physical_execute(&session, &cmd_pause)
+                .await
+                .is_none(),
+            "C8: 纯本地暂停在 frozen=physical_v2 且窗口关闭时绝不得被拦截"
+        );
+        let cmd_retract = super::super::types::NativeCommand {
+            action_id: "act-c8-local".into(),
+            session_id: "ses-c8".into(),
+            binding_token: "tok".into(),
+            operation: super::super::types::NativeOperation::RetractOutbox(
+                super::super::types::OutboxRetractPayload {
+                    target_action_id: "act-target".into(),
+                },
+            ),
+        };
+        assert!(
+            hub.guard_macos_physical_execute(&session, &cmd_retract)
+                .await
+                .is_none(),
+            "C8: 纯本地撤回在 frozen=physical_v2 且窗口关闭时绝不得被拦截"
+        );
     }
 }

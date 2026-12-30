@@ -19,6 +19,8 @@ let verifyState: string;
 let releaseVerifies: Array<(response: Response) => void>;
 let holdVerify: boolean;
 let stale: boolean;
+let postState: string;
+let abandoned: string[];
 
 function installServer() {
   vi.stubGlobal("EventSource", MockEventSource);
@@ -30,6 +32,11 @@ function installServer() {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.endsWith("/abandon-unconfirmed")) {
+        const actionId = url.split("/").at(-2)!;
+        abandoned.push(actionId);
+        return response({ actionId, state: postState, reasonCode: "user_abandoned" });
+      }
       if (url.includes("/opencode/actions/") && url.endsWith("/verify")) {
         const id = url.split("/").at(-2)!;
         verifies.push(id);
@@ -42,7 +49,7 @@ function installServer() {
       if (url.endsWith("/opencode/actions") && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { actionId: string; bindingToken: string };
         posts.push(body);
-        return response({ actionId: body.actionId, state: "unconfirmed" });
+        return response({ actionId: body.actionId, state: postState });
       }
       if (url.includes("/opencode/route/preview?")) {
         return response({
@@ -113,6 +120,8 @@ beforeEach(() => {
   resetActionAnchorMemoryForTests();
   MockEventSource.reset();
   posts = [];
+  postState = "unconfirmed";
+  abandoned = [];
   verifies = [];
   verifyState = "confirmed";
   releaseVerifies = [];
@@ -315,3 +324,46 @@ describe("审批公共核对同步", () => {
     expect(posts).toHaveLength(2);
   });
 });
+
+it.each([true, false])(
+  "r3_operation_evidence 受理后仅核对，放弃原锚解锁下一次明确选择，刷新=%s",
+  async (reload) => {
+    postState = "acknowledged";
+    verifyState = "acknowledged";
+    const first = render(<OpenCodeNativePanel sessionId={sessionId} />);
+    const initialRow = await submitUnknown();
+    expect(initialRow.textContent).toMatch(/已受理|accepted/i);
+    expect(screen.getByTestId("native-decision-receipt").textContent).toMatch(/已受理|accepted/i);
+    if (reload) {
+      first.unmount();
+      resetActionAnchorMemoryForTests();
+      render(<OpenCodeNativePanel sessionId={sessionId} />);
+    }
+    const row = await screen.findByTestId("native-action-anchor");
+    fireEvent.click(within(row).getByTestId("native-action-verify"));
+    await waitFor(() => expect(verifies).toEqual([posts[0].actionId]));
+    expect(posts).toHaveLength(1);
+    fireEvent.click(
+      await screen.findByTestId(
+        reload ? "native-action-dismiss-all" : "native-action-verify-dismiss"
+      )
+    );
+    expect(screen.queryByTestId("native-action-verify-note")).toBeNull();
+    expect(screen.getByTestId("native-action-verify")).toBeEnabled();
+    expect(screen.getByTestId("native-action-unknown-disposition")).toBeVisible();
+    expect(posts).toHaveLength(1);
+    fireEvent.click(within(row).getByTestId("native-action-abandon"));
+    await waitFor(() => expect(abandoned).toEqual([posts[0].actionId]));
+    await waitFor(() => expect(readActionAnchors(sessionId)).toHaveLength(0));
+    postState = "confirmed";
+    fireEvent.click((await screen.findAllByTestId("native-decision"))[0]);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1].actionId).not.toBe(posts[0].actionId);
+    await waitFor(() =>
+      expect(screen.getByTestId("native-decision-receipt")).toHaveAttribute(
+        "data-kind",
+        "submitted"
+      )
+    );
+  }
+);

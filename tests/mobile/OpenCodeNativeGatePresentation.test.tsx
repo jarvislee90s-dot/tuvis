@@ -764,7 +764,7 @@ describe("队列的门码呈现与按钮跟随能力", () => {
     expect(screen.queryByText(t("mobile.openCodeNative.errors.gateNoAck"))).toBeNull();
 
     // 2026-11-22 用户口径：空队列 + 未暂停 + 无未决 ⇒ 队列区整块不渲染，
-    // 也不再有任何预暂停入口（暂停只在发送键上体现）。
+    // 主动暂停由面板的会话选项提供，队列区不常驻入口。
     rerender(
       <OpenCodeNativeQueue
         sessionId="q3"

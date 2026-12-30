@@ -1,101 +1,293 @@
-//! Windows 窗口的本机服务归属：仅用建立连接的反向元组定位服务候选。
+//! Windows 窗口的本机服务归属：仅采集 OS 事实，判定逻辑统一复用共享 `peer_target`。
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::net::SocketAddr;
+use std::path::Path;
 
-#[derive(Clone, Copy)]
-struct Connection {
-    local: SocketAddr,
-    remote: SocketAddr,
-    pid: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Peer {
-    endpoint: SocketAddr,
-    pid: u32,
-}
-
-fn select_established_peer(tui_pid: u32, rows: &[Connection]) -> Option<Peer> {
-    let loopback = |addr: SocketAddr| addr.port() != 0 && addr.ip().is_loopback();
-    let mut selected = None;
-    for outgoing in rows.iter().filter(|row| {
-        row.pid == tui_pid
-            && loopback(row.local)
-            && loopback(row.remote)
-            && !rows.iter().any(|listen| {
-                listen.pid == tui_pid
-                    && listen.remote.port() == 0
-                    && listen.local.port() == row.local.port()
-                    && (listen.local.ip() == row.local.ip() || listen.local.ip().is_unspecified())
-            })
-    }) {
-        for incoming in rows.iter().filter(|row| {
-            row.pid != 0
-                && row.pid != tui_pid
-                && row.local == outgoing.remote
-                && row.remote == outgoing.local
-        }) {
-            let peer = Peer {
-                endpoint: incoming.local,
-                pid: incoming.pid,
-            };
-            if selected.is_some_and(|previous| previous != peer) {
-                return None;
-            }
-            selected = Some(peer);
-        }
-    }
-    selected
-}
+pub(super) use super::peer_target::{
+    classify_proxy_outgoing, credential_source, extract_outgoing_loopback,
+    is_loopback_reachable_listener, is_opencode_executable_name,
+    launch_form as windows_launch_form, matches_listen_endpoint, normalize_addr,
+    select_established_peer, select_established_peer_with_proxy_exemption, Connection,
+    CredentialSource, PeerClass, PeerRejectReason, PeerSelectionOutcome, ProxyForwardCheck,
+    VerifiedPeer,
+};
 
 #[path = "windows_tcp_table.rs"]
 mod tcp_table;
 
-pub(super) fn established_service_peer(tui_pid: u32) -> Option<(SocketAddr, u32)> {
-    let peer = select_established_peer(tui_pid, &tcp_table::established_connections()?)?;
-    Some((peer.endpoint, peer.pid))
-}
+/// `tcp_table::established_connections()` 基于 `TCP_TABLE_OWNER_PID_ALL` 同时返回
+/// `MIB_TCP_STATE_ESTAB` 与 `MIB_TCP_STATE_LISTEN`（`LISTEN` 行的 `remote.port() == 0`）。
+pub(super) fn established_service_peer_detailed(
+    tui_pid: u32,
+    registered_peer: Option<(SocketAddr, u32)>,
+    explicit_endpoint: Option<SocketAddr>,
+) -> PeerSelectionOutcome {
+    let Some(tui_creation_before) = process_creation(tui_pid) else {
+        return PeerSelectionOutcome::Rejected(PeerRejectReason::GenerationDrifted);
+    };
+    let Some(rows) = tcp_table::established_connections() else {
+        return PeerSelectionOutcome::Rejected(PeerRejectReason::ScanIncomplete);
+    };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum CredentialSource {
-    Registered,
-    Explicit,
-}
+    let reg_norm = registered_peer.map(|(addr, pid)| (normalize_addr(addr), pid));
+    let exp_norm = explicit_endpoint.map(normalize_addr);
+    let peer_creations: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::new());
+    let tui_exec_path: OnceCell<Option<String>> = OnceCell::new();
+    let tui_exec_len: OnceCell<Option<u64>> = OnceCell::new();
+    let tui_sha: OnceCell<Option<String>> = OnceCell::new();
 
-/// 启动形态由窗口参数确定，与凭据是否取自登记服务无关。
-pub(super) fn windows_launch_form(
-    actual: SocketAddr,
-    explicit: Option<SocketAddr>,
-) -> Option<&'static str> {
-    match explicit {
-        Some(endpoint) if endpoint == actual => Some(super::windows_admission::LAUNCH_EXPLICIT),
-        Some(_) => None,
-        None => Some(super::windows_admission::LAUNCH_MANAGED),
+    let get_tui_path = || {
+        tui_exec_path
+            .get_or_init(|| process_executable_path(tui_pid))
+            .as_deref()
+    };
+    let get_tui_len = || {
+        *tui_exec_len.get_or_init(|| {
+            get_tui_path()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+        })
+    };
+    let get_tui_sha = || {
+        tui_sha
+            .get_or_init(|| get_tui_path().and_then(|path| sha256_file_hex(Path::new(path))))
+            .as_deref()
+    };
+
+    let outcome = select_established_peer_with_proxy_exemption(
+        tui_pid,
+        &rows,
+        |peer| {
+            let Some(creation) = process_creation(peer.pid) else {
+                return PeerClass::Unreadable;
+            };
+            peer_creations.borrow_mut().insert(peer.pid, creation);
+
+            let peer_addr = normalize_addr(peer.endpoint);
+            let Some(peer_path) = process_executable_path(peer.pid) else {
+                return PeerClass::Unreadable;
+            };
+            if is_opencode_executable_name(&peer_path) {
+                return PeerClass::OpenCodeCandidate;
+            }
+            if reg_norm
+                .is_some_and(|(reg_addr, reg_pid)| reg_pid == peer.pid || reg_addr == peer_addr)
+            {
+                return PeerClass::OpenCodeCandidate;
+            }
+            if exp_norm.is_some_and(|exp_addr| exp_addr == peer_addr) {
+                return PeerClass::OpenCodeCandidate;
+            }
+            let Some(peer_sha) = sha256_file_hex(Path::new(&peer_path)) else {
+                return PeerClass::Unreadable;
+            };
+            let Some(expected_sha) = get_tui_sha() else {
+                return PeerClass::Unreadable;
+            };
+            if peer_sha == expected_sha {
+                PeerClass::OpenCodeCandidate
+            } else {
+                PeerClass::NonOpenCodeThirdParty
+            }
+        },
+        |proxy_pid| {
+            if let Some(&before) = peer_creations.borrow().get(&proxy_pid) {
+                if process_creation(proxy_pid) != Some(before) {
+                    return ProxyForwardCheck::ScanIncomplete;
+                }
+            }
+            let Some(fresh_rows) = tcp_table::established_connections() else {
+                return ProxyForwardCheck::ScanIncomplete;
+            };
+            let mut opencode_listen_ports: Vec<SocketAddr> = Vec::new();
+            let mut unverified_listen_rows: Vec<SocketAddr> = Vec::new();
+            let mut verified_non_opencode_listeners: Vec<SocketAddr> = Vec::new();
+            if let Some((reg_addr, _)) = reg_norm {
+                opencode_listen_ports.push(reg_addr);
+            }
+            if let Some(exp_addr) = exp_norm {
+                opencode_listen_ports.push(exp_addr);
+            }
+            for row in rows.iter().chain(fresh_rows.iter()) {
+                if row.remote.port() != 0 || !is_loopback_reachable_listener(row.local) {
+                    continue;
+                }
+                let listen_addr = normalize_addr(row.local);
+                if reg_norm.is_some_and(|(reg_addr, reg_pid)| {
+                    reg_pid == row.pid || matches_listen_endpoint(reg_addr, &[listen_addr])
+                }) {
+                    opencode_listen_ports.push(listen_addr);
+                    continue;
+                }
+                if exp_norm
+                    .is_some_and(|exp_addr| matches_listen_endpoint(exp_addr, &[listen_addr]))
+                {
+                    opencode_listen_ports.push(listen_addr);
+                    continue;
+                }
+                let Some(path) = process_executable_path(row.pid) else {
+                    unverified_listen_rows.push(listen_addr);
+                    continue;
+                };
+                if is_opencode_executable_name(&path) || get_tui_path() == Some(path.as_str()) {
+                    opencode_listen_ports.push(listen_addr);
+                    continue;
+                }
+                let Some(expected_len) = get_tui_len() else {
+                    unverified_listen_rows.push(listen_addr);
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    unverified_listen_rows.push(listen_addr);
+                    continue;
+                };
+                if !meta.is_file() {
+                    unverified_listen_rows.push(listen_addr);
+                    continue;
+                }
+                if meta.len() != expected_len {
+                    verified_non_opencode_listeners.push(listen_addr);
+                    continue;
+                }
+                match (sha256_file_hex(Path::new(&path)), get_tui_sha()) {
+                    (Some(listener_sha), Some(expected_sha)) => {
+                        if listener_sha == expected_sha {
+                            opencode_listen_ports.push(listen_addr);
+                        } else {
+                            verified_non_opencode_listeners.push(listen_addr);
+                        }
+                    }
+                    _ => unverified_listen_rows.push(listen_addr),
+                }
+            }
+            let proxy_outgoing = extract_outgoing_loopback(proxy_pid, &fresh_rows);
+            classify_proxy_outgoing(
+                &proxy_outgoing,
+                &opencode_listen_ports,
+                &unverified_listen_rows,
+                &verified_non_opencode_listeners,
+            )
+        },
+    );
+
+    let PeerSelectionOutcome::Unique {
+        peer,
+        proxy_exempted,
+    } = outcome
+    else {
+        return outcome;
+    };
+
+    let Some(peer_before) = peer_creations.borrow().get(&peer.pid).copied() else {
+        return PeerSelectionOutcome::Rejected(PeerRejectReason::GenerationDrifted);
+    };
+    if process_creation(tui_pid) != Some(tui_creation_before)
+        || process_creation(peer.pid) != Some(peer_before)
+    {
+        return PeerSelectionOutcome::Rejected(PeerRejectReason::GenerationDrifted);
+    }
+    PeerSelectionOutcome::Unique {
+        peer,
+        proxy_exempted,
     }
 }
 
-pub(super) fn credential_source(
-    actual: (SocketAddr, u32),
-    registered: Option<(SocketAddr, u32)>,
-    explicit: Option<SocketAddr>,
-) -> Option<CredentialSource> {
-    if explicit.is_some_and(|endpoint| endpoint != actual.0) {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn established_service_peer(tui_pid: u32) -> Option<(SocketAddr, u32)> {
+    match established_service_peer_detailed(tui_pid, None, None) {
+        PeerSelectionOutcome::Unique { peer, .. } => Some((peer.endpoint, peer.pid)),
+        PeerSelectionOutcome::Rejected(_) => None,
+    }
+}
+
+/// 读取指定 Windows 进程的完整镜像路径（`QueryFullProcessImageNameW`；失败返回 `None`）。
+fn process_executable_path(pid: u32) -> Option<String> {
+    use windows::core::{HRESULT, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: 句柄由 OpenProcess 成功返回且仅在此处关闭一次。
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: OpenProcess 成功后立即交由 OwnedHandle 析构关闭。
+    let handle =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? });
+    for cap in [1024usize, 4096, 32_768] {
+        let mut buffer = vec![0u16; cap];
+        let mut len = buffer.len() as u32;
+        // SAFETY: buffer 与 len 成对传入，成功时 len 为不含 NUL 的 UTF-16 字符数。
+        let res = unsafe {
+            QueryFullProcessImageNameW(
+                handle.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        match res {
+            Ok(()) => {
+                let len = len as usize;
+                if len == 0 || len > buffer.len() {
+                    return None;
+                }
+                return Some(String::from_utf16_lossy(&buffer[..len]));
+            }
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// 仅报告同一进程代际的镜像摘要；读取失败或 PID 复用均不提供证据。
+pub(super) fn process_executable_sha256(pid: u32) -> Option<String> {
+    let creation = process_creation(pid)?;
+    let path = process_executable_path(pid)?;
+    let digest = sha256_file_hex(Path::new(&path))?;
+    (process_creation(pid) == Some(creation)).then_some(digest)
+}
+
+/// 流式计算普通文件的 SHA-256（小写 64 位十六进制）。
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    match registered {
-        Some(identity) if identity == actual => Some(CredentialSource::Registered),
-        // 登记端口相同但 PID 不符不是独立服务，而是未验证的换代。
-        Some((endpoint, _)) if endpoint == actual.0 => None,
-        _ if explicit.is_some() => Some(CredentialSource::Explicit),
-        _ => None,
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct VerifiedPeer {
-    pub(super) address: SocketAddr,
-    pub(super) pid: u32,
-    pub(super) creation: u64,
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 pub(super) fn established_acceptor(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
@@ -145,27 +337,52 @@ pub(crate) fn process_creation(pid: u32) -> Option<u64> {
     {
         return Some(creation);
     }
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    checked_process_creation(pid).ok()
+}
 
+/// 在同一句柄上取创建时间并做零等待存活检查。活进程的 ExitTime 未定义。
+pub(super) fn checked_process_creation(
+    pid: u32,
+) -> Result<u64, super::platform_target::ProcessAliveState> {
+    use super::platform_target::ProcessAliveState::{Absent, ReadFailure};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
     let (mut creation, mut exit, mut kernel, mut user) = (
         FILETIME::default(),
         FILETIME::default(),
         FILETIME::default(),
         FILETIME::default(),
     );
-    // SAFETY: after a successful open we own the handle and pass four writable FILETIMEs.
-    let result = unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+    // SAFETY: 持有查询及同步权限，四个输出指针有效，等待和关闭使用同一句柄。
+    let (times, wait) = unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+        .map_err(|error| {
+            if error.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                Absent
+            } else {
+                ReadFailure
+            }
+        })?;
+        let times = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        let wait = WaitForSingleObject(handle, 0);
         let _ = CloseHandle(handle);
-        result
+        (times, wait)
     };
-    result.ok()?;
-    (exit.dwHighDateTime == 0 && exit.dwLowDateTime == 0)
-        .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    let raw = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    match wait {
+        WAIT_OBJECT_0 => Err(Absent),
+        WAIT_TIMEOUT if times.is_ok() && raw != 0 => Ok(raw),
+        _ => Err(ReadFailure),
+    }
 }
 
 /// 由夹具实持的进程对象绑定角色；不能从裸 PID 或模拟 FILETIME 建立许可。
@@ -218,8 +435,10 @@ impl FixtureProcessPermit {
 
     fn live_creation(handle: &std::os::windows::io::OwnedHandle, pid: u32) -> Option<u64> {
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::{FILETIME, HANDLE};
-        use windows::Win32::System::Threading::{GetProcessId, GetProcessTimes};
+        use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{
+            GetProcessId, GetProcessTimes, WaitForSingleObject,
+        };
 
         if pid == 0 {
             return None;
@@ -241,7 +460,9 @@ impl FixtureProcessPermit {
         let as_u64 =
             |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
         let creation = as_u64(creation);
-        (creation != 0 && as_u64(exit) == 0).then_some(creation)
+        // SAFETY: 上面的 OwnedHandle 在本次只读等待期间仍被借用。
+        (creation != 0 && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT)
+            .then_some(creation)
     }
 }
 

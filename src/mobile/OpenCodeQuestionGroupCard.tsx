@@ -35,6 +35,7 @@ import {
   nativeErrorCode,
   nativeErrorKey,
   newNativeActionId,
+  apiErrorConnectivityStages,
   submitOpenCodeAction,
   verifyOpenCodeActionWithTimeout,
   type ActionView,
@@ -80,6 +81,7 @@ export interface OpenCodeQuestionGroupCardProps {
   capabilityRevision?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
+  beginActionConnectivity?: () => (stages: unknown) => void;
   onChanged: () => void;
   /** 表单定案信号（confirmed / settled / 409）：面板据此按 formId **只读回读**官方
    *  状态/答案（R5b）。本卡不保存答案、不把回执当结果；回调只是「该去读了」。 */
@@ -87,6 +89,8 @@ export interface OpenCodeQuestionGroupCardProps {
   /** R3 复审 F1：会话级连接阻断（绑定未确认）时**只锁写不卸载**——草稿与题进度
    *  都在本卡本地状态里，卸载重建会丢答案。默认 false。 */
   writeBlocked?: boolean;
+  suspended?: boolean;
+  concludedActionIds?: ReadonlySet<string>;
 }
 
 /** 受控码 → 用户文案（三级回落，任何一级都不上屏机器串）：与面板同一套判据。 */
@@ -129,16 +133,24 @@ export default function OpenCodeQuestionGroupCard({
   windowIdentity,
   capabilityRevision,
   form,
+  beginActionConnectivity,
   onChanged,
   onFormSettled,
   writeBlocked = false,
-}: OpenCodeQuestionGroupCardProps): ReactElement {
+  suspended = false,
+  concludedActionIds,
+}: OpenCodeQuestionGroupCardProps): ReactElement | null {
   /** 每组草稿按「会话 + 表单 id」分开存：新组不污染旧组，同一会话里多组互不串味。 */
   const [drafts, setDrafts] = useState<Record<string, StoredDraft>>({});
   const [index, setIndex] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [verifying, setVerifying] = useState(false);
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [lastReceipt, setReceipt] = useState<Receipt | null>(null);
+  // 公共核对区已解除的原动作不再锁住本卡，保留草稿。
+  const receipt =
+    lastReceipt?.kind === "unknown" && concludedActionIds?.has(lastReceipt.actionId)
+      ? null
+      : lastReceipt;
   const [abandoned, setAbandoned] = useState(false);
   /** 同步在途闸：同一帧连点两次都进 handler 时 state 闭包还是旧值。 */
   const submittingRef = useRef(false);
@@ -250,7 +262,7 @@ export default function OpenCodeQuestionGroupCard({
       if (action.state === "confirmed" || action.state === "settled") {
         onFormSettled?.(form.id);
       }
-      if (frozen !== null && (action.state === "confirmed" || action.state === "settled")) {
+      if (frozen !== null && action.state === "confirmed") {
         // 冻结：草稿在提交之后被改过（新对象）就保留，绝不覆盖用户后来输入的文字
         setDrafts((prev) => {
           const cur = prev[draftKey];
@@ -294,6 +306,7 @@ export default function OpenCodeQuestionGroupCard({
     const myEpoch = epochRef.current;
     setSubmitting(true);
     setReceipt(null);
+    const recordConnectivity = beginActionConnectivity?.();
     try {
       const action = await submitOpenCodeAction(
         {
@@ -313,10 +326,12 @@ export default function OpenCodeQuestionGroupCard({
         frozenCapabilityRevision
       );
       if (epochRef.current !== myEpoch) return; // 迟到回执：不落地
+      recordConnectivity?.(action.connectivityStages);
       settle(action, actionId, frozen);
     } catch (e) {
       if (epochRef.current !== myEpoch) return;
       const err = e instanceof ApiError ? e : new ApiError(null, String(e));
+      recordConnectivity?.(apiErrorConnectivityStages(err));
       const code = nativeErrorCode(err);
       if (err.status === 409 && code === "OC_REQUEST_SETTLED") {
         // 原生侧已定案：只呈现原生结果（重读投影），不归因、不重发
@@ -350,6 +365,7 @@ export default function OpenCodeQuestionGroupCard({
       }
     }
   }, [
+    beginActionConnectivity,
     bindingToken,
     canSubmit,
     capabilityRevision,
@@ -401,6 +417,8 @@ export default function OpenCodeQuestionGroupCard({
     setReceipt(null);
     setAbandoned(true);
   }, [draftKey]);
+
+  if (suspended) return null;
 
   // ===== Unsupported：整组只读（不进入任何可写分支）=====
   if (!isFormAnswerable(form)) {

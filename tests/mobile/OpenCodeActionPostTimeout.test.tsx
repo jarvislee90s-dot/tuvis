@@ -376,3 +376,74 @@ describe("真丢回执只按原动作 ID 核对，不重发", () => {
     }
   );
 });
+
+it.each(["abandon", "confirm", "withdraw"])(
+  "F1 %s 恢复请求的成功和失败响应体都要受超时保护",
+  async (kind) => {
+    const {
+      abandonUnconfirmedOpenCodeAction,
+      confirmOpenCodeActionUnknown,
+      withdrawLegacyOutboxToDraft,
+    } = await import("@/mobile/opencodeNativeApi");
+    for (const status of [200, 404]) {
+      const calls = vi.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit) =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"actionId":"abc",'));
+                init?.signal?.addEventListener("abort", () =>
+                  controller.error(new DOMException("aborted", "AbortError"))
+                );
+              },
+            }),
+            { status }
+          )
+      );
+      vi.stubGlobal("fetch", calls);
+      const pending =
+        kind === "abandon"
+          ? abandonUnconfirmedOpenCodeAction("abc", 15)
+          : kind === "confirm"
+            ? confirmOpenCodeActionUnknown("abc", 15)
+            : withdrawLegacyOutboxToDraft("s", "abc", 15);
+      const error = vi.fn();
+      void pending.catch(error);
+      await vi.advanceTimersByTimeAsync(80);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(calls.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: null,
+          data: expect.objectContaining({ reasonCode: OC_RESPONSE_INVALID_MARKER }),
+        })
+      );
+    }
+  }
+);
+
+it("F1 半包流忽略 abort 时仍让等待结束", async () => {
+  const { abandonUnconfirmedOpenCodeAction } = await import("@/mobile/opencodeNativeApi");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"actionId":'));
+            },
+          })
+        )
+    )
+  );
+  const error = vi.fn();
+  void abandonUnconfirmedOpenCodeAction("abc", 15).catch(error);
+  await vi.advanceTimersByTimeAsync(80);
+  expect(error).toHaveBeenCalledWith(
+    expect.objectContaining({
+      status: null,
+      data: expect.objectContaining({ reasonCode: OC_RESPONSE_INVALID_MARKER }),
+    })
+  );
+});

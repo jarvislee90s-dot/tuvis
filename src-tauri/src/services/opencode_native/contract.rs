@@ -461,6 +461,23 @@ fn has_any(raw: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|key| raw.get(*key).is_some())
 }
 
+/// 仅明确声明为可选字符串的 Session.Info.agent 缺省才表示上游未指定。
+pub(super) fn session_agent_optional(doc: &Value) -> bool {
+    operation(doc, "/api/session/{sessionID}", "get")
+        .and_then(success_json_schema)
+        .and_then(|schema| schema_property(doc, schema, "data"))
+        .is_some_and(|data| {
+            schema_property(doc, data, "agent")
+                .is_some_and(|agent| agent.get("type").and_then(Value::as_str) == Some("string"))
+                && data.get("required").is_none_or(|items| {
+                    items.as_array().is_some_and(|keys| {
+                        keys.iter()
+                            .all(|key| key.as_str().is_some_and(|key| key != "agent"))
+                    })
+                })
+        })
+}
+
 pub(super) fn read_agents_allowed(openapi: &Value) -> bool {
     let session_path = "/api/session/{sessionID}";
     let session_parameters_compatible = openapi
@@ -3271,6 +3288,9 @@ mod tests {
             agents_unavailable: None,
             operation_decisions: BTreeMap::new(),
             inbox: vec![InboxView {
+                retract_block: None,
+                retract_receipt_available: None,
+                attachment_count: 0,
                 id: "msg_1885e0f70001tnqXIovOVgHuZh".into(),
                 text: "FIXTURE-QUEUED-ITEM".into(),
                 delivery: DeliveryKind::Queue,
@@ -3283,6 +3303,9 @@ mod tests {
             files: BTreeMap::new(),
             tool_call_ids: BTreeMap::new(),
             capability_revision: None,
+            initial_mode_only: None,
+            previous_dispatch_revision: None,
+            previous_dispatch_reason: None,
             object_revision: None,
             question_answers: BTreeMap::new(),
         }

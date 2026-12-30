@@ -111,6 +111,11 @@ export interface InboxView {
   /** 后端给出的可区分状态词：`waiting` = 等当前回合结束；`steering` = 正在打断并交付。
    *  两者都表示**已交给 OpenCode**，不是「还在本地待发」。 */
   state?: "waiting" | "steering";
+  /** 缺省是旧服务未告知，不能视为没有附件。 */
+  attachmentCount?: number | null;
+  retractBlock?: "own_pending" | "other_pending" | "revoked_pending" | "unavailable";
+  /** 仅表示可尝试核实取消，不能作为正式取稿证据。 */
+  retractReceiptAvailable?: boolean;
   /** 原生 inbox 项的不透明对象修订号（绑定条目 ID、原文、投递态与当前观察回合）。 */
   objectRevision?: string | null;
 }
@@ -145,6 +150,8 @@ export interface WindowsAdmissionOperation {
  *  摘要、逐操作支持与桥/归属预检状态。后端不返回地址、路径、PID、口令或令牌；
  *  空准入登记表下仍会返回该摘要，但所有写能力如实不可用。 */
 export interface WindowsAdmissionEvidence {
+  /** 仅提示已核实的共同会话影响范围，不赋予任何操作权限。 */
+  sharedSession?: boolean;
   /** 摘要结构版本；不表示能力承诺。 */
   version?: number;
   /** `managed` / `explicit`；argv 不可证 = null。 */
@@ -163,6 +170,75 @@ export interface WindowsAdmissionEvidence {
   ownership?: string;
   /** 只是本代队列消费者状态，不能授权。 */
   generationReady?: boolean;
+  /** 可选受控诊断原因码（如 `OC_BINDING_KEY_UNAVAILABLE`）。 */
+  reasonCode?: string | null;
+}
+
+/** 端到端连接诊断阶段（S1–S8，受控脱敏枚举，不含凭据、路径、PID 或正文）。 */
+export type ConnectivityStageStatus = "ok" | "fail" | "pending" | "idle" | "skipped" | "closed";
+
+export interface ConnectivityStage {
+  id: string;
+  key: string;
+  status: ConnectivityStageStatus;
+  reasonCode?: string | null;
+}
+
+const CONNECTIVITY_STATUSES = new Set<string>([
+  "ok",
+  "fail",
+  "pending",
+  "idle",
+  "skipped",
+  "closed",
+]);
+const CONNECTIVITY_IDS = new Set<string>(["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"]);
+const CONNECTIVITY_KEYS = new Set<string>([
+  "observer",
+  "launch_form",
+  "tcp_peer",
+  "service_discovery",
+  "service_bridge",
+  "key_and_contract",
+  "remote_view_sse",
+  "action_pipeline",
+]);
+const CONNECTIVITY_REASON_RE = /^[A-Za-z0-9_]{1,64}$/;
+
+/** 严格过滤受控的 S1–S8 诊断阶段，绝不透传任意文本或敏感字段。 */
+export function readConnectivityStages(raw: unknown): ConnectivityStage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ConnectivityStage[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id : "";
+    const key = typeof obj.key === "string" ? obj.key : "";
+    const status = typeof obj.status === "string" ? obj.status : "";
+    if (
+      !CONNECTIVITY_IDS.has(id) ||
+      !CONNECTIVITY_KEYS.has(key) ||
+      !CONNECTIVITY_STATUSES.has(status)
+    ) {
+      continue;
+    }
+    const reasonRaw = obj.reasonCode;
+    const reasonCode =
+      typeof reasonRaw === "string" && CONNECTIVITY_REASON_RE.test(reasonRaw)
+        ? reasonRaw
+        : undefined;
+    out.push(
+      reasonCode !== undefined
+        ? { id, key, status: status as ConnectivityStageStatus, reasonCode }
+        : { id, key, status: status as ConnectivityStageStatus }
+    );
+  }
+  return out;
+}
+
+/** 读取 API 错误体中携带的受控 S1–S8 连接诊断阶段。 */
+export function apiErrorConnectivityStages(e: ApiError | null): ConnectivityStage[] {
+  return readConnectivityStages(e?.data?.connectivityStages);
 }
 
 /** `/view` 的 macOS 归属取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。 */
@@ -235,10 +311,13 @@ export interface PublicNativeView {
   operationDecisions?: Record<string, OperationDecision>;
   /** 动作账本与视图修订号（T4 A04）。 */
   capabilityRevision?: string | null;
+  previousDispatchReason?: string | null;
+  previousDispatchRevision?: string | null;
   /** 当前运行回合（busy turn）的不透明对象修订号。 */
   objectRevision?: string | null;
   inbox: InboxView[];
   runtimeState: string;
+  initialModeOnly?: boolean;
   /** Session.Info.permissions 原始规则；不是合并后的最终有效权限。 */
   permissionRules?: NativePermissionRule[];
   permissionRulesKnown?: boolean;
@@ -251,11 +330,17 @@ export interface PublicNativeView {
   questionAnswers?: Record<string, { title: string; answer: string }[]>;
   route?: "opencode_native" | "legacy";
   routeReasonCode?: string | null;
-  /** Windows 只读取证摘要（脱敏；非 Windows 或取证失败时缺省）。
+  /** 7B 双轨归属轨道（`physical_v2` / `h02_legacy`；未判定时省略）。 */
+  attributionTrack?: "physical_v2" | "h02_legacy" | null;
+  /** Windows 兼容字段。旧版 macOS 也可能同时下发，优先使用 admissionEvidence。
    *  只读展示，**不是**写授权；见 {@link WindowsAdmissionEvidence}。 */
   windowsAdmissionEvidence?: WindowsAdmissionEvidence | null;
-  /** macOS 只读取证摘要（脱敏；非 macOS 或取证失败时缺省）。 */
+  /** macOS `physical_v2` 统一只读取证摘要（与 Windows 同结构，不含 H02 未登记文案）。 */
+  admissionEvidence?: WindowsAdmissionEvidence | null;
+  /** macOS 过渡期 H02 只读取证摘要（脱敏；非 macOS 或 `physical_v2` 时缺省）。 */
   macosAdmissionEvidence?: MacosAdmissionEvidence | null;
+  /** R2-WP4：S1–S8 端到端受控脱敏连接诊断（可写与只读降级态均携带）。 */
+  connectivityStages?: ConnectivityStage[] | null;
 }
 
 /** 原生权限规则（只读展示；不推断继承/合并）。 */
@@ -337,6 +422,8 @@ export interface ActionView {
   reasonCode?: string | null;
   nativeId?: string | null;
   runtimeDead?: boolean;
+  /** R2-WP4：可选携带的 S1–S8 连接诊断阶段（错误响应常驻 `data.connectivityStages`）。 */
+  connectivityStages?: ConnectivityStage[] | null;
 }
 
 /** 原生表单结果状态（R5b）：`unknown` 与 `cancelled` 是**不同**事实，不得合并。 */
@@ -431,6 +518,18 @@ export function clientMessageIdOf(actionId: string): string {
   return `msg_${actionId}`;
 }
 
+/** 仅在 fetch 尚未取得响应时标记。保留原有 ApiError / AbortError 的实例与错误契约，
+ *  避免将同样 status=null 的错号、解码失败或已收到响应后的中止认成断网。 */
+const noResponseErrors = new WeakSet<object>();
+function withoutHttpResponse<T>(error: T): T {
+  if (error && typeof error === "object") noResponseErrors.add(error);
+  return error;
+}
+
+export function isOpenCodeNoResponse(error: unknown): boolean {
+  return typeof error === "object" && error !== null && noResponseErrors.has(error);
+}
+
 /** 统一错误壳解析：后端回 `{error, reasonCode, reason}`（三种键可能同值）。 */
 async function readErrorBody(r: Response): Promise<Record<string, unknown> | null> {
   try {
@@ -501,10 +600,9 @@ export async function fetchOpenCodeView(
   try {
     r = await fetch(`/m/api/v1/opencode/view?${q}`, boundReadInit(signal, expectedBinding));
   } catch (e) {
-    if (signal?.aborted) throw e; // 主动中止：交给调用方按取消处理
-    throw new ApiError(
-      null,
-      `MOBILE_NETWORK_FAIL:opencode-view: opencode-view 网络异常: ${String(e)}`
+    if (signal?.aborted) throw withoutHttpResponse(e); // 主动中止：交给调用方按取消处理
+    throw withoutHttpResponse(
+      new ApiError(null, `MOBILE_NETWORK_FAIL:opencode-view: opencode-view 网络异常: ${String(e)}`)
     );
   }
   if (!r.ok) {
@@ -528,6 +626,7 @@ export interface NativeModelRef {
 }
 
 export interface NativeAgentView {
+  unspecified?: boolean;
   current: string | null;
   options: NativeAgentOption[];
   /** 当前会话模型；缺字段 = 无可靠数据，界面整段省略（不猜默认值）。 */
@@ -596,7 +695,9 @@ export async function submitOpenCodeAction(
   windowIdentity?: string,
   capabilityRevision?: string,
   objectRevision?: string,
-  rowRevision?: string
+  rowRevision?: string,
+  previousDispatchRevision?: string,
+  inboxAttachmentConfirmation?: string
 ): Promise<ActionView> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const controller = new AbortController();
@@ -606,31 +707,45 @@ export async function submitOpenCodeAction(
   const actionUrl = windowIdentity
     ? `/m/api/v1/opencode/actions?${new URLSearchParams({ windowIdentity })}`
     : "/m/api/v1/opencode/actions";
+  let receivedResponse = false;
   try {
     const r = await fetch(actionUrl, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         ...revisionHeaders(capabilityRevision, objectRevision, rowRevision),
+        ...(command.operation.kind === "retract" &&
+        objectRevision &&
+        inboxAttachmentConfirmation === objectRevision
+          ? { "x-opencode-inbox-attachment-confirmation": objectRevision }
+          : {}),
+        ...(previousDispatchRevision
+          ? { "x-opencode-previous-dispatch-revision": previousDispatchRevision }
+          : {}),
       },
       body: JSON.stringify(command),
       signal: controller.signal,
     });
+    receivedResponse = true;
     if (!r.ok) {
       const data = await readErrorBody(r);
       if (controller.signal.aborted) throw postTimeoutError("opencode-actions");
       throw new ApiError(r.status, `opencode-actions ${r.status}`, data);
     }
-    return (await r.json()) as ActionView;
+    return checkedAction(await r.json(), command.actionId);
   } catch (e) {
     // 调用方主动中止：原样抛出（结局未知，绝不宣称零写出）
     if (signal?.aborted) throw e;
-    if (controller.signal.aborted || isAbortError(e)) throw postTimeoutError("opencode-actions");
-    if (e instanceof ApiError) throw e;
-    throw new ApiError(
-      null,
-      `MOBILE_NETWORK_FAIL:opencode-actions: opencode-actions 网络异常: ${String(e)}`
-    );
+    const error =
+      controller.signal.aborted || isAbortError(e)
+        ? postTimeoutError("opencode-actions")
+        : e instanceof ApiError
+          ? e
+          : new ApiError(
+              null,
+              `MOBILE_NETWORK_FAIL:opencode-actions: opencode-actions 网络异常: ${String(e)}`
+            );
+    throw receivedResponse ? error : withoutHttpResponse(error);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onExternalAbort);
@@ -975,25 +1090,44 @@ export async function enterOpenCodeNative(
   };
 }
 
+function checkedAction(action: ActionView, expected: string): ActionView {
+  if (!expected || action?.actionId !== expected)
+    throw new ApiError(null, "opencode-action mismatch");
+  return action;
+}
+
+export function isUserAbandoned(action: ActionView): boolean {
+  return (
+    (action.state === "unconfirmed" || action.state === "acknowledged") &&
+    action.reasonCode === "user_abandoned"
+  );
+}
+
 /** 只读动作视图（别人的动作与不存在的动作同码 404，不做存在性预言机）。
  *
  *  生产调用方：面板的「未确认动作」恢复区在挂载/刷新时按锚逐条读取当前状态，
  *  只有结论性状态才剪除锚。404 只表示当前没查到（首次派发可能仍在 reserve 之前），
  *  锚与行一律保留。 */
-export async function readOpenCodeAction(actionId: string): Promise<ActionView> {
+export async function readOpenCodeAction(
+  actionId: string,
+  signal?: AbortSignal
+): Promise<ActionView> {
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}`);
+    const url = `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}`;
+    r = signal
+      ? await fetch(url, { signal, cache: "no-store", redirect: "error" })
+      : await fetch(url);
   } catch (e) {
     throw new ApiError(
       null,
       `MOBILE_NETWORK_FAIL:opencode-action-read: opencode-action-read 网络异常: ${String(e)}`
     );
   }
-  if (!r.ok) {
+  if (!r.ok || (signal && !freshReviewResponse(r))) {
     throw new ApiError(r.status, `opencode-action-read ${r.status}`, await readErrorBody(r));
   }
-  return (await r.json()) as ActionView;
+  return checkedAction(await r.json(), actionId);
 }
 
 /** J6（原生新建）：opencode 会话原生链创建——目录核对 + serve 代理创建 +
@@ -1002,11 +1136,12 @@ export interface OpenCodeCreateReceipt {
   requestId: string;
   sessionId: string | null;
   directory: string;
-  creation: "unconfirmed" | "created";
+  creation: "unconfirmed" | "created" | "not_sent";
   window: "pending" | "created" | "opening" | "opened" | "failed" | "blocked";
   reasonCode: string | null;
   reason: string | null;
   firstSentenceStatus: string | null;
+  windowIdentity?: string | null;
 }
 
 export function newOpenCodeCreateRequestId(): string {
@@ -1024,7 +1159,9 @@ async function readCreateReceipt(
   if (
     body?.requestId === requestId &&
     typeof body.directory === "string" &&
-    (body.creation === "unconfirmed" || body.creation === "created") &&
+    (body.creation === "unconfirmed" ||
+      body.creation === "created" ||
+      (body.creation === "not_sent" && body.sessionId === null && body.window === "blocked")) &&
     (typeof body.sessionId === "string" || body.sessionId === null)
   ) {
     return body as unknown as OpenCodeCreateReceipt;
@@ -1039,6 +1176,7 @@ export async function createOpenCodeNativeSession(
 ): Promise<OpenCodeCreateReceipt> {
   const response = await fetch(OPENCODE_CREATE_PATH, {
     method: "POST",
+    signal: AbortSignal.timeout(90_000),
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ requestId, directory, firstSentence }),
   });
@@ -1050,6 +1188,7 @@ export async function readOpenCodeCreateReceipt(
 ): Promise<OpenCodeCreateReceipt | null> {
   const response = await fetch(`${OPENCODE_CREATE_PATH}?${new URLSearchParams({ requestId })}`, {
     cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
   });
   if (response.status === 404) return null;
   return readCreateReceipt(response, requestId);
@@ -1068,7 +1207,7 @@ export async function previewOpenCodeCreateRecovery(
 ): Promise<OpenCodeCreatePreview> {
   const response = await fetch(
     `${OPENCODE_CREATE_PATH}/preview?${new URLSearchParams({ requestId })}`,
-    { cache: "no-store" }
+    { cache: "no-store", signal: AbortSignal.timeout(10_000) }
   );
   const body = await readErrorBody(response);
   if (
@@ -1091,6 +1230,7 @@ export async function recoverOpenCodeCreatedSession(
 ): Promise<OpenCodeCreateReceipt> {
   const response = await fetch(`${OPENCODE_CREATE_PATH}/recover`, {
     method: "POST",
+    signal: AbortSignal.timeout(90_000),
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ requestId, candidateToken, verifyOnly }),
   });
@@ -1107,6 +1247,56 @@ export interface OpenCodeActionListEntry {
   reasonCode?: string;
   nativeId?: string;
   runtimeDead?: boolean;
+}
+
+function freshReviewResponse(response: Response): boolean {
+  const age = response.headers.get("age");
+  return (
+    response.status === 200 &&
+    !response.redirected &&
+    (age === null || age === "0") &&
+    response.headers.get("cache-control")?.trim().toLowerCase() === "no-store"
+  );
+}
+
+/** 找回只接受专属响应；旧服务可能忽略新参数并返回整窗动作数组。 */
+export async function discoverInboxRetracts(
+  sessionId: string,
+  windowIdentity: string,
+  binding: string,
+  retractItemId: string,
+  revision: string,
+  signal: AbortSignal
+): Promise<string[]> {
+  const query = new URLSearchParams({ sessionId, windowIdentity, retractItemId });
+  const response = await fetch(`/m/api/v1/opencode/actions?${query}`, {
+    cache: "no-store",
+    redirect: "error",
+    signal,
+    headers: { "x-opencode-expected-binding": binding, "x-opencode-object-revision": revision },
+  });
+  const invalid = () => new ApiError(response.status, "opencode-inbox-review invalid");
+  if (!freshReviewResponse(response)) throw invalid();
+  const raw = await response.json();
+  if (
+    raw?.kind !== "inbox_retract_review" ||
+    !Array.isArray(raw.items) ||
+    Object.keys(raw).length !== 2
+  )
+    throw invalid();
+  const ids = new Set<string>();
+  for (const item of raw.items) {
+    if (
+      typeof item?.actionId !== "string" ||
+      !/^[a-zA-Z0-9_]+$/.test(item.actionId) ||
+      ids.has(item.actionId) ||
+      Object.keys(item).length !== 2 ||
+      !["dispatching", "acknowledged", "unconfirmed"].includes(item.state)
+    )
+      throw invalid();
+    ids.add(item.actionId);
+  }
+  return [...ids];
 }
 
 /** 按设备读取待核对清单。成功空数组是正式结果，传输和形状错误保留给调用方。 */
@@ -1161,16 +1351,58 @@ export async function verifyOpenCodeAction(
       signal,
     });
   } catch (e) {
-    if (signal?.aborted || isAbortError(e)) throw e; // 主动中止：交调用方按「未读到」处理
-    throw new ApiError(
-      null,
-      `MOBILE_NETWORK_FAIL:opencode-action-verify: opencode-action-verify 网络异常: ${String(e)}`
+    if (signal?.aborted || isAbortError(e)) throw withoutHttpResponse(e); // 主动中止：交调用方按「未读到」处理
+    throw withoutHttpResponse(
+      new ApiError(
+        null,
+        `MOBILE_NETWORK_FAIL:opencode-action-verify: opencode-action-verify 网络异常: ${String(e)}`
+      )
     );
   }
   if (!r.ok) {
     throw new ApiError(r.status, `opencode-action-verify ${r.status}`, await readErrorBody(r));
   }
-  return (await r.json()) as ActionView;
+  return checkedAction(await r.json(), actionId);
+}
+
+/** 计时覆盖读取完整响应体。错误体若被中止，不能将已收到的 404 误算成孤儿。 */
+async function postRecovery(
+  scope: string,
+  url: string,
+  timeoutMs: number,
+  body?: Record<string, string>
+): Promise<unknown> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 有些 WebView 已交付的响应体不再响应 fetch 的 signal。调用方仍须按时退出等待。
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(postTimeoutError(scope));
+    }, timeoutMs);
+  });
+  try {
+    const r = await Promise.race([
+      fetch(url, {
+        method: "POST",
+        signal: controller.signal,
+        ...(body
+          ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+          : {}),
+      }),
+      deadline,
+    ]);
+    const value = await Promise.race([readErrorBody(r), deadline]);
+    if (controller.signal.aborted) throw postTimeoutError(scope);
+    if (!r.ok) throw new ApiError(r.status, `${scope} ${r.status}`, value);
+    return value;
+  } catch (error) {
+    if (controller.signal.aborted || isAbortError(error)) throw postTimeoutError(scope);
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(null, `MOBILE_NETWORK_FAIL:${scope}: ${scope} 网络异常: ${String(error)}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 显式放弃本设备对某个 `unconfirmed` 动作的等待（仅解除本设备后续发送屏障，
@@ -1179,34 +1411,12 @@ export async function abandonUnconfirmedOpenCodeAction(
   actionId: string,
   timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS
 ): Promise<ActionView> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let r: Response;
-  try {
-    r = await fetch(
-      `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/abandon-unconfirmed`,
-      {
-        method: "POST",
-        signal: controller.signal,
-      }
-    );
-  } catch (e) {
-    if (isAbortError(e)) throw postTimeoutError("opencode-action-abandon-unconfirmed");
-    throw new ApiError(
-      null,
-      `MOBILE_NETWORK_FAIL:opencode-action-abandon-unconfirmed: opencode-action-abandon-unconfirmed 网络异常: ${String(e)}`
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!r.ok) {
-    throw new ApiError(
-      r.status,
-      `opencode-action-abandon-unconfirmed ${r.status}`,
-      await readErrorBody(r)
-    );
-  }
-  return (await r.json()) as ActionView;
+  const action = await postRecovery(
+    "opencode-action-abandon-unconfirmed",
+    `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/abandon-unconfirmed`,
+    timeoutMs
+  );
+  return checkedAction(action as ActionView, actionId);
 }
 
 /** 核对请求的统一超时（G8）：15s 内没有结论就中止并让按钮恢复可点。 */
@@ -1238,31 +1448,12 @@ export async function confirmOpenCodeActionUnknown(
   actionId: string,
   timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS
 ): Promise<ActionView> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let r: Response;
-  try {
-    r = await fetch(`/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/confirm-unknown`, {
-      method: "POST",
-      signal: controller.signal,
-    });
-  } catch (e) {
-    if (isAbortError(e)) throw postTimeoutError("opencode-action-confirm-unknown");
-    throw new ApiError(
-      null,
-      `MOBILE_NETWORK_FAIL:opencode-action-confirm-unknown: opencode-action-confirm-unknown 网络异常: ${String(e)}`
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!r.ok) {
-    throw new ApiError(
-      r.status,
-      `opencode-action-confirm-unknown ${r.status}`,
-      await readErrorBody(r)
-    );
-  }
-  return (await r.json()) as ActionView;
+  const action = await postRecovery(
+    "opencode-action-confirm-unknown",
+    `/m/api/v1/opencode/actions/${encodeURIComponent(actionId)}/confirm-unknown`,
+    timeoutMs
+  );
+  return checkedAction(action as ActionView, actionId);
 }
 
 /** 交回旧路径的回执。`abandoned` = 本次**作废**的「代际已不可核对」动作条数
@@ -1443,6 +1634,7 @@ export const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
   // （同服务显式重选换窗）⇒ 最终派发事务 CAS 零写拒绝；待发项原样保留（queued
   // 记原因 / not_sent 墓碑带理由），两种次序都证明「零写出、零新队列项」。
   "OC_ROUTE_WINDOW_MISMATCH",
+  "OC_WINDOW_SCOPE_SHARED",
   "OC_SESSION_MISMATCH",
   "OC_DIRECTORY_UNRESOLVED",
   "OC_DIRECTORY_MISMATCH",
@@ -1500,6 +1692,7 @@ export function isOwnershipRefusalCode(code: string | null | undefined): boolean
   return (
     normalized === "OC_INSTANCE_OWNERSHIP_UNVERIFIED" ||
     normalized === "OC_INSTANCE_AMBIGUOUS" ||
+    normalized === "OC_WINDOW_SCOPE_SHARED" ||
     normalized === "OC_DESKTOP_BINDING_REQUIRED" ||
     normalized.startsWith("OC_GATE_")
   );
@@ -1542,6 +1735,8 @@ export function nativeErrorKey(code: string | null): string | null {
     case "OC_SERVICE_NOT_REGISTERED":
     case "OC_SERVICE_REGISTRATION_INVALID":
       return "mobile.openCodeNative.errors.serviceNotRegistered";
+    case "OC_WINDOW_SCOPE_SHARED":
+      return "mobile.openCodeNative.errors.windowScopeShared";
     case "OC_INSTANCE_OWNERSHIP_UNVERIFIED":
       return "mobile.openCodeNative.errors.instanceOwnershipUnverified";
     // echo-challenge 归属写门（H03 / H05 收口）：门码各有专属原因短语——同一阻断事实
@@ -1608,6 +1803,8 @@ export function nativeErrorKey(code: string | null): string | null {
     // 读面 drift / 写面门码共用一码一文案（patch3 O2，H13 证据 §10-O2）：读面 409 的
     // 上游英文 reason 原文不得上屏——接入 H05 本地化映射后单点生效（读面横幅与写面
     // 回执槽都经 nativeErrorKey）。
+    case "OC_WINDOW_SELECTION_REQUIRED":
+      return "mobile.openCodeNative.route.connectivity.reasons.window_selection_required";
     case "OC_RUNTIME_UNVERIFIED":
       return "mobile.openCodeNative.errors.runtimeUnverified";
     case "OC_GENERATION_MISMATCH":
@@ -1673,11 +1870,90 @@ export interface OutboxItem {
   /** 本地 outbox 行的不透明修订号（冻结用于行操作 CAS 校验）。 */
   rowRevision?: string | null;
 }
+
+/** B9 / B10：旧无逐窗 `scope` / `windows_send_binding` 的遗留待处理项。 */
+export interface LegacyOutboxItem {
+  actionId: string;
+  state: ActionState;
+  operation: string;
+  textSummary: string;
+  attachmentCount: number;
+  reasonCode?: string | null;
+  paused: boolean;
+  isOwner: boolean;
+  ownerRevoked: boolean;
+  liveDispatching?: boolean;
+  canWithdrawToDraft: boolean;
+  canArchiveRevoked: boolean;
+}
+
+/** B10：独立「撤回并取回草稿」回执（不放宽 `rebind_outbox`）。 */
+export interface LegacyWithdrawResult {
+  actionId: string;
+  state: ActionState;
+  reasonCode: string;
+  draftText: string;
+}
+
 export interface OutboxSnapshot {
   sessionId: string;
   revision: number;
   paused: boolean;
+  /** 该窗当前 FIFO 中有更早的待发/在飞项，不含异端行信息。 */
+  fifoPending?: boolean;
   items: OutboxItem[];
+  /** 向后兼容字段：缺省/空数组代表无旧版遗留项。 */
+  legacyItems?: LegacyOutboxItem[];
+}
+
+/** 独立「撤回并取回草稿」（B10）：仅撤回属主设备缺失逐窗绑定的旧 `queued` 发送行。 */
+export async function withdrawLegacyOutboxToDraft(
+  sessionId: string,
+  actionId: string,
+  timeoutMs: number = OPENCODE_ACTION_POST_TIMEOUT_MS
+): Promise<LegacyWithdrawResult> {
+  const result = (await postRecovery(
+    "opencode-outbox-withdraw-legacy",
+    "/m/api/v1/opencode/outbox/withdraw-legacy",
+    timeoutMs,
+    { sessionId, actionId }
+  )) as LegacyWithdrawResult;
+  if (
+    result?.actionId !== actionId ||
+    result.state !== "not_sent" ||
+    result.reasonCode !== "outbox_retracted" ||
+    typeof result.draftText !== "string"
+  )
+    throw new ApiError(null, "legacy withdrawal mismatch");
+  return result;
+}
+
+/** 仅在用户主动点击时核对原窗。匿名修订不能借给新窗口或新绑定。 */
+export async function reviewRevokedArchive(
+  sessionId: string,
+  windowIdentity: string,
+  binding: string,
+  revision?: string
+): Promise<unknown> {
+  const query = new URLSearchParams({ session_id: sessionId, windowIdentity });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), OPENCODE_VERIFY_TIMEOUT_MS);
+  try {
+    const response = await fetch(`/m/api/v1/opencode/revoked-archive?${query}`, {
+      method: revision === undefined ? "GET" : "POST",
+      headers: {
+        "x-opencode-expected-binding": binding,
+        ...(revision === undefined ? {} : { "content-type": "application/json" }),
+      },
+      body: revision === undefined ? undefined : JSON.stringify({ revision }),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status !== 200) throw new ApiError(response.status, "opencode-revoked-archive");
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 本地快照；服务断链仍可读，GET 不修改队列修订。
@@ -1700,4 +1976,19 @@ export async function fetchNativeOutbox(
   if (!response.ok)
     throw new ApiError(response.status, "opencode outbox", await readErrorBody(response));
   return (await response.json()) as OutboxSnapshot;
+}
+
+/** 只读重试读取钥匙串中的已发布绑定密钥（绝不静默重建密钥）。 */
+export async function retryOpenCodeBindingKey(): Promise<{ status: string }> {
+  const response = await fetch("/m/api/v1/opencode/binding-key/retry", {
+    method: "POST",
+  });
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      `opencode-binding-key-retry ${response.status}`,
+      await readErrorBody(response)
+    );
+  }
+  return (await response.json()) as { status: string };
 }

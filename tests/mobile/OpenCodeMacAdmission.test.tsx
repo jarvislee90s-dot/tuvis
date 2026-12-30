@@ -15,6 +15,7 @@ vi.mock("@/mobile/opencodeNativeApi", async () => {
     fetchOpenCodeSessionActions: vi.fn(),
     fetchNativeOutbox: vi.fn(),
     submitOpenCodeAction: vi.fn(),
+    retryOpenCodeBindingKey: vi.fn(),
   };
 });
 
@@ -23,6 +24,7 @@ import {
   fetchOpenCodeAgents,
   fetchOpenCodeSessionActions,
   fetchOpenCodeView,
+  retryOpenCodeBindingKey,
   submitOpenCodeAction,
 } from "@/mobile/opencodeNativeApi";
 
@@ -222,5 +224,75 @@ describe("OpenCode macOS admission & diagnostics", () => {
     const resumeBtn = await screen.findByTestId("session-options-outbox-pause");
     expect(resumeBtn).toBeEnabled();
     expect(resumeBtn.textContent).toContain("恢复");
+  });
+
+  it("WP-6 physical_v2 渲染统一物理归属诊断块且不显示 H02 未验证构建文案", async () => {
+    vi.mocked(fetchOpenCodeView).mockResolvedValue(
+      baseView({
+        attributionTrack: "physical_v2",
+        admissionEvidence: {
+          version: 1,
+          launchForm: "managed",
+          serviceTopology: "registered",
+          tuiSha256: "a".repeat(64),
+          serviceSha256: "b".repeat(64),
+          contractSha256: "c".repeat(64),
+          bridge: "confirmed",
+          ownership: "verified",
+          generationReady: false,
+          operations: [
+            {
+              operation: "send",
+              contractSupported: true,
+              admissionRecorded: false,
+              allowed: true,
+            },
+          ],
+        },
+        macosAdmissionEvidence: {
+          observerState: "unverified",
+          h02Applicable: false,
+          verificationState: "unverified",
+          bridgeState: "absent",
+          reasonCode: "OC_GATE_SEMANTICS_UNPROVEN",
+        },
+        operationDecisions: {
+          send: { compatibility: "supported", allowed: true },
+        },
+      })
+    );
+    render(<OpenCodeNativePanel sessionId="ses_mac_1" expectedHostId="host_1" />);
+    const toggle = await screen.findByTestId("native-connection-details-toggle");
+    fireEvent.click(toggle);
+    const unified = await screen.findByTestId("native-admission-evidence");
+    expect(unified.textContent).toContain("物理归属准入证据");
+    expect(unified.textContent).toContain("受管启动");
+    expect(unified.textContent).toContain("目标会话已通过 v2 核验");
+    expect(unified.textContent).toContain("同代队列消费者：未就绪");
+    expect(screen.queryByTestId("native-macos-admission-evidence")).toBeNull();
+    expect(unified.textContent).not.toContain("此构建的窗口归属尚未验证");
+  });
+
+  it("WP-6/B7 Keychain 丢失或不可用时显示提示并提供只读重试读取钥匙串按钮（含 owned=false 场景）", async () => {
+    vi.mocked(fetchOpenCodeView).mockResolvedValue(
+      baseView({
+        route: "legacy",
+        routeReasonCode: "OC_BINDING_KEY_UNAVAILABLE",
+      })
+    );
+    vi.mocked(retryOpenCodeBindingKey).mockResolvedValue({ status: "ready" });
+
+    render(<OpenCodeNativePanel sessionId="ses_mac_1" expectedHostId="host_1" />);
+    const toggle = await screen.findByTestId("native-connection-details-toggle");
+    fireEvent.click(toggle);
+    const banner = await screen.findByTestId("native-binding-key-unavailable");
+    expect(banner.textContent).toContain("不会静默重建密钥");
+    fireEvent.click(screen.getByTestId("native-binding-key-retry"));
+    await waitFor(() => expect(retryOpenCodeBindingKey).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("native-binding-key-retry-msg").textContent).toContain(
+        "已恢复钥匙串读取"
+      )
+    );
   });
 });

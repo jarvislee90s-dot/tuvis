@@ -494,7 +494,7 @@ fn opencode_tui_observer_config_dir() -> Result<std::path::PathBuf, String> {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn observer_load_state(
     install_root: &std::path::Path,
     installed_id: Option<&str>,
@@ -526,11 +526,16 @@ pub async fn opencode_tui_observer_status() -> Result<serde_json::Value, String>
     tauri::async_runtime::spawn_blocking(|| {
         use crate::monitor::opencode_tui_observer_install as installer;
         let root = opencode_tui_observer_config_dir()?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            let (status, installed_id) = installer::windows_status_at(&root)?;
-            let loaded = crate::monitor::opencode_observation::loaded_observers();
-            let load_state = observer_load_state(&root, installed_id.as_deref(), &loaded);
+            let (status, installed_id) = installer::status_with_id_at(&root)?;
+            let observations = crate::monitor::opencode_observation::loaded_observers();
+            let count = observations.len();
+            let loaded: Vec<_> = observations.into_iter().flatten().collect();
+            let load_state = match observer_load_state(&root, installed_id.as_deref(), &loaded) {
+                "matched" if loaded.len() != count => "unobserved",
+                state => state,
+            };
             Ok(serde_json::json!({
                 "status": status,
                 "installRoot": root.to_string_lossy(),
@@ -538,7 +543,7 @@ pub async fn opencode_tui_observer_status() -> Result<serde_json::Value, String>
                 "loadState": load_state,
             }))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         serde_json::to_value(installer::status_at(&root, installer::PLUGIN)?).map_err(|error| error.to_string())
     })
     .await
@@ -550,9 +555,9 @@ pub async fn opencode_tui_observer_install(
 ) -> Result<crate::monitor::opencode_tui_observer_install::InstallStatus, String> {
     tauri::async_runtime::spawn_blocking(|| {
         use crate::monitor::opencode_tui_observer_install as installer;
-        #[cfg(windows)]
-        let plugin = installer::windows_plugin_asset().1.as_bytes();
-        #[cfg(not(windows))]
+        #[cfg(any(windows, target_os = "macos"))]
+        let plugin = installer::plugin_asset().1.as_bytes();
+        #[cfg(not(any(windows, target_os = "macos")))]
         let plugin = installer::PLUGIN;
         installer::install_at(&opencode_tui_observer_config_dir()?, plugin)
     })
@@ -592,10 +597,57 @@ pub async fn opencode_bridge_reload() -> Result<crate::remote::OpenCodeBridgeVie
     crate::remote::opencode_bridge_reload().await
 }
 
+/// 只读重试读取 macOS 安装级绑定密钥（绝不静默重建密钥；debug 构建走隔离后端）。
+#[tauri::command]
+pub async fn opencode_retry_binding_key() -> Result<String, String> {
+    let store = crate::remote::pairing::DeviceStore::global();
+    crate::remote::opencode_retry_binding_key_with(&store)
+        .map(str::to_owned)
+        .map_err(str::to_owned)
+}
+
+/// 可信本机设置页在无原窗、消费者尚未启动时也能核对失效设备。
+pub(crate) fn desktop_archive_with(
+    hub: &crate::services::opencode_native::NativeHub,
+    revision: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    hub.desktop_archive(revision).map_err(|e| e.code)
+}
+#[tauri::command]
+pub async fn opencode_revoked_archive_review() -> Result<serde_json::Value, String> {
+    desktop_archive_with(&crate::remote::native_state().opencode_native, None)
+}
+#[tauri::command]
+pub async fn opencode_revoked_archive_confirm(
+    revision: String,
+) -> Result<serde_json::Value, String> {
+    desktop_archive_with(
+        &crate::remote::native_state().opencode_native,
+        Some(&revision),
+    )
+}
+
+/// 旧名只保留受控拒绝。
+#[tauri::command]
+pub async fn opencode_archive_revoked_action(
+    action_id: String,
+) -> Result<serde_json::Value, String> {
+    let trimmed = action_id.trim();
+    if trimmed.is_empty() {
+        return Err("OC_ACTION_INVALID".to_owned());
+    }
+    let view = crate::remote::native_state()
+        .opencode_native
+        .archive_revoked_owner_action(None, trimmed)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    serde_json::to_value(view).map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeRemoteStatus {
     enabled: bool,
+    preference_set: bool,
     observer: Option<serde_json::Value>,
     bridge: crate::remote::OpenCodeBridgeView,
     issues: Vec<String>,
@@ -612,11 +664,35 @@ impl OpenCodeRemoteStatus {
     }
 }
 
-async fn inspect_opencode_remote(issues: Vec<String>) -> OpenCodeRemoteStatus {
+fn opencode_remote_preference(
+    store: &crate::remote::pairing::DeviceStore,
+) -> Result<Option<bool>, String> {
+    crate::services::opencode_native::policy::remote_enabled_setting(store)
+        .map_err(|_| "OC_PREFERENCE_READ_FAILED".to_owned())
+}
+
+#[test]
+fn r3_diagnostics_fix1_status_distinguishes_unset_off_and_failed_read() {
+    let store = crate::remote::pairing::DeviceStore::memory();
+    let unset = opencode_remote_preference(&store);
+    assert_eq!(
+        crate::services::opencode_native::policy::remote_enabled_setting(&store).unwrap(),
+        None
+    );
+    crate::services::opencode_native::policy::set_remote_enabled(&store, false).unwrap();
+    assert_eq!(opencode_remote_preference(&store), Ok(Some(false)));
+    store.with(|conn| conn.execute("DROP TABLE settings", []).unwrap());
+    assert!(opencode_remote_preference(&store).is_err());
+    assert_eq!(unset, Ok(None));
+}
+
+async fn inspect_opencode_remote(issues: Vec<String>) -> Result<OpenCodeRemoteStatus, String> {
     let store = crate::remote::pairing::DeviceStore::global();
+    let preference = opencode_remote_preference(&store)?;
     let observer = opencode_tui_observer_status().await;
     let mut view = OpenCodeRemoteStatus {
-        enabled: crate::services::opencode_native::policy::remote_enabled(&store),
+        enabled: preference.unwrap_or(false),
+        preference_set: preference.is_some(),
         observer: observer.as_ref().ok().cloned(),
         bridge: crate::remote::opencode_bridge_view().await,
         issues,
@@ -624,17 +700,12 @@ async fn inspect_opencode_remote(issues: Vec<String>) -> OpenCodeRemoteStatus {
     if let Err(error) = observer {
         view.issues.push(error);
     }
-    view
+    Ok(view)
 }
 
 async fn read_opencode_remote() -> Result<OpenCodeRemoteStatus, String> {
-    use crate::services::opencode_native::policy;
-    let store = crate::remote::pairing::DeviceStore::global();
-    let mut view = inspect_opencode_remote(Vec::new()).await;
-    if policy::remote_enabled_setting(&store)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    let mut view = inspect_opencode_remote(Vec::new()).await?;
+    if !view.preference_set {
         // 一次性延续旧卡明确开启的状态，不以仅发现桥文件赋予权限。
         // 读取失败时不固化迁移结果，下次重试仍可判断原状态。
         if let Some(observer) = view.observer_status().filter(|_| {
@@ -645,6 +716,7 @@ async fn read_opencode_remote() -> Result<OpenCodeRemoteStatus, String> {
                     || view.bridge.install.is_managed_registration());
             view.enabled = previously_on;
             save_opencode_remote(view.enabled)?;
+            view.preference_set = true;
         }
     }
     Ok(view)
@@ -657,7 +729,9 @@ pub(crate) async fn inspect_opencode_remote_on_launch() {
     if matches!(policy::remote_enabled_setting(&store), Ok(Some(false))) {
         return;
     }
-    match opencode_remote_status().await {
+    // 老版本一次性迁移只在启动检查或显式管理操作执行，刷新不得唤醒队列。
+    let _guard = OPENCODE_REMOTE_SETTINGS.lock().await;
+    match read_opencode_remote().await {
         Ok(view)
             if view.enabled
                 && (view.observer_status() != Some("current")
@@ -666,7 +740,7 @@ pub(crate) async fn inspect_opencode_remote_on_launch() {
         {
             log::info!("OpenCode 远程控制启动检查发现插件未就绪，可在设置中修复");
         }
-        Err(error) => log::warn!("OpenCode 远程控制启动检查失败: {error}"),
+        Err(_) => log::warn!("OpenCode 远程控制启动检查失败"),
         _ => {}
     }
 }
@@ -674,7 +748,7 @@ pub(crate) async fn inspect_opencode_remote_on_launch() {
 #[tauri::command]
 pub async fn opencode_remote_status() -> Result<OpenCodeRemoteStatus, String> {
     let _guard = OPENCODE_REMOTE_SETTINGS.lock().await;
-    read_opencode_remote().await
+    inspect_opencode_remote(Vec::new()).await
 }
 
 async fn install_missing_opencode_plugins(view: &OpenCodeRemoteStatus) -> Vec<String> {
@@ -713,7 +787,7 @@ pub async fn opencode_remote_set_enabled(enabled: bool) -> Result<OpenCodeRemote
     let _guard = OPENCODE_REMOTE_SETTINGS.lock().await;
     if !enabled {
         save_opencode_remote(false)?;
-        return Ok(inspect_opencode_remote(Vec::new()).await);
+        return inspect_opencode_remote(Vec::new()).await;
     }
     let view = read_opencode_remote().await?;
     let clean = view.observer_status() == Some("absent")
@@ -725,7 +799,7 @@ pub async fn opencode_remote_set_enabled(enabled: bool) -> Result<OpenCodeRemote
     } else {
         Vec::new()
     };
-    Ok(inspect_opencode_remote(issues).await)
+    inspect_opencode_remote(issues).await
 }
 
 #[tauri::command]
@@ -736,7 +810,7 @@ pub async fn opencode_remote_repair_plugins() -> Result<OpenCodeRemoteStatus, St
         return Ok(view);
     }
     let issues = install_missing_opencode_plugins(&view).await;
-    Ok(inspect_opencode_remote(issues).await)
+    inspect_opencode_remote(issues).await
 }
 
 #[tauri::command]
@@ -752,7 +826,7 @@ pub async fn opencode_remote_uninstall_plugins() -> Result<OpenCodeRemoteStatus,
             issues.push(error);
         }
     }
-    Ok(inspect_opencode_remote(issues).await)
+    inspect_opencode_remote(issues).await
 }
 
 #[tauri::command]
@@ -769,7 +843,7 @@ pub fn opencode_interaction_policy_set(
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod observer_load_state_tests {
     use super::observer_load_state;
     use std::path::PathBuf;

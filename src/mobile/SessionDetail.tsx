@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import QuestionDock from "./QuestionDock";
 import i18n from "@/i18n";
+import { displaySessionTitle } from "@/lib/sessionWindow";
 import {
   windowsCodexTextDiagnosticCopy,
   windowsCodexTextEnvironmentCopy,
@@ -162,12 +163,14 @@ import {
   fetchSessionMessages,
   fetchSessionSubagents,
   type SessionFileEntry,
+  type FileReadRejection,
+  fileReadRejection,
   type SessionMessage,
   type SubagentView,
   type SendInfo,
   fetchConsoleEntry,
 } from "./api";
-import { STATUS_DOT_COLOR, TOOL_LABEL_KEYS } from "./board-logic";
+import { STATUS_DOT_COLOR, TOOL_LABEL_KEYS, sessionIdentityKey } from "./board-logic";
 import {
   addBookmark,
   bookmarkPreview,
@@ -251,6 +254,7 @@ interface SessionDetailBaseProps {
   refreshSignal?: number;
   /** B1：原窗口已关闭、当前为只读恢复态（由 App 在找不到活匹配时置位）。 */
   windowDetached?: boolean;
+  windowReadEpoch?: number;
   /** B1：逐窗重选成功后通知 App 用同 id + 新 windowIdentity 的 live 行替换 selected。 */
   onWindowIdentityChanged?: (newWindowIdentity: string) => void;
   /** 兼容测试夹具：按会话键持有的草稿与队列回填稿（无外部 workspace store 时生效）。 */
@@ -410,6 +414,24 @@ function jumpHitNode(messageEl: HTMLElement, hit: ArtifactJumpHit): HTMLElement 
     return matches[matches.length - 1] ?? null;
   }
   return candidates[candidates.length - 1];
+}
+
+/** 同一正式消息可能拆为思考、正文等多行。只在所有行里恰有一个链接匹配时定位。 */
+function nativeFileNode(area: HTMLElement | null, address: ArtifactAddress) {
+  const matches = [...(area?.querySelectorAll<HTMLElement>("[data-native-id]") ?? [])]
+    .filter((row) => row.dataset.nativeId === address.messageId)
+    .flatMap((row) =>
+      [...row.querySelectorAll<HTMLElement>("button[data-file-path]")]
+        .filter(
+          (node) =>
+            node.dataset.filePath === address.path &&
+            (node.dataset.fileFragment ?? "") === (address.fragment ?? "") &&
+            (address.nodeIdentity?.nodeIndex === undefined ||
+              node.dataset.nodeIndex === String(address.nodeIdentity.nodeIndex))
+        )
+        .map((node) => ({ row, node }))
+    );
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** 定位状态文案（搜索/命中/范围内未命中/到头/失败各自成文；失败不伪装未命中）。 */
@@ -671,6 +693,7 @@ function SessionDetailContent({
   session,
   onBack,
   windowDetached = false,
+  windowReadEpoch = 0,
   onWindowIdentityChanged,
   workspaceKey: workspaceKeyProp,
   workspaceSendBinding,
@@ -1104,6 +1127,7 @@ function SessionDetailContent({
   })();
   const nativeHeaderRuntime = windowScoped ? currentNative?.runtimeState : undefined;
   const headerProjectName = nativeHeaderProjectName || session.projectName;
+  const headerTitle = displaySessionTitle(session, i18n.t);
   const headerStatus =
     nativeHeaderRuntime === "running"
       ? ("processing" as const)
@@ -1795,7 +1819,46 @@ function SessionDetailContent({
   }, [conversationAttention, onConversationAttentionChange]);
   // 该会话涉及的文件（/session-files 提取结果，M3+）：一份数据两用——
   // fileEntries 驱动文件面板列表，派生 Set 驱动正文路径链接化
-  const [fileEntries, setFileEntries] = useState<SessionFileEntry[]>([]);
+  const scopedFiles = session.agentType === "opencode" && windowScoped;
+  const fileHost = expectedHostId ?? currentConfirmedHostId();
+  const fileBinding = scopedFiles ? (currentNative?.bindingToken ?? undefined) : undefined;
+  const [fileReadBlocked, setFileReadBlocked] = useState(false);
+  const readScope = JSON.stringify([sessionPairingEpoch, windowReadEpoch, windowDetached]);
+  const [verifiedReadScope, setVerifiedReadScope] = useState(readScope);
+  const reportFileReadBlocked = useCallback(
+    (blocked: boolean) => {
+      setFileReadBlocked(blocked);
+      if (!blocked && currentNative) setVerifiedReadScope(readScope);
+    },
+    [readScope, currentNative]
+  );
+  const fileUnavailable =
+    scopedFiles &&
+    (windowDetached ||
+      fileReadBlocked ||
+      verifiedReadScope !== readScope ||
+      !session.windowIdentity?.trim() ||
+      (fileBinding !== undefined && !fileBinding.trim()));
+  const fileOwner = scopedFiles
+    ? JSON.stringify([fileHost, sessionIdentityKey(session), fileBinding, readScope])
+    : undefined;
+  const [fileResult, setFileResult] = useState<{
+    owner?: string;
+    entries: SessionFileEntry[];
+    rejected?: boolean;
+    error?: string;
+  }>({ entries: [] });
+  const fileResultCurrent = !fileUnavailable && fileResult.owner === fileOwner;
+  const fileEntries = useMemo(
+    () => (fileResultCurrent ? fileResult.entries : []),
+    [fileResultCurrent, fileResult]
+  );
+  const fileRejected = scopedFiles && fileResultCurrent && fileResult.rejected === true;
+  const fileError = fileUnavailable
+    ? "mobile.preview.errWindowChanged"
+    : fileResultCurrent
+      ? fileResult.error
+      : undefined;
   const [fileMedia, setFileMedia] = useState<DshMediaReference[]>([]);
   const [fileTruncated, setFileTruncated] = useState(false);
   // 子 agent 全量名单（观察台 §二）：单一数据源供三处消费——chip（过滤 running）/
@@ -2041,7 +2104,37 @@ function SessionDetailContent({
   // session（否则 FilePreview 会以「新会话 + 旧路径」发一次错误目标的 /file 读取）。
   // 生产 App 以 key 重挂为主，这是纵深防线；用 state 而非 ref，避免 render 期读 ref。
   const [previewOwnerKey, setPreviewOwnerKey] = useState(activeWorkspaceKey);
-  const previewOwnerCurrent = previewOwnerKey === activeWorkspaceKey;
+  const scopedPreview = scopedFiles && preview?.open.kind === "file";
+  const fileOwnerCurrent =
+    !scopedPreview || (!fileUnavailable && !fileRejected && preview.fileOwner === fileOwner);
+  const previewOwnerCurrent = previewOwnerKey === activeWorkspaceKey && fileOwnerCurrent;
+  // 恢复前等同窗视图核实原绑定；首次旧快照缺少身份则回清单，不借新绑定重读。
+  useLayoutEffect(() => {
+    if (
+      fileOwnerCurrent ||
+      (!fileUnavailable && !fileRejected && currentNative === null && preview?.fileOwner)
+    )
+      return;
+    previewValidationPendingRef.current = false;
+    setPreview(
+      (p) =>
+        p && {
+          ...p,
+          open: { kind: "none" },
+          backToList: false,
+          address: null,
+          fileOwner: undefined,
+        }
+    );
+    setPreviewStale(true);
+  }, [fileOwnerCurrent, fileUnavailable, fileRejected, currentNative, preview]);
+  useLayoutEffect(() => {
+    if (
+      scopedFiles &&
+      (fileUnavailable || fileRejected || jumpReturnPreview?.fileOwner !== fileOwner)
+    )
+      setJumpReturnPreview(null);
+  }, [scopedFiles, fileUnavailable, fileRejected, fileOwner, jumpReturnPreview]);
   useEffect(() => {
     if (previewOwnerKey === activeWorkspaceKey) return;
     setPreviewOwnerKey(activeWorkspaceKey);
@@ -2318,8 +2411,32 @@ function SessionDetailContent({
   const fileRefreshTick = filePanelOpen ? refreshTick : 0;
   const fileRequestSeq = useRef(0);
   const fileTargetRef = useRef<string>("");
+  // 单文件/附件已明确拒绝本次读取。在途的同窗清单不能以迟到的成功重新放开它。
+  const rejectFileRead = useCallback(
+    (reason: FileReadRejection) => {
+      ++fileRequestSeq.current;
+      setFileLoading(false);
+      setFilesLoadedFor(null);
+      setFileResult({
+        owner: fileOwner,
+        entries: [],
+        rejected: true,
+        error: `mobile.preview.${reason}`,
+      });
+    },
+    [fileOwner]
+  );
   useEffect(() => {
+    if (fileUnavailable) {
+      setFileResult((previous) =>
+        previous.owner === fileOwner && previous.rejected ? previous : { entries: [] }
+      );
+      setFilesLoadedFor(null);
+      setFileLoading(false);
+      return;
+    }
     const target = JSON.stringify([
+      fileOwner,
       session.agentType,
       session.dshInstanceId ?? null,
       session.windowIdentity ?? null,
@@ -2333,15 +2450,25 @@ function SessionDetailContent({
     setFilesLoadedFor(null);
     const pairingEpoch = currentPairingEpoch();
     fetchSessionFiles(session.agentType, session.id, fileScope, {
-      expectedHostId: expectedHostId ?? currentConfirmedHostId(),
+      expectedHostId: fileHost,
       instanceId: session.dshInstanceId,
       windowIdentity: session.windowIdentity,
+      expectedBinding: fileBinding,
     })
       .then((pg) => {
         if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
         // 双重哨兵：卸载/目标变化 + 请求序号（并发时只认最后一次）。
         if (fileTargetRef.current !== target || seq !== fileRequestSeq.current) return;
-        setFileEntries(pg.files);
+        // 降级空表没有核实身份，不能解除这个原窗已经收到的明确拒绝。
+        setFileResult((previous) =>
+          pg.degraded && previous.owner === fileOwner && previous.rejected
+            ? previous
+            : {
+                owner: fileOwner,
+                entries: pg.files,
+                error: scopedFiles && pg.degraded ? "mobile.preview.errLoadFailed" : undefined,
+              }
+        );
         setFileMedia(pg.media ?? []);
         setFileTruncated(pg.truncated);
         // 成功载荷标记（预览校验只认本会话本档位的**非降级**成功拉取；
@@ -2350,8 +2477,32 @@ function SessionDetailContent({
           setFilesLoadedFor(`${session.agentType}:${session.id}|${fileScope}`);
         }
       })
-      .catch(() => {
-        // 主机变更时不把失败伪造成权威空表。
+      .catch((e: unknown) => {
+        if (
+          !scopedFiles ||
+          !alive ||
+          seq !== fileRequestSeq.current ||
+          !isPairingEpochCurrent(pairingEpoch)
+        )
+          return;
+        const reason = e instanceof ApiError ? e.message : "";
+        setFileResult((previous) =>
+          reason === "host_unverified" && previous.owner === fileOwner && previous.rejected
+            ? previous
+            : {
+                owner: fileOwner,
+                entries: [],
+                rejected: reason !== "host_unverified",
+                error:
+                  e instanceof ApiError && e.status === 403
+                    ? `mobile.preview.${fileReadRejection(e.status, e.data) ?? "errAccessUnverified"}`
+                    : reason === "host_changed"
+                      ? "mobile.preview.errHostChanged"
+                      : reason === "host_unverified"
+                        ? "mobile.preview.errHostUnverified"
+                        : "mobile.preview.errWindowChanged",
+              }
+        );
       })
       .finally(() => {
         if (alive && seq === fileRequestSeq.current && isPairingEpochCurrent(pairingEpoch))
@@ -2366,7 +2517,11 @@ function SessionDetailContent({
     session.dshInstanceId,
     session.windowIdentity,
     fileScope,
-    expectedHostId,
+    fileUnavailable,
+    fileOwner,
+    fileBinding,
+    fileHost,
+    scopedFiles,
     // 面板打开期间跟随正文刷新周期（隐藏时 refreshTick 本身停拍，零增量请求）。
     fileRefreshTick,
   ]);
@@ -2479,7 +2634,12 @@ function SessionDetailContent({
         previewValidationPendingRef.current = false;
         return;
       }
-      if (filesLoadedFor !== `${currentSessionIdentity}|${fileScope}`) return;
+      if (
+        !fileResultCurrent ||
+        !fileOwnerCurrent ||
+        filesLoadedFor !== `${currentSessionIdentity}|${fileScope}`
+      )
+        return;
     } else if (subagentLoadedFor !== currentSessionIdentity || subagentList === null) {
       return;
     }
@@ -2497,6 +2657,8 @@ function SessionDetailContent({
     files,
     subagentIds,
     filesLoadedFor,
+    fileResultCurrent,
+    fileOwnerCurrent,
     subagentLoadedFor,
     currentSessionIdentity,
     fileScope,
@@ -2631,17 +2793,19 @@ function SessionDetailContent({
         backToList: false,
         address: null,
         openFrom: "message",
+        fileOwner,
         pairingEpoch,
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [onRequestDetail, setPreview]
+    [onRequestDetail, setPreview, fileOwner]
   );
 
   // <768px 全屏；手动切换随时覆盖该默认值。2026-10-27 起横屏恒 split-h（见 defaultPreviewMode）。
   // 正文进入 → files sheet 选中该文件，backToList=false（无返回列表按钮，既有行为不变）
   const openFile = useCallback(
     (path: string, fragment?: string, address?: ArtifactAddress | null) => {
+      if (fileUnavailable || (scopedFiles && !files.has(path))) return;
       previewTriggerRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const reported =
@@ -2676,6 +2840,7 @@ function SessionDetailContent({
         backToList: false,
         address: captured,
         openFrom: "message",
+        fileOwner,
         pairingEpoch,
         // 每次显式打开都推进刷新键（同一路径再点一次也重读当前内容）
         openSeq: (p?.openSeq ?? 0) + 1,
@@ -2683,6 +2848,10 @@ function SessionDetailContent({
     },
     [
       expectedHostId,
+      fileOwner,
+      fileUnavailable,
+      scopedFiles,
+      files,
       session.id,
       session.agentType,
       defaultPreviewMode,
@@ -2695,6 +2864,7 @@ function SessionDetailContent({
   // 布局沿用当前 mode（往返保持，用户裁决「布局保持」）
   const openFileFromList = useCallback(
     (path: string) => {
+      if (fileUnavailable || (scopedFiles && !files.has(path))) return;
       // 从看板打开的是文件本身（不是某条消息的引用）：清空地址，反查按路径走。
       const pairingEpoch = currentPairingEpoch();
       setPreviewStale(false);
@@ -2708,11 +2878,12 @@ function SessionDetailContent({
         backToList: true,
         address: null,
         openFrom: "tree",
+        fileOwner,
         pairingEpoch,
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [onRequestDetail, setPreviewStale]
+    [onRequestDetail, setPreviewStale, fileOwner, fileUnavailable, scopedFiles, files]
   );
 
   const openDshMedia = (item: DshMediaReference, backToList = false) => {
@@ -2780,12 +2951,12 @@ function SessionDetailContent({
       previewValidationPendingRef.current = false;
       previewTouchedRef.current = true;
       setPreview((p) =>
-        p === null || p.sheet === sheet
+        p === null || (p.sheet === sheet && fileOwnerCurrent)
           ? p
           : { ...p, sheet, open: { kind: "none" }, backToList: false }
       );
     },
-    [setPreviewStale]
+    [setPreviewStale, fileOwnerCurrent]
   );
 
   // 页头面板入口（M3+）：默认布局见 defaultPreviewMode（横屏恒 split-h；竖屏沿用
@@ -2915,6 +3086,34 @@ function SessionDetailContent({
   /** 预览页头定位：用当前打开路径解析身份；找不到条目时 fileKey 为 null（不预造
    *  messageId，也不猜别名），仍走同一有界查找。 */
   const previewPairingEpoch = preview?.pairingEpoch;
+  const [nativeLocate, setNativeLocate] = useState<{
+    owner: string;
+    address: ArtifactAddress;
+  } | null>(null);
+  const [nativeLocateMiss, setNativeLocateMiss] = useState(false);
+  // 逐窗反查只认同次点击的正式消息与实际链接节点，不用 seq、旧历史或同名消息代替。
+  useLayoutEffect(() => {
+    if (!scopedFiles) return;
+    setNativeLocateMiss(false);
+    clearJumpHighlight();
+  }, [fileOwner, scopedFiles, fileUnavailable, preview, clearJumpHighlight]);
+  useLayoutEffect(() => {
+    if (!nativeLocate) return;
+    setNativeLocate(null);
+    if (fileUnavailable || nativeLocate.owner !== fileOwner) return;
+    const { address } = nativeLocate;
+    const match = nativeFileNode(messageAreaRef.current, address);
+    if (!match) {
+      setNativeLocateMiss(true);
+      return;
+    }
+    const { row, node } = match;
+    row.dataset.jumpHit = "true";
+    node.dataset.jumpNode = "true";
+    jumpHighlightNodesRef.current = [row, node];
+    node.scrollIntoView?.({ block: "center" });
+    jumpHighlightTimerRef.current = setTimeout(clearJumpHighlight, ARTIFACT_JUMP_HIGHLIGHT_MS);
+  }, [nativeLocate, fileUnavailable, fileOwner, clearJumpHighlight]);
   const locateFileInMessages = useCallback(
     (path: string, address?: ArtifactAddress | null) => {
       const host = currentConfirmedHostId().trim();
@@ -2928,6 +3127,46 @@ function SessionDetailContent({
           (address.hostId && address.hostId.trim() !== host))
       )
         return;
+      if (scopedFiles) {
+        if (!fileOwnerCurrent || !fileOwner || !address) {
+          setNativeLocateMiss(true);
+          return;
+        }
+        let target = address;
+        if (!address.messageId?.trim()) {
+          if (preview?.openFrom !== "tree") {
+            setNativeLocateMiss(true);
+            return;
+          }
+          const candidates = [
+            ...(messageAreaRef.current?.querySelectorAll<HTMLElement>(
+              "[data-native-seq] button[data-file-path]"
+            ) ?? []),
+          ].filter((node) => node.dataset.filePath === path);
+          const id =
+            candidates.length === 1
+              ? candidates[0].closest<HTMLElement>("[data-native-id]")?.dataset.nativeId
+              : undefined;
+          if (!id?.trim()) {
+            setNativeLocateMiss(true);
+            return;
+          }
+          target = { ...address, messageId: id, fragment: candidates[0].dataset.fileFragment };
+        }
+        // 单栏先在仍挂载的正文核实链接，避免切栏后把失败提示藏在预览中。
+        if (!nativeFileNode(messageAreaRef.current, target)) {
+          setNativeLocateMiss(true);
+          return;
+        }
+        if (presentation && !presentation.conversation) onRequestConversation?.();
+        if (!presentation && preview?.mode === "fullscreen") {
+          setJumpReturnPreview(preview);
+          setPreview(null);
+        }
+        clearJumpHighlight();
+        setNativeLocate({ owner: fileOwner, address: target });
+        return;
+      }
       const matched = fileView.find((entry) => entry.path === path);
       // 从附件卡直达预览时，打开的可能是附件的展示原文（与后端展示路径不同形态）：
       // 只用**同一 path** 的结构化附件身份键补足，不猜别名。
@@ -2956,6 +3195,13 @@ function SessionDetailContent({
       session.agentType,
       expectedHostId,
       previewPairingEpoch,
+      scopedFiles,
+      fileOwnerCurrent,
+      fileOwner,
+      presentation,
+      onRequestConversation,
+      preview,
+      clearJumpHighlight,
     ]
   );
 
@@ -3083,7 +3329,9 @@ function SessionDetailContent({
   const { renderBody, renderMarkdown, renderLinkifiedText } = useMessageRenderers({
     openFile,
     files,
-    projectPath: session.projectPath,
+    projectPath: scopedFiles ? currentNative?.directory : session.projectPath,
+    windowEntries: scopedFiles ? fileEntries : undefined,
+    listedFilesOnly: scopedFiles,
     // C13：正文链接的地址身份（sessionId/agentType/hostId）在渲染时冻结，
     // 点击产出的 ArtifactAddress 随 openFile 第三参带回，反查据此精确定位。
     artifactIdentity: {
@@ -3104,17 +3352,20 @@ function SessionDetailContent({
     if (session.agentType === "dsh") bumpSendInfo();
   }, [session.agentType, bumpSendInfo]);
 
+  const nativeWindowRefresh = useRef<(() => void) | null>(null);
   // UI-3 Blocker：手动刷新必须读**当前可见正文的来源**。
   // - Codex App 原生线程：可见正文是 native 投影，刷新只能走 `codex.refresh()`
   //   （GET /codex/thread）；再 bump 通用 refreshTick 只会重读被投影取代的
   //   /session-messages —— 线程 GET 不增加，用户看不到新正文。
+  // - OpenCode 逐窗：只在用户点击时重读当前面板的 /opencode/view；
+  //   通用 refreshTick 仍刷新已打开的文件面板，不驱动原窗读取。
   // - 通用会话：可见正文是 /session-messages，沿用既有 poll 重拉链路。
-  // 两条路径都只读当前会话，零 POST。
   const manualRefresh = useCallback(() => {
     if (codexProjectionActive) {
       void refreshCodex();
       return;
     }
+    nativeWindowRefresh.current?.();
     retry();
   }, [codexProjectionActive, refreshCodex, retry]);
 
@@ -4992,7 +5243,7 @@ function SessionDetailContent({
         entries={fileView}
         media={dshFileMedia}
         onOpenMedia={(item) => openDshMedia(item, true)}
-        truncated={fileTruncated}
+        truncated={fileResultCurrent && fileTruncated}
         scope={fileScope}
         loading={fileLoading}
         onScopeChange={setFileScope}
@@ -5028,6 +5279,10 @@ function SessionDetailContent({
           mediaRefId={preview.open.mediaRefId}
           stagedAttachmentId={preview.open.stagedAttachmentId}
           windowIdentity={session.windowIdentity}
+          expectedHostId={scopedFiles ? fileHost : undefined}
+          expectedBinding={fileBinding}
+          onFileRejected={scopedFiles ? rejectFileRead : undefined}
+          windowReadEpoch={scopedFiles ? windowReadEpoch : undefined}
           fragment={
             previewAddress?.path === preview.open.path ? previewAddress.fragment : undefined
           }
@@ -5083,8 +5338,23 @@ function SessionDetailContent({
   const conversationContent = (
     <div data-testid="codex-dock-cards" className="conversation-stack">
       {bookmarkBar}
+      {fileRejected && fileError && (!filePanelOpen || presentation?.detail === false) && (
+        <p role="status">{i18n.t(fileError)}</p>
+      )}
       {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
       {jumpBanner}
+      {scopedFiles && jumpReturnPreview && (
+        <button
+          type="button"
+          data-testid="artifact-jump-return-preview"
+          onClick={returnToJumpPreview}
+        >
+          {i18n.t("mobile.artifacts.locate.returnPreview")}
+        </button>
+      )}
+      {scopedFiles && nativeLocateMiss && (!preview || presentation?.detail === false) && (
+        <p role="status">{i18n.t("mobile.preview.errNativeLocate")}</p>
+      )}
       {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock）——
           原「消息区上方」挂载位置连同挂载门语义注释一并迁移至 cardDock 定义处 */}
       <MessageScrollArea
@@ -5132,6 +5402,26 @@ function SessionDetailContent({
             T06 外壳模式不渲染切换器——分屏/全屏动作归顶栏统一布局控件。 */}
         {sheetBar}
         {previewStaleBanner}
+        {scopedPreview &&
+          !fileOwnerCurrent &&
+          currentNative === null &&
+          !fileUnavailable &&
+          !fileRejected && (
+            <div role="status" className="px-3 py-2 text-sm">
+              <p>{i18n.t("mobile.preview.verifyOriginal")}</p>
+              <button type="button" onClick={backToBoard}>
+                {i18n.t("mobile.preview.backToList")}
+              </button>
+            </div>
+          )}
+        {nativeLocateMiss && presentation?.detail !== false && (
+          <p role="status">{i18n.t("mobile.preview.errNativeLocate")}</p>
+        )}
+        {preview.sheet === "files" && fileError && (
+          <p role="status" className="px-3 py-2 text-sm">
+            {i18n.t(fileError)}
+          </p>
+        )}
         {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
             open 命中 → 详情/预览（二级），页头返回钮回看板 */}
         {preview.open.kind === "none" ? (
@@ -5149,7 +5439,24 @@ function SessionDetailContent({
   const shellBoth = presentation !== undefined && presentation.conversation && presentation.detail;
 
   return (
-    <OpenCodeWindowDetachedContext.Provider value={{ windowDetached, onWindowIdentityChanged }}>
+    <OpenCodeWindowDetachedContext.Provider
+      value={{
+        windowDetached,
+        windowReadEpoch,
+        fileRejected,
+        onFileRejected: scopedFiles ? rejectFileRead : undefined,
+        onFileReadBlocked: scopedFiles ? reportFileReadBlocked : undefined,
+        fileBody:
+          scopedFiles && !fileUnavailable && currentNative
+            ? { view: currentNative, render: renderBody }
+            : undefined,
+        onWindowIdentityChanged,
+        manualRefreshRef:
+          session.agentType === "opencode" && session.windowIdentity?.trim()
+            ? nativeWindowRefresh
+            : undefined,
+      }}
+    >
       <div
         data-viewport={viewportKind}
         data-testid="session-detail"
@@ -5185,7 +5492,7 @@ function SessionDetailContent({
                   <span className="block truncate text-xs text-[var(--mut)]">
                     {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
                     {windowStatusUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
-                    {session.title ? ` · ${session.title}` : ""}
+                    {headerTitle ? ` · ${headerTitle}` : ""}
                   </span>
                 </span>
               </>

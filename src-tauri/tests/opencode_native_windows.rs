@@ -79,6 +79,8 @@ struct Fixture {
     ordinary_scans: Arc<AtomicUsize>,
     fresh_scans: Arc<AtomicUsize>,
     resume_spawns: Arc<AtomicUsize>,
+    #[cfg(feature = "opencode-coordinator-tests")]
+    retired_input: Arc<StdMutex<Option<(Session, u64)>>>,
 }
 
 impl Fixture {
@@ -130,12 +132,10 @@ impl Fixture {
             waiting_count: 0,
         };
         let ordinary_response = response.clone();
+        #[cfg(not(feature = "opencode-coordinator-tests"))]
         let board_response = response.clone();
         let fresh_response = response;
 
-        // 看板源需要与观察同源的冻结创建身份；只读同一隔离 home 的观察登记，
-        // 不接触日常目录，也不在消费时按当前 pid 重查。
-        let board_home = discovery.home.clone();
         let ordinary_scans = Arc::new(AtomicUsize::new(0));
         let fresh_scans = Arc::new(AtomicUsize::new(0));
         let ordinary_counter = Arc::clone(&ordinary_scans);
@@ -170,6 +170,9 @@ impl Fixture {
             None,
         );
 
+        #[cfg(feature = "opencode-coordinator-tests")]
+        let retired_input = Arc::new(StdMutex::new(None::<(Session, u64)>));
+        let hub = Arc::new(hub);
         let resume_spawns = Arc::new(AtomicUsize::new(0));
         let resume_spawns_counter = Arc::clone(&resume_spawns);
         let state = Arc::new(RemoteState {
@@ -191,55 +194,47 @@ impl Fixture {
             // 缺失即 fail-closed，绝不回落真实扫描。
             board_snapshot_source: {
                 let counter = Arc::clone(&ordinary_scans);
-                let response = board_response.clone();
-                let _ = &board_home;
-                let frozen = Arc::new(std::sync::Mutex::new(
-                    None::<std::collections::HashMap<u32, u64>>,
-                ));
+                #[cfg(feature = "opencode-coordinator-tests")]
+                let board_hub = hub.clone();
+                #[cfg(feature = "opencode-coordinator-tests")]
+                let retired = retired_input.clone();
                 Some(Box::new(move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    // 夹具的行是静态的：首次消费即等价于“行产生时”，在现场冻结一次
-                    // 身份后不再重查。这样窗口登记失效后，旧行仍带着自己的代际，
-                    // 不会被当成裸 SID 重新上板。
-                    let window_creations = {
-                        let mut guard = frozen.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
-                            .get_or_insert_with(|| {
-                                // 只在第一次消费时读取隔离 home 的观察登记：这正是
-                                // “行产生时”的口径，之后不再按 pid 重查。
-                                #[cfg(feature = "opencode-coordinator-tests")]
-                                let observed: std::collections::HashMap<u32, u64> =
-                                    multi_agents_manager_lib::monitor::opencode_observation::windows_opened_sessions_for_tests(
-                                        &board_home,
-                                        None,
-                                    )
-                                    .into_iter()
-                                    .map(|window| (window.pid, window.process_creation))
-                                    .collect();
-                                #[cfg(not(feature = "opencode-coordinator-tests"))]
-                                let observed: std::collections::HashMap<u32, u64> =
-                                    std::collections::HashMap::new();
-                                response
-                                    .sessions
-                                    .iter()
-                                    .filter(|session| {
-                                        session.agent_type
-                                            == multi_agents_manager_lib::session::AgentType::OpenCode
-                                    })
-                                    .map(|session| {
-                                        let creation =
-                                            observed.get(&session.pid).copied().unwrap_or(0);
-                                        (session.pid, creation)
-                                    })
-                                    .filter(|(_, creation)| *creation != 0)
-                                    .collect()
-                            })
-                            .clone()
-                    };
-                    multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
-                        data: response.clone(),
-                        window_creations,
-                        version: 1,
+                    let version = counter.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                    #[cfg(feature = "opencode-coordinator-tests")]
+                    {
+                        let mut frame = board_hub.board_snapshot_for_tests(version);
+                        if let Some((row, creation)) = retired.lock().unwrap().as_ref() {
+                            // 先证明该窗已退役。夹具显式保留建行时的旧扫描来源，检查实际交给 GET 的输入。
+                            assert!(frame
+                                .opencode_windows
+                                .active
+                                .iter()
+                                .all(|w| w.pid != row.pid));
+                            assert!(frame.window_creations.insert(row.pid, *creation).is_none());
+                            frame.data.sessions.push(row.clone());
+                            frame.data.total_count = frame.data.sessions.len();
+                            let stale = frame
+                                .data
+                                .sessions
+                                .iter()
+                                .find(|s| s.pid == row.pid && s.id == row.id)
+                                .expect("旧扫描代表行必须实际进入待过滤的看板快照");
+                            assert_eq!(frame.window_creations[&stale.pid], *creation);
+                            assert!(
+                                frame.opencode_windows.for_session(stale).is_none(),
+                                "退役旧行只能以裸行进入过滤"
+                            );
+                        }
+                        frame
+                    }
+                    #[cfg(not(feature = "opencode-coordinator-tests"))]
+                    {
+                        multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
+                            opencode_windows: Default::default(),
+                            data: board_response.clone(),
+                            window_creations: Default::default(),
+                            version,
+                        }
                     }
                 }))
             },
@@ -298,7 +293,7 @@ impl Fixture {
             codex_control:
                 multi_agents_manager_lib::remote::codex_ipc::CodexControlHub::disabled_arc(),
             desktop_language: Default::default(),
-            opencode_native: Arc::new(hub),
+            opencode_native: hub,
         });
         let app = router(state.clone());
         Self {
@@ -308,7 +303,24 @@ impl Fixture {
             ordinary_scans,
             fresh_scans,
             resume_spawns,
+            #[cfg(feature = "opencode-coordinator-tests")]
+            retired_input,
         }
+    }
+
+    #[cfg(feature = "opencode-coordinator-tests")]
+    fn freeze_old_representative(&self, sid: &str, pid: u32) -> (Session, u64) {
+        let row = (self.state.session_source)()
+            .sessions
+            .into_iter()
+            .find(|s| s.agent_type == AgentType::OpenCode && s.id == sid && s.pid == pid)
+            .expect("必须取自 build 提供的旧扫描原行");
+        let seen = self.state.opencode_native.windows_seen_windows_for_tests();
+        let [creation] = seen[&(sid.to_owned(), pid)].as_slice() else {
+            panic!("退役前必须且仅有一个已发布的创建代际");
+        };
+        assert_ne!(*creation, 0);
+        (row, *creation)
     }
 
     fn ordinary_scans(&self) -> usize {
@@ -2214,7 +2226,7 @@ mod live {
             "采集器必须真实读窗口 B 的 /health 与 /current（无目录形态）"
         );
 
-        // 看板异步预拉串行读取两窗，最后一条请求是各自的会话记录。
+        // 双窗预取并行，先确认两扇窗均读取过各自的会话记录。
         let prefetch_path = format!("GET /api/session/{}", scenario.sid);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !scenario.service_a.paths().contains(&prefetch_path)
@@ -3053,10 +3065,16 @@ mod live {
         let identity_a = window_identity_of(&baseline, pid_a);
         let identity_b = window_identity_of(&baseline, pid_b);
 
+        let stale_a = f.freeze_old_representative(SID_A, pid_a);
+        assert_eq!(
+            baseline.iter().find(|r| r["pid"] == pid_a).unwrap()["windowCreation"],
+            stale_a.1
+        );
         // A 的插件登记删除；A 进程仍存活，旧观察缓存可能还在，采集一拍后不得出卡。
         remove_registration(&home, pid_a);
         collect_once_in_for_tests(&home).await;
 
+        *f.retired_input.lock().unwrap() = Some(stale_a);
         let (status, text) = call(
             &f.app,
             opencode_http::req("GET", "/m/api/v1/sessions", Some(COOKIE), None),
@@ -3140,10 +3158,14 @@ mod live {
 
         let scenario = SameSidScenario::start("ses-win-live-reboot-same-sid", BOOT_A, BOOT_B).await;
 
+        let stale_a = scenario
+            .f
+            .freeze_old_representative(&scenario.sid, scenario.window_a.pid());
         // 阶段 1：A 同 PID 换 boot；旧 observer 仍报旧 boot，采集层必须废弃旧观察。
         rewrite_registration_boot(&scenario.home, scenario.window_a.pid(), BOOT_A_REBOOTED);
         collect_once_in_for_tests(&scenario.home).await;
 
+        *scenario.f.retired_input.lock().unwrap() = Some(stale_a);
         let snapshot = sessions_snapshot(&scenario.f).await;
         let cards = opencode_cards(&snapshot, &scenario.sid);
         assert_eq!(

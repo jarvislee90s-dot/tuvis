@@ -523,7 +523,8 @@ pub(crate) fn evaluate_operation_contract(doc: &Value) -> OperationContract {
                     })
         });
 
-    let set_agent_ok = params_compatible(doc, AGENT_PATH, "post", &[("sessionID", "path")])
+    let set_agent_ok = read_agents_allowed(doc)
+        && params_compatible(doc, AGENT_PATH, "post", &[("sessionID", "path")])
         && operation(doc, AGENT_PATH, "post").is_some_and(|op| {
             has_success_response(op)
                 && request_schema(op)

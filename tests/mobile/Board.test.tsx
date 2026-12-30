@@ -683,6 +683,137 @@ describe("Board 子 agent 活动静默与同方向节流（终审发现 C）", (
     return { chime, spy };
   }
 
+  it.each([true, false])(
+    "原窗标题补帧和同版 Claude、B2 边沿各提醒一次（补帧先到 %s）",
+    async (frameFirst) => {
+      const frame = (version: number, status: "processing" | "idle") => ({
+        ...sessionsWith([
+          chipSession({
+            id: "ses",
+            agentType: "opencode",
+            pid: 31,
+            windowIdentity: "native",
+            windowCreationKey: "31",
+            windowRevision: version,
+            title: "标题" + version,
+            lastActivityAt: "",
+            runtimeStateKnown: false,
+          }),
+          chipSession({ id: "s1", agentType: "claude", status, pid: 32, lastActivityAt: "" }),
+          chipSession({
+            id: "ses",
+            agentType: "opencode",
+            status,
+            pid: 33,
+            windowCreationKey: "33",
+            lastActivityAt: "",
+          }),
+        ]),
+        version,
+        bootId: "boot",
+      });
+      installSse(frame(1, "processing"));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => okHost(["opencode", "claude"]))
+      );
+      const vibrate = vi.fn();
+      Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+      const { chime, spy } = await withChimeSpy();
+      try {
+        render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+        await advance(0);
+        const edges = (version: number) => {
+          emitFrame(
+            "transition",
+            transitionEvent({
+              pid: 32,
+              projectName: "Claude提醒",
+              to: "idle",
+              snapshotVersion: version,
+              bootId: "boot",
+            })
+          );
+          emitFrame(
+            "transition",
+            transitionEvent({
+              pid: 33,
+              sessionId: "ses",
+              agentType: "opencode",
+              windowCreationKey: "33",
+              projectName: "B2提醒",
+              to: "idle",
+              snapshotVersion: version,
+              bootId: "boot",
+            })
+          );
+        };
+        edges(1);
+        expect(vibrate).not.toHaveBeenCalled();
+        if (frameFirst) emitFrame("snapshot", frame(2, "idle"));
+        edges(2);
+        if (!frameFirst) emitFrame("snapshot", frame(2, "idle"));
+        await advance(0);
+        expect(screen.getByText("标题2")).toBeInTheDocument();
+        expect(chime).toHaveBeenCalledTimes(2);
+        expect(vibrate).toHaveBeenCalledTimes(2);
+        expect(screen.getByTestId("transition-banners")).toHaveTextContent("Claude提醒");
+        expect(screen.getByTestId("transition-banners")).toHaveTextContent("B2提醒");
+        edges(2);
+        emitFrame("snapshot", frame(3, "idle"));
+        edges(2);
+        await advance(0);
+        expect(chime).toHaveBeenCalledTimes(2);
+        expect(vibrate).toHaveBeenCalledTimes(2);
+        expect(screen.getByText("标题3")).toBeInTheDocument();
+      } finally {
+        delete (navigator as unknown as Record<string, unknown>).vibrate;
+        spy.mockRestore();
+      }
+    }
+  );
+
+  it("同版原窗补帧后的红色提醒只消费一次，不依赖提示音或同方向节流", async () => {
+    const frame = (version: number) => ({
+      ...sessionsWith([
+        chipSession({
+          id: "s1",
+          agentType: "claude",
+          pid: 32,
+          lastActivityAt: "",
+          status: "waiting",
+        }),
+      ]),
+      version,
+      bootId: "board-1",
+    });
+    installSse(frame(1));
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    try {
+      render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+      await advance(0);
+      const edge = (version: number) =>
+        emitFrame(
+          "transition",
+          transitionEvent({ pid: 32, bootId: "board-1", snapshotVersion: version })
+        );
+      edge(1);
+      emitFrame("snapshot", frame(2));
+      edge(2);
+      edge(2);
+      await advance(0);
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      emitFrame("snapshot", frame(4));
+      edge(3);
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      edge(4);
+      expect(vibrate).toHaveBeenCalledTimes(2);
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
   it("打标跃迁默认静默：无横幅/不振动/不响，卡片状态刷新照常（数据与提醒分离）", async () => {
     installSse(
       sessionsWith([
@@ -1996,6 +2127,50 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={onOpenHistory} />);
     await advance(0);
   }
+
+  it.each(["full", "compact"])(
+    "同 SID 的 OpenCode 原窗在 %s 卡保留时间与可读窗口标识，点击仍指向原窗",
+    async (density) => {
+      const original = chipSession({
+        agentType: "opencode",
+        id: "same",
+        title: "同标题",
+        windowIdentity: "opaque-A",
+        pid: 301,
+        lastActivityAt: new Date().toISOString(),
+      });
+      const other = { ...original, windowIdentity: "opaque-B", pid: 302 };
+      const sessions = [
+        original,
+        other,
+        { ...original, id: "other", windowIdentity: "opaque-C", pid: 303 },
+        { ...original, id: "untimed", windowIdentity: "opaque-D", pid: 304, lastActivityAt: "" },
+        { ...original, windowIdentity: "opaque-E", pid: 0, lastActivityAt: "" },
+      ];
+      installSse(sessionsWith(sessions));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => okHost(["opencode"]))
+      );
+      const open = vi.fn();
+      render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenSession={open} />);
+      await advance(0);
+      fireEvent.click(screen.getByTestId("board-density-" + density));
+      for (const row of [original, other]) {
+        const button = screen.getByText("窗口 " + row.pid).closest("button")!;
+        expect(button).toHaveAccessibleName(expect.stringContaining("窗口 " + row.pid));
+        expect(within(button).getByText(i18n.t("mobile.time.justNow"))).toBeVisible();
+        fireEvent.click(button);
+        expect(open).toHaveBeenLastCalledWith(
+          expect.objectContaining({ windowIdentity: row.windowIdentity })
+        );
+      }
+      expect(screen.getAllByText(/^窗口 /)).toHaveLength(3);
+      expect(screen.getByText("窗口 304")).toBeVisible();
+      emitFrame("snapshot", sessionsWith([original, sessions[2]]));
+      expect(screen.queryByText(/^窗口 /)).toBeNull();
+    }
+  );
 
   it("默认按时间 + 完整卡片：新的空闲 B 在旧的等待 A 之前，四行卡片与顶部入口保留", async () => {
     const onOpenHistory = vi.fn();
@@ -4024,6 +4199,72 @@ describe("Board 当前会话选中态", () => {
 });
 
 describe("Board 窗口元数据显示", () => {
+  it("逐窗内容：双窗完整卡、紧凑卡及可达名独立，单独摘要状态变化原位更新", async () => {
+    const row = chipSession({
+      agentType: "opencode",
+      id: "same",
+      windowIdentity: "first",
+      pid: 401,
+      lastActivityAt: new Date().toISOString(),
+      title: null,
+      lastMessage: null,
+      runtimeStateKnown: true,
+    });
+    const sibling = { ...row, windowIdentity: "second", pid: 402, title: " ", lastMessage: "原文" };
+    const legacy = { ...row, id: "old", windowIdentity: undefined };
+    installSse(sessionsWith([row, sibling, legacy]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okHost(["opencode"]))
+    );
+    const open = vi.fn();
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenSession={open} />);
+    await advance(0);
+    const card = screen.getByText("窗口 401").closest("li")!;
+    const other = screen.getByText("窗口 402").closest("li")!;
+    expect(card).toHaveTextContent("摘要未知");
+    expect(other).toHaveTextContent("原文");
+    expect(other).not.toHaveTextContent("摘要未知");
+    expect(screen.getByTestId("session-opencode-old")).toHaveTextContent(
+      i18n.t("mobile.board.untitled")
+    );
+    expect(screen.getByTestId("session-opencode-old")).not.toHaveTextContent("摘要未知");
+    const checkNames = () => {
+      for (const pid of [401, 402]) {
+        const button = screen.getByText("窗口 " + pid).closest("button")!;
+        expect(button).toHaveAccessibleName(expect.stringContaining("标题未知"));
+        expect(button).toHaveAccessibleName(expect.stringContaining("窗口 " + pid));
+        expect(within(button).getByText("标题未知")).toBeVisible();
+        const pin = within(button.closest("li")!).getByTestId("pin-opencode-same");
+        expect(pin).toHaveAccessibleName(expect.stringContaining("标题未知 · 窗口 " + pid));
+      }
+    };
+    checkNames();
+    fireEvent.click(screen.getByText("窗口 401"));
+    expect(open).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: null, lastMessage: null, windowIdentity: "first" })
+    );
+    const update = (over: Partial<Session>) => {
+      emitFrame("snapshot", sessionsWith([{ ...row, ...over }, sibling, legacy]));
+      expect(screen.getByText("窗口 401").closest("li")).toBe(card);
+    };
+    update({ summaryState: "empty" });
+    expect(card).toHaveTextContent("（无消息）");
+    update({ summaryState: "noText" });
+    expect(card).toHaveTextContent("无可预览的文字");
+    update({ windowDisconnected: true, title: "已知标题", lastMessage: "保留文字" });
+    expect(card).toHaveTextContent("已知标题");
+    expect(card).toHaveTextContent("保留文字");
+    expect(card).toHaveTextContent(i18n.t("sessions.disconnected"));
+    update({ summaryState: "unknown" });
+    expect(card).not.toHaveTextContent(i18n.t("sessions.disconnected"));
+    expect(card).toHaveTextContent("摘要未知");
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    checkNames();
+    expect(screen.queryByText("摘要未知")).toBeNull();
+    expect(screen.queryByText("原文")).toBeNull();
+  });
+
   it("已核验窗口显示标题、相对时间和真实状态", async () => {
     vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
     installSse(

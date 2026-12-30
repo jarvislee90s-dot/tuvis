@@ -1416,6 +1416,7 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         "opencode_native_reselections",
         "opencode_native_creates",
         "opencode_native_directory_intents",
+        "opencode_native_restore_attempts",
         "opencode_native_create_status",
         "opencode_native_rejections",
         "opencode_native_action_timings",
@@ -1423,6 +1424,8 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
         "opencode_native_claims",
         "opencode_native_routes",
         "opencode_native_revocations",
+        "opencode_bridge_retired_incarnations",
+        "opencode_bridge_registrations",
         "opencode_rebind_evidence",
     ];
     let opencode_tables_bootstrap_safe = opencode_table_names.iter().all(|name| {
@@ -1486,7 +1489,13 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             frozen_capability_revision TEXT,
             previous_turn_id TEXT,
             started_turn_id TEXT,
-            turn_terminal_evidence TEXT
+            turn_terminal_evidence TEXT,
+            -- 7B 双轨互斥冻结轨道（physical_v2 / h02_legacy；独立伴随列，绝不写入 WindowsSendBinding JSON）。
+            attribution_track TEXT,
+            upstream_v1 TEXT,
+            dispatch_seq_v1 INTEGER,
+            dispatch_busy_v1 INTEGER,
+            device_gap_v1 INTEGER
         );
         -- OpenCode 专属索引不在这里建：既有表形状未验证前不做 DDL；由 migrate
         -- 的 OpenCode 专属故障域校验后创建。
@@ -1505,6 +1514,12 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             session_id TEXT,
             record_json TEXT NOT NULL,
             PRIMARY KEY (device_id, request_id)
+        );
+        -- macOS 历史恢复：持久行只防重，不代替活代际的窗口收据。
+        CREATE TABLE IF NOT EXISTS opencode_native_restore_attempts (
+            owner_digest BLOB NOT NULL PRIMARY KEY,
+            intent_digest BLOB NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','abandoned','not_sent'))
         );
         CREATE TABLE IF NOT EXISTS opencode_native_directory_intents (
             device_id TEXT NOT NULL,
@@ -1582,8 +1597,22 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             -- T4（A04）逐操作修订号证据（可空；旧行不回填、不重放）。
             capability_revision   TEXT,
             object_revision       TEXT,
+            -- 7B 双轨互斥冻结轨道（physical_v2 / h02_legacy；独立伴随列，绝不写入 WindowsSendBinding JSON）。
+            attribution_track     TEXT,
             created_at            INTEGER NOT NULL,
-            updated_at            INTEGER NOT NULL
+            updated_at            INTEGER NOT NULL,
+            -- 仅在答题认领事务内写一次，旧行无证据保留 NULL，不保存题面或答案。
+            answer_context_sha256 TEXT,
+            -- 成员修订只用于原生写。版本标记可区分旧行与丢失证据的新行。
+            window_scope_revision TEXT,
+            window_scope_version INTEGER,
+            -- 停止认领时的上游会话和回合，只阻断自动接力，不声称停止已生效。
+            stop_target_v1 TEXT,
+            -- 只用于防止旧预留升级或降格，不可用作授权。
+            previous_dispatch_v1 TEXT,
+            -- 仅供孤儿核对确认预留写者，不能充当派发权。旧行保留 NULL。
+            reserve_writer_v1 TEXT,
+            reserve_gap_v1 INTEGER
         );
         -- 重启恢复/未决判定按会话取其状态；设备维度供属主校验（不给存在性预言机）
         -- 未决请求占用：**每个待答表单/审批恰好一个活占用**，由主键在库内强制（不靠 Rust 判定）。
@@ -1642,6 +1671,22 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             reason_code     TEXT NOT NULL,
             created_at_ms   INTEGER NOT NULL,
             PRIMARY KEY (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation)
+        );
+        -- OpenCode 服务桥跨重启持久退役代际表（WP-3 / B6）：按 (service_pid, service_creation, incarnation)
+        -- 建主键，严禁内存独占与 LRU 淘汰；仅允许基于同源同精度原生进程创建标识的三态清理。
+        CREATE TABLE IF NOT EXISTS opencode_bridge_registrations (
+            service_pid      INTEGER NOT NULL,
+            service_creation INTEGER NOT NULL,
+            confirmed        TEXT,
+            revision         TEXT NOT NULL,
+            PRIMARY KEY (service_pid, service_creation)
+        );
+        CREATE TABLE IF NOT EXISTS opencode_bridge_retired_incarnations (
+            service_pid      INTEGER NOT NULL,
+            service_creation INTEGER NOT NULL,
+            incarnation      TEXT NOT NULL,
+            retired_at_ms    INTEGER NOT NULL,
+            PRIMARY KEY (service_pid, service_creation, incarnation)
         );
 "#,
         )?;

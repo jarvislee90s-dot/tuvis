@@ -101,6 +101,10 @@ pub mod codes {
     pub const OC_SEND_TOO_LONG: &str = "OC_SEND_TOO_LONG";
     /// 本端当前不拥有该会话的原生写入入口（归属未选中或已交出）：零写出。
     pub const OC_ROUTE_NOT_OWNED: &str = "OC_ROUTE_NOT_OWNED";
+    /// 同一会话对应多个窗口，需要先选择具体窗口。
+    pub const OC_WINDOW_SELECTION_REQUIRED: &str = "OC_WINDOW_SELECTION_REQUIRED";
+    /// 已选中原窗，但同 SID 还有其它窗口，未证实上游写效果相互隔离。
+    pub const OC_WINDOW_SCOPE_SHARED: &str = "OC_WINDOW_SCOPE_SHARED";
     /// G1 换窗并发守卫：回声验证锁定的窗口身份（window_pid/window_boot）与取得
     /// 派发权时的伴表路由版本（route_version）不再全等——验证之后、写出之前同服务
     /// 显式重选换了窗口（或绕了一圈换回），旧请求不得再用旧窗口授权写出。零写出、
@@ -143,6 +147,8 @@ pub mod codes {
     /// 原生只读、旧动作核对与本地安全操作不受影响。恢复 = 工程侧按升级复验流程
     ///（E1/E1c → 登记）把该组合登记进注册表。
     pub const OC_GATE_SEMANTICS_UNPROVEN: &str = "OC_GATE_SEMANTICS_UNPROVEN";
+    /// 安装级绑定密钥丢失、损坏或系统钥匙串暂不可用（严禁静默重建；降级只读并提供重试入口）。
+    pub const OC_BINDING_KEY_UNAVAILABLE: &str = "OC_BINDING_KEY_UNAVAILABLE";
     /// H5/I2 统一端到端预算耗尽（**在取得派发权之前、授权写出提交之前或原生请求
     /// 发出之前产生**）：预算覆盖服务端动作链接收 → 正式回执全链。派发前超时 ⇒
     /// 尽快落「确定未发送」可核对结论（not_sent 墓碑碑文 `budget_exhausted`），**此后
@@ -157,11 +163,29 @@ pub mod codes {
 }
 
 /// 内部错误分类：对外只输出受控 `code` 与固定文案。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeError {
     pub code: String,
     pub message: String,
+    // 仅供本次拒绝的 S8 诊断。旧记录没有拒绝点证据，不从码或文案推断。
+    #[serde(skip)]
+    d24_blocked: bool,
+}
+
+impl PartialEq for NativeError {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code && self.message == other.message
+    }
+}
+
+impl std::fmt::Debug for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 impl NativeError {
@@ -171,7 +195,24 @@ impl NativeError {
         Self {
             code: code.to_string(),
             message: message.to_string(),
+            d24_blocked: false,
         }
+    }
+
+    pub(super) fn d24_blocked() -> Self {
+        Self {
+            d24_blocked: true,
+            ..super::attribution_evidence::unproven_error()
+        }
+    }
+
+    pub(super) fn is_d24_blocked(&self) -> bool {
+        self.d24_blocked
+    }
+
+    #[cfg(all(windows, feature = "opencode-coordinator-tests"))]
+    pub fn fixture_info_unavailable(code: &str) -> Self {
+        Self::new(code, "fixture explicit service info unavailable")
     }
 }
 
@@ -346,6 +387,9 @@ pub(crate) struct MacosAdmissionEvidence {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicNativeView {
+    /// 已有正式配置，尚无首回合。此时只可主动发新消息，不能以配置代签队列续发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_mode_only: Option<bool>,
     /// 当前投影行到原生记录 ID；持久书签只保存 ID，不保存跨请求 seq。
     pub message_ids: BTreeMap<i64, String>,
     pub session_id: String,
@@ -428,6 +472,10 @@ pub struct PublicNativeView {
     /// 动作账本与视图修订号（T4 A04）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_dispatch_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_dispatch_reason: Option<&'static str>,
     /// 当前运行回合（busy turn）的不透明对象修订号。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_revision: Option<String>,
@@ -446,6 +494,7 @@ impl PublicNativeView {
         messages: Vec<SessionMessage>,
     ) -> Self {
         Self {
+            initial_mode_only: None,
             message_ids: Default::default(),
             session_id: session_id.into(),
             model: None,
@@ -477,6 +526,8 @@ impl PublicNativeView {
             files: Default::default(),
             tool_call_ids: Default::default(),
             capability_revision: None,
+            previous_dispatch_revision: None,
+            previous_dispatch_reason: None,
             object_revision: None,
             question_answers: Default::default(),
         }
@@ -533,15 +584,15 @@ pub enum PendingView {
     Permission {
         id: String,
         title: String,
-        /// 本端实际放行的决定词（只可能来自 once/reject）。
+        /// 本端按操作与条目实际放行的决定词（once/reject/always）。
         decisions: Vec<String>,
         context_token: String,
         /// 原生审批项声明的**永久规则模式**（`data.save` 的字符串数组）。
         ///
         /// 「永久允许」真正落盘的是模式（如 `cat *`），不是本次请求的 `resources`
         /// （如 `cat a.txt`）；本字段是给前端的只读契约（wire 词 `savePatterns`），
-        /// 让前端能在卡片上区分「本次资源」与「永久的模式」。条目缺失/非字符串被
-        /// 忽略，空数组表示原生没有声明任何可保存模式（不代表放行 always）。
+        /// 让前端能在卡片上区分「本次资源」与「永久的模式」。缺失、空数组或任一
+        /// 条目无效均返回空数组，禁止只按部分范围放行 always。
         ///
         /// 注意：本枚举的 `rename_all` 只作用于**变体名**，字段名不会被改写成
         /// camelCase（与 `context_token` 同源）——因此这里显式声明 wire 名。
@@ -557,10 +608,34 @@ pub enum PendingView {
     },
 }
 
+/// 当前设备看见的撤回屏障。只在逐窗响应副本装配，不写进跨设备共享快照。
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetractBlock {
+    OwnPending,
+    OtherPending,
+    RevokedPending,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetractReviewItem {
+    pub action_id: String,
+    pub state: ActionState,
+}
+
 /// 原生 inbox 项（queue = 排队待消费，steer = 打断注入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retract_block: Option<RetractBlock>,
+    /// 仅表示可尝试取得取消证据。实际取稿必须另验原动作 settled / inbox_cancelled。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retract_receipt_available: Option<bool>,
+    /// 只公布附件数量。文件名、内容和来源均不进入公开视图。
+    pub attachment_count: usize,
     pub id: String,
     pub text: String,
     pub delivery: DeliveryKind,
@@ -782,6 +857,9 @@ pub struct NativeAgentOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeAgentView {
+    /// 仅当已核验的 Session.Info 没有 agent 字段时成立；旧载荷没有该标记即未知。
+    #[serde(default)]
+    pub unspecified: bool,
     pub current: Option<String>,
     pub options: Vec<NativeAgentOption>,
     /// 当前会话模型（只读展示，与 `PublicNativeView.model` 同源同判据）。
@@ -943,7 +1021,10 @@ pub struct OpenCodeActionListEntry {
 
 /// T4（A04）逐操作修订号请求头。
 pub(crate) const HEADER_CAPABILITY_REVISION: &str = "x-opencode-capability-revision";
+pub(crate) const HEADER_INBOX_ATTACHMENT_CONFIRMATION: &str =
+    "x-opencode-inbox-attachment-confirmation";
 pub(crate) const HEADER_OBJECT_REVISION: &str = "x-opencode-object-revision";
+pub(crate) const HEADER_PREVIOUS_DISPATCH_REVISION: &str = "x-opencode-previous-dispatch-revision";
 pub(crate) const HEADER_OUTBOX_ROW_REVISION: &str = "x-opencode-outbox-row-revision";
 /// 逐操作准入规则版本（参与 `capabilityRevision` 摘要）。
 pub(crate) const ADMISSION_RULE_REVISION: &str = "opencode-per-op-admission-v1";
@@ -956,9 +1037,25 @@ pub(crate) fn same_revision(expected: Option<&str>, current: Option<&str>) -> bo
 /// 入口处一次性解析的客户端观测修订号。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ObservedRevisions {
+    /// 仅在服务端于新撤回入口冻结，不接收客户端传值，也不持久化。
+    pub(crate) retract_click: Option<std::sync::Arc<super::actions::RetractClick>>,
+    /// 仅本次撤回请求持有，必须由独立请求头明确确认，不写账本。
+    pub inbox_attachment_confirmation: Option<String>,
+    pub previous_dispatch_revision: Option<String>,
     pub capability_revision: Option<String>,
     pub object_revision: Option<String>,
     pub outbox_row_revision: Option<String>,
+    /// 来自同一次服务端预检，不接受客户端传入，亦不进入持久化命令。
+    #[cfg(target_os = "macos")]
+    pub legacy: Option<std::sync::Arc<super::projection::MacClick>>,
+}
+
+impl ObservedRevisions {
+    pub(crate) fn matches_inbox_item(&self, revision: &str, attachment_count: usize) -> bool {
+        same_revision(self.object_revision.as_deref(), Some(revision))
+            && self.inbox_attachment_confirmation.as_deref()
+                == (attachment_count > 0).then_some(revision)
+    }
 }
 
 /// 长度前缀规范化摘要（SHA-256 hex），避免分隔符歧义。
@@ -1035,43 +1132,31 @@ pub(crate) fn compute_busy_turn_object_revision(
     session_id: &str,
     runtime_state: &str,
     turn_id: Option<&str>,
+    native_busy: Option<i64>,
 ) -> Option<String> {
     let turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
     if runtime_state != "running" && turn.is_none() {
         return None;
     }
     let digest = revision_digest(
-        "oc-turn-v1",
-        &[session_id, runtime_state, turn.unwrap_or_default()],
-    );
-    Some(format!("turn-v1-{digest}"))
-}
-
-/// 计算原生 inbox 条目的 `objectRevision`（绑定条目 ID、原文、投递态与观察回合）。
-pub(crate) fn compute_inbox_object_revision(
-    session_id: &str,
-    item_id: &str,
-    text: &str,
-    delivery: DeliveryKind,
-    state: &str,
-    observed_turn_id: Option<&str>,
-) -> String {
-    let delivery_word = match delivery {
-        DeliveryKind::Queue => "queue",
-        DeliveryKind::Steer => "steer",
-    };
-    let digest = revision_digest(
-        "oc-inbox-v1",
+        "oc-turn-v2",
         &[
             session_id,
-            item_id,
-            text,
-            delivery_word,
-            state,
-            observed_turn_id.unwrap_or_default(),
+            runtime_state,
+            turn.unwrap_or_default(),
+            &native_busy
+                .map(|stamp| stamp.to_string())
+                .unwrap_or_default(),
         ],
     );
-    format!("inbox-v1-{digest}")
+    Some(format!("turn-v2-{digest}"))
+}
+
+/// 整项参与摘要，包含正文、状态、投递方式、创建证据和有序附件。
+/// 调用方先规范化 JSON 对象键序，数组保持原顺序。只保留最终摘要。
+pub(crate) fn compute_inbox_object_revision(session_id: &str, item: &Value, turn: &str) -> String {
+    let digest = revision_digest("oc-inbox-v2", &[session_id, &item.to_string(), turn]);
+    format!("inbox-v2-{digest}")
 }
 
 /// 计算本地 outbox 行的 `rowRevision`（绑定属主、作用域、动作 ID、目标路由、状态与冻结载荷摘要）。

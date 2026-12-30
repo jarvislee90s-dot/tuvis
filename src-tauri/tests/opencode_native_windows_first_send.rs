@@ -1,36 +1,22 @@
 #![cfg(all(target_os = "windows", feature = "opencode-coordinator-tests"))]
-//! Windows OpenCode A / B1 首条发送的产品入口红灯测试（Task6 / G2.2）。
+//! Windows OpenCode 已开窗口的原生操作回归。须在 Windows debug 带
+//! `--features opencode-coordinator-tests --test opencode_native_windows_first_send`
+//! 执行。其它平台会筛空，Windows GNU 交叉检查只验证编译。
 //!
-//! 运行（Windows + debug；必须带 feature，否则本文件被 cfg 筛空、不能据此记通过）：
-//! `cargo test --manifest-path src-tauri/Cargo.toml --features opencode-coordinator-tests
-//!  --test opencode_native_windows_first_send windows_first_send_`
+//! * `production_case` 清空测试准入证据。普通 A（managed + registered）按逐操作
+//!   契约和实时条件准入，见 `per_op_managed_send_is_delivered_once`。手动
+//!   `--server` 的 B1 无论指向登记服务还是独立服务，核验后可读，首条业务发送
+//!   均须拒绝，见 `per_op_explicit_topologies_stay_read_only`。
+//! * `start_case` 经 `AdmissionFixture::Injected` 为指定窗口和服务注入逐操作
+//!   证据。含 `windows_first_send_*` 在内的这类正例检验认领、写入、旁观服务
+//!   隔离和正式消息回读，不代表生产 B1 获准。B2 固定 CLI 起窗的终端首句
+//!   另属创建生命周期，不能给已开窗口授权。
 //!
-//! 本文件只锁一件事：已通过 Windows 只读视图发布的 A（普通 `opencode`）或
-//! B1（用户手动本机 `--server`）窗口，用同一条 `POST /m/api/v1/opencode/actions`
-//! 产品路由完成一次正式发送；要求动作账本为 `confirmed`、原合成服务正式消息页
-//! 恰出现一次 `msg_<actionId>`、且目标服务代际/目录与 A/B1 各自一致。
-//!
-//! **当前为 RED 基线**：远端 `main` 的 `native_action_execute` 在平台门直接返回
-//! 409 `OC_PLATFORM_UNVERIFIED`，Windows 首条发送尚未接线。本用例故意断言目标
-//! 行为（200 + confirmed + 恰一次业务写），runner 跑出的失败就是缺口的指纹——
-//! 不用 `with_coordinator_sources`、`with_test_ownership_evidence` 或任何
-//! `cfg(test)` 旁路把失败改成绿灯。生产接线后本文件应转绿，不得改断言口径。
-//!
-//! 夹具边界（与 G2 计划一致）：
-//! * `DeviceStore::memory()`：配对设备与动作/路由账本都在进程内，零真实 `~/.tuvis`；
-//! * `support/opencode_windows_live.rs`：复用运行时 rustc 编译的真实
-//!   `opencode.exe` 窗口子进程与观察者登记契约；窗口到合成服务的 TCP 连接是真实
-//!   ESTABLISHED，`windows_target` 的内核反向元组核对没有旁路；
-//! * 本文件内新增的 `SendService`：沿用同一份 OpenAPI 契约与 HTTP/JSON 读取接口，
-//!   补上 `POST /api/session/{id}/prompt` 的正式消息页写入，供 `send_outcome`
-//!   以 `msg_<actionId>` 做权威回读。服务当前驻留测试进程；同一 `SendService`
-//!   API 可在后续换成独立子进程（endpoint 与 JSON 契约不变），A/B1 首条发送的
-//!   产品断言不需要重写；
-//! * 真实 Windows 私有命名管道：通过生产 `NativeHub::start_bridge_with` 启动
-//!   `bridge_windows`，测试侧插件按生产 NDJSON hello/confirm_session 协议应答。
-//!   它证明用例没有绕开 Windows bridge；本轮生产入口仍会在平台门拒绝，因此
-//!   该桥当前只作为「接线后立即可用」的前置设施被启动和自检，不参与任何测试
-//!   专用放行。
+//! 夹具边界：产品请求使用进程内 Router，HTTP listener 用于桥与 worker 的代际，
+//! 不启动 Tuvis 对外服务。隔离 SQLite、候选进程白名单、显式 argv 与环境凭据
+//! 由测试提供。合成窗口子进程和回环 TCP 连接、内核反向元组核对、Windows 私有
+//! 命名管道与桥协议均参与测试。插件由测试应答，SendService 模拟上游并按
+//! `msg_<actionId>` 提供写后回读。
 //!
 //! 禁止事项：不启动 Tuvis 应用、不读取日常 OpenCode 登记/凭据/数据库、不启动
 //! 交互式 TUI、不启动真实模型、不写真实数据目录。
@@ -56,8 +42,6 @@
 //!   它补齐真实 listener 进程替换；同端口「仅登记代际变化」用例仍单列。
 //! * 负例：同 PID plugin boot 变化、同端口登记 service_id 换代、认领前断线
 //!   （借生产仅测试 `DispatchPreclaimHold` 确定性命中），均断言旧绑定零非 GET。
-//! 上述用例在入口接线前同样会先被平台门/绑定缓存缺口挡住，runner 输出应按
-//! 上述最小缺口阅读，不据红灯改弱断言。
 
 use std::io::{BufRead as _, BufReader as StdBufReader};
 use std::path::{Path as StdPath, PathBuf};
@@ -192,10 +176,7 @@ impl FixtureSources {
                     .then(|| FAKE_EXPLICIT_PASSWORD.to_string())
             }),
             info: Arc::new(move |endpoint, password| {
-                let error = |code: &str| NativeError {
-                    code: code.to_string(),
-                    message: "fixture explicit service info unavailable".to_string(),
-                };
+                let error = NativeError::fixture_info_unavailable;
                 let allowed = info_sources
                     .windows
                     .lock()
@@ -337,6 +318,7 @@ struct SendServiceState {
     inbox: StdMutex<Vec<Value>>,
     inbox_patch_bodies: StdMutex<Vec<Value>>,
     inbox_delete_refused: AtomicBool,
+    inbox_consume_on_delete: AtomicBool,
     requests: AtomicUsize,
     writes: AtomicUsize,
     prompt_posts: AtomicUsize,
@@ -518,6 +500,7 @@ impl SendService {
             inbox: StdMutex::new(Vec::new()),
             inbox_patch_bodies: StdMutex::new(Vec::new()),
             inbox_delete_refused: AtomicBool::new(false),
+            inbox_consume_on_delete: AtomicBool::new(false),
             requests: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             prompt_posts: AtomicUsize::new(0),
@@ -1020,6 +1003,10 @@ fn send_service_router(state: Arc<SendServiceState>) -> Router {
                     async move {
                         if state.inbox_delete_refused.load(Ordering::SeqCst) {
                             return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if state.inbox_consume_on_delete.load(Ordering::SeqCst) {
+                            let text=state.inbox.lock().unwrap().iter().find(|row| row["id"]==item_id).unwrap()["text"].clone();
+                            state.messages.lock().unwrap().push(json!({"type":"user","id":item_id,"text":text,"time":{"created":2}}));
                         }
                         state.inbox.lock().unwrap().retain(|item| item["id"] != item_id);
                         StatusCode::NO_CONTENT
@@ -1695,6 +1682,7 @@ async fn start_plugin(paths: &BridgePaths, directory: &str, incarnation: &str) -
     let confirmations = Arc::new(AtomicUsize::new(0));
     let hello = json!({
         "type": "hello",
+        "protocol": 2,
         "token": token,
         "pid": std::process::id(),
         "incarnation": incarnation,
@@ -1708,6 +1696,62 @@ async fn start_plugin(paths: &BridgePaths, directory: &str, incarnation: &str) -
         .await
         .expect("写入插件 hello");
     reader.get_mut().flush().await.expect("刷新插件 hello");
+
+    // 完整 v2 nonce 握手：prepare -> ready(nonce) -> registered(nonce)。
+    let mut handshake_line = String::new();
+    let read_bytes = reader
+        .read_line(&mut handshake_line)
+        .await
+        .expect("读取桥 prepare 帧");
+    assert!(read_bytes > 0, "桥在发送 prepare 前关闭连接");
+    let prepare: Value =
+        serde_json::from_str(handshake_line.trim_end()).expect("prepare 帧必须是 JSON");
+    assert_eq!(
+        prepare.get("type").and_then(Value::as_str),
+        Some("prepare"),
+        "期待 prepare 帧，实得：{prepare}"
+    );
+    let nonce = prepare
+        .get("nonce")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .expect("prepare 帧必须带非空 nonce");
+    let ready = json!({
+        "type": "ready",
+        "nonce": nonce,
+    });
+    let mut ready_frame = serde_json::to_vec(&ready).expect("编码插件 ready");
+    ready_frame.push(b'\n');
+    reader
+        .get_mut()
+        .write_all(&ready_frame)
+        .await
+        .expect("写入插件 ready");
+    reader.get_mut().flush().await.expect("刷新插件 ready");
+
+    handshake_line.clear();
+    let read_bytes = reader
+        .read_line(&mut handshake_line)
+        .await
+        .expect("读取桥 registered 帧");
+    assert!(read_bytes > 0, "桥在发送 registered 前关闭连接");
+    let registered: Value =
+        serde_json::from_str(handshake_line.trim_end()).expect("registered 帧必须是 JSON");
+    assert_eq!(
+        registered.get("type").and_then(Value::as_str),
+        Some("registered"),
+        "期待 registered 帧，实得：{registered}"
+    );
+    assert_ne!(
+        registered.get("readOnly").and_then(Value::as_bool),
+        Some(true),
+        "v2 插件不得收到 v1 只读降级回执：{registered}"
+    );
+    assert_eq!(
+        registered.get("nonce").and_then(Value::as_str),
+        Some(nonce),
+        "registered 帧 nonce 必须与 prepare 一致：{registered}"
+    );
 
     let plugin_confirmations = Arc::clone(&confirmations);
     let task = tokio::spawn(async move {
@@ -2462,11 +2506,26 @@ async fn per_op_unregistered_managed_view_allows_queue() {
 #[tokio::test]
 async fn per_op_explicit_topologies_stay_read_only() {
     let _serial = fixture_serial_guard().await;
-    for case in [Case::ExplicitB1, Case::ExplicitRegisteredB1] {
+    for (case, topology) in [
+        (Case::ExplicitB1, "independent"),
+        (Case::ExplicitRegisteredB1, "registered"),
+    ] {
         let f = production_case(case).await;
         let view = wait_view(&f.app, &f.home, &f.sources, &f.session_id).await;
         let evidence = &view["windowsAdmissionEvidence"];
         let ops = evidence["operations"].as_array().unwrap();
+        assert_eq!(evidence["launchForm"], "explicit", "{case:?}");
+        assert_eq!(evidence["serviceTopology"], topology, "{case:?}");
+        assert_eq!(evidence["generationReady"], true, "{case:?}");
+        assert_eq!(evidence["bridge"], "confirmed", "{case:?}");
+        assert_eq!(evidence["ownership"], "verified", "{case:?}");
+        let send = ops.iter().find(|op| op["operation"] == "send").unwrap();
+        assert_eq!(send["contractSupported"], true, "{case:?}");
+        let read = ops
+            .iter()
+            .find(|op| op["operation"] == "read_messages")
+            .unwrap();
+        assert_eq!(read["allowed"], true, "{case:?}");
         for op in ops {
             let name = op["operation"].as_str().unwrap();
             let read_only = matches!(
@@ -2478,6 +2537,43 @@ async fn per_op_explicit_topologies_stay_read_only() {
                 assert_eq!(op["admissionRecorded"], false, "{case:?} {name}");
             }
         }
+
+        // 使用当前视图的有效绑定与修订，防止误把旧点击、断桥或缺契约当成准入拒绝。
+        let id = "act_b1_production_denied";
+        let token = view["bindingToken"].as_str().unwrap();
+        let body = send_body(&f.session_id, token, id, "no production B1 write");
+        let (status, text) = post_at_view(&f, &view, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case:?}");
+        let error = json(&text);
+        assert_eq!(error["error"], "OC_GATE_SEMANTICS_UNPROVEN", "{case:?}");
+        assert_eq!(
+            error["reasonCode"], "OC_GATE_SEMANTICS_UNPROVEN",
+            "{case:?}"
+        );
+        let stages = error["connectivityStages"].as_array().unwrap();
+        assert_eq!(stages.len(), 8);
+        assert_eq!(stages[7]["id"], "S8");
+        assert_eq!(stages[7]["status"], "fail");
+        assert_eq!(stages[7]["reasonCode"], "preflight_blocked");
+        // 与只读取证用例相同，视图已初始化逐窗表。拒绝不能留下认领或待派发项。
+        for table in [
+            "opencode_windows_window_routes",
+            "opencode_native_actions",
+            "opencode_outbox",
+            "inject_queue",
+        ] {
+            let count: i64 = f
+                .store
+                .with(|conn| {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{case:?} {table}");
+        }
+        assert_no_legacy_window_writes(&f);
+        assert_eq!(f.service.prompt_posts(), 0, "{case:?}");
         assert_eq!(f.service.writes(), 0, "{case:?}");
     }
 }
@@ -3299,7 +3395,7 @@ fn build_remote_state_with_store(
 }
 
 /// 带「写权链通过后、最终 claim 前」确定性闸的构造：用于认领前断线负例。
-/// 闸必须在 hub 尚未被 Arc 包裹时装配（`arm_*` 要求唯一 `inner`）。
+/// 在装配路由前安装单次闸，确保首个认领能观察到。
 fn build_remote_state_armed(
     discovery: DiscoveryInput,
     process_fact: LiveProcessFact,
@@ -3307,7 +3403,7 @@ fn build_remote_state_armed(
     session: Session,
 ) -> (Arc<RemoteState>, Router, Arc<DispatchPreclaimHold>) {
     let store = fixture_store();
-    let mut hub = NativeHub::with_explicit_sources_and_production_observation_for_tests(
+    let hub = NativeHub::with_explicit_sources_and_production_observation_for_tests(
         store.clone(),
         discovery,
         process_fact,
@@ -3351,6 +3447,9 @@ fn assemble_remote_state_with_injector(
     };
     let ordinary_response = make_response.clone();
     let fresh_response = make_response;
+    let hub = Arc::new(hub);
+    let board_hub = hub.clone();
+    let version = std::sync::atomic::AtomicU64::new(1);
     let state = Arc::new(RemoteState {
         confirm_source: Box::new(|_, _, _| Err("测试未配置严格确认源".into())),
 
@@ -3363,17 +3462,11 @@ fn assemble_remote_state_with_injector(
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source: Box::new(move || ordinary_response()),
-        // 基础扫描为空，窗口卡由隔离的真实 observer 投影；不读取宿主扫描总线。
-        board_snapshot_source: Some(Box::new(|| {
-            multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
-                data: SessionsResponse {
-                    sessions: Vec::new(),
-                    total_count: 0,
-                    waiting_count: 0,
-                },
-                window_creations: std::collections::HashMap::new(),
-                version: 1,
-            }
+        // 从夹具的隔离观察源冻结实际逐窗行，禁止回落宿主扫描总线。
+        board_snapshot_source: Some(Box::new(move || {
+            board_hub.board_snapshot_for_tests(
+                version.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            )
         })),
         fresh_session_snapshot: {
             let source = move || fresh_response();
@@ -3423,7 +3516,7 @@ fn assemble_remote_state_with_injector(
         screen_probe: Arc::new(|_, _| None),
         codex_control: multi_agents_manager_lib::remote::codex_ipc::CodexControlHub::disabled_arc(),
         desktop_language: Default::default(),
-        opencode_native: Arc::new(hub),
+        opencode_native: hub,
     });
     let app = router(state.clone());
     (state, app)
@@ -4298,27 +4391,91 @@ async fn windows_promote_inbox_patches_existing_item_as_steer_once() {
     .to_string();
 
     let (status, response) = post_action(&f, body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    let acknowledged =
-        wait_action_state(&f.app, &action_id, "acknowledged", Duration::from_secs(20)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
     assert_eq!(
-        acknowledged["reasonCode"], "steered_interrupt",
-        "{acknowledged}"
+        json(&response)["reasonCode"],
+        "OC_GATE_SEMANTICS_UNPROVEN",
+        "{response}"
     );
-    assert_eq!(
-        *f.service.state.inbox_patch_bodies.lock().unwrap(),
-        vec![json!({ "delivery": "steer" })]
-    );
-    assert_eq!(f.service.writes(), 1);
+    assert!(f
+        .service
+        .state
+        .inbox_patch_bodies
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.service.writes(), 0);
     assert_eq!(f.service.prompt_posts(), 0);
     assert!(f.service.prompt_bodies().is_empty());
+    assert_eq!(
+        f.service
+            .state
+            .inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "itm_promote")
+            .and_then(|item| item["delivery"].as_str()),
+        Some("queue"),
+        "原 inbox 项不得被 PATCH 修改"
+    );
 
     let (status, response) = post_action(&f, body).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(f.service.state.inbox_patch_bodies.lock().unwrap().len(), 1);
-    assert_eq!(f.service.writes(), 1);
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        json(&response)["reasonCode"],
+        "OC_GATE_SEMANTICS_UNPROVEN",
+        "{response}"
+    );
+    assert!(f
+        .service
+        .state
+        .inbox_patch_bodies
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.service.writes(), 0);
     assert_eq!(f.service.prompt_posts(), 0);
     assert!(f.service.prompt_bodies().is_empty());
+}
+
+/// 旧页尚未刷新，原项已被消费。即使原 ID 的收件箱行暂未消失，也不能再 DELETE。
+#[tokio::test]
+async fn windows_retract_consumed_before_dispatch_writes_nothing() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    use multi_agents_manager_lib::services::opencode_native::types::NativeOperationId;
+    f.state
+        .opencode_native
+        .set_windows_operation_evidence_for_tests(
+            f.window.pid(),
+            std::process::id(),
+            false,
+            &[NativeOperationId::Retract],
+        );
+    let item_id = "item_consumed_before_retract";
+    f.service.state.inbox.lock().unwrap().push(json!({
+        "id":item_id,"type":"user","payload":{"text":"已投递的消息"},"delivery":"queue"
+    }));
+    let (status, view) = fetch_view_json(&f.app, COOKIE, &f.session_id).await;
+    assert_eq!(status, StatusCode::OK);
+    let revision = view["inbox"][0]["objectRevision"].as_str().unwrap();
+    let cap = view["capabilityRevision"].as_str().unwrap();
+    f.service.seed_user_message(item_id, "已投递的消息");
+    let body = retract_inbox_body(
+        &f.session_id,
+        &f.binding_token,
+        "act_before_retract",
+        item_id,
+    );
+    let (status, text) = call(
+        &f.app,
+        req_with_revisions(COOKIE, body, Some(cap), Some(revision), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(json(&text)["reasonCode"], "OC_BINDING_STALE");
+    assert_eq!(f.service.writes(), 0);
 }
 
 /// 已投递的原生队列项不能被描述为成功撤回。
@@ -4336,7 +4493,14 @@ async fn windows_retract_delivered_item_reports_settled_without_cancel_claim() {
             &[NativeOperationId::Retract],
         );
     let item_id = "item_delivered_retract";
-    f.service.seed_user_message(item_id, "已投递的消息");
+    // 预检仍待发。DELETE 发出后才被消费，保留写后已投递的真实竞态。
+    f.service.state.inbox.lock().unwrap().push(json!({
+        "id":item_id,"type":"user","text":"已投递的消息","delivery":"queue"
+    }));
+    f.service
+        .state
+        .inbox_consume_on_delete
+        .store(true, Ordering::SeqCst);
     let body = json!({
         "actionId": "act_retract_delivered_windows", "sessionId": f.session_id,
         "bindingToken": f.binding_token,
@@ -4786,6 +4950,39 @@ async fn windows_frozen_binding_v2_evidence_is_stable_and_versioned() {
     let after = frozen_binding(&f, id).expect("重启后必须保留冻结绑定");
     assert_eq!(after, frozen, "重启不得改写冻结身份");
     assert_eq!(json(&after)["version"].as_u64(), Some(2));
+}
+
+/// 真实逐窗入口已经冻结 v2 绑定；只改入队后的凭据指纹，原窗、服务和契约均不变。
+#[tokio::test]
+async fn r3_windows_dispatch_changed_frozen_credential_is_zero_write() {
+    let _serial = fixture_serial_guard().await;
+    let f = start_case(Case::RegisteredA).await;
+    let id = "act_changed_frozen_credential";
+    f.state.store.with(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER alter_frozen_credential AFTER UPDATE OF state ON opencode_native_actions
+             WHEN NEW.action_id='act_changed_frozen_credential' AND NEW.state='queued'
+              AND OLD.state!='queued' AND NEW.windows_send_binding IS NOT NULL
+             BEGIN
+                 UPDATE opencode_native_actions SET windows_send_binding=
+                   json_set(NEW.windows_send_binding, '$.credential', 'v2:' || lower(hex(zeroblob(32))))
+                 WHERE action_id=NEW.action_id;
+             END;",
+        )
+        .unwrap();
+    });
+    let (status, text) = post_action(
+        &f,
+        send_body(&f.session_id, &f.binding_token, id, "冻结凭据变化"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let changed = json(&frozen_binding(&f, id).expect("入队必须保存绑定"));
+    assert_eq!(changed["version"], 2);
+    assert_eq!(changed["credential"], format!("v2:{}", "0".repeat(64)));
+    assert_eq!(json(&text)["state"], "queued", "{text}");
+    assert_eq!(json(&text)["reasonCode"], "OC_BINDING_STALE", "{text}");
+    assert_eq!(f.service.writes(), 0, "认领前绑定变化不得产生业务写");
 }
 
 #[tokio::test]
@@ -10617,7 +10814,7 @@ async fn winclose_task_5a_post_reserve_healthy_pending_allows_one_send() {
 // Task 4：允许一次 / 拒绝（A 形态，经产品 Router 与真实 bridge）
 // ============================================================
 
-/// 允许一次与拒绝分别只提交一次原决定；正式 pending 消失后落 confirmed，
+/// 允许一次与拒绝分别只提交一次原决定。缺正式审批事件时保持 acknowledged，
 /// 工具效果写入正式消息页；重复同一 actionId 不二次提交。
 #[tokio::test]
 async fn winclose_task_4_permission_once_and_reject_through_product_route() {
@@ -10661,13 +10858,10 @@ async fn winclose_task_4_permission_once_and_reject_through_product_route() {
             let result = json(&text);
             assert_eq!(
                 result.get("state").and_then(Value::as_str),
-                Some("confirmed"),
-                "审批正式结果必须 confirmed：{result}"
+                Some("acknowledged"),
+                "替身只给工具文字和受理，未提供正式审批事件：{result}"
             );
-            assert_eq!(
-                result.get("nativeId").and_then(Value::as_str),
-                Some("permission-lane")
-            );
+            assert_eq!(result.get("nativeId").and_then(Value::as_str), None);
             let replies = f.service.permission_replies();
             assert_eq!(replies.len(), 1, "只允许一次审批提交");
             assert_eq!(replies[0]["request_id"], json!("permission-lane"));
@@ -10688,7 +10882,7 @@ async fn winclose_task_4_permission_once_and_reject_through_product_route() {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 json(&text).get("state").and_then(Value::as_str),
-                Some("confirmed")
+                Some("acknowledged")
             );
             assert_eq!(
                 f.service.permission_replies().len(),
@@ -11228,6 +11422,8 @@ async fn p2_attachment_same_session_other_window_cannot_consume_object() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "B 窗 view 必须可读：{text}");
+    assert_eq!(json(&text)["routeReasonCode"], "OC_WINDOW_SCOPE_SHARED");
+    assert_eq!(json(&text)["operationDecisions"]["send"]["allowed"], false);
     let token_b = json(&text)["bindingToken"].as_str().unwrap().to_string();
     assert_ne!(f.binding_token, token_b, "不同窗口不得共用绑定令牌");
     let writes = f.service.writes();
@@ -11285,7 +11481,23 @@ async fn p2_attachment_same_session_other_window_cannot_consume_object() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "A 窗 view 必须可读：{text}");
-    let view_a = json(&text);
+    let shared_a = json(&text);
+    assert_eq!(shared_a["routeReasonCode"], "OC_WINDOW_SCOPE_SHARED");
+    let mut blocked = json(&send_body(
+        &f.session_id,
+        &f.binding_token,
+        "act_p2_shared_a",
+        "原窗冲突",
+    ));
+    blocked["operation"]["attachmentPaths"] = json!([object_id]);
+    let (status, text) = post_at_view(&f, &shared_a, blocked.to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(json(&text)["reasonCode"], "OC_WINDOW_SCOPE_SHARED");
+    assert_eq!(consumed(), None);
+    assert_eq!(f.service.writes(), writes);
+    window_b.kill();
+    let view_a = queue_r2_wait_window_view(&f, &f.session_id, &identity_a).await;
+    assert_eq!(f.service.writes(), writes, "退窗不补投");
     let token_a = view_a["bindingToken"].as_str().unwrap().to_string();
     let mut body = json(&send_body(
         &f.session_id,
@@ -11690,8 +11902,8 @@ async fn p2_set_agent_next_round_uses_selected_agent() {
     let result = json(&text);
     assert_eq!(result["state"], "settled", "切换必须有正式结算：{result}");
     assert_eq!(
-        result["reasonCode"], "agent_switched",
-        "结算须确认 agent 已切换：{result}"
+        result["reasonCode"], "agent_configured",
+        "新回合前仅确认模式设置已保存：{result}"
     );
     assert_eq!(f.service.writes(), 1, "仅一次 agent 切换");
     let response = reqwest::Client::new()
@@ -12072,8 +12284,8 @@ async fn p2_permission_lost_reply_verifies_original_request_without_resubmission
     assert_eq!(status, StatusCode::OK, "只读核对必须成功：{text}");
     assert_eq!(
         json(&text)["state"],
-        "settled",
-        "原请求消失应按已定案收敛：{text}"
+        "unconfirmed",
+        "合成 pending.decision 不能代替正式决定事件：{text}"
     );
 }
 
@@ -12138,7 +12350,8 @@ async fn windows_always_verify_requires_matching_project_and_all_resources() {
         (
             "complete patterns",
             json!([{ "projectID": "project-a", "action": "read", "resource": "*.env" }, { "projectID": "project-a", "action": "read", "resource": "*.secret" }]),
-            "settled",
+            // saved 与合成历史不能证明原请求的正式决定。
+            "unconfirmed",
         ),
     ] {
         let rule = if label == "missing frozen project" {
@@ -13955,7 +14168,8 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
         assert_eq!(t_bad, StatusCode::CONFLICT, "turn stale: {t_tx}");
         assert_eq!(f.service.prompt_posts(), posts_before_busy);
 
-        // 忙时插队正例（三修订均正确）-> 交付 1 次，delivery=steer，reasonCode=steered_interrupt
+        // D24（2026-12-25 用户裁决）：忙时插队（三修订均正确）仍须以
+        // OC_GATE_SEMANTICS_UNPROVEN 受控拒绝，零新增 prompt 写，原队列行保留为 queued。
         let (ok_st, ok_tx) = call(
             &f.app,
             req_with_revisions(
@@ -13973,29 +14187,29 @@ async fn per_op_object_revision_rejects_local_prioritize_when_row_or_turn_change
             ),
         )
         .await;
-        assert_eq!(ok_st, StatusCode::OK, "busy prioritize ok: {ok_tx}");
-        assert_eq!(json(&ok_tx)["state"], "settled", "{ok_tx}");
+        assert_eq!(
+            ok_st,
+            StatusCode::CONFLICT,
+            "busy prioritize D24 rejected: {ok_tx}"
+        );
         assert_eq!(
             json(&ok_tx)["reasonCode"],
-            "steered_interrupt",
-            "busy steer must stamp steered_interrupt: {ok_tx}"
+            "OC_GATE_SEMANTICS_UNPROVEN",
+            "busy prioritize must return OC_GATE_SEMANTICS_UNPROVEN: {ok_tx}"
         );
         assert_eq!(
             f.service.prompt_posts(),
-            posts_before_busy + 1,
-            "busy steer must deliver once"
+            posts_before_busy,
+            "busy steer must emit 0 new prompt writes"
         );
-        let last_body = f
-            .service
-            .prompt_bodies()
-            .into_iter()
-            .last()
-            .expect("prompt body");
-        assert_eq!(last_body["delivery"], json!("steer"), "{last_body}");
-        assert_eq!(
-            last_body["id"],
-            json!("msg_act_g3_busy_target"),
-            "{last_body}"
+        let outbox_after = product_outbox(&f).await;
+        assert!(
+            outbox_after["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| {
+                    item["actionId"] == "act_g3_busy_target" && item["state"] == "queued"
+                })),
+            "original queued row must remain intact: {outbox_after}"
         );
     }
 }
@@ -15985,7 +16199,32 @@ async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
             &[NativeOperationId::Send],
         );
 
-    // 1. 窗口 A 发送第一条 -> confirmed，然后无 parentID 自然结束。
+    // 双窗期间分别读 A/B，任一明确选择都不能把发送效果限制到单窗。
+    for (identity, action) in [
+        (&identity_a, "act_s4_shared_a"),
+        (&identity_b, "act_s4_shared_b"),
+    ] {
+        let shared = queue_r2_wait_window_view(&f, &sid, identity).await;
+        assert_eq!(shared["routeReasonCode"], "OC_WINDOW_SCOPE_SHARED");
+        assert_eq!(shared["capabilities"]["read_messages"]["allowed"], true);
+        assert_eq!(shared["operationDecisions"]["send"]["allowed"], false);
+        let (status, text) = post_at_view(
+            &f,
+            &shared,
+            send_body(
+                &sid,
+                shared["bindingToken"].as_str().unwrap(),
+                action,
+                "拒绝",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert_eq!(json(&text)["reasonCode"], "OC_WINDOW_SCOPE_SHARED");
+        assert_eq!(f.service.prompt_posts(), 0);
+    }
+    window_b.kill();
+    // B 退出后 A 的新意图正常发送，旧意图不能自动补投。
     let view_a1 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;
     let (s1_st, s1_tx) = post_at_view(
         &f,
@@ -16004,9 +16243,7 @@ async fn queue_r2_s4_switch_session_and_rebind_not_sent() {
     );
     *f.service.state.session_activity.lock().unwrap() = Some(json!({"busy": 502, "idle": 516}));
 
-    // 2. 切到窗口 B 拉取只读 view，零业务写。
-    let _view_b = queue_r2_wait_window_view(&f, &sid, &identity_b).await;
-    assert_eq!(f.service.prompt_posts(), 1, "切到 B 不得产生额外发送");
+    assert_eq!(f.service.prompt_posts(), 1, "退窗不得补投旧动作");
 
     // 3. 切回窗口 A 发新消息。
     let view_a2 = queue_r2_wait_window_view(&f, &sid, &identity_a).await;

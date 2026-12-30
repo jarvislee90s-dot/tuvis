@@ -832,7 +832,7 @@ describe("OpenCodeQuestionGroupCard：组内草稿与整组提交", () => {
     fireEvent.change(screen.getByTestId("opencode-q-text"), {
       target: { value: "提交后才写的备注" },
     });
-    await finishAction({ actionId: "act_late", state: "confirmed" });
+    await finishAction({ actionId: String(actionPosts()[0].body?.actionId), state: "confirmed" });
 
     expect(await screen.findByTestId("opencode-q-receipt")).toBeTruthy();
     expect((screen.getByTestId("opencode-q-text") as HTMLTextAreaElement).value).toBe(
@@ -1158,9 +1158,146 @@ describe("OpenCodeNativePanel × 审批：点击决定本身即确认", () => {
     await waitFor(() => expect(viewCalls).toBeGreaterThan(0));
   }
 
+  it.each(["form", "permission"])(
+    "r3_operation_evidence 缺 %s 列表仍可操作另一路",
+    async (missing) => {
+      const formAvailable = missing === "permission";
+      const unavailable = "OC_CONTRACT_MISSING";
+      const view = nativeView({
+        pending: formAvailable ? [formFixture()] : [permission],
+        pendingUnavailable: unavailable,
+        formsUnavailable: formAvailable ? null : unavailable,
+        permissionsUnavailable: formAvailable ? unavailable : null,
+      });
+      const blocked = {
+        compatibility: "unsupported" as const,
+        allowed: false,
+        reasonCode: unavailable,
+      };
+      view.operationDecisions = {
+        ...view.operationDecisions,
+        read_pending: blocked,
+        send: { ...blocked, compatibility: "supported" },
+        attachments: { ...blocked, compatibility: "supported" },
+        ...(formAvailable
+          ? { permission_once: blocked, permission_reject: blocked }
+          : { answer_group: blocked }),
+      };
+      await renderPanel(view);
+      if (formAvailable) {
+        await screen.findByTestId("opencode-question-card");
+        fillRequired();
+        expect(screen.getByTestId("opencode-q-submit")).toBeEnabled();
+      } else {
+        const buttons = await screen.findAllByTestId("native-decision");
+        expect(buttons.map((button) => button.dataset.decision)).toEqual(["once", "reject"]);
+        for (const button of buttons) expect(button).toBeEnabled();
+      }
+      fireEvent.change(screen.getByTestId("native-input"), { target: { value: "保留草稿" } });
+      expect(screen.getByTestId("native-send")).toBeDisabled();
+      expect(screen.getByTestId("native-attach")).toBeDisabled();
+      expect(screen.getByTestId("native-input")).toHaveValue("保留草稿");
+      expect(posts).toHaveLength(0);
+    }
+  );
+
+  it.each(["same", "changed", "binding", "settled"])(
+    "r3_joint8 表单暂缺恢复 %s",
+    async (scenario) => {
+      const form = formFixture();
+      await renderPanel(nativeView({ pending: [form] }));
+      await screen.findByTestId("opencode-question-card");
+      fireEvent.click(optionButton("q0", "q0-red"));
+      fireEvent.click(screen.getByTestId("opencode-q-next"));
+      fireEvent.change(screen.getByTestId("opencode-q-text"), { target: { value: "仅在内存" } });
+      routes.view = nativeView({
+        revision: 2,
+        formsUnavailable: "OC_CONTRACT_MISSING",
+        pending: [permission],
+      });
+      act(() => MockEventSource.latest().emit("revision", "2"));
+      await screen.findByTestId("native-pending-unavailable");
+      expect(screen.queryByTestId("opencode-question-card")).toBeNull();
+      expect(screen.getAllByTestId("native-decision")).toHaveLength(2);
+      expect(JSON.stringify(sessionStorage)).not.toContain("仅在内存");
+      if (scenario === "settled") {
+        routes.view = nativeView({ revision: 3, pending: [] });
+        act(() => MockEventSource.latest().emit("revision", "3"));
+        await waitFor(() => expect(screen.queryByTestId("native-pending-unavailable")).toBeNull());
+      }
+      const restored =
+        scenario === "changed"
+          ? formFixture({
+              context_token: "ctx_new",
+              fields: form.fields.map((f) => (f.key === "q1" ? { ...f, title: "新问题" } : f)),
+            })
+          : form;
+      routes.view = nativeView({
+        revision: 4,
+        bindingToken: scenario === "binding" ? "bind_2" : "bind_1",
+        pending: [restored],
+      });
+      act(() => MockEventSource.latest().emit("revision", "4"));
+      await screen.findByTestId("opencode-question-card");
+      if (scenario === "same") {
+        expect(screen.getByTestId("opencode-q-text")).toHaveValue("仅在内存");
+        goToLastQuestion();
+        expect(screen.getByTestId("opencode-q-submit")).toBeEnabled();
+      } else {
+        if (scenario === "changed")
+          expect(screen.getByTestId("opencode-q-stale")).toBeInTheDocument();
+        else expect(screen.getByTestId("opencode-q-text")).toHaveValue("");
+        goToLastQuestion();
+        expect(screen.getByTestId("opencode-q-submit")).toBeDisabled();
+      }
+      expect(posts).toHaveLength(0);
+    }
+  );
+
+  it.each([[], [" "], ["valid", " "]].map((savePatterns) => ({ savePatterns })))(
+    "r3_joint8 无效保存范围不展示永久授权 $savePatterns",
+    async ({ savePatterns }) => {
+      const view = nativeView({
+        pending: [{ ...permission, savePatterns }],
+        permissionRulesKnown: true,
+      });
+      view.operationDecisions = {
+        ...view.operationDecisions,
+        permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+      };
+      await renderPanel(view);
+      expect(
+        (await screen.findAllByTestId("native-decision")).map((b) => b.dataset.decision)
+      ).toEqual(["once", "reject"]);
+    }
+  );
+
+  it("r3_operation_evidence 永久授权已定案不代表本次规则已保存", async () => {
+    routes.action = (body) => ({ actionId: String(body.actionId), state: "settled" });
+    const view = nativeView({
+      pending: [{ ...permission, savePatterns: ["fixtures/*"] }],
+      permissionRulesKnown: true,
+    });
+    view.capabilities.permission_always = { allowed: true, evidence: "contract", reasonCode: null };
+    view.operationDecisions = {
+      ...view.operationDecisions,
+      permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+    };
+    await renderPanel(view);
+    const buttons = await screen.findAllByTestId("native-decision");
+    fireEvent.click(buttons.find((b) => b.dataset.decision === "always")!);
+    const note = await screen.findByTestId("native-decision-receipt");
+    expect(note.dataset.kind).toBe("settled");
+    expect(note.textContent).not.toMatch(/规则已保存|rule saved/i);
+    expect(actionPosts()).toHaveLength(1);
+  });
+
   it("once 点击即提交：一次 decide POST、只含后端列出的决定词、不弹二次确认", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const view = nativeView({ pending: [permission], permissionRulesKnown: true });
+    const view = nativeView({
+      pending: [{ ...permission, savePatterns: ["fixture"] }],
+      permissionRulesKnown: true,
+    });
     view.capabilities.permission_always = {
       allowed: true,
       evidence: "contract: always",

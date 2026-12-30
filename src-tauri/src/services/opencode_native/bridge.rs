@@ -25,6 +25,10 @@ pub use unix::BridgeRuntime;
 #[cfg(windows)]
 #[path = "bridge_windows.rs"]
 mod windows;
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) use super::bridge_core::BridgeConfirmError;
+#[cfg(target_os = "macos")]
+pub(super) use unix::MacosBridgeConfirmation as WindowsBridgeConfirmation;
 /// 仅测试：受控的「桥释放未确认」注入（一次性）。
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
 pub use windows::fail_next_release_for_tests;
@@ -33,6 +37,8 @@ pub use windows::fail_next_release_for_tests;
 pub(crate) use windows::release_retired_for_owner;
 #[cfg(windows)]
 pub use windows::BridgeRuntime;
+#[cfg(windows)]
+pub(super) use windows::WindowsBridgeConfirmation;
 /// 仅测试：未发布端点所有权与真实 bind 接缝（生产语义不变）。
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
 #[allow(unused_imports)] // 测试代理按需消费；当前切片先保证编译无 warning。
@@ -40,8 +46,6 @@ pub(crate) use windows::{
     arm_pipe_bind_hold_for_tests, pending_endpoint_for_tests, pipe_bind_attempts_for_tests,
     release_pending_checked_for_tests, PendingEndpointOwner, PipeBindHold,
 };
-#[cfg(windows)]
-pub(super) use windows::{BridgeConfirmError, WindowsBridgeConfirmation};
 
 /// 桥的文件布局。生产用 `~/.tuvis/opencode-bridge`；测试显式注入临时根。
 #[derive(Clone, Debug)]
@@ -94,6 +98,18 @@ pub trait OwnershipProof: Send + Sync {
     >;
 }
 
+/// 按目标服务 `(pid, creation)` 核验后的脱敏桥连接状态。
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerBridgeStatus {
+    /// 该目标 `(pid, creation)` 已完成 v2 nonce 握手且在线、未关闭。
+    ConfirmedV2,
+    /// 连接存在但仍为旧版 v1 协议（需重启加载 v2 插件）。
+    V1UpgradeRequired,
+    /// 未找到该目标的已注册存活连接。
+    Disconnected,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
@@ -103,6 +119,8 @@ pub struct BridgeStatus {
     pub location: Option<String>,
     pub peer_pid: Option<u32>,
     pub live_peer_count: usize,
+    /// 运行中仍有旧版 v1 桥插件连接（禁止授予写权，前端提示重启 OpenCode 加载 v2）。
+    pub v1_upgrade_required: bool,
     pub last_error: Option<String>,
 }
 

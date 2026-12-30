@@ -98,9 +98,11 @@ pub fn persist_device_with_fingerprint(
         // via 刷新为本次接入通道；name / first_paired_at / revoked 不动
         conn.execute(
             "UPDATE remote_devices
-             SET ua = ?2, origin_ip = ?3, last_seen_at = ?4, via = ?5
+             SET ua = ?2, origin_ip = ?3, last_seen_at = ?4, via = ?5,
+                 validity_gap = CASE WHEN ?4 - last_seen_at > ?6 AND typeof(validity_gap)='integer'
+                                     THEN validity_gap + 1 ELSE validity_gap END
              WHERE id = ?1",
-            rusqlite::params![id, d.ua, d.origin_ip, d.paired_at, d.via],
+            rusqlite::params![id, d.ua, d.origin_ip, d.paired_at, d.via, DEVICE_TTL_MS],
         )
         .map_err(|e| format!("PAIRING_FINGERPRINT_UPDATE_FAIL: persist_device 更新失败: {e}"))?;
         return Ok(id);
@@ -560,6 +562,47 @@ mod tests {
             via: "lan".into(),
             paired_at,
         }
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1c_pairing_boundaries_without_opencode() {
+        let c = memory_conn();
+        c.execute_batch("DROP TABLE opencode_outbox; DROP TABLE opencode_native_actions; CREATE VIEW opencode_outbox AS SELECT * FROM broken_table;").unwrap();
+        let pair = |at| {
+            persist_device_with_fingerprint(&c, &dev("owner", "agent", "display", at), "origin")
+                .unwrap()
+        };
+        let gap = |id| {
+            c.query_row(
+                "SELECT validity_gap FROM remote_devices WHERE id=?1",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pair(1), "owner");
+        assert_eq!(gap("owner"), 0);
+        touch_device(&c, "owner", 50);
+        for at in [51, 51 + DEVICE_TTL_MS, 51 + 2 * DEVICE_TTL_MS] {
+            assert_eq!(pair(at), "owner");
+            assert_eq!(gap("owner"), 0);
+        }
+        assert_eq!(pair(52 + 3 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 1);
+        touch_device(&c, "owner", 53 + 3 * DEVICE_TTL_MS);
+        assert_eq!(pair(53 + 4 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 1);
+        assert_eq!(pair(54 + 5 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 2);
+        revoke_device(&c, "owner").unwrap();
+        let replacement = dev("replacement", "agent", "display", 55 + 5 * DEVICE_TTL_MS);
+        assert_eq!(
+            persist_device_with_fingerprint(&c, &replacement, "origin").unwrap(),
+            "replacement"
+        );
+        assert_eq!(gap("replacement"), 0);
+        assert_eq!(gap("owner"), 2);
+        assert!(!device_valid(&c, "owner", replacement.paired_at));
     }
 
     /// 评审 B 追加项**变异锚点**：指纹输入（归一化来源）与展示列（真实来源）分离。

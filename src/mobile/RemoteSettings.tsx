@@ -12,6 +12,7 @@ import { ArrowLeft, ChevronRight, FileText, LayoutGrid, Send } from "lucide-reac
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import i18n from "@/i18n";
+import OpenCodeOwnedPending from "./OpenCodeOwnedPending";
 import { ApiError, currentConfirmedHostId, fetchUiConfig, saveUiConfig } from "./api";
 import { TOOL_BRAND_COLORS, TOOL_BRAND_COLORS_DARK } from "./board-logic";
 import {
@@ -235,7 +236,13 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
   );
 }
 
-export default function RemoteSettings({ onBack }: { onBack: () => void }) {
+export default function RemoteSettings({
+  onBack,
+  hostId: ownedHost,
+}: {
+  onBack: () => void;
+  hostId?: string | null;
+}) {
   const backRef = useRef<HTMLButtonElement>(null);
   useEffect(() => backRef.current?.focus(), []);
   // 已挂载时切换界面语言：本页文案全部走 i18n.t，但 i18n 换语言不会触发 React
@@ -351,6 +358,7 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
         </h1>
         <p className="mt-1 text-xs text-[var(--mut)]">{i18n.t("mobile.remoteSettings.intro")}</p>
 
+        {ownedHost && <OpenCodeOwnedPending hostId={ownedHost} />}
         <Section title={i18n.t("mobile.remoteSettings.basicTitle")}>
           <div className="remote-settings-basic-grid">
             <ChoiceGroup

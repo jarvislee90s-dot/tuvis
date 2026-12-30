@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import OpenCodeNativeQueue, { resetQueueControlMemoryForTests } from "@/mobile/OpenCodeNativeQueue";
@@ -410,12 +411,14 @@ it("已知 B1 阻断由会话级解释，队列不重复提示且未知动作仍
   expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).toBe("control_unknown");
 });
 
-it("确定派发前拒绝可解锁，而放弃未知核对只改本地锚", async () => {
+it("确定派发前拒绝可解锁，受控放弃孤儿锚不重发业务", async () => {
   mockPausedOutbox();
   const original = globalThis.fetch;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/lost_control/abandon-unconfirmed"))
+        return Response.json({ error: "OC_ACTION_NOT_FOUND" }, { status: 404 });
       if (init?.method === "POST") {
         bodies.push(JSON.parse(String(init.body)));
         return new Response(
@@ -437,7 +440,9 @@ it("确定派发前拒绝可解锁，而放弃未知核对只改本地锚", asyn
   sessionStorage.setItem("tuvis.opencodeNative.outboxControl.s", "lost_control");
   render(<OpenCodeNativeQueue sessionId="s" bindingToken="binding" />);
   fireEvent.click(await screen.findByTestId("outbox-abandon-verification"));
-  expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).toBeNull();
+  await waitFor(() =>
+    expect(sessionStorage.getItem("tuvis.opencodeNative.outboxControl.s")).toBeNull()
+  );
   expect(bodies).toHaveLength(1);
 });
 
@@ -859,6 +864,7 @@ it("本地待发行单行紧凑布局：位次、首行预览、字数与动作�
       owner: "tuvis",
       state: "queued",
       textSummary: "第一行很长很长的正文\n第二行不该显示",
+      text: "第一行很长很长的正文\n第二行不该显示",
       attachmentCount: 0,
     },
     {
@@ -866,6 +872,7 @@ it("本地待发行单行紧凑布局：位次、首行预览、字数与动作�
       owner: "tuvis",
       state: "queued",
       textSummary: "第二条",
+      text: "第二条",
       attachmentCount: 0,
     },
   ]);
@@ -915,6 +922,7 @@ it("重新编辑：撤回确定受理后才回填（回调提交），撤回未�
             owner: "tuvis",
             state: "queued",
             textSummary: "原正文",
+            text: "原正文",
             attachmentCount: 0,
           },
         ],
@@ -949,6 +957,7 @@ it("重新编辑：面板取消（onEditDraft 返回 null）时零撤回", async
       owner: "tuvis",
       state: "queued",
       textSummary: "不撤回",
+      text: "不撤回",
       attachmentCount: 0,
     },
   ]);
@@ -992,6 +1001,7 @@ it.each([
             owner: "tuvis",
             state: "queued",
             textSummary: "待发的消息",
+            text: "待发的消息",
             attachmentCount: 0,
             rowRevision: "row-rev-1",
           },
@@ -1360,4 +1370,408 @@ it("D25：nativeAttention 的 unconfirmed 行支持放弃本次核对，且 user
   await waitFor(() => expect(abandonCalls).toHaveLength(1));
   expect(abandonCalls[0]).toContain("/unc-live/abandon-unconfirmed");
   await waitFor(() => expect(screen.queryByTestId("outbox-native-unc-live")).toBeNull());
+});
+
+it("共享会话原窗有发送权但无重绑权时禁用重绑，保留本地撤回", async () => {
+  mockPausedOutbox();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      operationDecisions={{
+        send: { compatibility: "supported", allowed: true },
+        rebind_outbox: {
+          compatibility: "supported",
+          allowed: false,
+          reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+        },
+      }}
+    />
+  );
+  const rebind = await screen.findByTestId("outbox-rebind-local");
+  expect(rebind).toBeDisabled();
+  expect(screen.getByTestId("outbox-retract-local")).toBeEnabled();
+  fireEvent.click(rebind);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(bodies).toHaveLength(0);
+});
+
+it("仅配置首轮模式时保留撤回重编，旧重绑确认不能跨入新状态", async () => {
+  const original = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await original(input, init);
+      if (init?.method === "POST") return response;
+      const data = await response.json();
+      Object.assign(data.items[0], { text: "本地待发", rowRevision: "row" });
+      return Response.json(data);
+    })
+  );
+  const queue = (initialModeOnly?: boolean) => (
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      capabilityRevision="cap"
+      runtimeState="idle"
+      initialModeOnly={initialModeOnly}
+      onEditDraft={() => () => {}}
+      operationDecisions={{
+        send: { compatibility: "supported", allowed: true },
+        rebind_outbox: { compatibility: "supported", allowed: true },
+      }}
+    />
+  );
+  const { rerender } = render(queue());
+  const rebind = await screen.findByTestId("outbox-rebind-local");
+  expect(screen.getByTestId("outbox-prioritize-local")).toBeEnabled();
+  vi.spyOn(window, "confirm").mockImplementation(() => {
+    flushSync(() => rerender(queue(true)));
+    return true;
+  });
+  fireEvent.click(rebind);
+  expect(screen.queryByTestId("outbox-prioritize-local")).toBeNull();
+  expect(screen.queryByTestId("outbox-rebind-local")).toBeNull();
+  expect(screen.getByTestId("outbox-retract-local")).toBeEnabled();
+  expect(screen.getByTestId("outbox-reedit-local")).toBeEnabled();
+  expect(bodies).toHaveLength(0);
+});
+
+it("初始模式下只提示本地取稿，普通 manual_only 仍可空闲手发", async () => {
+  const original = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await original(input, init);
+      const data = await response.json();
+      Object.assign(data.items[0], {
+        reasonCode: "previous_dispatch_manual_only",
+        rowRevision: "row",
+      });
+      return Response.json(data);
+    })
+  );
+  const queue = (initialModeOnly?: boolean) => (
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      capabilityRevision="cap"
+      runtimeState="idle"
+      initialModeOnly={initialModeOnly}
+      operationDecisions={{ send: { compatibility: "supported", allowed: true } }}
+    />
+  );
+  const { rerender } = render(queue(true));
+  expect(await screen.findByTestId("outbox-retract-local")).toBeEnabled();
+  expect(screen.queryByTestId("outbox-reedit-local")).toBeNull();
+  expect(screen.getByTestId("outbox-local-local")).not.toHaveTextContent(/修改|编辑|取回/);
+  expect(screen.getByTestId("outbox-local-local")).toHaveTextContent("此条不会自动发送");
+  expect(bodies).toHaveLength(0);
+  expect(screen.queryByText(/空闲时可手动发送或撤回/)).toBeNull();
+  expect(screen.queryByTestId("outbox-prioritize-local")).toBeNull();
+  rerender(queue());
+  expect(screen.getByText(/空闲时可手动发送或撤回/)).toBeInTheDocument();
+  expect(screen.getByTestId("outbox-prioritize-local")).toBeEnabled();
+});
+
+it.each(["zh", "en"])("T12g2 %s 只指向本行可用操作，取稿只取文字", async (language) => {
+  await i18n.changeLanguage(language);
+  const original = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await original(input, init);
+      if (init?.method === "POST") return response;
+      const data = await response.json();
+      const local = data.items[0];
+      data.items = [
+        { ...local, actionId: "text", text: "正文", reasonCode: "previous_dispatch_manual_only" },
+        {
+          ...local,
+          actionId: "mixed",
+          text: "带附件",
+          attachmentCount: 1,
+          reasonCode: "OC_WINDOW_SCOPE_SHARED",
+        },
+        { ...local, actionId: "summary", reasonCode: "OC_WINDOW_SCOPE_SHARED" },
+        { ...local, actionId: "file", text: "", textSummary: "", attachmentCount: 1 },
+        { ...local, actionId: "stale", rowRevision: "row" },
+      ];
+      return Response.json(data);
+    })
+  );
+  const commit = vi.fn();
+  const edit = vi.fn(() => commit);
+  const queue = (initialModeOnly: boolean, allowed?: boolean) => (
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      capabilityRevision="cap"
+      runtimeState="running"
+      onEditDraft={edit}
+      initialModeOnly={initialModeOnly}
+      operationDecisions={
+        allowed === undefined ? {} : { rebind_outbox: { compatibility: "supported", allowed } }
+      }
+    />
+  );
+  const { rerender } = render(queue(true, true));
+  await screen.findByTestId("outbox-reedit-text");
+  const hint = (id: string) => screen.getByTestId("outbox-local-" + id).querySelector("p");
+  const rebind = i18n.t("mobile.openCodeNative.outbox.rebind");
+  for (const id of ["text", "mixed"]) {
+    const button = screen.getByTestId("outbox-reedit-" + id);
+    expect(button).toBeEnabled();
+    expect(hint(id)).toHaveTextContent(button.textContent!);
+    expect(hint(id)).toHaveTextContent(language === "zh" ? "仅取回文字" : "only the text");
+  }
+  for (const id of ["summary", "file", "stale"]) {
+    expect(screen.queryByTestId("outbox-reedit-" + id)).toBeNull();
+    expect(screen.queryByTestId("outbox-rebind-" + id)).toBeNull();
+    expect(hint(id)).not.toHaveTextContent(/取回|修改|编辑|重新绑定|recover|Edit|Rebind/i);
+    expect(screen.getByTestId("outbox-retract-" + id)).toBeEnabled();
+  }
+  rerender(queue(false));
+  expect(screen.queryByTestId("outbox-rebind-stale")).toBeNull();
+  expect(hint("stale")).not.toHaveTextContent(rebind);
+  rerender(queue(false, false));
+  expect(screen.getByTestId("outbox-rebind-stale")).toBeDisabled();
+  expect(hint("stale")).not.toHaveTextContent(rebind);
+  rerender(queue(false, true));
+  expect(screen.getByTestId("outbox-rebind-stale")).toBeEnabled();
+  expect(hint("stale")).toHaveTextContent(rebind);
+  expect(screen.queryByTestId("outbox-rebind-file")).toBeNull();
+  expect(hint("file")).not.toHaveTextContent(rebind);
+  expect(screen.queryByTestId("outbox-prioritize-text")).toBeNull();
+  expect(bodies).toHaveLength(0);
+  fireEvent.click(screen.getByTestId("outbox-reedit-text"));
+  expect(screen.getByTestId("outbox-reedit-mixed")).toBeDisabled();
+  expect(screen.getByTestId("outbox-retract-summary")).toBeDisabled();
+  expect(screen.getByTestId("outbox-rebind-stale")).toBeDisabled();
+  for (const id of ["text", "mixed", "summary", "file", "stale"]) {
+    expect(hint(id)).not.toHaveTextContent(/修改|取回|重新绑定|撤回|Edit|recover|Rebind|withdraw/i);
+  }
+  fireEvent.click(screen.getByTestId("outbox-reedit-mixed"));
+  await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
+  expect(edit).toHaveBeenCalledWith("正文");
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0].operation).toEqual({ kind: "retract_outbox", targetActionId: "text" });
+});
+
+it.each(["zh", "en"])(
+  "T12g2 F1 %s 附件拒绝仅在可撤回时提示操作，取消确认零写",
+  async (language) => {
+    await i18n.changeLanguage(language);
+    await renderQueueSnapshot([
+      {
+        actionId: "file",
+        owner: "tuvis",
+        state: "queued",
+        reasonCode: "OC_ATTACHMENT_REFUSED",
+        textSummary: "附件正文",
+        attachmentCount: 1,
+      },
+      {
+        actionId: "other",
+        owner: "tuvis",
+        state: "queued",
+        textSummary: "另一条",
+        attachmentCount: 0,
+      },
+    ]);
+    const retract = screen.getByTestId("outbox-retract-file");
+    const hint = () => screen.getByTestId("outbox-local-file").querySelector("p");
+    const verb = language === "zh" ? "撤回" : "Withdraw";
+    const cause = language === "zh" ? "冻结附件不可读取" : "The frozen attachment is unavailable";
+    expect(retract).toBeEnabled();
+    expect(hint()).toHaveTextContent(verb);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(retract);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toContain("附件正文");
+    expect(bodies).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("outbox-retract-other"));
+    expect(retract).toBeDisabled();
+    expect(hint()).toHaveTextContent(cause);
+    expect(hint()).not.toHaveTextContent(verb);
+    fireEvent.click(retract);
+    await waitFor(() => expect(retract).toBeEnabled());
+    expect(hint()).toHaveTextContent(verb);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].operation).toEqual({ kind: "retract_outbox", targetActionId: "other" });
+  }
+);
+
+it.each(["zh", "en"])("只读核对本地同前缀长消息、摘要与纯附件（%s）", async (language) => {
+  await i18n.changeLanguage(language);
+  const summary = "Case 同一行 " + "x".repeat(126);
+  const item = { owner: "tuvis", state: "queued", attachmentCount: 0, textSummary: summary };
+  const body = summary + "\n  <img src=x>\n末尾";
+  await renderQueueSnapshot([
+    { ...item, actionId: "a", text: body },
+    { ...item, actionId: "b", text: body.replace("末尾", "不同") },
+    { ...item, actionId: "c" },
+    { ...item, actionId: "d", textSummary: "", attachmentCount: 1 },
+    { ...item, actionId: "e", textSummary: "", state: "not_sent" },
+  ]);
+  const requests = vi.mocked(fetch).mock.calls.length;
+  const toggle = screen.getByTestId("outbox-preview-a").closest("button")!;
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(toggle).toHaveAccessibleName(language === "zh" ? /展开正文/ : /Show full text/);
+  expect(screen.getByTestId("outbox-preview-a")).toHaveAttribute("title", summary);
+  fireEvent.click(toggle);
+  expect(screen.getByTestId("outbox-content-a").textContent).toBe(body);
+  expect(screen.getByTestId("outbox-content-a").querySelector("img")).toBeNull();
+  expect(screen.queryByTestId("outbox-content-b")).toBeNull();
+  fireEvent.click(toggle);
+  expect(screen.queryByTestId("outbox-content-a")).toBeNull();
+  const brief = screen.getByTestId("outbox-preview-c").closest("button")!;
+  expect(brief).toHaveAccessibleName(language === "zh" ? /展开摘要/ : /Show summary/);
+  fireEvent.click(brief);
+  expect(screen.getByTestId("outbox-content-c").textContent).toBe(summary);
+  expect(screen.getByTestId("outbox-length-c")).toHaveTextContent(
+    i18n.t("mobile.openCodeNative.outbox.summaryOnly")
+  );
+  for (const id of ["d", "e"])
+    expect(screen.getByTestId("outbox-preview-" + id).closest("button")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(requests);
+  expect(bodies).toEqual([]);
+});
+
+it("本地换队首和同 ID 切窗均不会继承上次展开", async () => {
+  const item = (actionId: string, text: string) => ({
+    actionId,
+    owner: "tuvis",
+    state: "queued",
+    attachmentCount: 0,
+    textSummary: actionId,
+    text,
+  });
+  let items = [item("a", "旧窗 A"), item("b", "旧窗 B")];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ sessionId: "s", revision: 4, paused: false, items }))
+  );
+  const queue = (windowIdentity: string, refreshKey: string) => (
+    <OpenCodeNativeQueue
+      sessionId="s"
+      bindingToken="binding"
+      windowIdentity={windowIdentity}
+      refreshKey={refreshKey}
+    />
+  );
+  const { rerender } = render(queue("one", "1"));
+  fireEvent.click(await screen.findByTestId("outbox-preview-a"));
+  expect(screen.getByTestId("outbox-content-a")).toHaveTextContent("旧窗 A");
+  items = items.slice(1);
+  rerender(queue("one", "2"));
+  await waitFor(() => expect(screen.queryByTestId("outbox-preview-a")).toBeNull());
+  expect(screen.queryByTestId("outbox-content-b")).toBeNull();
+  fireEvent.click(screen.getByTestId("outbox-preview-b"));
+  expect(screen.getByTestId("outbox-content-b")).toHaveTextContent("旧窗 B");
+  items = [item("b", "新窗 B")];
+  rerender(queue("two", "3"));
+  expect(screen.queryByText("旧窗 B")).toBeNull();
+  fireEvent.click(await screen.findByTestId("outbox-preview-b"));
+  expect(screen.getByTestId("outbox-content-b")).toHaveTextContent("新窗 B");
+});
+
+it.each(["zh", "en"])("同一待发列表只核对当前项，再点收起且零请求（%s）", async (language) => {
+  await i18n.changeLanguage(language);
+  await renderQueueSnapshot(
+    ["a", "b"].map((actionId) => ({
+      actionId,
+      owner: "tuvis",
+      state: "queued",
+      attachmentCount: 0,
+      textSummary: "同前缀",
+      text: "同前缀\n" + actionId,
+    }))
+  );
+  const requests = vi.mocked(fetch).mock.calls.length;
+  for (const id of ["a", "b"]) {
+    fireEvent.click(screen.getByTestId("outbox-preview-" + id));
+    expect(screen.getByTestId("outbox-content-" + id).textContent).toBe("同前缀\n" + id);
+    expect(screen.getAllByTestId(/^outbox-content-/)).toHaveLength(1);
+  }
+  fireEvent.click(screen.getByTestId("outbox-preview-b"));
+  expect(screen.queryAllByTestId(/^outbox-content-/)).toHaveLength(0);
+  expect(fetch).toHaveBeenCalledTimes(requests);
+  expect(bodies).toEqual([]);
+});
+
+it("本地缺行修订时同一快照持续展开，换快照或移除后旧 ID 不恢复", async () => {
+  const item = {
+    actionId: "a",
+    owner: "tuvis",
+    state: "queued",
+    attachmentCount: 0,
+    textSummary: "旧内容",
+    text: "旧内容",
+  };
+  let items = [item];
+  let revision = 1;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ sessionId: "s", revision, paused: false, items }))
+  );
+  const queue = (refreshKey: string) => (
+    <OpenCodeNativeQueue sessionId="s" bindingToken="binding" refreshKey={refreshKey} />
+  );
+  const { rerender } = render(queue("1"));
+  fireEvent.click(await screen.findByTestId("outbox-preview-a"));
+  await act(async () => rerender(queue("2")));
+  expect(screen.getByTestId("outbox-content-a")).toHaveTextContent("旧内容");
+  revision++;
+  items = [{ ...item, textSummary: "新内容", text: "新内容" }];
+  rerender(queue("3"));
+  await waitFor(() => expect(screen.getByTestId("outbox-preview-a")).toHaveTextContent("新内容"));
+  expect(screen.queryByTestId("outbox-content-a")).toBeNull();
+  fireEvent.click(screen.getByTestId("outbox-preview-a"));
+  items = [];
+  rerender(queue("4"));
+  await waitFor(() => expect(screen.queryByTestId("outbox-preview-a")).toBeNull());
+  items = [item];
+  rerender(queue("5"));
+  await screen.findByTestId("outbox-preview-a");
+  expect(screen.queryByTestId("outbox-content-a")).toBeNull();
+});
+
+it("缺少可信修订时只留单行，行修订在场时列表版本变化不打断阅读", async () => {
+  let revision: number | null = null;
+  const item = {
+    owner: "tuvis",
+    state: "queued",
+    attachmentCount: 0,
+    textSummary: "预览",
+    text: "完整消息",
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        sessionId: "s",
+        revision,
+        paused: false,
+        items: [
+          { ...item, actionId: "a", rowRevision: "same" },
+          { ...item, actionId: "b" },
+        ],
+      })
+    )
+  );
+  const queue = (refreshKey: string) => (
+    <OpenCodeNativeQueue sessionId="s" bindingToken="binding" refreshKey={refreshKey} />
+  );
+  const { rerender } = render(queue("1"));
+  fireEvent.click(await screen.findByTestId("outbox-preview-a"));
+  expect(screen.getByTestId("outbox-preview-b").closest("button")).toBeNull();
+  revision = 2;
+  rerender(queue("2"));
+  await waitFor(() =>
+    expect(screen.getByTestId("outbox-preview-b").closest("button")).toBeEnabled()
+  );
+  expect(screen.getByTestId("outbox-content-a")).toHaveTextContent("完整消息");
 });

@@ -142,10 +142,15 @@ fn windows_bridge_confirmation_error_codes_are_stable() {
     }
 }
 
-// 用受控写入替代命名管道背压，精确停在 registered 发送中。
+// 用受控写入替代命名管道背压，精确停在 prepare 或 registered 发送中。
 struct RegistrationFake {
+    protocol: u8,
     hello: String,
+    step: std::sync::atomic::AtomicU8,
+    ready_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ready_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>,
     blocked: bool,
+    block_on_prepare: bool,
     fail_send: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -155,11 +160,46 @@ struct RegistrationFake {
 
 impl RegistrationFake {
     fn new(token: &str, incarnation: &str, project: &Path, blocked: bool) -> Arc<Self> {
-        Arc::new(Self {
-            hello: json!({"type":"hello", "token":token, "pid":std::process::id(),
+        Self::with_options(token, incarnation, project, 2, blocked, false)
+    }
+
+    fn new_v1(token: &str, incarnation: &str, project: &Path, blocked: bool) -> Arc<Self> {
+        Self::with_options(token, incarnation, project, 1, blocked, false)
+    }
+
+    fn new_prepare_fault(
+        token: &str,
+        incarnation: &str,
+        project: &Path,
+        blocked: bool,
+    ) -> Arc<Self> {
+        Self::with_options(token, incarnation, project, 2, blocked, true)
+    }
+
+    fn with_options(
+        token: &str,
+        incarnation: &str,
+        project: &Path,
+        protocol: u8,
+        blocked: bool,
+        block_on_prepare: bool,
+    ) -> Arc<Self> {
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = if protocol == 2 {
+            json!({"type":"hello", "protocol":2, "token":token, "pid":std::process::id(),
                 "incarnation":incarnation, "location":project})
-            .to_string(),
+        } else {
+            json!({"type":"hello", "token":token, "pid":std::process::id(),
+                "incarnation":incarnation, "location":project})
+        };
+        Arc::new(Self {
+            protocol,
+            hello: hello.to_string(),
+            step: std::sync::atomic::AtomicU8::new(0),
+            ready_tx,
+            ready_rx: tokio::sync::Mutex::new(ready_rx),
             blocked,
+            block_on_prepare,
             fail_send: std::sync::atomic::AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
@@ -183,7 +223,24 @@ impl crate::services::dsh_control::local_ipc::IpcClientConnection for Registrati
         '_,
         Result<String, crate::services::dsh_control::error::DshError>,
     > {
-        Box::pin(async move { Ok(self.hello.clone()) })
+        Box::pin(async move {
+            let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if step == 0 {
+                return Ok(self.hello.clone());
+            }
+            if self.protocol == 2 {
+                return self.ready_rx.lock().await.recv().await.ok_or_else(|| {
+                    crate::services::dsh_control::error::DshError::new(
+                        codes::IPC_STATE,
+                        "ready channel closed",
+                    )
+                });
+            }
+            Err(crate::services::dsh_control::error::DshError::new(
+                codes::IPC_STATE,
+                "unexpected recv on v1 fake",
+            ))
+        })
     }
 
     fn send(
@@ -195,7 +252,12 @@ impl crate::services::dsh_control::local_ipc::IpcClientConnection for Registrati
     > {
         let frame = frame.to_owned();
         Box::pin(async move {
-            if frame.contains("registered") && self.blocked {
+            let target = if self.block_on_prepare {
+                "prepare"
+            } else {
+                "registered"
+            };
+            if frame.contains(target) && self.blocked {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
@@ -206,6 +268,17 @@ impl crate::services::dsh_control::local_ipc::IpcClientConnection for Registrati
                 ));
             }
             self.frames.lock().unwrap().push(frame.to_owned());
+            if self.protocol == 2 {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&frame) {
+                    if parsed.get("type").and_then(Value::as_str) == Some("prepare") {
+                        if let Some(nonce) = parsed.get("nonce").and_then(Value::as_str) {
+                            let _ = self
+                                .ready_tx
+                                .send(json!({"type": "ready", "nonce": nonce}).to_string());
+                        }
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -250,7 +323,7 @@ async fn assert_failed_candidate_preserves_old_peer(mode: &str) {
         .expect("旧连接必须先完成真实确认");
     assert!(fixture.runtime.confirmation_current(&pin));
 
-    let candidate = RegistrationFake::new(
+    let candidate = RegistrationFake::new_prepare_fault(
         &fixture.token,
         "candidate",
         &fixture.project,
@@ -264,8 +337,8 @@ async fn assert_failed_candidate_preserves_old_peer(mode: &str) {
             fixture.token.clone(),
         )
         .await
-        .expect_err("registration reply write failure must be reported as failure");
-        assert!(error.contains("registration reply failed"));
+        .expect_err("prepare write failure must be reported as failure");
+        assert!(error.contains("prepare failed"), "{error}");
     } else {
         let runtime = fixture.runtime.clone();
         let fake = candidate.clone();
@@ -346,6 +419,57 @@ async fn cancelled_registration_preserves_healthy_old_peer() {
 #[tokio::test]
 async fn timed_out_registration_preserves_healthy_old_peer() {
     assert_failed_candidate_preserves_old_peer("timeout").await;
+}
+
+#[tokio::test]
+async fn r3_listener_lifecycle_windows_unknown_commit_revokes_old_without_registering_candidate() {
+    use crate::services::opencode_native::bridge::PeerBridgeStatus;
+    use crate::services::opencode_native::bridge_core::RetiredFault;
+    let fixture = BridgeFixture::start().await;
+    let old = RegistrationFake::new(&fixture.token, "old", &fixture.project, false);
+    fake_handshake(fixture.runtime.clone(), old, fixture.token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.runtime.peer_status(verified_peer()),
+        PeerBridgeStatus::ConfirmedV2
+    );
+    fixture
+        .retired_store
+        .inject_next_fault(RetiredFault::FailAfterCommit);
+    let new = RegistrationFake::new(&fixture.token, "new", &fixture.project, false);
+    assert!(
+        fake_handshake(fixture.runtime.clone(), new.clone(), fixture.token.clone())
+            .await
+            .is_err()
+    );
+    assert!(!new
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|frame| frame.contains("registered")));
+    assert_eq!(
+        fixture.runtime.peer_status(verified_peer()),
+        PeerBridgeStatus::Disconnected
+    );
+    assert_eq!(fixture.runtime.status().await.live_peer_count, 0);
+    assert_eq!(fixture.runtime.status().await.peer_pid, None);
+    let retired = RegistrationFake::new(&fixture.token, "old", &fixture.project, false);
+    assert!(
+        fake_handshake(fixture.runtime.clone(), retired, fixture.token.clone())
+            .await
+            .is_err()
+    );
+    let retry = RegistrationFake::new(&fixture.token, "new", &fixture.project, false);
+    fake_handshake(fixture.runtime.clone(), retry, fixture.token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.runtime.peer_status(verified_peer()),
+        PeerBridgeStatus::ConfirmedV2
+    );
+    fixture.stop().await;
 }
 
 #[tokio::test]
@@ -453,7 +577,12 @@ async fn confirm_cannot_observe_candidate_before_registered_write() {
             .is_err(),
         "回执未完成时尚无可确认的 peer"
     );
-    assert!(fake.frames.lock().unwrap().is_empty());
+    assert!(!fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|f| f.contains("registered")));
     fake.release.notify_one();
     registration.await.unwrap().unwrap();
     let _ = fixture
@@ -465,10 +594,14 @@ async fn confirm_cannot_observe_candidate_before_registered_write() {
         let frames = fake.frames.lock().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&frames[0]).unwrap()["type"],
-            "registered"
+            "prepare"
         );
         assert_eq!(
             serde_json::from_str::<Value>(&frames[1]).unwrap()["type"],
+            "registered"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[2]).unwrap()["type"],
             "confirm_session"
         );
     }
@@ -680,7 +813,7 @@ async fn v2_ready_timeout_preserves_existing_peer() {
 #[tokio::test]
 async fn legacy_hello_still_registers_without_prepare() {
     let fixture = BridgeFixture::start().await;
-    let old_plugin = RegistrationFake::new(&fixture.token, "legacy", &fixture.project, false);
+    let old_plugin = RegistrationFake::new_v1(&fixture.token, "legacy", &fixture.project, false);
     fake_handshake(
         fixture.runtime.clone(),
         old_plugin.clone(),
@@ -690,14 +823,20 @@ async fn legacy_hello_still_registers_without_prepare() {
     .unwrap();
     let frames = old_plugin.frames.lock().unwrap().clone();
     assert_eq!(frames.len(), 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&frames[0]).unwrap()["type"],
-        "registered"
-    );
-    assert_eq!(
-        fixture.runtime.status().await.incarnation.as_deref(),
-        Some("legacy")
-    );
+    let ack: Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(ack["type"], "registered");
+    assert_eq!(ack["upgradeRequired"], true);
+    let status = fixture.runtime.status().await;
+    assert_eq!(status.incarnation.as_deref(), Some("legacy"));
+    assert!(status.v1_upgrade_required);
+    // WP-3 (B5)：v1 旧插件不得授予写确认。
+    let err = fixture
+        .runtime
+        .confirm_session_for(verified_peer(), "ses-v1", &fixture.project)
+        .await
+        .err()
+        .expect("v1 plugin must not confirm writes");
+    assert_eq!(err.code(), BridgeConfirmError::SessionNotConfirmed.code());
     fixture.stop().await;
 }
 
@@ -934,6 +1073,7 @@ impl PluginClient {
 /// 校验均为真实实现；只有插件客户端是本测试内的同进程替身。
 struct BridgeFixture {
     runtime: Arc<BridgeRuntime>,
+    retired_store: crate::services::opencode_native::bridge_core::RetiredIncarnationStore,
     paths: BridgePaths,
     state_file: std::path::PathBuf,
     home: std::path::PathBuf,
@@ -954,13 +1094,16 @@ impl BridgeFixture {
         let paths = BridgePaths::in_dir(temp.path().join("bridge"));
         let state_file = temp.path().join("no-opencode-service.json");
         let home = temp.path().to_path_buf();
-        let runtime = Self::launch(&paths, &state_file, &home)
+        let retired_store =
+            crate::services::opencode_native::bridge_core::RetiredIncarnationStore::in_memory();
+        let runtime = Self::launch(&paths, &state_file, &home, retired_store.clone())
             .await
             .expect("start bridge on a private temp pipe");
         let (token, endpoint) = Self::read_bridge_config(&paths);
 
         Self {
             runtime,
+            retired_store,
             paths,
             state_file,
             home,
@@ -971,19 +1114,23 @@ impl BridgeFixture {
         }
     }
 
-    /// 启动同一路径/同一管道上的新桥代际；临时 home、token 与端点均复用。
+    /// 启动同一路径/同一管道上的新桥代际；临时 home、token、端点与持久退役存储均复用。
     async fn launch(
         paths: &BridgePaths,
         state_file: &Path,
         home: &Path,
+        retired_store: crate::services::opencode_native::bridge_core::RetiredIncarnationStore,
     ) -> Result<Arc<BridgeRuntime>, String> {
-        BridgeRuntime::start(
+        BridgeRuntime::start_for_listener_with_retired_store(
             paths.clone(),
             DiscoveryInput {
                 state_file: state_file.to_path_buf(),
                 home: home.to_path_buf(),
             },
             Arc::new(|_pid: u32| -> Option<i64> { None }),
+            0,
+            0,
+            retired_store,
         )
         .await
     }
@@ -1013,9 +1160,14 @@ impl BridgeFixture {
     /// 停止后只在同一临时 home/pipe 上尝试启动一次，并验证 token 和端点复用。
     async fn restart(&mut self) {
         self.runtime.shutdown().await;
-        self.runtime = Self::launch(&self.paths, &self.state_file, &self.home)
-            .await
-            .expect("first start after shutdown must bind the same private pipe");
+        self.runtime = Self::launch(
+            &self.paths,
+            &self.state_file,
+            &self.home,
+            self.retired_store.clone(),
+        )
+        .await
+        .expect("first start after shutdown must bind the same private pipe");
         let (token, endpoint) = Self::read_bridge_config(&self.paths);
         assert_eq!(
             token, self.token,
@@ -1032,12 +1184,24 @@ impl BridgeFixture {
         plugin
             .send_json(&json!({
                 "type": "hello",
+                "protocol": 2,
                 "token": &self.token,
                 "pid": std::process::id(),
                 "incarnation": incarnation,
                 "location": &self.project,
             }))
             .await;
+        if let Some(frame) = plugin.read_json_or_closed().await {
+            if frame.get("type").and_then(Value::as_str) == Some("prepare") {
+                if let Some(nonce) = frame.get("nonce").and_then(Value::as_str) {
+                    plugin
+                        .send_json(&json!({ "type": "ready", "nonce": nonce }))
+                        .await;
+                }
+            } else {
+                panic!("unexpected frame during v2 connect_plugin: {frame}");
+            }
+        }
         plugin
     }
 
@@ -1249,9 +1413,14 @@ async fn assert_shutdown_releases_live_peer(accept_worker_already_stopped: bool)
     assert_eq!(fixture.runtime.listener.endpoint(), None);
 
     // 不在重绑前等待旧客户端 EOF，避免该等待替 shutdown 完成释放。
-    let rebound = BridgeFixture::launch(&fixture.paths, &fixture.state_file, &fixture.home)
-        .await
-        .expect("first start after shutdown must bind the same private pipe");
+    let rebound = BridgeFixture::launch(
+        &fixture.paths,
+        &fixture.state_file,
+        &fixture.home,
+        fixture.retired_store.clone(),
+    )
+    .await
+    .expect("first start after shutdown must bind the same private pipe");
     let mut line = String::new();
     assert_eq!(
         tokio::time::timeout(ACCEPT_TIMEOUT, plugin.stream.read_line(&mut line))
@@ -1330,6 +1499,26 @@ async fn windows_bridge_confirmation_pin_dies_after_same_pid_rehello() {
             .confirmation_matches(&second_pin, "ses-1", &fixture.project),
         "a retired incarnation reconnect must not steal the current pin"
     );
+}
+
+/// WP-3 (B6)：跨重启防复活反例——旧代退役后重启 BridgeRuntime，旧代抢先发起完整 v2 握手必须被拒，新代仍可正常注册。
+#[tokio::test]
+async fn windows_bridge_retired_incarnation_cannot_resurrect_across_restart() {
+    let mut fixture = BridgeFixture::start().await;
+    let _first = fixture.connect_plugin("inc-win-old").await;
+    fixture.wait_for_incarnation("inc-win-old").await;
+    let _second = fixture.connect_plugin("inc-win-new").await;
+    fixture.wait_for_incarnation("inc-win-new").await;
+
+    fixture.restart().await;
+
+    let mut resurrected = fixture.connect_plugin("inc-win-old").await;
+    resurrected.expect_closed().await;
+    assert_eq!(fixture.runtime.status().await.live_peer_count, 0);
+
+    let _fresh = fixture.connect_plugin("inc-win-new").await;
+    fixture.wait_for_incarnation("inc-win-new").await;
+    fixture.stop().await;
 }
 
 /// 负向：回执 requestId 不匹配时不得确认。

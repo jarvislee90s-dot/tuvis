@@ -336,6 +336,16 @@ pub(crate) type ProbeCreateFuture =
 pub(crate) type ProbeWriteFuture =
     Box<dyn Fn(&str, &str) -> BoxFuture<'static, Result<(), GateIoError>> + Send + Sync>;
 
+/// H02 探针建立、交付和改标题都是副作用。原请求资格需在单飞等待后及各次写前重新成立。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeStep {
+    Acquired,
+    Create,
+    Control,
+    Title,
+}
+type ProbeCheck<'a> = dyn Fn(ProbeStep) -> Result<(), NativeError> + Send + Sync + 'a;
+
 pub(crate) struct GateTransport {
     /// 读探针会话标题：`Ok(title)`；缺失/删除/坏响应按 [`GateIoError`] 分诊。
     pub read_title: ProbeReadFuture,
@@ -531,8 +541,15 @@ impl GateRuntime {
                 "no freshly observed tui window owns this session",
             ));
         };
-        self.run_verified_round(runtime, transport, target_directory, &locked, tui_fact)
-            .await
+        self.run_verified_round(
+            runtime,
+            transport,
+            target_directory,
+            &locked,
+            tui_fact,
+            &|_| Ok(()),
+        )
+        .await
     }
 
     /// M2 同轮单一窗口身份入口：调用方（`verify_write_authority_using`）已把锁定
@@ -546,7 +563,7 @@ impl GateRuntime {
         target_directory: &Path,
         locked_window: Option<&LockedWindow>,
         tui_fact: &TuiProcessFact,
-        recheck_locked: impl FnOnce(&LockedWindow) -> Result<(), NativeError> + Send,
+        recheck_locked: impl Fn(&LockedWindow, ProbeStep) -> Result<(), NativeError> + Send + Sync,
     ) -> Result<(u32, i64), NativeError> {
         // 生产写权链的单飞获取同样有界（GFix）：见 [`Self::acquire_flight`]。
         let _flight = self.acquire_flight().await?;
@@ -556,9 +573,15 @@ impl GateRuntime {
                 "no freshly observed tui window owns this session",
             ));
         };
-        recheck_locked(locked)?;
-        self.run_verified_round(runtime, transport, target_directory, locked, tui_fact)
-            .await
+        self.run_verified_round(
+            runtime,
+            transport,
+            target_directory,
+            locked,
+            tui_fact,
+            &|step| recheck_locked(locked, step),
+        )
+        .await
     }
 
     /// 单飞获取预算（GFix）：2 × 轮窗口 + 余量。合法并发（第二台设备/第二意图）
@@ -606,7 +629,21 @@ impl GateRuntime {
         target_directory: &Path,
         locked: &LockedWindow,
         tui_fact: &TuiProcessFact,
+        recheck: &ProbeCheck<'_>,
     ) -> Result<(u32, i64), NativeError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.window_ms as u64);
+        let check = |step| {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unreachable_error());
+            }
+            recheck(step)?;
+            // timeout(0, future) 仍可能先 poll 写请求，不能用零时长替代这一检查。
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unreachable_error());
+            }
+            Ok(())
+        };
+        check(ProbeStep::Acquired)?;
         // 2) 换代事前核对（H02 E5：pid + 启动时间是换代唯一事前核对）。
         if tui_fact(locked.pid) != Some(locked.started_at_ms) {
             return Err(gate_error(
@@ -616,7 +653,6 @@ impl GateRuntime {
         }
         // I5：整轮用单调时钟定硬截止——所有等待与 IO 受剩余预算约束，任何一段
         // 挂起都不会把窗口拖穿。
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.window_ms as u64);
         // 统一出口（N3）：RAII 守卫持本轮锁定身份，**无论正常返回还是 future 被
         // abort/drop** 都撤销控制文件授权（换锁定窗口后旧窗口不再应答）；失败早于
         // 控制文件写出时，remove 是幂等空操作。
@@ -624,8 +660,15 @@ impl GateRuntime {
             home: self.home.clone(),
             pid: locked.pid,
         };
-        self.run_round(runtime, transport, target_directory, locked, deadline)
-            .await
+        self.run_round(
+            runtime,
+            transport,
+            target_directory,
+            locked,
+            deadline,
+            &check,
+        )
+        .await
     }
 
     async fn run_round(
@@ -635,11 +678,12 @@ impl GateRuntime {
         target_directory: &Path,
         locked: &LockedWindow,
         deadline: tokio::time::Instant,
+        check: &ProbeCheck<'_>,
     ) -> Result<(u32, i64), NativeError> {
         let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
         // 3) 探针会话：每代际一个（创建一次、复用）。
         let (mut probe, mut created_now) = self
-            .ensure_probe(runtime, transport, target_directory, deadline)
+            .ensure_probe(runtime, transport, target_directory, deadline, check)
             .await?;
         // I2：创建 IO 完成后复查剩余预算——耗尽即拒绝，不带着零预算继续本轮。
         if remaining().is_zero() {
@@ -658,7 +702,7 @@ impl GateRuntime {
             // 探针可能已被删除（兔维斯删会话/换代的重建规则）：受控重建一次。
             self.probes.lock().unwrap().remove(runtime);
             let (recreated, created) = self
-                .ensure_probe(runtime, transport, target_directory, deadline)
+                .ensure_probe(runtime, transport, target_directory, deadline, check)
                 .await?;
             probe = recreated;
             created_now = created;
@@ -722,6 +766,7 @@ impl GateRuntime {
         let deadline_wall = writetime_ms.saturating_add(self.window_ms);
         // 6) 探针会话 ID 交付控制文件（I5：绑定轮次 nonce + 进程代际 expectPid/expectBoot
         //    + 有效期 deadlineMs；每轮重写，结束后撤销）。写失败 = 通道不可建立。
+        check(ProbeStep::Control)?;
         if write_probe_control(
             &self.home,
             locked.pid,
@@ -739,6 +784,7 @@ impl GateRuntime {
         }
         // 7) challenge 覆盖写（每次换新 nonce；写纪律：单槽、限频、一次尝试）。
         let challenge = challenge_title(&nonce, writetime_ms);
+        check(ProbeStep::Title)?;
         match tokio::time::timeout(remaining(), (transport.write_title)(&probe, &challenge)).await {
             Ok(Ok(())) => {}
             Ok(Err(GateIoError::Unreachable)) => return Err(unreachable_error()),
@@ -820,10 +866,12 @@ impl GateRuntime {
         transport: &GateTransport,
         target_directory: &Path,
         deadline: tokio::time::Instant,
+        check: &ProbeCheck<'_>,
     ) -> Result<(String, bool), NativeError> {
         if let Some(id) = self.probes.lock().unwrap().get(runtime) {
             return Ok((id.clone(), false));
         }
+        check(ProbeStep::Create)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let created =
             tokio::time::timeout(remaining, (transport.create_probe)(target_directory)).await;
@@ -1016,12 +1064,6 @@ pub(crate) fn write_probe_control(
 pub(crate) fn remove_probe_control(home: &Path, pid: u32) {
     let dir = crate::monitor::opencode_observation::registration_dir_for(home);
     let _ = std::fs::remove_file(dir.join(format!("{pid}{PROBE_CONTROL_SUFFIX}")));
-}
-
-/// 登记残迹清理（采集循环 prune 时调用）：同 pid 的探针控制文件一并清理，
-/// 不留可被下一窗口误读的旧授权。
-pub(crate) fn remove_probe_control_residue(home: &Path, pid: u32) {
-    remove_probe_control(home, pid);
 }
 
 #[cfg(test)]
@@ -1554,6 +1596,90 @@ mod gate_runtime_tests {
             service_id: "svc".into(),
             pid,
             started_at_ms: STARTED,
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_create_restore_cf2_probe_rechecks_after_flight_and_before_each_effect() {
+        use ProbeStep::*;
+        for stop in [Acquired, Create, Control, Title] {
+            let home = tempfile::tempdir().unwrap();
+            let probe = StdArc::new(FakeProbe::new());
+            let rt = runtime(home.path());
+            let transport = probe.transport();
+            let window = locked_window(LOCKED_PID, STARTED);
+            let current = fact(STARTED);
+            let runtime_key = key(7);
+            let flight = rt.flight.lock().await;
+            let called = std::sync::atomic::AtomicBool::new(false);
+            let active = std::sync::atomic::AtomicBool::new(true);
+            let path = control_path(home.path(), LOCKED_PID);
+            let verify = rt.verify_with_locked(
+                &runtime_key,
+                &transport,
+                Path::new("/tmp/project"),
+                Some(&window),
+                &current,
+                |_, step| {
+                    if step == stop {
+                        assert_eq!(path.exists(), step == Title);
+                        assert!(!active.load(Ordering::SeqCst), "必须在单飞等待之后复核");
+                        called.store(true, Ordering::SeqCst);
+                        return Err(gate_error(
+                            codes::OC_ROUTE_WINDOW_MISMATCH,
+                            "expired delivery",
+                        ));
+                    }
+                    Ok(())
+                },
+            );
+            tokio::pin!(verify);
+            tokio::select! {biased; _=&mut verify=>panic!("未等单飞许可"), _=tokio::task::yield_now()=>{}}
+            assert!(!called.load(Ordering::SeqCst));
+            active.store(false, Ordering::SeqCst);
+            drop(flight);
+            assert_eq!(
+                verify.await.unwrap_err().code,
+                codes::OC_ROUTE_WINDOW_MISMATCH
+            );
+            assert!(called.load(Ordering::SeqCst));
+            assert_eq!(
+                probe.create_count(),
+                usize::from(matches!(stop, Control | Title))
+            );
+            assert_eq!(probe.write_count(), 0);
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_create_restore_cf2_probe_time_spent_in_authorization_cannot_start_a_write() {
+        for stop in [ProbeStep::Create, ProbeStep::Control, ProbeStep::Title] {
+            let home = tempfile::tempdir().unwrap();
+            let probe = StdArc::new(FakeProbe::new());
+            let rt = GateRuntime::with(150, 1, home.path().into(), StdArc::new(now_ms));
+            let hit = std::sync::atomic::AtomicBool::new(false);
+            let result = rt
+                .verify_with_locked(
+                    &key(7),
+                    &probe.transport(),
+                    Path::new("/tmp/project"),
+                    Some(&locked_window(LOCKED_PID, STARTED)),
+                    &fact(STARTED),
+                    |_, step| {
+                        if step == stop {
+                            hit.store(true, Ordering::SeqCst);
+                            std::thread::sleep(StdDuration::from_millis(175));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            assert!(hit.load(Ordering::SeqCst));
+            assert_eq!(result.unwrap_err().code, unreachable_error().code);
+            assert_eq!(probe.create_count(), usize::from(stop != ProbeStep::Create));
+            assert_eq!(probe.write_count(), 0);
+            assert!(!control_path(home.path(), LOCKED_PID).exists());
         }
     }
 
@@ -2230,7 +2356,7 @@ mod gate_runtime_tests {
                     Path::new("/tmp/project"),
                     Some(&locked),
                     &tui_fact,
-                    |_| Ok(()),
+                    |_, _| Ok(()),
                 )
                 .await
         });
