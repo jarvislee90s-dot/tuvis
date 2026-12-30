@@ -35,7 +35,6 @@ pub(crate) const BRIDGE_RETIRE_PERSIST_FAILED: &str = "OPENCODE_BRIDGE_RETIRE_PE
 /// [`BridgeConfirmError::code`] 是对外稳定诊断词：只描述失败类别，不含路径、
 /// PID、令牌或会话内容，因此可以安全写入日志与只读投影取证。确认失败一律保持
 /// 拒绝语义，code 只用于诊断。
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::services::opencode_native) enum BridgeConfirmError {

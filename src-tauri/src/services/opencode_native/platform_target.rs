@@ -19,7 +19,7 @@ pub(crate) use super::managed_admission::{
 #[cfg(target_os = "macos")]
 pub(crate) use super::managed_admission::{AdmissionEvidence, AdmissionOperation};
 #[cfg(target_os = "macos")]
-use super::peer_target::PeerRejectReason;
+pub(crate) use super::peer_target::PeerRejectReason;
 pub(crate) use super::peer_target::{
     credential_source, launch_form, CredentialSource, PeerSelectionOutcome, VerifiedPeer,
 };

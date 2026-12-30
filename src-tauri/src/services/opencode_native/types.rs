@@ -611,6 +611,7 @@ pub enum PendingView {
 /// 当前设备看见的撤回屏障。只在逐窗响应副本装配，不写进跨设备共享快照。
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 pub(crate) enum RetractBlock {
     OwnPending,
     OtherPending,
@@ -620,6 +621,7 @@ pub(crate) enum RetractBlock {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct RetractReviewItem {
     pub action_id: String,
     pub state: ActionState,

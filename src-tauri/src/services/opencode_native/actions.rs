@@ -6518,9 +6518,11 @@ impl NativeHub {
         };
         // 队列重投 / 冷恢复：`frozen_paths` 是已冻结的受控副本路径，直接覆盖意图
         // 并标记「已冻结」——绝不再把它们当对象引用解析。
-        let mut frozen_paths = background
-            .as_deref_mut()
+        let frozen_paths = background
+            .as_mut()
             .map(|item| std::mem::take(&mut item.paths));
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut frozen_paths = frozen_paths;
         #[cfg(any(windows, target_os = "macos"))]
         let mut queued_attachment_sha256: Option<Vec<String>> = None;
         if let Some(paths) = &frozen_paths {
@@ -14258,7 +14260,7 @@ fn is_agent_id(value: &str) -> bool {
 /// - `PrioritizeOutbox` 若目标队列行存在，同步校验并冻结该目标 outbox 行防跨轨派发；
 /// - 其他操作仅当自身存在 `opencode_outbox` 行（`has_self_outbox == true`）时才冻结 outbox 行，
 ///   避免 `SetAgent`/`StopSession`/`Answer`/`Decide`/`Retract` 因无 outbox 行被误判为轨道冲突。
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
 fn freeze_claim_attribution_track_in_tx(
     tx: &rusqlite::Connection,
     action_id: &str,

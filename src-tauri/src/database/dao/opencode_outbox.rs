@@ -1667,6 +1667,7 @@ pub(crate) fn automatic_previous_turn(
 
 /// 枚举候选只隔离能明确归因于当前行的代次类型错误。数据库故障原样上抛，
 /// 单项核对与实际派发仍走严格读取，保留 OC_STORE_FAILED，绝不视为撤权。
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn candidate_previous_turn(
     conn: &Connection,
     session_id: &str,

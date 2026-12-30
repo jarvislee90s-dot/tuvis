@@ -1385,6 +1385,7 @@ fn remote_write_epoch(st: &RemoteState) -> u64 {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn require_remote_write_epoch(st: &RemoteState, epoch: u64) -> Result<(), NativeError> {
     let valid = st.store.with(|conn| {
         crate::services::opencode_native::policy::remote_enabled_conn(&st.store, conn)
@@ -6407,6 +6408,7 @@ async fn native_outbox_withdraw_legacy(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 struct ArchiveQuery {
     session_id: String,
     #[serde(rename = "windowIdentity")]
@@ -6414,6 +6416,7 @@ struct ArchiveQuery {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 struct ArchiveConfirmation {
     revision: String,
 }

@@ -12,6 +12,7 @@ use rusqlite::{params, types::Type, Connection, Transaction, TransactionBehavior
 
 /// 同源同精度的原生进程存活与创建代际三态结果（与 `macos_process::ProcessFactPrecision` 同构）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 pub(crate) enum NativeCreationState {
     /// 进程确证存活，载荷为同源同精度原生创建时间戳（macOS 微秒 / Windows 100 ns `FILETIME`）。
     Alive(u64),

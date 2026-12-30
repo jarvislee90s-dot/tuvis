@@ -229,6 +229,7 @@ struct ObservationState {
 }
 
 /// 仅保留最后核实过的只读事实。业务动作和队列另有自己的持久化生命周期。
+#[cfg(any(windows, target_os = "macos", test))]
 const DISCONNECTED_TTL: Duration = Duration::from_secs(60);
 const MAX_DISCONNECTED: usize = 128;
 
@@ -1058,6 +1059,7 @@ pub fn fresh_opened_window(session_id: &str) -> Option<LockedWindow> {
     find_opened_window(session_id, None, false)
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn fresh_opened_window_for_pid(session_id: &str, pid: u32) -> Option<LockedWindow> {
     find_opened_window(session_id, Some(pid), false)
 }

@@ -13,13 +13,16 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Mutex};
 
-use super::{BridgePaths, BridgeStatus, ConfirmedTarget, OwnershipProof, PeerBridgeStatus};
+#[cfg(any(target_os = "macos", test))]
+use super::PeerBridgeStatus;
+use super::{BridgePaths, BridgeStatus, ConfirmedTarget, OwnershipProof};
 use crate::services::opencode_native::bridge_core::{
     generate_nonce_hex, now_ms, parse_handshake_protocol, prepare_incarnation_handoff,
     verify_v2_ready_frame, HandshakeProtocol, NativeCreationState, RetiredIncarnationStore,
     BRIDGE_INCARNATION_RETIRED, BRIDGE_RETIRE_PERSIST_FAILED, BRIDGE_V1_UPGRADE_REQUIRED,
 };
 use crate::services::opencode_native::discovery::discover;
+#[cfg(any(target_os = "macos", test))]
 use crate::services::opencode_native::peer_target::VerifiedPeer;
 use crate::services::opencode_native::types::{
     codes, DiscoveryInput, NativeError, RuntimeKey, ServiceDescriptor,
@@ -361,6 +364,7 @@ impl BridgeRuntime {
     }
 
     /// 同步撤销旧握手证明，连接及 socket 的受检释放在闸外执行。
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn revoke_proof(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
     }
@@ -458,6 +462,7 @@ impl BridgeRuntime {
     ///
     /// 即使多服务同时在线（`live_peer_count > 1`），仍返回目标 `(pid, creation)` 的真实状态，
     /// 不依赖仅在单连接时为真的聚合 `BridgeStatus::attested`。
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn peer_status(&self, peer: VerifiedPeer) -> PeerBridgeStatus {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return PeerBridgeStatus::Disconnected;
@@ -552,6 +557,7 @@ impl BridgeRuntime {
     }
 
     /// 面向指定已核验服务对端发起会话确认（WP-4 / R2-WP3 统一接线入口）。
+    #[cfg(any(target_os = "macos", test))]
     pub(in crate::services::opencode_native) async fn confirm_session_for(
         &self,
         peer: VerifiedPeer,

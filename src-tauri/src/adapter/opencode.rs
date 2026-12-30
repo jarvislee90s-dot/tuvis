@@ -76,6 +76,7 @@ pub enum OpenCodeSummaryState {
 
 impl OpenCodeSummaryState {
     /// 暂时读不到原窗时只能保留已核验的正文，不能续期旧的空页。
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn retained(self) -> Self {
         match self {
             Self::Text => Self::Text,

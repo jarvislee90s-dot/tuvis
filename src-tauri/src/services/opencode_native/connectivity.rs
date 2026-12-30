@@ -193,6 +193,7 @@ fn is_same_conn_message(msg: &str) -> bool {
 }
 
 /// 认领已提交但未取得结算回执时，不得把存储故障描述为写前拒绝。
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn s8_after_claim() -> ConnectivityStage {
     ConnectivityStage::new(
         "S8",

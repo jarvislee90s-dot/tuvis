@@ -99,7 +99,7 @@ pub trait OwnershipProof: Send + Sync {
 }
 
 /// 按目标服务 `(pid, creation)` 核验后的脱敏桥连接状态。
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerBridgeStatus {
     /// 该目标 `(pid, creation)` 已完成 v2 nonce 握手且在线、未关闭。
