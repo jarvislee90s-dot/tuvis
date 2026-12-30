@@ -2529,6 +2529,41 @@ async fn codex_staging_valid_identity_reaches_unsupported_platform_gate_without_
     probe.assert_unwritten(&f.conn);
 }
 
+/// 用无效图片测试目标解释：即便目标守卫退化，这个输入也不能写出暂存对象。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn codex_staging_resolves_unique_target_before_comparing_declared_tool() {
+    let project = tempfile::tempdir().unwrap();
+    let mut codex = codex_app_session(THREAD);
+    codex.project_path = project.path().to_string_lossy().into_owned();
+    let mut other = codex.clone();
+    other.agent_type = AgentType::Claude;
+    for (sessions, tool, status, error) in [
+        (vec![codex.clone()], "claude", 409, "tool_mismatch"),
+        (
+            vec![codex.clone(), other.clone()],
+            "codex",
+            403,
+            "ambiguous_session",
+        ),
+        (vec![other, codex], "codex", 403, "ambiguous_session"),
+    ] {
+        let (f, probe) = staging_fixture(sessions);
+        let uri = format!("/m/api/v1/session-attachment?session_id={THREAD}&name=x.png&expected_host_id={TEST_HOST_ID}&agent_type={tool}&interaction_route=codex_desktop_staging");
+        let request = axum::http::Request::post(uri)
+            .header("cookie", COOKIE)
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = f.app.oneshot(request).await.unwrap();
+        let actual = response.status().as_u16();
+        let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!((actual, json["error"].as_str()), (status, Some(error)));
+        probe.assert_unwritten(&f.conn);
+        assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn codex_staging_never_recreates_a_removed_project() {
