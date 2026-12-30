@@ -18,8 +18,8 @@
 - [远程 Web 整体 UI 改版设计与需求说明书](engineering/specs/2026-12-12-remote-web-ui-design.md)：工作区布局、看板、视觉、折叠、操控组件、会话选项、新建与恢复、外观归属；含需求条目与当前状态。
 - [Claude/macOS 远程交互设计](engineering/specs/2026-12-12-claude-macos-remote-interaction.md)：写前环境守卫、整卷答题串行状态机、三态回执、macOS 屏读底座、Hook 通道与 helper 分发。
 - [DSH Desktop 远程连接统一 Spec](engineering/specs/2026-10-29-dsh-desktop-remote-design.md)：八类功能、支撑证据、逐操作版本兼容与验收条件。
-- [OpenCode 原生操控](engineering/specs/opencode-native-control.md)：macOS 基线与 Windows 逐操作对齐、同窗绑定、实际通道和验收边界。
-- [OpenCode Windows 逐操作准入与会话按钮设计](engineering/specs/2026-12-19-opencode-windows-per-op-admission-design.md) 是本分支已开会话的主设计，涵盖升级兼容、逐项降级、队列操作和输入区一致性。
+- [OpenCode 原生操控总设计](engineering/specs/opencode-native-control.md) 定义双端逐窗快照、原窗存续、服务桥生命周期、按操作准入和验收边界。
+- [逐操作准入与手机交互](engineering/specs/opencode-native-control.md#逐操作准入与手机交互)、[macOS 平台适配](engineering/specs/opencode-native-control.md#macos-平台适配)和 [D25 全状态逃生表](engineering/specs/opencode-native-control.md#d25-全状态逃生表)收录于同一设计。
 - [四个 CLI 的程序定位与会话窗口](engineering/specs/cli-program-location-and-session-window.md)：桌面检测与路径设置、共享新建及首句、原会话恢复。
 - OpenCode 历史设计基线：[原生功能总表](engineering/specs/2026-11-01-OpenCode原生功能总表.md) / [远程写入原生化收口与复查标准](engineering/specs/2026-11-23-OpenCode远程写入原生化收口与复查标准.md)。现行能力以原生操控说明为准。
 - [CLI 整组答题与双端一致性顶层设计](engineering/specs/2026-10-29-CLI整组答题与双端一致性顶层设计.md)：跨 CLI 的答题卡语义与双端一致性公共规格（公共规格，非 OpenCode 专用）。
@@ -37,6 +37,9 @@
 - [Codex B1.2 验收](engineering/acceptance/2026-11-05-codex-b1-2-acceptance.md)：历史答复证据、重放防护、测试结果及后续边界。
 - [探测与取证](engineering/evidence/)：脱敏的 probe/复探证据。
 - [远程 Web 与 Claude/macOS 调研与取证](engineering/evidence/2026-12-12-remote-web-and-claude-probes.md)：A 段 UI 与信息层级调研、回合分组逐来源取证；B 段 Claude/macOS 终端交互探测。
+- [OpenCode 同会话三窗对照](engineering/evidence/2026-12-27-opencode-shared-session.md) 记录 macOS 托管服务上同会话两窗和另一会话的消息、内联附件、模式、停止、审批与答题结果。产品入口另验。
+- [OpenCode 原生窗口 R3 验收](engineering/acceptance/2026-12-26-opencode-native-r3.md) 汇总候选指纹、全仓失败和人工待验项。参见[M4 隔离实测](engineering/evidence/2026-12-26-opencode-native-r3-m4.md)和[Windows 静态复核](engineering/acceptance/2026-12-26-opencode-native-r3-windows.md)。
+- [OpenCode macOS 原窗、看板与服务桥实机取证](engineering/evidence/2026-12-26-opencode-macos-window-lifecycle-and-bridge.md) 记录五组窗口对照、退窗残留和正常启动 S5 受阻。与 [R2 隔离验收](engineering/evidence/2026-12-26-opencode-macos-r2-n4-acceptance.md) 分开判读。
 - [OpenCode 归属回声 challenge（H02 摘要）](engineering/evidence/opencode-native/2026-11-14-h02-echo-challenge-attribution.md)：写前归属判据、窗口参数与升级复验要求；代码登记表直接引用此路径。
 - [OpenCode 旧 A 存活 / 新 B 可写（M6 摘要）](engineering/evidence/opencode-native/2026-11-16-m6-old-a-alive-new-b-writable.md)：双服务拓扑下的写归属与窗口绑定边界。
 - [OpenCode 实名普通启动写正例（C5 摘要）](engineering/evidence/opencode-native/2026-11-17-c5-realname-normal-startup-write-positive.md)：托管服务单实例正例与三方对账。
@@ -48,7 +51,6 @@
 - [Codex B1.1 验收收口](engineering/acceptance/2026-11-05-codex-b1-1-acceptance.md)：生产 Store 窗口证据、自动检查结果与后续阶段边界。
 - [WorkBuddy 5.9.3 验收清单](engineering/acceptance/2026-10-30-workbuddy-5.9.3-acceptance.md)。
 - [架构](engineering/architecture/)：ADR、设计、线稿。
-- [参考](engineering/reference/)：实体对齐、并发评估等。
 - [归档](engineering/archive/)：仅明确被取代或有矛盾的文档；当前可为空。
 
 ## 发布与维护
@@ -60,13 +62,9 @@
 - [构建签名](operations/tauri-build-signing-key.md)
 - [版本说明](release-notes/)
 
-## 研究
-
-- [调研与参考](research/)
-
 ## 约定
 
-- 新文档写到 `docs/engineering/<category>/`；不要创建 `docs/engineering/`。
+- 新文档写到 `docs/engineering/<category>/`；不要重建 `docs/superpowers/`。
 - 不按日期归档；只有明确被新版本取代或含矛盾结论的文档才进 `engineering/archive/`。
 - 人工裁决进 `engineering/decisions/`；逐轮 agent 返工、测试流水、executor prompt 不入库。
 - 测试夹具留在 `src-tauri/tests/fixtures/`，索引见 [Codex Desktop IPC 夹具](../src-tauri/tests/fixtures/codex-desktop-ipc/README.md)。
