@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { devNull, tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import test from "node:test";
+
+const source = fileURLToPath(new URL("../", import.meta.url));
+const manual = "docs/product/manual";
+const checker = path.join(source, "scripts/check-manual-sync.mjs");
+const names = Array.from({ length: 13 }, (_, i) => String(i + 1).padStart(2, "0") + "-chapter.md");
+const target = names[7];
+const chinese = "# 中文章\n\n正文\n";
+const english = (stamp) =>
+  "# Chapter\n" + (stamp ? "<!-- synced-with: " + stamp + " -->\n" : "") + "\nRead this chapter.\n";
+
+// Git hooks may export the caller's GIT_INDEX_FILE / GIT_DIR; fixture writes never use them.
+function environment(home) {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !/^(GIT_|NODE_OPTIONS$)/i.test(k))
+    ),
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+}
+function launch(cwd, command, args, extraEnv = {}) {
+  const proc = spawnSync(command, args, {
+    cwd,
+    env: { ...environment(cwd), ...extraEnv },
+    encoding: "utf8",
+    input: "",
+    timeout: 15000,
+  });
+  if (proc.error) throw proc.error;
+  return { status: proc.status, output: proc.stdout + proc.stderr };
+}
+function git(cwd, ...args) {
+  const result = launch(cwd, "git", ["-c", "core.hooksPath=" + devNull, ...args]);
+  assert.equal(result.status, 0, result.output);
+  return result.output.trim();
+}
+function base(t) {
+  const root = mkdtempSync(path.join(tmpdir(), "tuvis-manual-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, "init", "-q", "-b", "main", "--template=");
+  const file = (lang, name = target) => path.join(root, manual, lang, name);
+  for (const lang of ["zh", "en"]) {
+    mkdirSync(path.dirname(file(lang)), { recursive: true });
+    for (const name of names) writeFileSync(file(lang, name), lang === "zh" ? chinese : english());
+  }
+  const commit = () => {
+    git(root, "add", "-A");
+    git(root, "commit", "-qm", "fixture");
+    return git(root, "rev-parse", "HEAD");
+  };
+  const stamp = commit();
+  git(root, "update-ref", "refs/remotes/origin/main", stamp);
+  for (const name of names) writeFileSync(file("en", name), english(stamp));
+  commit();
+  const check = (args = [], env = {}) => launch(root, process.execPath, [checker, ...args], env);
+  return { root, file, stamp, commit, check };
+}
+function expectResult(result, status, regex) {
+  assert.equal(result.status, status, result.output);
+  assert.match(result.output, regex);
+}
+test("only the changed chapter drifts, including unstaged edits; only strict refuses", (t) => {
+  const { root, file, commit, check } = base(t);
+  expectResult(check(["--strict"]), 0, /13 synced/);
+  writeFileSync(file("zh"), chinese + "新步骤\n");
+  for (let i = 0; i < 2; i++) {
+    const ordinary = check();
+    expectResult(ordinary, 0, /DRIFTED 08-chapter\.md/);
+    assert.equal(ordinary.output.match(/^DRIFTED /gm)?.length, 1);
+    expectResult(check(["--strict"]), 1, /DRIFTED 08-chapter\.md/);
+    if (i === 0) commit();
+  }
+  writeFileSync(file("zh"), chinese.replaceAll("\n", "\r\n"));
+  writeFileSync(path.join(root, "other.txt"), "unrelated change");
+  expectResult(check(["--strict"]), 0, /13 synced/);
+  writeFileSync(file("zh"), chinese + "新步骤\n");
+  const landed = commit();
+  git(root, "update-ref", "refs/remotes/origin/main", landed);
+  writeFileSync(file("en"), english(landed) + "New step.\n");
+  expectResult(check(["--strict"]), 0, /13 synced/);
+});
+test("unreviewed is not synced; malformed, duplicate or misplaced stamps fail even ordinary", (t) => {
+  const { file, stamp, check } = base(t);
+  writeFileSync(file("en"), english());
+  expectResult(check(), 0, /UNVERIFIED 08-chapter/);
+  expectResult(check(["--strict"]), 1, /UNVERIFIED 08-chapter/);
+  for (const bad of [
+    english("main"),
+    english(""),
+    english(stamp) + "<!-- synced-with: " + stamp + " -->",
+    english() + "<!-- synced-with: " + stamp + " -->",
+  ]) {
+    writeFileSync(file("en"), bad === english("") ? "# Chapter\n<!-- synced-with: -->\nBody" : bad);
+    expectResult(check(), 1, /INVALID 08-chapter/);
+  }
+});
+test("rejects non-commit, unlanded feature and source not in current ancestry", (t) => {
+  const { root, file, commit, check, stamp } = base(t);
+  const tip = git(root, "rev-parse", "HEAD");
+  const blob = git(root, "rev-parse", stamp + ":" + manual + "/zh/" + target);
+  // A hex-looking ref is not the object whose ID the chapter claims.
+  const invented = "1".repeat(stamp.length);
+  git(root, "update-ref", "refs/heads/" + invented, stamp);
+  for (const sha of [tip, blob, "0".repeat(stamp.length), invented]) {
+    writeFileSync(file("en"), english(sha));
+    expectResult(check(), 1, /INVALID 08-chapter/);
+  }
+  writeFileSync(file("en"), english(stamp));
+  git(root, "switch", "-qc", "sibling", stamp);
+  writeFileSync(path.join(root, "new-file"), "sibling");
+  const sibling = commit();
+  git(root, "update-ref", "refs/remotes/origin/main", sibling);
+  git(root, "switch", "-q", "main");
+  writeFileSync(file("en"), english(sibling));
+  expectResult(check(), 1, /INVALID 08-chapter/);
+});
+test("missing counterpart, deleting both, new chapter with no historical source, empty translation", (t) => {
+  const { file, check, stamp, commit } = base(t);
+  const newName = "14-new chapter.md";
+  writeFileSync(file("zh", newName), chinese);
+  writeFileSync(file("en", newName), english(stamp));
+  expectResult(check(), 1, /INVALID 14-new chapter/);
+  rmSync(file("zh", newName));
+  rmSync(file("en", newName));
+  writeFileSync(file("en"), "# Title\n<!-- synced-with: " + stamp + " -->\n");
+  expectResult(check(), 1, /INVALID 08-chapter/);
+  rmSync(file("en"));
+  expectResult(check(), 1, /INVALID 08-chapter/);
+  rmSync(file("zh"));
+  commit();
+  expectResult(check(), 1, /INVALID 08-chapter/);
+});
+test("a stamped legacy translation placeholder or invalid UTF-8 cannot pass", (t) => {
+  const { file, stamp, check } = base(t);
+  writeFileSync(
+    file("en"),
+    english(stamp) +
+      "> 📝 Full English version is in progress — the Chinese page has the complete content."
+  );
+  expectResult(check(), 1, /INVALID 08-chapter/);
+  writeFileSync(file("en"), Buffer.concat([Buffer.from(english(stamp)), Buffer.from([0xff])]));
+  expectResult(check(), 1, /INVALID 08-chapter/);
+});
+test("refuses incomplete history, missing origin/main, and unknown CLI flags", (t) => {
+  const { root, check } = base(t);
+  const shallow = mkdtempSync(path.join(tmpdir(), "tuvis-manual-shallow-"));
+  t.after(() => rmSync(shallow, { recursive: true, force: true }));
+  git(shallow, "clone", "--depth=1", "--template=", pathToFileURL(root).href, ".");
+  expectResult(launch(shallow, process.execPath, [checker]), 1, /shallow/i);
+  expectResult(check(["--strct"]), 1, /usage/i);
+  git(root, "update-ref", "-d", "refs/remotes/origin/main");
+  expectResult(check(), 1, /origin\/main/);
+});
+test("replacement refs do not substitute source bytes; caller Git environment does not select a different checkout", (t) => {
+  const { root, file, stamp, check } = base(t);
+  const other = base(t);
+  writeFileSync(file("zh"), chinese + "drift\n");
+  const oldBlob = git(root, "rev-parse", stamp + ":" + manual + "/zh/" + target);
+  const newBlob = git(root, "hash-object", "-w", file("zh"));
+  git(root, "replace", oldBlob, newBlob);
+  expectResult(
+    check(["--strict"], {
+      GIT_DIR: path.join(other.root, ".git"),
+      GIT_WORK_TREE: other.root,
+      GIT_INDEX_FILE: path.join(other.root, ".git", "index"),
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_CONFIG_VALUE_0: other.root,
+    }),
+    1,
+    /DRIFTED 08-chapter/
+  );
+});
+test("strict refusal at the actual release-version entry point leaves HEAD, index, version files and tags untouched", (t) => {
+  const { root, file, commit } = base(t);
+  for (const relative of [
+    "scripts/release-version.mjs",
+    "scripts/check-manual-sync.mjs",
+    "src/i18n/locales/en.json",
+    "package.json",
+    "src-tauri/tauri.conf.json",
+    "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
+  ]) {
+    const dest = path.join(root, relative);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    copyFileSync(path.join(source, relative), dest);
+  }
+  writeFileSync(file("zh"), chinese + "changed\n");
+  commit();
+  const snapshot = () => [
+    git(root, "rev-parse", "HEAD"),
+    git(root, "write-tree"),
+    git(root, "tag", "--list"),
+    git(root, "status", "--porcelain"),
+    ...[
+      "package.json",
+      "src-tauri/tauri.conf.json",
+      "src-tauri/Cargo.toml",
+      "src-tauri/Cargo.lock",
+    ].map((p) => readFileSync(path.join(root, p), "utf8")),
+  ];
+  const before = snapshot();
+  expectResult(
+    launch(root, process.execPath, ["scripts/release-version.mjs", "--lang", "en"]),
+    1,
+    /DRIFTED 08-chapter/
+  );
+  assert.deepEqual(snapshot(), before);
+});

@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
 import path from "node:path";
+import { checkManualSync } from "./check-manual-sync.mjs";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { fileURLToPath } from "node:url";
@@ -319,6 +320,7 @@ async function main() {
     await loadMessages();
     ensureCleanWorkingTree();
     const branch = ensureMainBranch();
+    if (!checkManualSync(rootDir, true)) throw new Error("Manual translations need review.");
 
     const { packageVersion: currentVersion } = await loadCurrentVersions();
 

@@ -198,6 +198,20 @@ jobs:
       - run: cd src-tauri && cargo clippy --target x86_64-pc-windows-gnu --all-targets --features marker-helper -- -D warnings
       - run: cd src-tauri && cargo clippy --target x86_64-pc-windows-gnu --all-targets --features marker-helper,codex-ordinary-native -- -D warnings
 
+  manual-sync:
+    name: Bilingual manual verification
+    # 文档独改也运行；历史与 origin/main 用于核验源戳，浅检出不可用。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/check-manual-sync.test.mjs
+      - run: node scripts/check-manual-sync.mjs
+
   opencode-macos:
     name: OpenCode macOS regression
     runs-on: macos-15-intel
