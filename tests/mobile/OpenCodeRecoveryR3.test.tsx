@@ -709,9 +709,16 @@ it("原设备无窗历史在飞项可按原 ID 核对，不允许取稿或当作
 // T09b2 复审。复用真实 Panel 入口和 F5 内存清理。
 const controlKey = "tuvis.opencodeNative.outboxControl." + sessionId + ".window.a";
 async function controlVerify() {
-  const area = await screen.findByTestId("outbox-unknown");
-  const button = within(area).getAllByRole("button")[0];
-  await waitFor(() => expect(button).toBeEnabled());
+  const currentButton = () =>
+    within(screen.getByTestId("outbox-unknown")).getAllByRole("button")[0];
+  // 恢复锚可早于首个投影显示。投影落地会重挂队列；不能缓存旧 DOM 按钮。
+  // 原窗失联时首轮读取结束也会撤下 loading，不要求一定取得 outbox 读权。
+  await waitFor(() => {
+    expect(screen.queryByTestId("native-loading")).toBeNull();
+    expect(currentButton()).toBeEnabled();
+  });
+  const button = currentButton();
+  expect(button).toBeEnabled();
   fireEvent.click(button);
 }
 async function restoreStop() {
@@ -857,6 +864,7 @@ it.each(["stop", "send", "control"])(
   "F1 %s 已收敛但删除存储失败，有可重试清理入口且不重发",
   async (kind) => {
     let key: string;
+    let finishView: (() => void) | undefined;
     if (kind === "stop") {
       await restoreStop();
       key = "tuvis.opencodeNative.actionAnchors." + sessionId;
@@ -871,8 +879,22 @@ it.each(["stop", "send", "control"])(
       key = controlKey;
       sessionStorage.setItem(key, "control");
       items = [queued];
+      // 本地控制锚在首个投影返回前就可见；明确控制这次无绑定 -> 有绑定的重挂。
+      const firstView = new Promise<void>((resolve) => {
+        finishView = resolve;
+      });
+      const original = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (new URL(String(input), "http://localhost").pathname.endsWith("/view"))
+            await firstView;
+          return original(input, init);
+        })
+      );
       mount();
       await screen.findByTestId("outbox-unknown");
+      expect(screen.getByTestId("native-loading")).toBeVisible();
     }
     const old = Storage.prototype.removeItem;
     const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (
@@ -883,8 +905,22 @@ it.each(["stop", "send", "control"])(
       old.call(this, k);
     });
     verify = (actionId) => Response.json({ actionId, state: "settled" });
-    if (kind === "control") await controlVerify();
-    else await click(kind === "stop" ? "native-action-verify" : "native-verify");
+    if (kind === "control") {
+      const initialBox = screen.getByTestId("outbox-unknown");
+      const checking = controlVerify();
+      finishView!();
+      await screen.findByTestId("outbox-retract-queued");
+      await checking;
+      expect(initialBox.isConnected).toBe(false);
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.filter(
+            ([url, init]) =>
+              String(url).endsWith("/actions/control/verify") && init?.method === "POST"
+          )
+      ).toHaveLength(1);
+    } else await click(kind === "stop" ? "native-action-verify" : "native-verify");
     await waitFor(() => expect(spy).toHaveBeenCalledWith(key));
     expect(sessionStorage.getItem(key)).not.toBeNull();
     const retry = await screen.findByTestId("oc-anchor-cleanup");
