@@ -59,7 +59,7 @@ fn assert_no_write_after_invalidation(frame: &'static str) {
         assert_eq!(state.generation, 1);
         assert!(state.projection_valid);
     }
-    let mut send = Box::pin(sink.send(frame));
+    let mut send = std::pin::pin!(sink.send(frame));
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(send.as_mut().poll(&mut cx).is_pending());
