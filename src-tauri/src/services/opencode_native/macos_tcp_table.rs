@@ -1242,6 +1242,31 @@ s.close()
             }
         }
 
+        // 与正向监听用例隔离一致：本测试需要 TUI 的全部出向连接，
+        // 不能在 libtest 共享 PID 的情况下把无关测试连接误计为代理转发。
+        const ISOLATED: &str = "TUVIS_TEST_MACOS_PROXY_TCP_CLIENT";
+        if std::env::var_os(ISOLATED).is_none() {
+            let noise = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let _noise_client = TcpStream::connect(noise.local_addr().unwrap()).unwrap();
+            let _noise_server = noise.accept().unwrap();
+            let current = std::thread::current();
+            let test_name = current.name().expect("libtest name");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+                .env(ISOLATED, "1")
+                .output()
+                .expect("run isolated proxy client test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && stdout.contains("macos proxy exemption: both live socket scenarios passed"),
+                "isolated proxy client did not pass: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         fn spawn_listener() -> (ChildGuard, u32, SocketAddr) {
             let script = r#"
 import socket, sys
@@ -1364,6 +1389,7 @@ sys.stdin.read()
             ),
             PeerSelectionOutcome::Rejected(PeerRejectReason::ProxyForwardsToOpenCode)
         );
+        println!("macos proxy exemption: both live socket scenarios passed");
     }
 
     #[test]
