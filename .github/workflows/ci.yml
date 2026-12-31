@@ -216,9 +216,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:mobile
       - name: Run macOS OpenCode tests
+        id: mac_opencode_scope
         working-directory: src-tauri
         run: |
           cargo test --locked --features opencode-coordinator-tests --lib opencode_native -- --test-threads=4
+
+      - name: Run macOS OpenCode follow-up tests
+        working-directory: src-tauri
+        run: |
           cargo test --locked --features opencode-coordinator-tests --lib close_does_not_kill_opencode
           cargo test --locked --features opencode-coordinator-tests --test opencode_native_remote --test opencode_pin_readonly --test opencode_attachment_binding_regression
 
@@ -229,6 +234,32 @@ jobs:
       - name: Check macOS Release with codex-ordinary-native
         working-directory: src-tauri
         run: cargo check --locked --release --features codex-ordinary-native
+
+      # 原有测试和 Release 门禁保持默认 success() 顺序。仅当原 lib suite 失败，
+      # 在原步骤之后复用该 suite 已编译的唯一测试程序，不再触发 Cargo 编译。
+      - name: Measure failing window admission on this Intel build
+        if: ${{ failure() && !cancelled() && steps.mac_opencode_scope.outcome == 'failure' }}
+        timeout-minutes: 5
+        working-directory: src-tauri
+        env:
+          TUVIS_TEST_SCOPE_CLOCK: "1"
+        run: |
+          set -euo pipefail
+          uname -m; sw_vers -productVersion; rustc -V
+          case_name="services::opencode_native::macos_m4_n4::window_scope_tests::file_delivery::r3_files_changed_binding_after_read"
+          bins=()
+          for candidate in "${CARGO_TARGET_DIR:-target}"/debug/deps/multi_agents_manager_lib-*; do
+            if [[ -f "$candidate" && -x "$candidate" ]]; then
+              bins+=("$candidate")
+            fi
+          done
+          if [[ "${#bins[@]}" != 1 ]]; then
+            echo "Expected one previously built libtest executable, found ${#bins[@]}"
+            exit 1
+          fi
+          # 只输出固定阶段、时间与计数，不输出合成夹具的完整视图。
+          "${bins[0]}" "$case_name" --exact --test-threads=1 --nocapture 2>&1 |
+            awk '/^running 1 test$/{ran=1} /MAC_SCOPE fixture_binary_bytes=/{fixture=1} /MAC_SCOPE|running [0-9]+ test|^test result:|^error:/{print; fflush()} END{if (!ran || !fixture) exit 1}'
 
   build:
     name: Build verification

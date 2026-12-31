@@ -10138,9 +10138,36 @@ impl NativeHub {
         )>,
         NativeError,
     > {
+        // 仅原生测试可开。记录固定阶段词、时间与观察年龄，不打印 PID、路径、令牌或正文。
+        #[cfg(all(test, target_os = "macos"))]
+        let trace = {
+            let start = std::time::Instant::now();
+            move |phase: &str| {
+                if std::env::var_os("TUVIS_TEST_SCOPE_CLOCK").is_some() {
+                    use crate::monitor::opencode_observation::observation_for_pid_for_tests;
+                    let age_ms = observation_for_pid_for_tests(window.pid).map(|o| {
+                        chrono::Utc::now()
+                            .timestamp_millis()
+                            .saturating_sub(o.observed_at_ms)
+                    });
+                    eprintln!(
+                        "MAC_SCOPE phase={phase} elapsed_ms={} observation_age_ms={age_ms:?}",
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+        };
+        macro_rules! stage {
+            ($phase:expr) => {{
+                #[cfg(all(test, target_os = "macos"))]
+                trace($phase);
+            }};
+        }
+        stage!("admission_start");
         // 只对明确选中且身份唯一的原窗出摘要，同 SID 其它窗不能代签。
         let opened = self.windows_opened_sessions(Some(&session.id));
         if selected_window_identity(&opened, Some((window, tui_creation))).is_err() {
+            stage!("selected_window_pre_missing");
             return Ok(None);
         }
         // TUI 活连接必须仍指向同一个实际接收方（内核 TCP 反向元组，含本机代理安全豁免）。
@@ -10162,11 +10189,18 @@ impl NativeHub {
                 }
                 return Ok(None);
             }
+            #[cfg(all(test, target_os = "macos"))]
+            platform_target::PeerSelectionOutcome::Rejected(reason) => {
+                stage!(platform_target::peer_reject_reason_word(reason));
+                return Ok(None);
+            }
+            #[cfg(not(all(test, target_os = "macos")))]
             _ => return Ok(None),
         };
         // 原生范围已由调用方同一次投影的 binding_scope 核对（会话 ID + 归一目录）；
         // 这里只再确认返回的目标仍是本次会话，避免把别的会话事实写进摘要。
         if target.session_id != session.id {
+            stage!("session_id_mismatch");
             return Ok(None);
         }
         let listener = self.http_bound_token();
@@ -10183,6 +10217,7 @@ impl NativeHub {
                 &openapi,
             );
         let capabilities = &op_contract.operations;
+        stage!("before_binary_fingerprints");
         let hub = self.windows_hub_scope(
             &session.id,
             window,
@@ -10192,6 +10227,7 @@ impl NativeHub {
             &openapi,
             self.windows_bound_ready().is_some(),
         );
+        stage!("after_binary_fingerprints");
         // 桥归属取证不以写表非空/worker ready 为前提：桥存在就做只读会话确认；
         // 不在或确认失败只降级桥状态，不伪造“已证”。失败原因只透出稳定 code。
         let mut confirmation = None;
@@ -10246,12 +10282,14 @@ impl NativeHub {
         };
         // 终验：读取与桥确认期间任一互证事实变化，本次摘要不成立。
         // 取证期间选中窗口身份必须仍然唯一。
+        stage!("after_bridge");
         let (opened_after, unresolved) = self
             .inner
             .observation
             .windows_write_set_checked(&self.inner.input.home, &session.id)
             .ok_or_else(read_busy)?;
         if selected_window_identity(&opened_after, Some((window, tui_creation))).is_err() {
+            stage!("selected_window_post_missing");
             return Ok(None);
         }
         match self
@@ -10262,14 +10300,19 @@ impl NativeHub {
             Some(false) => {
                 #[cfg(target_os = "macos")]
                 anchor.retire(&self.inner);
+                stage!("peer_changed");
                 return Ok(None);
             }
-            None => return Ok(None),
+            None => {
+                stage!("peer_post_unresolved");
+                return Ok(None);
+            }
         }
         if !self
             .inner
             .windows_descriptor_current(&source.descriptor, window.pid, Some(peer))
         {
+            stage!("descriptor_changed");
             return Ok(None);
         }
         let shared = match verify_window_write_scope(
@@ -10284,8 +10327,12 @@ impl NativeHub {
         ) {
             Ok(()) => unresolved,
             Err(error) if error.code == codes::OC_WINDOW_SCOPE_SHARED => true,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                stage!("write_scope_unverified");
+                return Ok(None);
+            }
         };
+        stage!("evidence_ready");
         // 非阻塞、同批一致地查询持久撤销表（单次 try_lock，绝不在 GET/SSE 中阻塞等待 DeviceStore）。
         let revocation_batch = self.try_check_windows_revocations_batch(&hub);
         if reject_busy && matches!(revocation_batch, RevocationBatchState::Busy) {

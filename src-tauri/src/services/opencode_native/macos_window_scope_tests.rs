@@ -845,7 +845,10 @@ impl Rig {
             .await
             .unwrap();
         let exe = root.join("opencode");
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let copied_bytes = fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        if std::env::var_os("TUVIS_TEST_SCOPE_CLOCK").is_some() {
+            eprintln!("MAC_SCOPE fixture_binary_bytes={copied_bytes}");
+        }
         let svc = OwnedChild(
             Command::new(&exe)
                 .args([
