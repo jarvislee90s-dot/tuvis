@@ -2476,6 +2476,45 @@ async fn r3_inbox_e2_preexisting_event_cannot_settle_another_action() {
 }
 
 impl Rig {
+    // 生产观察器每 2s 重新采集；长 E2 矩阵夹具没有后台采集线程。
+    // 每个独立的新动作回合前真实采集同一扇窗口，不改时间戳、不重建 Rig，
+    // 不在核对/重放/放弃的过程中刷新，更不在失败的写请求后重试。
+    async fn e2_refresh_window(&self, mode: &str) {
+        let before = opencode_observation::observation_for_pid_for_tests(self.a.pid)
+            .expect("E2 original window observation");
+        let started_at = chrono::Utc::now().timestamp_millis();
+        let old_age_ms = started_at.saturating_sub(before.observed_at_ms);
+        opencode_observation::collect_once_in_for_tests(&self.root).await;
+        let after =
+            opencode_observation::observation_for_pid_for_tests(self.a.pid).unwrap_or_else(|| {
+                panic!("{mode}: original observation missing, old age {old_age_ms} ms")
+            });
+        let age_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(after.observed_at_ms);
+        assert!(
+            after.observed_at_ms >= started_at
+                && (0..=opencode_observation::OBSERVATION_FRESH_MS).contains(&age_ms),
+            "{mode}: observer did not publish current evidence; age {old_age_ms} -> {age_ms} ms"
+        );
+        assert_eq!(after.pid, before.pid, "{mode}");
+        assert_eq!(after.boot_id, before.boot_id, "{mode}");
+        assert_eq!(after.started_at_ms, before.started_at_ms, "{mode}");
+        assert_eq!(after.process_creation, before.process_creation, "{mode}");
+        assert_eq!(after.route, before.route, "{mode}");
+        // libtest 只在失败时公开捕获输出，留下确切回合与采集鲜度证据。
+        eprintln!("E2 round {mode}: real observer age {old_age_ms} -> {age_ms} ms");
+        let opened = self.hub.windows_opened_sessions_checked(SID).unwrap();
+        assert_eq!(opened.len(), 1, "{mode}");
+        assert_eq!(opened[0].pid, self.a.pid, "{mode}");
+        assert_eq!(opened[0].identity, self.id, "{mode}");
+        assert_eq!(
+            Some(opened[0].process_creation),
+            before.process_creation,
+            "{mode}"
+        );
+    }
+
     fn e2_setup(&self, mode: &str) {
         let mut doc: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/opencode-native/per-op-full.json"
@@ -2594,6 +2633,53 @@ async fn r3_inbox_e2_delivery_wins_over_matching_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_inbox_e2_next_round_requires_fresh_same_window() {
+    let _guard = opencode_observation::window_scope_test_lock();
+    let rig = Rig::setup(false).await;
+    rig.e2_setup("current");
+    let before = opencode_observation::observation_for_pid_for_tests(rig.a.pid).unwrap();
+    assert!(before.process_creation.is_some());
+    opencode_observation::expire_window_fixture(rig.a.pid);
+    let expired = opencode_observation::observation_for_pid_for_tests(rig.a.pid).unwrap();
+    let age_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(expired.observed_at_ms);
+    assert!(
+        age_ms > opencode_observation::OBSERVATION_FRESH_MS,
+        "fixture did not expire: {age_ms} ms"
+    );
+    let (status, view) = get_json(
+        &rig.app,
+        &format!(
+            "/m/api/v1/opencode/view?session_id={SID}&windowIdentity={}",
+            rig.id
+        ),
+    )
+    .await;
+    assert_eq!(status, 409, "{view}");
+    assert_eq!(view["reasonCode"], codes::OC_BINDING_STALE, "{view}");
+    assert_eq!(rig.writes(), 0);
+    rig.e2_refresh_window("expired original").await;
+    let fresh = opencode_observation::observation_for_pid_for_tests(rig.a.pid).unwrap();
+    assert_eq!(fresh.pid, before.pid);
+    assert_eq!(fresh.boot_id, before.boot_id);
+    assert_eq!(fresh.started_at_ms, before.started_at_ms);
+    assert_eq!(fresh.process_creation, before.process_creation);
+    assert_eq!(fresh.route, before.route);
+    assert!(fresh.observed_at_ms > expired.observed_at_ms);
+    let opened = rig.hub.windows_opened_sessions_checked(SID).unwrap();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].identity, rig.id);
+    let view = rig.view().await;
+    let (status, receipt) = rig
+        .inbox_action(&view, "act_e2_fresh_round", "retract", &[])
+        .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["reasonCode"], "inbox_cancelled", "{receipt}");
+    assert_eq!(rig.writes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_inbox_e2_conflicts_never_authorize_recovery_or_resend() {
     let _guard = opencode_observation::window_scope_test_lock();
     let Some(rig) = fix1_rig().await else { return };
@@ -2610,6 +2696,7 @@ async fn r3_inbox_e2_conflicts_never_authorize_recovery_or_resend() {
         "non-user",
     ];
     for (i, mode) in cases.into_iter().enumerate() {
+        rig.e2_refresh_window(mode).await;
         rig.e2_setup(mode);
         let fault = rig.root.join(if matches!(mode, "reused" | "non-user") {
             "bad-readback"
@@ -2640,6 +2727,7 @@ async fn r3_inbox_e2_conflicts_never_authorize_recovery_or_resend() {
             fs::remove_file(rig.root.join(name)).unwrap();
         }
     }
+    rig.e2_refresh_window("final current").await;
     rig.e2_setup("current");
     let view = rig.view().await;
     let (status, receipt) = rig.inbox_action(&view, "act_e2_new", "retract", &[]).await;
