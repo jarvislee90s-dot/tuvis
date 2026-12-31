@@ -1980,6 +1980,10 @@ struct HubInner {
         not(debug_assertions)
     ))]
     windows_binding_key: Mutex<Option<Arc<zeroize::Zeroizing<[u8; 32]>>>>,
+    /// 单个合成创建测试 Hub 的真实服务接收者。只在 Mac 单测中装配；
+    /// 不存在正式构建/集成功能开关，也不使用进程全局可变状态。
+    #[cfg(all(test, target_os = "macos"))]
+    scope_fixture_lifecycle_peer: OnceLock<super::lifecycle::ScopeFixtureClientPin>,
     /// 仅单元测试注入归属事实；服务身份与代际核验仍执行。
     #[cfg(test)]
     ownership_test_evidence: bool,
@@ -4872,6 +4876,22 @@ impl NativeHub {
         )
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn pin_scope_fixture_lifecycle_peer_for_tests(
+        &self,
+        pin: super::lifecycle::ScopeFixtureClientPin,
+    ) {
+        assert!(matches!(&self.inner.store, DeviceStore::Owned(_)));
+        assert!(self.inner.scope_fixture_lifecycle_peer.set(pin).is_ok());
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn scope_fixture_lifecycle_peer_for_tests(
+        &self,
+    ) -> Option<&super::lifecycle::ScopeFixtureClientPin> {
+        self.inner.scope_fixture_lifecycle_peer.get()
+    }
+
     /// 第一阶段隔离夹具，独占观察缓存和 DB。保留旧参数形状以便夹具交接，
     /// 但路径和裸 PID 回调在安全后端接入前不参与取证，也不获得真实 I/O 权限。
     #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
@@ -6439,6 +6459,8 @@ impl NativeHub {
                     not(debug_assertions)
                 ))]
                 windows_binding_key: Mutex::new(None),
+                #[cfg(all(test, target_os = "macos"))]
+                scope_fixture_lifecycle_peer: OnceLock::new(),
                 #[cfg(test)]
                 ownership_test_evidence: false,
                 #[cfg(test)]

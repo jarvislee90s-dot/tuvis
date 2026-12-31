@@ -1616,7 +1616,7 @@ pub async fn native_create_session(
     let hub = &st.opencode_native;
     let verified = async {
         let service = hub.discover_create_service(path)?;
-        let client = lifecycle::client(&service)?;
+        let client = lifecycle::client_for_hub(hub, &service)?;
         let info = client.read_json("/api/info", &[]).await?;
         verify_service_info(&info, &service)?;
         let registration = hub.verify_create_generation(path, &service)?;
@@ -2087,7 +2087,7 @@ pub(crate) async fn resume_created_for_opening_test(
             token,
         ))),
     );
-    let client = lifecycle::client(&service).unwrap();
+    let client = lifecycle::client_for_hub(&state.opencode_native, &service).unwrap();
     let permit = crate::inject::restore_pending::ReceiptPermit::reserve().unwrap();
     Box::pin(proceed_created_window(
         state,
@@ -2573,7 +2573,7 @@ async fn recover_created_session(
             st.opencode_native
                 .confirm_create_candidate(&session, &device, token, &service)?;
         }
-        let client = lifecycle::client(&service)?;
+        let client = lifecycle::client_for_hub(&st.opencode_native, &service)?;
         let info = client.read_json("/api/info", &[]).await?;
         verify_service_info(&info, &service)?;
         Ok::<_, NativeError>((service, client))

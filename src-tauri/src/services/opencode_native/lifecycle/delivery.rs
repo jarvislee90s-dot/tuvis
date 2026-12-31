@@ -348,7 +348,7 @@ impl Witness {
             return Some(candidate);
         }
         let pin = self.location.as_ref()?;
-        let client = super::client(service).ok()?;
+        let client = super::client_for_hub(hub, service).ok()?;
         self.launch.verify_peer(&client).ok()?;
         let path = format!(
             "/api/session/{}",

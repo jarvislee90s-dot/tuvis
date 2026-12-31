@@ -355,7 +355,7 @@ async fn recovery(window: CreateWindow, conflict: bool) {
     if conflict {
         fs::write(rig.root.join("change-project-once"), "").unwrap();
     }
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let request = Request::builder()
             .method("POST")
             .uri("/m/api/v1/opencode/create-native/recover")
@@ -379,12 +379,123 @@ async fn recovery(window: CreateWindow, conflict: bool) {
                 } else {
                     "opened"
                 },
-            "unexpected recovery state at {status}"
+            "unexpected recovery state at {status}; attempt={attempt} window={:?} reason={:?}",
+            value["window"],
+            value["reasonCode"]
         );
+        if cold || conflict {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(value["reasonCode"], codes::OC_RUNTIME_UNVERIFIED);
+            let persisted = rig.hub.store().with(|conn| {
+                crate::database::dao::opencode_creates::get(conn, DEV_ID, &record.request_id)
+                    .unwrap()
+                    .unwrap()
+            });
+            assert!(persisted.window_attempted);
+            assert!(persisted.window == CreateWindow::Pending);
+            assert_eq!(
+                persisted.reason_code.as_deref(),
+                Some(codes::OC_RUNTIME_UNVERIFIED)
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK);
+        }
         assert_eq!(rig.writes(), 0);
         assert!(!rig.root.join("unexpected-launch").exists());
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_created_scope_fixture_preserves_real_sealed_client_and_hub_isolation() {
+    use crate::services::opencode_native::{
+        discovery::verify_service_info, lifecycle, macos_process::process_creation,
+    };
+    let _guard = opencode_observation::window_scope_test_lock();
+    let mut rig = Rig::setup_primary(false, false, CREATED_SID).await;
+    let service = rig
+        .hub
+        .discover_create_service(&rig.root.join("project"))
+        .unwrap();
+    let pinned = lifecycle::client_for_hub(&rig.hub, &service).unwrap();
+    let peer = pinned
+        .verified_peer()
+        .expect("synthetic created scope uses a real sealed receiver");
+    assert_eq!(peer.pid, rig._svc.0.id());
+    assert_eq!(Some(peer.creation), process_creation(peer.pid));
+    assert_eq!(peer.address, endpoint_socket_addr(&service.endpoint));
+    // 两次真实读数都必须经实际接收者校验，而不是仅构造一个含 PID 的对象。
+    for _ in 0..2 {
+        let info = pinned.read_json("/api/info", &[]).await.unwrap();
+        verify_service_info(&info, &service).unwrap();
+    }
+
+    // 相同服务描述交给未装配接缝的另一个 Hub，不能继承该夹具的授权。
+    let other = NativeHub::with_sources(
+        DeviceStore::memory(),
+        DiscoveryInput {
+            state_file: rig.root.join("service.json"),
+            home: rig.root.clone(),
+        },
+        Arc::new(process_start_ms_sysinfo),
+        Some(Arc::new(|_| false)),
+        None,
+    );
+    let ordinary = lifecycle::client_for_hub(&other, &service).unwrap();
+    let unmodified = lifecycle::client(&service).unwrap();
+    assert_eq!(ordinary.verified_peer(), unmodified.verified_peer());
+    #[cfg(not(target_arch = "aarch64"))]
+    assert!(ordinary.verified_peer().is_none());
+
+    let rejected = |changed: &crate::services::opencode_native::types::ServiceDescriptor| {
+        assert_eq!(
+            lifecycle::client_for_hub(&rig.hub, changed)
+                .err()
+                .unwrap()
+                .code,
+            codes::OC_RUNTIME_UNVERIFIED
+        );
+    };
+    let mut wrong = service.clone();
+    wrong.runtime.pid = rig.b.pid;
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.runtime.started_at_ms += 1000;
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.runtime.service_id.push_str("-changed");
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.endpoint.set_path("/other");
+    rejected(&wrong);
+    wrong = service.clone();
+    let alternate = fs::read_to_string(rig.root.join("alternate-port"))
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    wrong.endpoint.set_port(Some(alternate)).unwrap();
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.password.push_str("-changed");
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.version.push_str("-changed");
+    rejected(&wrong);
+    wrong = service.clone();
+    wrong.explicit = true;
+    rejected(&wrong);
+    assert_eq!(rig.writes(), 0);
+
+    // 冻结同一描述也不能证明已经退出的内核进程仍存活。
+    rig._svc.0.kill().unwrap();
+    rig._svc.0.wait().unwrap();
+    assert_eq!(
+        lifecycle::client_for_hub(&rig.hub, &service)
+            .err()
+            .unwrap()
+            .code,
+        codes::OC_RUNTIME_UNVERIFIED
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_d1f1_recovery_opened() {
     Box::pin(recovery(CreateWindow::Opened, true)).await;

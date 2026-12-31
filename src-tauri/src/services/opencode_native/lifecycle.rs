@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 // 仅该架构/形态已有原 SID、原目录和托管连接的隔离实证。版本只选择候选，
 // 仍须通过下方的现场进程、环境、登记、观察插件及逐操作契约核验。
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", any(target_arch = "aarch64", test)))]
 const MANAGED_SESSION_BUILD: &str = "2.6.6";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -275,34 +275,92 @@ fn managed_roots(
     Ok(roots)
 }
 
+// 真实内核创建代际和回环端点证据。Intel 单测复用相同接收者核验，
+// 正式构建仅 ARM 已实测的版本允许走这条托管创建客户端。
+#[cfg(all(target_os = "macos", any(target_arch = "aarch64", test)))]
+fn managed_peer(
+    service: &ServiceDescriptor,
+) -> Result<super::platform_target::VerifiedPeer, NativeError> {
+    let pid = service.runtime.pid;
+    let creation = super::macos_process::process_creation(pid).ok_or_else(unverified)?;
+    let address = std::net::SocketAddr::new(
+        service
+            .endpoint
+            .host_str()
+            .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
+            .ok_or_else(unverified)?,
+        service.endpoint.port().ok_or_else(unverified)?,
+    );
+    if service.explicit
+        || creation / 1_000_000 * 1000 != service.runtime.started_at_ms as u64
+        || !address.ip().is_loopback()
+    {
+        return Err(unverified());
+    }
+    Ok(super::platform_target::VerifiedPeer {
+        address,
+        pid,
+        creation,
+    })
+}
+
+/// 单测夹具原登记的真实接收者，精确 URL、服务代际及凭据摘要独立冻结。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct ScopeFixtureClientPin {
+    runtime: super::types::RuntimeKey,
+    peer: super::platform_target::VerifiedPeer,
+    endpoint: reqwest::Url,
+    credential_sha256: [u8; 32],
+}
+
+/// 仅本合成创建夹具显式使用：冻结原登记的真实接收者，不能给其他 Hub/服务放行。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn pin_scope_fixture_client_for_tests(
+    hub: &NativeHub,
+    service: &ServiceDescriptor,
+) -> Result<(), NativeError> {
+    if service.version != MANAGED_SESSION_BUILD {
+        return Err(unverified());
+    }
+    hub.pin_scope_fixture_lifecycle_peer_for_tests(ScopeFixtureClientPin {
+        runtime: service.runtime.clone(),
+        peer: managed_peer(service)?,
+        endpoint: service.endpoint.clone(),
+        credential_sha256: Sha256::digest(service.password.as_bytes()).into(),
+    });
+    Ok(())
+}
+
+/// 创建入口与原交付观察消费本 Hub 的单测接缝。正式构建原样调用 client。
+pub(crate) fn client_for_hub(
+    hub: &NativeHub,
+    service: &ServiceDescriptor,
+) -> Result<NativeClient, NativeError> {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(pin) = hub.scope_fixture_lifecycle_peer_for_tests() {
+        let current_credential: [u8; 32] = Sha256::digest(service.password.as_bytes()).into();
+        if service.version != MANAGED_SESSION_BUILD
+            || service.runtime != pin.runtime
+            || service.endpoint != pin.endpoint
+            || current_credential != pin.credential_sha256
+        {
+            return Err(unverified());
+        }
+        let peer = managed_peer(service)?;
+        if peer != pin.peer {
+            return Err(unverified());
+        }
+        return NativeClient::new_windows_at(service.clone(), peer);
+    }
+    let _ = hub;
+    client(service)
+}
+
 /// 只对已有实证的普通形态使用已核实的 TCP 接收者。旧显式形态继续采用原单连接。
 pub(crate) fn client(service: &ServiceDescriptor) -> Result<NativeClient, NativeError> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if service.version == MANAGED_SESSION_BUILD {
-        let pid = service.runtime.pid;
-        let creation = super::macos_process::process_creation(pid).ok_or_else(unverified)?;
-        let address = std::net::SocketAddr::new(
-            service
-                .endpoint
-                .host_str()
-                .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
-                .ok_or_else(unverified)?,
-            service.endpoint.port().ok_or_else(unverified)?,
-        );
-        if service.explicit
-            || creation / 1_000_000 * 1000 != service.runtime.started_at_ms as u64
-            || !address.ip().is_loopback()
-        {
-            return Err(unverified());
-        }
-        return NativeClient::new_windows_at(
-            service.clone(),
-            super::platform_target::VerifiedPeer {
-                address,
-                pid,
-                creation,
-            },
-        );
+        return NativeClient::new_windows_at(service.clone(), managed_peer(service)?);
     }
     NativeClient::for_create(service.clone())
 }

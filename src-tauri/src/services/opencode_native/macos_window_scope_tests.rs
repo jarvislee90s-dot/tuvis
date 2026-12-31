@@ -306,6 +306,13 @@ impl Rig {
         })
         .await
         .unwrap();
+        if primary == CREATED_SID {
+            // 合成托管创建夹具在两种 Mac CPU 上执行同一真实接收者链。
+            // 正式版本仍由生命周期模块的 ARM 原生实证条件约束。
+            let service = hub.discover_create_service(&root.join("project")).unwrap();
+            assert_eq!(service.runtime.pid, svc.0.id());
+            super::super::lifecycle::pin_scope_fixture_client_for_tests(&hub, &service).unwrap();
+        }
         let a = Window::new(&root, port, primary).await;
         let b = Window::new(&root, port, "ses_other").await;
         opencode_observation::collect_once_in_for_tests(&root).await;
