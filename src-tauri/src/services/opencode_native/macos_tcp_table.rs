@@ -1051,6 +1051,33 @@ mod tests {
             }
         }
 
+        // 被扫描的 TUI 必须独占一个进程。libtest 四线程共用 PID；并行测试的
+        // 自连套接字会被完整性检查正确地判为“缺少另一 PID 的反向行”。
+        const ISOLATED: &str = "TUVIS_TEST_MACOS_SINGLE_TCP_CLIENT";
+        if std::env::var_os(ISOLATED).is_none() {
+            // 主进程保留真实自连作干扰；子进程仍必须同时通过正、反向与耗时断言。
+            let noise = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let _noise_client = TcpStream::connect(noise.local_addr().unwrap()).unwrap();
+            let _noise_server = noise.accept().unwrap();
+            let current = std::thread::current();
+            let test_name = current.name().expect("libtest name");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+                .env(ISOLATED, "1")
+                .output()
+                .expect("run isolated loopback client test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && stdout.contains("macos_established_service_peer positive-hit bench:"),
+                "isolated client did not pass: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+            return;
+        }
+
         // 独立子进程绑定回环端口并保持单条已建立连接，验证正向命中及全扫耗时。
         let script = r#"
 import socket, sys
