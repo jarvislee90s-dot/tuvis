@@ -8454,6 +8454,10 @@ fn is_running_service(cmd: &[impl AsRef<std::ffi::OsStr>]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/fixtures/opencode-native/scope-service/src/modes.rs"]
+mod scope_fixture_modes;
+
+#[cfg(test)]
 fn running_service_count(processes: impl Iterator<Item = (String, Vec<String>)>) -> usize {
     processes
         .filter(|(name, cmd)| is_opencode_process(name) && is_running_service(cmd))
@@ -13528,6 +13532,45 @@ mod tests {
             ),
         ];
         assert_eq!(running_service_count(two_dirs.into_iter()), 2);
+    }
+
+    #[test]
+    fn scope_fixture_modes_do_not_pollute_running_service_counts() {
+        use super::scope_fixture_modes::{SCOPE_REPLACE_MODE, SCOPE_SERVE_MODE};
+        let cmd = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let actual = cmd(&["opencode", "serve", "--service"]);
+        let fixture = cmd(&["opencode", SCOPE_SERVE_MODE]);
+        let replacement = cmd(&["opencode", SCOPE_REPLACE_MODE, "different"]);
+        assert!(is_running_service(&actual));
+        assert!(!is_running_service(&fixture));
+        assert!(!is_running_service(&replacement));
+        let records = [actual, fixture, replacement];
+        assert_eq!(
+            running_service_count(
+                records
+                    .iter()
+                    .cloned()
+                    .map(|args| ("opencode".to_owned(), args))
+            ),
+            1
+        );
+        let project = std::env::temp_dir();
+        assert_eq!(
+            conflicting_service_count(
+                records.into_iter().map(|args| (
+                    "opencode".to_owned(),
+                    args,
+                    Some(project.clone())
+                )),
+                &project
+            ),
+            1
+        );
     }
 
     #[test]

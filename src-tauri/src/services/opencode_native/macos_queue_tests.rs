@@ -1891,10 +1891,6 @@ async fn r3_queue_recovery_b1_worker_owner_failure() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_queue_recovery_b1_priority_attachment() {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Rig::setup(true).await;
     rig.queue_turn(100, desktop(100), None);
@@ -2788,10 +2784,6 @@ async fn r3_queue_recovery_b1b_f1_worker_official() {
     competing_worker(false).await
 }
 async fn competing_worker(revoke: bool) {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Arc::new(Rig::setup(true).await);
     rig.reopen_queue();
@@ -3092,10 +3084,6 @@ async fn r3_queue_recovery_b1c_interrupted_reservation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_queue_recovery_b1c_claimed_before_repair() {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Arc::new(Rig::setup(true).await);
     rig.queue_turn(100, desktop(100), None);

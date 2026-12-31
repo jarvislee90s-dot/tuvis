@@ -226,6 +226,11 @@ jobs:
           # JSON 产物记录走 stdout，真实 compiler diagnostics 仍由 Cargo 渲染到 stderr。
           cargo test --locked --features opencode-coordinator-tests --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tuvis-opencode-libtests.jsonl"
 
+      # 先编译独立的小型真实 scope 服务（单独 target-dir/lock，依赖已经由主工程下载）。
+      - name: Compile isolated OpenCode scope service
+        working-directory: src-tauri
+        run: cargo build --locked --offline --manifest-path tests/fixtures/opencode-native/scope-service/Cargo.toml --target-dir target/opencode-scope-fixture
+
       # 仅使用 Cargo 本次报告的编译产物路径，禁止猜测 target/debug/deps。
       # 单例最多 5 分钟；其失败暂不阻断原有测试。仅已执行的单例失败维持红灯，
       # 诊断工具未能运行该单例时则明确记为 unavailable，不替代原有测试门禁。
@@ -328,6 +333,11 @@ jobs:
       - name: Check macOS Release with codex-ordinary-native
         working-directory: src-tauri
         run: cargo check --locked --release --features codex-ordinary-native
+
+      # 不让额外的独立 fixture 自测抢先阻断原 native suite。
+      - name: Verify isolated OpenCode physical fixture
+        working-directory: src-tauri
+        run: cargo test --locked --offline --manifest-path tests/fixtures/opencode-native/scope-service/Cargo.toml --target-dir target/opencode-scope-fixture --test physical_service -- --nocapture
 
       - name: Report unavailable macOS diagnostic
         if: ${{ !cancelled() && steps.mac_scope_probe.outcome != 'success' && steps.mac_scope_probe.outputs.ran_exact != 'true' }}

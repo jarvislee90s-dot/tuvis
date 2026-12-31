@@ -282,10 +282,6 @@ async fn r3_files_changed_binding_after_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_files_exact_directory_with_trailing_space() {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Rig::setup_location(false, true).await;
     let directory = rig.root.join("real-project ");
@@ -408,10 +404,6 @@ mod fix1 {
     use std::sync::atomic::AtomicBool;
 
     async fn alias_rig() -> Option<Rig> {
-        if let Some(root) = std::env::var_os(ROOT_ENV) {
-            service(root.into()).await;
-            return None;
-        }
         Some(Rig::setup_location(false, true).await)
     }
 

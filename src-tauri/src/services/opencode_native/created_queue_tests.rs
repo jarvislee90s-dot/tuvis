@@ -4,10 +4,6 @@ use crate::database::dao::opencode_creates::{CreateRecord, CreateWindow};
 use crate::services::opencode_native::types::{ActionState, NativeActor, ObservedRevisions};
 
 async fn queued(manual: bool, change: Option<&str>) {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Rig::setup_primary(false, false, CREATED_SID).await;
     let project = rig.root.join("project");
@@ -322,10 +318,6 @@ case!(r3_d1f1_auto_original, false, None);
 case!(r3_d1f1_manual_original, true, None);
 
 async fn recovery(window: CreateWindow, conflict: bool) {
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Rig::setup_primary(false, false, CREATED_SID).await;
     let project = rig.root.join("project");
@@ -421,10 +413,6 @@ async fn opening(after_insert: bool, concurrent: bool) {
     use crate::database::dao::opencode_creates;
     use crate::inject::restore_pending::opening_tests::{Cleanup, OpeningProbe};
     use std::sync::atomic::AtomicUsize;
-    if let Some(root) = std::env::var_os(ROOT_ENV) {
-        service(root.into()).await;
-        return;
-    }
     let _guard = opencode_observation::window_scope_test_lock();
     let rig = Rig::setup_primary(false, false, CREATED_SID).await;
     let project = rig.root.join("project");
