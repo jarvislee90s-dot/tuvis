@@ -2320,7 +2320,7 @@ data: {\"type\":\"session.inbox.cancelled\",\"properties\":{\"sessionID\":\"ses_
         );
         let requests = peer.take();
         assert_eq!(requests.len(), ROUNDS * 3);
-        for round in requests.chunks_exact(3) {
+        for round in requests.as_chunks::<3>().0 {
             assert_eq!(round[0].method, "GET");
             assert_eq!(round[0].target, "/api/info");
             assert_eq!(round[1].method, "POST");
