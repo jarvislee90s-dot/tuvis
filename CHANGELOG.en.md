@@ -24,7 +24,7 @@ _Only versions translated so far are listed here; the full history lives in the
 ### Changed
 
 - **Local queuing while busy.** Send directly when OpenCode is idle with no backlog. Messages submitted while busy stay in Tuvis and are dispatched in order after the preceding turn is confirmed complete. Pause dispatch or stop the current turn and choose a pending message to send when idle. Delivered or uncertain messages are never automatically resent.
-- **Shared sessions.** Mobile warns when an action affects every window sharing the upstream session. Drafts, unsent attachments, local queues and file access stay scoped to the original window. A stale page cannot submit to a newly selected session.
+- **Shared sessions.** In verified shared sessions launched normally on macOS, mobile warns that sending, switching modes, stopping and handling forms affect the windows for that session. If sharing cannot be verified, check the original window. Drafts, unsent attachments, local queues and file access stay scoped to the original window. A stale page cannot submit to a newly selected session.
 - **Mobile controls.** Fixed the preview for blank first messages on macOS. Question actions share one row and attachment guidance moved to remote settings. Tuvis drafts and items already received by OpenCode are listed separately. Legacy items without window identity require review and are never dispatched automatically.
 
 ### Fixed
@@ -32,6 +32,10 @@ _Only versions translated so far are listed here; the full history lives in the
 - **OpenCode recovery and duplicate prevention.** Fixed stuck controls after reload, stale retractions after switching windows and dispatch after device authorization expired. Added ways to check results, end a wait and retry local cleanup. Improved turn completion detection for 2.6.6, stop receipts and retries when the agent list is temporarily busy.
 - **Codex Desktop.** Fixed reconciliation between session logs and queue state on macOS. Force Continue rechecks the latest desktop state. History files up to 1 GiB are streamed to reduce memory use. Mobile diagnostics show the correct platform title.
 - **Usage and billing compatibility.** Unknown sources are skipped when loading model settings and provider aliases. Billing rules written by newer versions are preserved so other sources can still load.
+
+### Upgrade notes
+
+- **OpenCode scope.** Controls cover individually verified ordinary `opencode` windows; the separately distributed `opencode-native` Rust preview has not been independently validated. Reading, sending and refreshing after Windows history restoration still await full on-device verification. Archived details remain read-only; open the verified live window instead.
 
 ### Engineering
 
