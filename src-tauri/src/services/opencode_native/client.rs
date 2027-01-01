@@ -2522,29 +2522,64 @@ data: {\"type\":\"session.inbox.cancelled\",\"properties\":{\"sessionID\":\"ses_
     #[tokio::test]
     async fn r3_create_first_connect_failure_never_reopens() {
         // 已 bind 未 listen 的真实端口不会被其它并行用例抢占，第一轮必无接收者。
+        // OS 可以立即拒绝，也可以尚未完成连接即耗尽原读预算；两者均须保守拒绝。
         let bound = tokio::net::TcpSocket::new_v4().unwrap();
         bound.bind(([127, 0, 0, 1], 0).into()).unwrap();
         let port = bound.local_addr().unwrap().port();
         let client =
             NativeClient::for_create(descriptor(port, runtime_key(60541, STARTED_AT_MS))).unwrap();
-        assert_eq!(
-            client.read_json("/api/info", &[]).await.unwrap_err().code,
-            codes::OC_TRANSPORT_FAILED
-        );
-        let replacement = bound.listen(16).unwrap();
-        assert_eq!(
-            client
-                .write_once("/api/session", &json!({}))
-                .await
-                .unwrap_err()
-                .code,
-            codes::OC_TRANSPORT_FAILED
-        );
+        let first = tokio::time::timeout(
+            READ_TIMEOUT + Duration::from_secs(2),
+            client.read_json("/api/info", &[]),
+        )
+        .await
+        .expect("首次读取必须在原读预算内收口")
+        .expect_err("未 listen 的端口不能提供已核验响应");
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), replacement.accept())
-                .await
-                .is_err()
+            matches!(
+                first.code.as_str(),
+                codes::OC_TRANSPORT_FAILED | codes::OC_TRANSPORT_TIMEOUT
+            ),
+            "{first:?}"
         );
+        let state = client.create_connector.as_ref().unwrap();
+        assert!(state.connected.load(Ordering::SeqCst), "须真实消耗首连许可");
+        assert!(state.closed.load(Ordering::SeqCst), "首连失败后须永久闭锁");
+        assert!(
+            state
+                .completion
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|wait| wait.has_changed().is_err()),
+            "首次失败/超时后必须释放本轮等待者"
+        );
+
+        let replacement = bound.listen(16).unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.write_once("/api/session", &json!({})),
+        )
+        .await
+        .expect("首连失败后应直接拒绝新的 POST")
+        .unwrap_err();
+        assert_eq!(second.code, codes::OC_TRANSPORT_FAILED);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), replacement.accept())
+                .await
+                .is_err(),
+            "原请求的迟到连接或后续请求的重连都不能抵达新监听器"
+        );
+        // 正对照：同一个保留端口确实已经开放，只有独立新 socket 才应到达。
+        let (dial, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                TcpStream::connect(replacement.local_addr().unwrap()),
+                replacement.accept()
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.unwrap().1, dial.unwrap().local_addr().unwrap());
     }
 
     /// 401 = 凭据代际消失：POST 只能发生一次，错误码必须是未授权，且连接作废。
