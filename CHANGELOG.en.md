@@ -30,6 +30,8 @@ _Only versions translated so far are listed here; the full history lives in the
 ### Fixed
 
 - **OpenCode recovery and duplicate prevention.** Fixed stuck controls after reload, stale retractions after switching windows and dispatch after device authorization expired. Added ways to check results, end a wait and retry local cleanup. Improved turn completion detection for 2.6.6, stop receipts and retries when the agent list is temporarily busy.
+- **OpenCode connection reliability.** Fixed occasional false disconnections during creation and history restoration while the original connection was still available. The operation still uses only the verified original connection, without reconnecting or replaying requests.
+- **Mobile bookmark navigation.** Fixed a race that could skip an intermediate history page. Navigation loads successive pages and locates the target, allows retry after a read failure, and prevents stale results from scrolling to a previous bookmark or session.
 - **Codex Desktop.** Fixed reconciliation between session logs and queue state on macOS. Force Continue rechecks the latest desktop state. History files up to 1 GiB are streamed to reduce memory use. Mobile diagnostics show the correct platform title.
 - **Usage and billing compatibility.** Unknown sources are skipped when loading model settings and provider aliases. Billing rules written by newer versions are preserved so other sources can still load.
 

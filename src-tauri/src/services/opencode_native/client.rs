@@ -125,12 +125,112 @@ pub struct NativeWriteReply {
     pub body: Option<Value>,
 }
 
+/// 旧显式创建/恢复客户端只能建立第一条 HTTP/1.1 连接。
+/// hyper-util 在完整响应后异步归还 idle sender，并令 checkout 与新的 connect 竞争。
+/// 直接拒绝 speculative connect 会让拒绝抢赢仍在归还的原连接（并非对端关闭）。
+/// 后续 connector 只等待本次请求结束/取消（由既有读写总预算约束），永不调用底层
+/// connect；若原 sender 就绪，checkout 获胜。即使 speculative future 被放到后台，
+/// 请求 guard 一释放，等待随即结束，不留下长命 connector。
+#[derive(Default)]
+struct CreateConnectorState {
+    connected: AtomicBool,
+    closed: AtomicBool,
+    requests: tokio::sync::Mutex<()>,
+    completion: std::sync::Mutex<Option<watch::Receiver<()>>>,
+    #[cfg(test)]
+    speculative_started: tokio::sync::Notify,
+}
+
+struct CreateRequestCompletion<'a> {
+    _done: watch::Sender<()>,
+    closed: &'a AtomicBool,
+    received_headers: bool,
+}
+
+impl Drop for CreateRequestCompletion<'_> {
+    fn drop(&mut self) {
+        // 响应头前超时、断链或取消后不再复用此一次性创建客户端。不重置首连许可。
+        // 响应头后的正文仍按原有预算读取/取消；任何后续请求永不拨第二条连接。
+        if !self.received_headers {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl CreateConnectorState {
+    async fn admit_connect(&self) -> std::io::Result<()> {
+        let connection_closed =
+            || std::io::Error::other("the verified OpenCode connection was closed");
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(connection_closed());
+        }
+        if !self.connected.swap(true, Ordering::SeqCst) {
+            return if self.closed.load(Ordering::SeqCst) {
+                Err(connection_closed())
+            } else {
+                Ok(())
+            };
+        }
+        // 读取 receiver 后即释放同步锁；只等这个请求的 sender 被 drop。
+        let completion = self
+            .completion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        #[cfg(test)]
+        self.speculative_started.notify_one();
+        if let Some(mut completion) = completion {
+            let _ = completion.changed().await;
+        }
+        Err(connection_closed())
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        check: impl FnOnce() -> Result<(), NativeError>,
+    ) -> Result<reqwest::Response, NativeError> {
+        let _serialized = self.requests.lock().await;
+        check()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(transport_failed());
+        }
+        let (done, completion) = watch::channel(());
+        *self.completion.lock().unwrap_or_else(|e| e.into_inner()) = Some(completion);
+        let mut guard = CreateRequestCompletion {
+            _done: done,
+            closed: &self.closed,
+            received_headers: false,
+        };
+        let response = request.send().await.map_err(|_| transport_failed())?;
+        // 显式告知关闭仍立即拒绝后续请求，不等 timeout，更不拨新连接。
+        if response
+            .headers()
+            .get_all(reqwest::header::CONNECTION)
+            .iter()
+            .any(|value| {
+                value.to_str().is_ok_and(|header| {
+                    header
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("close"))
+                })
+            })
+        {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        guard.received_headers = true;
+        Ok(response)
+    }
+}
+
 /// 单代际的本机原生客户端。持有凭据，**不派生** `Debug`/`Serialize`（手写 Debug 打码）。
 pub struct NativeClient {
     runtime: RuntimeKey,
     endpoint: reqwest::Url,
     password: String,
     http: reqwest::Client,
+    /// 仅生命周期的旧式同一 TCP 连接客户端；普通读、SSE 与物理 peer 门保持原路径。
+    create_connector: Option<std::sync::Arc<CreateConnectorState>>,
     invalidated: AtomicBool,
     #[cfg(any(windows, target_os = "macos"))]
     retract_proofs: std::sync::Mutex<Vec<retract_receipt::Proof>>,
@@ -191,23 +291,24 @@ impl NativeClient {
     /// 创建会话时 `/api/info`、POST 和立即回读必须共用已核验的 TCP 连接。
     /// 关闭连接后即使同地址出现新监听者，也不允许这个客户端发起新连接。
     pub(crate) fn for_create(descriptor: ServiceDescriptor) -> Result<Self, NativeError> {
-        let connected = std::sync::Arc::new(AtomicBool::new(false));
-        let connect_once = tower::ServiceBuilder::new().filter(move |request| {
-            if connected.swap(true, Ordering::SeqCst) {
-                Err(std::io::Error::other(
-                    "the verified OpenCode connection was closed",
-                ))
-            } else {
-                Ok(request)
+        let state = std::sync::Arc::new(CreateConnectorState::default());
+        let connector_state = state.clone();
+        let connect_once = tower::ServiceBuilder::new().filter_async(move |request| {
+            let state = connector_state.clone();
+            async move {
+                state.admit_connect().await?;
+                Ok::<_, std::io::Error>(request)
             }
         });
-        Self::with_builder(
+        let mut client = Self::with_builder(
             descriptor,
             Self::local_http_builder()
                 .http1_only()
                 .retry(reqwest::retry::never())
                 .connector_layer(connect_once),
-        )
+        )?;
+        client.create_connector = Some(state);
+        Ok(client)
     }
 
     fn local_http_builder() -> reqwest::ClientBuilder {
@@ -228,6 +329,7 @@ impl NativeClient {
             endpoint: descriptor.endpoint,
             password: descriptor.password,
             http,
+            create_connector: None,
             invalidated: AtomicBool::new(false),
             #[cfg(any(windows, target_os = "macos"))]
             retract_proofs: Default::default(),
@@ -1229,6 +1331,10 @@ impl NativeClient {
                 .await
                 .map(|(response, task)| (response, Some(task)));
         }
+        if let Some(state) = &self.create_connector {
+            let response = state.send(request, || self.ensure_live()).await?;
+            return Ok((response, None));
+        }
         let response = request.send().await.map_err(|_| transport_failed())?;
         Ok((response, None))
     }
@@ -2166,6 +2272,314 @@ data: {\"type\":\"session.inbox.cancelled\",\"properties\":{\"sessionID\":\"ses_
             assert_eq!(peer.count(), 2);
         }
         assert_eq!(observed, [Ok((403, None)), Ok((403, None))]);
+    }
+
+    // 与历史恢复的 HTTP 集成路径同样由 blocking worker 消费 reqwest，
+    // 服务和连接池的 idle 回收在 Tokio runtime 上调度。
+    #[tokio::test]
+    async fn r3_create_single_connection_waits_for_reused_sender() {
+        let peer = Peer::start(|_, _, mut stream, log| async move {
+            serve_json(&mut stream, &log, "200 OK", "{}").await;
+        })
+        .await;
+        let port = peer.port;
+        const ROUNDS: usize = 512;
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async {
+                for round in 0..ROUNDS {
+                    let client = NativeClient::for_create(descriptor(
+                        port,
+                        runtime_key(60541, STARTED_AT_MS),
+                    ))
+                    .unwrap();
+                    client
+                        .read_json("/api/info", &[])
+                        .await
+                        .unwrap_or_else(|e| panic!("info {round}: {e:?}"));
+                    assert_eq!(
+                        client
+                            .write_once("/api/session", &json!({}))
+                            .await
+                            .unwrap_or_else(|e| panic!("create {round}: {e:?}"))
+                            .status,
+                        200
+                    );
+                    client
+                        .read_json("/api/session/ses_x", &[])
+                        .await
+                        .unwrap_or_else(|e| panic!("readback {round}: {e:?}"));
+                }
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.connections(),
+            ROUNDS,
+            "每轮三个请求必须共用一个实际 TCP 连接"
+        );
+        let requests = peer.take();
+        assert_eq!(requests.len(), ROUNDS * 3);
+        for round in requests.as_chunks::<3>().0 {
+            assert_eq!(round[0].method, "GET");
+            assert_eq!(round[0].target, "/api/info");
+            assert_eq!(round[1].method, "POST");
+            assert_eq!(round[1].target, "/api/session");
+            assert_eq!(round[2].method, "GET");
+            assert_eq!(round[2].target, "/api/session/ses_x");
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_create_speculative_connector_cannot_beat_original_body_draining() {
+        let first_headers = Arc::new(Notify::new());
+        let release_body = Arc::new(Notify::new());
+        let peer = Peer::start({
+            let first_headers = first_headers.clone();
+            let release_body = release_body.clone();
+            move |_, _, mut stream, log| {
+                let first_headers = first_headers.clone();
+                let release_body = release_body.clone();
+                async move {
+                    // 先给有效响应头和部分正文，确定原 H1 sender 尚不能回到 idle pool。
+                    write_raw(&mut stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{").await;
+                    first_headers.notify_one();
+                    release_body.notified().await;
+                    write_raw(&mut stream, "}").await;
+                    while let Some(request) = read_request(&mut stream).await {
+                        log.lock().unwrap().push(request);
+                        write_json(&mut stream, "200 OK", "{}").await;
+                    }
+                }
+            }
+        })
+        .await;
+        let client = Arc::new(
+            NativeClient::for_create(descriptor(peer.port, runtime_key(60541, STARTED_AT_MS)))
+                .unwrap(),
+        );
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.read_json("/api/info", &[]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), first_headers.notified())
+            .await
+            .unwrap();
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { client.read_json("/api/session/ses_x", &[]).await }
+        });
+        let state = client.create_connector.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), state.speculative_started.notified())
+            .await
+            .expect("第二请求确须抵达 speculative connector");
+        assert!(!first.is_finished() && !second.is_finished());
+        assert_eq!(peer.connections(), 1);
+        assert_eq!(peer.count(), 1);
+        release_body.notify_one();
+        assert_eq!(first.await.unwrap().unwrap(), json!({}));
+        assert_eq!(second.await.unwrap().unwrap(), json!({}));
+        assert_eq!(peer.connections(), 1, "只能复用原连接");
+        assert_eq!(peer.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn r3_create_connection_close_cannot_send_on_a_new_socket() {
+        let peer = Peer::start(|_, _, mut stream, _| async move {
+            write_raw(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nConnection: x-fixture, CLOSE\r\n\r\n{}",
+            )
+            .await;
+            hold_forever().await;
+        })
+        .await;
+        let client =
+            NativeClient::for_create(descriptor(peer.port, runtime_key(60541, STARTED_AT_MS)))
+                .unwrap();
+        assert_eq!(client.read_json("/api/info", &[]).await.unwrap(), json!({}));
+        let error = client
+            .write_once("/api/session", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::OC_TRANSPORT_FAILED);
+        assert_eq!(peer.connections(), 1);
+        assert_eq!(peer.count(), 1);
+        assert_eq!(peer.take()[0].target, "/api/info");
+    }
+
+    #[tokio::test]
+    async fn r3_create_cancel_or_timeout_after_network_entry_never_reconnects() {
+        for timeout in [false, true] {
+            let arrived = Arc::new(tokio::sync::Notify::new());
+            let peer = Peer::start({
+                let arrived = arrived.clone();
+                move |_, _, stream, _| {
+                    let arrived = arrived.clone();
+                    async move {
+                        // 保持真实 socket 打开但不答复。
+                        arrived.notify_one();
+                        hold_forever().await;
+                        drop(stream);
+                    }
+                }
+            })
+            .await;
+            let client =
+                NativeClient::for_create(descriptor(peer.port, runtime_key(60541, STARTED_AT_MS)))
+                    .unwrap();
+            {
+                let mut pending = std::pin::pin!(client.read_json("/api/info", &[]));
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::select! {
+                        value = &mut pending => panic!("info finished before fault: {value:?}"),
+                        _ = arrived.notified() => {},
+                    }
+                })
+                .await
+                .unwrap();
+                if timeout {
+                    let error = pending.await.unwrap_err();
+                    assert_eq!(error.code, codes::OC_TRANSPORT_TIMEOUT);
+                }
+                // 非 timeout 分支离开本作用域即取消实际读 future。
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.write_once("/api/session", &json!({})),
+            )
+            .await
+            .expect("取消后应立即拒绝后续请求")
+            .unwrap_err();
+            assert_eq!(error.code, codes::OC_TRANSPORT_FAILED);
+            assert_eq!(peer.connections(), 1);
+            assert_eq!(peer.count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_create_cancel_after_headers_never_reconnects_or_sends_post() {
+        let headers = Arc::new(Notify::new());
+        let peer = Peer::start({
+            let headers = headers.clone();
+            move |_, _, mut stream, _| {
+                let headers = headers.clone();
+                async move {
+                    write_raw(&mut stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{").await;
+                    headers.notify_one();
+                    hold_forever().await;
+                    drop(stream);
+                }
+            }
+        })
+        .await;
+        let client = Arc::new(
+            NativeClient::for_create(descriptor(peer.port, runtime_key(60541, STARTED_AT_MS)))
+                .unwrap(),
+        );
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.read_json("/api/info", &[]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), headers.notified())
+            .await
+            .unwrap();
+        {
+            // 服务确已送出 headers，取到头部请求门证明客户端也已消费 headers。
+            let _headers_consumed = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.create_connector.as_ref().unwrap().requests.lock(),
+            )
+            .await
+            .unwrap();
+            assert!(!first.is_finished(), "首个请求必须仍在等待未发送的正文");
+        }
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.write_once("/api/session", &json!({})),
+        )
+        .await;
+        assert!(
+            !matches!(next, Ok(Ok(_))),
+            "未完成正文不能授权新的连接或 POST"
+        );
+        assert_eq!(peer.connections(), 1);
+        assert_eq!(peer.count(), 1);
+        assert_eq!(
+            client
+                .write_once("/api/session", &json!({}))
+                .await
+                .unwrap_err()
+                .code,
+            codes::OC_TRANSPORT_FAILED
+        );
+        assert_eq!(peer.connections(), 1);
+        assert_eq!(peer.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn r3_create_first_connect_failure_never_reopens() {
+        // 已 bind 未 listen 的真实端口不会被其它并行用例抢占，第一轮必无接收者。
+        // OS 可以立即拒绝，也可以尚未完成连接即耗尽原读预算；两者均须保守拒绝。
+        let bound = tokio::net::TcpSocket::new_v4().unwrap();
+        bound.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = bound.local_addr().unwrap().port();
+        let client =
+            NativeClient::for_create(descriptor(port, runtime_key(60541, STARTED_AT_MS))).unwrap();
+        let first = tokio::time::timeout(
+            READ_TIMEOUT + Duration::from_secs(2),
+            client.read_json("/api/info", &[]),
+        )
+        .await
+        .expect("首次读取必须在原读预算内收口")
+        .expect_err("未 listen 的端口不能提供已核验响应");
+        assert!(
+            matches!(
+                first.code.as_str(),
+                codes::OC_TRANSPORT_FAILED | codes::OC_TRANSPORT_TIMEOUT
+            ),
+            "{first:?}"
+        );
+        let state = client.create_connector.as_ref().unwrap();
+        assert!(state.connected.load(Ordering::SeqCst), "须真实消耗首连许可");
+        assert!(state.closed.load(Ordering::SeqCst), "首连失败后须永久闭锁");
+        assert!(
+            state
+                .completion
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|wait| wait.has_changed().is_err()),
+            "首次失败/超时后必须释放本轮等待者"
+        );
+
+        let replacement = bound.listen(16).unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.write_once("/api/session", &json!({})),
+        )
+        .await
+        .expect("首连失败后应直接拒绝新的 POST")
+        .unwrap_err();
+        assert_eq!(second.code, codes::OC_TRANSPORT_FAILED);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), replacement.accept())
+                .await
+                .is_err(),
+            "原请求的迟到连接或后续请求的重连都不能抵达新监听器"
+        );
+        // 正对照：同一个保留端口确实已经开放，只有独立新 socket 才应到达。
+        let (dial, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                TcpStream::connect(replacement.local_addr().unwrap()),
+                replacement.accept()
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.unwrap().1, dial.unwrap().local_addr().unwrap());
     }
 
     /// 401 = 凭据代际消失：POST 只能发生一次，错误码必须是未授权，且连接作废。

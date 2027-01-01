@@ -1583,15 +1583,20 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
     );
   }
 
-  function installLimitAwareFetch(all: SessionMessage[]) {
+  function installLimitAwareFetch(
+    all: SessionMessage[],
+    pageForLimit?: (limit: number) => Promise<SessionMessage[] | Response>
+  ) {
     fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/session-messages")) {
         const limit = Number(new URL(url, "http://x").searchParams.get("limit") ?? 200);
+        const page = pageForLimit ? await pageForLimit(limit) : all.slice(-limit);
+        if (page instanceof Response) return page;
         return new Response(
           JSON.stringify({
             hostId: "board-test-host",
-            messages: all.slice(-limit),
+            messages: page,
             truncated: true,
           }),
           {
@@ -1696,6 +1701,269 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
     expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
     expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
   }, 15000);
+
+  /** 只认正文页请求，文件追溯档位和其它后台读取不能冒充扩窗。 */
+  const requestedLimits = () =>
+    fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), "http://x"))
+      .filter((url) => url.pathname.includes("/session-messages"))
+      .map((url) => Number(url.searchParams.get("limit")));
+
+  it.each(["claude", "opencode"] as const)(
+    "%s 书签逐级扩窗：400 页在途时展开过程不能消费旧 200 页、提前请求 600",
+    async (agentType) => {
+      // 后端字节窗允许截断后返回少于 limit 条；用小页准确控制请求顺序。
+      const target = msg({ seq: 10, kind: "user", content: "早期书签", ts: 1010 });
+      const tail = [
+        msg({ seq: 410, kind: "user", content: "当前尾部" }),
+        msg({ seq: 411, kind: "thinking", content: "展开过程正文" }),
+      ];
+      const page400 = deferred<void>();
+      const page600 = deferred<void>();
+      seedBookmarkFor(target);
+      installLimitAwareFetch([target, ...tail], async (limit) => {
+        if (limit === 400) await page400.promise;
+        if (limit === 600) await page600.promise;
+        return limit < 600 ? tail : [target, ...tail];
+      });
+      const originalScroll = Element.prototype.scrollIntoView;
+      const scrollSpy = vi.fn();
+      Element.prototype.scrollIntoView = scrollSpy;
+      try {
+        render(<SessionDetail session={makeSession({ agentType })} onBack={() => {}} />);
+        await screen.findByText("当前尾部");
+        await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+        await act(async () => {});
+        expect(requestedLimits()).toEqual([200]);
+        expect(screen.queryByTestId("msg-10")).toBeNull();
+        fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+        await waitFor(() => expect(requestedLimits()).toEqual([200, 400]));
+        expect(screen.getByTestId("bookmark-jump-loading")).toBeVisible();
+
+        // 400 没有任何回包；只改变折叠状态（scrollAnchorIntoView 的依赖）。
+        fireEvent.click(screen.getByTestId("msg-411-toggle"));
+        expect(screen.getByText("展开过程正文")).toBeVisible();
+        expect(requestedLimits()).toEqual([200, 400]);
+        expect(screen.queryByTestId("msg-10")).toBeNull();
+        expect(scrollSpy).not.toHaveBeenCalled();
+
+        await act(async () => page400.resolve(undefined));
+        await waitFor(() => expect(requestedLimits()).toEqual([200, 400, 600]));
+        expect(screen.getByTestId("bookmark-jump-loading")).toBeVisible();
+        await act(async () => page600.resolve(undefined));
+        const located = await screen.findByTestId("msg-10");
+        await waitFor(() => expect(scrollSpy.mock.contexts).toContain(located));
+        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+        expect(requestedLimits()).toEqual([200, 400, 600]);
+        expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+        expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+      } finally {
+        page400.resolve(undefined);
+        page600.resolve(undefined);
+        Element.prototype.scrollIntoView = originalScroll;
+      }
+    }
+  );
+
+  it("手动扩窗与书签跳转共用已在途页，更大的有效页可直接命中且迟到旧页不抢滚动", async () => {
+    const target = msg({ seq: 10, kind: "user", content: "早期书签", ts: 1010 });
+    const tail = [msg({ seq: 410, kind: "user", content: "当前尾部" })];
+    const page400 = deferred<void>();
+    const page600 = deferred<void>();
+    seedBookmarkFor(target);
+    installLimitAwareFetch([target, ...tail], async (limit) => {
+      if (limit === 400) await page400.promise;
+      if (limit === 600) await page600.promise;
+      return limit < 600 ? tail : [target, ...tail];
+    });
+    const originalScroll = Element.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      await screen.findByText("当前尾部");
+      await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+      await act(async () => {});
+      fireEvent.click(screen.getByTestId("load-more"));
+      await waitFor(() => expect(requestedLimits()).toEqual([200, 400]));
+      fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+      expect(requestedLimits()).toEqual([200, 400]);
+      expect(screen.getByTestId("bookmark-jump-loading")).toBeVisible();
+      // 用户显式继续扩窗：新的 600 请求覆盖上一轮目标宽度。
+      fireEvent.click(screen.getByTestId("load-more"));
+      await waitFor(() => expect(requestedLimits()).toEqual([200, 400, 600]));
+      await act(async () => page600.resolve(undefined));
+      const located = await screen.findByTestId("msg-10");
+      await waitFor(() => expect(scrollSpy.mock.contexts).toContain(located));
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+      await act(async () => page400.resolve(undefined));
+      expect(screen.getByTestId("msg-10")).toBe(located);
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(requestedLimits()).toEqual([200, 400, 600]);
+      expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+      expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+    } finally {
+      page400.resolve(undefined);
+      page600.resolve(undefined);
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it("首批读取失败后点击恢复书签重试未完成页，不等一个已结束的请求", async () => {
+    const target = msg({ seq: 10, kind: "user", content: "早期书签", ts: 1010 });
+    let attempts = 0;
+    seedBookmarkFor(target);
+    installLimitAwareFetch([target], async () => {
+      if (++attempts === 1) throw Error("首批读取失败");
+      return [target];
+    });
+    const originalScroll = Element.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      await screen.findByTestId("detail-error");
+      await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+      await act(async () => {});
+      fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+      const located = await screen.findByTestId("msg-10");
+      await waitFor(() => expect(scrollSpy.mock.contexts).toContain(located));
+      expect(requestedLimits()).toEqual([200, 200]);
+      expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+      expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+    } finally {
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it("切换会话时丢弃旧书签扩窗，迟回不使新会话扩大页宽或滚动", async () => {
+    const target = msg({ seq: 10, kind: "user", content: "旧会话书签", ts: 1010 });
+    const tail = [msg({ seq: 410, kind: "user", content: "当前尾部" })];
+    const page400 = deferred<void>();
+    seedBookmarkFor(target);
+    installLimitAwareFetch([target, ...tail], async (limit) => {
+      if (limit === 400) await page400.promise;
+      return limit < 400 ? tail : [target, ...tail];
+    });
+    const originalScroll = Element.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      const mounted = render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      await screen.findByText("当前尾部");
+      await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+      await act(async () => {});
+      fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+      await waitFor(() => expect(requestedLimits()).toEqual([200, 400]));
+      mounted.rerender(<SessionDetail session={makeSession({ id: "sess-2" })} onBack={() => {}} />);
+      await screen.findByText("当前尾部");
+      await waitFor(() => expect(requestedLimits()).toEqual([200, 400, 200]));
+      await act(async () => page400.resolve(undefined));
+      expect(requestedLimits()).toEqual([200, 400, 200]);
+      expect(screen.queryByTestId("msg-10")).toBeNull();
+      expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+      expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+      expect(scrollSpy).not.toHaveBeenCalled();
+    } finally {
+      page400.resolve(undefined);
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it.each([
+    ["claude", 200],
+    ["claude", 400],
+    ["claude", 1000],
+    ["opencode", 400],
+  ] as const)(
+    "%s 书签请求 %s 页在途失败：停止加载、如实提示可重试，不谎报已到头",
+    async (agentType, failedLimit) => {
+      const target = msg({ seq: 10, kind: "user", content: "旧会话书签", ts: 1010 });
+      const tail = [msg({ seq: 410, kind: "user", content: "当前尾部" })];
+      const failure = deferred<Response>();
+      let attempts = 0;
+      seedBookmarkFor(target);
+      installLimitAwareFetch([target, ...tail], async (limit) => {
+        if (limit === failedLimit) {
+          if (++attempts === 1) return failure.promise;
+          return [target, ...tail];
+        }
+        return tail;
+      });
+      const originalScroll = Element.prototype.scrollIntoView;
+      const scrollSpy = vi.fn();
+      Element.prototype.scrollIntoView = scrollSpy;
+      try {
+        render(<SessionDetail session={makeSession({ agentType })} onBack={() => {}} />);
+        await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+        if (failedLimit > 200) await screen.findByText("当前尾部");
+        await act(async () => {});
+        fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+        const throughFailure = Array.from({ length: failedLimit / 200 }, (_, i) => (i + 1) * 200);
+        await waitFor(() => expect(requestedLimits()).toEqual(throughFailure));
+        expect(screen.getByTestId("bookmark-jump-loading")).toBeVisible();
+        // 409 在通用消息读取路径刻意不挂通用错误态，也必须结束书签加载。
+        const status = failedLimit === 400 ? 409 : 503;
+        await act(async () => failure.resolve(Response.json({ error: "读取失败" }, { status })));
+        await screen.findByTestId("bookmark-jump-failed");
+        expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+        expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+        expect(scrollSpy).not.toHaveBeenCalled();
+
+        fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+        const located = await screen.findByTestId("msg-10");
+        await waitFor(() => expect(scrollSpy.mock.contexts).toContain(located));
+        expect(requestedLimits()).toEqual([...throughFailure, failedLimit]);
+        expect(screen.queryByTestId("bookmark-jump-failed")).toBeNull();
+        expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+        expect(screen.queryByTestId("bookmark-jump-miss")).toBeNull();
+      } finally {
+        failure.resolve(Response.json({ error: "cancel fixture" }, { status: 503 }));
+        Element.prototype.scrollIntoView = originalScroll;
+      }
+    }
+  );
+
+  it("扩窗在途选择另一个已可见书签，旧页迟回不能抢走新目标", async () => {
+    const old = msg({ seq: 10, kind: "user", content: "旧会话书签", ts: 1010 });
+    const current = msg({ seq: 410, kind: "user", content: "当前书签", ts: 1410 });
+    const page400 = deferred<void>();
+    seedBookmarkFor(old);
+    const stored = JSON.parse(localStorage.getItem("mam-bookmarks")!);
+    stored.sessions["sess-1"].push({
+      color: BOOKMARK_COLORS[2],
+      seq: current.seq,
+      anchor: messageAnchor(current),
+      preview: current.content,
+    });
+    localStorage.setItem("mam-bookmarks", JSON.stringify(stored));
+    installLimitAwareFetch([old, current], async (limit) => {
+      if (limit === 400) await page400.promise;
+      return limit < 400 ? [current] : [old, current];
+    });
+    const originalScroll = Element.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      await screen.findByText("当前书签");
+      await screen.findByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`);
+      await act(async () => {});
+      fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[1]}`));
+      await waitFor(() => expect(requestedLimits()).toEqual([200, 400]));
+      fireEvent.click(screen.getByTestId(`bookmark-dot-${BOOKMARK_COLORS[2]}`));
+      const newTarget = screen.getByTestId("msg-410");
+      expect(scrollSpy.mock.contexts).toContain(newTarget);
+      expect(screen.queryByTestId("bookmark-jump-loading")).toBeNull();
+      await act(async () => page400.resolve(undefined));
+      await screen.findByTestId("msg-10");
+      expect(scrollSpy.mock.contexts).toEqual([newTarget]);
+      expect(requestedLimits()).toEqual([200, 400]);
+    } finally {
+      page400.resolve(undefined);
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
 
   it("扩窗到顶（MAX_LIMIT）仍未命中 → miss 横幅", async () => {
     const all = bigMessages();
