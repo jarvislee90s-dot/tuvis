@@ -3087,19 +3087,40 @@ mod native_create_tests {
         facts.change("offline");
         let attempt = "5".repeat(32);
         let mut intent = history_intent("ses_bf1_abandon", &attempt);
-        let (_, body) = post(&f.fixture.app, GUARDED, COOKIE, intent.to_string()).await;
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["status"],
-            "pending",
-            "{body}"
-        );
+        let (status, body) = post(&f.fixture.app, GUARDED, COOKIE, intent.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["status"], "pending", "{body}");
+        assert_eq!(view["restoreAttemptId"], attempt, "{body}");
+        assert_eq!(f.fixture.resume_spawn_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.fixture.peer.writes(), 0);
+        let restore_rows = || {
+            f.fixture.state.store.with(|conn| {
+                let mut rows = conn
+                    .prepare("SELECT owner_digest,intent_digest,state FROM opencode_native_restore_attempts")
+                    .unwrap();
+                rows.query_map([], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            })
+        };
+        let original_rows = restore_rows();
+        assert_eq!(original_rows.len(), 1);
+        assert_eq!(original_rows[0].2, "pending");
         f.fixture.state.store.with(|conn|conn.execute_batch("CREATE TRIGGER fail_abandon BEFORE UPDATE ON opencode_native_restore_attempts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap());
         intent["abandon"] = json!(true);
-        let (_, body) = post(&f.fixture.app, GUARDED, COOKIE, intent.to_string()).await;
+        let (status, body) = post(&f.fixture.app, GUARDED, COOKIE, intent.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["status"], "pending", "{body}");
+        assert_eq!(view["restoreAttemptId"], attempt, "{body}");
         assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["status"],
-            "pending",
-            "{body}"
+            restore_rows(),
+            original_rows,
+            "failed CAS must keep the original durable owner"
         );
         let (code, body) = post(
             &f.fixture.app,
@@ -3139,8 +3160,76 @@ mod native_create_tests {
         .await
         .unwrap();
     }
+    // 容量故障注入会真实填满进程级 RESTORE_RECEIPTS。只在独立 libtest 进程
+    // 跑这四条用例；不阻塞其它原生恢复测试，也不重置任何全局收据。
+    // 子进程精确运行原用例（内部多 Hub / join! 竞争仍在同一进程），父进程
+    // 必须核对实际运行且通过一条用例，不能将空选择或 ignored 当成成功。
+    async fn run_receipt_capacity_in_child(exact: &str) -> bool {
+        use std::io::{Read, Seek};
+        use std::process::Stdio;
+        const CHILD_CASE: &str = "TUVIS_NATIVE_RECEIPT_CAPACITY_CASE";
+        if let Some(active) = std::env::var_os(CHILD_CASE) {
+            assert_eq!(active, std::ffi::OsStr::new(exact), "wrong isolated case");
+            return false;
+        }
+        fn captured(mut file: std::fs::File) -> String {
+            file.rewind().unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        // 用文件接收两路输出，避免 child.wait() 等待时管道写满。
+        let stdout = tempfile::tempfile().unwrap();
+        let stderr = tempfile::tempfile().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_CASE, exact)
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .args([
+                "--exact",
+                exact,
+                "--test-threads=1",
+                "--format",
+                "pretty",
+                "--color",
+                "never",
+            ])
+            .stdout(Stdio::from(stdout.try_clone().unwrap()))
+            .stderr(Stdio::from(stderr.try_clone().unwrap()))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let status = match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                // Tokio kill() 发送终止后等待回收；取消父测试也由 kill_on_drop 兜底。
+                child.kill().await.unwrap();
+                panic!(
+                    "{exact}: isolated receipt test timed out\n{}\n{}",
+                    captured(stdout),
+                    captured(stderr)
+                );
+            }
+        };
+        let stdout = captured(stdout);
+        let stderr = captured(stderr);
+        let completed = format!("test {exact} ... ok");
+        assert!(
+            status.success()
+                && stdout.lines().any(|line| line == "running 1 test")
+                && stdout.lines().any(|line| line == completed)
+                && stdout.lines().any(|line| line.starts_with(
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"
+                )),
+            "{exact}: isolated receipt test did not pass exactly one selected case ({status})\n{stdout}\n{stderr}"
+        );
+        true
+    }
+
     #[tokio::test]
     async fn r3_create_restore_bf1_00_active_receipt_cannot_be_evicted_and_abandon_frees_it() {
+        if run_receipt_capacity_in_child("native_create_tests::r3_create_restore_bf1_00_active_receipt_cannot_be_evicted_and_abandon_frees_it").await {
+            return;
+        }
         let f = CreateFixture::new(false, false).await;
         f.seed_history("ses_bf1_last_slot");
         let facts = f.attach_delivery(true);
@@ -3181,6 +3270,13 @@ mod native_create_tests {
 
     #[tokio::test]
     async fn r3_create_restore_bf1_01_full_receipts_deny_before_post() {
+        if run_receipt_capacity_in_child(
+            "native_create_tests::r3_create_restore_bf1_01_full_receipts_deny_before_post",
+        )
+        .await
+        {
+            return;
+        }
         let f = CreateFixture::new(true, false).await;
         let _hold = multi_agents_manager_lib::inject::restore_pending::hold_receipts_for_tests(0);
         let (status, body) = f.create().await;
@@ -3192,6 +3288,13 @@ mod native_create_tests {
 
     #[tokio::test]
     async fn r3_create_restore_bf1_02_one_receipt_survives_competing_creates() {
+        if run_receipt_capacity_in_child(
+            "native_create_tests::r3_create_restore_bf1_02_one_receipt_survives_competing_creates",
+        )
+        .await
+        {
+            return;
+        }
         let f = CreateFixture::new(true, false).await;
         let other = CreateFixture::new(true, false).await;
         let _hold = multi_agents_manager_lib::inject::restore_pending::hold_receipts_for_tests(1);
@@ -3216,31 +3319,45 @@ mod native_create_tests {
 
     #[tokio::test]
     async fn r3_create_restore_bf1_03_capacity_refusal_keeps_known_sid_recoverable() {
+        if run_receipt_capacity_in_child("native_create_tests::r3_create_restore_bf1_03_capacity_refusal_keeps_known_sid_recoverable").await {
+            return;
+        }
         let f = CreateFixture::new(false, false).await;
         let _facts = f.attach_delivery(false);
         let request = "7".repeat(32);
         let app = &f.fixture.app;
         let recover = "/m/api/v1/opencode/create-native/recover";
         f.peer.drop_next_create_reply.store(true, Ordering::SeqCst);
-        let (_, body) = post(
+        let (status, body) = post(
             app,
             "/m/api/v1/opencode/create-native",
             COOKIE,
             json!({"requestId":request,"directory":f.directory}).to_string(),
         )
         .await;
-        assert!(serde_json::from_str::<Value>(&body).unwrap()["sessionId"].is_null());
-        let (_, body) = post(
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let lost: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lost["creation"], "unconfirmed", "{body}");
+        assert_eq!(lost.get("sessionId"), Some(&Value::Null), "{body}");
+        f.assert_observed(&["GET /api/info", "POST /api/session"], 1);
+        let (status, body) = f.create_status(COOKIE, &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let persisted: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(persisted["creation"], "unconfirmed", "{body}");
+        assert_eq!(persisted.get("sessionId"), Some(&Value::Null), "{body}");
+        let (status, body) = post(
             app,
             recover,
             COOKIE,
             json!({"requestId":request,"verifyOnly":true}).to_string(),
         )
         .await;
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["sessionId"],
-            f.created_id()
-        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let confirmed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(confirmed["creation"], "created", "{body}");
+        assert_eq!(confirmed["window"], "created", "{body}");
+        assert_eq!(confirmed["sessionId"], f.created_id(), "{body}");
+        f.assert_read_only_recovery();
         let hold = multi_agents_manager_lib::inject::restore_pending::hold_receipts_for_tests(0);
         let (status, body) = post(
             app,
