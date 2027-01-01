@@ -35,6 +35,7 @@ import {
   nativeErrorCode,
   nativeErrorKey,
   newNativeActionId,
+  apiErrorConnectivityStages,
   submitOpenCodeAction,
   verifyOpenCodeActionWithTimeout,
   type ActionView,
@@ -77,8 +78,10 @@ export interface OpenCodeQuestionGroupCardProps {
   sessionId: string;
   bindingToken: string;
   windowIdentity?: string;
+  capabilityRevision?: string;
   form: PendingForm;
   /** 权威视图重读（提交结论 / 409 后让原生投影说话）。 */
+  beginActionConnectivity?: () => (stages: unknown) => void;
   onChanged: () => void;
   /** 表单定案信号（confirmed / settled / 409）：面板据此按 formId **只读回读**官方
    *  状态/答案（R5b）。本卡不保存答案、不把回执当结果；回调只是「该去读了」。 */
@@ -86,6 +89,8 @@ export interface OpenCodeQuestionGroupCardProps {
   /** R3 复审 F1：会话级连接阻断（绑定未确认）时**只锁写不卸载**——草稿与题进度
    *  都在本卡本地状态里，卸载重建会丢答案。默认 false。 */
   writeBlocked?: boolean;
+  suspended?: boolean;
+  concludedActionIds?: ReadonlySet<string>;
 }
 
 /** 受控码 → 用户文案（三级回落，任何一级都不上屏机器串）：与面板同一套判据。 */
@@ -126,17 +131,26 @@ export default function OpenCodeQuestionGroupCard({
   sessionId,
   bindingToken,
   windowIdentity,
+  capabilityRevision,
   form,
+  beginActionConnectivity,
   onChanged,
   onFormSettled,
   writeBlocked = false,
-}: OpenCodeQuestionGroupCardProps): ReactElement {
+  suspended = false,
+  concludedActionIds,
+}: OpenCodeQuestionGroupCardProps): ReactElement | null {
   /** 每组草稿按「会话 + 表单 id」分开存：新组不污染旧组，同一会话里多组互不串味。 */
   const [drafts, setDrafts] = useState<Record<string, StoredDraft>>({});
   const [index, setIndex] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [verifying, setVerifying] = useState(false);
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [lastReceipt, setReceipt] = useState<Receipt | null>(null);
+  // 公共核对区已解除的原动作不再锁住本卡，保留草稿。
+  const receipt =
+    lastReceipt?.kind === "unknown" && concludedActionIds?.has(lastReceipt.actionId)
+      ? null
+      : lastReceipt;
   const [abandoned, setAbandoned] = useState(false);
   /** 同步在途闸：同一帧连点两次都进 handler 时 state 闭包还是旧值。 */
   const submittingRef = useRef(false);
@@ -248,7 +262,7 @@ export default function OpenCodeQuestionGroupCard({
       if (action.state === "confirmed" || action.state === "settled") {
         onFormSettled?.(form.id);
       }
-      if (frozen !== null && (action.state === "confirmed" || action.state === "settled")) {
+      if (frozen !== null && action.state === "confirmed") {
         // 冻结：草稿在提交之后被改过（新对象）就保留，绝不覆盖用户后来输入的文字
         setDrafts((prev) => {
           const cur = prev[draftKey];
@@ -274,6 +288,7 @@ export default function OpenCodeQuestionGroupCard({
       return;
     submittingRef.current = true;
     const frozen = values; // 点击帧冻结：这份快照就是本次提交的全部内容
+    const frozenCapabilityRevision = capabilityRevision;
     const answers = check.answers;
     const actionId = newNativeActionId();
     // 恢复锚：**派发前**就落（只含 id），结果未知时刷新/卸载后仍有只读核对入口
@@ -291,23 +306,32 @@ export default function OpenCodeQuestionGroupCard({
     const myEpoch = epochRef.current;
     setSubmitting(true);
     setReceipt(null);
+    const recordConnectivity = beginActionConnectivity?.();
     try {
-      const action = await submitOpenCodeAction({
-        actionId,
-        sessionId,
-        bindingToken,
-        operation: {
-          kind: "answer",
-          formId: form.id,
-          contextToken: token,
-          answers,
+      const action = await submitOpenCodeAction(
+        {
+          actionId,
+          sessionId,
+          bindingToken,
+          operation: {
+            kind: "answer",
+            formId: form.id,
+            contextToken: token,
+            answers,
+          },
         },
-      });
+        undefined,
+        undefined,
+        windowIdentity,
+        frozenCapabilityRevision
+      );
       if (epochRef.current !== myEpoch) return; // 迟到回执：不落地
+      recordConnectivity?.(action.connectivityStages);
       settle(action, actionId, frozen);
     } catch (e) {
       if (epochRef.current !== myEpoch) return;
       const err = e instanceof ApiError ? e : new ApiError(null, String(e));
+      recordConnectivity?.(apiErrorConnectivityStages(err));
       const code = nativeErrorCode(err);
       if (err.status === 409 && code === "OC_REQUEST_SETTLED") {
         // 原生侧已定案：只呈现原生结果（重读投影），不归因、不重发
@@ -341,8 +365,10 @@ export default function OpenCodeQuestionGroupCard({
       }
     }
   }, [
+    beginActionConnectivity,
     bindingToken,
     canSubmit,
+    capabilityRevision,
     check,
     form.id,
     onChanged,
@@ -391,6 +417,8 @@ export default function OpenCodeQuestionGroupCard({
     setReceipt(null);
     setAbandoned(true);
   }, [draftKey]);
+
+  if (suspended) return null;
 
   // ===== Unsupported：整组只读（不进入任何可写分支）=====
   if (!isFormAnswerable(form)) {
@@ -450,6 +478,8 @@ export default function OpenCodeQuestionGroupCard({
   // 视觉沿用既有蓝色问答卡（InteractiveCard tone="question" + QuestionChoiceRow）：
   // 题干、选项与主按钮的层级和 QuestionCard 一致，只是内容来自原生整组表单。
   const tone = toneTokens("question");
+  const isLastQuestion = current >= fields.length - 1;
+  const actionPillButton = `rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${tone.action}`;
   return (
     <InteractiveCard
       tone="question"
@@ -561,22 +591,22 @@ export default function OpenCodeQuestionGroupCard({
         </p>
       )}
 
-      <div className="mt-1 flex flex-wrap gap-2">
+      <div data-testid="opencode-q-action-row" className="mt-2 flex flex-wrap items-center gap-2">
         <button
           type="button"
           data-testid="opencode-q-prev"
           disabled={current === 0}
           onClick={() => setIndex((i) => Math.max(0, Math.min(i, fields.length - 1) - 1))}
-          className={SMALL_BUTTON}
+          className={actionPillButton}
         >
           {i18n.t("mobile.openCodeNative.questions.prev")}
         </button>
         <button
           type="button"
           data-testid="opencode-q-next"
-          disabled={current >= fields.length - 1}
+          disabled={isLastQuestion}
           onClick={() => setIndex((i) => Math.min(fields.length - 1, i + 1))}
-          className={SMALL_BUTTON}
+          className={actionPillButton}
         >
           {i18n.t("mobile.openCodeNative.questions.next")}
         </button>
@@ -588,6 +618,21 @@ export default function OpenCodeQuestionGroupCard({
         >
           {i18n.t("mobile.openCodeNative.questions.clear")}
         </button>
+        {/* 仅在最后一题且未锁定时显示提交整组，避免前几题误触；
+            单题组自然满足 isLastQuestion。已定案/未确认时写入口真的撤下。 */}
+        {!locked && isLastQuestion && (
+          <button
+            type="button"
+            data-testid="opencode-q-submit"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+            className={actionPillButton}
+          >
+            {submitting
+              ? i18n.t("mobile.openCodeNative.questions.submitting")
+              : i18n.t("mobile.openCodeNative.questions.submit")}
+          </button>
+        )}
       </div>
 
       {/* 缺必答：当场列出（不产生请求） */}
@@ -638,21 +683,6 @@ export default function OpenCodeQuestionGroupCard({
       )}
 
       <div className="mt-1 flex flex-wrap gap-2">
-        {/* 已定案/未确认：**不渲染**提交键（不是禁用），写入口真的撤下；
-            未确认时唯一的出路是上面的只读核对，这里没有重发。 */}
-        {!locked && (
-          <button
-            type="button"
-            data-testid="opencode-q-submit"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-            className={`w-full rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${tone.action}`}
-          >
-            {submitting
-              ? i18n.t("mobile.openCodeNative.questions.submitting")
-              : i18n.t("mobile.openCodeNative.questions.submit")}
-          </button>
-        )}
         <button
           type="button"
           data-testid="opencode-q-abandon"

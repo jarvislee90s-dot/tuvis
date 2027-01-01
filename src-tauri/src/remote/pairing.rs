@@ -98,9 +98,11 @@ pub fn persist_device_with_fingerprint(
         // via 刷新为本次接入通道；name / first_paired_at / revoked 不动
         conn.execute(
             "UPDATE remote_devices
-             SET ua = ?2, origin_ip = ?3, last_seen_at = ?4, via = ?5
+             SET ua = ?2, origin_ip = ?3, last_seen_at = ?4, via = ?5,
+                 validity_gap = CASE WHEN ?4 - last_seen_at > ?6 AND typeof(validity_gap)='integer'
+                                     THEN validity_gap + 1 ELSE validity_gap END
              WHERE id = ?1",
-            rusqlite::params![id, d.ua, d.origin_ip, d.paired_at, d.via],
+            rusqlite::params![id, d.ua, d.origin_ip, d.paired_at, d.via, DEVICE_TTL_MS],
         )
         .map_err(|e| format!("PAIRING_FINGERPRINT_UPDATE_FAIL: persist_device 更新失败: {e}"))?;
         return Ok(id);
@@ -380,8 +382,18 @@ impl DeviceStore {
             Self::Global => &*crate::database::connection::DB,
             Self::Owned(arc) => &**arc,
         };
-        let guard = mutex.try_lock().ok()?;
-        Some(f(&guard))
+        const MAX_RETRIES: usize = 6;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+        for attempt in 0..=MAX_RETRIES {
+            match mutex.try_lock() {
+                Ok(guard) => return Some(f(&guard)),
+                Err(std::sync::TryLockError::WouldBlock) if attempt < MAX_RETRIES => {
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     fn with_core<R>(
@@ -550,6 +562,47 @@ mod tests {
             via: "lan".into(),
             paired_at,
         }
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1c_pairing_boundaries_without_opencode() {
+        let c = memory_conn();
+        c.execute_batch("DROP TABLE opencode_outbox; DROP TABLE opencode_native_actions; CREATE VIEW opencode_outbox AS SELECT * FROM broken_table;").unwrap();
+        let pair = |at| {
+            persist_device_with_fingerprint(&c, &dev("owner", "agent", "display", at), "origin")
+                .unwrap()
+        };
+        let gap = |id| {
+            c.query_row(
+                "SELECT validity_gap FROM remote_devices WHERE id=?1",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pair(1), "owner");
+        assert_eq!(gap("owner"), 0);
+        touch_device(&c, "owner", 50);
+        for at in [51, 51 + DEVICE_TTL_MS, 51 + 2 * DEVICE_TTL_MS] {
+            assert_eq!(pair(at), "owner");
+            assert_eq!(gap("owner"), 0);
+        }
+        assert_eq!(pair(52 + 3 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 1);
+        touch_device(&c, "owner", 53 + 3 * DEVICE_TTL_MS);
+        assert_eq!(pair(53 + 4 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 1);
+        assert_eq!(pair(54 + 5 * DEVICE_TTL_MS), "owner");
+        assert_eq!(gap("owner"), 2);
+        revoke_device(&c, "owner").unwrap();
+        let replacement = dev("replacement", "agent", "display", 55 + 5 * DEVICE_TTL_MS);
+        assert_eq!(
+            persist_device_with_fingerprint(&c, &replacement, "origin").unwrap(),
+            "replacement"
+        );
+        assert_eq!(gap("replacement"), 0);
+        assert_eq!(gap("owner"), 2);
+        assert!(!device_valid(&c, "owner", replacement.paired_at));
     }
 
     /// 评审 B 追加项**变异锚点**：指纹输入（归一化来源）与展示列（真实来源）分离。
@@ -765,5 +818,45 @@ mod tests {
         persist_device(&conn, &dev("d1", "UA", "1.1.1.1", 1000)).unwrap();
         assert_eq!(device_name(&conn, "d1"), "自报名-d1");
         assert_eq!(device_name(&conn, "no-such"), "unknown");
+    }
+
+    #[test]
+    fn try_with_retries_brief_contention_and_succeeds() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(memory_conn()));
+        let store = DeviceStore::Owned(std::sync::Arc::clone(&mutex));
+        let holder = std::sync::Arc::clone(&mutex);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        locked_rx.recv().unwrap();
+        let result = store.try_with(total_rows);
+        handle.join().unwrap();
+        assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn try_with_returns_none_within_bounded_time_on_long_lock() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(memory_conn()));
+        let store = DeviceStore::Owned(std::sync::Arc::clone(&mutex));
+        let holder = std::sync::Arc::clone(&mutex);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let result = store.try_with(total_rows);
+        let elapsed = started.elapsed();
+        assert_eq!(result, None);
+        assert!(
+            elapsed < std::time::Duration::from_millis(110),
+            "try_with waited too long on contention: {elapsed:?}"
+        );
+        handle.join().unwrap();
     }
 }

@@ -75,6 +75,18 @@ function msg(
 }
 
 describe("SessionDetail 窗口元数据显示", () => {
+  it("逐窗内容：独立详情显示未知标题，已知状态不受影响", async () => {
+    installFetch();
+    const row = makeSession({ agentType: "opencode", windowIdentity: "window-123", title: "  " });
+    const { container, unmount } = render(<SessionDetail session={row} onBack={() => {}} />);
+    expect(await screen.findByTestId("native-load-error")).toBeVisible();
+    const header = container.querySelector("header")!;
+    expect(header).toHaveTextContent("标题未知");
+    expect(header).not.toHaveTextContent("回合状态未知");
+    expect(screen.queryByTestId("native-history-switch")).toBeNull();
+    unmount();
+  });
+
   it("已核验窗口使用真实状态颜色且不显示未知提示", () => {
     installFetch();
     const { container } = render(

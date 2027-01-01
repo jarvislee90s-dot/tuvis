@@ -376,6 +376,8 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(screen.queryByTestId("create-platform-unsupported")).toBeNull();
     fireEvent.click(screen.getByTestId("create-submit"));
     expect(screen.getByTestId("create-review-path")).toHaveTextContent(nativeDirectory);
+    expect(screen.getByTestId("create-review-first-message")).toHaveTextContent("不发送首句");
+    expect(screen.queryByTestId("create-review-default-first")).toBeNull();
     expect(createPosts()).toHaveLength(0);
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
@@ -1173,6 +1175,140 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(createPosts()).toEqual([]);
   });
 
+  it.each(["not_sent", "blocked", "pending", "missing"] as const)(
+    "T10a F1 %s 刷新后可明确结束本机核对，下一次提交使用新 ID",
+    async (state) => {
+      let oldId = "";
+      let readUrl = "";
+      routes.nativeCreate = (url, init) => {
+        if (!oldId && init?.method === "POST") {
+          oldId = JSON.parse(String(init.body)).requestId;
+          readUrl = `${nativeCreatePath}?requestId=${oldId}`;
+          if (state !== "not_sent") throw new TypeError("lost reply");
+        } else if (url !== readUrl) {
+          return receipt(JSON.parse(String(init?.body)).requestId, "opened");
+        }
+        if (state === "missing") return new Response(null, { status: 404 });
+        return Response.json({
+          requestId: oldId,
+          directory: nativeDirectory,
+          sessionId: state === "blocked" ? nativeSessionId : null,
+          creation: state === "not_sent" ? state : "unconfirmed",
+          window: state === "pending" ? state : "blocked",
+          firstSentenceStatus: null,
+          reasonCode: "OC_READ_BUSY",
+          reason: "busy",
+        });
+      };
+      installFetch();
+      const sheet = await prepareSubmit();
+      confirmReviewedCreate();
+      await advance(0);
+      expect(nativeCalls()).toEqual([[nativeCreatePath, "POST"]]);
+      expect(localStorage.getItem(nativeRequestKey)).toBe(oldId);
+      sheet.unmount();
+      fetchMock.mockClear();
+      renderNativeSheet();
+      await advance(0);
+      if (state === "not_sent") {
+        fireEvent.click(screen.getByRole("button", { name: "返回编辑" }));
+      } else {
+        expect(screen.queryByText("创建请求未发出")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "结束本机核对" }));
+        expect(localStorage.getItem(nativeRequestKey)).toBe(oldId);
+        fireEvent.click(screen.getByRole("button", { name: "确认结束核对" }));
+      }
+      await advance(0);
+      expect(localStorage.getItem(nativeRequestKey)).toBeNull();
+      expect(nativeCalls()).toEqual([[readUrl, "GET"]]);
+      fireEvent.click(screen.getByTestId("create-tool-opencode"));
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), {
+        target: { value: nativeDirectory },
+      });
+      confirmReviewedCreate();
+      await advance(0);
+      expect(nativeCalls().filter(([, method]) => method === "POST")).toEqual([
+        [nativeCreatePath, "POST"],
+      ]);
+      expect(localStorage.getItem(nativeRequestKey)).not.toBe(oldId);
+      expect(screen.getByRole("status")).toHaveTextContent("桌面窗口已打开");
+    }
+  );
+
+  it("T10a F1 已发后断链结束核对保留首句且不再自动投递", async () => {
+    routes.nativeCreate = () => {
+      throw new TypeError("disconnected");
+    };
+    installFetch();
+    await prepareSubmit();
+    fireEvent.change(screen.getByTestId("create-first-message"), { target: { value: "保留首句" } });
+    confirmReviewedCreate();
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", { name: "结束本机核对" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认结束核对" }));
+    await advance(0);
+    expect(screen.getByTestId("create-first-message")).toHaveValue("保留首句");
+    expect(nativeCalls()).toEqual([[nativeCreatePath, "POST"]]);
+  });
+
+  it("T10a F1 409 无请求号不能证明未发，结束核对不删除另一个请求", async () => {
+    routes.nativeCreate = () => Response.json({ reasonCode: "OC_STORE_FAILED" }, { status: 409 });
+    installFetch();
+    await prepareSubmit();
+    confirmReviewedCreate();
+    await advance(0);
+    expect(localStorage.getItem(nativeRequestKey)).toMatch(/^[0-9a-f]{32}$/);
+    expect(screen.queryByText("创建请求未发出")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "结束本机核对" }));
+    const newId = "e".repeat(32);
+    localStorage.setItem(nativeRequestKey, newId);
+    fireEvent.click(screen.getByRole("button", { name: "确认结束核对" }));
+    await advance(0);
+    expect(localStorage.getItem(nativeRequestKey)).toBe(newId);
+    expect(nativeCalls()).toEqual([[nativeCreatePath, "POST"]]);
+  });
+
+  it.each([false, true])(
+    "T10a F2 异常 ID 刷新后仅可本机清理，其他标签已更换=%s",
+    async (replaced) => {
+      const invalid = "not-a-request-private-value";
+      localStorage.setItem(nativeRequestKey, invalid);
+      routes.nativeCreate = (_url, init) =>
+        receipt(JSON.parse(String(init?.body)).requestId, "opened");
+      installFetch();
+      const sheet = renderNativeSheet();
+      await advance(0);
+      sheet.unmount();
+      renderNativeSheet();
+      await advance(0);
+      expect(screen.getByRole("status")).toHaveTextContent("本机创建记录无效");
+      expect(document.body.textContent).not.toContain(invalid);
+      expect(screen.queryByRole("button", { name: "核对本次创建" })).toBeNull();
+      expect(nativeCalls()).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "结束本机核对" }));
+      if (replaced) localStorage.setItem(nativeRequestKey, "b".repeat(32));
+      fireEvent.click(screen.getByRole("button", { name: "确认结束核对" }));
+      await advance(0);
+      expect(nativeCalls()).toEqual([]);
+      expect(localStorage.getItem(nativeRequestKey)).toBe(replaced ? "b".repeat(32) : null);
+      if (replaced) {
+        expect(screen.getByRole("alert")).toBeInTheDocument();
+        return;
+      }
+      fireEvent.click(screen.getByTestId("create-tool-opencode"));
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), {
+        target: { value: nativeDirectory },
+      });
+      confirmReviewedCreate();
+      await advance(0);
+      expect(nativeCalls()).toEqual([[nativeCreatePath, "POST"]]);
+      expect(localStorage.getItem(nativeRequestKey)).toMatch(/^[a-f0-9]{32}$/);
+      expect(JSON.stringify(fetchMock.mock.calls)).not.toContain(invalid);
+    }
+  );
+
   it("连续点击提交只发送一次原生创建请求", async () => {
     const pending = Promise.withResolvers<Response>();
     routes.nativeCreate = () => pending.promise;
@@ -1240,7 +1376,78 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     expect(screen.getByRole("status")).toHaveTextContent("结果待确认");
   });
 
-  it("已确认会话的窗口待处理时提供「继续窗口与首句」操作", async () => {
+  it.each([
+    ["not_sent", "首句未发送"],
+    ["queued", "首句在兔维斯本地排队"],
+    ["acknowledged", "OpenCode 已受理首句，等待确认送达"],
+    ["unconfirmed", "首句送达结果未知，请核对原请求"],
+    [undefined, "首句送达结果未知，请核对原请求"],
+  ] as const)("T10c 开窗后的 %s 首句跨刷新只核对原请求", async (state, text) => {
+    const requestId = "f".repeat(32);
+    localStorage.setItem(nativeRequestKey, requestId);
+    routes.nativeCreate = () =>
+      Response.json({
+        requestId,
+        sessionId: nativeSessionId,
+        directory: nativeDirectory,
+        creation: "created",
+        window: "opened",
+        firstSentenceStatus: state,
+        reasonCode: null,
+        reason: null,
+      });
+    installFetch();
+    renderNativeSheet();
+    await advance(0);
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.queryByText("开始另一次新建")).toBeNull();
+    expect(screen.queryByText("继续窗口与首句")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "核对本次创建" }));
+    await advance(0);
+    expect(nativeCalls()).toEqual(
+      Array(2).fill([nativeCreatePath + "?requestId=" + requestId, "GET"])
+    );
+    fireEvent.click(screen.getByRole("button", { name: "结束本机核对" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认结束核对" }));
+    await advance(0);
+    expect(localStorage.getItem(nativeRequestKey)).toBeNull();
+    expect(nativeCalls()).toHaveLength(2);
+  });
+
+  it("T10c 首句确认迟到不能解开另一个请求或导航到同 SID 旁窗", async () => {
+    const id = "a".repeat(32);
+    const replacement = "b".repeat(32);
+    localStorage.setItem(nativeRequestKey, id);
+    const delayed = Promise.withResolvers<Response>();
+    let reads = 0;
+    const opened = (state: string) =>
+      Response.json({
+        requestId: id,
+        sessionId: nativeSessionId,
+        directory: nativeDirectory,
+        creation: "created",
+        window: "opened",
+        windowIdentity: "original-physical-window",
+        firstSentenceStatus: state,
+        reasonCode: null,
+        reason: null,
+      });
+    routes.nativeCreate = () => (++reads === 1 ? opened("unconfirmed") : delayed.promise);
+    installFetch();
+    renderNativeSheet();
+    await advance(0);
+    expect(screen.queryByText("查看会话")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "核对本次创建" }));
+    localStorage.setItem(nativeRequestKey, replacement);
+    delayed.resolve(opened("confirmed"));
+    await advance(0);
+    expect(screen.queryByText("首句已在 OpenCode 中确认送达")).toBeNull();
+    expect(screen.queryByText("开始另一次新建")).toBeNull();
+    expect(localStorage.getItem(nativeRequestKey)).toBe(replacement);
+    expect(nativeCalls()).toEqual(Array(2).fill([nativeCreatePath + "?requestId=" + id, "GET"]));
+  });
+
+  it("已确认会话的窗口待处理时只提供继续窗口操作", async () => {
     routes.nativeCreate = (_url, init) => {
       const { requestId } = JSON.parse(String(init?.body));
       return Response.json({
@@ -1262,7 +1469,7 @@ describe("CreateSessionSheet OpenCode 原生创建", () => {
     confirmReviewedCreate();
     await advance(0);
 
-    expect(screen.getByRole("button", { name: "继续窗口与首句" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "继续核对或打开原窗口" })).toBeEnabled();
   });
 
   it("重新挂载后按保存的请求 ID 仅读取并查看原会话", async () => {

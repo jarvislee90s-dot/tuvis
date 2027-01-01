@@ -596,6 +596,7 @@ export interface OpenCodeBridgeRuntimeStatus {
   location: string | null;
   peerPid: number | null;
   livePeerCount?: number;
+  v1UpgradeRequired?: boolean;
   lastError: string | null;
 }
 
@@ -605,6 +606,8 @@ export interface OpenCodeBridgeView {
   bridgeManagementSupported?: boolean;
   install: OpenCodeBridgeInstallStatus;
   bridge: OpenCodeBridgeRuntimeStatus | null;
+  /** 当前 HTTP 监听与队列消费者的令牌一致。旧版本未提供时保持未知。 */
+  generationReady?: boolean;
   reloadTriggered: boolean;
   reloadError: string | null;
 }
@@ -620,6 +623,7 @@ export const reloadOpenCodeBridge = () => invoke<OpenCodeBridgeView>("opencode_b
 
 export interface OpenCodeRemoteStatus {
   enabled: boolean;
+  preferenceSet?: boolean;
   observer: OpenCodeObserverStatus | OpenCodeObserverRoots | null;
   bridge: OpenCodeBridgeView;
   issues?: string[];
@@ -632,3 +636,20 @@ export const repairOpenCodeRemotePlugins = () =>
   invoke<OpenCodeRemoteStatus>("opencode_remote_repair_plugins");
 export const uninstallOpenCodeRemotePlugins = () =>
   invoke<OpenCodeRemoteStatus>("opencode_remote_uninstall_plugins");
+
+/** 仅核对本机账本，不依赖远程监听、原窗或设备在线。 */
+export async function reviewOpenCodeRevokedArchive(revision?: string): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const request =
+      revision === undefined
+        ? invoke("opencode_revoked_archive_review")
+        : invoke("opencode_revoked_archive_confirm", { revision });
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error("OpenCode archive timeout")), 15000);
+    });
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -531,7 +531,14 @@ async fn windows_seal_rejects_other_session_on_declared_prompt_path() {
         .await
         .unwrap_or_else(|err| panic!("A connection preparation failed: {err:?}"));
     let sealed_a = client_a
-        .seal_windows_action(connection_a, &contract_a, intent_a, location, project_id)
+        .seal_windows_action(
+            connection_a,
+            &contract_a,
+            intent_a,
+            location,
+            project_id,
+            |_, _| {},
+        )
         .await
         .unwrap_or_else(|err| panic!("matching A intent must seal: {err:?}"));
     drop(sealed_a);
@@ -572,7 +579,14 @@ async fn windows_seal_rejects_other_session_on_declared_prompt_path() {
         .await
         .unwrap_or_else(|err| panic!("B connection preparation failed: {err:?}"));
     let result = client_b
-        .seal_windows_action(connection_b, &contract_b, intent_b, location, project_id)
+        .seal_windows_action(
+            connection_b,
+            &contract_b,
+            intent_b,
+            location,
+            project_id,
+            |_, _| {},
+        )
         .await;
     let error = match result {
         Ok(sealed) => {
@@ -617,7 +631,14 @@ async fn assert_invalid_seal_rejected(mutate: impl FnOnce(&mut WindowsWriteInten
         .await
         .expect("contract preparation must succeed");
     let result = client
-        .seal_windows_action(connection, &verified_contract, intent, location, project_id)
+        .seal_windows_action(
+            connection,
+            &verified_contract,
+            intent,
+            location,
+            project_id,
+            |_, _| {},
+        )
         .await;
     assert!(result.is_err(), "invalid intent must be rejected");
     drop(result);

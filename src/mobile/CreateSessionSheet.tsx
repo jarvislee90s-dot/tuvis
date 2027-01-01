@@ -453,8 +453,9 @@ export default function CreateSessionSheet({
     toolBlocked ||
     platformUnsupported ||
     (step === "review" && reviewHostId !== hostId);
-  // 核对页展示的实际首句：留空 → 后端缺省 hi（本地显式展示，不让默认值隐形）
-  const outgoingFirstMessage = firstMessage.trim() || "hi";
+  // macOS 原生创建允许只开窗，终端创建的空首句仍沿用默认问候。
+  const optionalNativeFirst = tool === "opencode" && hostPlatform === "macos";
+  const outgoingFirstMessage = firstMessage.trim() || (optionalNativeFirst ? "" : "hi");
   // 核对页只在有效路径时可达（handleReview 已拦截空路径）；TS 收窄用
   const reviewPath = effectivePath ?? "";
   const reviewHostName = hostName?.trim()
@@ -1355,7 +1356,7 @@ export default function CreateSessionSheet({
                       )}
                     </section>
 
-                    {/* 首句：占位 hi；留空 → 核对页显式展示默认 hi、请求体省键 */}
+                    {/* 首句是否有缺省值取决于实际创建通道。 */}
                     <section className="mb-4">
                       <h3 className="mb-2 text-sm font-medium">
                         {i18n.t("mobile.create.sectionFirstMessage")}
@@ -1363,13 +1364,19 @@ export default function CreateSessionSheet({
                       <input
                         type="text"
                         data-testid="create-first-message"
-                        placeholder="hi"
+                        placeholder={
+                          optionalNativeFirst ? i18n.t("mobile.create.nativeFirstEmpty") : "hi"
+                        }
                         value={firstMessage}
                         onChange={(e) => setFirstMessage(e.target.value)}
                         className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
                       />
                       <p className="mt-1 text-xs text-[var(--mut)]">
-                        {i18n.t("mobile.create.firstMessageHint")}
+                        {i18n.t(
+                          optionalNativeFirst
+                            ? "mobile.create.nativeFirstOptional"
+                            : "mobile.create.firstMessageHint"
+                        )}
                       </p>
                     </section>
 
@@ -1736,10 +1743,14 @@ function forgetOpenCodePendingId(directory: string, id: string): boolean {
   return writeOpenCodePendingMap(map);
 }
 
-function readStoredOpenCodeRequest(): string | null {
+// 非空异常值也占用本机记录。原值仅用于比对清理，永不展示或作为请求 ID。
+function nativeCreateAnchor(value: string | null) {
+  return value ? { stored: value, requestId: /^[a-f0-9]{32}$/.test(value) ? value : null } : null;
+}
+
+function readStoredOpenCodeRequest() {
   try {
-    const value = globalThis.localStorage.getItem(OPENCODE_CREATE_REQUEST_STORAGE);
-    return value && /^[a-f0-9]{32}$/.test(value) ? value : null;
+    return nativeCreateAnchor(globalThis.localStorage.getItem(OPENCODE_CREATE_REQUEST_STORAGE));
   } catch {
     return null;
   }
@@ -1786,9 +1797,12 @@ function OpenCodeCreateFlow({
   const tool = "opencode";
   const [epoch] = useState(currentPairingEpoch);
   const [submitting, setSubmitting] = useState(false);
-  const [nativeRequestId, setNativeRequestId] = useState(readStoredOpenCodeRequest);
+  const [nativeAnchor, setNativeAnchor] = useState(readStoredOpenCodeRequest);
+  const nativeRequestId = nativeAnchor?.requestId;
+  const initialRequestId = useRef(nativeRequestId);
   const [nativeReceipt, setNativeReceipt] = useState<OpenCodeCreateReceipt | null>(null);
   const [nativeMissing, setNativeMissing] = useState(false);
+  const [confirmEndCheck, setConfirmEndCheck] = useState(false);
   const [nativePreview, setNativePreview] = useState<OpenCodeCreatePreview | null>(null);
   const nativeWriteInFlight = useRef(false);
   const windowRequest = useRef<{ directory: string; id: string } | null>(null);
@@ -1877,39 +1891,66 @@ function OpenCodeCreateFlow({
     }
     return true;
   }, []);
-  const clearNativeRequest = useCallback(() => {
-    globalThis.localStorage.removeItem(OPENCODE_CREATE_REQUEST_STORAGE);
-    setNativeRequestId(null);
+  const clearNativeRequest = useCallback((expected: string) => {
+    try {
+      const stored = globalThis.localStorage.getItem(OPENCODE_CREATE_REQUEST_STORAGE);
+      if (stored !== null && stored !== expected) throw new Error("request changed");
+      globalThis.localStorage.removeItem(OPENCODE_CREATE_REQUEST_STORAGE);
+      if (globalThis.localStorage.getItem(OPENCODE_CREATE_REQUEST_STORAGE) !== null)
+        throw new Error("request retained");
+    } catch {
+      setFormError(i18n.t("mobile.create.pendingClearFailed"));
+      return false;
+    }
+    operationGen.current += 1;
+    setConfirmEndCheck(false);
+    setNativeAnchor(null);
     setNativeReceipt(null);
     setNativePreview(null);
     setNativeMissing(false);
     setFormError(null);
+    return true;
   }, []);
 
   useEffect(() => {
-    const requestId = readStoredOpenCodeRequest();
+    const requestId = initialRequestId.current;
     if (!requestId) return;
     let current = true;
+    const gen = operationGen.current;
     readOpenCodeCreateReceipt(requestId)
       .then((receipt) => {
-        if (!current || nativeWriteInFlight.current) return;
+        if (
+          !current ||
+          nativeWriteInFlight.current ||
+          gen !== operationGen.current ||
+          readStoredOpenCodeRequest()?.requestId !== requestId ||
+          !isPairingEpochCurrent(epoch)
+        )
+          return;
         setNativeReceipt(receipt);
         setNativeMissing(receipt === null);
       })
       .catch(() => {
-        if (current) setFormError(i18n.t("mobile.create.nativeCheckFailed"));
+        if (current && gen === operationGen.current)
+          setFormError(i18n.t("mobile.create.nativeCheckFailed"));
       });
     return () => {
       current = false;
     };
-  }, []);
+  }, [epoch]);
+
+  const ownsNativeRequest = (id: string) =>
+    isPairingEpochCurrent(epoch) && readStoredOpenCodeRequest()?.requestId === id;
 
   const checkNativeRequest = async (
     recover: boolean,
     candidateToken?: string,
     verifyOnly = false
   ) => {
-    if (!nativeRequestId || nativeWriteInFlight.current) return;
+    if (!nativeRequestId || nativeWriteInFlight.current || !ownsNativeRequest(nativeRequestId))
+      return;
+    const gen = ++operationGen.current;
+    setConfirmEndCheck(false);
     nativeWriteInFlight.current = true;
     setSubmitting(true);
     setFormError(null);
@@ -1917,9 +1958,11 @@ function OpenCodeCreateFlow({
       const receipt = recover
         ? await recoverOpenCodeCreatedSession(nativeRequestId, candidateToken, verifyOnly)
         : await readOpenCodeCreateReceipt(nativeRequestId);
+      if (gen !== operationGen.current || !ownsNativeRequest(nativeRequestId)) return;
       setNativeReceipt(receipt);
       setNativeMissing(receipt === null);
     } catch (error) {
+      if (gen !== operationGen.current || !ownsNativeRequest(nativeRequestId)) return;
       setFormError(
         i18n.t(
           error instanceof ApiError && error.status === 403
@@ -1934,13 +1977,19 @@ function OpenCodeCreateFlow({
   };
 
   const previewNativeRecovery = async () => {
-    if (!nativeRequestId || nativeWriteInFlight.current) return;
+    if (!nativeRequestId || nativeWriteInFlight.current || !ownsNativeRequest(nativeRequestId))
+      return;
+    const gen = ++operationGen.current;
+    setConfirmEndCheck(false);
     nativeWriteInFlight.current = true;
     setSubmitting(true);
     setFormError(null);
     try {
-      setNativePreview(await previewOpenCodeCreateRecovery(nativeRequestId));
+      const preview = await previewOpenCodeCreateRecovery(nativeRequestId);
+      if (gen !== operationGen.current || !ownsNativeRequest(nativeRequestId)) return;
+      setNativePreview(preview);
     } catch {
+      if (gen !== operationGen.current || !ownsNativeRequest(nativeRequestId)) return;
       setFormError(i18n.t("mobile.create.nativeCheckFailed"));
     } finally {
       nativeWriteInFlight.current = false;
@@ -1956,7 +2005,7 @@ function OpenCodeCreateFlow({
       !effectivePath ||
       nativeWriteInFlight.current ||
       requestVerify ||
-      nativeRequestId
+      nativeAnchor
     )
       return;
     // 图2 恢复的同目录 pending 必须先核对释放；即使重新配对（设备 cookie 换了）
@@ -2027,15 +2076,29 @@ function OpenCodeCreateFlow({
           return;
         }
         if (useNative) {
+          const stored = nativeCreateAnchor(
+            globalThis.localStorage.getItem(OPENCODE_CREATE_REQUEST_STORAGE)
+          );
+          if (stored) {
+            setNativeAnchor(stored);
+            setNativeReceipt(null);
+            return;
+          }
           const requestId = newOpenCodeCreateRequestId();
           globalThis.localStorage.setItem(OPENCODE_CREATE_REQUEST_STORAGE, requestId);
-          setNativeRequestId(requestId);
+          setNativeAnchor(nativeCreateAnchor(requestId));
           setNativeMissing(false);
           const receipt = await createOpenCodeNativeSession(
             requestId,
             effectivePath,
             firstMessage.trim()
           );
+          if (
+            gen !== operationGen.current ||
+            readStoredOpenCodeRequest()?.requestId !== requestId ||
+            !isPairingEpochCurrent(epoch)
+          )
+            return;
           setNativeReceipt(receipt);
           return;
         }
@@ -2165,9 +2228,8 @@ function OpenCodeCreateFlow({
         (e.status === 400 || e.status === 409) &&
         !e.data?.requestId
       ) {
-        // 结构化前置拒绝发生在创建账本占位前，表单可修改后重新提交。
+        // 缺原请求号的错误不能证明未发，保留本机核对入口。
         if (typeof e.data?.reasonCode === "string") {
-          clearNativeRequest();
           setFormError(
             e.data.reasonCode === "OC_STORE_FAILED"
               ? i18n.t("mobile.create.nativeCheckFailed")
@@ -2206,14 +2268,13 @@ function OpenCodeCreateFlow({
   }, [
     effectivePath,
     firstMessage,
-    clearNativeRequest,
     releasePending,
     reviewing,
     disabled,
     epoch,
     hostId,
     requestVerify,
-    nativeRequestId,
+    nativeAnchor,
   ]);
 
   /** 终态/失效/取消 → 回表单（已填项保留）；msg 为中性提示（取消跟踪用） */
@@ -2376,8 +2437,7 @@ function OpenCodeCreateFlow({
 
   // 进入已有记录的目录时只读核对一次。短延时避免输入路径时逐字发请求。
   useEffect(() => {
-    if (tool !== "opencode" || !effectivePath || taskId !== null || nativeRequestId !== null)
-      return;
+    if (tool !== "opencode" || !effectivePath || taskId !== null || nativeAnchor !== null) return;
     const id = readOpenCodePendingId(effectivePath);
     if (!id) return;
     const gen = operationGen.current;
@@ -2395,7 +2455,7 @@ function OpenCodeCreateFlow({
       void checkRequestStatus(target);
     }, 350);
     return () => clearTimeout(timer);
-  }, [tool, effectivePath, taskId, nativeRequestId, checkRequestStatus]);
+  }, [tool, effectivePath, taskId, nativeAnchor, checkRequestStatus]);
 
   /** 结束本机跟踪不重发。unknown 仍是未知，另建只能由后续表单提交发起。 */
   const finishRequestCheck = useCallback(() => {
@@ -2633,20 +2693,19 @@ function OpenCodeCreateFlow({
   }, [phase, sessionId]);
 
   useEffect(() => {
-    onActivityChange?.(submitting || taskId !== null || !!nativeRequestId || !!requestVerify);
-  }, [onActivityChange, submitting, taskId, nativeRequestId, requestVerify]);
+    onActivityChange?.(submitting || taskId !== null || !!nativeAnchor || !!requestVerify);
+  }, [onActivityChange, submitting, taskId, nativeAnchor, requestVerify]);
   useEffect(() => {
     onLockedChange(!!requestVerify);
-    onNativeRecoveryChange(!!nativeRequestId);
+    onNativeRecoveryChange(!!nativeAnchor);
     // 只在本次核对或提交结果到达时回到填写页。再次进入核对不能被旧错误弹回。
-    if (!submitting && taskId === null && !nativeRequestId && (requestVerify || formError))
-      onBack();
+    if (!submitting && taskId === null && !nativeAnchor && (requestVerify || formError)) onBack();
   }, [
     onLockedChange,
     onNativeRecoveryChange,
     submitting,
     taskId,
-    nativeRequestId,
+    nativeAnchor,
     requestVerify,
     formError,
     onBack,
@@ -2664,25 +2723,64 @@ function OpenCodeCreateFlow({
     },
     [onLockedChange, onActivityChange]
   );
-  if (!reviewing && !nativeRequestId && !requestVerify && !formError && !notice) return null;
+  if (!reviewing && !nativeAnchor && !requestVerify && !formError && !notice) return null;
   const activeHint = <ActiveHint />;
+  const notSent = nativeReceipt?.creation === "not_sent";
+  const completed =
+    nativeReceipt?.creation === "created" &&
+    !!nativeReceipt.sessionId &&
+    nativeReceipt.window === "opened" &&
+    (nativeReceipt.firstSentenceStatus === null ||
+      nativeReceipt.firstSentenceStatus === "confirmed");
+  const firstStatus = nativeReceipt?.firstSentenceStatus;
+  const firstLabel =
+    firstStatus === "confirmed"
+      ? "nativeFirstSent"
+      : firstStatus === "not_sent" || firstStatus === "not_accepted"
+        ? "nativeFirstNotSent"
+        : firstStatus === "queued"
+          ? "nativeFirstQueued"
+          : firstStatus === "acknowledged"
+            ? "nativeFirstAccepted"
+            : firstStatus === "pending"
+              ? "nativeFirstPending"
+              : "nativeFirstUnknown";
+  const matchingSessions = boardSessions.filter(
+    (item) =>
+      item.id === nativeReceipt?.sessionId &&
+      item.agentType === "opencode" &&
+      (nativeReceipt?.windowIdentity
+        ? item.windowIdentity === nativeReceipt.windowIdentity
+        : !item.windowIdentity)
+  );
+  const openedSession = matchingSessions.length === 1 ? matchingSessions[0] : null;
+  const finishCheck = () => {
+    if (!nativeAnchor || nativeWriteInFlight.current || !clearNativeRequest(nativeAnchor.stored))
+      return;
+    onBack();
+  };
   return (
     <div
       className={
-        reviewing || nativeRequestId
+        reviewing || nativeAnchor
           ? "min-h-0 flex-1 overflow-y-auto px-4 py-4"
           : "max-h-[40%] overflow-y-auto px-4 pt-3"
       }
     >
-      {nativeRequestId ? (
+      {nativeAnchor ? (
         <section className="space-y-3" data-testid="opencode-create-receipt">
           <p role="status" className="font-medium">
             {i18n.t(
-              `mobile.create.nativeWindow.${
-                nativeReceipt?.creation === "unconfirmed" && nativeReceipt.window === "created"
-                  ? "pending"
-                  : (nativeReceipt?.window ?? "pending")
-              }`
+              !nativeRequestId
+                ? "mobile.create.nativeInvalidRecord"
+                : notSent
+                  ? "mobile.create.nativeNotSent"
+                  : `mobile.create.nativeWindow.${
+                      nativeReceipt?.creation === "unconfirmed" &&
+                      nativeReceipt.window === "created"
+                        ? "pending"
+                        : (nativeReceipt?.window ?? "pending")
+                    }`
             )}
           </p>
           {nativeReceipt?.directory && (
@@ -2692,16 +2790,14 @@ function OpenCodeCreateFlow({
             <p className="text-xs break-all text-[var(--mut)]">{nativeReceipt.sessionId}</p>
           )}
           {nativeReceipt?.reason && <p className="text-sm">{nativeReceipt.reason}</p>}
-          {nativeReceipt?.firstSentenceStatus && (
-            <p className="text-sm">
-              {i18n.t(
-                nativeReceipt.firstSentenceStatus === "confirmed"
-                  ? "mobile.create.nativeFirstSent"
-                  : "mobile.create.nativeFirstPending"
-              )}
-            </p>
+          {!notSent && nativeReceipt && firstStatus !== null && (
+            <p className="text-sm">{i18n.t(`mobile.create.${firstLabel}`)}</p>
+          )}
+          {!notSent && nativeReceipt?.reasonCode && !nativeReceipt.reason && (
+            <p className="text-xs break-all">{nativeReceipt.reasonCode}</p>
           )}
           {nativeReceipt?.sessionId &&
+            nativeReceipt.window !== "opened" &&
             nativeReceipt.reasonCode === "OC_GENERATION_MISMATCH" &&
             !nativePreview && (
               <button
@@ -2742,65 +2838,90 @@ function OpenCodeCreateFlow({
               {formError}
             </p>
           )}
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() =>
-              void checkNativeRequest(
-                nativeReceipt?.creation === "unconfirmed" && nativeReceipt.window !== "blocked",
-                undefined,
-                true
-              )
-            }
-            className="rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
-          >
-            {i18n.t("mobile.create.nativeCheck")}
-          </button>
-          {nativeReceipt?.sessionId && nativeReceipt.window !== "blocked" && (
+          {nativeRequestId && (
             <button
               type="button"
               disabled={submitting}
-              onClick={() => void checkNativeRequest(true)}
-              className="ml-2 rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
+              onClick={() =>
+                void checkNativeRequest(
+                  nativeReceipt?.creation === "unconfirmed" && nativeReceipt.window !== "blocked",
+                  undefined,
+                  true
+                )
+              }
+              className="rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
             >
-              {i18n.t("mobile.create.nativeCheckWindow")}
+              {i18n.t("mobile.create.nativeCheck")}
             </button>
           )}
-          {nativeReceipt?.sessionId &&
-            boardSessions.find(
-              (session) =>
-                session.id === nativeReceipt.sessionId && session.agentType === "opencode"
-            ) && (
+          {nativeReceipt?.creation === "created" &&
+            nativeReceipt.sessionId &&
+            nativeReceipt.window !== "blocked" &&
+            nativeReceipt.window !== "opened" && (
               <button
                 type="button"
-                className="block text-sm underline"
-                onClick={() => {
-                  const session = boardSessions.find(
-                    (item) => item.id === nativeReceipt.sessionId && item.agentType === "opencode"
-                  );
-                  if (session) {
-                    onOpenSession?.(session);
-                    onClose();
-                  }
-                }}
+                disabled={submitting}
+                onClick={() => void checkNativeRequest(true)}
+                className="ml-2 rounded-[var(--rr)] border border-[var(--cb)] px-3 py-2 text-sm"
               >
-                {i18n.t("mobile.create.nativeViewSession")}
+                {i18n.t("mobile.create.nativeCheckWindow")}
               </button>
             )}
-          {nativeReceipt?.window === "opened" &&
-            (!nativeReceipt.firstSentenceStatus ||
-              nativeReceipt.firstSentenceStatus === "confirmed") && (
-              <button
-                type="button"
-                className="block text-sm underline"
-                onClick={() => {
-                  clearNativeRequest();
-                  onBack();
-                }}
-              >
-                {i18n.t("mobile.create.nativeNew")}
-              </button>
-            )}
+          {openedSession && (
+            <button
+              type="button"
+              className="block text-sm underline"
+              onClick={() => {
+                onOpenSession?.(openedSession);
+                onClose();
+              }}
+            >
+              {i18n.t("mobile.create.nativeViewSession")}
+            </button>
+          )}
+          {completed || notSent ? (
+            <button
+              type="button"
+              disabled={submitting}
+              className="block text-sm underline"
+              onClick={finishCheck}
+            >
+              {i18n.t(notSent ? "mobile.create.nativeEdit" : "mobile.create.nativeNew")}
+            </button>
+          ) : (
+            <div className="space-y-2 text-sm">
+              <p>{i18n.t("mobile.create.nativeEndHint")}</p>
+              {confirmEndCheck ? (
+                <div className="flex gap-4">
+                  <button
+                    type="button"
+                    className="underline"
+                    disabled={submitting}
+                    onClick={finishCheck}
+                  >
+                    {i18n.t("mobile.create.nativeEndConfirm")}
+                  </button>
+                  <button
+                    type="button"
+                    className="underline"
+                    disabled={submitting}
+                    onClick={() => setConfirmEndCheck(false)}
+                  >
+                    {i18n.t("mobile.create.nativeKeepChecking")}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="underline"
+                  disabled={submitting}
+                  onClick={() => setConfirmEndCheck(true)}
+                >
+                  {i18n.t("mobile.create.nativeEnd")}
+                </button>
+              )}
+            </div>
+          )}
         </section>
       ) : taskId === null ? (
         <>
@@ -2947,9 +3068,9 @@ function OpenCodeCreateFlow({
                     data-testid="create-review-first-message"
                     className="mt-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm break-all whitespace-pre-wrap select-all"
                   >
-                    {outgoingFirstMessage}
+                    {outgoingFirstMessage || i18n.t("mobile.create.nativeFirstEmpty")}
                   </div>
-                  {firstMessage.trim() === "" && (
+                  {outgoingFirstMessage && firstMessage.trim() === "" && (
                     <p
                       data-testid="create-review-default-first"
                       className="mt-1 text-xs text-[var(--mut)]"

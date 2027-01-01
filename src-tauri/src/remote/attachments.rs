@@ -505,12 +505,42 @@ pub(super) fn write_attachment_with_cancellation(
     }
 }
 
+/// 仅测试：暂存落盘后、成功发布后各通知一次，按独立测试项目隔离。
+#[cfg(all(target_os = "macos", any(test, feature = "opencode-coordinator-tests")))]
+pub mod publish_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Checkpoint = Arc<dyn Fn(bool) + Send + Sync>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Checkpoint>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    pub struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub fn watch(root: &Path, hook: Checkpoint) -> Guard {
+        let key = root.to_owned();
+        assert!(HOOKS.lock().unwrap().insert(key.clone(), hook).is_none());
+        Guard(key)
+    }
+    pub(super) fn reached(root: &Path, published: bool) {
+        let hook = HOOKS.lock().unwrap().get(root).cloned();
+        if let Some(hook) = hook {
+            hook(published)
+        }
+    }
+}
+
 /// 原生逐窗上传发布前复核的拒绝原因（设备 / 本地库）。
 ///
 /// 与 IO 失败分开：调用方需要把「设备确定无效」映射成 403，把「读不出设备
 /// 状态」映射成 500，不能互相冒充。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePublishRefusal {
+    /// 原窗、服务或路由在暂存期间变化。
+    Scope(&'static str),
     /// 设备在写盘前或发布前被吊销 / 超出 TTL：不得留下任何可用副本。
     DeviceRevoked,
     /// 本地库读取失败：不冒充「设备无效」，按存储故障拒绝。
@@ -530,6 +560,9 @@ impl std::fmt::Display for NativeWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NativeWriteError::Io(error) => write!(f, "native attachment io error: {error}"),
+            NativeWriteError::Refused(NativePublishRefusal::Scope(code)) => {
+                write!(f, "native attachment publish refused: {code}")
+            }
             NativeWriteError::Refused(NativePublishRefusal::DeviceRevoked) => {
                 write!(f, "native attachment publish refused: device revoked")
             }
@@ -586,6 +619,32 @@ pub(crate) fn open_project_root(
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)?;
     let (volume_serial, file_id) = handle_identity(&directory)?;
+    Ok((
+        directory,
+        ProjectRootIdentity {
+            volume_serial: format!("{volume_serial:08x}"),
+            file_id: format!("{file_id:016x}"),
+        },
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_project_root(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, ProjectRootIdentity)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = directory.metadata()?;
+    let volume_serial = meta.dev() as u32;
+    let file_id = meta.ino();
+    if file_id == 0 {
+        return Err(std::io::Error::other(
+            "attachment project root identity unavailable",
+        ));
+    }
     Ok((
         directory,
         ProjectRootIdentity {
@@ -654,6 +713,25 @@ impl Drop for NativeAttachmentCopy {
         if self.committed {
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // 仅当路径当前仍指向同一 `(dev, ino)` 文件时才 unlink，避免误删被替换的新文件。
+            let matches_held = match (self.file.metadata(), std::fs::symlink_metadata(&self.path)) {
+                (Ok(held), Ok(path_meta)) => {
+                    !path_meta.file_type().is_symlink()
+                        && held.dev() == path_meta.dev()
+                        && held.ino() == path_meta.ino()
+                }
+                _ => false,
+            };
+            if matches_held {
+                if let Err(error) = std::fs::remove_file(&self.path) {
+                    log::warn!("native attachment copy rollback failed: {error}");
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Err(error) = delete_held_file(&self.file) {
             log::warn!("native attachment copy rollback failed: {error}");
         }
@@ -727,11 +805,168 @@ fn delete_held_file(file: &std::fs::File) -> std::io::Result<()> {
     .map_err(|_| std::io::Error::last_os_error())
 }
 
-/// 非 Windows：逐窗原生上传只在 Windows 签发（写函数恒拒绝，副本结构不会被
-/// 构造）；保持零删除而不是按路径盲删。
-#[cfg(not(windows))]
+/// 非 Windows：若未发生锚定发布，不执行盲删；macOS 逐窗上传的未提交副本回滚由
+/// [`write_native_window_attachment`] 内同路径 `(dev, ino)` 核验后再 unlink。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn delete_held_file(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_open_dir_nofollow(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if create && !path.exists() {
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let sym = std::fs::symlink_metadata(path)?;
+    if sym.file_type().is_symlink() || !sym.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "attachment directory must not be a symlink",
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// macOS 原生逐窗上传的**锚定落盘**（`O_NOFOLLOW` + `(st_dev, st_ino)` 核验 + `0o400` +
+/// 原子硬链不覆盖发布）。
+#[cfg(target_os = "macos")]
+pub fn write_native_window_attachment(
+    cwd: &Path,
+    session_id: &str,
+    raw_name: &str,
+    bytes: &[u8],
+    before_publish: &(dyn Fn() -> Result<(), NativePublishRefusal> + Send + Sync),
+) -> Result<NativeAttachmentCopy, NativeWriteError> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::path::Component;
+
+    if !matches!(
+        Path::new(session_id)
+            .components()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [Component::Normal(_)]
+    ) || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.chars().any(char::is_whitespace)
+    {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid session id",
+        )));
+    }
+    let project = std::fs::canonicalize(cwd).map_err(NativeWriteError::Io)?;
+    if project != cwd || !project.is_dir() {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::PermissionDenied,
+            "attachment project directory is not canonical",
+        )));
+    }
+    let (_root_handle, root_identity) =
+        open_project_root(&project).map_err(NativeWriteError::Io)?;
+    let attach_root = project.join(".tuvis-attachments");
+    let _attach_dir = macos_open_dir_nofollow(&attach_root, true).map_err(NativeWriteError::Io)?;
+    let staging_dir = attach_root.join(".staging");
+    let _staging_handle =
+        macos_open_dir_nofollow(&staging_dir, true).map_err(NativeWriteError::Io)?;
+    let session_dir = attach_root.join(session_id);
+    let session_handle =
+        macos_open_dir_nofollow(&session_dir, true).map_err(NativeWriteError::Io)?;
+    let session_meta = session_handle.metadata().map_err(NativeWriteError::Io)?;
+
+    // 在 .staging 创建随机独占暂存文件（0600 → 写毕改 0400）。
+    let mut nonce = [0u8; 12];
+    rand::fill(&mut nonce);
+    let stage_name = format!(
+        ".upload-{}",
+        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let stage_path = staging_dir.join(&stage_name);
+    let mut staged_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&stage_path)
+        .map_err(NativeWriteError::Io)?;
+    struct StageGuard(PathBuf);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _stage_guard = StageGuard(stage_path.clone());
+    staged_file.write_all(bytes).map_err(NativeWriteError::Io)?;
+    staged_file
+        .set_permissions(std::fs::Permissions::from_mode(0o400))
+        .map_err(NativeWriteError::Io)?;
+    staged_file.sync_all().map_err(NativeWriteError::Io)?;
+
+    #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+    publish_probe::reached(cwd, false);
+    let base = sanitize_file_name(raw_name);
+    let mut published_path = None;
+    for n in 0..=u32::MAX {
+        let name = target_name(&base, n);
+        let candidate = session_dir.join(&name);
+        // hard_link 在 POSIX 上为原子不覆盖操作（目标存在必返回 AlreadyExists）。
+        before_publish().map_err(NativeWriteError::Refused)?;
+        match std::fs::hard_link(&stage_path, &candidate) {
+            Ok(()) => {
+                #[cfg(any(test, feature = "opencode-coordinator-tests"))]
+                publish_probe::reached(cwd, true);
+                published_path = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(NativeWriteError::Io(error)),
+        }
+    }
+    let Some(final_path) = published_path else {
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::AlreadyExists,
+            "attachment names exhausted",
+        )));
+    };
+    let (_reopened_root, reopened_root) = open_project_root(&project).map_err(|_| {
+        let _ = std::fs::remove_file(&final_path);
+        NativeWriteError::Io(Error::new(
+            ErrorKind::PermissionDenied,
+            "project root changed during attachment publish",
+        ))
+    })?;
+    let meta = staged_file.metadata().map_err(|error| {
+        let _ = std::fs::remove_file(&final_path);
+        NativeWriteError::Io(error)
+    })?;
+    if reopened_root != root_identity || meta.dev() != session_meta.dev() || meta.ino() == 0 {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(NativeWriteError::Io(Error::new(
+            ErrorKind::PermissionDenied,
+            "attachment root or device changed during publish",
+        )));
+    }
+    let volume_serial = meta.dev() as u32;
+    let file_serial = meta.ino();
+    Ok(NativeAttachmentCopy {
+        path: final_path,
+        file: staged_file,
+        volume_serial,
+        file_serial,
+        root_volume_serial: root_identity.volume_serial,
+        root_file_id: root_identity.file_id,
+        committed: false,
+    })
 }
 
 /// Windows 原生逐窗上传的**锚定落盘**（仅此路径使用；legacy `write_attachment`
@@ -798,7 +1033,6 @@ pub fn write_native_window_attachment(
     let mut staged = directories.stage().map_err(NativeWriteError::Io)?;
     staged.file.write_all(bytes).map_err(NativeWriteError::Io)?;
     // 发布前复核：拒绝时暂存副本由 Staged::drop 删除，正式文件从未出现。
-    before_publish().map_err(NativeWriteError::Refused)?;
     let base = sanitize_file_name(raw_name);
     let mut published = None;
     for n in 0..=u32::MAX {
@@ -806,6 +1040,7 @@ pub fn write_native_window_attachment(
         // 发布临界区前再复核目录句柄：校验之后路径变化无法改变改名目标
         // （改名以 pinned 会话目录句柄为 RootDirectory）。
         directories.verify().map_err(NativeWriteError::Io)?;
+        before_publish().map_err(NativeWriteError::Refused)?;
         match staged.publish(&name) {
             Ok(()) => {
                 published = Some(name);
@@ -883,9 +1118,9 @@ pub fn write_native_window_attachment(
     })
 }
 
-/// 非 Windows：逐窗原生上传没有签发面（逐窗身份在其他平台一律受控拒绝），
+/// 非 Windows/macOS：逐窗原生上传没有签发面（逐窗身份在其他平台一律受控拒绝），
 /// 保持受控失败，绝不回落到普通路径写盘。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn write_native_window_attachment(
     _cwd: &Path,
     _session_id: &str,
@@ -983,7 +1218,7 @@ pub fn write_attachment_with_exclude_warning(
     bytes: &[u8],
 ) -> std::io::Result<(PathBuf, Option<String>)> {
     #[cfg(unix)]
-    return write_attachment_unix(cwd, session_id, raw_name, bytes, true);
+    return write_attachment_unix(cwd, session_id, raw_name, bytes, true, &|| Ok(()));
     #[cfg(not(unix))]
     {
         let dir = attachment_dir(cwd, session_id);
@@ -1020,12 +1255,13 @@ pub(super) fn valid_staged_png(bytes: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn write_attachment_unix(
+pub(super) fn write_attachment_unix(
     cwd: &Path,
     session_id: &str,
     raw_name: &str,
     bytes: &[u8],
     create_cwd: bool,
+    before_publish: &dyn Fn() -> std::io::Result<()>,
 ) -> std::io::Result<(PathBuf, Option<String>)> {
     use std::ffi::{CStr, CString};
     use std::io::{Read, Write};
@@ -1362,8 +1598,16 @@ fn write_attachment_unix(
         #[cfg(test)]
         tests::before_create();
         directories.verify()?;
+        #[cfg(all(target_os = "macos", any(test, feature = "opencode-coordinator-tests")))]
+        publish_probe::reached(cwd, false);
+        before_publish()?;
         match staged.publish(&filename) {
             Ok(()) => {
+                #[cfg(all(
+                    target_os = "macos",
+                    any(test, feature = "opencode-coordinator-tests")
+                ))]
+                publish_probe::reached(cwd, true);
                 let file = &staged.file;
                 #[cfg(test)]
                 tests::after_attachment_write();

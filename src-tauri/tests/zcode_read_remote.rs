@@ -627,6 +627,7 @@ async fn new_id_reaches_remote_reading() {
             .filter(|s| matches!(s.status, SessionStatus::Waiting))
             .count();
         multi_agents_manager_lib::adapter::scan_bus::RemoteSessionSnapshot {
+            opencode_windows: Default::default(),
             data: SessionsResponse {
                 total_count: sessions.len(),
                 waiting_count,

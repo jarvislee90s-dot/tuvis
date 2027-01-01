@@ -388,8 +388,9 @@ pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<St
                     if ptype == "text" || ptype == "reasoning" {
                         continue; // 正文/推理本身不改变工具生命周期
                     }
-                    if let Some(id) = opencode_part_pending_id(part) {
-                        pending = Some(id);
+                    if crate::monitor::opencode_parser::pending_question_part_pub(part) {
+                        // 较新的待答若没有身份，不得继续签发上一条的锚点。
+                        pending = opencode_part_pending_id(part);
                     } else if opencode_part_is_terminal_question(part) {
                         pending = None;
                     }
@@ -420,9 +421,13 @@ fn opencode_part_pending_id(part: &serde_json::Value) -> Option<String> {
         return None;
     }
     part.get("id")
-        .or_else(|| part.get("callID"))
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            part.get("callID")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .map(|id| format!("opencode:part:{id}"))
 }
 
@@ -589,21 +594,84 @@ fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
     let conn = crate::monitor::sqlite::open_readonly_with_timeout(&db)?;
     let mut rows: Vec<(String, String)> = Vec::new();
     if crate::monitor::opencode_parser::schema_is_v2(&conn) {
+        // 只在已证实无分表、无消息 id 的早期 v2 上读取纯内联内容。
+        // 元数据查询失败不能当成旧库，分表存在则必须能按真实消息 id 关联。
+        let (has_session_part, has_id): (bool, bool) = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='session_part' COLLATE NOCASE),
+                        EXISTS(SELECT 1 FROM pragma_table_info('session_message') WHERE name='id' COLLATE NOCASE)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()?;
+        let inline_only = !has_session_part && !has_id;
+        let id_column = if inline_only { "NULL" } else { "id" };
         // round 8 Critical：**事件正序**（seq ASC）——DESC 会让较新的待答被较早的
         // 已答 part 覆盖，也会漏掉较新 idle 终止。
         let sql = format!(
-            "SELECT type, data FROM session_message WHERE session_id = ?1 \
+            "SELECT {id_column}, type, data, seq FROM session_message WHERE session_id = ?1 \
              ORDER BY seq ASC LIMIT {limit}"
         );
         let mut stmt = conn.prepare(&sql).ok()?;
         let mapped = stmt
-            .query_map([sid], |r| Ok((sqlite_text(r, 0)?, sqlite_text(r, 1)?)))
+            .query_map([sid], |r| {
+                Ok((
+                    sqlite_opt_text(r, 0)?,
+                    sqlite_text(r, 1)?,
+                    sqlite_text(r, 2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
             .ok()?;
         let mut count = 0usize;
+        let mut last_seq = None;
         for row in mapped {
-            let pair = row.ok()?; // 任一行错误 → None（严格）
+            let (mid, mtype, mut data, seq) = row.ok()?;
+            if last_seq == Some(seq)
+                || (!inline_only && mid.as_deref().is_none_or(|id| id.trim().is_empty()))
+            {
+                return None;
+            }
+            last_seq = Some(seq);
             count += 1;
-            rows.push(pair);
+            // 只有已知事件才足以判断回合边界。畸形 assistant 不得留下旧待答。
+            if !matches!(
+                mtype.as_str(),
+                "assistant" | "user" | "idle" | "system" | "synthetic"
+            ) {
+                return None;
+            }
+            if mtype == "assistant" {
+                let mut mv: serde_json::Value = serde_json::from_str(&data).ok()?;
+                let obj = mv.as_object()?;
+                let content_empty = match obj.get("content") {
+                    Some(serde_json::Value::Array(parts)) => parts.is_empty(),
+                    Some(_) => return None,
+                    None => true,
+                };
+                if content_empty && !opencode_message_finished(&mv) {
+                    if !has_session_part {
+                        return None;
+                    }
+                    let parts = load_v2_session_parts(&conn, sid, mid.as_deref()?, true).ok()?;
+                    if parts.is_empty() {
+                        return None;
+                    }
+                    mv.as_object_mut()?
+                        .insert("content".to_string(), serde_json::Value::Array(parts));
+                    data = serde_json::to_string(&mv).ok()?;
+                }
+                // 分表回填后再按 v2 AssistantContent 契约校验。任一部件不可判别，
+                // 都不能让生命周期归并器跳过它并沿用较早的待答身份。
+                if let Some(parts) = mv.get("content").and_then(serde_json::Value::as_array) {
+                    for part in parts {
+                        if !matches!(part.get("type")?.as_str()?, "text" | "reasoning" | "tool") {
+                            return None;
+                        }
+                    }
+                }
+            }
+            rows.push((mtype, data));
         }
         if count == 0 || count >= limit {
             return None; // 空集或截断都可能隐藏终态 → 只读
@@ -1654,6 +1722,15 @@ fn sqlite_text(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> 
                 other.data_type(),
             )),
         )),
+    }
+}
+
+/// 可空 TEXT/BLOB 读取（`session_part.call_id` 等在非 tool 行可为 NULL）
+fn sqlite_opt_text(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    if matches!(row.get_ref(idx)?, rusqlite::types::ValueRef::Null) {
+        Ok(None)
+    } else {
+        sqlite_text(row, idx).map(Some)
     }
 }
 
@@ -5252,14 +5329,176 @@ fn read_opencode_messages_with(
 /// 产出的 SessionMessage 种类与 1.x 路径逐一同形（text/thinking/tool_call/
 /// tool-result）——尤其**问答类 tool 的销卡 tool-result 必须继续产出**（丁T1 复评
 /// F-3 根因：该 reader 不产 tool-result 时已答的 opencode 问答卡永不消失）。
+/// 读取 OpenCode v2.6.6 `session_part` 拆分表，归一化为与内联 `data.content[]` 同形的 JSON 对象。
+/// `strict == true` 时任何 SQL / JSON / 非对象错误立即返回 `Err`（供待答证据和严格读取 fail-closed）。
+fn load_v2_session_parts(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    message_id: &str,
+    strict: bool,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut stmt = match conn.prepare(
+        "SELECT type, call_id, data, session_id FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC",
+    ) {
+        Ok(s) => s,
+        Err(e) if strict => {
+            return Err(format!("CONTENT_READ_FAILED: session_part 表不可查: {e}"));
+        }
+        Err(_) => return Ok(Vec::new()),
+    };
+    let rows = match stmt.query_map([message_id], |row| {
+        Ok((
+            sqlite_opt_text(row, 0)?,
+            sqlite_opt_text(row, 1)?,
+            sqlite_text(row, 2)?,
+            sqlite_text(row, 3)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) if strict => {
+            return Err(format!("CONTENT_READ_FAILED: session_part 查询失败: {e}"));
+        }
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut parts = Vec::new();
+    for (ptype, call_id, data, owner) in collect_sql_rows(rows, strict)? {
+        if owner != session_id {
+            if strict {
+                return Err("CONTENT_READ_FAILED: session_part 会话身份冲突".to_string());
+            }
+            continue;
+        }
+        let Some(mut value) = parse_sql_json(&data, strict)? else {
+            continue;
+        };
+        let Some(obj) = value.as_object_mut() else {
+            if strict {
+                return Err("CONTENT_READ_FAILED: session_part.data 不是 JSON 对象".to_string());
+            }
+            continue;
+        };
+        // data 缺省或为 null 时用表列 type 补全
+        if obj.get("type").is_none_or(serde_json::Value::is_null) {
+            if let Some(t) = ptype.filter(|s| !s.is_empty()) {
+                obj.insert("type".to_string(), serde_json::Value::String(t));
+            }
+        }
+        // callID 与 id 均缺省或为空时用表列 call_id 补全
+        let has_call_id = obj
+            .get("callID")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        let has_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if !has_call_id && !has_id {
+            if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+                // 清理 null 或空字符串的 id/callID，防止下游读取时遮蔽回填的 callID
+                if obj
+                    .get("id")
+                    .is_some_and(|v| v.is_null() || v.as_str() == Some(""))
+                {
+                    obj.remove("id");
+                }
+                obj.remove("callID");
+                obj.insert("callID".to_string(), serde_json::Value::String(cid));
+            }
+        }
+        parts.push(value);
+    }
+    Ok(parts)
+}
+
+/// 将 2.x assistant 部件数组（内联 `data.content[]` 或归一化后的 `session_part`）
+/// 统一投影进消息列表。
+fn append_opencode_v2_content_items(
+    out: &mut Vec<SessionMessage>,
+    content: &[serde_json::Value],
+    ts: Option<i64>,
+) {
+    for c in content {
+        match c.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
+            "text" => {
+                let t = c.get("text").and_then(|t| t.as_str()).unwrap_or_default();
+                if !t.trim().is_empty() {
+                    out.push(SessionMessage::text("assistant", t, ts));
+                }
+            }
+            "reasoning" => {
+                let t = c.get("text").and_then(|t| t.as_str()).unwrap_or_default();
+                if !t.trim().is_empty() {
+                    out.push(SessionMessage::text("thinking", t, ts));
+                }
+            }
+            "tool" => {
+                // 2.x 工具名键为 `name`（1.x 为 `tool`）——两键兼容取值
+                let name = c
+                    .get("name")
+                    .and_then(|t| t.as_str())
+                    .or_else(|| c.get("tool").and_then(|t| t.as_str()));
+                let args = c
+                    .pointer("/state/input")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::to_string(v).ok());
+                let event_id = c
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        c.get("callID")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(|id| format!("opencode:part:{id}"));
+                out.push(
+                    SessionMessage::tool_call(tool_summary(name), ts, name.map(String::from), args)
+                        .with_event_id(event_id),
+                );
+                // 问答类终态 → 补 tool-result 销卡（与 1.x 路径同判据、同形）
+                if is_answered_question_part(c) {
+                    let text = c
+                        .pointer("/state/output")
+                        .map(|o| match o {
+                            serde_json::Value::String(s) => s.clone(),
+                            v if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
+                            _ => String::new(),
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "问题已作答".to_string());
+                    out.push(SessionMessage::text("tool-result", text, ts));
+                } else if c.pointer("/state/status").and_then(|v| v.as_str()) == Some("completed") {
+                    // 仅投影终态输出字段，不展开整个 state/metadata（可能含内部信息）。
+                    let output = c
+                        .pointer("/state/output")
+                        .filter(|v| !v.is_null())
+                        .or_else(|| c.pointer("/state/content"));
+                    let text = output
+                        .and_then(|value| match value {
+                            serde_json::Value::String(text) => Some(text.clone()),
+                            serde_json::Value::Null => None,
+                            other => serde_json::to_string(other).ok(),
+                        })
+                        .filter(|text| !text.trim().is_empty());
+                    if let Some(text) = text {
+                        out.push(SessionMessage::text("tool-result", text, ts));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn read_opencode_messages_v2(
     conn: &rusqlite::Connection,
     session_id: &str,
     limit: usize,
     strict: bool,
 ) -> Result<MessagesPage, String> {
+    let has_session_part = crate::monitor::opencode_parser::has_session_part_table(conn);
     let sql = format!(
-        "SELECT type, data, time_created FROM session_message WHERE session_id = ?1 \
+        "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 \
          ORDER BY seq DESC LIMIT {limit}"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -5269,7 +5508,8 @@ fn read_opencode_messages_v2(
         Ok((
             sqlite_text(row, 0)?,
             sqlite_text(row, 1)?,
-            row.get::<_, Option<i64>>(2)?,
+            sqlite_text(row, 2)?,
+            row.get::<_, Option<i64>>(3)?,
         ))
     });
     let Ok(rows) = rows else {
@@ -5277,7 +5517,8 @@ fn read_opencode_messages_v2(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+    type OpencodeV2MessageRow = (String, String, String, Option<i64>);
+    let (mut messages, raw_truncated): (Vec<OpencodeV2MessageRow>, bool) =
         collect_sql_page(rows, strict, limit)?;
     if messages.is_empty() {
         return Err(format!(
@@ -5287,7 +5528,7 @@ fn read_opencode_messages_v2(
     // 原始 SQL 满 LIMIT → 截断
     messages.reverse(); // seq 升序（文件序）
     let mut out = Vec::new();
-    for (mtype, data, ts) in &messages {
+    for (id, mtype, data, ts) in &messages {
         // 只有 user/assistant 承载对话内容（idle/system/synthetic 无 content）
         let role = match mtype.as_str() {
             "user" | "assistant" => mtype.as_str(),
@@ -5296,7 +5537,8 @@ fn read_opencode_messages_v2(
         let Some(mv) = parse_sql_json(data, strict)? else {
             continue;
         };
-        // user 消息：文本在 data.text（1.x 同）；assistant：内容在 data.content[]
+        // user 消息：文本在 data.text（1.x 同）；assistant：内联 content[] 优先，
+        // 为空且存在 session_part 表（v2.6.6）时回退读取拆分表。
         if role == "user" {
             if let Some(t) = mv.get("text").and_then(|t| t.as_str()) {
                 if !t.trim().is_empty() {
@@ -5305,81 +5547,12 @@ fn read_opencode_messages_v2(
             }
             continue;
         }
-        let Some(content) = mv.get("content").and_then(|c| c.as_array()) else {
-            continue;
-        };
-        for c in content {
-            match c.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
-                "text" => {
-                    let t = c.get("text").and_then(|t| t.as_str()).unwrap_or_default();
-                    if !t.trim().is_empty() {
-                        out.push(SessionMessage::text("assistant", t, *ts));
-                    }
-                }
-                "reasoning" => {
-                    let t = c.get("text").and_then(|t| t.as_str()).unwrap_or_default();
-                    if !t.trim().is_empty() {
-                        out.push(SessionMessage::text("thinking", t, *ts));
-                    }
-                }
-                "tool" => {
-                    // 2.x 工具名键为 `name`（1.x 为 `tool`）——两键兼容取值
-                    let name = c
-                        .get("name")
-                        .and_then(|t| t.as_str())
-                        .or_else(|| c.get("tool").and_then(|t| t.as_str()));
-                    let args = c
-                        .pointer("/state/input")
-                        .filter(|v| !v.is_null())
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    let event_id = c
-                        .get("id")
-                        .and_then(|x| x.as_str())
-                        .or_else(|| c.get("callID").and_then(|x| x.as_str()))
-                        .map(|id| format!("opencode:part:{id}"));
-                    out.push(
-                        SessionMessage::tool_call(
-                            tool_summary(name),
-                            *ts,
-                            name.map(String::from),
-                            args,
-                        )
-                        .with_event_id(event_id),
-                    );
-                    // 问答类终态 → 补 tool-result 销卡（与 1.x 路径同判据、同形）
-                    if is_answered_question_part(c) {
-                        let text = c
-                            .pointer("/state/output")
-                            .map(|o| match o {
-                                serde_json::Value::String(s) => s.clone(),
-                                v if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
-                                _ => String::new(),
-                            })
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "问题已作答".to_string());
-                        out.push(SessionMessage::text("tool-result", text, *ts));
-                    } else if c.pointer("/state/status").and_then(|v| v.as_str())
-                        == Some("completed")
-                    {
-                        // 仅投影终态输出字段，不展开整个 state/metadata（可能含内部信息）。
-                        let output = c
-                            .pointer("/state/output")
-                            .filter(|v| !v.is_null())
-                            .or_else(|| c.pointer("/state/content"));
-                        let text = output
-                            .and_then(|value| match value {
-                                serde_json::Value::String(text) => Some(text.clone()),
-                                serde_json::Value::Null => None,
-                                other => serde_json::to_string(other).ok(),
-                            })
-                            .filter(|text| !text.trim().is_empty());
-                        if let Some(text) = text {
-                            out.push(SessionMessage::text("tool-result", text, *ts));
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let inline_content = mv.get("content").and_then(|c| c.as_array());
+        if let Some(content) = inline_content.filter(|a| !a.is_empty()) {
+            append_opencode_v2_content_items(&mut out, content, *ts);
+        } else if has_session_part {
+            let parts = load_v2_session_parts(conn, session_id, id, strict)?;
+            append_opencode_v2_content_items(&mut out, &parts, *ts);
         }
     }
     Ok(page(out, limit, raw_truncated))
@@ -8826,6 +8999,370 @@ mod tests {
             kinds.contains(&"tool-result"),
             "name 键已答 question 须销卡（双键判据），实际 {kinds:?}"
         );
+    }
+
+    fn setup_opencode_v266_db(home: &Path, with_session_part: bool) -> Connection {
+        let db = home.join(".local/share/opencode/opencode.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT,
+                 time_updated INTEGER, version TEXT);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        if with_session_part {
+            conn.execute_batch(
+                "CREATE TABLE session_part (
+                     message_id TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     ordinal INTEGER NOT NULL,
+                     type TEXT,
+                     call_id TEXT,
+                     time_created INTEGER,
+                     time_updated INTEGER,
+                     data TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// v2.6.6 纯 `session_part` 会话：user + assistant(`content: []`) + reasoning / tool(含已答 question) / text
+    /// 按 ordinal 升序还原，并覆盖 `type` 列与 `call_id` 列缺省补全及 `call_id = NULL`。
+    #[test]
+    fn opencode_v266_session_part_maps_all_entries_in_ordinal_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = setup_opencode_v266_db(tmp.path(), true);
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', ?1, 'user', 1, 100, 100,
+                '{\"time\":{\"created\":100},\"text\":\"请检查目录\"}')",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', ?1, 'assistant', 2, 200, 200,
+                '{\"time\":{\"created\":200},\"finish\":\"stop\",\"content\":[]}')",
+            [SID],
+        )
+        .unwrap();
+        // ordinal 0：reasoning（call_id=NULL，data 省略 type 验证列回填）
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 0, 'reasoning', NULL, 201, 201,
+                '{\"text\":\"先分析问题\"}')",
+            [SID],
+        )
+        .unwrap();
+        // ordinal 1：已答 question tool（data 省略 id/callID 验证 call_id 回填）
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 1, 'tool', 'call_q_answered', 202, 202, ?2)",
+            rusqlite::params![
+                SID,
+                serde_json::json!({
+                    "name": "question",
+                    "state": {
+                        "status": "completed",
+                        "input": {"questions": [{"question": "目录?", "options": [{"label": "dist"}]}]},
+                        "output": "{\"answers\":[[\"dist\"]]}"
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        // ordinal 2：text（call_id=NULL）
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 2, 'text', NULL, 203, 203,
+                '{\"type\":\"text\",\"text\":\"检查完成\"}')",
+            [SID],
+        )
+        .unwrap();
+
+        let msgs = read_session_messages_with(tmp.path(), "opencode", SID, 200)
+            .unwrap()
+            .messages;
+        let kinds: Vec<&str> = msgs.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["user", "thinking", "tool-call", "tool-result", "assistant"]
+        );
+        assert_eq!(msgs[0].content, "请检查目录");
+        assert_eq!(msgs[1].content, "先分析问题");
+        assert_eq!(msgs[2].tool_name.as_deref(), Some("question"));
+        assert_eq!(
+            msgs[2].event_id.as_deref(),
+            Some("opencode:part:call_q_answered")
+        );
+        assert!(msgs[3].content.contains("dist"));
+        assert_eq!(msgs[4].content, "检查完成");
+    }
+
+    /// 旧版 2.x 无 `session_part` 表时，内联 `data.content[]` 行为保持不变。
+    #[test]
+    fn opencode_v2_legacy_inline_without_session_part_table_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = setup_opencode_v266_db(tmp.path(), false);
+        assert!(!crate::monitor::opencode_parser::has_session_part_table(
+            &conn
+        ));
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', ?1, 'assistant', 1, 100, 100,
+                '{\"content\":[{\"type\":\"text\",\"text\":\"内联回复\"}]}')",
+            [SID],
+        )
+        .unwrap();
+
+        let msgs = read_session_messages_with(tmp.path(), "opencode", SID, 200)
+            .unwrap()
+            .messages;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, "assistant");
+        assert_eq!(msgs[0].content, "内联回复");
+    }
+
+    /// 混合共存：msg 1 使用内联 `content[]`（即使存在同 id 的 session_part 行也以内联为准），
+    /// msg 2 `content: []` 回退读取 `session_part`。
+    #[test]
+    fn opencode_v266_mixed_inline_and_session_part_prefers_non_empty_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = setup_opencode_v266_db(tmp.path(), true);
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', ?1, 'assistant', 1, 100, 100,
+                '{\"content\":[{\"type\":\"text\",\"text\":\"内联优先\"}]}')",
+            [SID],
+        )
+        .unwrap();
+        // 给非空内联消息塞入干扰部件，断言不会被读出。
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m1', ?1, 0, 'text', NULL, 101, 101,
+                '{\"type\":\"text\",\"text\":\"不应覆盖内联\"}')",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', ?1, 'assistant', 2, 200, 200,
+                '{\"content\":[]}')",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 0, 'text', NULL, 201, 201,
+                '{\"type\":\"text\",\"text\":\"拆分表消息\"}')",
+            [SID],
+        )
+        .unwrap();
+
+        let msgs = read_session_messages_with(tmp.path(), "opencode", SID, 200)
+            .unwrap()
+            .messages;
+        let contents: Vec<&str> = msgs.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["内联优先", "拆分表消息"]);
+    }
+
+    /// `native_opencode_pending_evidence` 适配 v2.6.6 `session_part`：
+    /// 1) 待决 question 仅存于 `session_part` 且无 `id`（靠 `call_id` 兜底）→ 返回 `opencode:part:<call_id>`；
+    /// 2) `session_part` 含坏 JSON 行或非对象 JSON 行 → 严格 fail-closed 返回 `None`。
+    #[test]
+    fn native_opencode_pending_evidence_reads_v266_session_part_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _home_guard = with_native_home(tmp.path().to_path_buf());
+        let conn = setup_opencode_v266_db(tmp.path(), true);
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', ?1, 'user', 1, 100, 100,
+                '{\"text\":\"帮我选\"}')",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', ?1, 'assistant', 2, 200, 200,
+                '{\"finish\":\"tool-calls\",\"content\":[]}')",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 0, 'tool', 'call_pending_v266', 201, 201, ?2)",
+            rusqlite::params![
+                SID,
+                serde_json::json!({
+                    "name": "question",
+                    "state": {
+                        "status": "pending",
+                        "input": {"questions": [{"question": "选哪个?", "options": [{"label": "A"}]}]}
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200).as_deref(),
+            Some("opencode:part:call_pending_v266")
+        );
+
+        conn.execute(
+            "UPDATE session_part SET session_id='other' WHERE message_id='m2'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200),
+            None,
+            "同消息 id 不得借用另一会话的待答"
+        );
+        conn.execute(
+            "UPDATE session_part SET session_id=?1 WHERE message_id='m2'",
+            [SID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', 'other', 1, 'text', NULL, 202, 202, '{}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200),
+            None,
+            "同消息混入异会话部件即未知，不能过滤冲突行"
+        );
+        conn.execute("DELETE FROM session_part WHERE session_id='other'", [])
+            .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200).as_deref(),
+            Some("opencode:part:call_pending_v266")
+        );
+        // data 未带 type 时先用分表列回填，再校验整个消息中的每个部件。
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 1, 'text', NULL, 202, 202, '{\"text\":\"ok\"}')",
+            [SID],
+        ).unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200).as_deref(),
+            Some("opencode:part:call_pending_v266")
+        );
+        conn.execute("UPDATE session_part SET type='  ' WHERE ordinal=1", [])
+            .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200),
+            None,
+            "分表也无法回填有效类型"
+        );
+        conn.execute("DELETE FROM session_part WHERE ordinal=1", [])
+            .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200).as_deref(),
+            Some("opencode:part:call_pending_v266")
+        );
+
+        // 更新的 assistant 缺分表内容时，无法证明前一条仍属当前待答。
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m3', ?1, 'assistant', 3, 300, 300, '{\"content\":[]}')",
+            [SID],
+        ).unwrap();
+        assert_eq!(native_opencode_pending_evidence(SID, 200), None);
+        conn.execute("DELETE FROM session_message WHERE id='m3'", [])
+            .unwrap();
+        assert_eq!(
+            native_opencode_pending_evidence(SID, 200).as_deref(),
+            Some("opencode:part:call_pending_v266")
+        );
+
+        // 注入坏 JSON 行：严格路径必须返回 None。
+        conn.execute(
+            "INSERT INTO session_part VALUES ('m2', ?1, 1, 'text', NULL, 202, 202, '{bad-json')",
+            [SID],
+        )
+        .unwrap();
+        assert_eq!(native_opencode_pending_evidence(SID, 200), None);
+
+        // 替换为非对象 JSON 行：严格路径同样必须返回 None。
+        conn.execute(
+            "UPDATE session_part SET data = '[\"not-an-object\"]' WHERE ordinal = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(native_opencode_pending_evidence(SID, 200), None);
+    }
+
+    /// 评审 Important #1 回归锁：`data.id` 为 `null` 或 `""` 时不得遮蔽回填或既有的 `callID`，
+    /// 同时独立验证 `load_v2_session_parts` 清理、`append_opencode_v2_content_items` 与
+    /// `opencode_part_pending_id` 两条下游读取路径。
+    #[test]
+    fn opencode_v266_null_or_empty_id_does_not_shadow_call_id() {
+        for (idx, bad_id) in [serde_json::Value::Null, serde_json::json!("")]
+            .into_iter()
+            .enumerate()
+        {
+            let call_id = format!("call_backfill_{idx}");
+            let expected = format!("opencode:part:{call_id}");
+
+            // 1) 直测下游纯函数：未经 load_v2_session_parts 清理时仍须跳过空/null id。
+            let raw_part = serde_json::json!({
+                "type": "tool",
+                "id": bad_id,
+                "callID": call_id,
+                "name": "question",
+                "state": {
+                    "status": "pending",
+                    "input": {"questions": [{"question": "选哪个?", "options": [{"label": "A"}]}]}
+                }
+            });
+            assert_eq!(
+                opencode_part_pending_id(&raw_part).as_deref(),
+                Some(expected.as_str())
+            );
+            let mut out = Vec::new();
+            append_opencode_v2_content_items(&mut out, &[raw_part], Some(100));
+            assert_eq!(out[0].event_id.as_deref(), Some(expected.as_str()));
+
+            // 2) 经 SQLite `session_part` 回填：data 含 null/"" 的 id 与 callID，列 call_id 兜底。
+            let tmp = tempfile::tempdir().unwrap();
+            let _home_guard = with_native_home(tmp.path().to_path_buf());
+            let conn = setup_opencode_v266_db(tmp.path(), true);
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m1', ?1, 'assistant', 1, 200, 200,
+                    '{\"finish\":\"tool-calls\",\"content\":[]}')",
+                [SID],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_part VALUES ('m1', ?1, 0, 'tool', ?2, 201, 201, ?3)",
+                rusqlite::params![
+                    SID,
+                    call_id,
+                    serde_json::json!({
+                        "id": bad_id,
+                        "callID": bad_id,
+                        "name": "question",
+                        "state": {
+                            "status": "pending",
+                            "input": {"questions": [{"question": "选哪个?", "options": [{"label": "A"}]}]}
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+            let parts = load_v2_session_parts(&conn, SID, "m1", true).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert!(parts[0].get("id").is_none(), "null/空 id 应被清理");
+            assert_eq!(
+                parts[0].get("callID").and_then(|v| v.as_str()),
+                Some(call_id.as_str())
+            );
+
+            let msgs = read_session_messages_with(tmp.path(), "opencode", SID, 200)
+                .unwrap()
+                .messages;
+            assert_eq!(msgs[0].event_id.as_deref(), Some(expected.as_str()));
+            assert_eq!(
+                native_opencode_pending_evidence(SID, 200).as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 
     /// 丁T1 复评 F-3：opencode 问答类部件在**终态**（completed / error）→ 追加一条

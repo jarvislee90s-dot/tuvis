@@ -2,6 +2,8 @@
 //!
 //! 注册表只保存安装作用域、命名空间与 key_id；密钥本体在系统凭据库。表与触发器
 //! 一次建成后不可删改，发布只能从未发布状态写一次。
+// WP-6 正式接线前，macOS（含 debug 与 release 非测试态）尚未消费全部注册表入口。
+#![cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 use super::binding_key_init::{
     BindingKeyRegistry, KeyError, PublishOutcome, PublishProof, PublishedRecord, RegistryState,
 };

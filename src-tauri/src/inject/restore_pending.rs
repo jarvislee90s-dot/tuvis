@@ -42,7 +42,7 @@
 //! - 观察缝（[`RestoreObserver`]）改为返回**全部候选窗口**（空集 = 未就绪）；
 //!   基线外排除/token 比对/状态闸统一收口在状态机（[`pick_new_window`] +
 //!   [`remove_if_token`] + `redeemable`）——跨环境可测，观察器只负责发现。
-//! - 显式放弃按会话 ID 出清（用户全局操作语义：放弃 = 停掉该会话当前在途恢复，
+//! - 通用旧路径的显式放弃按会话 ID 出清（用户全局操作语义：放弃 = 停掉该会话当前在途恢复，
 //!   不论占位属于哪条请求——区别于流内核销的身份闸）。**IC fix round 1（P1-B
 //!   用户裁决）收紧**：准备或交付仍在执行时（`in_flight`）放弃不得直接释放起窗权
 //!   （交付链无取消语义，执行方无法确认取消 ⇒ 占位保持 + 诚实回执
@@ -52,7 +52,10 @@
 //!   占位先于出手在场，回调只承担状态推进——占位先行消亡 = 起窗权已移出本请求，
 //!   旧请求不得借回调复活）。
 //!
-//! ## Windows 原交付迟到的有界主机观察（2026-12-09）
+//! ## macOS 专用交付与跨平台有界迟到观察
+//! 远程原生创建与历史恢复单独核对一次性标记、直接程序、微秒代际、boot、原服务和
+//! 逐窗身份，旧五要素只用于通用恢复。带尝试号的请求只允许原设备按原收据结束等待。
+//! macOS 历史恢复与 Windows 共享下列收据、token 和截止核对，不共享进程判据。
 //! Windows 历史恢复的远程 attempt 在同步观察窗耗尽（`Dispatched{confirmed:false}`）
 //! 后，由原交付线程为同一 attempt/token 一次性登记有界迟到观察 worker：每拍以
 //! 收据（device + attempt）与当前占位 token 双重核对，要求占位非准备中且
@@ -68,7 +71,7 @@
 //! - 占位已先于出手在场；交付回调保留为 `open_macos_with`「交付后效果回查未命中
 //!   不转次选通道」的开关（同 token 状态推进），迟到观察只做核对（五要素），
 //!   不自动尝试第二个窗口。
-//! - **五要素**观察面（[`production_restore_observer`]）：窗口+会话 = 命令行快照
+//! - 通用路径的**五要素**观察面（[`production_restore_observer`]）：窗口+会话 = 命令行快照
 //!   含出手特征；目录 = 命中进程 cwd 归一后等于目标目录（cwd 刷不出 ⇒ 不命中，
 //!   fail-closed）；服务+代际 = opencode_native discovery **登记发现分支全链** +
 //!   代际锚全等；**serve 连接就绪**（IC fix round 1 · P2-C：候选 pid 持有到目标
@@ -94,6 +97,20 @@
 //! pending 门只作用于 **opencode** 会话（B1 恢复面 = 登记发现分支所在面）；
 //! 其余工具保持既有行为（出手成功即回执 opening，零行为变更）。
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod opening_tests;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use macos::exercise_first_guard;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::seed_queue_delivery;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    abandon_history, arm_first_sentence, first_sentence_proof, history_status,
+    original_create_location, queued_creation_location, recoverable_history_attempt,
+    DeliveryRequest, FirstLaunch, ReceiptPermit,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -150,7 +167,7 @@ pub(crate) struct RestorePending {
     /// Windows 历史恢复**结算时冻结**的精确窗口身份（`windows_window_key` =
     /// pid + started_at + boot + creation）。只读状态查询（GET）只复验这一冻结
     /// 身份，绝不按「旧 token 已不在占位表」动态重建身份或改认新 boot。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     settled_window_identity: Option<String>,
     /// I3 占位状态：准备中（占位已取得、spawner 未出手——观察器不得核销）/
     /// 已交付（交付信号成立）/ 待观察（出手后交付未知、观察未决）。核销只接受
@@ -179,6 +196,8 @@ pub(crate) struct RestorePending {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CreatedRestoreTarget {
+    #[cfg(target_os = "macos")]
+    delivery: Option<std::sync::Arc<macos::Delivery>>,
     directory: CreateDirectory,
     endpoint: reqwest::Url,
     version: String,
@@ -301,7 +320,7 @@ impl Drop for WindowsHistoryFlight {
 }
 
 // 锁顺序固定为 PENDINGS → RESTORE_RECEIPTS；绑定与占位在同一会话锁内完成。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 struct RestoreReceipt {
     device: String,
@@ -311,8 +330,85 @@ struct RestoreReceipt {
     /// **不复位**——同一 attempt 的重复调用或迟到回包不得重放第二个观察任务。
     late_observation_started: bool,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static RESTORE_RECEIPTS: Lazy<Mutex<Vec<RestoreReceipt>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// 仅由隔离 HTTP 用例读取已有真实交付，检查旧显式首句的最终授权。无写入、无补签。
+#[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+pub fn explicit_first_current_for_tests(
+    hub: &crate::services::opencode_native::NativeHub,
+    device: &str,
+    request: &str,
+) -> bool {
+    let check = || {
+        let record = hub
+            .store()
+            .with(|conn| crate::database::dao::opencode_creates::get(conn, device, request))
+            .ok()??;
+        let service = hub
+            .discover_create_service(Path::new(&record.project.path))
+            .ok()?;
+        let proof = first_sentence_proof(hub, device, &record.first_action_id, &service)?;
+        let cmd = record.first_command(String::new())?;
+        let fingerprint = crate::services::opencode_native::actions::payload_sha256(&cmd);
+        let target = crate::services::opencode_native::types::NativeTarget {
+            runtime: service.runtime.clone(),
+            directory: record.project.path.clone().into(),
+            session_id: cmd.session_id,
+        };
+        hub.store().with(|conn| {
+            proof.check_explicit(
+                conn,
+                device,
+                &cmd.action_id,
+                &fingerprint,
+                &target,
+                (&service, record.confirmed_window.as_ref()?),
+            )
+        })
+    };
+    check().is_some()
+}
+
+/// 仅集成测试用实际非终态收据占满容量，退出时只清本次夹具。
+#[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+pub fn hold_receipts_for_tests(leave: usize) -> impl Drop {
+    struct Hold(String);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            RESTORE_RECEIPTS
+                .lock()
+                .unwrap()
+                .retain(|r| r.device != self.0);
+        }
+    }
+    let hold = Hold(super::resume::unique_request_token());
+    let mut receipts = RESTORE_RECEIPTS.lock().unwrap();
+    for i in receipts.len()..(1024 - leave) {
+        let token = format!("{}-{i}", hold.0);
+        receipts.push(RestoreReceipt {
+            device: hold.0.clone(),
+            attempt: token.clone(),
+            late_observation_started: false,
+            pending: RestorePending {
+                session_id: token.clone(),
+                effect_sig: String::new(),
+                state_file: None,
+                expected_directory: None,
+                created_at_ms: 0,
+                env_secret_path: None,
+                generation: None,
+                created_target: None,
+                settled_window_identity: None,
+                state: RestorePendingState::Preparing,
+                request_token: token,
+                baseline: Vec::new(),
+                in_flight: true,
+            },
+        });
+    }
+    hold
+}
+
 #[cfg(windows)]
 thread_local! {
     static RESTORE_OWNER: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
@@ -321,24 +417,24 @@ thread_local! {
 /// Windows 迟到有界观察预算与采样间隔：同步观察窗（5s）耗尽后，原交付 owner
 /// 只获得**一次**有界机会；超时保持未知（占位与收据原样），不自动再起、不二次
 /// 派发。采样间隔取 2s——迟到观察本就发生在窗口冷启动抖动期，无需 500ms 级。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const LATE_HISTORY_OBSERVE_WINDOW: Duration = Duration::from_secs(60);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const LATE_HISTORY_OBSERVE_POLL: Duration = Duration::from_secs(2);
 
 /// 迟到观察的**受控全局小并发**（不为每条待观察收据无限占线程）：容量不足时
 /// 保持原占位未知（不登记、不重派发），不排队等待。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const LATE_HISTORY_OBSERVER_CAPACITY: usize = 4;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static LATE_HISTORY_OBSERVERS: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
 
 /// 并发槽许可（Drop 归还；不持任何注册表锁）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct LateObserverPermit;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl LateObserverPermit {
     fn acquire() -> Option<Self> {
         let mut active = LATE_HISTORY_OBSERVERS
@@ -352,7 +448,7 @@ impl LateObserverPermit {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for LateObserverPermit {
     fn drop(&mut self) {
         let mut active = LATE_HISTORY_OBSERVERS
@@ -363,7 +459,7 @@ impl Drop for LateObserverPermit {
 }
 
 /// 迟到观察终态（仅供诊断/测试断言；结算本身走占位 token CAS）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LateHistoryObservation {
     /// 迟到观察命中且按同一 attempt/token 结算（占位已核销，收据保留）。
@@ -379,7 +475,7 @@ pub(crate) enum LateHistoryObservation {
 /// 迟到观察任务参数（clippy too_many_arguments 收敛；全部为只读借用/配置）。
 /// `deadline` 在**登记/发队之前**由调用方创建（绝对时刻），worker 循环与最终
 /// 锁内删除前都复核同一时刻——预算从登记时刻起算，而不是 worker 开始执行时。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct LateHistoryJob<'a> {
     sid: &'a str,
     device: &'a str,
@@ -403,7 +499,7 @@ struct LateHistoryJob<'a> {
 ///   PENDINGS → RESTORE_RECEIPTS），并在锁内临删前复核同一 deadline，通过才
 ///   删除占位并冻结该身份——不轻信锁外快照；
 /// - 预算耗尽返回 [`LateHistoryObservation::Unknown`]，占位与收据原样保留。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn settle_late_windows_history_with_identity(
     registry: &PendingRegistry,
     receipts: &Mutex<Vec<RestoreReceipt>>,
@@ -447,7 +543,7 @@ fn settle_late_windows_history_with_identity(
             if !owner_ok {
                 return LateHistoryObservation::OwnerChanged;
             }
-            let candidates = observer(&pending);
+            let candidates = observe_until(&pending, observer, deadline);
             if let Some(window) = pick_new_window(candidates, &pending.baseline) {
                 // 截止先于 CAS：探测可能耗时，过截止即保持未知。
                 if std::time::Instant::now() >= deadline {
@@ -456,7 +552,9 @@ fn settle_late_windows_history_with_identity(
                 // 已核验创建目标（历史恢复）无精确身份 ⇒ 未核实，不删占位；
                 // 继续拍到预算耗尽（Unknown），绝不降级为无身份删除。
                 if pending.created_target.is_some() && window.identity.is_none() {
-                    std::thread::sleep(poll);
+                    std::thread::sleep(
+                        poll.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
                     continue;
                 }
                 // 最终锁内 CAS：同一临界区复核 token/状态/所有者，且临删前复核
@@ -477,12 +575,12 @@ fn settle_late_windows_history_with_identity(
         if std::time::Instant::now() >= deadline {
             return LateHistoryObservation::Unknown;
         }
-        std::thread::sleep(poll);
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(std::time::Instant::now())));
     }
 }
 
 /// 测试/内核直用入口（与生产同核；测试自定短预算与采样间隔）。
-#[cfg(all(windows, test))]
+#[cfg(all(any(windows, target_os = "macos"), test))]
 #[allow(clippy::too_many_arguments)]
 fn settle_late_windows_history_with(
     registry: &PendingRegistry,
@@ -515,7 +613,7 @@ fn settle_late_windows_history_with(
 /// 记录同一 token——同时成立才删除占位并写入结算时刻冻结的 `identity`（返回
 /// true）。任何一处不符零触碰。锁顺序 PENDINGS → RESTORE_RECEIPTS，临界区内
 /// 不做 I/O/等待。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn settle_late_windows_history_if_token(
     registry: &PendingRegistry,
     receipts: &Mutex<Vec<RestoreReceipt>>,
@@ -569,7 +667,7 @@ fn settle_late_windows_history_if_token(
 /// 精确窗口身份写入匹配收据（含状态推进 Delivered）——GET 只复验该冻结身份，
 /// 绝不按「占位缺席」动态重建。无匹配收据（非 attempt 路径）等价于普通 token
 /// 守卫删除。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn redeem_windows_history_if_token(
     registry: &PendingRegistry,
     sid: &str,
@@ -585,11 +683,26 @@ fn redeem_windows_history_if_token(
     }
     if entries
         .get(sid)
-        .is_none_or(|entry| entry.request_token != token)
+        .is_none_or(|entry| entry.request_token != token || !entry.state.redeemable())
     {
         return None;
     }
     let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    if let Some((device, attempt)) = entries
+        .get(sid)
+        .and_then(macos::delivery)
+        .and_then(|d| d.request.owner())
+    {
+        if !receipts.iter().any(|r| {
+            r.pending.request_token == token
+                && r.pending.session_id == sid
+                && r.device == device
+                && r.attempt == attempt
+        }) {
+            return None;
+        }
+    }
     // 临删前复核同一截止（两把锁已持有）。
     if std::time::Instant::now() >= deadline {
         return None;
@@ -612,7 +725,7 @@ fn redeem_windows_history_if_token(
 /// - 全局并发槽不足 ⇒ 不登记、保持原占位未知（绝不掉到重新派发）；
 /// - 仅对已取得根锚（真实交付成功）的收据启动——无锚的交付未知无法精确核对，
 ///   保持未知交人工核对。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn start_late_windows_history_observer(sid: &str, device: &str, attempt: &str) {
     // 一次性登记优先：先按收据标记占位登记权，再取并发槽——容量不足时标记
     // 已置位，本 attempt 不会再被登记第二次（保持未知，不重派发）。
@@ -667,7 +780,7 @@ fn start_late_windows_history_observer(sid: &str, device: &str, attempt: &str) {
 
 /// 收据一次性登记：仅当 (device, attempt) 收据存在、已取得根锚且从未启动过
 /// 迟到观察时置位并返回 token。标记一经置位不复位（结束后不能重放再登记）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn claim_late_history_observation(
     receipts: &Mutex<Vec<RestoreReceipt>>,
     sid: &str,
@@ -678,7 +791,11 @@ fn claim_late_history_observation(
     let receipt = guard.iter_mut().find(|receipt| {
         receipt.device == device && receipt.attempt == attempt && receipt.pending.session_id == sid
     })?;
-    if receipt.late_observation_started || receipt.pending.windows_launch.is_none() {
+    #[cfg(windows)]
+    let anchored = receipt.pending.windows_launch.is_some();
+    #[cfg(target_os = "macos")]
+    let anchored = macos::delivery(&receipt.pending).is_some_and(|d| d.witness.get().is_some());
+    if receipt.late_observation_started || !anchored {
         return None;
     }
     receipt.late_observation_started = true;
@@ -801,45 +918,38 @@ pub(crate) fn set_observe_budget_for_tests(budget: Duration) {
 
 /// 生产观察（真实窗口观察，五要素核对）——注入核 [`restore_observer_with`] 的
 /// 生产装配（真实进程快照 + 真实登记读取 + 真实进程事实 + 真实连接探针）。
+fn observe_until(
+    pending: &RestorePending,
+    observer: &RestoreObserver,
+    _deadline: std::time::Instant,
+) -> Vec<ObservedWindow> {
+    #[cfg(target_os = "macos")]
+    if macos::delivery(pending).is_some_and(|d| d.request.location.is_some()) {
+        return macos::observe(pending, _deadline).into_iter().collect();
+    }
+    observer(pending)
+}
+
 fn production_restore_observer(pending: &RestorePending) -> Vec<ObservedWindow> {
     #[cfg(windows)]
     if pending.created_target.is_some() {
         return windows_history_observer(pending);
     }
+    #[cfg(target_os = "macos")]
+    if pending.created_target.is_some() {
+        return macos::observe(pending, std::time::Instant::now() + observe_budget())
+            .into_iter()
+            .collect();
+    }
     let mut sys = sysinfo::System::new();
     let snapshot = refresh_cmd_cwd_snapshot(&mut sys);
-    let windows = restore_observer_with(
+    restore_observer_with(
         pending,
         &snapshot,
         &read_state_file_io_err,
         &crate::monitor::opencode_observation::production_process_fact,
         &production_serve_conn_established,
-    );
-    #[cfg(target_os = "macos")]
-    let windows = if let Some(created) = &pending.created_target {
-        let mut windows = windows;
-        let Some(runtime) = &pending.generation else {
-            return Vec::new();
-        };
-        let Some(host_port) = serve_host_port(&created.endpoint) else {
-            return Vec::new();
-        };
-        windows.retain(|window| production_tcp_pair(window.pid, runtime.pid, &host_port));
-        if !windows.is_empty()
-            && !current_restore_service(
-                pending,
-                &read_state_file_io_err,
-                &crate::monitor::opencode_observation::production_process_fact,
-            )
-            .is_some_and(|service| created.matches(&service))
-        {
-            return Vec::new();
-        }
-        windows
-    } else {
-        windows
-    };
-    windows
+    )
 }
 
 #[cfg(windows)]
@@ -1069,19 +1179,6 @@ fn established_tcp_names(pid: u32) -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn production_tcp_pair(client_pid: u32, service_pid: u32, host_port: &str) -> bool {
-    let service = established_tcp_names(service_pid);
-    established_tcp_names(client_pid).iter().any(|name| {
-        name.split_once("->").is_some_and(|(local, remote)| {
-            tcp_peer_matches(remote, host_port)
-                && service
-                    .iter()
-                    .any(|peer| peer.split_once("->") == Some((remote, local)))
-        })
-    })
-}
-
-#[cfg(target_os = "macos")]
 fn tcp_peer_matches(remote: &str, host_port: &str) -> bool {
     remote == host_port
         || host_port
@@ -1299,7 +1396,6 @@ pub(crate) struct RestoreDeps<'a> {
     /// [`production_registration_source`]（真实登记读取）；测试 = 假体（零真实
     /// 登记触碰）。锚 None = 登记面不可核验（fail-closed）。
     created_target: Option<CreatedRestoreTarget>,
-    on_confirmed: Option<&'a (dyn Fn(u32) -> bool + Sync)>,
     pub registration_source: &'a (dyn Fn() -> (Option<PathBuf>, Option<RuntimeKey>) + Send + Sync),
     /// HD（H4）交付未知分类缝：execute Err 文案是否「交付未知」（Apple 事件可能
     /// 已送达）。生产 = [`super::resume::is_delivery_unknown_error`]（与 HC 交付
@@ -1358,6 +1454,17 @@ pub(crate) fn restore_with_pending_in(
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     #[cfg(windows)]
                     if windows_has_remote_receipt(entry.get()) {
+                        return Ok(RestoreFlow::AbandonDeferred);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if macos::delivery(entry.get()).is_some_and(|d| {
+                        d.request.owner().is_some()
+                            || deps
+                                .created_target
+                                .as_ref()
+                                .and_then(|t| t.delivery.as_ref())
+                                .is_none_or(|incoming| incoming.request.device != d.request.device)
+                    }) {
                         return Ok(RestoreFlow::AbandonDeferred);
                     }
                     if entry.get().in_flight {
@@ -1432,6 +1539,21 @@ pub(crate) fn restore_with_pending_in(
     // I3 起窗前窗口基线（出手前一次观察快照，存入占位）：核销要求确认窗口
     // ∉ 基线——旧窗口（起窗前已在）不得提前核销新恢复。快照在占位插入前采集
     //（仍先于出手；快照成本 = 一次进程扫描，见 production_baseline_snapshot 申报）。
+    // macOS 专用恢复使用交付前冻结的原生观察集合，绝不扫描所有进程的命令行。
+    #[cfg(target_os = "macos")]
+    let baseline = match deps
+        .created_target
+        .as_ref()
+        .and_then(|t| t.delivery.as_ref())
+    {
+        Some(d) => d
+            .baseline
+            .get()
+            .cloned()
+            .ok_or("OC_RUNTIME_UNVERIFIED: missing window baseline")?,
+        None => (deps.baseline_snapshot)(&prepared.effect_sig),
+    };
+    #[cfg(not(target_os = "macos"))]
     let baseline = (deps.baseline_snapshot)(&prepared.effect_sig);
     let pending = RestorePending {
         effect_sig: prepared.effect_sig.clone(),
@@ -1446,7 +1568,7 @@ pub(crate) fn restore_with_pending_in(
         windows_launch: None,
         #[cfg(windows)]
         windows_service_creation: None,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         settled_window_identity: None,
         // I3：占位取得即准备中态（spawner 未出手——观察器不得核销）；请求唯一
         // 标识同核生成（resume.rs unique_request_token——HC EnvSecret 文件名
@@ -1468,10 +1590,23 @@ pub(crate) fn restore_with_pending_in(
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 #[cfg(windows)]
-                if let Some((device, attempt)) = RESTORE_OWNER.with(|owner| owner.borrow().clone())
-                {
+                let owner = RESTORE_OWNER.with(|owner| owner.borrow().clone());
+                #[cfg(target_os = "macos")]
+                let owner = macos::delivery(&pending).and_then(|d| d.request.owner());
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some((device, attempt)) = owner {
                     let mut receipts = RESTORE_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
-                    if receipts.len() >= 1024 || receipts.iter().any(|r| r.attempt == attempt) {
+                    if receipts
+                        .iter()
+                        .any(|r| r.attempt == attempt && (cfg!(windows) || r.device == device))
+                    {
+                        return Ok(RestoreFlow::PendingRefused);
+                    }
+                    #[cfg(windows)]
+                    let admitted = receipts.len() < 1024;
+                    #[cfg(target_os = "macos")]
+                    let admitted = macos::admit(&mut receipts, &pending);
+                    if !admitted {
                         return Ok(RestoreFlow::PendingRefused);
                     }
                     receipts.push(RestoreReceipt {
@@ -1527,25 +1662,20 @@ pub(crate) fn restore_with_pending_in(
     // HD（H4）释放规则：**明确未交付**（确定性失败——请求未达终端）⇒ 占位释放
     //（I3：按本次请求 token 比对释放——占位已属后续请求时零触碰），重试合法
     //（可再取得占位再开窗）；**交付未知**（osascript 超时/等待失败——Apple 事件
-    // 可能已送达）⇒ 占位保持 + 状态推进「待观察」（出手已发生、观察未决——迟到
+    // 可能已送达）⇒ 保留占位，无交付信号才转「待观察」（迟到
     // 观察可按同一核销条件收口），不释放、不二窗、不冒充成功。HC env 文件处置由
     // 交付层同一分类收口（RetainForSettle 留存至结算）。
     if let Err(e) = (deps.execute)(&prepared, session, deps.spawner, Some(&hook)) {
         if (deps.delivery_unknown)(&e) {
-            let mut reg = registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(p) = reg.get_mut(&sid) {
-                if p.request_token == pending.request_token {
-                    p.state = RestorePendingState::AwaitingObservation;
-                    // P1-B：流转线程就此收口（出手已发生、结果未知）——起窗权
-                    // 在途标记清零，此后放弃恢复既有结算语义
-                    p.in_flight = false;
-                }
-            }
+            finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
             return Ok(RestoreFlow::Dispatched { confirmed: false });
         }
         remove_if_token(registry, &sid, &pending.request_token);
+        #[cfg(target_os = "macos")]
+        RESTORE_RECEIPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|receipt| receipt.pending.request_token != pending.request_token);
         #[cfg(windows)]
         RESTORE_RECEIPTS
             .lock()
@@ -1561,6 +1691,8 @@ pub(crate) fn restore_with_pending_in(
     // 只核销自己的占位）+ 状态非准备中（交付信号成立过）；② 候选窗口**∉ 起窗前
     // 基线**（旧窗口不得提前核销新恢复）。
     let deadline = std::time::Instant::now() + observe_window;
+    #[cfg(all(test, target_os = "macos"))]
+    crate::adapter::r3_launch_stage("budget-start");
     loop {
         let current = registry
             .lock()
@@ -1571,72 +1703,55 @@ pub(crate) fn restore_with_pending_in(
         let Some(current) = current else {
             return Ok(RestoreFlow::Dispatched { confirmed: false });
         };
-        let candidates = (deps.observer)(&current);
-        if let Some(new_window) = pick_new_window(candidates, &current.baseline) {
-            if deps
-                .on_confirmed
-                .is_some_and(|confirmed| !confirmed(new_window.pid))
-            {
-                if std::time::Instant::now() < deadline {
-                    std::thread::sleep(observe_poll);
-                    continue;
-                }
-            } else {
-                // 复审 Blocker：CAS 前再验截止——观察探针可能耗时，过截止即
-                // 按统一非确认收口（同 token 待观察 + 清在途，占位/收据保留）。
-                if std::time::Instant::now() >= deadline {
-                    mark_awaiting_observation_if_token(registry, &sid, &pending.request_token);
-                    return Ok(RestoreFlow::Dispatched { confirmed: false });
-                }
-                // 结算两表同锁（PENDINGS → RESTORE_RECEIPTS）：Windows 历史恢复用
-                // **同一次观察产出的精确身份**（不先判候选后另读身份）在同一临界区
-                // 冻结；身份缺席或过截止 ⇒ 不删占位（本轮按未确认收口）。
-                // 无匹配收据（非 attempt 路径）时等价于既有 token 守卫删除。
-                #[cfg(windows)]
-                let redeemed = {
-                    if current.created_target.is_some() && new_window.identity.is_none() {
-                        false
-                    } else {
-                        redeem_windows_history_if_token(
-                            registry,
-                            &sid,
-                            &pending.request_token,
-                            new_window.identity.as_deref(),
-                            deadline,
-                        )
-                        .is_some()
-                    }
-                };
-                #[cfg(not(windows))]
-                let redeemed = remove_if_token(registry, &sid, &pending.request_token).is_some();
-                if !redeemed {
-                    // 占位已属后续请求（token 不匹配）或结算临界区过截止（同一
-                    // 占位仍在场）：都不是确认——按统一非确认收口（同 token 待观察
-                    // + 清在途；已易主则零触碰），绝不冒充成功。
-                    mark_awaiting_observation_if_token(registry, &sid, &pending.request_token);
-                    return Ok(RestoreFlow::Dispatched { confirmed: false });
-                }
-                // HC：观察确认 = 结算，交付未知留存的 env 文件随之删除（窗口已
-                // source+rm 自删的路径此处幂等 no-op）
-                settle_env_secret_file(&pending.env_secret_path);
-                return Ok(RestoreFlow::Dispatched { confirmed: true });
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            // P1-B：观察窗耗尽，流转线程就此收口（待确认态滞留）——起窗权在途
-            // 标记清零（按 token 比对：占位已属后续请求时零触碰），此后放弃恢复
-            // 既有「按会话结算出清」语义
-            let mut reg = registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(p) = reg.get_mut(&sid) {
-                if p.request_token == pending.request_token {
-                    p.in_flight = false;
-                }
-            }
+        if !current.state.redeemable() {
+            finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
             return Ok(RestoreFlow::Dispatched { confirmed: false });
         }
-        std::thread::sleep(observe_poll);
+        if std::time::Instant::now() >= deadline {
+            finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
+            return Ok(RestoreFlow::Dispatched { confirmed: false });
+        }
+        let candidates = observe_until(&current, deps.observer, deadline);
+        #[cfg(all(test, target_os = "macos"))]
+        crate::adapter::r3_launch_stage("observe-done");
+        if let Some(new_window) = pick_new_window(candidates, &current.baseline) {
+            // 复审 Blocker：CAS 前再验截止——观察探针可能耗时，过截止即
+            // 按统一非确认收口（只清本轮在途标记，占位/收据保留）。
+            if std::time::Instant::now() >= deadline {
+                #[cfg(all(test, target_os = "macos"))]
+                crate::adapter::r3_launch_stage("candidate-over-budget");
+                finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
+                return Ok(RestoreFlow::Dispatched { confirmed: false });
+            }
+            // 结算两表同锁（PENDINGS → RESTORE_RECEIPTS）：Windows 历史恢复用
+            // **同一次观察产出的精确身份**（不先判候选后另读身份）在同一临界区
+            // 冻结；身份缺席或过截止 ⇒ 不删占位（本轮按未确认收口）。
+            // 无匹配收据（非 attempt 路径）时等价于既有 token 守卫删除。
+            let redeemed = redeem_confirmed_pending(registry, &current, &new_window, deadline);
+            if !redeemed {
+                #[cfg(all(test, target_os = "macos"))]
+                crate::adapter::r3_launch_stage("not-redeemed");
+                // 占位已属后续请求（token 不匹配）或结算临界区过截止（同一
+                // 占位仍在场）：都未确认，只清本轮在途标记，已易主则零触碰。
+                finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
+                return Ok(RestoreFlow::Dispatched { confirmed: false });
+            }
+            // HC：观察确认 = 结算，交付未知留存的 env 文件随之删除（窗口已
+            // source+rm 自删的路径此处幂等 no-op）
+            settle_env_secret_file(&pending.env_secret_path);
+            #[cfg(all(test, target_os = "macos"))]
+            crate::adapter::r3_launch_stage("redeemed");
+            return Ok(RestoreFlow::Dispatched { confirmed: true });
+        }
+        if std::time::Instant::now() >= deadline {
+            #[cfg(all(test, target_os = "macos"))]
+            crate::adapter::r3_launch_stage("no-candidate-timeout");
+            finish_unconfirmed_if_token(registry, &sid, &pending.request_token);
+            return Ok(RestoreFlow::Dispatched { confirmed: false });
+        }
+        std::thread::sleep(
+            observe_poll.min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }
 
@@ -1648,7 +1763,9 @@ pub(crate) fn restore_with_pending_in(
 /// 核两次核验活进程创建代际与锚全等；起窗前已在的旧窗口不可能与之相等（同 pid
 /// 存活即不同进程，pid 复用后创建代际必不同），因此不会漏排除旧窗。
 fn window_in_baseline(w: &ObservedWindow, baseline: &[ObservedWindow]) -> bool {
-    baseline.iter().any(|b| b.pid == w.pid && b.cmd == w.cmd)
+    baseline.iter().any(|b| {
+        b.pid == w.pid && ((cfg!(target_os = "macos") && b.identity.is_some()) || b.cmd == w.cmd)
+    })
 }
 
 /// 复查/同步确认路径的统一结算：Windows 历史恢复（`created_target` 在场）必须
@@ -1661,7 +1778,7 @@ fn redeem_confirmed_pending(
     window: &ObservedWindow,
     deadline: std::time::Instant,
 ) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if pending.created_target.is_some() {
         let Some(frozen) = window.identity.as_deref() else {
             return false;
@@ -1679,15 +1796,20 @@ fn redeem_confirmed_pending(
     remove_if_token(registry, &pending.session_id, &pending.request_token).is_some()
 }
 
-/// I3 候选遴选：候选集中第一扇**不在基线内**的窗口（基线内旧窗全部忽略——旧
-/// 窗口不得提前核销新恢复）；无合格候选 = None（未就绪）。
+/// 排除基线后必须恰好一个候选，不能靠枚举顺序消歧。
 fn pick_new_window(
     candidates: Vec<ObservedWindow>,
     baseline: &[ObservedWindow],
 ) -> Option<ObservedWindow> {
-    candidates
+    let mut eligible = candidates
         .into_iter()
-        .find(|w| !window_in_baseline(w, baseline))
+        .filter(|w| !window_in_baseline(w, baseline));
+    let only = eligible.next()?;
+    #[cfg(target_os = "macos")]
+    if eligible.next().is_some() {
+        return None;
+    }
+    Some(only)
 }
 
 /// I3 token 守卫删除：仅当注册表现行条目仍是 `token` 所属请求的占位时才删除
@@ -1703,18 +1825,17 @@ fn remove_if_token(registry: &PendingRegistry, sid: &str, token: &str) -> Option
     }
 }
 
-/// 观察窗非确认收口（统一入口）：同 token 占位转「待观察」并清在途标记，
-/// 占位与收据原样保留——之后迟到有界观察 worker（要求非准备中且 `!in_flight`）
-/// 可按同一 token 继续核对。token 不匹配（占位已属后续请求）零触碰。
-fn mark_awaiting_observation_if_token(registry: &PendingRegistry, sid: &str, token: &str) {
+/// 执行已返回、原窗仍未确认。仅本轮未收到交付信号时转待观察，保留已有交付证据。
+/// 清在途标记后可继续核对或放弃，占位、收据及受控文件留待结算。
+fn finish_unconfirmed_if_token(registry: &PendingRegistry, sid: &str, token: &str) {
     let mut reg = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(p) = reg.get_mut(sid) {
-        if p.request_token == token {
+    if let Some(p) = reg.get_mut(sid).filter(|p| p.request_token == token) {
+        if p.state == RestorePendingState::Preparing {
             p.state = RestorePendingState::AwaitingObservation;
-            p.in_flight = false;
         }
+        p.in_flight = false;
     }
 }
 
@@ -1730,6 +1851,12 @@ fn recheck_matching_pending(
     registry: &PendingRegistry,
     deadline: std::time::Instant,
 ) -> RestoreFlow {
+    #[cfg(target_os = "macos")]
+    if macos::delivery(pending).is_some_and(|d| {
+        d.request.owner().is_some() || deps.created_target.is_none() || pending.in_flight
+    }) {
+        return RestoreFlow::PendingRefused;
+    }
     if let Some(expected) = &deps.created_target {
         if pending.created_target.as_ref() != Some(expected)
             || pending.generation != (deps.registration_source)().1
@@ -1749,14 +1876,8 @@ fn recheck_settle(
     if !pending.state.redeemable() {
         return RestoreFlow::PendingRefused;
     }
-    let candidates = (deps.observer)(pending);
+    let candidates = observe_until(pending, deps.observer, deadline);
     if let Some(window) = pick_new_window(candidates, &pending.baseline) {
-        if deps
-            .on_confirmed
-            .is_some_and(|confirmed| !confirmed(window.pid))
-        {
-            return RestoreFlow::PendingRefused;
-        }
         if redeem_confirmed_pending(registry, pending, &window, deadline) {
             settle_env_secret_file(&pending.env_secret_path);
             return RestoreFlow::PendingConfirmed;
@@ -1784,7 +1905,15 @@ pub(crate) fn open_restore_with_pending(
     spawner: &SpawnFn,
     abandon: bool,
 ) -> Result<RestoreFlow, String> {
-    open_restore_with_service(session, spawner, abandon, None, None)
+    open_restore_with_service(
+        session,
+        spawner,
+        abandon,
+        None,
+        LaunchSource::Generic,
+        #[cfg(target_os = "macos")]
+        None,
+    )
 }
 
 #[cfg(windows)]
@@ -1796,7 +1925,7 @@ fn windows_has_remote_receipt(pending: &RestorePending) -> bool {
         .any(|r| r.pending.request_token == pending.request_token)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_history_attempt_exists(sid: &str, device: &str, attempt: &str) -> bool {
     RESTORE_RECEIPTS
         .lock()
@@ -2000,7 +2129,6 @@ pub(crate) fn open_windows_history(
             version: service.version.clone(),
             credential_hash: Sha256::digest(service.password.as_bytes()).into(),
         }),
-        on_confirmed: None,
         registration_source: &|| (Some(state_file.clone()), Some(service.runtime.clone())),
         delivery_unknown: &|error| {
             error.starts_with("LAUNCH_ROOT_UNVERIFIED:")
@@ -2022,6 +2150,7 @@ pub(crate) fn open_windows_history(
 
 /// 历史会话只允许附着已核验的原生目标，沿用恢复占位和本地观察。
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_verified_opencode(
     session: &Session,
     spawner: &SpawnFn,
@@ -2029,18 +2158,25 @@ pub(crate) fn open_verified_opencode(
     hub: &crate::services::opencode_native::NativeHub,
     service: &ServiceDescriptor,
     directory: &CreateDirectory,
+    client: &crate::services::opencode_native::client::NativeClient,
+    #[cfg(target_os = "macos")] request: DeliveryRequest,
 ) -> Result<RestoreFlow, String> {
-    let confirmed = |pid| {
-        crate::monitor::opencode_observation::fresh_opened_window_for_pid(&session.id, pid)
-            .is_some()
-    };
-    open_restore_with_service(
+    let result = open_restore_with_service(
         session,
         spawner,
         abandon,
         Some((hub, service, directory)),
-        Some(&confirmed),
-    )
+        LaunchSource::History(client),
+        #[cfg(target_os = "macos")]
+        Some(request.clone()),
+    );
+    #[cfg(target_os = "macos")]
+    if matches!(result, Ok(RestoreFlow::Dispatched { confirmed: false })) {
+        if let Some((device, attempt)) = request.owner() {
+            start_late_windows_history_observer(&session.id, &device, &attempt);
+        }
+    }
+    result
 }
 
 /// 起窗前已核验的创建目标失效，不能切换到候选终端或服务继续交付。
@@ -2049,6 +2185,9 @@ pub(crate) fn created_target_error_code(error: &str) -> Option<&str> {
     let (code, _) = error.split_once(": ")?;
     match code {
         codes::OC_DIRECTORY_MISMATCH
+        | codes::OC_UNAUTHORIZED
+        | codes::OC_READ_BUSY
+        | crate::services::opencode_native::policy::REMOTE_DISABLED
         | codes::OC_GENERATION_MISMATCH
         | codes::OC_INSTANCE_AMBIGUOUS
         | codes::OC_SERVICE_NOT_REGISTERED
@@ -2060,130 +2199,98 @@ pub(crate) fn created_target_error_code(error: &str) -> Option<&str> {
     }
 }
 
-/// 为已创建会话起窗。使用创建时的代际和端点，出手前再次确认登记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Confirmed {
+    pub window: crate::services::opencode_native::binding_gate::LockedWindow,
+    pub key: String,
+}
+
+/// 创建请求以本地请求 ID 为收据属主，与历史 attempt 分域。
 pub(crate) fn open_created_opencode(
     session: &Session,
     spawner: &SpawnFn,
     hub: &crate::services::opencode_native::NativeHub,
     service: &ServiceDescriptor,
     directory: &CreateDirectory,
-) -> Result<
-    (
-        RestoreFlow,
-        Option<crate::services::opencode_native::binding_gate::LockedWindow>,
-    ),
-    String,
-> {
-    let captured = Mutex::new(None);
-    let confirmed = |pid| {
-        let window =
-            crate::monitor::opencode_observation::fresh_opened_window_for_pid(&session.id, pid);
-        let confirmed = window.is_some();
-        *captured.lock().unwrap_or_else(|err| err.into_inner()) = window;
-        confirmed
-    };
+    launch_pin: Option<[u8; 32]>,
+    #[cfg(target_os = "macos")] request: DeliveryRequest,
+) -> Result<(RestoreFlow, Option<Confirmed>), String> {
     let result = open_restore_with_service(
         session,
         spawner,
         false,
         Some((hub, service, directory)),
-        Some(&confirmed),
+        LaunchSource::Created(launch_pin),
+        #[cfg(target_os = "macos")]
+        Some(request.clone()),
     )?;
-    Ok((
-        result,
-        captured.into_inner().unwrap_or_else(|err| err.into_inner()),
-    ))
+    #[cfg(target_os = "macos")]
+    let captured = macos::created_receipt(
+        session,
+        &request,
+        service,
+        directory,
+        macos::ReceiptCheck::Initial,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let captured = None;
+    Ok((result, captured))
 }
 
-/// 结果可能已交付时只观察。进程重启丢失内存占位后也不再次起窗。
+/// 回查只认原交付的收据。内存丢失不按同 SID 重新选窗。
 pub(crate) fn recheck_created_opencode(
     session: &Session,
-    hub: &crate::services::opencode_native::NativeHub,
     service: &ServiceDescriptor,
     directory: &CreateDirectory,
-) -> (
-    RestoreFlow,
-    Option<crate::services::opencode_native::binding_gate::LockedWindow>,
-) {
-    let observer = observer_for(&session.id);
-    let pending = PENDINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&session.id)
-        .cloned();
-    if let Some(pending) = pending {
-        let matches = pending.generation.as_ref() == Some(&service.runtime)
-            && pending
-                .created_target
-                .as_ref()
-                .is_some_and(|target| target.directory == *directory && target.matches(service));
-        if matches {
-            if let Some(window) = pending
-                .state
-                .redeemable()
-                .then(|| {
-                    observer(&pending)
-                        .into_iter()
-                        .filter(|candidate| !window_in_baseline(candidate, &pending.baseline))
-                        .find_map(|candidate| {
-                            created_window_identity(
-                                session,
-                                hub,
-                                service,
-                                directory,
-                                Some(candidate.pid),
-                            )
-                        })
-                })
-                .flatten()
-                .filter(|_| {
-                    remove_if_token(&PENDINGS, &pending.session_id, &pending.request_token)
-                        .is_some()
-                })
-            {
-                settle_env_secret_file(&pending.env_secret_path);
-                return (RestoreFlow::PendingConfirmed, Some(window));
-            }
-            return (RestoreFlow::PendingRefused, None);
-        }
-        if pending.generation.as_ref() == Some(&service.runtime) || pending.in_flight {
-            return (RestoreFlow::PendingRefused, None);
-        }
+    #[cfg(target_os = "macos")] request: DeliveryRequest,
+) -> (RestoreFlow, Option<Confirmed>) {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = macos::created_receipt(
+        session,
+        &request,
+        service,
+        directory,
+        macos::ReceiptCheck::Recheck,
+    ) {
+        return (RestoreFlow::PendingConfirmed, Some(window));
     }
-    // 内存占位丢失时，没有证据能证明已有窗口来自本次交付。
+    #[cfg(not(target_os = "macos"))]
+    let _ = (session, service, directory);
     (RestoreFlow::PendingRefused, None)
 }
 
 pub(crate) fn created_window_identity(
     session: &Session,
-    hub: &crate::services::opencode_native::NativeHub,
     service: &ServiceDescriptor,
     directory: &CreateDirectory,
-    expected_pid: Option<u32>,
+    expected_key: Option<&str>,
+    #[cfg(target_os = "macos")] request: DeliveryRequest,
 ) -> Option<crate::services::opencode_native::binding_gate::LockedWindow> {
     #[cfg(target_os = "macos")]
     {
-        use crate::monitor::opencode_observation::{
-            fresh_opened_window, fresh_opened_window_for_pid,
-        };
-        let window = match expected_pid {
-            Some(pid) => fresh_opened_window_for_pid(&session.id, pid),
-            None => fresh_opened_window(&session.id),
-        }?;
-        let peer = serve_host_port(&service.endpoint)?;
-        if production_tcp_pair(window.pid, service.runtime.pid, &peer)
-            && directory.still_current()
-            && hub
-                .verify_create_generation(Path::new(&directory.path), service)
-                .is_ok()
-            && fresh_opened_window_for_pid(&session.id, window.pid).as_ref() == Some(&window)
-        {
-            return Some(window);
-        }
+        let key = expected_key?;
+        let confirmed = macos::created_receipt(
+            session,
+            &request,
+            service,
+            directory,
+            macos::ReceiptCheck::Settled,
+        )?;
+        (confirmed.key == key).then_some(confirmed.window)
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (session, hub, service, directory, expected_pid);
-    None
+    {
+        let _ = (session, service, directory, expected_key);
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LaunchSource<'a> {
+    Generic,
+    #[cfg_attr(windows, allow(dead_code))] // Windows 历史恢复单独使用 tracked spawn。
+    History(&'a crate::services::opencode_native::client::NativeClient),
+    Created(Option<[u8; 32]>),
 }
 
 fn open_restore_with_service(
@@ -2195,7 +2302,8 @@ fn open_restore_with_service(
         &ServiceDescriptor,
         &CreateDirectory,
     )>,
-    on_confirmed: Option<&(dyn Fn(u32) -> bool + Sync)>,
+    source: LaunchSource<'_>,
+    #[cfg(target_os = "macos")] request: Option<DeliveryRequest>,
 ) -> Result<RestoreFlow, String> {
     let observer = observer_for(session.id.trim());
     let budget = observe_budget();
@@ -2212,27 +2320,81 @@ fn open_restore_with_service(
         }
         Ok(digest)
     };
+    let prepared_pin = std::sync::OnceLock::new();
+    #[cfg(target_os = "macos")]
+    let delivery = request.map(macos::Delivery::new).map(std::sync::Arc::new);
+    let marker = if cfg!(target_os = "macos") && created.is_some() {
+        rand::random::<u128>()
+    } else {
+        0
+    };
     let deps = RestoreDeps {
         prepare: &|session| match created {
             Some((hub, service, directory)) => {
                 let digest = verify_created(session, hub, service, directory)?;
-                super::resume::prepare_created_opencode_terminal(
-                    session,
+                let launch = hub
+                    .launch_plan(service, digest.clone())
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                match source {
+                    LaunchSource::History(client) => launch.verify_peer(client),
+                    // 历史记录没有冻结字段，只能复用旧的显式形态。
+                    LaunchSource::Created(None) if launch.managed_env.is_none() => Ok(()),
+                    LaunchSource::Created(pin) => launch.verify_pin(pin),
+                    LaunchSource::Generic => {
+                        return Err("OC_RUNTIME_UNVERIFIED: missing launch source".to_string())
+                    }
+                }
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                prepared_pin
+                    .set(launch.pin())
+                    .map_err(|_| "OC_RUNTIME_UNVERIFIED: duplicate preparation".to_string())?;
+                let prepared = super::resume::prepare_created_opencode_terminal(
+                    &session.id,
                     service,
                     directory,
                     hub.registration_file(),
                     &digest,
-                )
+                    &launch,
+                    marker,
+                )?;
+                #[cfg(target_os = "macos")]
+                if let Some(delivery) = &delivery {
+                    delivery.prepare(hub, &session.id, service, launch, &prepared, marker)?;
+                }
+                Ok(prepared)
             }
             None => prepare_session_terminal(session),
         },
         execute: &|prepared, session, spawner, on_delivered| {
             let guarded = |spec: &super::resume::SpawnSpec| {
                 if let Some((hub, service, directory)) = created {
-                    verify_created(session, hub, service, directory)?;
+                    let digest = verify_created(session, hub, service, directory)?;
+                    hub.launch_plan(service, digest.clone())
+                        .and_then(|launch| launch.verify_pin(prepared_pin.get().copied()))
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    #[cfg(target_os = "macos")]
+                    if !delivery.as_ref().is_some_and(|d| {
+                        d.witness.get().is_some_and(|w| w.service_current(service))
+                    }) {
+                        return Err("OC_GENERATION_MISMATCH: service creation changed".into());
+                    }
+                    if verify_created(session, hub, service, directory)? != digest {
+                        return Err(
+                            "OC_GENERATION_MISMATCH: OpenCode service registration changed".into(),
+                        );
+                    }
                 }
                 spawner(spec)
             };
+            #[cfg(target_os = "macos")]
+            if delivery.is_some() {
+                return super::resume::execute_verified_macos_delivery(
+                    prepared,
+                    session.project_path.trim(),
+                    &guarded,
+                    on_delivered,
+                );
+            }
             super::resume::execute_prepared_spawn_with_delivery(
                 prepared,
                 session.project_path.trim(),
@@ -2244,12 +2406,13 @@ fn open_restore_with_service(
         observer: observer.as_ref(),
         baseline_snapshot: &production_baseline_snapshot,
         created_target: created.map(|(_, service, directory)| CreatedRestoreTarget {
+            #[cfg(target_os = "macos")]
+            delivery: delivery.clone(),
             directory: directory.clone(),
             endpoint: service.endpoint.clone(),
             version: service.version.clone(),
             credential_hash: Sha256::digest(service.password.as_bytes()).into(),
         }),
-        on_confirmed,
         registration_source: &|| match created {
             Some((hub, service, _)) => (
                 Some(hub.registration_file().to_owned()),
@@ -2304,6 +2467,154 @@ fn observe_budget() -> Duration {
     RESTORE_OBSERVE_WINDOW
 }
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn exercise_delivery_for_tests(
+    hub: &std::sync::Arc<crate::services::opencode_native::NativeHub>,
+    service: &ServiceDescriptor,
+    directory: &CreateDirectory,
+    pin: [u8; 32],
+    client: &crate::services::opencode_native::client::NativeClient,
+) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let request = |attempt: &str| DeliveryRequest {
+        history_host: None,
+        location: None,
+        device: "delivery-fixture".into(),
+        permit: None,
+        attempt: Some(attempt.into()),
+        hub: Arc::downgrade(hub),
+        authorized: Arc::new(|| true),
+        authorized_conn: Arc::new(|_| true),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let spawner = move |spec: &crate::inject::resume::SpawnSpec| {
+        let crate::inject::resume::SpawnSpec::MacosApplescript {
+            script, env_secret, ..
+        } = spec
+        else {
+            panic!("unexpected platform")
+        };
+        assert!(script.contains("TUVIS_OC_DELIVERY="));
+        assert!(!script.contains("--server"));
+        assert!(env_secret.is_none());
+        observed.fetch_add(1, Ordering::SeqCst);
+        Err("osascript 执行超时: fixture".into())
+    };
+    // 真实交付准备与迟到任务，只有窗口事实采用可控观察缝；首次 GET 不得启动观察。
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = Mutex::new(release_rx);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let observed_phase = phase.clone();
+    set_observer_for_tests(
+        "ses_history",
+        Arc::new(move |pending| {
+            assert!(macos::delivery(pending).unwrap().witness.get().is_some());
+            if observed_phase
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                arrived_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            let key = match observed_phase.load(Ordering::SeqCst) {
+                1 => "original",
+                2 => "new-boot",
+                _ => return Vec::new(),
+            };
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: String::new(),
+                identity: Some(key.into()),
+            }]
+        }),
+    );
+    let history = tests::oc_sess("ses_history", Path::new(&directory.path));
+    let attempt = "history-fixture";
+    let owner = "delivery-fixture";
+    assert_eq!(
+        open_verified_opencode(
+            &history,
+            &spawner,
+            false,
+            hub,
+            service,
+            directory,
+            client,
+            request(attempt)
+        )
+        .unwrap(),
+        RestoreFlow::Dispatched { confirmed: false }
+    );
+    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(history_status(&history.id, owner, attempt), Some(None));
+    assert_eq!(history_status(&history.id, "other", attempt), None);
+    assert_eq!(
+        open_verified_opencode(
+            &history,
+            &spawner,
+            false,
+            hub,
+            service,
+            directory,
+            client,
+            request(attempt)
+        )
+        .unwrap(),
+        RestoreFlow::PendingRefused
+    );
+    assert!(
+        claim_late_history_observation(&RESTORE_RECEIPTS, &history.id, owner, attempt).is_none()
+    );
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while PENDINGS.lock().unwrap().contains_key(&history.id) {
+        assert!(std::time::Instant::now() < deadline, "迟到观察未收口");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        history_status(&history.id, owner, attempt),
+        Some(Some("original".into()))
+    );
+    phase.store(2, Ordering::SeqCst);
+    assert_eq!(history_status(&history.id, owner, attempt), Some(None));
+    phase.store(3, Ordering::SeqCst);
+    assert_eq!(history_status(&history.id, owner, attempt), Some(None));
+    let created = tests::oc_sess("ses_tuvis_fixture", Path::new(&directory.path));
+    let key = "create:fixture";
+    assert_eq!(
+        open_created_opencode(
+            &created,
+            &spawner,
+            hub,
+            service,
+            directory,
+            Some(pin),
+            request(key)
+        )
+        .unwrap(),
+        (RestoreFlow::Dispatched { confirmed: false }, None)
+    );
+    assert_eq!(
+        recheck_created_opencode(&created, service, directory, request(key)),
+        (RestoreFlow::PendingRefused, None)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        open_restore_with_pending(&created, &spawner, true).unwrap(),
+        RestoreFlow::AbandonDeferred
+    );
+    assert!(abandon_history(&created.id, owner, key, || true));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2337,7 +2648,7 @@ mod tests {
                 created_target: None,
                 windows_launch: None,
                 windows_service_creation: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 settled_window_identity: None,
                 state: RestorePendingState::Preparing,
                 request_token: token.clone(),
@@ -2401,7 +2712,7 @@ mod tests {
     }
 
     /// 迟到观察用例的占位夹具：已交付/待观察、带根锚，基线含一扇旧窗。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn late_history_pending(sid: &str, token: &str, state: RestorePendingState) -> RestorePending {
         RestorePending {
             session_id: sid.to_string(),
@@ -2412,13 +2723,15 @@ mod tests {
             env_secret_path: None,
             generation: None,
             created_target: None,
+            #[cfg(windows)]
             windows_launch: Some(crate::window::launch_track::LaunchAnchor {
                 root_pid: 7001,
                 root_created: 1_700_000_000_000,
                 root_creation_filetime: Some(133_444_000_000_000_123),
             }),
-            windows_service_creation: Some(133_444_000_000_000_123),
             #[cfg(windows)]
+            windows_service_creation: Some(133_444_000_000_000_123),
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
             state,
             request_token: token.to_string(),
@@ -2431,7 +2744,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn late_history_receipt(
         sid: &str,
         device: &str,
@@ -2447,9 +2760,152 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_create_restore_bf1_abandon_only_releases_after_cas_and_blocks_late_commit() {
+        let sid = "ses_bf1_abandon_gate";
+        let device = "bf1_owner";
+        let attempt = "bf1_abandon";
+        let token = "bf1_original_token";
+        let state = RestorePendingState::AwaitingObservation;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("fixture.env");
+        std::fs::write(&file, b"fixture").unwrap();
+        let mut pending = late_history_pending(sid, token, state);
+        pending.env_secret_path = Some(file.clone());
+        PENDINGS.lock().unwrap().insert(sid.into(), pending);
+        RESTORE_RECEIPTS
+            .lock()
+            .unwrap()
+            .push(late_history_receipt(sid, device, attempt, token, state));
+        let job = LateHistoryJob {
+            sid,
+            device,
+            attempt,
+            token,
+            observer: &|_| panic!("不重新观察"),
+            deadline: std::time::Instant::now() + Duration::from_secs(4),
+            poll: Duration::ZERO,
+        };
+        let during_commit = || {
+            assert!(file.is_file());
+            let current = PENDINGS.lock().unwrap().get(sid).cloned().unwrap();
+            assert_eq!(current.request_token, token);
+            assert!(current.in_flight);
+            assert!(!settle_late_windows_history_if_token(
+                &PENDINGS,
+                &RESTORE_RECEIPTS,
+                &job,
+                Some("late")
+            ));
+            assert!(!abandon_history(sid, device, attempt, || panic!(
+                "不能重复放弃在飞请求"
+            )));
+        };
+        assert!(!abandon_history(sid, device, attempt, || {
+            during_commit();
+            false
+        }));
+        assert!(!PENDINGS.lock().unwrap()[sid].in_flight);
+        assert!(file.is_file());
+        assert!(windows_history_attempt_exists(sid, device, attempt));
+        assert!(abandon_history(sid, device, attempt, || {
+            during_commit();
+            true
+        }));
+        assert!(!PENDINGS.lock().unwrap().contains_key(sid));
+        assert!(!file.exists());
+        assert!(!windows_history_attempt_exists(sid, device, attempt));
+        assert!(!settle_late_windows_history_if_token(
+            &PENDINGS,
+            &RESTORE_RECEIPTS,
+            &job,
+            Some("late")
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_create_restore_late_owner_freezes_once_and_abandon_wins_race() {
+        let sid = "ses_history_late";
+        let device = "device";
+        let attempt = "attempt";
+        let token = "token";
+        let state = RestorePendingState::AwaitingObservation;
+        let registry = StdArc::new(PendingRegistry::new(HashMap::new()));
+        let receipts = Mutex::new(vec![late_history_receipt(
+            sid, device, attempt, token, state,
+        )]);
+        // 无原交付证据不能登记任何迟到观察。
+        assert_eq!(
+            claim_late_history_observation(&receipts, sid, device, attempt),
+            None
+        );
+        let install = || {
+            registry
+                .lock()
+                .unwrap()
+                .insert(sid.into(), late_history_pending(sid, token, state))
+        };
+        let run = |observer: &RestoreObserver| {
+            settle_late_windows_history_with(
+                &registry,
+                &receipts,
+                sid,
+                device,
+                attempt,
+                token,
+                observer,
+                Duration::from_millis(100),
+                Duration::from_millis(1),
+            )
+        };
+        let hit = || {
+            vec![ObservedWindow {
+                pid: 7001,
+                cmd: "fixture".into(),
+                identity: Some("original-window".into()),
+            }]
+        };
+        install();
+        let pending = registry.clone();
+        assert_eq!(
+            run(&move |_| {
+                pending.lock().unwrap().remove(sid);
+                hit()
+            }),
+            LateHistoryObservation::Closed
+        );
+        assert_eq!(
+            receipts.lock().unwrap()[0].pending.settled_window_identity,
+            None
+        );
+        install();
+        let count = AtomicUsize::new(0);
+        assert_eq!(
+            run(&move |_| if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                Vec::new()
+            } else {
+                hit()
+            }),
+            LateHistoryObservation::Settled
+        );
+        assert_eq!(
+            run(&|_| panic!("已结算不可再采样")),
+            LateHistoryObservation::Closed
+        );
+        assert_eq!(
+            receipts.lock().unwrap()[0]
+                .pending
+                .settled_window_identity
+                .as_deref(),
+            Some("original-window")
+        );
+    }
+
     /// 迟到观察真值结案：同 sid/device/attempt/token + 基线外候选 → 删占位、
     /// 保留防重收据（收据仍在 = 重复回包/复查不会二次派发）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_observation_settles_exact_truth_and_keeps_receipt() {
         let sid = "ses-late-settle";
@@ -2499,7 +2955,7 @@ mod tests {
     }
 
     /// 旧 token 不得触碰新占位：注册表已换后续请求 → Closed，后继占位原样。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_old_token_never_touches_successor_placeholder() {
         let sid = "ses-late-successor";
@@ -2547,7 +3003,7 @@ mod tests {
     }
 
     /// 设备或 attempt 不符 → OwnerChanged，占位与收据都零触碰。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_foreign_owner_is_refused_without_writes() {
         let sid = "ses-late-owner";
@@ -2596,7 +3052,7 @@ mod tests {
 
     /// 准备中不得核销（状态闸连观察器都不消费）；预算耗尽 → Unknown，占位与
     /// 收据保留（不自动再起、不重复派发）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_preparing_or_unseen_stays_unknown_and_preserves_state() {
         let sid = "ses-late-unknown";
@@ -2651,7 +3107,7 @@ mod tests {
     }
 
     /// 待观察态但观察恒不命中（窗口未核实）：预算耗尽 → Unknown，不得冒充成功。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_unseen_window_keeps_placeholder_unknown() {
         let sid = "ses-late-unseen";
@@ -2689,7 +3145,7 @@ mod tests {
     }
 
     /// 基线内窗口不得核销（同窗不同代/起窗前旧窗）：预算耗尽 → Unknown，占位保留。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn late_history_baseline_window_does_not_settle() {
         let sid = "ses-late-baseline";
@@ -2881,7 +3337,7 @@ mod tests {
 
     /// 最小 opencode 会话夹具（resume.rs sess 同形）。G2 起 cwd 必须**真实存在**
     /// （起窗前目录核对 realpath 化）——夹具用 tempdir，项目目录零伪造。
-    fn oc_sess(id: &str, cwd: &std::path::Path) -> Session {
+    pub(super) fn oc_sess(id: &str, cwd: &std::path::Path) -> Session {
         Session {
             turn_termination: crate::session::TurnTermination::Unknown,
 
@@ -2958,7 +3414,6 @@ mod tests {
                 observer: leak_box(observer),
                 baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
                 created_target: None,
-                on_confirmed: None,
                 registration_source: leak_box(|| (None, None)),
                 delivery_unknown: leak_box(|e: &str| {
                     crate::inject::resume::is_delivery_unknown_error(e)
@@ -3003,7 +3458,6 @@ mod tests {
                 observer: leak_box(observer),
                 baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
                 created_target: None,
-                on_confirmed: None,
                 registration_source: leak_box(|| (None, None)),
                 delivery_unknown: leak_box(|e: &str| {
                     crate::inject::resume::is_delivery_unknown_error(e)
@@ -3040,7 +3494,6 @@ mod tests {
                 observer: leak_box(observer),
                 baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
                 created_target: None,
-                on_confirmed: None,
                 registration_source: leak_box(|| (None, None)),
                 delivery_unknown: leak_box(|e: &str| {
                     crate::inject::resume::is_delivery_unknown_error(e)
@@ -3157,7 +3610,7 @@ mod tests {
                 windows_launch: None,
                 #[cfg(windows)]
                 windows_service_creation: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 settled_window_identity: None,
             },
         );
@@ -3194,6 +3647,34 @@ mod tests {
             pending.generation.as_ref().unwrap().service_id,
             "original-service"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_create_restore_ambiguous_delivery_never_redeems_first_window() {
+        let rig = Rig::new();
+        let registry = empty_registry();
+        let home = tempfile::tempdir().unwrap();
+        let session = oc_sess("ses_delivery_ambiguous", home.path());
+        let mut deps = rig.deps_always_ready();
+        deps.observer = &|_| {
+            [71, 72]
+                .into_iter()
+                .map(|pid| ObservedWindow {
+                    pid,
+                    cmd: "opencode --session ses_delivery_ambiguous".into(),
+                    identity: None,
+                })
+                .collect()
+        };
+        let flow =
+            restore_with_pending_in(&session, &deps, false, &registry, WINDOW, POLL, 1).unwrap();
+        assert_eq!(flow, RestoreFlow::Dispatched { confirmed: false });
+        assert_eq!(
+            restore_with_pending_in(&session, &deps, false, &registry, WINDOW, POLL, 2).unwrap(),
+            RestoreFlow::PendingRefused
+        );
+        assert_eq!(rig.dispatches.load(Ordering::SeqCst), 1);
     }
 
     /// RED b（brief 4A.4②）：观察匹配 → 确认流转。首请求观察窗内确认；
@@ -3270,12 +3751,13 @@ mod tests {
                 windows_launch: None,
                 #[cfg(windows)]
                 windows_service_creation: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 settled_window_identity: None,
             },
         );
         let mut deps = rig.deps_always_ready();
         deps.created_target = Some(CreatedRestoreTarget {
+            delivery: None,
             directory,
             endpoint: reqwest::Url::parse("http://127.0.0.1:40123").unwrap(),
             version: "2.2.5".into(),
@@ -3671,7 +4153,6 @@ mod tests {
             observer: leak_box(observer),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -3906,7 +4387,6 @@ mod tests {
             // I3 基线缝：HD 既有测试不涉基线语义——恒空集（零真实扫描）。
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(move || {
                 (
                     Some(std::path::PathBuf::from("/hd-test-state-file")),
@@ -4011,7 +4491,6 @@ mod tests {
                         observer: leak_box(observer),
                         baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
                         created_target: None,
-                        on_confirmed: None,
                         registration_source: leak_box(|| (None, None)),
                         delivery_unknown: leak_box(|e: &str| {
                             crate::inject::resume::is_delivery_unknown_error(e)
@@ -4354,7 +4833,7 @@ mod tests {
                 windows_launch: None,
                 #[cfg(windows)]
                 windows_service_creation: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 settled_window_identity: None,
             };
             registry
@@ -4396,7 +4875,6 @@ mod tests {
             observer: leak_box(observer),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|_: &str| false),
         }
@@ -4510,7 +4988,6 @@ mod tests {
                         observer: leak_box(|_p: &RestorePending| Vec::new()),
                         baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
                         created_target: None,
-                        on_confirmed: None,
                         registration_source: leak_box(|| (None, None)),
                         delivery_unknown: leak_box(|_: &str| false),
                     };
@@ -4601,7 +5078,6 @@ mod tests {
                 observer: leak_box(observer),
                 baseline_snapshot: leak_box(move |_sig: &str| baseline.lock().unwrap().clone()),
                 created_target: None,
-                on_confirmed: None,
                 registration_source: leak_box(|| (None, None)),
                 delivery_unknown: leak_box(|e: &str| {
                     crate::inject::resume::is_delivery_unknown_error(e)
@@ -4643,7 +5119,6 @@ mod tests {
                 observer: leak_box(observer),
                 baseline_snapshot: leak_box(move |_sig: &str| baseline.lock().unwrap().clone()),
                 created_target: None,
-                on_confirmed: None,
                 registration_source: leak_box(|| (None, None)),
                 delivery_unknown: leak_box(|e: &str| {
                     crate::inject::resume::is_delivery_unknown_error(e)
@@ -4654,6 +5129,181 @@ mod tests {
         fn sig_of(sid: &str) -> String {
             format!("bin --session {sid}")
         }
+    }
+
+    /// 已出手、原窗尚未确认。只结束本轮在途标记，后续同一请求仍可核对。
+    fn assert_i3_unconfirmed(
+        rig: &I3Rig,
+        deps: &RestoreDeps<'_>,
+        session: &Session,
+        budget: Duration,
+        expected: RestorePendingState,
+    ) {
+        let registry = empty_registry();
+        let first = restore_with_pending_in(session, deps, false, &registry, budget, POLL, 1_000)
+            .expect("未确认时保留占位");
+        assert_eq!(first, RestoreFlow::Dispatched { confirmed: false });
+        {
+            let reg = registry.lock().unwrap();
+            let pending = &reg[&session.id];
+            assert!(!pending.in_flight);
+            assert_eq!(pending.state, expected);
+            #[cfg(any(windows, target_os = "macos"))]
+            assert!(pending.settled_window_identity.is_none());
+        }
+        let mut original = win(700, &I3Rig::sig_of(&session.id));
+        original.identity = Some("original-window".into());
+        *rig.candidates.lock().unwrap() = vec![original];
+        let recheck = RestoreDeps {
+            created_target: deps.created_target.clone(),
+            ..rig.deps()
+        };
+        let flow =
+            restore_with_pending_in(session, &recheck, false, &registry, WINDOW, POLL, 2_000)
+                .unwrap();
+        assert_eq!(flow, RestoreFlow::PendingConfirmed);
+        assert!(!registry_has(&registry, &session.id));
+        assert_eq!(rig.dispatches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn i3_delivered_zero_budget_skips_observer_and_preserves_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let session = oc_sess("ses_i3_zero", home.path());
+        let rig = I3Rig::new();
+        let deps = RestoreDeps {
+            observer: &|_| panic!("预算已耗尽，不得探测"),
+            ..rig.deps()
+        };
+        assert_i3_unconfirmed(
+            &rig,
+            &deps,
+            &session,
+            Duration::ZERO,
+            RestorePendingState::Delivered,
+        );
+    }
+
+    #[test]
+    fn i3_observer_crossing_deadline_cannot_confirm_or_erase_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let session = oc_sess("ses_i3_deadline", home.path());
+        for candidate in [false, true] {
+            let rig = I3Rig::new();
+            let calls = StdArc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let observer = move |pending: &RestorePending| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(pending.state, RestorePendingState::Delivered);
+                std::thread::sleep(WINDOW);
+                if candidate {
+                    vec![win(700, &pending.effect_sig)]
+                } else {
+                    Vec::new()
+                }
+            };
+            let deps = RestoreDeps {
+                observer: &observer,
+                ..rig.deps()
+            };
+            assert_i3_unconfirmed(
+                &rig,
+                &deps,
+                &session,
+                WINDOW,
+                RestorePendingState::Delivered,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn i3_missing_window_identity_blocks_redemption_but_keeps_delivery() {
+        let directory = super::super::create_path::validate_existing(env!("CARGO_MANIFEST_DIR"))
+            .expect("使用已校验的本地项目目录");
+        let session = oc_sess("ses_i3_identity", Path::new(&directory.path));
+        let rig = I3Rig::new();
+        let deps = RestoreDeps {
+            created_target: Some(CreatedRestoreTarget {
+                #[cfg(target_os = "macos")]
+                delivery: None,
+                directory,
+                endpoint: reqwest::Url::parse("http://127.0.0.1:40123").unwrap(),
+                version: "2.2.5".into(),
+                credential_hash: Sha256::digest(b"created-restore-fixture").into(),
+            }),
+            observer: &|pending| vec![win(700, &pending.effect_sig)],
+            ..rig.deps()
+        };
+        assert_i3_unconfirmed(
+            &rig,
+            &deps,
+            &session,
+            Duration::from_secs(2),
+            RestorePendingState::Delivered,
+        );
+    }
+
+    #[test]
+    fn i3_unconfirmed_execute_preserves_only_observed_delivery_signals() {
+        let home = tempfile::tempdir().unwrap();
+        let session = oc_sess("ses_i3_signal", home.path());
+        for (signal, timeout, expected) in [
+            (false, false, RestorePendingState::AwaitingObservation),
+            (false, true, RestorePendingState::AwaitingObservation),
+            (true, true, RestorePendingState::Delivered),
+        ] {
+            let rig = I3Rig::new();
+            let deps = RestoreDeps {
+                execute: &|_, _, _, hook| {
+                    rig.dispatches.fetch_add(1, Ordering::SeqCst);
+                    if signal {
+                        hook.expect("交付回调")();
+                    }
+                    if timeout {
+                        Err(HD_TIMEOUT_ERR.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                observer: &|_| panic!("无信号或执行超时时不作同步观察"),
+                ..rig.deps()
+            };
+            assert_i3_unconfirmed(&rig, &deps, &session, WINDOW, expected);
+        }
+    }
+
+    #[test]
+    fn i3_old_hook_and_timeout_leave_preparing_successor_in_flight() {
+        let home = tempfile::tempdir().unwrap();
+        let session = oc_sess("ses_i3_successor", home.path());
+        let registry = empty_registry();
+        let rig = I3Rig::new();
+        let deps = RestoreDeps {
+            execute: &|_, s, _, hook| {
+                rig.dispatches.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut reg = registry.lock().unwrap();
+                    let successor = reg.get_mut(&s.id).unwrap();
+                    assert_eq!(successor.state, RestorePendingState::Preparing);
+                    assert!(successor.in_flight);
+                    successor.request_token = "successor-token".into();
+                }
+                hook.expect("旧请求交付回调")();
+                Err(HD_TIMEOUT_ERR.into())
+            },
+            ..rig.deps()
+        };
+        let flow = restore_with_pending_in(&session, &deps, false, &registry, WINDOW, POLL, 1_000)
+            .unwrap();
+        assert_eq!(flow, RestoreFlow::Dispatched { confirmed: false });
+        let reg = registry.lock().unwrap();
+        let successor = &reg[&session.id];
+        assert_eq!(successor.request_token, "successor-token");
+        assert_eq!(successor.state, RestorePendingState::Preparing);
+        assert!(successor.in_flight);
+        assert_eq!(rig.dispatches.load(Ordering::SeqCst), 1);
     }
 
     /// RED a（brief I3 a；主会话裁定口径）：三请求**并发**恢复同会话——H 轮语义
@@ -4821,7 +5471,6 @@ mod tests {
             observer: leak_box(|_p: &RestorePending| Vec::new()),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -4863,7 +5512,6 @@ mod tests {
             observer: leak_box(observer_b),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -4974,7 +5622,7 @@ mod tests {
             windows_launch: None,
             #[cfg(windows)]
             windows_service_creation: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
         };
         registry
@@ -5005,7 +5653,7 @@ mod tests {
             windows_launch: None,
             #[cfg(windows)]
             windows_service_creation: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
         };
         // 停点按会话键安装（用户复审测试修整：全局单槽会误伤并行其他 abandon
@@ -5037,7 +5685,6 @@ mod tests {
             observer: leak_box(|_p: &RestorePending| Vec::new()),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -5112,7 +5759,6 @@ mod tests {
             observer: leak_box(|_p: &RestorePending| Vec::new()),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -5232,7 +5878,6 @@ mod tests {
             observer: leak_box(|_p: &RestorePending| Vec::new()),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -5302,7 +5947,6 @@ mod tests {
             observer: leak_box(|_p: &RestorePending| Vec::new()),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(|| (None, None)),
             delivery_unknown: leak_box(|e: &str| {
                 crate::inject::resume::is_delivery_unknown_error(e)
@@ -5331,7 +5975,7 @@ mod tests {
             windows_launch: None,
             #[cfg(windows)]
             windows_service_creation: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
         };
         registry.lock().unwrap().insert(sid.to_string(), successor);
@@ -5402,6 +6046,8 @@ mod tests {
                 started_at_ms: 5_000,
             }),
             created_target: Some(CreatedRestoreTarget {
+                #[cfg(target_os = "macos")]
+                delivery: None,
                 directory,
                 endpoint: reqwest::Url::parse("http://127.0.0.1:40123").unwrap(),
                 version: "2.2.5".into(),
@@ -5415,7 +6061,7 @@ mod tests {
             windows_launch: None,
             #[cfg(windows)]
             windows_service_creation: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
         };
         let snapshot = [super::super::resume::CmdCwdEntry {
@@ -5483,7 +6129,7 @@ mod tests {
             windows_launch: None,
             #[cfg(windows)]
             windows_service_creation: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             settled_window_identity: None,
         };
         let snapshot = vec![super::super::resume::CmdCwdEntry {
@@ -5618,7 +6264,6 @@ mod tests {
             observer: leak_box(observer),
             baseline_snapshot: leak_box(|_sig: &str| Vec::new()),
             created_target: None,
-            on_confirmed: None,
             registration_source: leak_box(move || {
                 (
                     Some(state_file_for_source.clone()),

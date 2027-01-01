@@ -16,7 +16,7 @@
 //   动作行不落地；同 actionId 同指纹 = 同一次派发，绝不第二次写；
 // * claim 是把「可能已发出」持久化的**唯一**入口，也是唯一进入 dispatching 的路径；
 //   网络写只允许发生在 claim 提交之后（本层不含任何网络代码）；
-// * dispatching 之后绝不回退：重启恢复只把**上一次进程**（dispatch_epoch 不等）遗留的
+// * dispatching 之后绝不回退：重启恢复只把**确证死亡的写进程**遗留的
 //   dispatching 改写成 unconfirmed 并标 process_restart，绝不重发；同进程内再建的实例
 //   不动在飞行；
 // * not_sent 只有在**未被放弃**（reason_code IS NULL）时可 claim；`finish(NotSent, …, Some(reason))`
@@ -35,7 +35,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::services::opencode_native::types::{ActionState, NativeTarget, RuntimeKey};
 
 /// 重启恢复的理由码：结果不明，只能由只读核对收敛。
-#[cfg(test)]
 pub(crate) const RESTART_REASON: &str = "process_restart";
 
 /// `NotAccepted` 的必要证据词：调用方已证明**整份请求未生效**（任务 0 金样规则）。
@@ -54,6 +53,43 @@ pub(crate) const UNVERIFIABLE_GENERATION: &str = "unverifiable_generation";
 /// 它不冒充 `not_sent`（未写出）或任何定案；审计字段 = 本词（理由）+ 属主设备列 +
 /// `updated_at`（确认时间）。只由用户显式确认触发，自动路径绝不使用。
 pub(crate) const USER_CONFIRMED_UNKNOWN: &str = "user_confirmed_unknown";
+
+/// 同设备用户显式「放弃等待」原因词（D25 / B11）：与 `actions::reason_words::USER_ABANDONED`
+/// 同源同值；仅解除**同设备**的 `acknowledged`/`unconfirmed` 阻断，异有效设备仍硬阻断。
+pub(crate) const USER_ABANDONED: &str = "user_abandoned";
+
+/// 原属主设备已撤权后，由受控恢复出口显式归档解锁的审计词（D25 / B11）。
+pub(crate) const REVOKED_OWNER_ARCHIVED: &str = "revoked_owner_archived";
+
+/// 7B 双轨互斥冻结轨道取值：新物理归属链（`libproc`/TCP + 桥 v2 + 同连接终验）。
+pub(crate) const ATTRIBUTION_TRACK_PHYSICAL_V2: &str = "physical_v2";
+/// 7B 双轨互斥冻结轨道取值：过渡期历史显式 `--server` H02 路径。
+pub(crate) const ATTRIBUTION_TRACK_H02_LEGACY: &str = "h02_legacy";
+
+/// 校验归属轨道取值是否属于受控白名单。
+pub(crate) fn is_valid_attribution_track(track: &str) -> bool {
+    matches!(
+        track,
+        ATTRIBUTION_TRACK_PHYSICAL_V2 | ATTRIBUTION_TRACK_H02_LEGACY
+    )
+}
+
+/// 解析动作/队列行的有效归属轨道：
+/// - 若已冻结 `attribution_track`：仅合法取值生效（损坏值返回 `None`，fail-closed）；
+/// - 若为 `NULL` 且携带旧 Windows v2 `windows_send_binding`：按 `"physical_v2"` 解释；
+/// - 若为 `NULL` 且无 `windows_send_binding`：保持 `None`（旧 macOS 无窗遗留区）。
+pub(crate) fn effective_attribution_track(
+    track: Option<&str>,
+    has_windows_send_binding: bool,
+) -> Option<&'static str> {
+    match track {
+        Some(ATTRIBUTION_TRACK_PHYSICAL_V2) => Some(ATTRIBUTION_TRACK_PHYSICAL_V2),
+        Some(ATTRIBUTION_TRACK_H02_LEGACY) => Some(ATTRIBUTION_TRACK_H02_LEGACY),
+        Some(_) => None,
+        None if has_windows_send_binding => Some(ATTRIBUTION_TRACK_PHYSICAL_V2),
+        None => None,
+    }
+}
 
 /// 路由状态：`active` = 本端拥有该会话的原生写入入口；`draining` = 验证开关关闭后
 /// 只降级不删除（归属与代际仍可核对，重新启用时原地复活）。
@@ -123,7 +159,7 @@ fn state_from_str(s: &str) -> Option<ActionState> {
 // ============================================================
 
 /// 账本整行（内部读取类型；对外只出 `ActionView`）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionRow {
     pub action_id: String,
     pub device_id: String,
@@ -240,6 +276,148 @@ pub(crate) fn windows_send_binding_conn(
     .map(Option::flatten)
 }
 
+/// 读取动作行上冻结的 `attribution_track` 原始可空值（不存在返回 `None`）。
+pub(crate) fn get_attribution_track_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT attribution_track FROM opencode_native_actions WHERE action_id = ?1",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// 在调用方事务内一次性冻结动作行的 `attribution_track`（只写 `NULL` 行，禁止跨轨覆盖）。
+///
+/// 非法取值直接返回 `Err(InvalidParameterName)`；已冻结为同一轨道返回 `Ok(true)`，
+/// 已冻结为不同轨道或行不存在返回 `Ok(false)`。
+pub(crate) fn set_attribution_track_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    track: &str,
+) -> rusqlite::Result<bool> {
+    if !is_valid_attribution_track(track) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "invalid attribution_track value".to_owned(),
+        ));
+    }
+    let updated = conn.execute(
+        "UPDATE opencode_native_actions SET attribution_track = ?2 \
+         WHERE action_id = ?1 AND attribution_track IS NULL",
+        params![action_id, track],
+    )?;
+    if updated == 1 {
+        return Ok(true);
+    }
+    let existing = get_attribution_track_conn(conn, action_id)?;
+    Ok(existing.as_deref() == Some(track))
+}
+
+/// 独立事务一次性冻结动作行的 `attribution_track`（已冻结不同轨道时返回 `Ok(false)`）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_attribution_track_conn(
+    conn: &Connection,
+    action_id: &str,
+    track: &str,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let ok = set_attribution_track_in_transaction(&tx, action_id, track)?;
+    tx.commit()?;
+    Ok(ok)
+}
+
+/// 同事务执行 `claim` 并冻结 `attribution_track`（若关联 `opencode_outbox` 行也同步冻结）。
+///
+/// 已冻结不同轨道时回滚并拒绝 `claim`，彻底阻断跨轨重解释。
+pub(crate) fn claim_action_with_track_conn(
+    conn: &Connection,
+    action_id: &str,
+    epoch: &str,
+    now_ms: i64,
+    track: &str,
+) -> rusqlite::Result<bool> {
+    if !is_valid_attribution_track(track) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "invalid attribution_track value".to_owned(),
+        ));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let pair: Option<(Option<String>, bool)> = tx
+        .query_row(
+            "SELECT attribution_track, windows_send_binding IS NOT NULL \
+             FROM opencode_native_actions WHERE action_id = ?1",
+            [action_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((raw_track, has_win_binding)) = pair else {
+        return Ok(false);
+    };
+    if let Some(effective) = effective_attribution_track(raw_track.as_deref(), has_win_binding) {
+        if effective != track {
+            return Ok(false);
+        }
+    } else if raw_track.is_some() {
+        // 损坏的未知轨道值一律拒写（fail-closed）。
+        return Ok(false);
+    }
+    if !claim_action_in_transaction(&tx, action_id, epoch, now_ms)? {
+        return Ok(false);
+    }
+    if !set_attribution_track_in_transaction(&tx, action_id, track)? {
+        return Ok(false);
+    }
+    let outbox_updated = tx.execute(
+        "UPDATE opencode_outbox SET attribution_track = ?2 \
+         WHERE action_id = ?1 AND attribution_track IS NULL",
+        params![action_id, track],
+    )?;
+    if outbox_updated == 0 {
+        let outbox_existing: Option<Option<String>> = tx
+            .query_row(
+                "SELECT attribution_track FROM opencode_outbox WHERE action_id = ?1",
+                [action_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(existing)) = outbox_existing {
+            if existing != track {
+                return Ok(false);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// 答题只在取得派发权的同一事务内冻结题组摘要。旧行、其他操作和已冻结证据不可覆盖。
+pub(crate) fn freeze_answer_context_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    action_id: &str,
+    context: &str,
+) -> rusqlite::Result<bool> {
+    Ok(tx.execute("UPDATE opencode_native_actions SET answer_context_sha256=?2
+        WHERE action_id=?1 AND operation='answer' AND state='dispatching' AND answer_context_sha256 IS NULL",
+        params![action_id,context])?==1)
+}
+
+pub(crate) fn answer_context_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT answer_context_sha256 FROM opencode_native_actions
+        WHERE action_id=?1 AND operation='answer'",
+        [action_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
 /// `PermissionAlways` 派发前冻结的上游审批规则（规范化 JSON：`{"action":…,"resources":[…]}`）；
 /// 行不存在或列为 NULL（旧行 / 非 always 动作）返回 None，不推断、不回填。
 pub(crate) fn get_permission_rule_conn(
@@ -340,7 +518,7 @@ pub(crate) fn action_belongs_to_window_conn(
     Ok(binding_window_identity(&raw).as_deref() == Some(window_identity))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn binding_window_identity(raw: &str) -> Option<String> {
     use crate::monitor::opencode_observation::windows_window_key;
     use crate::services::opencode_native::binding_gate::LockedWindow;
@@ -351,7 +529,7 @@ fn binding_window_identity(raw: &str) -> Option<String> {
     Some(windows_window_key(&window, creation))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn binding_window_identity(_raw: &str) -> Option<String> {
     // 非 Windows 没有逐窗身份；绑定 JSON 也不得在非 Windows 被当作归属证据。
     None
@@ -384,6 +562,23 @@ pub(crate) enum ReserveDao {
     Conflict,
 }
 
+/// 同 ID 的未认领动作只能由原写进程沿用已有恢复资格。外进程不得借重放
+/// 取得预留，也不能在入口拒绝时替它落未发墓碑。缺证旧行只供手动处置。
+pub(crate) fn local_reservation_conn(conn: &Connection, action_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.opencode_native_actions
+         WHERE action_id=?1 AND state='not_sent' AND reason_code IS NULL
+           AND dispatch_epoch IS NULL AND reserve_writer_v1 IS ?2
+           AND (operation NOT IN ('send','rebind_outbox','prioritize_outbox','retract_outbox')
+             OR reserve_gap_v1=(SELECT validity_gap FROM remote_devices WHERE id=device_id)))",
+        params![
+            action_id,
+            crate::services::opencode_native::actions::process_epoch()
+        ],
+        |r| r.get(0),
+    )
+}
+
 /// 登记动作。**一个事务内**完成「动作行 + 占用」，任一冲突整体回滚（零落地）。
 ///
 /// 判定顺序（先读后写，SQLite 单写者下无中间窗口）：
@@ -391,6 +586,7 @@ pub(crate) enum ReserveDao {
 ///    任一不等 = Conflict（含另一台设备重放同 id：不给它复用别人的写出权）；
 /// 2. 不存在 → 插动作行（not_sent）；
 /// 3. 有占用键 → 插唯一占用；主键/唯一冲突 = 该表单或审批已有活占用 → 回滚并 Conflict。
+#[cfg(test)]
 pub(crate) fn reserve_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -400,6 +596,7 @@ pub(crate) fn reserve_conn(
 }
 
 /// 仅新登记时冻结原 Send 目标，既有动作不能补写或换绑。
+#[cfg(test)]
 pub(crate) fn reserve_with_windows_binding_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -409,6 +606,7 @@ pub(crate) fn reserve_with_windows_binding_conn(
     reserve_scoped_conn(conn, new, now_ms, windows_send_binding, None)
 }
 
+#[cfg(test)]
 pub(crate) fn reserve_scoped_conn(
     conn: &Connection,
     new: &NewAction<'_>,
@@ -432,12 +630,77 @@ pub(crate) fn reserve_scoped_conn(
 /// 异设备 = `Hidden`；异载荷/占用冲突/范围缺席 = `Conflict`。本地控制（离线暂停/
 /// 撤回）把它与设备、原窗、目标、路由版本、修订复核及 claim/终态放进同一个
 /// SQLite 事务，失败即整体回滚，绝不留下已登记的 `not_sent` 半成品。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn reserve_scoped_in_transaction(
     tx: &Connection,
     new: &NewAction<'_>,
     now_ms: i64,
     windows_send_binding: Option<&str>,
     scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+) -> rusqlite::Result<ReserveDao> {
+    reserve_scoped_with_revisions_in_transaction(
+        tx,
+        new,
+        now_ms,
+        windows_send_binding,
+        scope,
+        None,
+        None,
+    )
+}
+
+/// 仅历史双 NULL 行可沿用原单窗规则。新版缺证、未知格式和摘要不符均不能续派。
+#[cfg(target_os = "macos")]
+pub(crate) fn window_scope_matches(
+    conn: &Connection,
+    action_id: &str,
+    revision: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT window_scope_version,window_scope_revision FROM opencode_native_actions WHERE action_id=?1",[action_id],|row|{
+        Ok(match (row.get::<_,Option<i64>>(0)?,row.get::<_,Option<String>>(1)?) {
+            (None,None)=>true,
+            (Some(1),Some(stored))=>stored==revision,
+            _=>false,
+        })
+    })
+}
+
+/// F4：与 [`reserve_scoped_in_transaction`] 同一事务，在**新建行**时原子写入
+/// 观测到的 `capability_revision` 与 `object_revision`；既有行（含历史 NULL 行）
+/// 绝不借新请求的重算修订号补写或覆盖。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_scoped_with_revisions_in_transaction(
+    tx: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+) -> rusqlite::Result<ReserveDao> {
+    reserve_with_window_scope_in_transaction(
+        tx,
+        new,
+        now_ms,
+        windows_send_binding,
+        scope,
+        capability_revision,
+        object_revision,
+        None,
+    )
+}
+
+/// 共享范围证据只能随新动作 INSERT 一次。重放只返回既有回执，不改原证据。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_with_window_scope_in_transaction(
+    tx: &Connection,
+    new: &NewAction<'_>,
+    now_ms: i64,
+    windows_send_binding: Option<&str>,
+    scope: Option<super::opencode_outbox::WindowsActionScope<'_>>,
+    capability_revision: Option<&str>,
+    object_revision: Option<&str>,
+    window_scope_revision: Option<&str>,
 ) -> rusqlite::Result<ReserveDao> {
     if let Some(row) = get_action_conn(tx, new.action_id)? {
         if row.device_id != new.device_id {
@@ -473,11 +736,32 @@ pub(crate) fn reserve_scoped_in_transaction(
             ReserveDao::Hidden
         });
     }
+    // 旧版撤权归档会删除 claims。按同一对象键补查既有账本，严禁同题或同审批换 ID 重投。
+    // 已有 ID 的幂等回读仍优先，已确定未发及原属主主动确认未知不在此列。
+    if let Some(key) = new.occupancy_key {
+        let archived: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opencode_native_actions
+               WHERE session_id=?1 AND state='unknown_confirmed' AND reason_code=?2
+                 AND operation=?3 AND occupancy_key=?4)",
+            params![
+                new.target.session_id,
+                REVOKED_OWNER_ARCHIVED,
+                new.operation,
+                key
+            ],
+            |row| row.get(0),
+        )?;
+        if archived {
+            return Ok(ReserveDao::Conflict);
+        }
+    }
+    let writer = crate::services::opencode_native::actions::process_epoch();
     tx.execute(
         "INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, \
          runtime_pid, runtime_started_at_ms, directory, operation, request_key, payload_sha256, \
-         occupancy_key, state, created_at, updated_at, windows_send_binding) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13)",
+         occupancy_key, state, created_at, updated_at, windows_send_binding, \
+         capability_revision, object_revision, window_scope_revision, window_scope_version, reserve_writer_v1, reserve_gap_v1) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'not_sent', ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, (SELECT validity_gap FROM remote_devices WHERE id=?2))",
         params![
             new.action_id,
             new.device_id,
@@ -491,7 +775,12 @@ pub(crate) fn reserve_scoped_in_transaction(
             new.payload_sha256,
             new.occupancy_key,
             now_ms,
-            windows_send_binding
+            windows_send_binding,
+            capability_revision,
+            object_revision,
+            window_scope_revision,
+            window_scope_revision.map(|_|1),
+            writer,
         ],
     )?;
     if let Some((scope, version)) = scope {
@@ -535,6 +824,18 @@ pub(crate) fn reserve_scoped_in_transaction(
             // 该未决请求已有活占用：整事务回滚（动作行不落地）
             return Ok(ReserveDao::Conflict);
         }
+    }
+    // 在作用域、仲裁及占用写完后复核，触发器抑制或改写不能留下身份不明的新行。
+    let intact: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.opencode_native_actions
+          WHERE action_id=?1 AND device_id=?2 AND reserve_writer_v1 IS ?3
+            AND reserve_gap_v1 IS (SELECT validity_gap FROM remote_devices WHERE id=?2)
+            AND state='not_sent' AND dispatch_epoch IS NULL AND reason_code IS NULL)",
+        params![new.action_id, new.device_id, writer],
+        |r| r.get(0),
+    )?;
+    if !intact {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(ReserveDao::New)
 }
@@ -775,7 +1076,7 @@ pub(crate) fn claim_dispatch_in_transaction(
 }
 
 /// Windows 使用完整窗键；守卫和 claim 在同一个 UPDATE 中执行。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn claim_dispatch_windows_in_transaction(
     conn: &Connection,
     action_id: &str,
@@ -933,8 +1234,10 @@ fn claim_where_fragment(
         }
     };
     let reason_gate = if retry_queued {
-        use crate::services::opencode_native::types::codes::OC_ROUTE_WINDOW_MISMATCH;
-        format!("AND (reason_code IS NULL OR (state='queued' AND reason_code<>'{OC_ROUTE_WINDOW_MISMATCH}'))")
+        use crate::services::opencode_native::types::codes::{
+            OC_ROUTE_WINDOW_MISMATCH, OC_WINDOW_SCOPE_SHARED,
+        };
+        format!("AND (reason_code IS NULL OR (state='queued' AND reason_code NOT IN ('{OC_ROUTE_WINDOW_MISMATCH}', '{OC_WINDOW_SCOPE_SHARED}')))")
     } else {
         "AND reason_code IS NULL".to_owned()
     };
@@ -1097,7 +1400,7 @@ pub(crate) fn rebind_claim_block_in_transaction(
 ///
 /// 只读、零写；只允许在 claim 已确认落空之后调用，**绝不参与授权**。
 /// `pacing_evidence_before` 必须早于该次 claim UPDATE 捕获（不得在此函数内重读）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn rebind_claim_block_windows_in_transaction(
     conn: &Connection,
     action_id: &str,
@@ -1199,6 +1502,19 @@ fn transition_allowed(
     }
 }
 
+/// T4（A04）：读取动作行记录的修订号证据。
+pub(crate) fn get_revisions_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
+    conn.query_row(
+        "SELECT capability_revision, object_revision FROM opencode_native_actions WHERE action_id = ?1",
+        params![action_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
 /// 落账结论 + 同事务结算占用。
 ///
 /// `(Unconfirmed, Unconfirmed)` 同态刷新保留占用；原因与有效原生 ID 均未变时，
@@ -1239,6 +1555,268 @@ pub(crate) fn finish_action_conn(
     Ok(outcome)
 }
 
+/// 核对与撤权归档共用，缺失、冲突与唯一共同认领分开处理。
+pub(crate) enum PriorityAssociation {
+    Invalid,
+    Pair {
+        original: String,
+        control: String,
+        key: String,
+        both_dispatching: bool,
+    },
+}
+pub(crate) fn priority_association(
+    tx: &Connection,
+    action_id: &str,
+    include_terminal_peer: bool,
+) -> rusqlite::Result<Option<PriorityAssociation>> {
+    priority_association_inner(tx, action_id, include_terminal_peer, false)
+}
+
+/// 仅供 S8 复核同一事务已结算的两行。复用共同认领的全部关联条件，不给写入放宽状态门。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn settled_priority_peer(
+    conn: &Connection,
+    action_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let Some(PriorityAssociation::Pair {
+        original, control, ..
+    }) = priority_association_inner(conn, action_id, true, true)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(if action_id == original {
+        control
+    } else {
+        original
+    }))
+}
+
+fn priority_association_inner(
+    tx: &Connection,
+    action_id: &str,
+    include_terminal_peer: bool,
+    diagnostic: bool,
+) -> rusqlite::Result<Option<PriorityAssociation>> {
+    use crate::services::opencode_native::actions::prioritize_request_key;
+    let Some(row) = get_action_conn(tx, action_id)? else {
+        return Ok(None);
+    };
+    let eligible = matches!(
+        row.state,
+        ActionState::Dispatching | ActionState::Unconfirmed | ActionState::Acknowledged
+    ) || (diagnostic
+        && matches!(row.state, ActionState::Confirmed | ActionState::Settled));
+    if !eligible {
+        return Ok(None);
+    }
+    let original_id = match (row.operation.as_str(), row.request_key.as_deref()) {
+        ("send" | "rebind_outbox", _) => action_id,
+        ("prioritize_outbox", Some(key)) => prioritize_request_key(key).0,
+        _ => return Ok(None),
+    };
+    let mut stmt = tx.prepare(
+        "SELECT t.action_id,c.action_id,c.request_key,
+                (t.device_id=c.device_id AND t.session_id=c.session_id AND t.directory=c.directory
+                 AND t.service_id=c.service_id AND t.runtime_pid=c.runtime_pid
+                 AND t.runtime_started_at_ms=c.runtime_started_at_ms
+                 AND t.dispatch_epoch IS NOT NULL AND t.dispatch_epoch<>'' AND t.dispatch_epoch IS c.dispatch_epoch
+                 AND ((x.scope IS NULL AND y.scope IS NULL AND t.windows_send_binding IS NULL AND c.windows_send_binding IS NULL)
+                     OR (x.scope=y.scope AND x.route_version=y.route_version))
+                 AND EXISTS(SELECT 1 FROM opencode_outbox o WHERE o.action_id=t.action_id
+                     AND o.session_id=t.session_id AND o.command_json IS NULL)),
+                t.state='dispatching' AND c.state='dispatching'
+         FROM opencode_native_actions t
+         JOIN opencode_native_actions c ON c.request_key IN (t.action_id,t.action_id||'|idle',t.action_id||'|busy')
+         LEFT JOIN opencode_windows_queue_actions x ON x.action_id=t.action_id
+         LEFT JOIN opencode_windows_queue_actions y ON y.action_id=c.action_id
+         WHERE t.action_id=?1
+           AND t.operation IN ('send','rebind_outbox') AND c.operation='prioritize_outbox'
+           AND (t.state IN ('dispatching','unconfirmed','acknowledged')
+                OR (?2 AND t.state IN ('confirmed','unknown_confirmed')))
+           AND (c.state IN ('dispatching','unconfirmed','acknowledged')
+                OR (?2 AND c.state IN ('settled','unknown_confirmed'))) LIMIT 2")?;
+    let mut rows = stmt.query(params![original_id, include_terminal_peer])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let original: String = row.get(0)?;
+    let control: String = row.get(1)?;
+    let key: String = row.get(2)?;
+    let valid = row.get::<_, Option<bool>>(3)? == Some(true);
+    let both_dispatching = row.get::<_, bool>(4)?;
+    if !valid || rows.next()?.is_some() || (action_id != original && action_id != control) {
+        return Ok(Some(PriorityAssociation::Invalid));
+    }
+    Ok(Some(PriorityAssociation::Pair {
+        original,
+        control,
+        key,
+        both_dispatching,
+    }))
+}
+
+fn finish_verified_priority_pair(
+    tx: &Connection,
+    action_id: &str,
+    target: ActionState,
+    native_id: Option<&str>,
+    reason: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<Option<FinishDao>> {
+    use crate::services::opencode_native::actions::{
+        client_message_id_of, prioritize_request_key, reason_words,
+    };
+    let (original, control, key, both_dispatching) =
+        match priority_association(tx, action_id, false)? {
+            // 控制行带来的原消息受理或正式 ID 必须由唯一共同认领消费。
+            // 锁外回读期间若关系消失，不能将原消息 ID 落到残余控制行。
+            None if (target == ActionState::Acknowledged
+                || (target == ActionState::Settled && native_id.is_some()))
+                && get_action_conn(tx, action_id)?
+                    .is_some_and(|row| row.operation == "prioritize_outbox") =>
+            {
+                return Ok(Some(FinishDao::Illegal));
+            }
+            None => return Ok(None),
+            Some(PriorityAssociation::Invalid) => return Ok(Some(FinishDao::Illegal)),
+            Some(PriorityAssociation::Pair {
+                original,
+                control,
+                key,
+                both_dispatching,
+            }) => (original, control, key, both_dispatching),
+        };
+    let message = client_message_id_of(&original);
+    // 缺证只收敛同代取消的双派发行。空闲立即发送的迟到收件箱证据
+    // 还允许双未知行受理，混合在飞状态、历史 steer 和冲突 ID 不走此路径。
+    if matches!(target, ActionState::Unconfirmed | ActionState::Acknowledged) {
+        if crate::services::opencode_native::projection::ledger_pair_in_flight(
+            tx, &original, &control,
+        ) {
+            return Ok(Some(FinishDao::Illegal));
+        }
+        if !both_dispatching {
+            let late_idle_ack = target == ActionState::Acknowledged
+                && !prioritize_request_key(&key).1
+                && tx.query_row(
+                    "SELECT count(*)=2 FROM opencode_native_actions
+                     WHERE action_id IN (?1,?2) AND state='unconfirmed'
+                       AND (native_id IS NULL OR (action_id=?1 AND native_id=?3))",
+                    params![original, control, message],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if !late_idle_ack {
+                return Ok(Some(FinishDao::Illegal));
+            }
+        }
+    }
+    let steering = prioritize_request_key(&key)
+        .1
+        .then_some(reason_words::STEERED_INTERRUPT);
+    let (original_state, original_native, control_state, control_reason) = match target {
+        ActionState::Confirmed | ActionState::Acknowledged
+            if (original == action_id
+                || (target == ActionState::Acknowledged
+                    && control == action_id
+                    && steering.is_none()))
+                && native_id == Some(message.as_str()) =>
+        {
+            (
+                target,
+                Some(message.as_str()),
+                ActionState::Settled,
+                steering,
+            )
+        }
+        ActionState::Settled
+            if control == action_id && native_id.is_none_or(|id| id == message) =>
+        {
+            (
+                ActionState::Confirmed,
+                Some(message.as_str()),
+                ActionState::Settled,
+                steering,
+            )
+        }
+        ActionState::Unconfirmed => (
+            ActionState::Unconfirmed,
+            None,
+            ActionState::Unconfirmed,
+            reason.or(Some(reason_words::READBACK_FAILED)),
+        ),
+        _ => return Ok(Some(FinishDao::Illegal)),
+    };
+    let original_reason = if original_state == ActionState::Unconfirmed {
+        control_reason
+    } else {
+        None
+    };
+    for (id, state, native, reason) in [
+        (&original, original_state, original_native, original_reason),
+        (&control, control_state, None, control_reason),
+    ] {
+        if !matches!(
+            apply_finish_conn(tx, id, state, native, reason, now_ms)?,
+            FinishDao::Applied
+        ) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(Some(FinishDao::Applied))
+}
+
+/// 核对缺证不能把另一进程可能仍在飞的写变成可归档的未知。
+/// 正式结果仍按原证据收敛。本进程取消后可沿用原核对出口。
+pub(crate) fn finish_verification_conn(
+    conn: &Connection,
+    observed: &ActionRow,
+    target: ActionState,
+    native_id: Option<&str>,
+    reason: Option<&str>,
+    now_ms: i64,
+    live_epoch: &str,
+) -> rusqlite::Result<FinishDao> {
+    let tx = conn.unchecked_transaction()?;
+    let action_id = &observed.action_id;
+    // 同一进程不同 Hub 共享 epoch。缺证或仅受理时还须检查原写者许可。
+    // 已有正式原对象的终态证据继续走下方核对和双行结算。
+    let _permit = if matches!(target, ActionState::Unconfirmed | ActionState::Acknowledged) {
+        // 核对依据必须在写回事务内重读。另一连接已受理、放弃或更正关联 ID
+        // 时，即使状态名不变，也只回读最新视图，避免旧结果覆盖新证据。
+        if get_action_conn(&tx, action_id)?.as_ref() != Some(observed) {
+            return Ok(FinishDao::Illegal);
+        }
+        let Ok(guard) =
+            crate::services::opencode_native::NativeHub::action_permit_conn(conn, action_id)
+                .try_lock_owned()
+        else {
+            return Ok(FinishDao::Illegal);
+        };
+        let foreign: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opencode_native_actions
+             WHERE action_id=?1 AND state='dispatching' AND dispatch_epoch IS NOT ?2)",
+            params![action_id, live_epoch],
+            |r| r.get(0),
+        )?;
+        if foreign {
+            return Ok(FinishDao::Illegal);
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let outcome =
+        match finish_verified_priority_pair(&tx, action_id, target, native_id, reason, now_ms)? {
+            Some(pair) => pair,
+            None => apply_finish_conn(&tx, action_id, target, native_id, reason, now_ms)?,
+        };
+    if matches!(outcome, FinishDao::Applied) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
 /// **在调用方事务内**落一次结论 + 占用结算。状态机裁决仍只由 [`transition_allowed`] 做
 /// ——`finish` 与原子强制交回共用这条路径，禁止绕过它直写状态。
 ///
@@ -1258,6 +1836,15 @@ pub(crate) fn apply_finish_conn(
     if !transition_allowed(row.state, target, native_id, reason) {
         return Ok(FinishDao::Illegal);
     }
+    // 同端已放弃等待后，迟到的未知/受理仍可补原生 ID，不能复活等待屏障。
+    // 正式结果和明确未受理的证据仍走原状态机。
+    let reason = if row.reason_code.as_deref() == Some(USER_ABANDONED)
+        && matches!(target, ActionState::Acknowledged | ActionState::Unconfirmed)
+    {
+        Some(USER_ABANDONED)
+    } else {
+        reason
+    };
     // 与下方 COALESCE 一致：未传新 ID 表示保留原 ID，不构成结论变化。
     let stored_native_id = row.native_id.as_deref();
     if row.state == ActionState::Unconfirmed
@@ -1282,6 +1869,14 @@ pub(crate) fn apply_finish_conn(
     if n == 0 {
         // 同事务内已复核过状态，理论上不可达；按非法转移处理（零写入）
         return Ok(FinishDao::Illegal);
+    }
+    #[cfg(target_os = "macos")]
+    if row.state == ActionState::NotSent
+        && row.reason_code.is_none()
+        && target == ActionState::NotSent
+        && row.operation == "send"
+    {
+        super::opencode_upload_objects::release_unsent_intent(conn, &row)?;
     }
     if row.state == ActionState::Queued {
         conn.execute(
@@ -1312,10 +1907,266 @@ pub(crate) fn apply_finish_conn(
 }
 
 // ============================================================
+// T5（A05–A08）持久反例撤销注册表（仅存受控词与构建摘要，不存答案/令牌/凭据）
+// ============================================================
+
+/// 撤销作用域：
+/// * `Operation`：逐操作语义反例（仅失效匹配的五元组 + 操作）；
+/// * `Identity`：更高优先级的身份反例（失效匹配的四元组下全部新远程写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevocationScope {
+    Operation,
+    Identity,
+}
+
+impl RevocationScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Operation => "operation",
+            Self::Identity => "identity",
+        }
+    }
+}
+
+/// 已命中的持久撤销记录（不含任何敏感载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevocationHit {
+    pub scope: RevocationScope,
+    pub reason_code: String,
+    pub created_at_ms: i64,
+}
+
+/// 写入（或幂等更新）一条已确认的反例撤销记录。
+/// * `Identity` 强制将 `contract_sha256` 与 `operation` 归一化为空串，确保覆盖该构建组合下的全部操作与契约。
+/// * 内置瞬态错误守卫与必填字段校验：拒绝空 `reason_code`、`OC_TRANSPORT_TIMEOUT`、
+///   `OC_READ_BUSY`、`OC_TRANSPORT_FAILED` 及缺必填键（返回 `Ok(false)`、零写入）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_revocation_conn(
+    conn: &Connection,
+    scope: RevocationScope,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    use crate::services::opencode_native::types::codes;
+    if reason_code.is_empty()
+        || matches!(
+            reason_code,
+            codes::OC_TRANSPORT_TIMEOUT | codes::OC_READ_BUSY | codes::OC_TRANSPORT_FAILED
+        )
+    {
+        return Ok(false);
+    }
+    if platform.is_empty()
+        || launch_form.is_empty()
+        || tui_sha256.is_empty()
+        || service_sha256.is_empty()
+    {
+        return Ok(false);
+    }
+    let (contract, op) = match scope {
+        RevocationScope::Identity => ("", ""),
+        RevocationScope::Operation => {
+            if contract_sha256.is_empty() || operation.is_empty() {
+                return Ok(false);
+            }
+            (contract_sha256, operation)
+        }
+    };
+    conn.execute(
+        "INSERT INTO opencode_native_revocations \
+         (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation, reason_code, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation) \
+         DO UPDATE SET reason_code = excluded.reason_code",
+        params![
+            scope.as_str(),
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract,
+            op,
+            reason_code,
+            now_ms,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// 查询身份级反例撤销（高优先级）。
+pub(crate) fn identity_revoked_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'identity' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = '' AND operation = ''",
+        params![platform, launch_form, tui_sha256, service_sha256],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Identity,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// 同批一致的持久撤销快照：单次锁内同时读取身份级（更高优先级）与该契约下的所有操作级记录，
+/// 避免逐操作重复加锁或同批视图出现前后不一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RevocationSnapshot {
+    pub identity: Option<RevocationHit>,
+    pub operations: std::collections::BTreeMap<String, RevocationHit>,
+}
+
+impl RevocationSnapshot {
+    pub(crate) fn hit_for(&self, operation: &str) -> Option<&RevocationHit> {
+        self.identity
+            .as_ref()
+            .or_else(|| self.operations.get(operation))
+    }
+}
+
+/// 在已持有的数据库连接上一次性读取匹配的身份级与操作级持久撤销。
+pub(crate) fn lookup_revocations_batch_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+) -> rusqlite::Result<RevocationSnapshot> {
+    let identity = identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?;
+    let mut operations = std::collections::BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT operation, reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                RevocationHit {
+                    scope: RevocationScope::Operation,
+                    reason_code: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                },
+            ))
+        },
+    )?;
+    for row in rows {
+        let (op, hit) = row?;
+        operations.insert(op, hit);
+    }
+    Ok(RevocationSnapshot {
+        identity,
+        operations,
+    })
+}
+
+/// 查询指定操作的持久撤销：先查身份级（更高优先级），再查操作级。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn lookup_revocation_conn(
+    conn: &Connection,
+    platform: &str,
+    launch_form: &str,
+    tui_sha256: &str,
+    service_sha256: &str,
+    contract_sha256: &str,
+    operation: &str,
+) -> rusqlite::Result<Option<RevocationHit>> {
+    if let Some(hit) =
+        identity_revoked_conn(conn, platform, launch_form, tui_sha256, service_sha256)?
+    {
+        return Ok(Some(hit));
+    }
+    conn.query_row(
+        "SELECT reason_code, created_at_ms FROM opencode_native_revocations \
+         WHERE scope_kind = 'operation' \
+           AND platform = ?1 AND launch_form = ?2 \
+           AND tui_sha256 = ?3 AND service_sha256 = ?4 \
+           AND contract_sha256 = ?5 AND operation = ?6",
+        params![
+            platform,
+            launch_form,
+            tui_sha256,
+            service_sha256,
+            contract_sha256,
+            operation
+        ],
+        |row| {
+            Ok(RevocationHit {
+                scope: RevocationScope::Operation,
+                reason_code: row.get(0)?,
+                created_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+// ============================================================
 // 重启恢复：遗留 dispatching → unconfirmed，绝不回 not_sent
 // ============================================================
 
-/// 进程启动时调用（`NativeActionStore::new`）：把**上一次进程**留下的 `dispatching`
+/// 只供取得监听所有权且已核实写进程死亡的恢复入口调用。控制行、目标行同事务，
+/// 不修改其它进程的在飞写。任一行写回被拒时由调用方整体回滚。
+pub(crate) fn recover_dead_writer_in_transaction(
+    tx: &Connection,
+    epoch: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let ids = {
+        let mut stmt = tx.prepare(
+            "SELECT action_id FROM opencode_native_actions
+             WHERE state='dispatching' AND dispatch_epoch=?1",
+        )?;
+        let rows = stmt.query_map([epoch], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in ids {
+        if !matches!(
+            apply_finish_conn(
+                tx,
+                &id,
+                ActionState::Unconfirmed,
+                None,
+                Some(RESTART_REASON),
+                now_ms
+            )?,
+            FinishDao::Applied
+        ) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(())
+}
+
+/// 仅用于模拟进程重启的测试。把**上一次进程**留下的 `dispatching`
 /// 改写成 `unconfirmed` 并标 [`RESTART_REASON`]。行不会回到可派发状态，
 /// 因此「已可能发出」的动作在重启后绝不被重发；结论只能由只读核对收敛。
 ///
@@ -1383,27 +2234,305 @@ pub(crate) fn unresolved_for_session_conn(
 
 /// 按**窗口归属**过滤的未决 native 动作数：同 SID 的兄弟窗不再互相误阻断重选。
 ///
-/// 谓词与 [`unresolved_for_session_conn`] 同口径（`UNRESOLVED_PREDICATE`），但增加逐窗
-/// 归属判定（三分支，括号不可省）：
-/// 1. 动作在 `opencode_windows_queue_actions` 有行，且该行 scope 对应的
-///    `opencode_windows_queue_scopes.identity_json` 的 `$.window_identity` == 当前窗 → 计入；
-/// 2. 动作**没有任何** queue_actions 行，且 `windows_send_binding IS NULL`（旧无窗证据行）
-///    → 计入（**保守阻断**：无法证明属于别的窗，就当它可能挡住本窗）；
-/// 3. 动作有 queue_actions 行但属于其它窗 → 不计入（兄弟窗互不干扰）。
+/// 统一未决屏障 SQL 判据（B11 / D25，三处同源：重选预检 / 事务内重选 / 派发屏障）。
 ///
-/// 窗口身份来自 queue scope 的 `identity_json`（scope 本身只是摘要），与逐窗路由键的
-/// `window_identity` 同源；绝不用裸 SID 或本地发送记忆代替。
-/// 仅 Windows 原生重选路径使用（其它平台没有逐窗身份）。
-#[cfg(windows)]
+/// * `alias`：表别名前缀（如 `"a."` / `"a_other."` / `""`）；
+/// * `actor_param` / `now_param` / `ttl_param`：请求设备 ID、当前毫秒时间戳、`DEVICE_TTL_MS` 占位符；
+/// * `include_queued_and_orphan`：重选屏障传 `true`（含 `queued` 与裸 `not_sent(reason=NULL)`），
+///   派发屏障传 `false`（`queued` 另由 FIFO/节奏门约束）。
+///
+/// 判据不变量：
+/// 1. `dispatching` 恒阻断（绝不绕过在飞写）；
+/// 2. 同设备 `acknowledged`/`unconfirmed` 且 `reason_code IS 'user_abandoned'` → 豁免解锁；
+/// 3. 异设备且属主仍在有效配对设备集（`remote_devices` 未吊销且 TTL 内，与
+///    `crate::remote::pairing::device_valid` 同表同判据）→ 即使对方单端放弃仍硬阻断；
+/// 4. 异设备已撤权但尚未经 [`archive_revoked_owner_action_conn`] 显式归档 → 保守阻断。
+pub(crate) fn unresolved_barrier_sql(
+    alias: &str,
+    actor_param: &str,
+    now_param: &str,
+    ttl_param: &str,
+    include_queued_and_orphan: bool,
+) -> String {
+    let head = if include_queued_and_orphan {
+        format!(
+            "{alias}state IN ('queued', 'dispatching') \
+             OR ({alias}state = 'not_sent' AND {alias}reason_code IS NULL) OR "
+        )
+    } else {
+        format!("{alias}state = 'dispatching' OR ")
+    };
+    format!(
+        "({head}({alias}state IN ('acknowledged', 'unconfirmed') \
+          AND ( \
+            ({alias}device_id = {actor_param} AND {alias}reason_code IS NOT '{USER_ABANDONED}') \
+            OR ( \
+              {alias}device_id <> {actor_param} \
+              AND ( \
+                EXISTS ( \
+                  SELECT 1 FROM remote_devices rd \
+                  WHERE rd.id = {alias}device_id \
+                    AND rd.revoked = 0 \
+                    AND ({now_param} - rd.last_seen_at) <= {ttl_param} \
+                ) \
+                OR {alias}reason_code IS NOT '{REVOKED_OWNER_ARCHIVED}' \
+              ) \
+            ) \
+          )))"
+    )
+}
+
+/// 只在本次派发内存中保存同一上游条目的认领记录。按不可重用的动作 ID 和结论比较，
+/// 避免两次检查之间另一设备已经认领并结案。未认领预留不互相阻塞。
+#[derive(PartialEq, Eq)]
+pub(crate) struct RetractHistory(Vec<(String, String, Option<String>)>);
+
+/// None 表示同对象有已认领、未解除的动作。与 D25 共享本人放弃、异端和撤权边界。
+/// 上游删除按同服务代际、SID 和条目 ID 定位，不能按页面修订、目录、设备或窗口分裂。
+pub(crate) fn retract_history_conn(
+    conn: &Connection,
+    target: &NativeTarget,
+    item_id: &str,
+    action_id: &str,
+    device_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<RetractHistory>> {
+    let blocked = unresolved_barrier_sql("a.", "?7", "?8", "?9", false);
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT a.action_id,a.state,a.reason_code,{blocked}
+         FROM opencode_native_actions a
+         WHERE a.session_id=?1 AND a.service_id=?2 AND a.runtime_pid=?3 AND a.runtime_started_at_ms=?4
+           AND a.operation='retract' AND a.request_key=?5
+           AND (a.action_id<>?6 OR a.device_id<>?7)
+           AND (a.state NOT IN ('not_sent','queued') OR a.dispatch_epoch IS NOT NULL)
+         ORDER BY a.action_id"
+    ))?;
+    let mut rows = statement.query(params![
+        target.session_id,
+        target.runtime.service_id,
+        i64::from(target.runtime.pid),
+        target.runtime.started_at_ms,
+        item_id,
+        action_id,
+        device_id,
+        now_ms,
+        crate::remote::pairing::DEVICE_TTL_MS
+    ])?;
+    let mut prior = Vec::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(3)? {
+            return Ok(None);
+        }
+        prior.push((row.get(0)?, row.get(1)?, row.get(2)?));
+    }
+    Ok(Some(RetractHistory(prior)))
+}
+
+/// 与 retract_history_conn 同一目标和已认领屏障，读面没有要排除的本次动作。
+#[cfg(any(windows, target_os = "macos"))]
+fn pending_retract_sql() -> String {
+    let blocked = unresolved_barrier_sql("a.", "?5", "?6", "?7", false);
+    format!(
+        "a.session_id=?1 AND a.service_id=?2 AND a.runtime_pid=?3 AND a.runtime_started_at_ms=?4
+             AND a.operation='retract' AND a.request_key IS NOT NULL AND {blocked}"
+    )
+}
+
+/// 一次读取同代会话的匿名阻断原因。多行时先保留本人出口，再提示有效异端。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn retract_blocks_conn(
+    conn: &Connection,
+    target: &NativeTarget,
+    device: &str,
+    now: i64,
+) -> rusqlite::Result<
+    std::collections::HashMap<String, crate::services::opencode_native::types::RetractBlock>,
+> {
+    use crate::services::opencode_native::types::RetractBlock;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT a.request_key, MIN(CASE WHEN a.device_id=?5 THEN 0
+            WHEN d.revoked=0 AND (?6-d.last_seen_at)<=?7 THEN 1 ELSE 2 END)
+         FROM opencode_native_actions a LEFT JOIN remote_devices d ON d.id=a.device_id
+         WHERE {} GROUP BY a.request_key",
+        pending_retract_sql()
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            target.session_id,
+            target.runtime.service_id,
+            i64::from(target.runtime.pid),
+            target.runtime.started_at_ms,
+            device,
+            now,
+            crate::remote::pairing::DEVICE_TTL_MS
+        ],
+        |row| {
+            let block = match row.get::<_, i64>(1)? {
+                0 => RetractBlock::OwnPending,
+                1 => RetractBlock::OtherPending,
+                _ => RetractBlock::RevokedPending,
+            };
+            Ok((row.get(0)?, block))
+        },
+    )?;
+    rows.collect()
+}
+
+/// 只按已授权的原设备与当前可见的单条原项取号，绝不从别的设备读取动作 ID。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn own_pending_retracts_conn(
+    conn: &Connection,
+    target: &NativeTarget,
+    device: &str,
+    now: i64,
+    item: &str,
+) -> rusqlite::Result<Vec<crate::services::opencode_native::types::RetractReviewItem>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT a.action_id,a.state FROM opencode_native_actions a
+         WHERE {} AND a.device_id=?5 AND a.request_key=?8 ORDER BY a.action_id",
+        pending_retract_sql()
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            target.session_id,
+            target.runtime.service_id,
+            i64::from(target.runtime.pid),
+            target.runtime.started_at_ms,
+            device,
+            now,
+            crate::remote::pairing::DEVICE_TTL_MS,
+            item
+        ],
+        |row| {
+            Ok(crate::services::opencode_native::types::RetractReviewItem {
+                action_id: row.get(0)?,
+                state: state_from_str(&row.get::<_, String>(1)?)
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+/// 按请求设备与当前时刻过滤的会话级未决动作数（同源 [`unresolved_barrier_sql`]）。
+pub(crate) fn unresolved_for_session_for_actor_conn(
+    conn: &Connection,
+    session_id: &str,
+    actor_device_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
+    let predicate = unresolved_barrier_sql("a.", "?2", "?3", "?4", true);
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM opencode_native_actions AS a \
+             WHERE a.session_id = ?1 AND {predicate}"
+        ),
+        params![
+            session_id,
+            actor_device_id,
+            now_ms,
+            crate::remote::pairing::DEVICE_TTL_MS
+        ],
+        |r| r.get(0),
+    )
+}
+
+/// 缺逐窗归属且未冻结原窗绑定的旧行，在同会话、同目录阻断所有逐窗队首。
+/// 归档时只制动该屏障真正覆盖的积压。别名取自调用处的静态 SQL。
+pub(crate) fn unscoped_target_sql(alias: &str) -> String {
+    format!("({alias}.windows_send_binding IS NULL AND NOT EXISTS (
+        SELECT 1 FROM opencode_windows_queue_actions x_any WHERE x_any.action_id={alias}.action_id))")
+}
+
+/// 同目标派发屏障（重选之外的第三处统一屏障，B11 / D25）：与 [`unresolved_for_window_conn`]
+/// 共用 [`unresolved_barrier_sql`]，仅排除 `queued` 与裸 `not_sent`（派发期由 FIFO/节奏门处理）。
+pub(crate) fn has_unresolved_target_barrier_conn(
+    conn: &Connection,
+    exclude_action_id: &str,
+    session_id: &str,
+    directory: &str,
+    outbox_scope: Option<&str>,
+    actor_device_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let predicate = unresolved_barrier_sql("a_other.", "?4", "?5", "?6", false);
+    if let Some(scope) = outbox_scope {
+        let unscoped = unscoped_target_sql("a_other");
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM opencode_native_actions AS a_other \
+                   WHERE a_other.action_id <> ?1 \
+                     AND a_other.session_id = ?2 \
+                     AND a_other.directory = ?3 \
+                     AND {predicate} \
+                     AND ( \
+                       EXISTS ( \
+                         SELECT 1 FROM opencode_windows_queue_actions AS x_other \
+                         WHERE x_other.action_id = a_other.action_id AND x_other.scope = ?7 \
+                       ) \
+                       OR {unscoped} \
+                     ) \
+                 )"
+            ),
+            params![
+                exclude_action_id,
+                session_id,
+                directory,
+                actor_device_id,
+                now_ms,
+                crate::remote::pairing::DEVICE_TTL_MS,
+                scope
+            ],
+            |r| r.get(0),
+        )
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM opencode_native_actions AS a_other \
+                   WHERE a_other.action_id <> ?1 \
+                     AND a_other.session_id = ?2 \
+                     AND a_other.directory = ?3 \
+                     AND {predicate} \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM opencode_windows_queue_actions AS x \
+                       WHERE x.action_id = a_other.action_id \
+                     ) \
+                 )"
+            ),
+            params![
+                exclude_action_id,
+                session_id,
+                directory,
+                actor_device_id,
+                now_ms,
+                crate::remote::pairing::DEVICE_TTL_MS
+            ],
+            |r| r.get(0),
+        )
+    }
+}
+
+/// 按**窗口归属**与**请求设备**过滤的未决 native 动作数：
+/// 1. 同 SID 兄弟窗互不误阻断；
+/// 2. 缺失 `opencode_windows_queue_actions` 且 `windows_send_binding IS NULL` 的旧行保守计入；
+/// 3. 与事务内重选及派发屏障共用 [`unresolved_barrier_sql`]（同设备 `user_abandoned` 解锁、
+///    跨有效设备仍硬阻断、撤权属主须经显式归档解锁）。
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn unresolved_for_window_conn(
     conn: &Connection,
     session_id: &str,
     window_identity: &str,
+    actor_device_id: &str,
+    now_ms: i64,
 ) -> rusqlite::Result<i64> {
+    let predicate = unresolved_barrier_sql("a.", "?3", "?4", "?5", true);
     conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM opencode_native_actions AS a \
-             WHERE a.session_id = ?1 AND ({UNRESOLVED_PREDICATE}) \
+             WHERE a.session_id = ?1 AND {predicate} \
              AND ( \
                EXISTS ( \
                  SELECT 1 FROM opencode_windows_queue_actions AS qa \
@@ -1420,9 +2549,164 @@ pub(crate) fn unresolved_for_window_conn(
                ) \
              )"
         ),
-        rusqlite::params![session_id, window_identity],
+        rusqlite::params![
+            session_id,
+            window_identity,
+            actor_device_id,
+            now_ms,
+            crate::remote::pairing::DEVICE_TTL_MS
+        ],
         |r| r.get(0),
     )
+}
+
+/// 原属主已撤权动作的受控归档结果（B11 / D25）。
+#[derive(Debug, Clone)]
+pub(crate) enum ArchiveRevokedOutcome {
+    Archived(Box<ActionRow>),
+    AlreadyTerminal,
+    OwnerStillValid,
+    LiveDispatching,
+    NotFound,
+}
+
+/// 事务内归档一条**原属主已撤权**的未决动作（带 `write_audit` 同事务审计）。
+///
+/// 前置硬约束：
+/// 1. 原属主 `row.device_id` 必须已不在有效配对设备集（`!device_valid_checked`）；
+/// 2. 所有 `dispatching` 严格拒绝，须先经确证写进程死亡的冷恢复；
+/// 3. `queued` / `not_sent(reason=NULL)` 归档为 `not_sent` + `revoked_owner_archived`
+///    （若原为 `queued`，同步清空冻结载荷 `command_json` 并推进非 scoped 目标修订）；
+///    `acknowledged` / `unconfirmed` 归档为 `unknown_confirmed`
+///    + `revoked_owner_archived`；
+/// 4. 已可能发出的问答、审批保留原对象占用，绝不自动重投。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn archive_revoked_owner_action_in_transaction(
+    conn: &Connection,
+    action_id: &str,
+    actor_device_id: &str,
+    actor_device_name: &str,
+    _live_epoch: &str,
+    now_ms: i64,
+) -> rusqlite::Result<ArchiveRevokedOutcome> {
+    let Some(row) = get_action_conn(conn, action_id)? else {
+        return Ok(ArchiveRevokedOutcome::NotFound);
+    };
+    if crate::remote::pairing::device_valid_checked(conn, &row.device_id, now_ms)? {
+        return Ok(ArchiveRevokedOutcome::OwnerStillValid);
+    }
+    let target = match row.state {
+        ActionState::Queued => ActionState::NotSent,
+        ActionState::NotSent if row.reason_code.is_none() => ActionState::NotSent,
+        ActionState::Acknowledged | ActionState::Unconfirmed => ActionState::UnknownConfirmed,
+        // 仅生产恢复入口能凭写进程死亡证据转入 unconfirmed。
+        ActionState::Dispatching => return Ok(ArchiveRevokedOutcome::LiveDispatching),
+        _ => return Ok(ArchiveRevokedOutcome::AlreadyTerminal),
+    };
+    let from_state = state_to_str(row.state);
+    let to_state = state_to_str(target);
+    let changed = conn.execute(
+        "UPDATE opencode_native_actions \
+         SET state = ?2, reason_code = ?3, updated_at = ?4 \
+         WHERE action_id = ?1 AND state = ?5 \
+           AND (?5 <> 'not_sent' OR reason_code IS NULL) \
+           AND state <> 'dispatching' ",
+        params![
+            action_id,
+            to_state,
+            REVOKED_OWNER_ARCHIVED,
+            now_ms,
+            from_state
+        ],
+    )?;
+    if changed != 1 {
+        let latest = get_action_conn(conn, action_id)?;
+        return Ok(match latest {
+            Some(_) => ArchiveRevokedOutcome::AlreadyTerminal,
+            None => ArchiveRevokedOutcome::NotFound,
+        });
+    }
+    if row.state == ActionState::Queued {
+        conn.execute(
+            "UPDATE opencode_outbox SET command_json = NULL WHERE action_id = ?1",
+            [action_id],
+        )?;
+        conn.execute(
+            "UPDATE opencode_outbox_targets SET revision = revision + 1 WHERE EXISTS ( \
+               SELECT 1 FROM opencode_outbox o JOIN opencode_native_actions a \
+                 ON a.action_id = o.action_id AND a.session_id = o.session_id \
+               WHERE o.action_id = ?1 AND a.session_id = opencode_outbox_targets.session_id \
+                 AND a.directory = opencode_outbox_targets.directory \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM opencode_windows_queue_actions x WHERE x.action_id = a.action_id \
+                 ) \
+             )",
+            [action_id],
+        )?;
+    }
+    #[cfg(target_os = "macos")]
+    if row.state == ActionState::NotSent && row.operation == "send" {
+        super::opencode_upload_objects::release_unsent_intent(conn, &row)?;
+    }
+    if target == ActionState::NotSent || !matches!(row.operation.as_str(), "answer" | "decide") {
+        conn.execute(
+            "DELETE FROM opencode_native_claims WHERE action_id = ?1",
+            [action_id],
+        )?;
+    }
+    let summary = format!(
+        "action_id={action_id} owner_device_id={} from_state={from_state} to_state={to_state}",
+        row.device_id
+    );
+    crate::database::dao::write_audit::record_conn_checked(
+        conn,
+        now_ms,
+        actor_device_id,
+        actor_device_name,
+        "opencode",
+        &row.session_id,
+        "opencode_native",
+        "archive_revoked",
+        &summary,
+        REVOKED_OWNER_ARCHIVED,
+    )?;
+    // 触发器可能吞掉清载荷或释占用的 UPDATE/DELETE。成功必须与实际落盘结果一致。
+    let released: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM opencode_outbox WHERE action_id=?1 AND command_json IS NOT NULL)
+            AND (?2 OR NOT EXISTS(SELECT 1 FROM opencode_native_claims WHERE action_id=?1))",
+        params![action_id, target == ActionState::UnknownConfirmed && matches!(row.operation.as_str(), "answer" | "decide")],
+        |r|r.get(0),
+    )?;
+    if !released {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let updated = get_action_conn(conn, action_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    Ok(ArchiveRevokedOutcome::Archived(Box::new(updated)))
+}
+
+/// 独立连接形态：内部自建事务原子提交归档与审计记录。
+#[cfg(test)]
+pub(crate) fn archive_revoked_owner_action_conn(
+    conn: &Connection,
+    action_id: &str,
+    actor_device_id: &str,
+    actor_device_name: &str,
+    live_epoch: &str,
+    now_ms: i64,
+) -> rusqlite::Result<ArchiveRevokedOutcome> {
+    let tx = conn.unchecked_transaction()?;
+    let outcome = archive_revoked_owner_action_in_transaction(
+        &tx,
+        action_id,
+        actor_device_id,
+        actor_device_name,
+        live_epoch,
+        now_ms,
+    )?;
+    if matches!(outcome, ArchiveRevokedOutcome::Archived(_)) {
+        tx.commit()?;
+    }
+    Ok(outcome)
 }
 
 /// 路由状态词（`None` = 从未接入原生）。调用方据此区分「没进过」与「显式退回」。
@@ -1438,48 +2722,44 @@ pub(crate) fn route_state_conn(
 /// 用途（评审 R-1）：当前服务代际不可证（服务被卸载 / 进程事实读不出）时，没有任何
 /// 代际可比——此时每一条未终态的行都**无法再核对**，强制交回必须能把它们一并作废。
 ///
-/// `live_epoch` = 本进程代次。**本进程正在写的行必须排除**：状态 `dispatching` 且
-/// `dispatch_epoch` 等于本代次，意味着写请求可能已在飞（甚至已经发出），把它作废会让
+/// 所有 `dispatching` 均排除。即便代次不同，写请求也可能仍在飞，把它作废会让
 /// 「可能已写出」的写变成账本上的 `not_sent`、并释放占用（同一表单可被二次作答）。
-/// 这种行只能等本进程自己收敛，不能由强制交回越权处置。
+/// 这种行只能等原写者落账、正式证据核对或确证写者死亡后冷恢复。
 pub(crate) fn unresolved_ids_for_session_conn(
     conn: &Connection,
     session_id: &str,
-    live_epoch: &str,
+    _live_epoch: &str,
 ) -> rusqlite::Result<Vec<String>> {
     let sql = format!(
         "SELECT action_id FROM opencode_native_actions WHERE session_id = ?1 \
          AND ({UNRESOLVED_PREDICATE}) \
-         AND NOT (state = 'dispatching' AND dispatch_epoch = ?2) \
+         AND state <> 'dispatching' \
          ORDER BY created_at ASC, action_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![session_id, live_epoch], |row| {
-        row.get::<_, String>(0)
-    })?;
+    let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
     rows.collect()
 }
 
 /// 该会话中「代际已不可核对」的未决动作（评审 Blocker 2 的作废候选集）。
 ///
 /// 判据 = 未决（与 [`unresolved_for_session_conn`] 同一份谓词）+ 存储代际与当前代际
-/// 不同（service_id / pid / started_at_ms 任一不等）+ **不是本进程正在写的行**。
+/// 不同（service_id / pid / started_at_ms 任一不等）+ **不在派发中**。
 ///
-/// 代际不同不等于「可以安全作废」：服务换代时本进程可能仍有一条 `dispatching` 写在飞
-/// （`dispatch_epoch` = 本代次），它存储的是旧代际却可能已经发出。把它作废会让
+/// 服务换代时本进程或其它进程仍可能有一条 `dispatching` 写在飞。把它作废会让
 /// 「可能已写出」变成账本上的 `not_sent` 并释放占用，因此与
 /// [`unresolved_ids_for_session_conn`] 用同一条排除条件。
 pub(crate) fn unverifiable_for_session_conn(
     conn: &Connection,
     session_id: &str,
     current: &RuntimeKey,
-    live_epoch: &str,
+    _live_epoch: &str,
 ) -> rusqlite::Result<Vec<String>> {
     let sql = format!(
         "SELECT action_id FROM opencode_native_actions WHERE session_id = ?1 \
          AND ({UNRESOLVED_PREDICATE}) \
          AND (service_id <> ?2 OR runtime_pid <> ?3 OR runtime_started_at_ms <> ?4) \
-         AND NOT (state = 'dispatching' AND dispatch_epoch = ?5) \
+         AND state <> 'dispatching' \
          ORDER BY created_at ASC, action_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1489,7 +2769,6 @@ pub(crate) fn unverifiable_for_session_conn(
             current.service_id,
             i64::from(current.pid),
             current.started_at_ms,
-            live_epoch
         ],
         |row| row.get::<_, String>(0),
     )?;
@@ -1638,14 +2917,14 @@ pub(crate) fn owns_session_conn(conn: &Connection, session_id: &str) -> rusqlite
         route_conn(conn, session_id)?.is_some_and(|route| route.route_state == ROUTE_ACTIVE);
     // Windows 原生路径零双写后，逐窗路由行同样是归属权威；其它平台没有逐窗表，
     // 只认 SID 路由行（上面的同源判据）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         Ok(sid_route_active
             || super::opencode_windows_window_routes::has_active_session_route_conn(
                 conn, session_id,
             )?)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     Ok(sid_route_active)
 }
 
@@ -1738,6 +3017,29 @@ pub(crate) fn claim_route_and_pin_in_transaction(
     expected: Option<&Option<RouteRow>>,
     pinned: Option<&crate::database::dao::opencode_pinned_windows::PinnedWindowRow>,
 ) -> rusqlite::Result<bool> {
+    claim_route_and_pin_for_actor_in_transaction(
+        tx,
+        target,
+        legacy_quiescent,
+        now_ms,
+        allow_reactivate,
+        expected,
+        pinned,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn claim_route_and_pin_for_actor_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    target: &NativeTarget,
+    legacy_quiescent: bool,
+    now_ms: i64,
+    allow_reactivate: bool,
+    expected: Option<&Option<RouteRow>>,
+    pinned: Option<&crate::database::dao::opencode_pinned_windows::PinnedWindowRow>,
+    actor_device_id: Option<&str>,
+) -> rusqlite::Result<bool> {
     if let Some(expected) = expected {
         if route_conn(tx, &target.session_id)?.as_ref() != expected.as_ref() {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1823,7 +3125,13 @@ pub(crate) fn claim_route_and_pin_in_transaction(
         return Ok(true);
     }
     // 首次绑定或换代际：旧动作还有任何未决结论 → 拒绝（既不换绑也不迁移）
-    if unresolved_for_session_conn(tx, &target.session_id)? > 0 {
+    let unresolved = match actor_device_id {
+        Some(actor) => {
+            unresolved_for_session_for_actor_conn(tx, &target.session_id, actor, now_ms)?
+        }
+        None => unresolved_for_session_conn(tx, &target.session_id)?,
+    };
+    if unresolved > 0 {
         return Ok(false);
     }
     match current {
@@ -1936,9 +3244,7 @@ mod tests {
     const EPOCH: &str = "epoch-test";
 
     fn mem() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::database::schema::init(&conn).unwrap();
-        conn
+        mem_with_migration()
     }
 
     fn target() -> NativeTarget {
@@ -2177,6 +3483,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(claims, 1, "同一待答表单只能有一个活占用");
+    }
+
+    #[test]
+    fn opencode_native_answer_evidence_is_atomic_and_immutable() {
+        let conn = mem();
+        let id = "answer-frozen";
+        let t = target();
+        let first = "a".repeat(64);
+        let other = "b".repeat(64);
+        reserve_conn(&conn, &answer_action(id, &t), 1).unwrap();
+        for rollback in [true, false] {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(!freeze_answer_context_in_transaction(&tx, id, &first).unwrap());
+            assert!(claim_action_in_transaction(&tx, id, EPOCH, 2).unwrap());
+            assert!(freeze_answer_context_in_transaction(&tx, id, &first).unwrap());
+            assert!(!freeze_answer_context_in_transaction(&tx, id, &other).unwrap());
+            assert_eq!(answer_context_conn(&tx, id).unwrap().as_ref(), Some(&first));
+            if rollback {
+                tx.rollback().unwrap();
+                assert_eq!(answer_context_conn(&conn, id).unwrap(), None);
+            } else {
+                tx.commit().unwrap();
+                assert_eq!(answer_context_conn(&conn, id).unwrap(), Some(first.clone()));
+            }
+        }
+        let row = get_action_conn(&conn, id).unwrap().unwrap();
+        assert_eq!(row.payload_sha256, "sha-a");
+        assert_eq!(row.request_key.as_deref(), Some("form-1"));
+        assert_eq!(get_permission_rule_conn(&conn, id).unwrap(), None);
     }
 
     /// claim 是进入 dispatching 的唯一路径，且只能成功一次
@@ -2784,6 +4119,933 @@ mod tests {
         assert_eq!(
             action_count_and_updated_at(&conn, "act-g2-old-null"),
             (1, 4_000)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_shared_session_new_evidence_cannot_be_repaired_by_replay() {
+        let conn = mem();
+        let target = target();
+        let new = send_action("act-cohort", &target);
+        let tx = conn.unchecked_transaction().unwrap();
+        let reserve = |value| {
+            reserve_with_window_scope_in_transaction(
+                &tx,
+                &new,
+                100,
+                None,
+                None,
+                None,
+                None,
+                Some(value),
+            )
+            .unwrap()
+        };
+        assert!(matches!(reserve("first"), ReserveDao::New));
+        assert!(matches!(reserve("next"), ReserveDao::Existing(_)));
+        assert!(window_scope_matches(&tx, new.action_id, "first").unwrap());
+        assert!(!window_scope_matches(&tx, new.action_id, "next").unwrap());
+        tx.execute(
+            "UPDATE opencode_native_actions SET window_scope_revision=NULL",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(reserve("next"), ReserveDao::Existing(_)));
+        assert!(!window_scope_matches(&tx, new.action_id, "next").unwrap());
+        tx.execute("UPDATE opencode_native_actions SET window_scope_revision='first',window_scope_version=2",[]).unwrap();
+        assert!(!window_scope_matches(&tx, new.action_id, "first").unwrap());
+        let old = send_action("act-legacy", &target);
+        assert!(matches!(
+            reserve_scoped_in_transaction(&tx, &old, 100, None, None).unwrap(),
+            ReserveDao::New
+        ));
+        assert!(matches!(
+            reserve_with_window_scope_in_transaction(
+                &tx,
+                &old,
+                200,
+                None,
+                None,
+                None,
+                None,
+                Some("replacement")
+            )
+            .unwrap(),
+            ReserveDao::Existing(_)
+        ));
+        let unchanged:bool=tx.query_row("SELECT window_scope_revision IS NULL AND window_scope_version IS NULL FROM opencode_native_actions WHERE action_id=?1",[old.action_id],|row|row.get(0)).unwrap();
+        assert!(unchanged);
+    }
+
+    #[test]
+    fn rework_reserve_persists_revisions_atomically_and_never_overwrites_legacy() {
+        let conn = mem();
+        let target = target();
+        let new = send_action("act-f4-new", &target);
+        let tx = conn.unchecked_transaction().unwrap();
+        let reserved = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            1_000,
+            None,
+            None,
+            Some("cap-v1"),
+            Some("obj-v1"),
+        )
+        .unwrap();
+        assert!(matches!(reserved, ReserveDao::New));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 重放同动作带不同修订号：返回 Existing，原修订绝不被覆盖。
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &new,
+            2_000,
+            None,
+            None,
+            Some("cap-v2"),
+            Some("obj-v2"),
+        )
+        .unwrap();
+        assert!(matches!(replayed, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-new").unwrap(),
+            Some((Some("cap-v1".to_owned()), Some("obj-v1".to_owned())))
+        );
+
+        // 历史 NULL 修订行：重放带新修订号时保持 NULL，不补写伪造依据。
+        let legacy = send_action("act-f4-legacy", &target);
+        assert!(matches!(
+            reserve_conn(&conn, &legacy, 3_000).unwrap(),
+            ReserveDao::New
+        ));
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        let replayed_legacy = reserve_scoped_with_revisions_in_transaction(
+            &tx,
+            &legacy,
+            4_000,
+            None,
+            None,
+            Some("cap-recomputed"),
+            Some("obj-recomputed"),
+        )
+        .unwrap();
+        assert!(matches!(replayed_legacy, ReserveDao::Existing(_)));
+        tx.commit().unwrap();
+        assert_eq!(
+            get_revisions_conn(&conn, "act-f4-legacy").unwrap(),
+            Some((None, None))
+        );
+    }
+
+    fn mem_with_migration() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        crate::database::migration::migrate(&conn).unwrap();
+        conn
+    }
+
+    fn seed_device(conn: &Connection, id: &str, revoked: i64, last_seen_at: i64) {
+        conn.execute(
+            "INSERT INTO remote_devices(id, name, ua, origin_ip, fingerprint, via, first_paired_at, last_seen_at, revoked) \
+             VALUES (?1, ?1, 'ua', '127.0.0.1', ?1, 'lan', ?2, ?2, ?3)",
+            params![id, last_seen_at, revoked],
+        )
+        .unwrap();
+    }
+
+    fn seed_legacy_action(
+        conn: &Connection,
+        action_id: &str,
+        device_id: &str,
+        (session_id, directory): (&str, &str),
+        state: &str,
+        reason_code: Option<&str>,
+        dispatch_epoch: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, reason_code, dispatch_epoch, \
+              windows_send_binding, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'svc-1', 4242, 1000, ?4, 'send', 'sha', ?5, ?6, ?7, NULL, 10, 10)",
+            params![
+                action_id,
+                device_id,
+                session_id,
+                directory,
+                state,
+                reason_code,
+                dispatch_epoch
+            ],
+        )
+        .unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_inbox_e2a_mixed_blocks_match_retract_history() {
+        use crate::services::opencode_native::types::RetractBlock;
+        let conn = mem_with_migration();
+        let now = 1_700_000_000_000;
+        let mut t = target();
+        t.runtime.started_at_ms = 1000;
+        for (id, device, state) in [
+            ("mine", "dev-a", "acknowledged"),
+            ("other", "dev-b", "unconfirmed"),
+            ("expired", "dev-c", "dispatching"),
+        ] {
+            seed_device(&conn, device, 0, if device == "dev-c" { 0 } else { now });
+            seed_legacy_action(
+                &conn,
+                id,
+                device,
+                ("ses_1", "/another/location"),
+                state,
+                None,
+                None,
+            );
+        }
+        conn.execute(
+            "UPDATE opencode_native_actions SET operation='retract',request_key='item'",
+            [],
+        )
+        .unwrap();
+        let check = |expected: Option<RetractBlock>| {
+            let blocks = retract_blocks_conn(&conn, &t, "dev-a", now).unwrap();
+            assert_eq!(blocks.get("item").copied(), expected);
+            let actions = own_pending_retracts_conn(&conn, &t, "dev-a", now, "item").unwrap();
+            if expected == Some(RetractBlock::OwnPending) {
+                assert_eq!(actions.len(), 1);
+                assert_eq!(actions[0].action_id, "mine");
+                assert_eq!(actions[0].state, ActionState::Acknowledged);
+            } else {
+                assert!(actions.is_empty());
+            }
+            assert_eq!(
+                retract_history_conn(&conn, &t, "item", "next", "dev-a", now)
+                    .unwrap()
+                    .is_none(),
+                expected.is_some()
+            );
+        };
+        check(Some(RetractBlock::OwnPending));
+        conn.execute("UPDATE opencode_native_actions SET reason_code='user_abandoned' WHERE action_id IN ('mine','other')",[]).unwrap();
+        check(Some(RetractBlock::OtherPending));
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='settled' WHERE action_id='other'",
+            [],
+        )
+        .unwrap();
+        check(Some(RetractBlock::RevokedPending));
+        assert!(matches!(
+            archive_revoked_owner_action_conn(&conn, "expired", "dev-a", "actor", EPOCH, now)
+                .unwrap(),
+            ArchiveRevokedOutcome::LiveDispatching
+        ));
+        check(Some(RetractBlock::RevokedPending));
+        conn.execute(
+            "UPDATE opencode_native_actions SET state='unconfirmed' WHERE action_id='expired'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            archive_revoked_owner_action_conn(&conn, "expired", "dev-a", "actor", EPOCH, now)
+                .unwrap(),
+            ArchiveRevokedOutcome::Archived(_)
+        ));
+        check(None);
+    }
+
+    #[test]
+    fn r3_inbox_e1_f1_claim_evidence_and_recovery_boundaries() {
+        let conn = mem_with_migration();
+        let now = 1_700_000_000_000;
+        seed_device(&conn, "dev-a", 0, now);
+        seed_device(&conn, "dev-b", 0, now);
+        let mut t = target();
+        t.runtime.started_at_ms = 1000;
+        let check = |target: &NativeTarget, device: &str| {
+            retract_history_conn(&conn, target, "item", "next", device, now).unwrap()
+        };
+        let clean = check(&t, "dev-b").unwrap();
+        seed_legacy_action(
+            &conn,
+            "old",
+            "dev-a",
+            ("ses_1", "/another/location"),
+            "not_sent",
+            None,
+            None,
+        );
+        conn.execute("UPDATE opencode_native_actions SET operation='retract',request_key='item' WHERE action_id='old'",[]).unwrap();
+        assert!(check(&t, "dev-b").as_ref() == Some(&clean));
+        conn.execute("UPDATE opencode_native_actions SET state='dispatching',reason_code='user_abandoned' WHERE action_id='old'",[]).unwrap();
+        assert!(check(&t, "dev-a").is_none());
+        assert!(check(&t, "dev-b").is_none());
+        // 认领事务只排除本设备自己的行动，提交与另一设备相同的 ID 不得绕过或暴露它。
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(
+                retract_history_conn(&tx, &t, "item", "old", "dev-a", now)
+                    .unwrap()
+                    .as_ref()
+                    == Some(&clean)
+            );
+            assert!(retract_history_conn(&tx, &t, "item", "old", "dev-b", now)
+                .unwrap()
+                .is_none());
+            tx.commit().unwrap();
+        }
+        for change in ["service", "pid", "start", "sid"] {
+            let mut other = t.clone();
+            match change {
+                "service" => other.runtime.service_id.push('2'),
+                "pid" => other.runtime.pid += 1,
+                "start" => other.runtime.started_at_ms += 1,
+                "sid" => other.session_id.push('2'),
+                _ => unreachable!(),
+            }
+            assert!(check(&other, "dev-b").as_ref() == Some(&clean));
+        }
+        for state in ["acknowledged", "unconfirmed"] {
+            conn.execute("UPDATE opencode_native_actions SET state=?1,reason_code=NULL WHERE action_id='old'",[state]).unwrap();
+            assert!(check(&t, "dev-a").is_none());
+            assert!(check(&t, "dev-b").is_none());
+            conn.execute("UPDATE opencode_native_actions SET reason_code='user_abandoned' WHERE action_id='old'",[]).unwrap();
+            assert!(check(&t, "dev-a").is_some());
+            assert!(check(&t, "dev-b").is_none());
+        }
+        conn.execute("UPDATE remote_devices SET revoked=1 WHERE id='dev-a'", [])
+            .unwrap();
+        assert!(check(&t, "dev-b").is_none());
+        let outcome =
+            archive_revoked_owner_action_conn(&conn, "old", "dev-b", "actor", EPOCH, now).unwrap();
+        assert!(matches!(outcome, ArchiveRevokedOutcome::Archived(_)));
+        assert!(check(&t, "dev-b").is_some_and(|history| history != clean));
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1_late_unknown() {
+        let conn = mem_with_migration();
+        for op in [
+            "send",
+            "set_agent",
+            "stop_session",
+            "answer",
+            "decide",
+            "retract",
+            "promote_inbox",
+            "prioritize_outbox",
+            "rebind_outbox",
+        ] {
+            seed_legacy_action(
+                &conn,
+                op,
+                "device",
+                ("sid", "/"),
+                "unconfirmed",
+                Some(USER_ABANDONED),
+                None,
+            );
+            conn.execute(
+                "UPDATE opencode_native_actions SET operation=?1 WHERE action_id=?1",
+                [op],
+            )
+            .unwrap();
+            for (state, native, reason) in [
+                (ActionState::Unconfirmed, None, Some("late")),
+                (ActionState::Acknowledged, Some("inbox"), None),
+                (ActionState::Unconfirmed, None, Some("unknown")),
+            ] {
+                assert!(matches!(
+                    finish_action_conn(&conn, op, state, native, reason, 20).unwrap(),
+                    FinishDao::Applied
+                ));
+                let row = get_action_conn(&conn, op).unwrap().unwrap();
+                assert_eq!(row.reason_code.as_deref(), Some(USER_ABANDONED), "{op}");
+            }
+            assert!(matches!(
+                finish_action_conn(
+                    &conn,
+                    op,
+                    ActionState::Confirmed,
+                    Some("official"),
+                    None,
+                    30
+                )
+                .unwrap(),
+                FinishDao::Applied
+            ));
+            assert_eq!(
+                get_action_conn(&conn, op).unwrap().unwrap().state,
+                ActionState::Confirmed
+            );
+        }
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1_archive_no_proof() {
+        let conn = mem_with_migration();
+        for epoch in [
+            None,
+            Some("legacy"),
+            Some("writer1:unknown:42:42:00000000000000000000000000000000"),
+        ] {
+            seed_legacy_action(
+                &conn,
+                "old",
+                "revoked",
+                ("sid", "/"),
+                "dispatching",
+                None,
+                epoch,
+            );
+            assert!(matches!(
+                archive_revoked_owner_action_conn(&conn, "old", "desktop", "desktop", "live", 100)
+                    .unwrap(),
+                ArchiveRevokedOutcome::LiveDispatching
+            ));
+            conn.execute("DELETE FROM opencode_native_actions", [])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1_f2_writer_column_atomic() {
+        let c = mem_with_migration();
+        let t = target();
+        let new = answer_action("id", &t);
+        let column:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('opencode_native_actions') WHERE name='reserve_writer_v1' AND upper(type)='TEXT' AND dflt_value IS NULL AND [notnull]=0)",[],|r|r.get(0)).unwrap();
+        assert!(column);
+        c.execute_batch("CREATE TRIGGER strip_writer AFTER INSERT ON opencode_native_claims BEGIN UPDATE opencode_native_actions SET reserve_writer_v1=NULL WHERE action_id=NEW.action_id; END;").unwrap();
+        assert!(reserve_conn(&c, &new, 1).is_err());
+        assert!(get_action_conn(&c, "id").unwrap().is_none());
+        c.execute_batch("DROP TRIGGER strip_writer; ALTER TABLE opencode_native_actions DROP COLUMN reserve_writer_v1;").unwrap();
+        assert!(reserve_conn(&c, &new, 1).is_err());
+        c.execute_batch("INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at) VALUES ('old','owner','s','svc',1,1,'/','send','hash','not_sent',1,1);").unwrap();
+        for _ in 0..2 {
+            crate::database::migration::migrate(&c).unwrap();
+        }
+        assert!(matches!(
+            reserve_conn(&c, &new, 2).unwrap(),
+            ReserveDao::New
+        ));
+        let epoch = |id: &str| {
+            c.query_row(
+                "SELECT reserve_writer_v1 FROM opencode_native_actions WHERE action_id=?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        };
+        assert!(epoch("old").is_none());
+        assert!(epoch("id").is_some_and(|s| !s.is_empty()));
+        c.execute(
+            "UPDATE opencode_native_actions SET reserve_writer_v1=NULL WHERE action_id='id'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            reserve_conn(&c, &new, 3).unwrap(),
+            ReserveDao::Existing(_)
+        ));
+        assert!(epoch("id").is_none());
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1_archive_claims() {
+        let conn = mem_with_migration();
+        for op in ["answer", "decide"] {
+            seed_legacy_action(
+                &conn,
+                op,
+                "revoked",
+                ("sid", "/"),
+                "unconfirmed",
+                None,
+                None,
+            );
+            conn.execute(
+                "UPDATE opencode_native_actions SET operation=?1 WHERE action_id=?1",
+                [op],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO opencode_native_claims(occupancy_key,action_id,session_id,created_at,updated_at) VALUES (?1,?1,'sid',1,1)",[op]).unwrap();
+            assert!(matches!(
+                archive_revoked_owner_action_conn(&conn, op, "desktop", "desktop", "live", 100)
+                    .unwrap(),
+                ArchiveRevokedOutcome::Archived(_)
+            ));
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM opencode_native_claims WHERE action_id=?1",
+                    [op],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1,
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_queue_recovery_b1_historical_archive_without_claim() {
+        for (op, key, request) in [
+            ("answer", "form:ses_1:form-1", "form-1"),
+            ("decide", "permission:ses_1:request-1", "request-1|once"),
+        ] {
+            let conn = mem_with_migration();
+            let t = target();
+            let mut original = answer_action("old", &t);
+            original.operation = op;
+            original.request_key = Some(request);
+            original.occupancy_key = Some(key);
+            assert!(matches!(
+                reserve_conn(&conn, &original, 1).unwrap(),
+                ReserveDao::New
+            ));
+            assert!(claim_action_conn(&conn, "old", "writer", 2).unwrap());
+            finish_action_conn(
+                &conn,
+                "old",
+                ActionState::Unconfirmed,
+                None,
+                Some("unknown"),
+                3,
+            )
+            .unwrap();
+            assert!(matches!(
+                archive_revoked_owner_action_conn(&conn, "old", "desktop", "desktop", "live", 4)
+                    .unwrap(),
+                ArchiveRevokedOutcome::Archived(_)
+            ));
+            assert!(matches!(
+                reserve_conn(&conn, &original, 5).unwrap(),
+                ReserveDao::Existing(_)
+            ));
+            let mut next = original;
+            next.device_id = "other";
+            next.action_id = "retry";
+            if op == "decide" {
+                next.request_key = Some("request-1|reject");
+            }
+            assert!(matches!(
+                reserve_conn(&conn, &next, 5).unwrap(),
+                ReserveDao::Conflict
+            ));
+            // 旧库在失效端归档时已删除占用，历史 action 上仍有原对象键。
+            conn.execute("DELETE FROM opencode_native_claims", [])
+                .unwrap();
+            assert!(
+                matches!(reserve_conn(&conn, &next, 6).unwrap(), ReserveDao::Conflict),
+                "{op}"
+            );
+            assert!(get_action_conn(&conn, "retry").unwrap().is_none());
+            next.occupancy_key = Some(if op == "answer" {
+                "form:ses_1:different"
+            } else {
+                "permission:ses_1:different"
+            });
+            next.request_key = Some("different");
+            assert!(matches!(
+                reserve_conn(&conn, &next, 7).unwrap(),
+                ReserveDao::New
+            ));
+        }
+    }
+    /// WP-5 未决屏障矩阵：
+    /// 1. 同设备 unconfirmed + user_abandoned -> 不阻断同设备重选与派发；
+    /// 2. 同设备 acknowledged + user_abandoned -> 不阻断同设备重选与派发；
+    /// 3. 跨有效设备 unconfirmed/acknowledged + user_abandoned -> 仍硬阻断另一有效设备；
+    /// 4. 原属主已撤权 + 无在飞 dispatching -> 显式归档解锁后解除阻断（并落 write_audit）；
+    /// 5. 原属主已撤权 + 活代际 dispatching -> 严格拒绝归档。
+    #[test]
+    fn wp5_unified_barrier_matrix_and_revoked_owner_archive() {
+        let now = 1_700_000_000_000i64;
+        let conn = mem_with_migration();
+        seed_device(&conn, "dev-a", 0, now);
+        seed_device(&conn, "dev-b", 0, now);
+        seed_device(&conn, "dev-revoked", 1, now);
+
+        // 1. 同设备 unconfirmed + user_abandoned
+        seed_legacy_action(
+            &conn,
+            "a-unc-abn",
+            "dev-a",
+            ("ses-1", "/proj"),
+            "unconfirmed",
+            Some(USER_ABANDONED),
+            None,
+        );
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-a", now).unwrap(),
+            0
+        );
+        assert_eq!(
+            unresolved_for_session_for_actor_conn(&conn, "ses-1", "dev-a", now).unwrap(),
+            0
+        );
+        assert!(!has_unresolved_target_barrier_conn(
+            &conn, "next", "ses-1", "/proj", None, "dev-a", now
+        )
+        .unwrap());
+        // 3. 跨有效设备 dev-b 仍硬阻断
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-b", now).unwrap(),
+            1
+        );
+        assert_eq!(
+            unresolved_for_session_for_actor_conn(&conn, "ses-1", "dev-b", now).unwrap(),
+            1
+        );
+        assert!(has_unresolved_target_barrier_conn(
+            &conn, "next", "ses-1", "/proj", None, "dev-b", now
+        )
+        .unwrap());
+
+        // 2. 同设备 acknowledged + user_abandoned
+        conn.execute("DELETE FROM opencode_native_actions", [])
+            .unwrap();
+        seed_legacy_action(
+            &conn,
+            "a-ack-abn",
+            "dev-a",
+            ("ses-1", "/proj"),
+            "acknowledged",
+            Some(USER_ABANDONED),
+            None,
+        );
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-a", now).unwrap(),
+            0
+        );
+        assert_eq!(
+            unresolved_for_session_for_actor_conn(&conn, "ses-1", "dev-a", now).unwrap(),
+            0
+        );
+        assert!(!has_unresolved_target_barrier_conn(
+            &conn, "next", "ses-1", "/proj", None, "dev-a", now
+        )
+        .unwrap());
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-b", now).unwrap(),
+            1
+        );
+        assert!(has_unresolved_target_barrier_conn(
+            &conn, "next", "ses-1", "/proj", None, "dev-b", now
+        )
+        .unwrap());
+
+        // 2b. scoped 派发屏障同样必须拦住同 (session_id, directory) 的旧无窗未决行
+        //     （同时对同设备已放弃行保持豁免）
+        assert!(!has_unresolved_target_barrier_conn(
+            &conn,
+            "next",
+            "ses-1",
+            "/proj",
+            Some("scope-1"),
+            "dev-a",
+            now
+        )
+        .unwrap());
+        assert!(has_unresolved_target_barrier_conn(
+            &conn,
+            "next",
+            "ses-1",
+            "/proj",
+            Some("scope-1"),
+            "dev-b",
+            now
+        )
+        .unwrap());
+        seed_legacy_action(
+            &conn,
+            "leg-live-unc",
+            "dev-a",
+            ("ses-1", "/proj"),
+            "unconfirmed",
+            None,
+            None,
+        );
+        assert!(has_unresolved_target_barrier_conn(
+            &conn,
+            "next",
+            "ses-1",
+            "/proj",
+            Some("scope-1"),
+            "dev-a",
+            now
+        )
+        .unwrap());
+        conn.execute(
+            "DELETE FROM opencode_native_actions WHERE action_id = 'leg-live-unc'",
+            [],
+        )
+        .unwrap();
+
+        // 4. 有效设备仍拒绝归档
+        assert!(matches!(
+            archive_revoked_owner_action_conn(&conn, "a-ack-abn", "dev-b", "B", "live-ep", now)
+                .unwrap(),
+            ArchiveRevokedOutcome::OwnerStillValid
+        ));
+
+        // 5. 原属主已撤权 + 活代际 dispatching 必须严格拒绝归档
+        conn.execute("DELETE FROM opencode_native_actions", [])
+            .unwrap();
+        seed_legacy_action(
+            &conn,
+            "rev-live-disp",
+            "dev-revoked",
+            ("ses-1", "/proj"),
+            "dispatching",
+            None,
+            Some("live-ep"),
+        );
+        assert!(matches!(
+            archive_revoked_owner_action_conn(&conn, "rev-live-disp", "dev-a", "A", "live-ep", now)
+                .unwrap(),
+            ArchiveRevokedOutcome::LiveDispatching
+        ));
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-a", now).unwrap(),
+            1
+        );
+
+        // 6. 原属主已撤权 + unconfirmed（无在飞 dispatching）-> 归档解锁 + 写审计
+        conn.execute("DELETE FROM opencode_native_actions", [])
+            .unwrap();
+        seed_legacy_action(
+            &conn,
+            "rev-unc",
+            "dev-revoked",
+            ("ses-1", "/proj"),
+            "unconfirmed",
+            Some(USER_ABANDONED),
+            Some("old-ep"),
+        );
+        conn.execute(
+            "INSERT INTO opencode_native_claims(occupancy_key, action_id, session_id, created_at, updated_at) \
+             VALUES ('occ-rev', 'rev-unc', 'ses-1', 1, 1)",
+            [],
+        )
+        .unwrap();
+        // 归档前保守阻断
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-a", now).unwrap(),
+            1
+        );
+        let outcome = archive_revoked_owner_action_conn(
+            &conn,
+            "rev-unc",
+            "dev-a",
+            "Device A",
+            "live-ep",
+            now + 10,
+        )
+        .unwrap();
+        match outcome {
+            ArchiveRevokedOutcome::Archived(row) => {
+                assert_eq!(row.state, ActionState::UnknownConfirmed);
+                assert_eq!(row.reason_code.as_deref(), Some(REVOKED_OWNER_ARCHIVED));
+            }
+            other => panic!("expected Archived, got {other:?}"),
+        }
+        assert_eq!(
+            unresolved_for_window_conn(&conn, "ses-1", "win-1", "dev-a", now + 10).unwrap(),
+            0
+        );
+        assert!(!has_unresolved_target_barrier_conn(
+            &conn,
+            "next",
+            "ses-1",
+            "/proj",
+            None,
+            "dev-a",
+            now + 10
+        )
+        .unwrap());
+        let claims: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM opencode_native_claims WHERE action_id='rev-unc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims, 0);
+        let audits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM write_audit WHERE action='archive_revoked' AND result=?1",
+                [REVOKED_OWNER_ARCHIVED],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn b12_attribution_track_effective_freeze_and_claim_guard() {
+        let conn = mem_with_migration();
+        // 旧 Windows v2 行（attribution_track = NULL + windows_send_binding 非空）按 physical_v2 解释。
+        assert_eq!(
+            effective_attribution_track(None, true),
+            Some(ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+        // 旧 macOS 无窗行保持 None。
+        assert_eq!(effective_attribution_track(None, false), None);
+        assert_eq!(
+            effective_attribution_track(Some("h02_legacy"), true),
+            Some(ATTRIBUTION_TRACK_H02_LEGACY)
+        );
+        assert_eq!(
+            effective_attribution_track(Some("physical_v2"), false),
+            Some(ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+        assert_eq!(
+            effective_attribution_track(Some("unknown_track"), true),
+            None
+        );
+
+        // 非法取值被拒。
+        assert!(set_attribution_track_conn(&conn, "a-1", "bad").is_err());
+
+        // 插入 not_sent 动作并验证首次冻结后不可跨轨覆盖。
+        let target = crate::services::opencode_native::types::NativeTarget {
+            session_id: "ses-b12".into(),
+            runtime: crate::services::opencode_native::types::RuntimeKey {
+                service_id: "svc-1".into(),
+                pid: 100,
+                started_at_ms: 1000,
+            },
+            directory: std::path::PathBuf::from("/proj"),
+        };
+        let action = NewAction {
+            action_id: "act-b12-freeze",
+            device_id: "dev-1",
+            target: &target,
+            operation: "send",
+            request_key: None,
+            payload_sha256: "sha-b12",
+            occupancy_key: None,
+        };
+        assert!(matches!(
+            reserve_conn(&conn, &action, 10).unwrap(),
+            ReserveDao::New
+        ));
+        assert!(
+            set_attribution_track_conn(&conn, "act-b12-freeze", ATTRIBUTION_TRACK_PHYSICAL_V2)
+                .unwrap()
+        );
+        assert_eq!(
+            get_attribution_track_conn(&conn, "act-b12-freeze")
+                .unwrap()
+                .as_deref(),
+            Some(ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+        // 同轨幂等，跨轨拒绝。
+        assert!(
+            set_attribution_track_conn(&conn, "act-b12-freeze", ATTRIBUTION_TRACK_PHYSICAL_V2)
+                .unwrap()
+        );
+        assert!(
+            !set_attribution_track_conn(&conn, "act-b12-freeze", ATTRIBUTION_TRACK_H02_LEGACY)
+                .unwrap()
+        );
+        assert_eq!(
+            get_attribution_track_conn(&conn, "act-b12-freeze")
+                .unwrap()
+                .as_deref(),
+            Some(ATTRIBUTION_TRACK_PHYSICAL_V2)
+        );
+
+        // claim_action_with_track_conn 拒绝跨轨认领且不改状态。
+        assert!(!claim_action_with_track_conn(
+            &conn,
+            "act-b12-freeze",
+            "ep-1",
+            20,
+            ATTRIBUTION_TRACK_H02_LEGACY
+        )
+        .unwrap());
+        assert_eq!(
+            get_action_conn(&conn, "act-b12-freeze")
+                .unwrap()
+                .unwrap()
+                .state,
+            ActionState::NotSent
+        );
+        assert!(claim_action_with_track_conn(
+            &conn,
+            "act-b12-freeze",
+            "ep-1",
+            21,
+            ATTRIBUTION_TRACK_PHYSICAL_V2
+        )
+        .unwrap());
+        assert_eq!(
+            get_action_conn(&conn, "act-b12-freeze")
+                .unwrap()
+                .unwrap()
+                .state,
+            ActionState::Dispatching
+        );
+    }
+
+    #[test]
+    fn b12_migration_adds_nullable_attribution_track_without_altering_windows_binding() {
+        let conn = mem_with_migration();
+        let has_actions_col: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('opencode_native_actions') WHERE name='attribution_track')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_outbox_col: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('opencode_outbox') WHERE name='attribution_track')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_actions_col, 1);
+        assert_eq!(has_outbox_col, 1);
+
+        let raw_binding = r#"{"version":2,"sentinel":"unchanged"}"#;
+        conn.execute(
+            "INSERT INTO opencode_native_actions \
+             (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms, \
+              directory, operation, payload_sha256, state, windows_send_binding, created_at, updated_at) \
+             VALUES ('legacy-win-b12', 'dev-w', 's', 'svc', 1, 100, '/p', 'send', 'sha', 'queued', ?1, 1, 1)",
+            [raw_binding],
+        )
+        .unwrap();
+        assert_eq!(
+            get_attribution_track_conn(&conn, "legacy-win-b12").unwrap(),
+            None
+        );
+        assert_eq!(
+            windows_send_binding_conn(&conn, "legacy-win-b12")
+                .unwrap()
+                .as_deref(),
+            Some(raw_binding)
+        );
+        assert_eq!(
+            effective_attribution_track(None, true),
+            Some(ATTRIBUTION_TRACK_PHYSICAL_V2)
         );
     }
 }

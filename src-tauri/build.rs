@@ -2,6 +2,7 @@ fn main() {
     tauri_build::build();
 
     emit_candidate_asset_protocol_proof();
+    compile_macos_libproc();
 
     #[cfg(windows)]
     {
@@ -124,4 +125,20 @@ fn write_proof(path: &std::path::Path, identifier: Option<&str>) {
          pub(crate) const CANDIDATE_ASSET_PROTOCOL_PROOF: Option<&str> = {value};\n"
     );
     std::fs::write(path, source).expect("write candidate asset protocol proof");
+}
+
+/// 仅在目标平台为 macOS 时编译薄 C 封装 `macos_libproc.c`（直引官方 SDK 头文件）。
+fn compile_macos_libproc() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" {
+        return;
+    }
+    println!("cargo:rerun-if-changed=src/services/opencode_native/macos_libproc.c");
+    // `cc` 声明在 macOS target build-dependencies 下，此处以宿主 cfg 保护非 macOS 编译 `build.rs`；
+    // 运行时 `CARGO_CFG_TARGET_OS` 检查同时防止在 macOS 上交叉编译非 macOS 目标时误编 C 封装。
+    #[cfg(target_os = "macos")]
+    cc::Build::new()
+        .file("src/services/opencode_native/macos_libproc.c")
+        .warnings(true)
+        .compile("tuvis_macos_libproc");
 }
