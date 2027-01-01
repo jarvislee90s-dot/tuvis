@@ -344,6 +344,13 @@ interface LoadError {
   status: number | null;
 }
 
+/** 实际正文页请求的身份；序号区分同一页宽的失败与后续重试。 */
+interface MessagePageRead {
+  identity: string;
+  requestedLimit: number;
+  serial: number;
+}
+
 // ============================================================
 // 纯函数小件（组件外，独立可测）
 // ============================================================
@@ -948,13 +955,30 @@ function SessionDetailContent({
     session.id,
     appForm,
   ]);
-  const [messagesState, setMessagesState] = useState<{
-    identity: string;
-    messages: SessionMessage[];
-    codexSavedSource?: "rollout" | "thread_history";
-    truncated: boolean;
-  } | null>(null);
-  const messages = messagesState?.identity === contentIdentity ? messagesState.messages : null;
+  const [messagesState, setMessagesState] = useState<
+    | (MessagePageRead & {
+        messages: SessionMessage[];
+        codexSavedSource?: "rollout" | "thread_history";
+        truncated: boolean;
+      })
+    | null
+  >(null);
+  const committedMessages = messagesState?.identity === contentIdentity ? messagesState : null;
+  const messages = committedMessages?.messages ?? null;
+  const messageReadSerial = useRef(0);
+  const activeMessageRead = useRef<MessagePageRead | null>(null);
+  const [failedMessageRead, setFailedMessageRead] = useState<MessagePageRead | null>(null);
+  const beginMessageRead = useCallback((identity: string, requestedLimit: number) => {
+    const read = { identity, requestedLimit, serial: ++messageReadSerial.current };
+    activeMessageRead.current = read;
+    setFailedMessageRead(null);
+    return read;
+  }, []);
+  const endMessageRead = useCallback((read: MessagePageRead, failed = false) => {
+    if (activeMessageRead.current !== read) return;
+    activeMessageRead.current = null;
+    if (failed) setFailedMessageRead(read);
+  }, []);
   const codexSavedSource =
     messagesState?.identity === contentIdentity ? messagesState.codexSavedSource : undefined;
   const truncated = messagesState?.identity === contentIdentity ? messagesState.truncated : false;
@@ -2012,8 +2036,7 @@ function SessionDetailContent({
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(bookmarkSessionKey));
   // 跳转失败提示（书签指向更早范围，当前窗口内找不到）
   const [bookmarkJumpMiss, setBookmarkJumpMiss] = useState(false);
-  /** C09：书签定位「壳在但正文始终未挂载（揭示超时）」——与「已到最早」是不同
-   *  失败原因，横幅文案分开，不谎报已定位。 */
+  /** 正文揭示超时或本轮页读取失败，均与「已到最早」不同；不谎报已定位。 */
   const [bookmarkJumpFailed, setBookmarkJumpFailed] = useState(false);
   /** C09：会话哨兵（布局期同步更新）——延后的揭示/滚动续体必须核对会话，
    *  切会话后旧目标的迟到帧不得抢走新会话的滚动位置。 */
@@ -2230,6 +2253,7 @@ function SessionDetailContent({
     const pairingEpoch = currentPairingEpoch();
     let inflight = false;
     let pending = false;
+    let pageRead: MessagePageRead | null = null;
     const load = () => {
       if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
       if (inflight) {
@@ -2239,24 +2263,28 @@ function SessionDetailContent({
       inflight = true;
       setLoading(true);
       setError(null);
-      const reqIdentity = contentIdentity;
+      const read = beginMessageRead(contentIdentity, limit);
+      pageRead = read;
       fetchSessionMessages(session.agentType, session.id, limit, {
         expectedHostId: expectedHostId ?? currentConfirmedHostId(),
       })
         .then((pg) => {
           if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
           setMessagesState({
-            identity: reqIdentity,
+            ...read,
             messages: pg.messages,
             codexSavedSource: pg.codexSavedSource,
             truncated: pg.truncated,
           });
         })
         .catch((e: unknown) => {
-          if (alive && isPairingEpochCurrent(pairingEpoch))
+          if (alive && isPairingEpochCurrent(pairingEpoch)) {
+            endMessageRead(read, true);
             setError({ status: e instanceof ApiError ? e.status : null });
+          }
         })
         .finally(() => {
+          endMessageRead(read);
           if (!alive || !isPairingEpochCurrent(pairingEpoch)) return;
           inflight = false;
           setLoading(false);
@@ -2271,9 +2299,19 @@ function SessionDetailContent({
     return () => {
       alive = false;
       pending = false;
+      if (pageRead !== null) endMessageRead(pageRead);
       nativeHistoryReload.current = null;
     };
-  }, [session.agentType, session.id, limit, windowScoped, expectedHostId]);
+  }, [
+    session.agentType,
+    session.id,
+    limit,
+    windowScoped,
+    expectedHostId,
+    contentIdentity,
+    beginMessageRead,
+    endMessageRead,
+  ]);
 
   // 宿主等待决定时看板也可能仍为运行中，按当前状态重新取证。
   const dshWaitingScope =
@@ -2294,7 +2332,7 @@ function SessionDetailContent({
     }
     let alive = true;
     const reqId = ++messagesRequestRef.current;
-    const reqIdentity = contentIdentity;
+    const read = beginMessageRead(contentIdentity, limit);
     setLoading(true);
     setError(null);
     const pairingEpoch = currentPairingEpoch();
@@ -2307,7 +2345,7 @@ function SessionDetailContent({
         if (!alive || reqId !== messagesRequestRef.current || !isPairingEpochCurrent(pairingEpoch))
           return;
         setMessagesState({
-          identity: reqIdentity,
+          ...read,
           messages: pg.messages,
           codexSavedSource: pg.codexSavedSource,
           truncated: pg.truncated,
@@ -2317,8 +2355,10 @@ function SessionDetailContent({
         setApprovalScope(dshWaitingScope);
       })
       .catch((e: unknown) => {
-        if (alive && reqId === messagesRequestRef.current && isPairingEpochCurrent(pairingEpoch))
+        if (alive && reqId === messagesRequestRef.current && isPairingEpochCurrent(pairingEpoch)) {
+          endMessageRead(read, true); // 409 即使不挂通用错误，也是真实失败页。
           setApprovalScope(null);
+        }
         if (
           alive &&
           reqId === messagesRequestRef.current &&
@@ -2328,11 +2368,13 @@ function SessionDetailContent({
           setError({ status: e instanceof ApiError ? e.status : null });
       })
       .finally(() => {
+        endMessageRead(read);
         if (alive && reqId === messagesRequestRef.current && isPairingEpochCurrent(pairingEpoch))
           setLoading(false);
       });
     return () => {
       alive = false;
+      endMessageRead(read);
     };
   }, [
     session.agentType,
@@ -2345,6 +2387,8 @@ function SessionDetailContent({
     appForm,
     effectiveShowCodexSqlite,
     contentIdentity,
+    beginMessageRead,
+    endMessageRead,
   ]);
 
   // F6：页面可见期间每 10s 静默轮询刷新会话内容。复用 refreshTick 信号走上方既有
@@ -3465,7 +3509,12 @@ function SessionDetailContent({
   // 查不到（书签指向更早的未加载消息）→ **自动逐级「加载更早」**直到命中或到顶
   // （M5 P3-c：刷新后窗口只剩尾部 200 条，书签目标在更早分页——旧实现只提示手动
   // 加载，跳转等于失效）；到顶仍未命中 → miss 横幅
-  const pendingJumpRef = useRef<{ anchor: string; nextLimit: number } | null>(null);
+  const pendingJumpRef = useRef<{
+    identity: string;
+    anchor: string;
+    nextLimit: number;
+    minReadSerial: number;
+  } | null>(null);
   const [jumpLoading, setJumpLoading] = useState(false);
 
   const scrollAnchorIntoView = useCallback(
@@ -3545,6 +3594,10 @@ function SessionDetailContent({
   const pendingSourceJump = useRef<string | null>(null);
   const handleJumpBookmark = useCallback(
     (anchor: string) => {
+      // 用户的新选择替代旧扩窗，即使新书签当场可见也不留旧续体。
+      pendingJumpRef.current = null;
+      pendingSourceJump.current = null;
+      setJumpLoading(false);
       setBookmarkJumpMiss(false);
       setBookmarkJumpFailed(false);
       const nativeAnchor = anchor.startsWith("opencode:");
@@ -3562,22 +3615,40 @@ function SessionDetailContent({
         return;
       }
       // 目标不在当前窗口：能扩则登记自动扩窗（逐级 200，至多 1000），否则 miss。
-      // 扩窗经由 pendingJumpRef + setLimit——不直接依赖 limit，避免 setLimit 渲染
-      // （messages 未变）触发的中间态误判成「仍找不到」而连锁扩到顶
-      if (limit < MAX_LIMIT) {
+      // 等对应页真实落地才续查。首屏或手动扩窗已在途时，先等当前请求而不跳过它。
+      const currentPageMissing =
+        committedMessages === null || committedMessages.requestedLimit < limit;
+      if (currentPageMissing || limit < MAX_LIMIT) {
+        const nextLimit = currentPageMissing ? limit : Math.min(limit + PAGE_LIMIT, MAX_LIMIT);
+        const active = activeMessageRead.current;
+        const joinsActive =
+          active?.identity === contentIdentity && active.requestedLimit >= nextLimit;
         pendingJumpRef.current = {
+          identity: contentIdentity,
           anchor,
-          nextLimit: Math.min(limit + PAGE_LIMIT, MAX_LIMIT),
+          nextLimit,
+          minReadSerial: joinsActive ? active.serial : messageReadSerial.current + 1,
         };
         setJumpLoading(true);
-        setLimit(Math.min(limit + PAGE_LIMIT, MAX_LIMIT));
+        // 同宽失败重试必须真的发一轮请求，尤其不能把失败的 MAX_LIMIT 当成搜索过。
+        if (currentPageMissing && !joinsActive) setRefreshTick((tick) => tick + 1);
+        setLimit((current) => Math.max(current, nextLimit));
       } else {
         setBookmarkJumpMiss(true);
       }
     },
     // setLimit 是 useState 稳定 setter（恒等），列入 deps 只为如实申报引用，
     // 不改变本回调随 limit/scrollAnchorIntoView 变化的重建时机。
-    [limit, scrollAnchorIntoView, setLimit, nativeRoute, nativeConversation, setShowNativeHistory]
+    [
+      contentIdentity,
+      limit,
+      committedMessages,
+      scrollAnchorIntoView,
+      setLimit,
+      nativeRoute,
+      nativeConversation,
+      setShowNativeHistory,
+    ]
   );
 
   useEffect(() => {
@@ -3587,28 +3658,50 @@ function SessionDetailContent({
     handleJumpBookmark(anchor);
   }, [nativeConversation, handleJumpBookmark]);
 
-  // 自动加载跳转的续查：**仅随 messages 变化重查**（deps 不含 limit）——
-  // setLimit 引起的中间渲染不会误触发；命中滚动收尾；未命中且还能扩继续扩；
-  // 到顶仍未命中 → miss。声明在滚动对齐 effect 之后：跳转滚动覆盖「落底」对齐
+  // 自动加载跳转的续查只消费已采纳且覆盖本轮请求的真实页。旧 200 页的
+  // passive effect 或折叠/展开引起的回调变化，即使看到刚登记的 400 请求也不得
+  // 推进；用户同时手动扩窗时可用更大的真实页，不能把页宽退回较小值。
+  // 声明在滚动对齐 effect 之后：跳转滚动覆盖「落底」对齐。
   useEffect(() => {
-    if (messages === null) return;
     const pj = pendingJumpRef.current;
     if (pj === null) return;
-    if (scrollAnchorIntoView(pj.anchor)) {
+    if (pj.identity !== contentIdentity) {
       pendingJumpRef.current = null;
       setJumpLoading(false);
       return;
     }
-    if (pj.nextLimit < MAX_LIMIT) {
-      const next = Math.min(pj.nextLimit + PAGE_LIMIT, MAX_LIMIT);
-      pendingJumpRef.current = { anchor: pj.anchor, nextLimit: next };
-      setLimit(next);
+    const havePage =
+      committedMessages !== null &&
+      committedMessages.requestedLimit >= pj.nextLimit &&
+      committedMessages.serial >= pj.minReadSerial;
+    if (havePage && scrollAnchorIntoView(pj.anchor)) {
+      pendingJumpRef.current = null;
+      setJumpLoading(false);
+      return;
+    }
+    // 失败也须是本轮实际请求的结局；旧失败的 passive effect 不能吞掉同宽重试。
+    if (
+      failedMessageRead?.identity === pj.identity &&
+      failedMessageRead.requestedLimit >= pj.nextLimit &&
+      failedMessageRead.serial >= pj.minReadSerial &&
+      failedMessageRead.serial === messageReadSerial.current
+    ) {
+      pendingJumpRef.current = null;
+      setJumpLoading(false);
+      setBookmarkJumpFailed(true);
+      return;
+    }
+    if (!havePage) return;
+    if (committedMessages.requestedLimit < MAX_LIMIT) {
+      const next = Math.min(committedMessages.requestedLimit + PAGE_LIMIT, MAX_LIMIT);
+      pendingJumpRef.current = { ...pj, nextLimit: next };
+      setLimit((current) => Math.max(current, next));
       return;
     }
     pendingJumpRef.current = null;
     setJumpLoading(false);
     setBookmarkJumpMiss(true);
-  }, [messages, scrollAnchorIntoView]);
+  }, [contentIdentity, committedMessages, failedMessageRead, scrollAnchorIntoView]);
 
   const dshQuestionInstance = session.agentType === "dsh" ? session.dshInstanceId : undefined;
   const lastDshInput = dshQuestionInstance
@@ -4971,7 +5064,7 @@ function SessionDetailContent({
           {i18n.t("mobile.detail.bookmarkJumpMiss")}
         </p>
       )}
-      {/* C09：壳在但正文迟迟未挂载 → 独立失败文案（不与「已到最早」混为一谈） */}
+      {/* 正文迟迟未挂载或页读取失败 → 独立失败文案，不与「已到最早」混为一谈。 */}
       {bookmarkJumpFailed && (
         <p
           data-testid="bookmark-jump-failed"
