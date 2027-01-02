@@ -35,7 +35,7 @@ impl FreshStopPreProof {
     pub(super) fn from_reader(proof: StopPreProof, deadline: StopProofDeadline) -> Self {
         Self { proof, deadline }
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows, feature = "codex-ordinary-native"))]
     pub(crate) fn test_sample_before(
         proof: StopPreProof,
         started: Instant,
