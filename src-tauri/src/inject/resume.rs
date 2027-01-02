@@ -614,6 +614,19 @@ fn validate_resume_env_dir(dir: &std::path::Path, current_uid: u32) -> Result<()
     Ok(())
 }
 
+/// 预检绝不创建或修复目录。实际交付仍须在落盘前重新校验。
+pub(crate) fn preflight_resume_env_dir() -> Result<(), String> {
+    let dir = resume_env_dir()?;
+    match std::fs::symlink_metadata(&dir) {
+        #[cfg(unix)]
+        Ok(_) => validate_resume_env_dir(&dir, current_uid()),
+        #[cfg(not(unix))]
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(ENV_SECRET_DIR_UNSAFE.into()),
+    }
+}
+
 /// 路径形状白名单校验（HC H3）：文件名必须 `resume-env-*.sh`（与
 /// [`env_secret_token`] 同形）且全路径不得含 `..` 分量（逃逸面归零）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1518,30 +1531,69 @@ fn verify_opencode_resume_version(bin: &str) -> Result<(), String> {
 
 /// 创建后的起窗绑定原服务描述符，禁止在构造载荷时重新选择登记或回落自托管。
 pub(crate) fn prepare_created_opencode_terminal(
-    session: &Session,
+    session_id: &str,
     service: &crate::services::opencode_native::types::ServiceDescriptor,
     _directory: &super::create_path::CreateDirectory,
     _registration_file: &std::path::Path,
     _registration_digest: &str,
+    launch: &crate::services::opencode_native::lifecycle::Launch,
+    _delivery: u128,
 ) -> Result<PreparedSpawn, String> {
-    let home = dirs::home_dir();
-    let xdg_state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-    // 统一 locator（与桌面检测/新建会话同一份解析结论）+ 原版本门；不再用
-    // 恢复链自带的 PATH 回退。
-    let bin = verified_opencode_resume_binary_production()?;
-    let secret = env_secret_writer_production(&service.password)?;
-    let payload = build_opencode_explicit_resume_payload(
-        &bin,
-        &session.id,
-        service.endpoint.as_str().trim_end_matches('/'),
-        &secret,
-        home.as_deref(),
-        xdg_state.as_deref(),
-        xdg_config.as_deref(),
-    );
+    let bin = launch
+        .program
+        .to_str()
+        .ok_or("OC_RUNTIME_UNVERIFIED: invalid program path")?;
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err("OC_RUNTIME_UNVERIFIED: invalid OpenCode session ID".into());
+    }
+    let (payload, secret) = if let Some(roots) = &launch.managed_env {
+        let mut payload = build_opencode_resume_payload(bin, session_id);
+        let vars = roots
+            .iter()
+            .map(|(k, v)| format!("{k}={}", shell_single_quote(v)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // 新开终端不继承用户 shell 里的服务、凭据和配置覆盖项。
+        payload.macos_payload = format!(
+            "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin \
+             LANG=en_US.UTF-8 TERM=xterm-256color OPENCODE_DISABLE_AUTOUPDATE=1 \
+             OPENCODE_DISABLE_MODELS_FETCH=1 {vars} {}",
+            payload.macos_payload
+        );
+        (payload, None)
+    } else {
+        let secret = env_secret_writer_production(&service.password)?;
+        let payload = build_opencode_explicit_resume_payload(
+            bin,
+            session_id,
+            service.endpoint.as_str().trim_end_matches('/'),
+            &secret,
+            dirs::home_dir().as_deref(),
+            std::env::var_os("XDG_STATE_HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+            std::env::var_os("XDG_CONFIG_HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+        (payload, Some(secret))
+    };
     #[cfg(target_os = "macos")]
     let macos_payload = {
+        // 一次性交付关联值不含业务信息，也不授写。用独立 sh 再 exec 保留其真实
+        // PID；子进程继承环境后 PID 不相同。两种模板仍各自准备环境与凭据。
+        let quoted = shell_single_quote(bin);
+        let (prefix, args) = payload
+            .macos_payload
+            .rsplit_once(&quoted)
+            .ok_or("OC_RUNTIME_UNVERIFIED: missing direct program")?;
+        let command = format!(
+            "{prefix}/bin/sh -c 'export TUVIS_OC_DELIVERY={_delivery:032x}:$$ && exec \"$@\"' sh {quoted}{args}"
+        );
         let started = chrono::DateTime::from_timestamp_millis(service.runtime.started_at_ms)
             .ok_or_else(|| "无法核实 OpenCode 服务的启动时刻".to_owned())?;
         let started = started.format("%a %b %e %T %Y").to_string();
@@ -1550,13 +1602,16 @@ pub(crate) fn prepare_created_opencode_terminal(
         format!(
             "test \"$(/usr/bin/stat -f '%d:%i' .)\" = {} && \
              test \"$(LC_ALL=C TZ=UTC /bin/ps -p {} -o lstart= | /usr/bin/xargs)\" = {} && \
+             test \"$(/usr/bin/shasum -a 256 < {} | /usr/bin/cut -d ' ' -f1)\" = {} && \
              test \"$(/usr/bin/shasum -a 256 < {} | /usr/bin/cut -d ' ' -f1)\" = {} && {}",
             shell_single_quote(&_directory.stat_key()),
             service.runtime.pid,
             shell_single_quote(&started),
             shell_single_quote(&_registration_file.to_string_lossy()),
             shell_single_quote(_registration_digest),
-            payload.macos_payload,
+            shell_single_quote(bin),
+            shell_single_quote(&launch.digest),
+            command,
         )
     };
     #[cfg(not(target_os = "macos"))]
@@ -1566,7 +1621,7 @@ pub(crate) fn prepare_created_opencode_terminal(
         macos_payload,
         windows_payload: payload.windows_payload,
         windows_argv: Some(payload.windows_argv),
-        env_secret: Some(secret),
+        env_secret: secret,
     })
 }
 
@@ -2140,8 +2195,24 @@ pub(crate) struct CmdCwdEntry {
 /// 不刷 cmd/cwd，必须 specifics 显式开）。
 pub(crate) fn refresh_cmd_cwd_snapshot(sys: &mut sysinfo::System) -> Vec<CmdCwdEntry> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let scope = ProcessesToUpdate::All;
+    #[cfg(all(test, target_os = "macos"))]
+    let owned = crate::adapter::r3_launch_scope();
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(pids) = &owned {
+        // Some 只更新选择集，不会删除上轮选择集之外的进程缓存。
+        *sys = sysinfo::System::new();
+        if pids.is_empty() {
+            return vec![];
+        }
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    let scope = owned
+        .as_deref()
+        .map(ProcessesToUpdate::Some)
+        .unwrap_or(scope);
     sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
+        scope,
         true,
         ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
@@ -2571,6 +2642,25 @@ pub(crate) fn execute_prepared_spawn_with_delivery(
         ),
         _ => Err("RESUME_UNSUPPORTED: 当前平台不支持一键恢复会话".to_string()),
     }
+}
+
+/// 已冻结交付的效果只由原生窗口观察核验，跳过通用命令行探针。
+#[cfg(target_os = "macos")]
+pub(crate) fn execute_verified_macos_delivery(
+    prepared: &PreparedSpawn,
+    cwd: &str,
+    spawner: &ScopedSpawnFn<'_>,
+    on_delivered: Option<&DeliveryHook<'_>>,
+) -> Result<(), String> {
+    open_macos_with(
+        cwd,
+        &prepared.macos_payload,
+        &prepared.effect_sig,
+        spawner,
+        &|_| false,
+        prepared.env_secret.as_ref(),
+        on_delivered,
+    )
 }
 
 /// 核心入口（spawner 缝版本）：预备（构造）→ 平台分派（执行）。

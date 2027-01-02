@@ -1,5 +1,5 @@
-use super::{BridgePaths, BridgeStatus, ConfirmedTarget, OwnershipProof};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,12 +7,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Mutex};
 
+#[cfg(any(target_os = "macos", test))]
+use super::PeerBridgeStatus;
+use super::{BridgePaths, BridgeStatus, ConfirmedTarget, OwnershipProof};
+use crate::services::opencode_native::bridge_core::{
+    generate_nonce_hex, now_ms, parse_handshake_protocol, prepare_incarnation_handoff,
+    verify_v2_ready_frame, HandshakeProtocol, NativeCreationState, RetiredIncarnationStore,
+    BRIDGE_INCARNATION_RETIRED, BRIDGE_RETIRE_PERSIST_FAILED, BRIDGE_V1_UPGRADE_REQUIRED,
+};
 use crate::services::opencode_native::discovery::discover;
+#[cfg(any(target_os = "macos", test))]
+use crate::services::opencode_native::peer_target::VerifiedPeer;
 use crate::services::opencode_native::types::{
     codes, DiscoveryInput, NativeError, RuntimeKey, ServiceDescriptor,
 };
@@ -20,22 +31,47 @@ use crate::services::opencode_native::types::{
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+const RETIRE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
+/// XNU `sockaddr_un.sun_path` 上限为 104 字节，保留余量取保守阈值 100 字节。
+const MAX_SUN_PATH_BYTES: usize = 100;
+
+type CreationProbe = Arc<dyn Fn(u32) -> NativeCreationState + Send + Sync>;
+
+fn default_creation_probe() -> CreationProbe {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(crate::services::opencode_native::bridge_core::native_creation_state_for_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(|_| NativeCreationState::ReadFailure)
+    }
+}
 
 struct BridgeInner {
     paths: BridgePaths,
+    effective_socket: PathBuf,
+    fallback_dir: Option<PathBuf>,
+    socket_id: (u64, u64),
     token: String,
     input: DiscoveryInput,
     process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
+    creation_probe: CreationProbe,
+    retired_store: RetiredIncarnationStore,
     state: std::sync::Mutex<BridgeState>,
+    handoff_lock: Mutex<()>,
+    #[cfg(test)]
+    hold_handoff: std::sync::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stopped: AtomicBool,
+    saw_v1_upgrade: AtomicBool,
     #[cfg(test)]
     test_peer_bypass: bool,
 }
 
 #[derive(Default)]
 struct BridgeState {
-    connection: Option<Arc<Connection>>,
+    peers: HashMap<u32, Arc<Connection>>,
     last_error: Option<String>,
 }
 
@@ -45,6 +81,10 @@ struct Connection {
     incarnation: String,
     location: PathBuf,
     peer_pid: u32,
+    peer_creation_us: u64,
+    protocol: HandshakeProtocol,
+    registered: AtomicBool,
+    is_closed: AtomicBool,
     writer: Arc<Mutex<OwnedWriteHalf>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// 停止/坏连接关闭信号：reader 的 read_frame 可能永久阻塞，必须能被打断。
@@ -63,7 +103,30 @@ impl BridgeRuntime {
         input: DiscoveryInput,
         process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_inner(paths, input, process_fact, false).await
+        Self::start_with_retired_store(
+            paths,
+            input,
+            process_fact,
+            RetiredIncarnationStore::global(),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_retired_store(
+        paths: BridgePaths,
+        input: DiscoveryInput,
+        process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
+        retired_store: RetiredIncarnationStore,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_inner(
+            paths,
+            input,
+            process_fact,
+            retired_store,
+            default_creation_probe(),
+            false,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -72,24 +135,87 @@ impl BridgeRuntime {
         input: DiscoveryInput,
         process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_inner(paths, input, process_fact, true).await
+        Self::start_inner(
+            paths,
+            input,
+            process_fact,
+            RetiredIncarnationStore::in_memory(),
+            default_creation_probe(),
+            true,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_for_test_with_retired(
+        paths: BridgePaths,
+        input: DiscoveryInput,
+        process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
+        retired_store: RetiredIncarnationStore,
+        creation_probe: CreationProbe,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_inner(
+            paths,
+            input,
+            process_fact,
+            retired_store,
+            creation_probe,
+            true,
+        )
+        .await
     }
 
     async fn start_inner(
         paths: BridgePaths,
         input: DiscoveryInput,
         process_fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>,
+        retired_store: RetiredIncarnationStore,
+        creation_probe: CreationProbe,
         test_peer_bypass: bool,
     ) -> Result<Arc<Self>, String> {
         #[cfg(not(test))]
         let _ = test_peer_bypass;
-        std::fs::create_dir_all(&paths.dir).map_err(|e| format!("bridge dir: {e}"))?;
-        set_private_dir(&paths.dir)?;
-        if paths.socket.exists() {
-            std::fs::remove_file(&paths.socket).map_err(|e| format!("remove stale socket: {e}"))?;
+
+        // 1. 准备私有配置目录（拒绝符号链接，强制 0700）。
+        ensure_private_dir(&paths.dir)?;
+
+        // 2. 校验 sun_path 字节长度（<= 100 B），超限回退随机化受控 0700 私有临时目录并二次校验 <= 100 B。
+        let temp_root = std::env::temp_dir();
+        let fallback_roots = [temp_root.as_path(), Path::new("/tmp")];
+        let (effective_socket, fallback_dir) =
+            prepare_effective_socket_path(&paths.socket, &fallback_roots, current_uid())?;
+
+        // 3. 核验既有端点归属：严禁盲目删掉仍被存活桥占用的 socket 或非 socket 文件。
+        if let Err(error) = prepare_socket_path_for_bind(&effective_socket) {
+            remove_fallback_dir_if_empty(fallback_dir.as_deref());
+            return Err(error);
         }
-        // 复用上次安装的 token：Tuvis 重启后服务进程里的插件仍持有旧配置；
-        // 每次随机会让插件的 hello 永久被拒，直到用户重启 OpenCode 服务。
+
+        // 4. 先 bind 并 chmod 0600，记录本代 socket 的 (dev, ino) 所有权标识。
+        let listener = match UnixListener::bind(&effective_socket) {
+            Ok(listener) => listener,
+            Err(error) => {
+                remove_fallback_dir_if_empty(fallback_dir.as_deref());
+                return Err(format!("bind bridge socket: {error}"));
+            }
+        };
+        if let Err(error) = set_private_socket(&effective_socket) {
+            drop(listener);
+            let _ = std::fs::remove_file(&effective_socket);
+            remove_fallback_dir_if_empty(fallback_dir.as_deref());
+            return Err(error);
+        }
+        let socket_id = match socket_identity(&effective_socket) {
+            Ok(id) => id,
+            Err(error) => {
+                drop(listener);
+                let _ = std::fs::remove_file(&effective_socket);
+                remove_fallback_dir_if_empty(fallback_dir.as_deref());
+                return Err(error);
+            }
+        };
+
+        // 5. 复用上次安装的 token，并在 socket 已处于 LISTEN 态后原子写入 bridge.json。
         let token = std::fs::read(&paths.config)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -101,26 +227,48 @@ impl BridgeRuntime {
             })
             .filter(|token| token.len() >= 32)
             .unwrap_or_else(random_token);
-        write_private(
-            &paths.config,
-            serde_json::to_vec(&json!({
-                "socket": paths.socket.to_string_lossy(),
-                "token": token,
-            }))
-            .map_err(|e| format!("bridge config: {e}"))?,
-        )?;
-        let listener =
-            UnixListener::bind(&paths.socket).map_err(|e| format!("bind bridge socket: {e}"))?;
-        set_private_socket(&paths.socket)?;
+        let config_bytes = match serde_json::to_vec(&json!({
+            "socket": effective_socket.to_string_lossy(),
+            "token": token,
+        })) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                drop(listener);
+                remove_socket_if_owned(&effective_socket, socket_id);
+                remove_fallback_dir_if_empty(fallback_dir.as_deref());
+                return Err(format!("bridge config: {error}"));
+            }
+        };
+        if let Err(error) = write_private(&paths.config, config_bytes) {
+            drop(listener);
+            remove_socket_if_owned(&effective_socket, socket_id);
+            remove_fallback_dir_if_empty(fallback_dir.as_deref());
+            return Err(error);
+        }
+
+        // 6. 冷启动时尽力按同源同精度三态探针清理已死亡/换代服务的退役记录。
+        let probe_for_prune = Arc::clone(&creation_probe);
+        if let Err(error) = retired_store.prune_with_probe(|pid| probe_for_prune(pid)) {
+            log::warn!("opencode bridge retired prune skipped: {error}");
+        }
 
         let inner = Arc::new(BridgeInner {
             paths,
+            effective_socket,
+            fallback_dir,
+            socket_id,
             token,
             input,
             process_fact,
+            creation_probe,
+            retired_store,
             state: std::sync::Mutex::new(BridgeState::default()),
+            handoff_lock: Mutex::new(()),
+            #[cfg(test)]
+            hold_handoff: std::sync::Mutex::new(None),
             listener: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            saw_v1_upgrade: AtomicBool::new(false),
             #[cfg(test)]
             test_peer_bypass,
         });
@@ -166,30 +314,59 @@ impl BridgeRuntime {
         let _ = self.shutdown_checked().await;
     }
 
-    /// Unix socket 删除成功即释放；失败向上返回，由生产停服决定是否重试/报告。
+    /// 停服仅删除仍由本代拥有的 socket 文件（核对 `(dev, ino)`），避免旧代迟到误删新代 socket。
     pub async fn shutdown_checked(&self) -> Result<(), String> {
         self.inner.stopped.store(true, Ordering::SeqCst);
         if let Some(task) = self.inner.listener.lock().await.take() {
             task.abort();
             let _ = task.await;
         }
-        let active = self
+        // accept 的子连接独立运行。先等已过 stopped 检查的交接事务离开，
+        // 后续握手在闸内见 stopped 即退出，旧运行时不再能退役重载后的新插件。
+        drop(self.inner.handoff_lock.lock().await);
+        let active_connections: Vec<Arc<Connection>> = self
             .inner
             .state
             .lock()
-            .unwrap()
-            .connection
-            .clone()
-            .map(|connection| connection.id.clone());
-        if let Some(id) = active {
-            // 关闭写半端并唤醒 reader，让插件收到断开；不能只清内存状态。
-            self.close_connection(&id, "bridge stopped").await;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .peers
+            .values()
+            .cloned()
+            .collect();
+        for connection in active_connections {
+            self.close_connection(&connection, "bridge stopped").await;
         }
-        match std::fs::remove_file(&self.inner.paths.socket) {
-            Ok(()) => Ok(()),
+        let result = match std::fs::symlink_metadata(&self.inner.effective_socket) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".into()),
+            Ok(metadata) => {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                let current_id = (metadata.dev(), metadata.ino());
+                if current_id == self.inner.socket_id {
+                    match std::fs::remove_file(&self.inner.effective_socket) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(_) => Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".into()),
+                    }
+                } else if metadata.file_type().is_socket() {
+                    // 该路径已被新代 socket 接管：严禁误删新代端点。
+                    Ok(())
+                } else {
+                    // 原 socket 被非 socket 对象（例如目录）替换：不得误删，如实上报未确认。
+                    Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".into())
+                }
+            }
+        };
+        if result.is_ok() {
+            remove_fallback_dir_if_empty(self.inner.fallback_dir.as_deref());
         }
+        result
+    }
+
+    /// 同步撤销旧握手证明，连接及 socket 的受检释放在闸外执行。
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn revoke_proof(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -201,7 +378,7 @@ impl BridgeRuntime {
     }
 
     pub fn socket_path(&self) -> &Path {
-        &self.inner.paths.socket
+        &self.inner.effective_socket
     }
 
     pub fn plugin_path(&self) -> &Path {
@@ -216,38 +393,127 @@ impl BridgeRuntime {
         &self.inner.paths.dir
     }
 
+    fn live_peers(&self) -> Vec<Arc<Connection>> {
+        if self.is_stopped() {
+            return Vec::new();
+        }
+        let active = |c: &&Arc<Connection>| {
+            c.registered.load(Ordering::SeqCst) && !c.is_closed.load(Ordering::SeqCst)
+        };
+        let peers = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .values()
+            .filter(active)
+            .cloned()
+            .collect::<Vec<_>>();
+        let count = peers.len();
+        let candidates = self.inner.retired_store.retain_unretired(peers, |c| {
+            (c.peer_pid, c.peer_creation_us, c.incarnation.as_str())
+        });
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped()
+            || state.peers.values().filter(active).count() != count
+            || !candidates.iter().all(|c| {
+                active(&c)
+                    && state
+                        .peers
+                        .get(&c.peer_pid)
+                        .is_some_and(|current| Arc::ptr_eq(current, c))
+            })
+        {
+            return Vec::new();
+        }
+        candidates
+    }
+
     pub async fn status(&self) -> BridgeStatus {
-        let state = self.inner.state.lock().unwrap();
+        let live = self.live_peers();
+        let live_peer_count = live.len();
+        let has_live_v1 = live
+            .iter()
+            .any(|c| c.protocol == HandshakeProtocol::V1Legacy);
+        let v1_upgrade_required = has_live_v1
+            || (live_peer_count == 0 && self.inner.saw_v1_upgrade.load(Ordering::SeqCst));
+        let only = (live_peer_count == 1).then(|| &live[0]);
+        let attested = only.is_some_and(|c| c.protocol == HandshakeProtocol::V2Nonce);
         BridgeStatus {
-            attested: state.connection.is_some(),
-            runtime: state.connection.as_ref().map(|c| c.runtime.clone()),
-            incarnation: state.connection.as_ref().map(|c| c.incarnation.clone()),
-            location: state
-                .connection
-                .as_ref()
-                .map(|c| c.location.to_string_lossy().into_owned()),
-            peer_pid: state.connection.as_ref().map(|c| c.peer_pid),
-            live_peer_count: usize::from(state.connection.is_some()),
-            last_error: state.last_error.clone(),
+            attested,
+            runtime: only.map(|c| c.runtime.clone()),
+            incarnation: only.map(|c| c.incarnation.clone()),
+            location: only.map(|c| c.location.to_string_lossy().into_owned()),
+            peer_pid: only.map(|c| c.peer_pid),
+            live_peer_count,
+            v1_upgrade_required,
+            last_error: self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_error
+                .clone(),
+        }
+    }
+
+    /// 按目标服务 `(pid, creation)` 精确核验单对端桥连接状态。
+    ///
+    /// 即使多服务同时在线（`live_peer_count > 1`），仍返回目标 `(pid, creation)` 的真实状态，
+    /// 不依赖仅在单连接时为真的聚合 `BridgeStatus::attested`。
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn peer_status(&self, peer: VerifiedPeer) -> PeerBridgeStatus {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return PeerBridgeStatus::Disconnected;
+        }
+        let candidate = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .peers
+                .get(&peer.pid)
+                .filter(|conn| {
+                    conn.registered.load(Ordering::SeqCst)
+                        && !conn.is_closed.load(Ordering::SeqCst)
+                        && conn.peer_creation_us == peer.creation
+                })
+                .map(|conn| (conn.protocol, conn.incarnation.clone()))
+        };
+        let Some((protocol, incarnation)) = candidate else {
+            return PeerBridgeStatus::Disconnected;
+        };
+        match protocol {
+            HandshakeProtocol::V2Nonce => {
+                match self
+                    .inner
+                    .retired_store
+                    .is_retired(peer.pid, peer.creation, &incarnation)
+                {
+                    Ok(false) => PeerBridgeStatus::ConfirmedV2,
+                    // 已退役或退役表查询失败一律保守降级为 Disconnected。
+                    Ok(true) | Err(_) => PeerBridgeStatus::Disconnected,
+                }
+            }
+            HandshakeProtocol::V1Legacy => PeerBridgeStatus::V1UpgradeRequired,
         }
     }
 }
 
 impl OwnershipProof for BridgeRuntime {
     fn attested(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .map(|state| state.connection.is_some())
-            .unwrap_or(false)
+        self.runtime().is_some()
     }
 
     fn runtime(&self) -> Option<RuntimeKey> {
-        self.inner
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.connection.as_ref().map(|c| c.runtime.clone()))
+        let live = self.live_peers();
+        match live.as_slice() {
+            [only] if only.protocol == HandshakeProtocol::V2Nonce => Some(only.runtime.clone()),
+            _ => None,
+        }
     }
 
     fn confirm<'a>(
@@ -262,34 +528,61 @@ impl OwnershipProof for BridgeRuntime {
 }
 
 impl BridgeRuntime {
-    async fn clear_connection(&self, connection_id: &str, reason: &str) {
-        let mut state = self.inner.state.lock().unwrap();
+    async fn clear_connection(&self, peer_pid: u32, connection_id: &str, reason: &str) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state
-            .connection
-            .as_ref()
+            .peers
+            .get(&peer_pid)
             .is_some_and(|c| c.id == connection_id)
         {
-            state.connection = None;
+            state.peers.remove(&peer_pid);
             state.last_error = Some(reason.to_string());
         }
+        recompute_v1_flag(&self.inner, &state);
     }
 
-    /// 断掉坏连接：只清状态而不关 stream 会让插件永远等在这个 socket 上，
-    /// 不会重连（confirm 超时后的死状态）。先 shutdown 写半端，读循环随 EOF 退出。
-    async fn close_connection(&self, connection_id: &str, reason: &str) {
+    /// 断掉坏连接：只清状态而不关 stream 会让插件永远等在这个 socket 上。
+    async fn close_connection(&self, connection: &Arc<Connection>, reason: &str) {
+        connection.is_closed.store(true, Ordering::SeqCst);
+        connection.closed.notify_waiters();
+        let mut writer = connection.writer.lock().await;
+        let _ = writer.shutdown().await;
+        drop(writer);
+        self.clear_connection(connection.peer_pid, &connection.id, reason)
+            .await;
+    }
+
+    /// 面向指定已核验服务对端发起会话确认（WP-4 / R2-WP3 统一接线入口）。
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::services::opencode_native) async fn confirm_session_for(
+        &self,
+        peer: VerifiedPeer,
+        session_id: &str,
+        directory: &Path,
+    ) -> Result<ConfirmedTarget, NativeError> {
         let connection = {
-            let state = self.inner.state.lock().unwrap();
-            state.connection.clone()
-        };
-        if let Some(connection) = connection {
-            if connection.id == connection_id {
-                connection.closed.notify_waiters();
-                let mut writer = connection.writer.lock().await;
-                let _ = writer.shutdown().await;
-                drop(writer);
-            }
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .peers
+                .get(&peer.pid)
+                .filter(|c| {
+                    c.peer_creation_us == peer.creation
+                        && c.registered.load(Ordering::SeqCst)
+                        && !c.is_closed.load(Ordering::SeqCst)
+                })
+                .cloned()
         }
-        self.clear_connection(connection_id, reason).await;
+        .ok_or_else(bridge_unavailable)?;
+        self.confirm_with_connection(connection, session_id, directory)
+            .await
     }
 
     async fn confirm_session(
@@ -298,10 +591,64 @@ impl BridgeRuntime {
         directory: &Path,
     ) -> Result<ConfirmedTarget, NativeError> {
         let connection = {
-            let state = self.inner.state.lock().unwrap();
-            state.connection.clone()
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut live = state.peers.values().filter(|c| {
+                c.registered.load(Ordering::SeqCst) && !c.is_closed.load(Ordering::SeqCst)
+            });
+            let first = live.next().cloned();
+            if live.next().is_some() {
+                // 多服务在线时无 `VerifiedPeer` 不得猜测目标服务。
+                None
+            } else {
+                first
+            }
         }
         .ok_or_else(bridge_unavailable)?;
+        self.confirm_with_connection(connection, session_id, directory)
+            .await
+    }
+
+    async fn confirm_with_connection(
+        &self,
+        connection: Arc<Connection>,
+        session_id: &str,
+        directory: &Path,
+    ) -> Result<ConfirmedTarget, NativeError> {
+        // v1 插件一律拒绝授予写确认。
+        if connection.protocol != HandshakeProtocol::V2Nonce {
+            return Err(NativeError::new(
+                codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                &format!(
+                    "{BRIDGE_V1_UPGRADE_REQUIRED}: legacy v1 bridge plugin cannot confirm writes; restart OpenCode"
+                ),
+            ));
+        }
+        // 二次核查持久退役表；DB 错误一律 fail-closed。
+        match self.inner.retired_store.is_retired(
+            connection.peer_pid,
+            connection.peer_creation_us,
+            &connection.incarnation,
+        ) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.close_connection(&connection, BRIDGE_INCARNATION_RETIRED)
+                    .await;
+                return Err(NativeError::new(
+                    codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                    BRIDGE_INCARNATION_RETIRED,
+                ));
+            }
+            Err(_) => {
+                return Err(NativeError::new(
+                    codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED,
+                    BRIDGE_RETIRE_PERSIST_FAILED,
+                ));
+            }
+        }
         let request_id = random_token();
         let (tx, rx) = oneshot::channel();
         connection
@@ -320,13 +667,14 @@ impl BridgeRuntime {
         line.push(b'\n');
         {
             let mut writer = connection.writer.lock().await;
-            if let Err(error) = tokio::time::timeout(CONFIRM_TIMEOUT, writer.write_all(&line)).await
+            if tokio::time::timeout(CONFIRM_TIMEOUT, writer.write_all(&line))
+                .await
+                .is_err()
             {
                 drop(writer);
                 connection.pending.lock().await.remove(&request_id);
-                self.close_connection(&connection.id, "bridge write timeout")
+                self.close_connection(&connection, "bridge write timeout")
                     .await;
-                let _ = error;
                 return Err(bridge_unavailable());
             }
         }
@@ -334,7 +682,7 @@ impl BridgeRuntime {
             Ok(Ok(value)) => value,
             _ => {
                 connection.pending.lock().await.remove(&request_id);
-                self.close_connection(&connection.id, "bridge confirm timeout")
+                self.close_connection(&connection, "bridge confirm timeout")
                     .await;
                 return Err(bridge_unavailable());
             }
@@ -372,27 +720,242 @@ impl BridgeRuntime {
                 "bridge confirmed a different directory",
             ));
         }
+        // 回执返回后复核该连接仍未被新代替换或断开。
+        let still_current = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !self.inner.stopped.load(Ordering::SeqCst)
+                && !connection.is_closed.load(Ordering::SeqCst)
+                && state
+                    .peers
+                    .get(&connection.peer_pid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        };
+        if !still_current {
+            return Err(bridge_unavailable());
+        }
         Ok(ConfirmedTarget {
             runtime: connection.runtime.clone(),
             incarnation: connection.incarnation.clone(),
             location: actual,
         })
     }
+
+    /// 供统一逐窗管道使用的绑定连接 pin 确认入口（不改变既有 `confirm_session_for` 返回类型）。
+    #[cfg(target_os = "macos")]
+    pub(in crate::services::opencode_native) async fn confirm_session_for_pin(
+        &self,
+        peer: VerifiedPeer,
+        session_id: &str,
+        directory: &Path,
+    ) -> Result<
+        MacosBridgeConfirmation,
+        crate::services::opencode_native::bridge_core::BridgeConfirmError,
+    > {
+        use crate::services::opencode_native::bridge_core::BridgeConfirmError;
+        let expected =
+            canonical(directory).map_err(|_| BridgeConfirmError::SessionDirectoryInvalid)?;
+        let connection = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .peers
+                .get(&peer.pid)
+                .filter(|c| {
+                    c.peer_creation_us == peer.creation
+                        && c.registered.load(Ordering::SeqCst)
+                        && !c.is_closed.load(Ordering::SeqCst)
+                })
+                .cloned()
+        }
+        .ok_or(BridgeConfirmError::PeerAbsent)?;
+        if connection.protocol != HandshakeProtocol::V2Nonce {
+            return Err(BridgeConfirmError::SessionNotConfirmed);
+        }
+        if !matches!(
+            self.inner
+                .retired_store
+                .is_retired(peer.pid, peer.creation, &connection.incarnation),
+            Ok(false)
+        ) {
+            return Err(BridgeConfirmError::PeerChanged);
+        }
+        let target = self
+            .confirm_with_connection(Arc::clone(&connection), session_id, &expected)
+            .await
+            .map_err(|error| {
+                let msg = error.message.as_str();
+                if msg.contains(BRIDGE_INCARNATION_RETIRED)
+                    || msg.contains(BRIDGE_RETIRE_PERSIST_FAILED)
+                {
+                    BridgeConfirmError::PeerChanged
+                } else if error.code == codes::OC_SESSION_MISMATCH
+                    || error.code == codes::OC_DIRECTORY_UNRESOLVED
+                    || msg.contains("bridge rejected target")
+                    || msg.contains(BRIDGE_V1_UPGRADE_REQUIRED)
+                {
+                    BridgeConfirmError::SessionNotConfirmed
+                } else {
+                    BridgeConfirmError::ReplyUnavailable
+                }
+            })?;
+        let pin = MacosBridgeConfirmation {
+            peer_pid: peer.pid,
+            peer_creation_us: peer.creation,
+            connection,
+            session_id: session_id.to_owned(),
+            directory: target.location,
+        };
+        if !self.confirmation_current(&pin) {
+            return Err(BridgeConfirmError::PeerChanged);
+        }
+        Ok(pin)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::services::opencode_native) fn confirmation_current(
+        &self,
+        pin: &MacosBridgeConfirmation,
+    ) -> bool {
+        if !matches!(
+            self.inner.retired_store.is_retired(
+                pin.peer_pid,
+                pin.peer_creation_us,
+                &pin.connection.incarnation,
+            ),
+            Ok(false)
+        ) {
+            return false;
+        }
+        self.confirmation_attached(pin)
+    }
+
+    /// 事务中只检查原连接存续，不能重新进入已持有的 DeviceStore。
+    /// 完整撤销表检查仍由事务外的桥确认和发包终验执行。
+    #[cfg(target_os = "macos")]
+    pub(in crate::services::opencode_native) fn confirmation_attached(
+        &self,
+        pin: &MacosBridgeConfirmation,
+    ) -> bool {
+        if self.inner.stopped.load(Ordering::SeqCst)
+            || pin.connection.protocol != HandshakeProtocol::V2Nonce
+            || !pin.connection.registered.load(Ordering::SeqCst)
+            || pin.connection.is_closed.load(Ordering::SeqCst)
+            || (self.inner.creation_probe)(pin.peer_pid)
+                != NativeCreationState::Alive(pin.peer_creation_us)
+        {
+            return false;
+        }
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !self.inner.stopped.load(Ordering::SeqCst)
+            && !pin.connection.is_closed.load(Ordering::SeqCst)
+            && state
+                .peers
+                .get(&pin.peer_pid)
+                .is_some_and(|current| Arc::ptr_eq(current, &pin.connection))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::services::opencode_native) fn confirmation_matches(
+        &self,
+        pin: &MacosBridgeConfirmation,
+        session_id: &str,
+        canonical_directory: &Path,
+    ) -> bool {
+        if pin.session_id != session_id {
+            return false;
+        }
+        let Ok(expected) = canonical(canonical_directory) else {
+            return false;
+        };
+        pin.directory == expected && self.confirmation_current(pin)
+    }
 }
 
-/// 注册已认证连接。停止检查必须与注册在同一个状态锁临界区内完成，否则
-/// shutdown 可在“快速检查”和赋值之间清空状态并删 socket，留下活连接。
+/// 绑定特定 Unix 桥连接与插件代际的确认结果（与 Windows 逐窗管道同契约）。
+#[cfg(target_os = "macos")]
+pub(in crate::services::opencode_native) struct MacosBridgeConfirmation {
+    peer_pid: u32,
+    peer_creation_us: u64,
+    connection: Arc<Connection>,
+    session_id: String,
+    directory: PathBuf,
+}
+
+fn recompute_v1_flag(inner: &BridgeInner, state: &BridgeState) {
+    let any_v1 = state.peers.values().any(|c| {
+        c.registered.load(Ordering::SeqCst)
+            && !c.is_closed.load(Ordering::SeqCst)
+            && c.protocol == HandshakeProtocol::V1Legacy
+    });
+    if any_v1 {
+        inner.saw_v1_upgrade.store(true, Ordering::SeqCst);
+    } else if state.peers.values().any(|c| {
+        c.registered.load(Ordering::SeqCst)
+            && !c.is_closed.load(Ordering::SeqCst)
+            && c.protocol == HandshakeProtocol::V2Nonce
+    }) {
+        inner.saw_v1_upgrade.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 注册已认证连接。停止检查与发布必须在同一状态锁临界区内完成。
 fn register_connection(inner: &BridgeInner, connection: &Arc<Connection>) -> Result<(), String> {
-    let mut state = inner.state.lock().unwrap();
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if inner.stopped.load(Ordering::SeqCst) {
         return Err("bridge stopped before registration".into());
     }
-    if state.connection.is_some() {
-        return Err("bridge already has an attested connection".into());
+    if let Some(existing) = state.peers.get(&connection.peer_pid) {
+        // 无论旧 v2 是否已瞬断，v1 一律不得取代或退役 v2 代际。
+        if existing.peer_creation_us == connection.peer_creation_us
+            && existing.protocol == HandshakeProtocol::V2Nonce
+            && connection.protocol == HandshakeProtocol::V1Legacy
+        {
+            return Err(format!(
+                "{BRIDGE_V1_UPGRADE_REQUIRED}: v1 plugin cannot displace v2 connection"
+            ));
+        }
     }
-    state.connection = Some(Arc::clone(connection));
-    state.last_error = None;
+    state
+        .peers
+        .insert(connection.peer_pid, Arc::clone(connection));
+    if connection.protocol == HandshakeProtocol::V1Legacy {
+        inner.saw_v1_upgrade.store(true, Ordering::SeqCst);
+        state.last_error = Some(BRIDGE_V1_UPGRADE_REQUIRED.to_string());
+    } else {
+        recompute_v1_flag(inner, &state);
+        if !inner.saw_v1_upgrade.load(Ordering::SeqCst) {
+            state.last_error = None;
+        }
+    }
     Ok(())
+}
+
+async fn write_json_line(
+    writer: &Arc<Mutex<OwnedWriteHalf>>,
+    value: &Value,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let mut guard = writer.lock().await;
+    tokio::time::timeout(timeout, guard.write_all(&line))
+        .await
+        .map_err(|_| "bridge write timeout".to_string())?
+        .map_err(|e| format!("bridge write: {e}"))
 }
 
 async fn handle_connection(
@@ -403,12 +966,14 @@ async fn handle_connection(
     let fd = stream.as_raw_fd();
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let writer = Arc::new(Mutex::new(write_half));
     let hello_line = read_frame(&mut reader, Some(HANDSHAKE_TIMEOUT)).await?;
     let hello: Value =
         serde_json::from_slice(&hello_line).map_err(|e| format!("bridge hello invalid: {e}"))?;
     if hello.get("type").and_then(Value::as_str) != Some("hello") {
         return Err("bridge first frame is not hello".into());
     }
+    let protocol = parse_handshake_protocol(&hello)?;
     let token = hello
         .get("token")
         .and_then(Value::as_str)
@@ -419,7 +984,7 @@ async fn handle_connection(
     let incarnation = hello
         .get("incarnation")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
         .ok_or("bridge incarnation missing")?
         .to_string();
     let location = hello
@@ -442,82 +1007,311 @@ async fn handle_connection(
         &*inner.process_fact,
     )
     .map_err(|error| format!("service discovery: {}", error.message))?;
-    let peer = peer::inspect(fd, &*inner.process_fact)?;
-    if !test_peer_bypass {
-        verify_peer(&peer, &descriptor)?;
+
+    let peer = if test_peer_bypass {
+        let pid = peer::peer_pid(fd).unwrap_or_else(std::process::id);
+        let creation_us = match (inner.creation_probe)(pid) {
+            NativeCreationState::Alive(us) => us,
+            NativeCreationState::NoSuchProcess | NativeCreationState::ReadFailure => {
+                return Err("bridge test peer creation unavailable".into());
+            }
+        };
+        PeerIdentity {
+            pid,
+            uid: current_uid(),
+            started_at_ms: descriptor.runtime.started_at_ms,
+            creation_us,
+            executable: PathBuf::from("opencode"),
+        }
+    } else {
+        let inspected = peer::inspect(fd, &*inner.process_fact)?;
+        verify_peer(&inspected, &descriptor)?;
+        inspected
+    };
+
+    // 预查持久退役表：已退役的旧代际（无论 v1/v2）在进入挑战前即拒绝。
+    let already_retired = inner
+        .retired_store
+        .is_retired(peer.pid, peer.creation_us, &incarnation)
+        .map_err(|error| format!("{BRIDGE_RETIRE_PERSIST_FAILED}: query failed: {error}"))?;
+    if already_retired {
+        let error = format!("{BRIDGE_INCARNATION_RETIRED}: plugin generation is retired");
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_live_v2 = state.peers.values().any(|conn| {
+            conn.registered.load(Ordering::SeqCst)
+                && !conn.is_closed.load(Ordering::SeqCst)
+                && conn.protocol == HandshakeProtocol::V2Nonce
+        });
+        if !has_live_v2 {
+            state.last_error = Some(error.clone());
+        }
+        return Err(error);
     }
 
-    // 停止中的桥不得再登记新连接：accept 任务可能在 abort 前已进入握手，
-    // 只靠 listener abort 会留下“已停止但仍 attested”的竞态。
-    if inner.stopped.load(Ordering::SeqCst) {
-        return Err("bridge stopped before registration".into());
+    // v2 强制挑战握手：prepare -> ready(nonce)。
+    let nonce = if protocol == HandshakeProtocol::V2Nonce {
+        let nonce = generate_nonce_hex();
+        write_json_line(
+            &writer,
+            &json!({ "type": "prepare", "nonce": nonce }),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await?;
+        let ready_line = read_frame(&mut reader, Some(HANDSHAKE_TIMEOUT)).await?;
+        let ready: Value = serde_json::from_slice(&ready_line)
+            .map_err(|e| format!("bridge ready invalid: {e}"))?;
+        if !verify_v2_ready_frame(&ready, &nonce) {
+            return Err("bridge ready nonce mismatch".into());
+        }
+        Some(nonce)
+    } else {
+        None
+    };
+
+    // 串行化代际交接：仅在 check + 落库退役 + 状态槽发布期间持有 handoff_lock，
+    // 绝不跨网络发送 `registered` 持锁；未提交候选（registered=false）不得被退役。
+    let (previous, handoff, connection) = {
+        let _handoff = tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.handoff_lock.lock())
+            .await
+            .map_err(|_| "bridge handoff timeout".to_string())?;
+        if inner.stopped.load(Ordering::SeqCst) {
+            return Err("bridge stopped before registration".into());
+        }
+        let previous = {
+            let state = inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.peers.get(&peer.pid).cloned()
+        };
+        if let Some(prev) = previous.as_ref() {
+            // 无论旧 v2 是否已瞬断，v1 一律不得取代或退役 v2 代际。
+            if prev.peer_creation_us == peer.creation_us
+                && prev.protocol == HandshakeProtocol::V2Nonce
+                && protocol == HandshakeProtocol::V1Legacy
+            {
+                return Err(format!(
+                    "{BRIDGE_V1_UPGRADE_REQUIRED}: v1 plugin cannot displace v2 connection"
+                ));
+            }
+        }
+        let old_incarnation = previous
+            .as_ref()
+            .filter(|prev| {
+                prev.peer_creation_us == peer.creation_us
+                    && prev.registered.load(Ordering::SeqCst)
+                    && prev.incarnation != incarnation
+            })
+            .map(|prev| prev.incarnation.as_str());
+
+        #[cfg(test)]
+        {
+            let hold = inner.hold_handoff.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold.0.notify_one();
+                hold.1.notified().await;
+            }
+        }
+        if inner.stopped.load(Ordering::SeqCst) {
+            return Err("bridge stopped before handoff".into());
+        }
+        let handoff = prepare_incarnation_handoff(
+            &inner.retired_store,
+            peer.pid,
+            peer.creation_us,
+            old_incarnation,
+            &incarnation,
+            now_ms(),
+            protocol,
+        )?;
+
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let connection = Arc::new(Connection {
+            id: random_token(),
+            runtime: descriptor.runtime.clone(),
+            incarnation: incarnation.clone(),
+            location: PathBuf::from(&location),
+            peer_pid: peer.pid,
+            peer_creation_us: peer.creation_us,
+            protocol,
+            registered: AtomicBool::new(false),
+            is_closed: AtomicBool::new(false),
+            writer: Arc::clone(&writer),
+            pending: Arc::clone(&pending),
+            closed: tokio::sync::Notify::new(),
+        });
+
+        // 先写入状态槽（此时 registered=false，尚不可确认），发送 registered 回执成功后才翻转为 true。
+        register_connection(&inner, &connection)?;
+        (previous, handoff, connection)
+    };
+    let retired_old = handoff.retired_old
+        && previous.as_ref().is_some_and(|old| {
+            old.peer_creation_us == peer.creation_us
+                && old.registered.load(Ordering::SeqCst)
+                && old.incarnation != incarnation
+        });
+    let ack = match nonce {
+        Some(ref nonce) => json!({
+            "type": "registered",
+            "nonce": nonce,
+            "runtime": descriptor.runtime,
+            "location": location,
+        }),
+        None => json!({
+            "type": "registered",
+            "runtime": descriptor.runtime,
+            "location": location,
+            "readOnly": true,
+            "upgradeRequired": true,
+        }),
+    };
+    // 网络发送不持交接锁。回执回来后只允许当前连接提交自己的在途修订。
+    let registration: Result<(), String> = async {
+        write_json_line(&writer, &ack, HANDSHAKE_TIMEOUT).await?;
+        let _handoff = inner.handoff_lock.lock().await;
+        let current = || {
+            !inner.stopped.load(Ordering::SeqCst)
+                && !connection.is_closed.load(Ordering::SeqCst)
+                && inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .peers
+                    .get(&peer.pid)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &connection))
+        };
+        if current() {
+            handoff.confirm(
+                &inner.retired_store,
+                peer.pid,
+                peer.creation_us,
+                &incarnation,
+            )?;
+            if current() {
+                connection.registered.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+        Err("bridge stopped before registration commit".into())
     }
-    let writer = Arc::new(Mutex::new(write_half));
-    let pending = Arc::new(Mutex::new(HashMap::new()));
-    let connection = Arc::new(Connection {
-        id: random_token(),
-        runtime: descriptor.runtime.clone(),
-        incarnation: incarnation.clone(),
-        location: PathBuf::from(&location),
-        peer_pid: peer.pid,
-        writer: Arc::clone(&writer),
-        pending: Arc::clone(&pending),
-        closed: tokio::sync::Notify::new(),
-    });
-    register_connection(&inner, &connection)?;
-    // 回执只是让插件知道握手完成；插件不依赖它做安全决策。
-    let ack = serde_json::to_vec(&json!({
-        "type": "registered",
-        "runtime": descriptor.runtime,
-        "location": location,
-    }))
-    .map_err(|e| e.to_string())?;
+    .await;
+    if let Err(error) = registration {
+        connection.is_closed.store(true, Ordering::SeqCst);
+        {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state
+                .peers
+                .get(&peer.pid)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &connection))
+            {
+                state.peers.remove(&peer.pid);
+            }
+            recompute_v1_flag(&inner, &state);
+        }
+        if let Some(prev) = previous {
+            if prev.id != connection.id {
+                prev.is_closed.store(true, Ordering::SeqCst);
+                if retired_old {
+                    let _ = write_json_line(
+                        &prev.writer,
+                        &json!({ "type": "retire" }),
+                        RETIRE_NOTIFY_TIMEOUT,
+                    )
+                    .await;
+                }
+                prev.closed.notify_waiters();
+                let mut prev_writer = prev.writer.lock().await;
+                let _ = prev_writer.shutdown().await;
+            }
+        }
+        return Err(error);
+    }
     {
-        let mut writer = writer.lock().await;
-        let mut frame = ack;
-        frame.push(b'\n');
-        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, writer.write_all(&frame)).await;
+        let mut state = inner.state.lock().unwrap();
+        recompute_v1_flag(&inner, &state);
+        if !inner.saw_v1_upgrade.load(Ordering::SeqCst)
+            && state.last_error.as_deref() == Some(BRIDGE_V1_UPGRADE_REQUIRED)
+        {
+            state.last_error = None;
+        }
     }
+
+    // 若成功交接并替换了旧连接，尽力通知旧连接退役后主动关闭写半端。
+    if let Some(prev) = previous {
+        if prev.id != connection.id {
+            prev.is_closed.store(true, Ordering::SeqCst);
+            if retired_old {
+                let _ = write_json_line(
+                    &prev.writer,
+                    &json!({ "type": "retire" }),
+                    RETIRE_NOTIFY_TIMEOUT,
+                )
+                .await;
+            }
+            prev.closed.notify_waiters();
+            let mut prev_writer = prev.writer.lock().await;
+            let _ = prev_writer.shutdown().await;
+        }
+    }
+
     let inner_for_reader = Arc::clone(&inner);
     let connection_for_reader = Arc::clone(&connection);
     tokio::spawn(async move {
-        let mut closed = Box::pin(connection_for_reader.closed.notified());
-        loop {
-            let frame = tokio::select! {
-                frame = read_frame(&mut reader, None) => match frame {
-                    Ok(frame) => frame,
-                    Err(_) => break,
-                },
-                _ = &mut closed => break,
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(&frame) else {
-                continue;
-            };
-            if value.get("type").and_then(Value::as_str) != Some("confirm_session_result") {
-                continue;
-            }
-            let Some(request_id) = value.get("requestId").and_then(Value::as_str) else {
-                continue;
-            };
-            let sender = connection_for_reader
-                .pending
-                .lock()
-                .await
-                .remove(request_id);
-            if let Some(sender) = sender {
-                let _ = sender.send(value);
+        let closed = connection_for_reader.closed.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if !connection_for_reader.is_closed.load(Ordering::SeqCst) {
+            loop {
+                let frame = tokio::select! {
+                    frame = read_frame(&mut reader, None) => match frame {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    },
+                    _ = &mut closed => break,
+                };
+                let Ok(value) = serde_json::from_slice::<Value>(&frame) else {
+                    continue;
+                };
+                if value.get("type").and_then(Value::as_str) != Some("confirm_session_result") {
+                    continue;
+                }
+                let Some(request_id) = value.get("requestId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let sender = connection_for_reader
+                    .pending
+                    .lock()
+                    .await
+                    .remove(request_id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(value);
+                }
             }
         }
+        connection_for_reader
+            .is_closed
+            .store(true, Ordering::SeqCst);
         // 只有仍是本连接 id 时才清；同 incarnation 的新连接不能被旧 reader 迟到 EOF 清掉。
-        let mut state = inner_for_reader.state.lock().unwrap();
+        let mut state = inner_for_reader
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state
-            .connection
-            .as_ref()
+            .peers
+            .get(&connection_for_reader.peer_pid)
             .is_some_and(|c| c.id == connection_for_reader.id)
         {
-            state.connection = None;
+            state.peers.remove(&connection_for_reader.peer_pid);
             state.last_error = Some("bridge disconnected".into());
         }
+        recompute_v1_flag(&inner_for_reader, &state);
     });
     Ok(())
 }
@@ -554,6 +1348,7 @@ struct PeerIdentity {
     pid: u32,
     uid: u32,
     started_at_ms: i64,
+    creation_us: u64,
     executable: PathBuf,
 }
 
@@ -591,13 +1386,13 @@ mod peer {
     use std::path::PathBuf;
 
     use super::PeerIdentity;
+    use crate::services::opencode_native::macos_process::{
+        process_creation_us, ProcessFactPrecision,
+    };
 
     const LOCAL_PEERPID: libc::c_int = 0x002;
 
-    pub(super) fn inspect(
-        fd: RawFd,
-        process_fact: &dyn Fn(u32) -> Option<i64>,
-    ) -> Result<PeerIdentity, String> {
+    pub(super) fn peer_pid(fd: RawFd) -> Option<u32> {
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
         let rc = unsafe {
@@ -609,29 +1404,47 @@ mod peer {
                 &mut len,
             )
         };
-        if rc != 0 || pid <= 0 {
-            return Err("bridge peer pid unavailable".into());
-        }
+        (rc == 0 && pid > 0).then_some(pid as u32)
+    }
+
+    pub(super) fn inspect(
+        fd: RawFd,
+        process_fact: &dyn Fn(u32) -> Option<i64>,
+    ) -> Result<PeerIdentity, String> {
+        let pid = peer_pid(fd).ok_or_else(|| "bridge peer pid unavailable".to_string())?;
         let mut uid: libc::uid_t = 0;
         let mut gid: libc::gid_t = 0;
         if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
             return Err("bridge peer credentials unavailable".into());
         }
-        let started_at_ms = process_fact(pid as u32)
+        let creation_us = match process_creation_us(pid) {
+            ProcessFactPrecision::Alive(us) => us,
+            ProcessFactPrecision::NoSuchProcess | ProcessFactPrecision::ReadFailure => {
+                return Err("bridge peer microsecond creation time unavailable".into());
+            }
+        };
+        let started_at_ms = process_fact(pid)
             .ok_or_else(|| "bridge peer process start time unavailable".to_string())?;
-        let mut buf = vec![0i8; 4096];
-        let path_len =
-            unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, 4096) };
-        if path_len <= 0 {
+        let mut buf = vec![0u8; 4096];
+        let path_len = unsafe {
+            libc::proc_pidpath(
+                pid as libc::pid_t,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len() as u32,
+            )
+        };
+        if path_len <= 0 || (path_len as usize) >= buf.len() {
             return Err("bridge peer executable unavailable".into());
         }
-        let executable = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        let executable = CStr::from_bytes_until_nul(&buf[..=path_len as usize])
+            .map_err(|_| "bridge peer executable unavailable".to_string())?
             .to_string_lossy()
             .into_owned();
         Ok(PeerIdentity {
-            pid: pid as u32,
+            pid,
             uid,
             started_at_ms,
+            creation_us,
             executable: PathBuf::from(executable),
         })
     }
@@ -644,6 +1457,10 @@ mod peer {
 
     use super::PeerIdentity;
 
+    pub(super) fn peer_pid(_fd: RawFd) -> Option<u32> {
+        None
+    }
+
     pub(super) fn inspect(
         _fd: RawFd,
         _process_fact: &dyn Fn(u32) -> Option<i64>,
@@ -654,6 +1471,143 @@ mod peer {
     #[allow(dead_code)]
     fn _keep_path_type() -> Option<PathBuf> {
         None
+    }
+}
+
+/// 校验 Unix socket 路径 UTF-8/系统字节长度（保守阈值 <= 100 字节）。
+///
+/// 若默认路径超限，则在 `fallback_roots` 中选取私有目录 `tuvis-ocb-<12hex>/b.sock`
+/// 并**二次校验回退后的完整路径字节长度 <= 100**；全部超限时报错拒绝。
+#[cfg(test)]
+fn resolve_socket_path_with_roots(
+    requested: &Path,
+    fallback_roots: &[&Path],
+    uid: u32,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    use std::os::unix::ffi::OsStrExt;
+    if requested.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
+        return Ok((requested.to_path_buf(), None));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(requested.as_os_str().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(uid.to_le_bytes());
+    let digest = hasher.finalize();
+    let tag: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let dir_name = format!("tuvis-ocb-{tag}");
+    for root in fallback_roots {
+        let dir = root.join(&dir_name);
+        let candidate = dir.join("b.sock");
+        if candidate.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
+            return Ok((candidate, Some(dir)));
+        }
+    }
+    Err(format!(
+        "OPENCODE_BRIDGE_SOCKET_PATH_TOO_LONG: socket path exceeds {MAX_SUN_PATH_BYTES} bytes and no fallback root fits"
+    ))
+}
+
+/// 解析并创建实际监听 socket 路径：超限时使用带随机后缀的 `0700` 专属目录并重试，
+/// 防止 `/tmp` 确定性目录名被同机其他用户抢占 DoS，创建后复核 `!is_symlink && is_dir && uid == euid`。
+fn prepare_effective_socket_path(
+    requested: &Path,
+    fallback_roots: &[&Path],
+    uid: u32,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if requested.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
+        return Ok((requested.to_path_buf(), None));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(requested.as_os_str().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(uid.to_le_bytes());
+    let digest = hasher.finalize();
+    let prefix: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    for _ in 0..8 {
+        let mut rand_bytes = [0u8; 4];
+        rand::fill(&mut rand_bytes);
+        let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let dir_name = format!("tuvis-ocb-{prefix}-{rand_hex}");
+        for root in fallback_roots {
+            let dir = root.join(&dir_name);
+            let candidate = dir.join("b.sock");
+            if candidate.as_os_str().as_bytes().len() > MAX_SUN_PATH_BYTES {
+                continue;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let meta = std::fs::symlink_metadata(&dir)
+                        .map_err(|e| format!("bridge fallback dir stat: {e}"))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                        let _ = std::fs::remove_dir(&dir);
+                        return Err(
+                            "OPENCODE_BRIDGE_DIR_INVALID: fallback directory verification failed"
+                                .into(),
+                        );
+                    }
+                    return Ok((candidate, Some(dir)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("bridge fallback dir create: {error}")),
+            }
+        }
+    }
+    Err(format!(
+        "OPENCODE_BRIDGE_SOCKET_PATH_TOO_LONG: socket path exceeds {MAX_SUN_PATH_BYTES} bytes and no secure fallback dir succeeded"
+    ))
+}
+
+/// 在 bind 前检查既有端点：存活 socket 严禁覆盖/删除，非 socket 对象严禁盲删。
+fn prepare_socket_path_for_bind(socket: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt;
+    let metadata = match std::fs::symlink_metadata(socket) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("inspect bridge socket: {error}")),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(
+            "OPENCODE_BRIDGE_ENDPOINT_NOT_SOCKET: existing path is not a Unix socket".into(),
+        );
+    }
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => Err("OPENCODE_BRIDGE_ENDPOINT_OWNED: another live bridge owns this socket".into()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            match std::fs::remove_file(socket) {
+                Ok(()) => Ok(()),
+                Err(remove_err) if remove_err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(remove_err) => Err(format!("remove stale socket: {remove_err}")),
+            }
+        }
+        Err(error) => Err(format!("probe existing bridge socket: {error}")),
+    }
+}
+
+fn socket_identity(socket: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(socket).map_err(|e| format!("stat bridge socket: {e}"))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn remove_socket_if_owned(socket: &Path, expected_id: (u64, u64)) {
+    if let Ok(current_id) = socket_identity(socket) {
+        if current_id == expected_id {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+}
+
+/// 仅以非递归 `remove_dir` 清理空回退目录，绝不误删非空目录或他代文件。
+fn remove_fallback_dir_if_empty(fallback_dir: Option<&Path>) {
+    if let Some(dir) = fallback_dir {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -684,36 +1638,76 @@ fn random_token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn set_private_dir(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("bridge dir permissions: {e}"))?;
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("OPENCODE_BRIDGE_DIR_INVALID: bridge directory is redirected".into());
+            }
+            if meta.uid() != current_uid() {
+                return Err(
+                    "OPENCODE_BRIDGE_DIR_OWNER_MISMATCH: bridge directory owned by another user"
+                        .into(),
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| format!("bridge dir: {e}"))?;
+            let meta =
+                std::fs::symlink_metadata(path).map_err(|e| format!("bridge dir stat: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("OPENCODE_BRIDGE_DIR_INVALID: bridge directory is redirected".into());
+            }
+            if meta.uid() != current_uid() {
+                return Err(
+                    "OPENCODE_BRIDGE_DIR_OWNER_MISMATCH: bridge directory owned by another user"
+                        .into(),
+                );
+            }
+        }
+        Err(error) => return Err(format!("bridge dir stat: {error}")),
     }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("bridge dir permissions: {e}"))?;
     Ok(())
 }
 
 fn set_private_socket(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("bridge socket permissions: {e}"))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("bridge socket permissions: {e}"))?;
     Ok(())
 }
 
 fn write_private(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, &bytes).map_err(|e| format!("bridge config write: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("bridge config permissions: {e}"))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".bridge-config-{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|e| format!("bridge config open temp: {e}"))?;
+    let write_res = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("bridge config write: {error}"));
     }
-    std::fs::rename(&temp, path).map_err(|e| format!("bridge config rename: {e}"))?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("bridge config rename: {error}"));
+    }
     Ok(())
 }
 
@@ -739,6 +1733,54 @@ mod tests {
         .await
         .unwrap();
         (temp, runtime)
+    }
+
+    async fn send_json_line(write: &mut tokio::net::unix::OwnedWriteHalf, value: Value) {
+        write
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn read_json_line(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "unexpected EOF waiting for bridge frame");
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    async fn connect_v2(
+        socket: &Path,
+        token: &str,
+        incarnation: &str,
+        project: &Path,
+    ) -> (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+        Value,
+    ) {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(
+            &mut write,
+            json!({
+                "type": "hello",
+                "protocol": 2,
+                "token": token,
+                "incarnation": incarnation,
+                "location": project,
+            }),
+        )
+        .await;
+        let prepare = read_json_line(&mut reader).await;
+        assert_eq!(prepare["type"], "prepare", "{prepare}");
+        let nonce = prepare["nonce"].as_str().unwrap().to_string();
+        send_json_line(&mut write, json!({ "type": "ready", "nonce": nonce })).await;
+        let ack = read_json_line(&mut reader).await;
+        assert_eq!(ack["type"], "registered", "{ack}");
+        assert_eq!(ack["nonce"].as_str(), Some(nonce.as_str()));
+        (reader, write, ack)
     }
 
     #[tokio::test]
@@ -773,6 +1815,261 @@ mod tests {
         assert!(socket.is_dir());
     }
 
+    #[test]
+    fn socket_path_fallback_enforces_100_byte_limit() {
+        let short = Path::new("/tmp/tuvis-short/bridge.sock");
+        let (eff, fallback) = resolve_socket_path_with_roots(short, &[Path::new("/tmp")], 501)
+            .expect("short path stays as-is");
+        assert_eq!(eff, short);
+        assert!(fallback.is_none());
+
+        let long_path = format!("/Users/{}/bridge/bridge.sock", "a".repeat(120));
+        let (eff, fallback) =
+            resolve_socket_path_with_roots(Path::new(&long_path), &[Path::new("/tmp")], 501)
+                .expect("fallback to /tmp");
+        assert!(fallback.is_some());
+        assert!(eff.to_string_lossy().len() <= MAX_SUN_PATH_BYTES);
+        assert!(eff.to_string_lossy().starts_with("/tmp/tuvis-ocb-"));
+
+        let too_long_root = format!("/{}", "r".repeat(110));
+        let err = resolve_socket_path_with_roots(
+            Path::new(&long_path),
+            &[Path::new(&too_long_root)],
+            501,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("OPENCODE_BRIDGE_SOCKET_PATH_TOO_LONG"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_socket_path_starts_and_writes_effective_socket_to_config() {
+        let temp = tempfile::Builder::new()
+            .prefix("tuvis-long-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let nested = temp.path().join("x".repeat(95)).join("bridge");
+        let paths = BridgePaths::in_dir(nested);
+        assert!(paths.socket.to_string_lossy().len() > MAX_SUN_PATH_BYTES);
+
+        let runtime = BridgeRuntime::start_for_test(
+            paths.clone(),
+            DiscoveryInput {
+                state_file: temp.path().join("service.json"),
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_| None),
+        )
+        .await
+        .expect("long socket path must fall back cleanly");
+        let eff = runtime.socket_path().to_path_buf();
+        assert!(eff.to_string_lossy().len() <= MAX_SUN_PATH_BYTES);
+        assert!(eff.exists());
+        let cfg: Value = serde_json::from_slice(&std::fs::read(&paths.config).unwrap()).unwrap();
+        assert_eq!(cfg["socket"].as_str(), Some(eff.to_string_lossy().as_ref()));
+
+        runtime.shutdown_checked().await.unwrap();
+        assert!(!eff.exists());
+        if let Some(parent) = eff.parent() {
+            assert!(!parent.exists(), "fallback dir must be removed on shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_socket_path_cleans_up_fallback_dir_on_shutdown() {
+        let temp = tempfile::Builder::new()
+            .prefix("tuvis-fb-clean-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let nested = temp.path().join("z".repeat(95)).join("bridge");
+        let paths = BridgePaths::in_dir(nested);
+        assert!(paths.socket.to_string_lossy().len() > MAX_SUN_PATH_BYTES);
+
+        let runtime = BridgeRuntime::start_for_test(
+            paths.clone(),
+            DiscoveryInput {
+                state_file: temp.path().join("service.json"),
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_| None),
+        )
+        .await
+        .expect("long socket path must start with fallback dir");
+        let fallback_dir = runtime
+            .inner
+            .fallback_dir
+            .clone()
+            .expect("fallback_dir must be recorded for long socket path");
+        assert!(
+            fallback_dir.is_dir(),
+            "fallback dir must exist while running"
+        );
+        assert_ne!(runtime.socket_path(), paths.socket.as_path());
+
+        assert_eq!(runtime.shutdown_checked().await, Ok(()));
+        assert!(!runtime.socket_path().exists());
+        assert!(
+            !fallback_dir.exists(),
+            "shutdown_checked must remove empty fallback dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_status_reports_per_peer_state_with_multiple_live_v2_peers() {
+        let (_temp, runtime) = isolated_shutdown_runtime().await;
+        let retired_store = runtime.inner.retired_store.clone();
+        let make_conn = |id: &str, pid: u32, creation_us: u64, inc: &str, proto| {
+            let (left, right) = UnixStream::pair().unwrap();
+            let (_read, write) = left.into_split();
+            drop(right);
+            let conn = Arc::new(Connection {
+                id: id.into(),
+                runtime: RuntimeKey {
+                    service_id: format!("svc-{pid}"),
+                    pid,
+                    started_at_ms: 12_000,
+                },
+                incarnation: inc.into(),
+                location: PathBuf::from("/tmp/proj"),
+                peer_pid: pid,
+                peer_creation_us: creation_us,
+                protocol: proto,
+                registered: AtomicBool::new(true),
+                is_closed: AtomicBool::new(false),
+                writer: Arc::new(Mutex::new(write)),
+                pending: Arc::new(Mutex::new(HashMap::new())),
+                closed: tokio::sync::Notify::new(),
+            });
+            register_connection(&runtime.inner, &conn).unwrap();
+            conn
+        };
+        let _conn_a = make_conn(
+            "conn-a",
+            10_001,
+            1_111_000,
+            "inc-a",
+            HandshakeProtocol::V2Nonce,
+        );
+        let _conn_b = make_conn(
+            "conn-b",
+            10_002,
+            2_222_000,
+            "inc-b",
+            HandshakeProtocol::V2Nonce,
+        );
+        let _conn_v1 = make_conn(
+            "conn-v1",
+            10_003,
+            3_333_000,
+            "inc-v1",
+            HandshakeProtocol::V1Legacy,
+        );
+
+        let peer_a = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            pid: 10_001,
+            creation: 1_111_000,
+        };
+        let peer_b = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 2)),
+            pid: 10_002,
+            creation: 2_222_000,
+        };
+        let peer_v1 = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 3)),
+            pid: 10_003,
+            creation: 3_333_000,
+        };
+        let unknown_peer = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 4)),
+            pid: 19_999,
+            creation: 9_999_000,
+        };
+        let wrong_creation_a = VerifiedPeer {
+            creation: 1_111_001,
+            ..peer_a
+        };
+
+        let agg = runtime.status().await;
+        assert_eq!(agg.live_peer_count, 3);
+        assert!(!agg.attested);
+        assert_eq!(runtime.peer_status(peer_a), PeerBridgeStatus::ConfirmedV2);
+        assert_eq!(runtime.peer_status(peer_b), PeerBridgeStatus::ConfirmedV2);
+        assert_eq!(
+            runtime.peer_status(peer_v1),
+            PeerBridgeStatus::V1UpgradeRequired
+        );
+        assert_eq!(
+            runtime.peer_status(unknown_peer),
+            PeerBridgeStatus::Disconnected
+        );
+        assert_eq!(
+            runtime.peer_status(wrong_creation_a),
+            PeerBridgeStatus::Disconnected
+        );
+
+        // 已退役的代际必须保守降级为 Disconnected。
+        retired_store
+            .retire_tx(10_002, 2_222_000, "inc-b", now_ms())
+            .unwrap();
+        assert_eq!(runtime.peer_status(peer_b), PeerBridgeStatus::Disconnected);
+        assert_eq!(runtime.peer_status(peer_a), PeerBridgeStatus::ConfirmedV2);
+
+        runtime.shutdown_checked().await.unwrap();
+        assert_eq!(runtime.peer_status(peer_a), PeerBridgeStatus::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_shutdown_does_not_delete_new_generation_socket() {
+        let temp = tempfile::Builder::new()
+            .prefix("tuvis-inode-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let input = DiscoveryInput {
+            state_file: temp.path().join("service.json"),
+            home: temp.path().to_path_buf(),
+        };
+        let old = BridgeRuntime::start_for_test(paths.clone(), input.clone(), Arc::new(|_| None))
+            .await
+            .unwrap();
+        let socket = old.socket_path().to_path_buf();
+
+        // 模拟路径已被新代 socket 替换：移除旧路径并启动新代监听同路径。
+        let stale_backup = temp.path().join("stale.sock");
+        std::fs::rename(&socket, &stale_backup).unwrap();
+        let newer = BridgeRuntime::start_for_test(paths.clone(), input, Arc::new(|_| None))
+            .await
+            .unwrap();
+        assert!(socket.exists());
+
+        // 拒绝覆盖存活的 socket。
+        let collide = BridgeRuntime::start_for_test(
+            paths,
+            DiscoveryInput {
+                state_file: temp.path().join("service.json"),
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_| None),
+        )
+        .await;
+        assert!(
+            collide
+                .err()
+                .is_some_and(|e| e.starts_with("OPENCODE_BRIDGE_ENDPOINT_OWNED")),
+            "must not unlink live bridge socket"
+        );
+
+        // 旧代迟到停服绝不能删除新代 socket。
+        assert_eq!(old.shutdown_checked().await, Ok(()));
+        assert!(socket.exists(), "old shutdown must preserve new socket");
+
+        assert_eq!(newer.shutdown_checked().await, Ok(()));
+        assert!(!socket.exists());
+    }
+
     fn registration(pid: u32) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "id": "svc-test",
@@ -789,7 +2086,7 @@ mod tests {
         not(target_os = "macos"),
         ignore = "requires macOS OpenCode ownership or process semantics"
     )]
-    async fn bridge_confirms_session_only_after_hello_and_rejects_after_disconnect() {
+    async fn bridge_confirms_session_only_after_v2_handshake_and_rejects_after_disconnect() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -813,46 +2110,24 @@ mod tests {
         let socket = runtime.socket_path().to_path_buf();
         let expected_project = project.clone();
         let client = tokio::spawn(async move {
-            let stream = UnixStream::connect(&socket).await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            write
-                .write_all(
-                    format!(
-                        "{}\n",
-                        json!({
-                            "type": "hello",
-                            "token": token,
-                            "incarnation": "inc-1",
-                            "location": expected_project,
-                        })
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert!(line.contains("registered"), "{line}");
-            line.clear();
-            reader.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(line.trim()).unwrap();
+            let (mut reader, mut write, _) =
+                connect_v2(&socket, &token, "inc-1", &expected_project).await;
+            let request = read_json_line(&mut reader).await;
             assert_eq!(request["type"], "confirm_session");
             let request_id = request["requestId"].as_str().unwrap();
-            let reply = json!({
-                "type": "confirm_session_result",
-                "requestId": request_id,
-                "ok": true,
-                "session": { "id": "ses-1", "directory": expected_project },
-            });
-            write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-            // Keep the connection alive until the assertion path drops it.
+            send_json_line(
+                &mut write,
+                json!({
+                    "type": "confirm_session_result",
+                    "requestId": request_id,
+                    "ok": true,
+                    "session": { "id": "ses-1", "directory": expected_project },
+                }),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(runtime.attested());
         let confirmed = runtime
             .confirm_session("ses-1", &project)
@@ -861,9 +2136,429 @@ mod tests {
         assert_eq!(confirmed.incarnation, "inc-1");
         assert_eq!(confirmed.runtime.service_id, "svc-test");
         client.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(!runtime.attested());
         assert!(runtime.confirm_session("ses-1", &project).await.is_err());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires macOS OpenCode ownership or process semantics"
+    )]
+    async fn v1_cannot_displace_or_retire_closed_v2_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let state_file = temp.path().join("service.json");
+        std::fs::write(&state_file, registration(std::process::id())).unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let store = RetiredIncarnationStore::in_memory();
+        let creation_us = 1_766_600_000_111_222u64;
+        let probe: CreationProbe = Arc::new(move |_| NativeCreationState::Alive(creation_us));
+        let runtime = BridgeRuntime::start_for_test_with_retired(
+            paths.clone(),
+            DiscoveryInput {
+                state_file,
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_pid| Some(12_000)),
+            store.clone(),
+            probe,
+        )
+        .await
+        .unwrap();
+        let token = serde_json::from_slice::<Value>(&std::fs::read(&paths.config).unwrap())
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_v2_reader, _v2_write, _) =
+            connect_v2(runtime.socket_path(), &token, "inc-v2-keep", &project).await;
+        assert!(runtime.attested());
+
+        // 模拟瞬断窗口：旧 v2 连接已标记 closed，但仍在 peers 表中尚未被 reader 移除。
+        let old_v2 = runtime
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .peers
+            .get(&std::process::id())
+            .cloned()
+            .expect("v2 peer registered");
+        old_v2.is_closed.store(true, Ordering::SeqCst);
+
+        // 旧 v1 尝试连入：必须被拒绝，且不得把合法 v2 代际写入持久退役表。
+        let stream = UnixStream::connect(runtime.socket_path()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(
+            &mut write,
+            json!({
+                "type": "hello",
+                "token": token,
+                "incarnation": "inc-v1-stale",
+                "location": project,
+            }),
+        )
+        .await;
+        let mut buf = String::new();
+        let n = reader.read_line(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "v1 must be rejected even when v2 is closed: {buf}");
+        assert!(
+            !store
+                .is_retired(std::process::id(), creation_us, "inc-v2-keep")
+                .unwrap(),
+            "v1 must never retire a v2 generation"
+        );
+
+        // 同 v2 代际可正常重连并重新获得 attested。
+        let (_reconn_reader, _reconn_write, _) =
+            connect_v2(runtime.socket_path(), &token, "inc-v2-keep", &project).await;
+        assert!(runtime.attested());
+        assert_eq!(
+            runtime.status().await.incarnation.as_deref(),
+            Some("inc-v2-keep")
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires macOS OpenCode ownership or process semantics"
+    )]
+    async fn v1_plugin_is_denied_write_confirmation_and_reports_upgrade_required() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let state_file = temp.path().join("service.json");
+        std::fs::write(&state_file, registration(std::process::id())).unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let runtime = BridgeRuntime::start_for_test(
+            paths.clone(),
+            DiscoveryInput {
+                state_file,
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_pid| Some(12_000)),
+        )
+        .await
+        .unwrap();
+        let token = serde_json::from_slice::<Value>(&std::fs::read(&paths.config).unwrap())
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let socket = runtime.socket_path().to_path_buf();
+        let stream = UnixStream::connect(&socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(
+            &mut write,
+            json!({
+                "type": "hello",
+                "token": token,
+                "incarnation": "inc-v1",
+                "location": project,
+            }),
+        )
+        .await;
+        let ack = read_json_line(&mut reader).await;
+        assert_eq!(ack["type"], "registered");
+        assert_eq!(ack["upgradeRequired"], true);
+
+        let status = runtime.status().await;
+        assert!(!status.attested);
+        assert!(status.v1_upgrade_required);
+        assert_eq!(status.live_peer_count, 1);
+
+        let err = runtime
+            .confirm_session("ses-1", &project)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED);
+        assert!(
+            err.message.contains(BRIDGE_V1_UPGRADE_REQUIRED),
+            "{}",
+            err.message
+        );
+
+        let peer_creation = match (runtime.inner.creation_probe)(std::process::id()) {
+            NativeCreationState::Alive(us) => us,
+            other => panic!("expected alive test creation, got {other:?}"),
+        };
+        let verified = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            pid: std::process::id(),
+            creation: peer_creation,
+        };
+        let err_for = runtime
+            .confirm_session_for(verified, "ses-1", &project)
+            .await
+            .unwrap_err();
+        assert_eq!(err_for.code, codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED);
+        assert!(
+            err_for.message.contains(BRIDGE_V1_UPGRADE_REQUIRED),
+            "{}",
+            err_for.message
+        );
+
+        // v2 插件接入后自动替换旧 v1，解除 upgradeRequired。
+        let (mut v2_reader, mut v2_write, _) =
+            connect_v2(&socket, &token, "inc-v2", &project).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let status_v2 = runtime.status().await;
+        assert!(status_v2.attested);
+        assert!(!status_v2.v1_upgrade_required);
+        assert_eq!(status_v2.incarnation.as_deref(), Some("inc-v2"));
+
+        // 错微秒代际的 VerifiedPeer 必须被 confirm_session_for 拒绝。
+        let wrong_peer = VerifiedPeer {
+            creation: peer_creation.wrapping_add(1),
+            ..verified
+        };
+        assert!(runtime
+            .confirm_session_for(wrong_peer, "ses-v2", &project)
+            .await
+            .is_err());
+
+        // 同微秒代际的 VerifiedPeer 可经 confirm_session_for 确认。
+        let responder_project = project.clone();
+        let responder = tokio::spawn(async move {
+            let req = read_json_line(&mut v2_reader).await;
+            assert_eq!(req["type"], "confirm_session");
+            send_json_line(
+                &mut v2_write,
+                json!({
+                    "type": "confirm_session_result",
+                    "requestId": req["requestId"],
+                    "ok": true,
+                    "session": { "id": "ses-v2", "directory": responder_project },
+                }),
+            )
+            .await;
+            // 保持连接存活，直到服务端完成回执后的 `still_current` 复核。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let confirmed = runtime
+            .confirm_session_for(verified, "ses-v2", &project)
+            .await
+            .expect("v2 VerifiedPeer confirm must succeed");
+        assert_eq!(confirmed.incarnation, "inc-v2");
+        responder.await.unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires macOS OpenCode ownership or process semantics"
+    )]
+    async fn retired_incarnation_cannot_resurrect_across_bridge_restart() {
+        retired_after_reopen(false).await;
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn r3_product_evidence_retirement_owned_file() {
+        retired_after_reopen(true).await;
+    }
+
+    async fn retired_after_reopen(owned: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let state_file = temp.path().join("service.json");
+        std::fs::write(&state_file, registration(std::process::id())).unwrap();
+        let db_path = temp.path().join("retired.sqlite");
+        let open = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            if owned {
+                RetiredIncarnationStore::from_device_store(
+                    crate::remote::pairing::DeviceStore::Owned(Arc::new(std::sync::Mutex::new(
+                        conn,
+                    ))),
+                )
+            } else {
+                RetiredIncarnationStore::from_connection(conn)
+            }
+        };
+        let store1 = open();
+        store1.ensure_table().unwrap();
+        let pid = std::process::id();
+        let probe: CreationProbe = if owned {
+            default_creation_probe()
+        } else {
+            Arc::new(|_| NativeCreationState::Alive(1_766_500_000_123_456))
+        };
+        let NativeCreationState::Alive(creation) = probe(pid) else {
+            panic!("missing self creation")
+        };
+        assert!(!store1.is_retired(pid, creation, "inc-old").unwrap());
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let input = DiscoveryInput {
+            state_file,
+            home: temp.path().to_path_buf(),
+        };
+        let fact: Arc<dyn Fn(u32) -> Option<i64> + Send + Sync> =
+            Arc::new(move |peer| (peer == pid).then_some((creation / 1000) as i64));
+
+        // 1. 首代运行中发生热重载：inc-old 被 inc-new 替换并持久退役。
+        let first = BridgeRuntime::start_for_test_with_retired(
+            paths.clone(),
+            input.clone(),
+            Arc::clone(&fact),
+            store1,
+            Arc::clone(&probe),
+        )
+        .await
+        .unwrap();
+        let token = serde_json::from_slice::<Value>(&std::fs::read(&paths.config).unwrap())
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (mut old_reader, _old_write, _) =
+            connect_v2(first.socket_path(), &token, "inc-old", &project).await;
+        let (_new_reader, _new_write, _) =
+            connect_v2(first.socket_path(), &token, "inc-new", &project).await;
+        let maybe_retire = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut line = String::new();
+            let n = old_reader.read_line(&mut line).await.unwrap();
+            (n, line)
+        })
+        .await
+        .unwrap();
+        if maybe_retire.0 > 0 {
+            assert!(maybe_retire.1.contains("retire"), "{}", maybe_retire.1);
+        }
+        assert_eq!(first.status().await.incarnation.as_deref(), Some("inc-new"));
+        first.shutdown_checked().await.unwrap();
+        drop(first);
+
+        // 2. 模拟 Tuvis 重启：重新打开 SQLite 文件创建全新 BridgeRuntime。
+        let store2 = open();
+        assert!(store2.is_retired(pid, creation, "inc-old").unwrap());
+        assert!(!store2.is_retired(pid, creation, "inc-new").unwrap());
+        assert!(!store2.is_retired(pid, creation + 1, "inc-old").unwrap());
+        let second = BridgeRuntime::start_for_test_with_retired(paths, input, fact, store2, probe)
+            .await
+            .unwrap();
+
+        // 3. 已退役的 inc-old 抢先发起完整 v2 握手 -> 必须被持久退役表拒绝！
+        let stream = UnixStream::connect(second.socket_path()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(
+            &mut write,
+            json!({
+                "type": "hello",
+                "protocol": 2,
+                "token": token,
+                "incarnation": "inc-old",
+                "location": project,
+            }),
+        )
+        .await;
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            n, 0,
+            "retired incarnation must be rejected without ack: {line}"
+        );
+        assert!(!second.attested());
+        assert_eq!(
+            second.status().await.last_error.as_deref(),
+            Some(format!("{BRIDGE_INCARNATION_RETIRED}: plugin generation is retired").as_str())
+        );
+
+        // 4. 新代 inc-new 随后重连 -> 正常注册并可确认。
+        let (_fresh_reader, _fresh_write, _) =
+            connect_v2(second.socket_path(), &token, "inc-new", &project).await;
+        assert!(second.attested());
+        assert_eq!(
+            second.status().await.incarnation.as_deref(),
+            Some("inc-new")
+        );
+        second.shutdown_checked().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires macOS OpenCode ownership or process semantics"
+    )]
+    async fn handoff_db_failure_keeps_old_peer_and_rejects_new_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let state_file = temp.path().join("service.json");
+        std::fs::write(&state_file, registration(std::process::id())).unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let store = RetiredIncarnationStore::in_memory();
+        let probe: CreationProbe = Arc::new(|_| NativeCreationState::Alive(5_555_666));
+        let runtime = BridgeRuntime::start_for_test_with_retired(
+            paths.clone(),
+            DiscoveryInput {
+                state_file,
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_pid| Some(12_000)),
+            store.clone(),
+            probe,
+        )
+        .await
+        .unwrap();
+        let token = serde_json::from_slice::<Value>(&std::fs::read(&paths.config).unwrap())
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_r1, _w1, _) = connect_v2(runtime.socket_path(), &token, "inc-1", &project).await;
+        assert_eq!(runtime.status().await.incarnation.as_deref(), Some("inc-1"));
+
+        // 注入落库前故障：inc-2 必须被拒，inc-1 保持在线。
+        store.inject_next_fault(
+            crate::services::opencode_native::bridge_core::RetiredFault::FailBeforeCommit,
+        );
+        let stream = UnixStream::connect(runtime.socket_path()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(
+            &mut write,
+            json!({
+                "type": "hello",
+                "protocol": 2,
+                "token": token,
+                "incarnation": "inc-2",
+                "location": project,
+            }),
+        )
+        .await;
+        let prep = read_json_line(&mut reader).await;
+        let nonce = prep["nonce"].as_str().unwrap().to_string();
+        send_json_line(&mut write, json!({ "type": "ready", "nonce": nonce })).await;
+        let mut ack_buf = String::new();
+        let n = reader.read_line(&mut ack_buf).await.unwrap();
+        assert_eq!(
+            n, 0,
+            "new generation must not register when retire commit fails"
+        );
+        assert_eq!(runtime.status().await.incarnation.as_deref(), Some("inc-1"));
+        assert!(!store
+            .is_retired(std::process::id(), 5_555_666, "inc-1")
+            .unwrap());
+        runtime.shutdown().await;
     }
 
     async fn connect_attested(
@@ -877,41 +2572,183 @@ mod tests {
         let token = token.to_string();
         let incarnation = incarnation.to_string();
         let client = tokio::spawn(async move {
-            let stream = UnixStream::connect(&socket).await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            write
-                .write_all(
-                    format!(
-                        "{}\n",
-                        json!({
-                            "type": "hello",
-                            "token": token,
-                            "incarnation": incarnation,
-                            "location": project,
-                        })
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
+            let (mut reader, _write, _) = connect_v2(&socket, &token, &incarnation, &project).await;
             let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert!(line.contains("registered"), "{line}");
-            // 保持连接并等待测试释放；释放时服务端 reader 会看到 EOF。
             let _ = reader.read_line(&mut line).await;
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(runtime.attested());
         let connection = runtime
             .inner
             .state
             .lock()
             .unwrap()
-            .connection
-            .clone()
+            .peers
+            .get(&std::process::id())
+            .cloned()
             .expect("attested connection");
         (client, connection)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r3_listener_lifecycle_reload_drains_old_handoff_before_new_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let state_file = project.join("service.json");
+        let pid = std::process::id();
+        std::fs::write(&state_file, registration(pid)).unwrap();
+        let paths = BridgePaths::in_dir(project.join("bridge"));
+        let store = RetiredIncarnationStore::in_memory();
+        let start = || {
+            BridgeRuntime::start_for_test_with_retired(
+                paths.clone(),
+                DiscoveryInput {
+                    state_file: state_file.clone(),
+                    home: project.clone(),
+                },
+                Arc::new(|_| Some(12_000)),
+                store.clone(),
+                Arc::new(|_| NativeCreationState::Alive(123)),
+            )
+        };
+        let old = start().await.unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&paths.config).unwrap()).unwrap();
+        let token = config["token"].as_str().unwrap();
+        let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *old.inner.hold_handoff.lock().unwrap() = Some(hold.clone());
+        let (read, mut write) = UnixStream::connect(old.socket_path())
+            .await
+            .unwrap()
+            .into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(&mut write, json!({
+            "type": "hello", "protocol": 2, "token": token, "incarnation": "late", "location": project
+        })).await;
+        let prep = read_json_line(&mut reader).await;
+        send_json_line(&mut write, json!({"type":"ready","nonce":prep["nonce"]})).await;
+        tokio::time::timeout(Duration::from_secs(2), hold.0.notified())
+            .await
+            .unwrap();
+        let mut stop = tokio::spawn(async move { old.shutdown_checked().await });
+        // 旧握手仍占交接区，受检释放不能提前放行重载。
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut stop)
+            .await
+            .is_err());
+        hold.1.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let successor = start().await.unwrap();
+        let _peer = connect_v2(successor.socket_path(), token, "successor", &project).await;
+        let mut line = String::new();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(!store.is_retired(pid, 123, "successor").unwrap());
+        assert_eq!(
+            successor.status().await.incarnation.as_deref(),
+            Some("successor")
+        );
+        successor.shutdown_checked().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r3_listener_lifecycle_unix_disconnect_then_replace() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let state_file = project.join("service.json");
+        let pid = std::process::id();
+        std::fs::write(&state_file, registration(pid)).unwrap();
+        let paths = BridgePaths::in_dir(project.join("bridge"));
+        let db = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        let store = RetiredIncarnationStore::from_shared_connection(db.clone());
+        store.ensure_table().unwrap();
+        let runtime = BridgeRuntime::start_for_test_with_retired(
+            paths.clone(),
+            DiscoveryInput {
+                state_file,
+                home: project.clone(),
+            },
+            Arc::new(|_| Some(12_000)),
+            store.clone(),
+            Arc::new(|_| NativeCreationState::Alive(123)),
+        )
+        .await
+        .unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&paths.config).unwrap()).unwrap();
+        let token = config["token"].as_str().unwrap();
+        for _ in 0..2 {
+            let connection = connect_v2(runtime.socket_path(), token, "old", &project).await;
+            assert!(runtime.attested());
+            drop(connection);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !runtime.inner.state.lock().unwrap().peers.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!store.is_retired(pid, 123, "old").unwrap());
+        }
+        let _current = connect_v2(runtime.socket_path(), token, "new", &project).await;
+        assert!(store.is_retired(pid, 123, "old").unwrap());
+        assert_eq!(runtime.status().await.incarnation.as_deref(), Some("new"));
+        {
+            // 已持连接时同步证明必须保守返回，绝不能在不可重入的数据库锁上自锁。
+            let _busy = db.lock().unwrap();
+            assert!(!runtime.attested());
+            assert!(runtime.runtime().is_none());
+        }
+        assert!(runtime.attested());
+        // 旧代退役已提交但提交结果丢失。新候选没有回执，旧代不能再给逐窗写证明。
+        store.inject_next_fault(
+            crate::services::opencode_native::bridge_core::RetiredFault::FailAfterCommit,
+        );
+        let stream = UnixStream::connect(runtime.socket_path()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        send_json_line(&mut write, json!({
+            "type": "hello", "protocol": 2, "token": token, "incarnation": "next", "location": project
+        })).await;
+        let prep = read_json_line(&mut reader).await;
+        send_json_line(
+            &mut write,
+            json!({ "type": "ready", "nonce": prep["nonce"] }),
+        )
+        .await;
+        let mut line = String::new();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let target = VerifiedPeer {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            pid,
+            creation: 123,
+        };
+        assert_eq!(runtime.peer_status(target), PeerBridgeStatus::Disconnected);
+        assert_eq!(runtime.status().await.live_peer_count, 0);
+        assert!(!runtime.attested());
+        assert!(runtime.runtime().is_none());
+        let _retry = connect_v2(runtime.socket_path(), token, "next", &project).await;
+        assert!(runtime.attested());
+        runtime.revoke_proof();
+        assert!(!runtime.attested());
+        assert!(!runtime.status().await.attested);
+        runtime.shutdown_checked().await.unwrap();
     }
 
     #[tokio::test]
@@ -942,30 +2779,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        let socket = runtime.socket_path().to_path_buf();
-        let stream = UnixStream::connect(&socket).await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut reader = BufReader::new(read);
-        write
-            .write_all(
-                format!(
-                    "{}\n",
-                    json!({
-                        "type": "hello",
-                        "token": token,
-                        "incarnation": "inc-shutdown",
-                        "location": project,
-                    })
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(line.contains("registered"), "{line}");
+        let (mut reader, _write, _) =
+            connect_v2(runtime.socket_path(), &token, "inc-shutdown", &project).await;
         runtime.shutdown().await;
-        line.clear();
+        let mut line = String::new();
         let closed =
             tokio::time::timeout(Duration::from_millis(800), reader.read_line(&mut line)).await;
         assert!(
@@ -1005,15 +2822,17 @@ mod tests {
             .to_string();
         let (old_client, old_connection) =
             connect_attested(&runtime, &token, &project, "same-incarnation").await;
-        // 模拟“旧连接已从状态摘除但 reader 仍活着”：只清状态，不关闭旧连接。
         runtime
-            .clear_connection(&old_connection.id, "simulate stale state")
+            .clear_connection(
+                old_connection.peer_pid,
+                &old_connection.id,
+                "simulate stale state",
+            )
             .await;
         assert!(!runtime.attested());
         let (_new_client, _new_connection) =
             connect_attested(&runtime, &token, &project, "same-incarnation").await;
         assert!(runtime.attested());
-        // 旧连接现在 EOF；旧 reader 不得清掉新连接。
         old_connection.writer.lock().await.shutdown().await.unwrap();
         old_client.await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1053,7 +2872,6 @@ mod tests {
         let (client, _) = connect_attested(&first, &token, &project, "inc-restart").await;
         first.shutdown().await;
         client.await.unwrap();
-        // 同进程重开：新监听必须接受同一 token/incarnation 的插件重连。
         let second = BridgeRuntime::start_for_test(paths, input, fact)
             .await
             .unwrap();
@@ -1091,6 +2909,10 @@ mod tests {
             incarnation: "inc-stopped".into(),
             location: temp.path().to_path_buf(),
             peer_pid: std::process::id(),
+            peer_creation_us: 1_000,
+            protocol: HandshakeProtocol::V2Nonce,
+            registered: AtomicBool::new(false),
+            is_closed: AtomicBool::new(false),
             writer: Arc::new(Mutex::new(write)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: tokio::sync::Notify::new(),
@@ -1099,7 +2921,7 @@ mod tests {
         let error = register_connection(&runtime.inner, &connection).unwrap_err();
         assert!(error.contains("stopped"));
         assert!(!runtime.attested());
-        assert!(runtime.inner.state.lock().unwrap().connection.is_none());
+        assert!(runtime.inner.state.lock().unwrap().peers.is_empty());
     }
 
     #[tokio::test]
@@ -1156,46 +2978,239 @@ mod tests {
         let token = config["token"].as_str().unwrap().to_string();
         let socket = runtime.socket_path().to_path_buf();
         let client = tokio::spawn(async move {
-            let stream = UnixStream::connect(&socket).await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            write
-                .write_all(
-                    format!(
-                        "{}\n",
-                        json!({
-                            "type": "hello",
-                            "token": token,
-                            "incarnation": "inc-2",
-                            "location": project,
-                        })
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            line.clear();
-            reader.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(line.trim()).unwrap();
+            let (mut reader, mut write, _) = connect_v2(&socket, &token, "inc-2", &project).await;
+            let request = read_json_line(&mut reader).await;
             let request_id = request["requestId"].as_str().unwrap();
-            let reply = json!({
-                "type": "confirm_session_result",
-                "requestId": request_id,
-                "ok": false,
-                "reason": "directory-mismatch",
-            });
-            write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
+            send_json_line(
+                &mut write,
+                json!({
+                    "type": "confirm_session_result",
+                    "requestId": request_id,
+                    "ok": false,
+                    "reason": "directory-mismatch",
+                }),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let error = runtime.confirm_session("ses-1", &other).await.unwrap_err();
         assert_eq!(error.code, codes::OC_INSTANCE_OWNERSHIP_UNVERIFIED);
         client.await.unwrap();
+    }
+
+    /// WP-3 核心端到端：用真实 Node.js 加载 `plugin.mjs`，模拟 66 个同服务多目录实例，
+    /// 验证 protocol v2 nonce 握手、共享单一连接与单一 incarnation、首目录卸载平滑移交
+    /// 活动 `ctx`、全部卸载才断连、重新挂载换新 incarnation、以及同 PID 热重载换新 incarnation。
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires macOS OpenCode ownership or process semantics"
+    )]
+    async fn node_plugin_singleton_66_dirs_handoff_and_hot_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dirs = Vec::new();
+        for i in 0..66 {
+            let dir = temp.path().join(format!("proj-{i:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir.canonicalize().unwrap());
+        }
+        let state_file = temp.path().join("service.json");
+        std::fs::write(&state_file, registration(std::process::id())).unwrap();
+        let paths = BridgePaths::in_dir(temp.path().join("bridge"));
+        let runtime = BridgeRuntime::start_for_test(
+            paths.clone(),
+            DiscoveryInput {
+                state_file,
+                home: temp.path().to_path_buf(),
+            },
+            Arc::new(|_pid| Some(12_000)),
+        )
+        .await
+        .unwrap();
+
+        let plugin_url = url::Url::from_file_path(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services/opencode_native/plugin.mjs"),
+        )
+        .unwrap()
+        .to_string();
+        let dirs_json = serde_json::to_string(&dirs).unwrap();
+        let script = format!(
+            r#"
+import {{ pathToFileURL }} from "node:url";
+const dirs = {dirs_json};
+const pluginUrl = {plugin_url_json};
+const mod = await import(pluginUrl);
+const plugin = mod.default;
+
+function makeCtx(dir, sessions) {{
+  return {{
+    directory: dir,
+    client: {{
+      session: {{
+        get: async ({{ path: {{ id }} }}) => ({{ data: sessions[id] ?? null }}),
+      }},
+    }},
+  }};
+}}
+
+// 挂载 66 个不同项目目录（含一次重复不同 module 求值模拟）
+const cleanups = [];
+for (let i = 0; i < dirs.length; i++) {{
+  const sesMap = {{}};
+  sesMap[`ses-${{i}}`] = {{ id: `ses-${{i}}`, directory: dirs[i] }};
+  cleanups.push(await plugin.setup(makeCtx(dirs[i], sesMap)));
+}}
+
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+emit({{ phase: "mounted", count: cleanups.length }});
+
+// 读取主控指令逐阶段执行
+import readline from "node:readline";
+const rl = readline.createInterface({{ input: process.stdin }});
+for await (const line of rl) {{
+  const cmd = JSON.parse(line);
+  if (cmd.cmd === "unmount_first") {{
+    cleanups[0]();
+    emit({{ phase: "unmounted_first" }});
+  }} else if (cmd.cmd === "hot_reload") {{
+    const freshMod = await import(`${{pluginUrl}}?reload=${{Date.now()}}`);
+    const reloadedDir = dirs[1];
+    const sesMap = {{ "ses-hot": {{ id: "ses-hot", directory: reloadedDir }} }};
+    cleanups[1] = await freshMod.default.setup(makeCtx(reloadedDir, sesMap));
+    emit({{ phase: "hot_reloaded" }});
+  }} else if (cmd.cmd === "unmount_all") {{
+    for (const c of cleanups) c();
+    emit({{ phase: "unmounted_all" }});
+  }} else if (cmd.cmd === "remount_one") {{
+    const dir = dirs[0];
+    const c = await plugin.setup(makeCtx(dir, {{ "ses-remount": {{ id: "ses-remount", directory: dir }} }}));
+    cleanups.length = 0;
+    cleanups.push(c);
+    emit({{ phase: "remounted" }});
+  }} else if (cmd.cmd === "exit") {{
+    for (const c of cleanups) c();
+    process.exit(0);
+  }}
+}}
+"#,
+            plugin_url_json = serde_json::to_string(&plugin_url).unwrap()
+        );
+
+        let mut child = tokio::process::Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .env("TUVIS_OPENCODE_BRIDGE_CONFIG", &paths.config)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must be available to test real plugin.mjs");
+
+        let mut child_in = child.stdin.take().unwrap();
+        let mut child_out = BufReader::new(child.stdout.take().unwrap());
+
+        async fn wait_phase(out: &mut BufReader<tokio::process::ChildStdout>, expected: &str) {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), out.read_line(&mut line))
+                .await
+                .expect("node phase timeout")
+                .expect("node read error");
+            let v: Value = serde_json::from_str(line.trim()).expect("node JSON line");
+            assert_eq!(v["phase"].as_str(), Some(expected), "{v}");
+        }
+
+        wait_phase(&mut child_out, "mounted").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !runtime.attested() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let s1 = runtime.status().await;
+        assert!(s1.attested, "{s1:?}");
+        assert!(!s1.v1_upgrade_required, "{s1:?}");
+        assert_eq!(s1.live_peer_count, 1);
+        let inc1 = s1.incarnation.clone().unwrap();
+
+        // 验证可按目录命中首目录与末目录 ctx。
+        let c0 = runtime.confirm_session("ses-0", &dirs[0]).await.unwrap();
+        assert_eq!(c0.incarnation, inc1);
+        let c65 = runtime.confirm_session("ses-65", &dirs[65]).await.unwrap();
+        assert_eq!(c65.incarnation, inc1);
+
+        // 卸载首目录：连接不断、incarnation 不变、活动 ctx 平滑移交给其它目录。
+        child_in
+            .write_all(b"{\"cmd\":\"unmount_first\"}\n")
+            .await
+            .unwrap();
+        wait_phase(&mut child_out, "unmounted_first").await;
+        let s2 = runtime.status().await;
+        assert!(s2.attested);
+        assert_eq!(s2.incarnation.as_deref(), Some(inc1.as_str()));
+        assert!(runtime.confirm_session("ses-0", &dirs[0]).await.is_err());
+        let c1 = runtime.confirm_session("ses-1", &dirs[1]).await.unwrap();
+        assert_eq!(c1.incarnation, inc1);
+
+        // 同 PID 插件热重载：生成新 incarnation 并替换旧代。
+        child_in
+            .write_all(b"{\"cmd\":\"hot_reload\"}\n")
+            .await
+            .unwrap();
+        wait_phase(&mut child_out, "hot_reloaded").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut inc2 = inc1.clone();
+        while tokio::time::Instant::now() < deadline {
+            let st = runtime.status().await;
+            if st.attested && st.incarnation.as_deref() != Some(inc1.as_str()) {
+                inc2 = st.incarnation.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(inc2, inc1, "hot reload must rotate incarnation");
+        let chot = runtime.confirm_session("ses-hot", &dirs[1]).await.unwrap();
+        assert_eq!(chot.incarnation, inc2);
+
+        // 全部目录卸载：连接断开。
+        child_in
+            .write_all(b"{\"cmd\":\"unmount_all\"}\n")
+            .await
+            .unwrap();
+        wait_phase(&mut child_out, "unmounted_all").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while runtime.attested() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!runtime.attested());
+
+        // 再次挂载：全新 incarnation。
+        child_in
+            .write_all(b"{\"cmd\":\"remount_one\"}\n")
+            .await
+            .unwrap();
+        wait_phase(&mut child_out, "remounted").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut inc3 = inc2.clone();
+        while tokio::time::Instant::now() < deadline {
+            let st = runtime.status().await;
+            if st.attested && st.incarnation.as_deref() != Some(inc2.as_str()) {
+                inc3 = st.incarnation.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            inc3, inc2,
+            "remount after full unload must create new incarnation"
+        );
+        let crem = runtime
+            .confirm_session("ses-remount", &dirs[0])
+            .await
+            .unwrap();
+        assert_eq!(crem.incarnation, inc3);
+
+        child_in.write_all(b"{\"cmd\":\"exit\"}\n").await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "node exited with {status}");
+        runtime.shutdown().await;
     }
 }
 
@@ -1361,8 +3376,6 @@ mod live_tests {
         );
         let body: Value = created.json().await.unwrap();
         let session_id = body["data"]["id"].as_str().unwrap().to_string();
-        // OpenCode 的服务插件在配置 revalidation 时加载；安装后显式 reload 是产品
-        // GUI 的一次性步骤（隔离环境用同一命令触发）。
         let reload = Command::new(&bin)
             .args(["plugin", "list"])
             .env("HOME", std::env::var("HOME").unwrap_or_default())
@@ -1382,7 +3395,6 @@ mod live_tests {
             .status()
             .unwrap();
         assert!(reload.success(), "opencode reload failed: {reload:?}");
-        // OpenCode loads/setups service plugins lazily at the first location/session.
         let mut status = hub.bridge_status().await.unwrap();
         let wait = Instant::now();
         while !status.attested && wait.elapsed() < Duration::from_secs(15) {
@@ -1415,7 +3427,6 @@ mod live_tests {
             session_id: session_id.clone(),
             directory: project.clone(),
         };
-        // R2 起桥只是状态/诊断源：写门由服务身份核验（证据链）统一判定。
         hub.verify_target_identity(&target)
             .await
             .expect("verified target identity");
@@ -1481,7 +3492,6 @@ mod live_tests {
             let after = hub.action("dev-live", &action_id).await.unwrap();
             println!("LIVE_WRITE_AFTER_FLUSH {:?}", after);
         }
-        // Confirm the real model answered and the message is in the native session.
         let mut assistant = None;
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1552,7 +3562,6 @@ mod live_tests {
         assert_eq!(after_switch.current.as_deref(), Some("plan"));
         println!("LIVE_AGENT_OK current={:?}", after_switch.current);
 
-        // 真实附件效果：受控附件目录放一个含秘密词的文件，让模型只回该词。
         let attachment_dir = crate::remote::attachments::attachment_dir(&project, &session_id);
         std::fs::create_dir_all(&attachment_dir).unwrap();
         let secret = attachment_dir.join("tuvis-live-secret.txt");
@@ -1613,12 +3622,7 @@ mod live_tests {
         assert!(attachment_reply.contains("BLUEBIRD"));
         println!("LIVE_ATTACH_OK reply={attachment_reply:?}");
 
-        // T7 未完成前 always 产品能力关闭；权限正向效果不再在本 live 测试中冒充通过。
-        // 历史 isolated 取证保留在证据文档，产品回归在 actions 测试中应断言零写拒绝。
-
         let fresh_view = hub.view(&session).await.expect("view before stop");
-        // 真实活动回合停止：先发一条长回答请求，不等回执就 interrupt；服务应答
-        // interrupted=true 表示停到了活动回合，false 表示此刻已空闲，两者都是确定结论。
         let long = client
             .post(format!("{url}/api/session/{session_id}/prompt"))
             .basic_auth("opencode", Some(&password))

@@ -114,6 +114,8 @@ pub(crate) struct ActionTiming {
     database_ms: i64,
     dispatch_ms: i64,
     readback_ms: i64,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) claimed: bool,
     budget_refused: bool,
     finished: bool,
 }
@@ -166,6 +168,12 @@ impl ActionTiming {
             segment,
             started: std::time::Instant::now(),
         }
+    }
+
+    /// 探针跨越计时段的可变借用时，仍从本动作最初的单调起点核算。
+    #[cfg(target_os = "macos")]
+    pub(super) fn started_at(&self) -> std::time::Instant {
+        self.started
     }
 
     /// 当前是否已超统一预算（活读 hub 的预算值——测试可注入小预算做确定性截断）。
@@ -289,6 +297,8 @@ impl InstantMarker {
             database_ms: 0,
             dispatch_ms: 0,
             readback_ms: 0,
+            #[cfg(any(windows, target_os = "macos"))]
+            claimed: false,
             budget_refused: false,
             finished: false,
         }

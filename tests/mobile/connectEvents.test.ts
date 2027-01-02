@@ -63,6 +63,24 @@ describe("connectEvents：连接与帧分发", () => {
     expect(onTransition.mock.calls[0][0]).toEqual(ev);
   });
 
+  it("每次重连只将第一张有效快照作为握手基线，后续全帧单独转交", async () => {
+    const baseline = vi.fn();
+    const refresh = vi.fn();
+    const stop = connectEvents(baseline, vi.fn(), vi.fn(), refresh);
+    const first = MockEventSource.latest();
+    first.emit("snapshot", "{截断");
+    first.emit("snapshot", snapshot(1));
+    first.emit("snapshot", snapshot(2));
+    first.fail();
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    const next = MockEventSource.latest();
+    next.emit("snapshot", snapshot(3));
+    next.emit("snapshot", snapshot(4));
+    expect(baseline.mock.calls).toEqual([[snapshot(1)], [snapshot(3)]]);
+    expect(refresh.mock.calls).toEqual([[snapshot(2)], [snapshot(4)]]);
+    stop();
+  });
+
   it("坏帧（非法 JSON）被跳过：不抛错、不断流、不影响后续帧", () => {
     const { onSnapshot, onTransition } = setup();
     const es = MockEventSource.latest();

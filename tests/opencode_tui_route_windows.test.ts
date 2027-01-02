@@ -5,15 +5,19 @@
 // 避免与既有 node:test 资产的模块缓存互相污染。
 import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
+import tty from "node:tty";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { it, expect } from "vitest";
+import { it, expect, vi } from "vitest";
 
 type Plugin = { setup(ctx: unknown): () => void };
-type Registration = { pid: number; boot: string; port: number; at: number };
+type Registration = { pid: number; boot: string; port: number; at: number; lease: boolean };
+function livePath(pointer: string, boot: string) {
+  return pointer.replace(/\.json$/, `.${boot}.live`);
+}
 type ObserverFixture = {
   home: string;
   registration: string;
@@ -257,7 +261,7 @@ async function expectEndpointClosed(port: number): Promise<void> {
   }
 }
 
-it("Windows observer lifecycle serves /health identity then removes its registration and endpoint", async () => {
+it("Windows observer lifecycle retires only its boot lease and closes its endpoint", async () => {
   await withIsolatedObserverHome("health-lifecycle", async ({ registration, loadPlugin }) => {
     const plugin = await loadPlugin();
     let cleanup: (() => void) | undefined = plugin.setup(observerContext());
@@ -272,10 +276,14 @@ it("Windows observer lifecycle serves /health identity then removes its registra
       expect(health.status).toBe(200);
       expect(health.body).toEqual({ boot: registered.boot, pid: process.pid });
 
+      const live = livePath(registration, registered.boot);
+      expect(registered.lease).toBe(true);
+      expect(JSON.parse(await readFile(live, "utf8"))).toEqual(registered);
       cleanup();
       cleanup = undefined;
 
-      await expect(readFile(registration, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(live, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(JSON.parse(await readFile(registration, "utf8"))).toEqual(registered);
       await expectEndpointClosed(registered.port);
     } finally {
       cleanup?.();
@@ -395,46 +403,101 @@ it("Windows observer freezes loadedId across an in-place disk upgrade while a fr
   });
 }, 10_000);
 
-it("Windows observer cleanup of a retired instance preserves its replacement's registration", async () => {
-  await withIsolatedObserverHome("retired-cleanup", async ({ registration, loadPlugin }) => {
+it.each(["win32", "darwin"])(
+  "%s observer cleanup of a retired instance preserves its replacement's registration",
+  async (platform) => {
+    await withIsolatedObserverHome("retired-cleanup", async ({ registration, loadPlugin }) => {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      const plugin = await loadPlugin();
+      let retiredCleanup: (() => void) | undefined;
+      let replacementCleanup: (() => void) | undefined;
+      try {
+        retiredCleanup = plugin.setup(observerContext());
+        const retired = await readRegistrationEventually(registration);
+
+        replacementCleanup = plugin.setup(observerContext());
+        const replacement = await readRegistrationEventually(
+          registration,
+          (candidate) => candidate.boot !== retired.boot
+        );
+        const replacementHealth = await getJson(replacement.port, "/health");
+
+        const probe = registration.replace(/\.json$/, ".probe");
+        const control = JSON.stringify({
+          sessionID: "ses_probe",
+          expectPid: process.pid,
+          expectBoot: replacement.boot,
+        });
+        await writeFile(probe, control);
+        retiredCleanup();
+        retiredCleanup = undefined;
+        await expectEndpointClosed(retired.port);
+
+        // 本用例在修复前观察到 RED：cleanup 按路径盲删同 PID 登记。回归要求是
+        // 退役实例只撤销自己——后继仍在服务时不得被消费侧判为「未知」。
+        await expect(readFile(livePath(registration, retired.boot))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        expect(
+          JSON.parse(await readFile(livePath(registration, replacement.boot), "utf8"))
+        ).toEqual(replacement);
+        const registrationSurvived = await readFile(registration, "utf8").then(
+          () => true,
+          () => false
+        );
+        expect(
+          registrationSurvived,
+          "retired cleanup must not remove the live replacement registration"
+        ).toBe(true);
+        const surviving = JSON.parse(await readFile(registration, "utf8")) as Registration;
+        expect(surviving).toMatchObject({
+          pid: process.pid,
+          boot: replacement.boot,
+          port: replacement.port,
+        });
+        expect((await getJson(replacement.port, "/health")).body).toEqual(replacementHealth.body);
+        expect(await readFile(probe, "utf8")).toBe(control);
+        expect((await getJson(replacement.port, "/current")).body).toMatchObject({
+          pid: process.pid,
+          boot: replacement.boot,
+        });
+      } finally {
+        replacementCleanup?.();
+        retiredCleanup?.();
+      }
+    });
+  },
+  10_000
+);
+
+it("Windows observer reports both tty facts on every current read for the same boot", async () => {
+  await withIsolatedObserverHome("host", async ({ registration, loadPlugin }) => {
     const plugin = await loadPlugin();
-    let retiredCleanup: (() => void) | undefined;
-    let replacementCleanup: (() => void) | undefined;
+    const cleanup = plugin.setup(observerContext());
+    const mock = vi.spyOn(tty, "isatty");
     try {
-      retiredCleanup = plugin.setup(observerContext());
-      const retired = await readRegistrationEventually(registration);
-
-      replacementCleanup = plugin.setup(observerContext());
-      const replacement = await readRegistrationEventually(
-        registration,
-        (candidate) => candidate.boot !== retired.boot
-      );
-      const replacementHealth = await getJson(replacement.port, "/health");
-
-      retiredCleanup();
-      retiredCleanup = undefined;
-      await expectEndpointClosed(retired.port);
-
-      // 本用例在修复前观察到 RED：cleanup 按路径盲删同 PID 登记。回归要求是
-      // 退役实例只撤销自己——后继仍在服务时不得被消费侧判为「未知」。
-      const registrationSurvived = await readFile(registration, "utf8").then(
-        () => true,
-        () => false
-      );
-      expect(
-        registrationSurvived,
-        "retired cleanup must not remove the live replacement registration"
-      ).toBe(true);
-      const surviving = JSON.parse(await readFile(registration, "utf8")) as Registration;
-      expect(surviving).toMatchObject({
-        pid: process.pid,
-        boot: replacement.boot,
-        port: replacement.port,
+      const { boot, port } = await readRegistrationEventually(registration);
+      for (const [stdin, stdout] of [
+        [true, true],
+        [false, true],
+        [true, false],
+        [false, false],
+      ]) {
+        mock.mockImplementation((fd) => (fd === 0 ? stdin : fd === 1 && stdout));
+        const current = await getJson(port, "/current");
+        expect(current.body).toMatchObject({ boot, lease: true, tty: { stdin, stdout } });
+      }
+      mock.mockImplementation(() => {
+        throw new Error("terminal is unavailable");
       });
-      expect((await getJson(replacement.port, "/health")).body).toEqual(replacementHealth.body);
+      expect((await getJson(port, "/current")).body).toMatchObject({
+        boot,
+        lease: true,
+        tty: null,
+      });
     } finally {
-      replacementCleanup?.();
-      retiredCleanup?.();
+      mock.mockRestore();
+      cleanup();
     }
   });
-}, 10_000);
+});

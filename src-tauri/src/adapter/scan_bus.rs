@@ -71,7 +71,7 @@ pub(crate) fn relay_observation_for_test(
         .get(&(session_id.to_owned(), agent_type.to_owned()))
         .cloned()
 }
-use crate::adapter::WalkedScan;
+use crate::adapter::{opencode::OpenCodeWindows, WalkedScan};
 use crate::monitor::walk_budget::{self, WalkError};
 
 /// 一次扫描的不可变产物；消费方只读，不做原地修改
@@ -91,10 +91,12 @@ pub struct Snapshot {
     pub data: SessionsResponse,
     /// 与 `data` 同一次扫描产生的回合归属事实；无可靠来源时为空。
     pub relay_observations: Vec<RelayObservation>,
-    /// **生成时冻结**的 pid → 进程创建时刻（Windows FILETIME）。
+    /// 与 data 同次发布的逐窗身份与失联只读内容。
+    pub opencode_windows: OpenCodeWindows,
+    /// **生成时冻结**的 pid → 进程创建时刻（Windows FILETIME 或 macOS 微秒）。
     /// 与 `data` 同一时刻捕获：消费方（watcher / 看板）只读这份身份，
     /// 绝不在消费时按当前 pid 重新查询——pid 可能已被复用，重查会把新进程的
-    /// 身份补到旧行上。非 Windows 恒空。
+    /// 身份补到旧行上。
     pub window_creations: std::collections::HashMap<u32, u64>,
 }
 
@@ -103,19 +105,61 @@ pub struct Snapshot {
 #[derive(Debug, Clone)]
 pub struct RemoteSessionSnapshot {
     pub data: SessionsResponse,
+    pub opencode_windows: OpenCodeWindows,
     pub window_creations: std::collections::HashMap<u32, u64>,
     pub version: u64,
 }
 
 /// IPC 快照读取载荷；所有字段来自同一份已发布 Arc<Snapshot>。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SnapshotRead {
+    pub opencode_windows: OpenCodeWindows,
     pub version: u64,
     pub epoch: u64,
     pub mode: Mode,
     pub degraded: bool,
     pub data: SessionsResponse,
+}
+
+/// 桌面轮询与事件共用相同 DTO。只输出无损字符串和不透明键，不把观察器 boot
+/// 直接交给前端。失联卡单独追加，不抬高总线中已确认的活跃数。
+fn desktop_data(data: &SessionsResponse, windows: &OpenCodeWindows) -> serde_json::Value {
+    let mut wire = serde_json::json!(data);
+    let Some(rows) = wire["sessions"].as_array_mut() else {
+        return wire;
+    };
+    let annotate = |row: &mut serde_json::Value, w: &super::opencode::OpenCodeWindow| {
+        row["windowIdentity"] = serde_json::json!(w.identity);
+        row["windowCreationKey"] = serde_json::json!(w.process_creation.to_string());
+        row["windowRevision"] = serde_json::json!(w.revision);
+        row["runtimeStateKnown"] = serde_json::json!(w.runtime_state_known);
+        row["summaryState"] = serde_json::json!(w.summary_state);
+    };
+    for (row, session) in rows.iter_mut().zip(&data.sessions) {
+        if let Some(window) = windows.for_session(session) {
+            annotate(row, window);
+        }
+    }
+    for (window, session) in &windows.disconnected {
+        let mut row = serde_json::json!(session);
+        annotate(&mut row, window);
+        row["windowDisconnected"] = serde_json::json!(true);
+        rows.push(row);
+    }
+    wire
+}
+
+impl serde::Serialize for SnapshotRead {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SnapshotRead", 5)?;
+        state.serialize_field("version", &self.version)?;
+        state.serialize_field("epoch", &self.epoch)?;
+        state.serialize_field("mode", &self.mode)?;
+        state.serialize_field("degraded", &self.degraded)?;
+        state.serialize_field("data", &desktop_data(&self.data, &self.opencode_windows))?;
+        state.end()
+    }
 }
 
 /// 动作路径快照读的**完整产物**（R03 修复轮 3 / Blocker 1）：`data` 与决策
@@ -372,6 +416,59 @@ pub struct RawFileSessionIdentity {
 }
 
 static LAST: Lazy<Mutex<Option<Arc<Snapshot>>>> = Lazy::new(|| Mutex::new(None));
+
+// 只发送失效信号。跨线程不传行，SSE 仍从已授权的同一看板源读取最新完整帧。
+static WINDOW_UPDATES: Lazy<tokio::sync::watch::Sender<()>> =
+    Lazy::new(|| tokio::sync::watch::channel(()).0);
+
+pub(crate) fn subscribe_window_updates() -> tokio::sync::watch::Receiver<()> {
+    WINDOW_UPDATES.subscribe()
+}
+
+/// 比较逐窗展示事实，排除每拍自增的 revision 和瞬时 CPU。
+fn window_display_changed(prev: Option<&Snapshot>, next: &Snapshot) -> bool {
+    fn rows(
+        snapshot: &Snapshot,
+    ) -> impl Iterator<
+        Item = (
+            &super::opencode::OpenCodeWindow,
+            &crate::session::Session,
+            bool,
+        ),
+    > {
+        let windows = &snapshot.opencode_windows;
+        snapshot
+            .data
+            .sessions
+            .iter()
+            .filter_map(|row| windows.for_session(row).map(|w| (w, row, false)))
+            .chain(windows.disconnected.iter().map(|(w, row)| (w, row, true)))
+    }
+    let mut old = prev.into_iter().flat_map(rows);
+    for (w, row, disconnected) in rows(next) {
+        let Some((prior, data, lost)) = old.next() else {
+            return true;
+        };
+        if disconnected != lost
+            || w.identity != prior.identity
+            || w.session_id != prior.session_id
+            || w.runtime_state_known != prior.runtime_state_known
+            || w.summary_state != prior.summary_state
+            || w.directory != prior.directory
+            || row.status != data.status
+            || row.title != data.title
+            || row.last_message != data.last_message
+            || row.last_message_role != data.last_message_role
+            || row.last_activity_at != data.last_activity_at
+            || row.project_name != data.project_name
+            || row.project_path != data.project_path
+        {
+            return true;
+        }
+    }
+    old.next().is_some()
+}
+
 static LAST_RAW_IDENTITY: Lazy<Mutex<RawFileSessionIdentity>> =
     Lazy::new(|| Mutex::new(RawFileSessionIdentity::default()));
 static VERSION: AtomicU64 = AtomicU64::new(0);
@@ -659,6 +756,7 @@ fn nq_candidate_snapshot() -> Arc<Snapshot> {
         scanned_at: Instant::now(),
         data,
         relay_observations: Vec::new(),
+        opencode_windows: Default::default(),
         window_creations: std::collections::HashMap::new(),
     })
 }
@@ -755,6 +853,7 @@ pub fn current_board_snapshot() -> RemoteSessionSnapshot {
     let snapshot = current_snapshot_or_arc();
     RemoteSessionSnapshot {
         data: snapshot.data.clone(),
+        opencode_windows: snapshot.opencode_windows.clone(),
         window_creations: snapshot.window_creations.clone(),
         version: snapshot.version,
     }
@@ -764,6 +863,7 @@ pub fn current_board_snapshot() -> RemoteSessionSnapshot {
 pub fn current_snapshot_read() -> SnapshotRead {
     let snapshot = current_snapshot_or_scan();
     SnapshotRead {
+        opencode_windows: snapshot.opencode_windows.clone(),
         version: snapshot.version,
         epoch: snapshot.epoch,
         mode: snapshot.mode,
@@ -777,11 +877,12 @@ pub fn current_snapshot_read() -> SnapshotRead {
 /// 候选运行态下扫描总线工作线程根本不启动（`lib.rs` 启动期按
 /// `codex_native_queue_identity::established()` 跳过 `scan_bus::start`），没有也不
 /// 允许有已发布快照——因此这里不读缓存、不补扫：`data` 就是已批准的线程 A。
-/// `version` 取 1，与 SSE 首帧的 A 分支（`sse_snapshot_and_version`）同口径，
+/// `version` 取 1，与 SSE 首帧的 A 分支（`board_frame`）同口径，
 /// 使前端版本仲裁把首帧当作有效版本；`epoch` 读总线真实纪元（候选态恒 0，
 /// 不伪造扫描发生）；`degraded = false` 表示「A 源已建立且完整」，不是降级空产物。
 pub fn nq_candidate_snapshot_read(data: SessionsResponse) -> SnapshotRead {
     SnapshotRead {
+        opencode_windows: Default::default(),
         version: 1,
         epoch: scan_epoch(),
         mode: mode(),
@@ -1479,11 +1580,12 @@ fn scan_once_authorized_until_impl(
         sessions: walked.raw_sessions.clone(),
         suppressed_conflict_ids: walked.suppressed_conflict_ids.clone(),
     };
+    let windows = walked.opencode_windows.clone();
     let data = super::get_all_sessions_commit(walked);
     *LAST_RAW_IDENTITY.lock().unwrap_or_else(|e| e.into_inner()) = raw_identity;
     let duration = started.elapsed();
     LAST_SCAN_DURATION_MS.store(duration.as_millis() as u64, Ordering::Relaxed);
-    let snap = publish(data, frozen_window_creations, started_ms, epoch);
+    let snap = publish(data, frozen_window_creations, windows, started_ms, epoch);
     if !snap.degraded {
         acknowledge_event_watermark(captured_event_watermark);
     }
@@ -1528,7 +1630,7 @@ fn snapshot_payload(snap: &Snapshot, reason: ScanReason, scanned_at_ms: i64) -> 
         "scannedAtMs": scanned_at_ms,
         "mode": snap.mode,
         "degraded": snap.degraded,
-        "data": snap.data,
+        "data": desktop_data(&snap.data, &snap.opencode_windows),
     })
 }
 
@@ -1758,6 +1860,7 @@ fn empty_snapshot() -> Arc<Snapshot> {
         mode: mode(),
         scanned_at: Instant::now(),
         degraded: true,
+        opencode_windows: Default::default(),
         window_creations: std::collections::HashMap::new(),
         data: SessionsResponse {
             sessions: Vec::new(),
@@ -1779,6 +1882,7 @@ fn degraded_snapshot() -> Arc<Snapshot> {
             scanned_at: s.scanned_at,
             degraded: true,
             // 降级快照描述的是同一份 data，沿用原快照冻结的身份。
+            opencode_windows: s.opencode_windows.clone(),
             window_creations: s.window_creations.clone(),
             data: s.data.clone(),
             relay_observations: s.relay_observations.clone(),
@@ -1841,7 +1945,8 @@ fn hang_alert_age(
 /// 不再按当前 pid 查询，否则 pid 复用会把新代际身份补到旧扫描行上。
 fn publish(
     data: SessionsResponse,
-    window_creations: std::collections::HashMap<u32, u64>,
+    mut window_creations: std::collections::HashMap<u32, u64>,
+    mut opencode_windows: OpenCodeWindows,
     started_ms: u64,
     epoch: u64,
 ) -> Arc<Snapshot> {
@@ -1849,10 +1954,18 @@ fn publish(
     let (data, relay_observations) = attach_test_relay_observations(data);
     #[cfg(not(test))]
     let relay_observations = Vec::new();
+    let mut data = data;
     let scan_mode = mode();
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let version = guard.as_ref().map(|s| s.version + 1).unwrap_or(1);
+    opencode_windows.finalize(&mut data, version);
+    window_creations.retain(|pid, _| {
+        data.sessions
+            .iter()
+            .any(|s| s.agent_type == crate::session::AgentType::OpenCode && s.pid == *pid)
+    });
     let snap = Arc::new(Snapshot {
+        opencode_windows,
         version,
         epoch,
         mode: scan_mode,
@@ -1862,7 +1975,7 @@ fn publish(
         data,
         relay_observations,
     });
-    *guard = Some(snap.clone());
+    let previous = guard.replace(snap.clone());
     VERSION.store(version, Ordering::SeqCst);
     // R10：只有**启动晚于超时**的扫描成功才能复位 degraded 窗口。启动早于超时的
     // 扫描（典型：动作补扫超时后，之前那轮在飞扫描才发布）发布的是旧视图，
@@ -1875,6 +1988,9 @@ fn publish(
         },
     );
     drop(guard);
+    if WINDOW_UPDATES.receiver_count() != 0 && window_display_changed(previous.as_deref(), &snap) {
+        WINDOW_UPDATES.send_replace(());
+    }
     snap
 }
 
@@ -2611,7 +2727,13 @@ pub(crate) fn set_in_flight_for_test(on: bool) {
 #[cfg(test)]
 pub fn publish_for_test(f: impl FnOnce() -> SessionsResponse) -> Arc<Snapshot> {
     let epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    publish(f(), std::collections::HashMap::new(), mono_now_ms(), epoch)
+    publish(
+        f(),
+        std::collections::HashMap::new(),
+        Default::default(),
+        mono_now_ms(),
+        epoch,
+    )
 }
 
 /// 单测用：把扫描纪元直接推到指定值（F01 派发边界用例显式构造「决策 epoch /
@@ -2632,7 +2754,13 @@ pub(crate) fn publish_at_for_test(
     f: impl FnOnce() -> SessionsResponse,
 ) -> Arc<Snapshot> {
     let epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    publish(f(), std::collections::HashMap::new(), started_ms, epoch)
+    publish(
+        f(),
+        std::collections::HashMap::new(),
+        Default::default(),
+        started_ms,
+        epoch,
+    )
 }
 
 /// 单测用：直接设置最近一次超时时刻（单调毫秒，R10 复位条件用例）
@@ -2739,7 +2867,6 @@ impl ScannedRows {
     /// 快照的 `window_creations` 契约是 `pid → creation`，而遍历段按
     /// `(session_id, pid)` 冻结——同一 pid 只能对应一个当前会话（观察层保证），
     /// 这里做一次显式折叠：同 pid 出现互不相同身份时不猜，直接丢弃该键。
-    #[cfg(windows)]
     fn into_parts(self) -> (WalkedScan, std::collections::HashMap<u32, u64>) {
         let mut by_pid = std::collections::HashMap::new();
         let mut ambiguous = std::collections::HashSet::new();
@@ -2757,11 +2884,6 @@ impl ScannedRows {
             by_pid.remove(&pid);
         }
         (self.walked, by_pid)
-    }
-
-    #[cfg(not(windows))]
-    fn into_parts(self) -> (WalkedScan, std::collections::HashMap<u32, u64>) {
-        (self.walked, std::collections::HashMap::new())
     }
 }
 
@@ -2790,12 +2912,166 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 无真实进程、默认库或网络。注入两侧独立事实，走正式关联、去重、发布和 DTO。
+#[cfg(all(test, any(windows, target_os = "macos")))]
+pub(crate) fn publish_window_fixture(input: &[(u32, &str, &str)]) -> Arc<Snapshot> {
+    publish_window_fixture_with(input, |_, _| {})
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+pub(crate) fn publish_window_fixture_with(
+    input: &[(u32, &str, &str)],
+    before_commit: impl FnOnce(&mut Vec<crate::session::Session>, &mut OpenCodeWindows),
+) -> Arc<Snapshot> {
+    use crate::monitor::opencode_observation::{
+        ObservationView, ResolvedObservation, WindowObservation,
+    };
+    let mut view = ObservationView::default();
+    let mut captured = std::collections::HashMap::new();
+    let mut processes = Vec::new();
+    for &(pid, boot, sid) in input {
+        let creation = 133_700_000_000_000_000 + u64::from(pid);
+        processes.push(super::AgentProcess {
+            pid,
+            cpu_usage: 0.,
+            cwd: None,
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        });
+        captured.insert(pid, (1000, creation));
+        view.claims.insert(pid, boot.to_string());
+        view.observations.insert(
+            pid,
+            WindowObservation {
+                pid,
+                started_at_ms: 1000,
+                observed_at_ms: 2000,
+                boot_id: boot.to_string(),
+                process_creation: Some(creation),
+                route: ResolvedObservation::Opened {
+                    session_id: sid.to_string(),
+                    directory: None,
+                },
+            },
+        );
+    }
+    let (mut sessions, mut windows) = crate::monitor::opencode_parser::scan_windows(
+        &processes,
+        &captured,
+        &view,
+        2001,
+        snapshot().as_deref(),
+    );
+    super::dedup_sessions(&mut sessions, &windows);
+    before_commit(&mut sessions, &mut windows);
+    let creations = super::freeze_row_creations(&sessions, &captured)
+        .into_iter()
+        .map(|((_, pid), creation)| (pid, creation))
+        .collect();
+    publish(
+        SessionsResponse {
+            total_count: sessions.len(),
+            waiting_count: 0,
+            sessions,
+        },
+        creations,
+        windows,
+        mono_now_ms(),
+        scan_epoch(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::{AgentType, ProcessForm, Session};
     use std::collections::HashMap;
     use std::time::Duration;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_display_f2_freeze_keeps_unleased_and_waiting_rows() {
+        use crate::adapter::opencode::{OpenCodeDisplayLease, OpenCodeSummaryState};
+        let _guard = test_guard();
+        reset_for_test();
+        let original = publish_window_fixture(&[
+            (11, "a", "ses_X"),
+            (12, "b", "ses_X"),
+            (13, "hidden", "ses_X"),
+        ]);
+        let mut data = original.data.clone();
+        data.sessions.truncate(2);
+        data.sessions[0].project_path = "parent/original".into();
+        data.sessions[0].project_name = "private".into();
+        data.sessions[1].title = Some("no lease".into());
+        let mut windows = original.opencode_windows.clone();
+        windows.active[0].display_lease = Some(OpenCodeDisplayLease(std::sync::Weak::new()));
+        windows.active[0].summary_state = OpenCodeSummaryState::Text;
+        data.sessions[0].last_message = Some("private".into());
+        let mut other = session("ses_X", AgentType::Claude, SessionStatus::Waiting);
+        other.pid = 11;
+        other.title = Some("waiting".into());
+        data.sessions.insert(0, other);
+        data.waiting_count = 1;
+        let snap = publish(
+            data,
+            original.window_creations.clone(),
+            windows,
+            mono_now_ms(),
+            scan_epoch(),
+        );
+        assert_eq!(snap.opencode_windows.active.len(), 2);
+        assert!(!snap.window_creations.contains_key(&13));
+        assert_eq!((snap.data.total_count, snap.data.waiting_count), (3, 1));
+        let event = snapshot_payload(&snap, ScanReason::Event, 12);
+        assert_eq!(
+            event["data"],
+            serde_json::json!(current_snapshot_read())["data"]
+        );
+        let rows = &event["data"]["sessions"];
+        assert_eq!(rows[0]["title"], "waiting");
+        assert!(rows[0].get("summaryState").is_none());
+        assert_eq!(rows[2]["title"], "no lease");
+        assert_eq!(rows[1]["projectPath"], "parent/original");
+        assert_eq!(rows[1]["projectName"], "original");
+        assert!(rows[1]["lastMessage"].is_null());
+        reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_scan_window_identity_desktop_wire_and_old_snapshot_are_frozen() {
+        let _guard = test_guard();
+        reset_for_test();
+        let snap = publish_window_fixture(&[(11, "old-boot", "ses_X"), (12, "b", "ses_X")]);
+        let board = current_board_snapshot();
+        let read = current_snapshot_read();
+        let next = publish_window_fixture(&[(11, "new-boot", "ses_X")]);
+        let desktop = serde_json::to_value(read).unwrap();
+        let event = snapshot_payload(&snap, ScanReason::Event, 12);
+        assert_eq!(desktop["data"], event["data"]);
+        assert_eq!(desktop["version"], board.version);
+        assert_eq!(board.opencode_windows.active.len(), 2);
+        assert_eq!(board.data.total_count, 2);
+        let row = &desktop["data"]["sessions"][0];
+        assert_eq!(
+            row["windowIdentity"],
+            board.opencode_windows.active[0].identity
+        );
+        assert_eq!(row["windowCreationKey"], "133700000000000011");
+        assert_eq!(row["windowRevision"], snap.version);
+        assert_eq!(row["runtimeStateKnown"], false);
+        assert_eq!(row["summaryState"], "unknown");
+        assert_eq!(row["lastActivityAt"], "");
+        assert_eq!(row["title"], serde_json::Value::Null);
+        assert_eq!(row["lastMessage"], serde_json::Value::Null);
+        assert_ne!(
+            row["windowIdentity"],
+            next.opencode_windows.active[0].identity
+        );
+        assert!(!desktop.to_string().contains("old-boot"));
+        reset_for_test();
+    }
 
     fn resp(status: SessionStatus) -> crate::session::SessionsResponse {
         crate::session::SessionsResponse {
@@ -2910,6 +3186,7 @@ mod tests {
             let published = publish(
                 resp(SessionStatus::Idle),
                 HashMap::new(),
+                Default::default(),
                 flight.started_ms,
                 flight.epoch,
             );
@@ -2960,6 +3237,8 @@ mod tests {
         set_scan_walk_override_for_test(Some(Box::new(|| {
             std::thread::sleep(Duration::from_millis(1200));
             crate::adapter::WalkedScan {
+                #[cfg(target_os = "macos")]
+                archive_scan: Default::default(),
                 sessions: vec![],
                 raw_sessions: vec![],
                 suppressed_conflict_ids: std::collections::HashSet::new(),
@@ -2972,7 +3251,7 @@ mod tests {
                 spool_groups: vec![],
                 workbuddy_compensation:
                     crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
-                #[cfg(windows)]
+                opencode_windows: Default::default(),
                 window_creations: std::collections::HashMap::new(),
             }
         })));
@@ -3146,6 +3425,7 @@ mod tests {
             let published = publish(
                 resp(SessionStatus::Idle),
                 HashMap::new(),
+                Default::default(),
                 flight.started_ms,
                 flight.epoch,
             );
@@ -4101,6 +4381,7 @@ mod tests {
             mode: published.mode,
             scanned_at: published.scanned_at,
             degraded: false,
+            opencode_windows: published.opencode_windows.clone(),
             window_creations: published.window_creations.clone(),
             data: published.data.clone(),
             relay_observations: Vec::new(),
@@ -4111,6 +4392,7 @@ mod tests {
             mode: published.mode,
             scanned_at: published.scanned_at,
             degraded: true,
+            opencode_windows: published.opencode_windows.clone(),
             window_creations: published.window_creations.clone(),
             data: published.data.clone(),
             relay_observations: Vec::new(),
@@ -4238,6 +4520,7 @@ mod tests {
             publish(
                 resp(SessionStatus::Idle),
                 HashMap::new(),
+                Default::default(),
                 flight.started_ms,
                 flight.epoch,
             )
@@ -5149,6 +5432,7 @@ mod tests {
             mode: Mode::Idle,
             scanned_at: Instant::now(),
             degraded: false,
+            opencode_windows: Default::default(),
             window_creations: std::collections::HashMap::new(),
             data: SessionsResponse {
                 sessions: vec![
@@ -5212,6 +5496,8 @@ mod nq_desktop_snapshot_dispatch_tests {
     impl EmptyWalkGuard {
         fn arm() -> Self {
             set_scan_walk_override_for_test(Some(Box::new(|| crate::adapter::WalkedScan {
+                #[cfg(target_os = "macos")]
+                archive_scan: Default::default(),
                 persisted_clears: None,
                 spool_groups: Vec::new(),
                 pending_clears: std::collections::HashSet::new(),
@@ -5224,7 +5510,7 @@ mod nq_desktop_snapshot_dispatch_tests {
                 hook_events: std::collections::HashMap::new(),
                 workbuddy_compensation:
                     crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan::empty(),
-                #[cfg(windows)]
+                opencode_windows: Default::default(),
                 window_creations: std::collections::HashMap::new(),
             })));
             Self

@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use super::client::NativeClient;
 use super::discovery::{bind_session, discover, production_input};
 use super::types::{codes, NativeError, ServiceDescriptor};
-use super::windows_target::{established_service_peer, process_creation, VerifiedPeer};
+use super::windows_target::{
+    established_service_peer_detailed, process_creation, PeerSelectionOutcome, VerifiedPeer,
+};
 use crate::session::Session;
 
 const BUILD_SHA256: &str = "fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a";
@@ -246,9 +248,21 @@ pub(crate) fn history_window_peer(
     descriptor: &ServiceDescriptor,
     service_creation: u64,
 ) -> bool {
-    let Some((address, owner)) = established_service_peer(pid) else {
+    let registered_peer = descriptor.endpoint.host_str().and_then(|host| {
+        let ip = if host.eq_ignore_ascii_case("localhost") {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            host.trim_matches(['[', ']']).parse().ok()?
+        };
+        let port = descriptor.endpoint.port()?;
+        Some((std::net::SocketAddr::new(ip, port), descriptor.runtime.pid))
+    });
+    let PeerSelectionOutcome::Unique { peer: selected, .. } =
+        established_service_peer_detailed(pid, registered_peer, None)
+    else {
         return false;
     };
+    let (address, owner) = (selected.endpoint, selected.pid);
     let host_matches = descriptor.endpoint.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost") && address.ip().is_loopback()
             || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() == Ok(address.ip())

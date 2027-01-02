@@ -2,9 +2,19 @@
 //
 // Runs inside the OpenCode service process. It only answers "does this session
 // belong to this service, and what is its canonical directory?" over a local
-// Unix socket. Tuvis separately verifies the kernel peer identity (PID/UID/
-// start time/executable) against the OpenCode service registration; this
-// plugin's replies are not treated as proof of process identity on their own.
+// Unix socket / named pipe. Tuvis separately verifies the kernel peer identity
+// (PID/UID/start time/executable) against the OpenCode service registration;
+// this plugin's replies are not treated as proof of process identity on their own.
+//
+// WP-3 (B4/B5):
+// - Both macOS and Windows speak protocol v2 (`hello -> prepare -> ready(nonce)
+//   -> registered(nonce)`) with a 10s handshake timeout and reject
+//   `confirm_session` until registration completes.
+// - Process-level singleton + reference count + active `ctx` pool keyed via
+//   `globalThis[Symbol.for("tuvis.opencode.bridge.singleton.v1")]`, so multiple
+//   project directories share one connection and one incarnation, unloading the
+//   first directory smoothly hands off the active `ctx`, and same-PID hot
+//   reloads rotate to a new incarnation.
 //
 // The plugin reads the socket path and one-time token from bridge.json, which
 // Tuvis writes with mode 0600. It never logs message text, credentials or
@@ -13,10 +23,35 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 
-const configPath =
-  process.env.TUVIS_OPENCODE_BRIDGE_CONFIG || `${os.homedir()}/.tuvis/opencode-bridge/bridge.json`;
+const SINGLETON_KEY = Symbol.for("tuvis.opencode.bridge.singleton.v1");
+const MODULE_TOKEN = Symbol("tuvis.opencode.bridge.module");
+const HANDSHAKE_TIMEOUT_MS = 10000;
+const MAX_FRAME_BYTES = 65536;
+const PROTOCOL_VERSION = 2;
 
-function readConfig() {
+function resolveConfigPath() {
+  return (
+    process.env.TUVIS_OPENCODE_BRIDGE_CONFIG ||
+    `${os.homedir()}/.tuvis/opencode-bridge/bridge.json`
+  );
+}
+
+function getRegistry() {
+  const existing = globalThis[SINGLETON_KEY];
+  if (existing instanceof Map) return existing;
+  const created = new Map();
+  globalThis[SINGLETON_KEY] = created;
+  return created;
+}
+
+function generateIncarnation() {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `tuvis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+  );
+}
+
+function readConfig(configPath) {
   const value = JSON.parse(fs.readFileSync(configPath, "utf8"));
   if (!value || typeof value.socket !== "string" || typeof value.token !== "string") {
     throw new Error("tuvis bridge config is invalid");
@@ -102,216 +137,373 @@ async function lookupSession(ctx, sessionID) {
   return null;
 }
 
-export default {
-  id: "tuvis.opencode.bridge",
-  async setup(ctx) {
-    // 冷启动次序：OpenCode 可能在 Tuvis 生成 bridge.json **之前**就加载本插件
-    // （用户先开 TUI、后开 Tuvis，或 Tuvis 重启重建桥）。此时配置读不到不是终态：
-    // 保持一个有界、可取消的等待，配置出现后自动接入。旧实现直接退场，会让这类
-    // 普通启动永远拿不到桥，只能靠「先启 Tuvis 再启 OpenCode」绕过。
-    let config;
-    try {
-      config = readConfig();
-    } catch {
-      config = undefined;
+function createSingleton(registry, configPath) {
+  const singleton = {
+    configPath,
+    config: undefined,
+    socket: undefined,
+    retryTimer: undefined,
+    handshake: undefined,
+    registeredOwner: undefined,
+    retryDelay: 500,
+    closed: false,
+    retired: false,
+    incarnation: generateIncarnation(),
+    entries: new Map(),
+    nextEntryId: 1,
+    activeEntryId: undefined,
+  };
+
+  try {
+    singleton.config = readConfig(configPath);
+  } catch {
+    singleton.config = undefined;
+  }
+
+  const clearHandshake = (owner) => {
+    if (singleton.handshake?.owner !== owner) return;
+    clearTimeout(singleton.handshake.timer);
+    singleton.handshake = undefined;
+  };
+
+  const clearTimers = () => {
+    if (singleton.handshake !== undefined) {
+      clearTimeout(singleton.handshake.timer);
+      singleton.handshake = undefined;
     }
-    let socket;
-    let retryTimer;
-    let handshake;
-    let retryDelay = 500;
-    let closed = false;
-    const incarnation =
-      globalThis.crypto?.randomUUID?.() ??
-      `tuvis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
-    // v2.4.3 `PluginInput.directory` 是插件工作目录；旧版本才在 `ctx.location`。
-    const location = canonical(ctx?.directory ?? ctx?.location?.directory ?? process.cwd());
-    const send = (owner, value) => {
-      if (closed || owner !== socket || owner.destroyed) return;
-      try {
-        owner.write(JSON.stringify(value) + "\n");
-      } catch {
-        /* connection closed; state is invalidated by Tuvis */
+    if (singleton.retryTimer !== undefined) {
+      clearTimeout(singleton.retryTimer);
+      singleton.retryTimer = undefined;
+    }
+  };
+
+  const dropFromRegistry = () => {
+    if (registry.get(configPath) === singleton) {
+      registry.delete(configPath);
+    }
+  };
+
+  const activeEntry = () => {
+    if (singleton.activeEntryId !== undefined && singleton.entries.has(singleton.activeEntryId)) {
+      return singleton.entries.get(singleton.activeEntryId);
+    }
+    const first = singleton.entries.entries().next();
+    if (first.done) {
+      singleton.activeEntryId = undefined;
+      return undefined;
+    }
+    singleton.activeEntryId = first.value[0];
+    return first.value[1];
+  };
+
+  const orderedEntries = (expectedCanonical) => {
+    const preferred = [];
+    const fallback = [];
+    const currentId = singleton.activeEntryId;
+    const expectedComp = expectedCanonical ? comparisonPath(expectedCanonical) : null;
+    for (const [id, entry] of singleton.entries.entries()) {
+      const entryComp = entry.location ? comparisonPath(entry.location) : null;
+      if (expectedComp && entryComp && entryComp === expectedComp) {
+        if (id === currentId) preferred.unshift(entry);
+        else preferred.push(entry);
+      } else if (id === currentId) {
+        fallback.unshift(entry);
+      } else {
+        fallback.push(entry);
       }
-    };
-    const clearHandshake = (owner) => {
-      if (handshake?.owner !== owner) return;
-      clearTimeout(handshake.timer);
-      handshake = undefined;
-    };
-    const handle = async (owner, message) => {
-      if (message?.type === "prepare" && handshake?.owner === owner && !closed && owner === socket && !owner.destroyed) {
-        if (handshake.nonce || performance.now() >= handshake.deadline || typeof message.nonce !== "string" || !message.nonce) {
-          owner.destroy();
-          return;
-        }
-        handshake.nonce = message.nonce;
-        send(owner, { type: "ready", nonce: message.nonce });
-        return;
-      }
-      if (message?.type === "registered" && !closed && owner === socket && !owner.destroyed) {
-        if (handshake?.owner === owner &&
-            (handshake.nonce ? message.nonce !== handshake.nonce : message.nonce !== undefined)) {
-          owner.destroy();
-          return;
-        }
-        if (handshake?.owner === owner && performance.now() >= handshake.deadline) {
-          clearHandshake(owner);
-          owner.destroy();
-          return;
-        }
+    }
+    return [...preferred, ...fallback];
+  };
+
+  const send = (owner, value) => {
+    if (
+      singleton.closed ||
+      singleton.retired ||
+      owner !== singleton.socket ||
+      owner.destroyed
+    ) {
+      return;
+    }
+    try {
+      owner.write(JSON.stringify(value) + "\n");
+    } catch {
+      /* connection closed; state is invalidated by Tuvis */
+    }
+  };
+
+  const shutdownConnection = () => {
+    singleton.registeredOwner = undefined;
+    clearTimers();
+    const current = singleton.socket;
+    singleton.socket = undefined;
+    try {
+      current?.destroy();
+    } catch {
+      /* already closed */
+    }
+  };
+
+  const schedule = () => {
+    if (singleton.closed || singleton.retired || singleton.retryTimer !== undefined) return;
+    singleton.retryTimer = setTimeout(() => {
+      singleton.retryTimer = undefined;
+      if (!singleton.closed && !singleton.retired) connect();
+    }, singleton.retryDelay);
+    singleton.retryDelay = Math.min(singleton.retryDelay * 2, 30000);
+  };
+
+  const handle = async (owner, message) => {
+    if (
+      singleton.closed ||
+      singleton.retired ||
+      owner !== singleton.socket ||
+      owner.destroyed
+    ) {
+      return;
+    }
+    if (message?.type === "retire") {
+      // 纵深防御：收到后端退役控制帧后立即停用并停止重连；权威门禁仍在 SQLite 持久退役表。
+      singleton.retired = true;
+      singleton.closed = true;
+      dropFromRegistry();
+      shutdownConnection();
+      return;
+    }
+    if (message?.type === "prepare") {
+      if (
+        singleton.handshake?.owner !== owner ||
+        singleton.handshake.nonce ||
+        performance.now() >= singleton.handshake.deadline ||
+        typeof message.nonce !== "string" ||
+        message.nonce.length === 0
+      ) {
         clearHandshake(owner);
-        retryDelay = 500;
+        owner.destroy();
         return;
       }
-      if (!message || message.type !== "confirm_session" || closed || owner !== socket || owner.destroyed ||
-          (process.platform === "win32" && handshake?.owner === owner)) return;
-      const requestId = typeof message.requestId === "string" ? message.requestId : "";
-      const sessionID = typeof message.sessionID === "string" ? message.sessionID : "";
-      const expected = canonical(message.directory);
-      if (!requestId || !sessionID) {
-        send(owner, {
-          type: "confirm_session_result",
-          requestId,
-          ok: false,
-          reason: "bad-request",
-        });
+      singleton.handshake.nonce = message.nonce;
+      send(owner, { type: "ready", nonce: message.nonce });
+      return;
+    }
+    if (message?.type === "registered") {
+      if (
+        singleton.handshake?.owner !== owner ||
+        !singleton.handshake.nonce ||
+        message.nonce !== singleton.handshake.nonce ||
+        performance.now() >= singleton.handshake.deadline
+      ) {
+        clearHandshake(owner);
+        owner.destroy();
         return;
       }
-      try {
-        const session = await lookupSession(ctx, sessionID);
+      clearHandshake(owner);
+      singleton.registeredOwner = owner;
+      singleton.retryDelay = 500;
+      return;
+    }
+    if (!message || message.type !== "confirm_session") return;
+    // v2 握手尚未完成前一律拒处理 confirm_session。
+    if (owner !== singleton.registeredOwner || singleton.handshake?.owner === owner) return;
+
+    const requestId = typeof message.requestId === "string" ? message.requestId : "";
+    const sessionID = typeof message.sessionID === "string" ? message.sessionID : "";
+    const expected = canonical(message.directory);
+    if (!requestId || !sessionID) {
+      send(owner, {
+        type: "confirm_session_result",
+        requestId,
+        ok: false,
+        reason: "bad-request",
+      });
+      return;
+    }
+    try {
+      const candidates = orderedEntries(expected);
+      let sawMismatch = false;
+      for (const entry of candidates) {
+        const session = await lookupSession(entry.ctx, sessionID);
+        if (!session || session.id !== sessionID) continue;
         // v2.4.3 Session 目录在顶层 `directory`；`location.directory` 仅旧版本兜底。
         const actual = canonical(
           session?.directory ?? session?.location?.directory ?? session?.path ?? null
         );
-        if (!session || session.id !== sessionID) {
+        if (expected && actual && comparisonPath(expected) === comparisonPath(actual)) {
           send(owner, {
             type: "confirm_session_result",
             requestId,
-            ok: false,
-            reason: "unknown-session",
+            ok: true,
+            session: { id: session.id, directory: actual },
           });
           return;
         }
-        if (!expected || !actual || comparisonPath(expected) !== comparisonPath(actual)) {
-          send(owner, {
-            type: "confirm_session_result",
-            requestId,
-            ok: false,
-            reason: "directory-mismatch",
-          });
-          return;
-        }
-        send(owner, {
-          type: "confirm_session_result",
-          requestId,
-          ok: true,
-          session: { id: session.id, directory: actual },
-        });
-      } catch {
-        send(owner, {
-          type: "confirm_session_result",
-          requestId,
-          ok: false,
-          reason: "lookup-failed",
-        });
+        sawMismatch = true;
       }
-    };
-    const schedule = () => {
-      if (closed || retryTimer !== undefined) return;
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined;
-        if (!closed) connect();
-      }, retryDelay);
-      retryDelay = Math.min(retryDelay * 2, 30000);
-    };
-    const connect = () => {
-      if (closed) return;
-      // Tuvis 重启/重装可能重写 bridge.json；每次重连都现读，避免拿着首次
-      // setup 时的旧 token 永久被拒。
-      let current = config;
-      try {
-        current = readConfig();
-      } catch {
-        schedule();
-        return;
-      }
-      config = current;
-      let next;
-      try {
-        if (!current.socket) throw new Error("empty bridge socket");
-        next = net.createConnection({ path: current.socket });
-      } catch {
-        schedule();
-        return;
-      }
-      socket = next;
-      if (process.platform === "win32") {
-        const deadline = performance.now() + 10000;
-        const timer = setTimeout(() => {
-          if (handshake?.owner !== next || closed || socket !== next || next.destroyed) return;
-          handshake = undefined;
-          next.destroy();
-        }, 10000);
-        handshake = { owner: next, timer, deadline };
-      }
-      let buffer = "";
-      next.setEncoding("utf8");
-      next.on("connect", () => {
-        if (closed || socket !== next) return;
-        if (process.platform !== "win32") retryDelay = 500;
-        send(next, {
-          type: "hello",
-          ...(process.platform === "win32" ? { protocol: 2 } : {}),
-          token: current.token,
-          incarnation,
-          location,
-          pid: process.pid,
-        });
+      send(owner, {
+        type: "confirm_session_result",
+        requestId,
+        ok: false,
+        reason: sawMismatch ? "directory-mismatch" : "unknown-session",
       });
-      next.on("data", (chunk) => {
-        buffer += chunk;
-        if (buffer.length > 65536) {
-          buffer = "";
-          next.destroy();
-          return;
+    } catch {
+      send(owner, {
+        type: "confirm_session_result",
+        requestId,
+        ok: false,
+        reason: "lookup-failed",
+      });
+    }
+  };
+
+  const connect = () => {
+    if (singleton.closed || singleton.retired) return;
+    // Tuvis 重启/重装可能重写 bridge.json；每次重连都现读，避免拿着旧 token 永久被拒。
+    let current = singleton.config;
+    try {
+      current = readConfig(configPath);
+    } catch {
+      schedule();
+      return;
+    }
+    singleton.config = current;
+    let next;
+    try {
+      if (!current.socket) throw new Error("empty bridge socket");
+      next = net.createConnection({ path: current.socket });
+    } catch {
+      schedule();
+      return;
+    }
+    singleton.socket = next;
+    singleton.registeredOwner = undefined;
+    const deadline = performance.now() + HANDSHAKE_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      if (
+        singleton.handshake?.owner !== next ||
+        singleton.closed ||
+        singleton.retired ||
+        singleton.socket !== next ||
+        next.destroyed
+      ) {
+        return;
+      }
+      singleton.handshake = undefined;
+      next.destroy();
+    }, HANDSHAKE_TIMEOUT_MS);
+    singleton.handshake = { owner: next, timer, deadline, nonce: undefined };
+
+    let buffer = "";
+    next.setEncoding("utf8");
+    next.on("connect", () => {
+      if (singleton.closed || singleton.retired || singleton.socket !== next) return;
+      const entry = activeEntry();
+      send(next, {
+        type: "hello",
+        protocol: PROTOCOL_VERSION,
+        token: current.token,
+        incarnation: singleton.incarnation,
+        location: entry?.location ?? canonical(process.cwd()),
+        pid: process.pid,
+      });
+    });
+    next.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > MAX_FRAME_BYTES) {
+        buffer = "";
+        next.destroy();
+        return;
+      }
+      let index;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (!line) continue;
+        try {
+          void handle(next, JSON.parse(line));
+        } catch {
+          /* ignore malformed frames */
         }
-        let index;
-        while ((index = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, index);
-          buffer = buffer.slice(index + 1);
-          if (!line) continue;
-          try {
-            void handle(next, JSON.parse(line));
-          } catch {
-            /* ignore malformed frames */
+      }
+    });
+    next.on("error", () => {});
+    next.on("close", () => {
+      clearHandshake(next);
+      if (singleton.registeredOwner === next) {
+        singleton.registeredOwner = undefined;
+      }
+      if (singleton.socket !== next) return;
+      singleton.socket = undefined;
+      schedule();
+    });
+  };
+
+  singleton.attach = (ctx, location, moduleToken) => {
+    const compLoc = location ? comparisonPath(location) : null;
+    // 同 PID 插件热重载：不同模块求值在旧目录尚未卸载时重新挂载同一目录，
+    // 轮换新 incarnation 并断开旧连接，同时保留其它在册目录的 ctx。
+    let hotReloaded = false;
+    if (compLoc) {
+      for (const [id, existing] of singleton.entries.entries()) {
+        if (
+          existing.moduleToken !== moduleToken &&
+          existing.location &&
+          comparisonPath(existing.location) === compLoc
+        ) {
+          singleton.entries.delete(id);
+          if (singleton.activeEntryId === id) {
+            singleton.activeEntryId = undefined;
           }
+          hotReloaded = true;
         }
-      });
-      next.on("error", () => {});
-      next.on("close", () => {
-        clearHandshake(next);
-        if (socket !== next) return;
-        socket = undefined;
-        schedule();
-      });
-    };
-    connect();
+      }
+    }
+
+    const entryId = singleton.nextEntryId++;
+    singleton.entries.set(entryId, { ctx, location, moduleToken });
+    if (singleton.activeEntryId === undefined || hotReloaded) {
+      singleton.activeEntryId = entryId;
+    }
+
+    if (hotReloaded) {
+      singleton.incarnation = generateIncarnation();
+      singleton.retryDelay = 500;
+      shutdownConnection();
+      connect();
+    } else if (singleton.socket === undefined && singleton.retryTimer === undefined) {
+      connect();
+    }
+
+    let cleaned = false;
     return () => {
-      closed = true;
-      if (handshake !== undefined) {
-        clearTimeout(handshake.timer);
-        handshake = undefined;
+      if (cleaned) return;
+      cleaned = true;
+      singleton.entries.delete(entryId);
+      if (singleton.activeEntryId === entryId) {
+        // 首目录卸载时若仍有其它目录在册，平滑移交活动 ctx，不中断桥连接。
+        activeEntry();
       }
-      if (retryTimer !== undefined) {
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
+      if (singleton.entries.size === 0) {
+        singleton.closed = true;
+        dropFromRegistry();
+        shutdownConnection();
       }
-      try {
-        socket?.destroy();
-      } catch {
-        /* already closed */
-      }
-      void closed;
     };
+  };
+
+  registry.set(configPath, singleton);
+  return singleton;
+}
+
+export default {
+  id: "tuvis.opencode.bridge",
+  async setup(ctx) {
+    const configPath = resolveConfigPath();
+    const registry = getRegistry();
+    // v2.4.3 `PluginInput.directory` 是插件工作目录；旧版本才在 `ctx.location`。
+    const location = canonical(ctx?.directory ?? ctx?.location?.directory ?? process.cwd());
+    let singleton = registry.get(configPath);
+    if (!singleton || singleton.closed || singleton.retired) {
+      singleton = createSingleton(registry, configPath);
+    }
+    return singleton.attach(ctx, location, MODULE_TOKEN);
   },
 };

@@ -34,9 +34,9 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)] // settings 命令消费；#[path] 引入的测试编译单元内未见使用
 pub const PLUGIN: &[u8] = include_bytes!("opencode_tui_route.mjs");
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(dead_code)] // settings 命令消费
-pub(crate) fn windows_plugin_asset() -> &'static (String, String) {
+pub(crate) fn plugin_asset() -> &'static (String, String) {
     static ASSET: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     ASSET.get_or_init(|| {
         let id = digest(PLUGIN);
@@ -218,10 +218,10 @@ pub fn status_at(root: &Path, expected: &[u8]) -> Result<InstallStatus, String> 
     Ok(observer_file_status(root, expected)?.0)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(dead_code)]
-pub(crate) fn windows_status_at(root: &Path) -> Result<(InstallStatus, Option<String>), String> {
-    let (status, owned) = observer_file_status(root, windows_plugin_asset().1.as_bytes())?;
+pub(crate) fn status_with_id_at(root: &Path) -> Result<(InstallStatus, Option<String>), String> {
+    let (status, owned) = observer_file_status(root, plugin_asset().1.as_bytes())?;
     let id = owned.as_deref().and_then(|file| {
         std::str::from_utf8(file).ok()?.lines().find_map(|line| {
             let id = line

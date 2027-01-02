@@ -24,6 +24,12 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import {
+  displaySessionSummary,
+  displaySessionTitle,
+  hasOpenCodeWindowPid,
+  openCodeMultiWindowIds,
+} from "@/lib/sessionWindow";
 import CreateSessionSheet from "./CreateSessionSheet";
 import logoLight from "./assets/logo-light.png";
 import logoDark from "./assets/logo-dark.png";
@@ -58,6 +64,7 @@ import {
   formatTransition,
   sessionIdentityKey,
   sortChipsByActivity,
+  unknownWindow,
   windowGeneration,
   type ToolFilter,
 } from "./board-logic";
@@ -150,6 +157,8 @@ interface TransitionBanner {
   text: string;
 }
 
+type SnapshotSource = "rest" | "sse" | "refresh";
+
 interface PendingArchive {
   owner: symbol;
   confirmed: boolean;
@@ -168,16 +177,88 @@ function isNewerSnapshot(
   );
 }
 
+// 每张在板卡片保留一个独立水位。历史上已下板或尚未确认的目标才竞争 256 个槽位。
+// OpenCode 的键还用于 pending 核对，必须保留其无损代际。
+function transitionTarget(row: Session | TransitionEvent): string {
+  const id = "sessionId" in row ? row.sessionId : row.id;
+  return row.agentType === "opencode"
+    ? JSON.stringify([id, row.pid, windowGeneration(row)])
+    : JSON.stringify([row.agentType, id, row.dshInstanceId, row.pid]);
+}
+
+class BoardTransitionVersions {
+  private visible = new Set<string>();
+  private readonly latest = new Map<string, { agent: AgentType; version: number }>();
+  private readonly evictedThrough = new Map<AgentType, number>();
+
+  reset() {
+    this.visible.clear();
+    this.latest.clear();
+    this.evictedThrough.clear();
+  }
+
+  replaceRows(rows: Session[], version: number | null) {
+    const next = new Set<string>();
+    for (const row of rows) {
+      const key = transitionTarget(row);
+      next.add(key);
+      // 仅在新入板时继承对应工具的历史淘汰水位，防止低版补卡给过期事件续期。
+      // 此后其它目标的淘汰不会再推高这张卡的水位。
+      const floor = this.evictedThrough.get(row.agentType);
+      if (floor !== undefined && !this.visible.has(key) && !this.latest.has(key)) {
+        this.latest.set(key, { agent: row.agentType, version: floor });
+      }
+    }
+    this.visible = next;
+    // 全量快照已拦截更旧版本，删除水位时不推进历史淘汰门。
+    if (version !== null) {
+      for (const [key, entry] of this.latest) {
+        if (entry.version < version) this.latest.delete(key);
+      }
+    }
+    this.trimHistory();
+  }
+
+  accept(key: string, agent: AgentType, version: number, pending: boolean) {
+    const previous = this.latest.get(key);
+    if (previous && (version < previous.version || (version === previous.version && !pending))) {
+      return false;
+    }
+    if (!previous && !this.visible.has(key) && version <= (this.evictedThrough.get(agent) ?? -1)) {
+      return false;
+    }
+    this.latest.set(key, { agent, version });
+    if (!previous && !this.visible.has(key)) this.trimHistory();
+    return true;
+  }
+
+  private trimHistory() {
+    if (this.latest.size <= 256) return;
+    const history = [...this.latest].filter(([key]) => !this.visible.has(key));
+    if (history.length <= 256) return;
+    // Map.set 更新版本不会移动插入位置。按版本淘汰，且旧工具的历史不能抑制其他工具。
+    history.sort(([, a], [, b]) => a.version - b.version);
+    for (const [key, { agent, version }] of history.slice(0, history.length - 256)) {
+      this.latest.delete(key);
+      this.evictedThrough.set(agent, Math.max(this.evictedThrough.get(agent) ?? -1, version));
+    }
+  }
+}
+
 function transitionIdentity(ev: TransitionEvent): string | null {
+  if (!Number.isSafeInteger(ev.snapshotVersion) || (ev.snapshotVersion ?? -1) < 0) return null;
+  if (ev.agentType !== "opencode") {
+    return JSON.stringify([
+      ev.bootId,
+      ev.snapshotVersion,
+      ev.agentType,
+      ev.sessionId,
+      ev.dshInstanceId,
+      ev.pid,
+    ]);
+  }
   const generation = windowGeneration(ev);
-  if (
-    ev.agentType !== "opencode" ||
-    typeof generation !== "string" ||
-    ev.pid === undefined ||
-    !Number.isSafeInteger(ev.snapshotVersion) ||
-    (ev.snapshotVersion ?? -1) < 0
-  )
-    return null;
+  if (typeof generation !== "string" || ev.pid === undefined) return null;
   return JSON.stringify([
     ev.bootId ?? "",
     ev.snapshotVersion,
@@ -271,6 +352,8 @@ interface BoardProps {
    *  上报当前会话列表。App 据此把进入详情时定格的 selected 快照按会话身份对齐到
    *  活会话——停留详情页期间状态自动更新（红卡/总结横幅自动切换），不另起轮询 */
   onSessionsChanged?: (sessions: Session[]) => void;
+  /** 已通过主机、启动代和版本校验的每一张全量快照。React 合帧前保留原窗失联事实。 */
+  onAcceptedSnapshot?: (sessions: Session[]) => void;
   /** R08：原创建请求是否仍在跟踪。App 持有该生命周期，Sheet 关闭只隐藏。 */
   createRequestActive?: boolean;
   onCreateRequestActiveChange?: (active: boolean) => void;
@@ -293,6 +376,7 @@ export default function Board({
   selectedSessionKey = null,
   onOpenHistory,
   onSessionsChanged,
+  onAcceptedSnapshot,
   onHostIdentity,
   createRequestActive,
   onCreateRequestActiveChange,
@@ -486,7 +570,7 @@ export default function Board({
   const responseGenerationRef = useRef(0);
   const dataRevisionRef = useRef(0);
   /** C04：身份未对齐的最近一份快照/REST 载荷；/host 确认同主后消费，否则丢弃。 */
-  const pendingHostSourceRef = useRef<"rest" | "sse">("rest");
+  const pendingHostSourceRef = useRef<SnapshotSource>("rest");
   const pendingHostDataRef = useRef<SessionsResponse | null>(null);
   const hostConflictRef = useRef(false);
   const hostConflictRevisionRef = useRef(0);
@@ -501,8 +585,7 @@ export default function Board({
     new Map<string, { event: TransitionEvent; expires: number; identity: string }>()
   );
   const consumedTransitionsRef = useRef(new Map<string, number>());
-  const targetVersionRef = useRef(new Map<string, number>());
-  const saturatedVersionRef = useRef<number | null>(null);
+  const [transitionVersions] = useState(() => new BoardTransitionVersions());
   const reconcileTransitionsRef = useRef<(snapshot: SessionsResponse) => void>(() => {});
   // 归档时关闭旧 EventSource；闭包捕获旧代次的晚到回调直接丢弃。
   const eventGenerationRef = useRef(0);
@@ -825,7 +908,7 @@ export default function Board({
    * - 缺失、空值或空字符串：身份不可确认，不暂存也不消费。
    */
   const acceptHostPayload = useCallback(
-    (payload: SessionsResponse, source: "rest" | "sse" = "rest"): boolean => {
+    (payload: SessionsResponse, source: SnapshotSource = "rest"): boolean => {
       const hostId = payload.hostId;
       // C04：进入冲突/待复核时冻结持久写入——旧确认主机的 persistFingerprint 不能
       // 继续把用户在重确认窗口里的偏好动作写进旧槽位。动作本身仍进 early 缓冲，
@@ -869,14 +952,13 @@ export default function Board({
     appliedVersionRef.current = null;
     pendingTransitionsRef.current.clear();
     consumedTransitionsRef.current.clear();
-    targetVersionRef.current.clear();
-    saturatedVersionRef.current = null;
+    transitionVersions.reset();
     lastChimed.current.clear();
     lastFlapNotified.current.clear();
     for (const timer of bannerTimers.current.values()) clearTimeout(timer);
     bannerTimers.current.clear();
     setBanners([]);
-  }, []);
+  }, [transitionVersions]);
   const resetSnapshotHost = useCallback(() => {
     resetSnapshotState();
     retiredBootsRef.current.clear();
@@ -893,7 +975,7 @@ export default function Board({
       clearError = false,
       full = true,
       local = false,
-      source: "rest" | "sse" = "rest"
+      source: SnapshotSource = "rest"
     ) => {
       if (
         full &&
@@ -941,9 +1023,15 @@ export default function Board({
           : {
               ...snapshot,
               sessions,
-              totalCount: sessions.length,
-              waitingCount: sessions.filter((session) => session.status === "waiting").length,
+              totalCount: sessions.filter((session) => !session.windowDisconnected).length,
+              waitingCount: sessions.filter(
+                (session) => !session.windowDisconnected && session.status === "waiting"
+              ).length,
             };
+      if (full) {
+        transitionVersions.replaceRows(scoped.sessions, version);
+        onAcceptedSnapshot?.(scoped.sessions);
+      }
       if (!local) remoteDataRef.current = scoped;
       const visible = applyPendingArchives(scoped, pendingArchivesRef.current);
       dataRef.current = visible;
@@ -954,16 +1042,16 @@ export default function Board({
       if (clearError) setLoadError(false);
       return true;
     },
-    [resetSnapshotState]
+    [resetSnapshotState, transitionVersions, onAcceptedSnapshot]
   );
 
   /** SSE 首帧快照（也是断线重连后的基线校正）：全量替换看板数据 */
   const handleSnapshot = useCallback(
-    (s: SessionsResponse) => {
+    (s: SessionsResponse, source: "sse" | "refresh") => {
       // C04：身份未对齐的快照先暂存，等 /host 确认后再决定消费或丢弃。
-      if (!acceptHostPayload(s, "sse")) return;
+      if (!acceptHostPayload(s, source)) return;
       notifyPairedOnce();
-      commitData(s, true, true, false, "sse");
+      commitData(s, true, true, false, source);
     },
     [acceptHostPayload, commitData, notifyPairedOnce]
   );
@@ -1138,39 +1226,17 @@ export default function Board({
       // 先取当前快照，避免后续 commitData 改变 dataRef 后重复判断。
       const current = dataRef.current;
       const eventGeneration = windowGeneration(ev);
-      if (
-        identity &&
-        version !== null &&
-        typeof eventGeneration === "string" &&
-        ev.pid !== undefined
-      ) {
-        const target = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
-        const previous = targetVersionRef.current.get(target);
+      if (identity && version !== null) {
+        const target = transitionTarget(ev);
         if (
-          previous !== undefined &&
-          (version < previous ||
-            (version === previous && !pendingTransitionsRef.current.has(target)))
+          !transitionVersions.accept(
+            target,
+            ev.agentType,
+            version,
+            pendingTransitionsRef.current.has(target)
+          )
         )
           return;
-        if (
-          previous === undefined &&
-          saturatedVersionRef.current !== null &&
-          version <= saturatedVersionRef.current
-        )
-          return;
-        targetVersionRef.current.set(target, version);
-        if (targetVersionRef.current.size > 256) {
-          const first = targetVersionRef.current.keys().next().value;
-          if (first !== undefined) {
-            const evictedVersion = targetVersionRef.current.get(first);
-            targetVersionRef.current.delete(first);
-            if (evictedVersion !== undefined)
-              saturatedVersionRef.current = Math.max(
-                saturatedVersionRef.current ?? evictedVersion,
-                evictedVersion
-              );
-          }
-        }
       }
       const sameSidRows =
         current?.sessions.filter(
@@ -1209,7 +1275,7 @@ export default function Board({
         );
       const resolvedEventKey = currentEventKey ? boardSessionKey(currentEventKey) : eventKey;
       if (identity && typeof eventGeneration === "string" && ev.pid !== undefined) {
-        const pendingKey = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
+        const pendingKey = transitionTarget(ev);
         const old = pendingTransitionsRef.current.get(pendingKey);
         if (old?.identity === identity && old.expires <= now) {
           pendingTransitionsRef.current.delete(pendingKey);
@@ -1225,6 +1291,7 @@ export default function Board({
           consumedTransitionsRef.current.set(old.identity, now + 35_000);
         }
       }
+      if (sameFullVersion && !currentEventKey) return;
       if (
         sameFullVersion &&
         currentEventKey &&
@@ -1241,11 +1308,12 @@ export default function Board({
       if (
         identity &&
         !currentEventKey &&
+        ev.agentType === "opencode" &&
         typeof eventGeneration === "string" &&
         ev.pid !== undefined &&
         Object.prototype.hasOwnProperty.call(STATUS_COLOR_KIND, ev.to)
       ) {
-        const pendingKey = JSON.stringify([ev.sessionId, ev.pid, eventGeneration]);
+        const pendingKey = transitionTarget(ev);
         const old = pendingTransitionsRef.current.get(pendingKey);
         if (old?.identity === identity) return;
         if (!old || (old.event.snapshotVersion ?? -1) < (version ?? -1)) {
@@ -1340,7 +1408,7 @@ export default function Board({
       if (identity) consumedTransitionsRef.current.set(identity, now + 35_000);
       notifyTransition(ev);
     },
-    [acceptHostPayload, commitData, notifyTransition, invalidatePairing]
+    [acceptHostPayload, commitData, notifyTransition, invalidatePairing, transitionVersions]
   );
 
   /** 卡片关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀，进历史归档）；
@@ -1560,18 +1628,16 @@ export default function Board({
       syncInitialEventEpochRef.current = () => {
         if (generation === eventGenerationRef.current) epochAtConnection = currentPairingEpoch();
       };
+      const receiveSnapshot = (snapshot: SessionsResponse, source: "sse" | "refresh") => {
+        if (generation !== eventGenerationRef.current || !isPairingEpochCurrent(epochAtConnection))
+          return;
+        handleSnapshot(snapshot, source);
+        // 首拍可能触发 null→paired 的合法代际推进；连接仍属这次新配对，
+        // 后续事件跟随刚确认的代际。A→B 则会在上面的检查直接丢弃。
+        epochAtConnection = currentPairingEpoch();
+      };
       eventStopRef.current = connectEvents(
-        (snapshot) => {
-          if (
-            generation !== eventGenerationRef.current ||
-            !isPairingEpochCurrent(epochAtConnection)
-          )
-            return;
-          handleSnapshot(snapshot);
-          // 首拍可能触发 null→paired 的合法代际推进；连接仍属这次新配对，
-          // 后续事件跟随刚确认的代际。A→B 则会在上面的检查直接丢弃。
-          epochAtConnection = currentPairingEpoch();
-        },
+        (snapshot) => receiveSnapshot(snapshot, "sse"),
         (event) => {
           if (
             generation !== eventGenerationRef.current ||
@@ -1588,15 +1654,14 @@ export default function Board({
             return;
           degradedRef.current = true;
           setDegraded(true);
-        }
+        },
+        (snapshot) => receiveSnapshot(snapshot, "refresh")
       );
     };
     stopEventsRef.current = stopEvents;
     startEventsRef.current = startEvents;
     startEvents();
-    // 30s 低频对账（Critical 评审修复）：transition 只更新已存在卡（watcher 对**新增**
-    // 会话不发事件），SSE 模式又无周期快照——新会话的成员资格（上卡/下卡）在事件流里
-    // 是冻结的。低频 tick 全量拉取兜底；in-flight 守卫 / 403→onUnpaired / 错误横幅语义
+    // 30s 低频对账：原窗变化之外的新会话仍可能没有跃迁或全帧，用低频 tick 全量拉取兜底；in-flight 守卫 / 403→onUnpaired / 错误横幅语义
     // 由 tick 单点保留。降级后本 interval 与 3s 轮询并存无害（tick 幂等 + in-flight 守卫
     // 防重叠），不为此引入 degraded 分支——那会让本 effect 重跑、SSE 重连，得不偿失
     const reconcile = setInterval(() => void tick(), RECONCILE_MS);
@@ -2202,17 +2267,28 @@ export default function Board({
   }, [chipsSignature]);
 
   // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
-  const sessionTitle = (s: Session) => s.title ?? i18n.t("mobile.board.untitled");
-  const unknownWindow = (s: Session) =>
-    s.windowIdentity !== undefined &&
-    !(
-      (s as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ?? s.lastActivityAt !== ""
+  const multiWindowIds = openCodeMultiWindowIds(filteredSessions);
+  const windowLabel = (s: Session) =>
+    hasOpenCodeWindowPid(s) && (!s.lastActivityAt || multiWindowIds.has(s.id))
+      ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
+      : "";
+  const sessionTitle = (s: Session) =>
+    displaySessionTitle(s, i18n.t) ?? i18n.t("mobile.board.untitled");
+  const windowStatusLabel = (s: Session) =>
+    i18n.t(
+      s.windowDisconnected
+        ? "sessions.disconnected"
+        : unknownWindow(s)
+          ? "mobile.status.windowUnknown"
+          : STATUS_LABEL_KEYS[s.status]
     );
   const statusText = (s: Session) =>
-    `${i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+    `${windowStatusLabel(s)}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+  const accessibleTitle = (s: Session) =>
+    [sessionTitle(s), windowLabel(s)].filter(Boolean).join(" · ");
   // 主按钮可达名：标题 + 状态（紧凑行不显示完整状态文字，靠这里与 title 提供）
   const openSessionLabel = (s: Session) =>
-    i18n.t("mobile.board.openSessionAria", { title: sessionTitle(s), status: statusText(s) });
+    i18n.t("mobile.board.openSessionAria", { title: accessibleTitle(s), status: statusText(s) });
 
   // 完整卡片的状态行：文字徽标 + 未读后缀（等待与未读可同时出现）
   const renderStatusBadge = (s: Session) => (
@@ -2228,7 +2304,7 @@ export default function Board({
           !unknownWindow(s) && s.status === "waiting" ? "animate-pulse" : ""
         }`}
       />
-      {i18n.t(unknownWindow(s) ? "mobile.status.windowUnknown" : STATUS_LABEL_KEYS[s.status])}
+      {windowStatusLabel(s)}
       {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
     </span>
   );
@@ -2238,7 +2314,7 @@ export default function Board({
   const renderPinAction = (s: Session) => {
     const pinned = isSessionPinned(preferences.pinned, s);
     const label = i18n.t(pinned ? "mobile.board.unpinAria" : "mobile.board.pinAria", {
-      title: sessionTitle(s),
+      title: accessibleTitle(s),
     });
     return (
       <button
@@ -2294,6 +2370,8 @@ export default function Board({
     const edge =
       theme === "dark" ? TOOL_BRAND_COLORS_DARK[s.agentType] : TOOL_BRAND_COLORS[s.agentType];
     const title = sessionTitle(s);
+    const summary = displaySessionSummary(s, i18n.t);
+    const label = windowLabel(s);
     const selected = selectedSessionKey === boardSessionKey(s);
     return (
       <li
@@ -2363,9 +2441,7 @@ export default function Board({
             </span>
             <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
             <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
-              {s.windowIdentity && !s.lastActivityAt
-                ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
-                : formatRelativeTime(s.lastActivityAt, now)}
+              {label && !s.lastActivityAt ? label : formatRelativeTime(s.lastActivityAt, now)}
             </span>
           </span>
           {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
@@ -2375,12 +2451,17 @@ export default function Board({
           >
             {title}
           </span>
-          {s.lastMessage && (
+          {summary && (
             <span className="board-full-card-detail mt-0.5 block truncate text-xs text-[var(--mut)] [@media(pointer:coarse)]:pr-[5.75rem]">
-              {s.lastMessage}
+              {summary}
             </span>
           )}
           {renderStatusBadge(s)}
+          {label && s.lastActivityAt && (
+            <span className="ml-2 text-xs whitespace-nowrap text-[var(--mut)] tabular-nums">
+              {label}
+            </span>
+          )}
         </button>
         <span className="board-full-card-actions absolute top-2 right-2 flex items-center gap-0.5">
           {renderPinAction(s)}
@@ -2398,6 +2479,7 @@ export default function Board({
     const tool = i18n.t(TOOL_LABEL_KEYS[s.agentType]);
     const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
     const title = sessionTitle(s);
+    const label = windowLabel(s);
     const openLabel = openSessionLabel(s);
     const selected = selectedSessionKey === boardSessionKey(s);
     return (
@@ -2455,10 +2537,11 @@ export default function Board({
               </span>
             )}
           </span>
-          <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
-            {s.windowIdentity && !s.lastActivityAt
-              ? i18n.t("mobile.status.windowLabel", { pid: s.pid })
-              : formatRelativeTime(s.lastActivityAt, now)}
+          <span className="shrink-0 text-right font-mono text-[11px] text-[var(--mut)]">
+            {(!label || s.lastActivityAt) && (
+              <span className="block">{formatRelativeTime(s.lastActivityAt, now)}</span>
+            )}
+            {label && <span className="block">{label}</span>}
           </span>
         </button>
         {renderPinAction(s)}

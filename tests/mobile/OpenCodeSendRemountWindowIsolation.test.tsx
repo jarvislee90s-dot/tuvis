@@ -44,6 +44,9 @@ it("存储不可写且无权威动作列表时阻止发送并提示原因", asyn
           revision: 1,
           complete: true,
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           readCapabilities: { readActionList: false, readOutbox: true },
           messages: [],
           pending: [],
@@ -88,7 +91,10 @@ it("发送锚持久化后写入失败，重挂同窗口仍核对并锁定，其�
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+      if (
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions") &&
+        init?.method === "POST"
+      ) {
         const id = JSON.parse(String(init.body)).actionId;
         posts.push(id);
         if (posts.length === 1) {
@@ -109,6 +115,9 @@ it("发送锚持久化后写入失败，重挂同窗口仍核对并锁定，其�
           revision: 1,
           complete: true,
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           readCapabilities: { readActionList: true },
           messages: [],
           pending: [],
@@ -185,7 +194,10 @@ it("重挂窗口 A 时只读核对后台已确认的原发送且不影响同会�
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+      if (
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions") &&
+        init?.method === "POST"
+      ) {
         posts.push(JSON.parse(String(init.body)).actionId);
         return new Promise<Response>(() => {});
       }
@@ -197,6 +209,9 @@ it("重挂窗口 A 时只读核对后台已确认的原发送且不影响同会�
           revision: 1,
           complete: true,
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           readCapabilities: { readActionList: true },
           messages: [],
           pending: [],

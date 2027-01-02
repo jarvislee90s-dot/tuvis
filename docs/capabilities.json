@@ -1,6 +1,6 @@
 {
   "$comment": "能力矩阵唯一维护源。中英 README 由 pnpm sync:capabilities 生成；官网按同名应用 tag 同步此文件。支持状态、名称、备注和单元格说明只在此修改。",
-  "updated": "2026-12-20",
+  "updated": "2026-12-31",
   "legend": {
     "yes": "✅ 支持",
     "partial": "◐ 部分",
@@ -168,8 +168,8 @@
             "dsh": "yes",
             "openclaw": "no"
           },
-          "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex App 优先 Desktop IPC，不可用时走官方原生队列 `codex queue`（支持文本、路径附件与忙时本地队列；macOS 另提供极窄 AX 停止/继续，Windows 零 UIA），OpenCode 走官方原生通道（macOS 全量；Windows 为已登记 OpenCode v2.4.3 托管服务的逐操作准入，显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
-          "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex App prefers Desktop IPC and falls back to the official native `codex queue` channel (text, workspace path attachments and busy local queue; macOS adds narrow AX stop/continue while Windows stays zero-UIA); OpenCode uses the official native channel (complete on macOS; per-operation admission for the registered OpenCode v2.4.3 managed service on Windows, with explicit `--server` read-only); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
+          "note": "一行代表「手机端能对会话发消息并控制」。**接入方式各工具不同，不单列**：Claude Code / Codex CLI / Kimi Code 走终端注入（试验性），Codex App 优先 Desktop IPC，不可用时走官方原生队列 `codex queue`（支持文本、路径附件与忙时本地队列；macOS 另提供极窄 AX 停止/继续，Windows 零 UIA），OpenCode 走官方原生通道（macOS 与 Windows 按原窗口和操作分别核验，Windows 显式 `--server` 只读），ZCode 走官方桥接，dsh 走原生通道。OpenClaw / WorkBuddy 为黑盒形态，无外部写通道，只能看板监控。各工具具体可做什么以界面实际显示为准。",
+          "noteEn": "One row means \"the phone can send messages to a session and control it\". **Access methods differ per tool and are not split into rows**: Claude Code / Codex CLI / Kimi Code use terminal injection (experimental); Codex App prefers Desktop IPC and falls back to the official native `codex queue` channel (text, workspace path attachments and busy local queue; macOS adds narrow AX stop/continue while Windows stays zero-UIA); OpenCode uses the official native channel (each action is checked against the original window on macOS and Windows, with explicit `--server` read-only on Windows); ZCode uses the official bridge; dsh uses native controls. OpenClaw / WorkBuddy are black-box builds with no external write channel and remain monitor-only. What each tool can actually do is whatever the UI shows."
         },
         {
           "name": "手机 · 新建会话",
@@ -332,8 +332,8 @@
         "en": "CLI terminal injection / App Desktop IPC · native queue"
       },
       "opencode": {
-        "zh": "原生通道 · Windows 逐操作",
-        "en": "native · per-operation on Windows"
+        "zh": "原生通道 · 逐窗逐操作核验",
+        "en": "native · checked per window and action"
       },
       "kimi": {
         "zh": "终端注入（试验性）",
@@ -381,8 +381,8 @@
       "en": "The remote workspace brings messaging, queues, questions and approvals together. Available actions depend on the tool, platform and session. Claude Code supports terminal questions and approvals. Kimi Code shows read-only model and reasoning settings on macOS. ZCode offers session settings and stop controls through its official bridge. WorkBuddy sessions are read-only. OpenClaw supports board monitoring only."
     },
     "opencodePlatform": {
-      "zh": "OpenCode 原生通道支持排队、停止、问答和审批，模型只读。Windows 仅对已登记的 v2.4.3 托管服务（普通 `opencode` 启动）逐项开放写入，显式 `--server` 只读。Windows 历史恢复及部分操作待实机验证。",
-      "en": "OpenCode supports native queuing, stopping, questions and approvals. The model is read-only. On Windows, individual writes require a registered v2.4.3 managed service launched with plain `opencode`. Explicit `--server` sessions are read-only. Windows history restore and some actions await on-device verification."
+      "zh": "OpenCode 在 macOS 和 Windows 上分别核验发送、停止、问答和审批。忙时消息在兔维斯本地排队。Windows 显式 `--server` 只读。",
+      "en": "On macOS and Windows, Tuvis checks OpenCode sending, stopping, questions and approvals separately. Busy sessions queue messages locally in Tuvis. Explicit `--server` sessions on Windows are read-only."
     }
   }
 }

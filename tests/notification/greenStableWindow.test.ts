@@ -189,3 +189,62 @@ describe("绿灯稳定窗（GREEN_STABLE_MS）", () => {
     expect(greenNotices()).toBe(2);
   });
 });
+
+it("OpenCode 同 SID 双窗独立播报，退窗和未知态不冒报完成", async () => {
+  renderHook(() => useNotification());
+  await drain();
+  const mk = (identity: string, status: string, known = true) => ({
+    ...mkSession("same", status),
+    agentType: "opencode",
+    windowIdentity: identity,
+    projectName: identity,
+    runtimeStateKnown: known,
+  });
+  setSessions([mk("A", "processing"), mk("B", "processing")]);
+  await drain();
+  setSessions([mk("A", "idle"), mk("B", "idle")]);
+  await advance(GREEN_STABLE_MS);
+  await drain();
+  expect(greenNotices()).toBe(2);
+  setSessions([mk("C", "processing"), mk("D", "processing")]);
+  await drain();
+  setSessions([mk("C", "idle"), mk("D", "idle", false)]);
+  await drain();
+  setSessions([mk("D", "idle", false)]);
+  await advance(GREEN_STABLE_MS);
+  expect(greenNotices()).toBe(2);
+});
+
+it.each([false, true])(
+  "旧帧通知迟到不能清掉新窗的运行状态或定时器（已排绿窗=%s）",
+  async (scheduled) => {
+    renderHook(() => useNotification());
+    await drain();
+    const row = (identity: string, status: string) => ({
+      ...mkSession("same", status),
+      agentType: "opencode",
+      windowIdentity: identity,
+      projectName: identity,
+      runtimeStateKnown: true,
+    });
+    setSessions([row("A", "processing")]);
+    await drain();
+    let complete!: () => void;
+    const pause = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    invokeMock.mockImplementationOnce(() => pause);
+    setSessions([row("A", "waiting")]);
+    await drain();
+    setSessions([row("B", "processing")]);
+    await drain();
+    if (scheduled) setSessions([row("B", "idle")]);
+    complete();
+    await drain();
+    if (!scheduled) setSessions([row("B", "idle")]);
+    await advance(GREEN_STABLE_MS);
+    await drain();
+    expect(greenNotices()).toBe(1);
+    expect(sendNotificationMock.mock.calls[0][0].title).toContain("B");
+  }
+);

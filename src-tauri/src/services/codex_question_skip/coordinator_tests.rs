@@ -2831,7 +2831,7 @@ async fn cr1_settlement_continuation_cap_stops_rebuild_and_keeps_pending_guard()
             attempts as usize
         );
         let exiting = coordinator.test_settlement_task_handle(ACTION);
-        let next = (attempts < 3).then(&arm_hold);
+        let next = (attempts < 3).then(arm_hold);
         coordinator.retry_settlement(ACTION);
         proceed.notify_one();
         timeout(budget, async {

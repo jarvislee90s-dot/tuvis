@@ -1,3 +1,4 @@
+import { resetAnchorCleanupForTests, trackAnchorCleanup } from "./opencodeAnchorCleanup";
 // OpenCode 原生动作的**恢复锚**（G3）：answer / decide 提交一开始就落一条本机会话锚，
 // 让「结果未确认」的动作在卡片卸载、页面刷新、换会话再回来之后仍有一个只读核对入口。
 //
@@ -42,15 +43,40 @@ export const ANCHOR_AUTO_REREAD_MS = 20_000;
 /** 同页内的变更事件（`detail.sessionId`）：面板据此即时重读，不依赖 pending 卡片生命周期。 */
 export const ACTION_ANCHOR_CHANGED_EVENT = "tuvis:opencode-action-anchor-changed";
 
+// 只在同页可信代码内传递已获证的动作结论。DOM 变更通知仍只用于重读，不能充当回执。
+// 重挂后由当前实例按原窗、会话和原 ID 清展示缓存，旧实例不回填提示或草稿。
+type ConclusionListener = (sessionId: string, actionId: string, windowIdentity?: string) => void;
+const conclusions = new Set<ConclusionListener>();
+export function subscribeActionConclusions(listener: ConclusionListener) {
+  conclusions.add(listener);
+  return () => {
+    conclusions.delete(listener);
+  };
+}
+export function publishActionConclusion(
+  sessionId: string,
+  actionId: string,
+  windowIdentity?: string
+) {
+  for (const listener of conclusions) listener(sessionId, actionId, windowIdentity);
+}
+
 // 绑定只留在进程内；从存储恢复的锚归属未知，必须保守阻止相同操作。
 const anchorBindings = new Map<string, string>();
+// 终态删除失败的旧副本不能在当前页复活。刷新后仍按原 ID 向账本核对。
+const concludedInMemory = new Map<string, Set<string>>();
+// 从 F5 恢复的记录没有 pendingInMemory 副本。读失败须维持最近一次完整读取的锁。
+const lastReadable = new Map<string, Map<string, OpenCodeActionAnchor>>();
 const pendingInMemory = new Map<string, Map<string, OpenCodeActionAnchor>>();
 
 /** 仅用于测试用例之间隔离模块状态，生产运行不可清除未决锁。 */
 export function resetActionAnchorMemoryForTests(): void {
   if (import.meta.env.MODE !== "test") return;
   anchorBindings.clear();
+  concludedInMemory.clear();
+  resetAnchorCleanupForTests();
   pendingInMemory.clear();
+  lastReadable.clear();
 }
 
 export function rememberActionBinding(actionId: string, binding: string): void {
@@ -69,6 +95,25 @@ export function rememberActionBinding(actionId: string, binding: string): void {
  *
  *  绑定判据不变：进程内记录的真实绑定优先（同窗不同绑定不锁）；重载后绑定未知时
  *  回落调用方绑定——同窗的旧锚因此仍保守阻止同类操作（不重发纪律）。 */
+export function findUnresolvedAction(
+  sessionId: string,
+  kind: OpenCodeActionAnchorKind,
+  targetId: string,
+  binding: string,
+  windowIdentity?: string
+): OpenCodeActionAnchor | undefined {
+  return [
+    ...(pendingInMemory.get(sessionId)?.values() ?? []),
+    ...readActionAnchors(sessionId),
+  ].find(
+    (anchor) =>
+      anchor.kind === kind &&
+      (kind === "set_agent" || anchor.targetId === targetId) &&
+      (windowIdentity === undefined || anchor.windowIdentity === windowIdentity) &&
+      (anchorBindings.get(anchor.actionId) ?? binding) === binding
+  );
+}
+
 export function hasUnresolvedAction(
   sessionId: string,
   kind: OpenCodeActionAnchorKind,
@@ -76,16 +121,7 @@ export function hasUnresolvedAction(
   binding: string,
   windowIdentity?: string
 ): boolean {
-  return [
-    ...(pendingInMemory.get(sessionId)?.values() ?? []),
-    ...readActionAnchors(sessionId),
-  ].some(
-    (anchor) =>
-      anchor.kind === kind &&
-      (kind === "set_agent" || anchor.targetId === targetId) &&
-      (windowIdentity === undefined || anchor.windowIdentity === windowIdentity) &&
-      (anchorBindings.get(anchor.actionId) ?? binding) === binding
-  );
+  return !!findUnresolvedAction(sessionId, kind, targetId, binding, windowIdentity);
 }
 
 /** 该会话的 storage 键（按会话隔离；键本身不含任何凭据）。 */
@@ -144,25 +180,44 @@ function capByWindow(anchors: OpenCodeActionAnchor[]): OpenCodeActionAnchor[] {
     .sort((a, b) => a.at - b.at);
 }
 
-/** 读取本会话的锚（损坏/不可用/非数组一律按空处理；同一 actionId 只留第一条）。 */
+// 清理后的校验读同样是有效快照。先保存它，再通知 UI，避免通知后的下一次读取又失败。
+function rememberReadable(sessionId: string, rows: Map<string, OpenCodeActionAnchor>) {
+  if (rows.size) lastReadable.set(sessionId, new Map(rows));
+  else lastReadable.delete(sessionId);
+}
+
+/** 展示与锁判据共用同一组可证记录。只有有效的全量结果才可替换旧快照。 */
 export function readActionAnchors(sessionId: string): OpenCodeActionAnchor[] {
   const merged = new Map<string, OpenCodeActionAnchor>();
+  let complete = false;
   try {
-    const raw = safeStorage()?.getItem(actionAnchorStorageKey(sessionId));
-    const parsed: unknown = raw == null ? [] : JSON.parse(raw);
+    const storage = safeStorage();
+    if (!storage) throw Error("storage unavailable");
+    const raw = storage.getItem(actionAnchorStorageKey(sessionId));
+    const parsed: unknown = raw === null ? [] : JSON.parse(raw);
     if (Array.isArray(parsed)) {
+      complete = true;
       for (const item of parsed) {
         const anchor = normalizeAnchor(item);
-        if (anchor && !merged.has(anchor.actionId)) merged.set(anchor.actionId, anchor);
+        if (!anchor) complete = false;
+        else if (!merged.has(anchor.actionId)) merged.set(anchor.actionId, anchor);
       }
     }
   } catch {
-    // 存储损坏或不可用时仍展示内存中的恢复锚。
+    // 读取中断不是空清单。
+  }
+  if (complete) {
+    rememberReadable(sessionId, merged);
+  } else {
+    for (const [id, anchor] of lastReadable.get(sessionId) ?? [])
+      if (!merged.has(id)) merged.set(id, anchor);
   }
   for (const anchor of pendingInMemory.get(sessionId)?.values() ?? []) {
     merged.set(anchor.actionId, anchor);
   }
-  return capByWindow([...merged.values()]);
+  return capByWindow(
+    [...merged.values()].filter((item) => !concludedInMemory.get(sessionId)?.has(item.actionId))
+  );
 }
 
 /** 写前读取必须完整成功，不能用展示层的容错结果覆盖其他窗口。 */
@@ -176,13 +231,14 @@ function readWritableAnchors(storage: Storage, sessionId: string): OpenCodeActio
     if (!anchor) throw new Error("invalid anchor");
     merged.set(anchor.actionId, anchor);
   }
+  rememberReadable(sessionId, merged);
   for (const anchor of pendingInMemory.get(sessionId)?.values() ?? [])
     merged.set(anchor.actionId, anchor);
   return [...merged.values()];
 }
 
 /** 广播变更（无可用的 window 时静默：模块在纯 node 测试里也能安全调用）。 */
-function emitChanged(sessionId: string): void {
+function emitChanged(sessionId: string, localOnly = false): void {
   try {
     const target = globalThis as unknown as {
       dispatchEvent?: (event: Event) => boolean;
@@ -191,7 +247,7 @@ function emitChanged(sessionId: string): void {
     if (typeof target.dispatchEvent !== "function") return;
     if (typeof target.CustomEvent !== "function") return;
     target.dispatchEvent(
-      new target.CustomEvent(ACTION_ANCHOR_CHANGED_EVENT, { detail: { sessionId } })
+      new target.CustomEvent(ACTION_ANCHOR_CHANGED_EVENT, { detail: { sessionId, localOnly } })
     );
   } catch {
     /* 事件只是 UI 加速器：派发失败不影响锚本身 */
@@ -233,7 +289,8 @@ export function addActionAnchor(
   try {
     previousRaw = storage.getItem(actionAnchorStorageKey(sessionId));
     const next = readWritableAnchors(storage, sessionId).filter(
-      (item) => item.actionId !== anchor.actionId
+      (item) =>
+        item.actionId !== anchor.actionId && !concludedInMemory.get(sessionId)?.has(item.actionId)
     );
     if (
       next.filter((item) => item.windowIdentity === anchor.windowIdentity).length >=
@@ -285,28 +342,67 @@ export function addActionAnchor(
 }
 
 /** 删除一条锚（收敛/账本无此动作/用户显式放弃时调用；不存在则零变更、不发事件）。 */
-export function removeActionAnchor(sessionId: string, actionId: string): void {
+export function removeActionAnchor(
+  sessionId: string,
+  actionId: string,
+  windowIdentity?: string
+): void {
+  if (concludedInMemory.get(sessionId)?.has(actionId)) return;
   const storage = safeStorage();
-  let current: OpenCodeActionAnchor[] | null = null;
+  const memory = pendingInMemory.get(sessionId);
+  let anchor = memory?.get(actionId) ?? lastReadable.get(sessionId)?.get(actionId);
   try {
-    if (storage) current = readWritableAnchors(storage, sessionId);
+    if (!storage) throw Error("storage unavailable");
+    const current = readWritableAnchors(storage, sessionId);
+    anchor = current.find((row) => row.actionId === actionId);
+    if (!anchor) return;
+    const next = current.filter((row) => row.actionId !== actionId);
+    const key = actionAnchorStorageKey(sessionId);
+    const serialized = next.length ? JSON.stringify(next) : null;
+    if (serialized === null) storage.removeItem(key);
+    else storage.setItem(key, serialized);
+    if (storage.getItem(key) !== serialized) throw Error("cleanup failed");
   } catch {
-    // 未能读取完整列表时绝不重写持久数据。
+    const done = concludedInMemory.get(sessionId) ?? new Set<string>();
+    done.add(actionId);
+    concludedInMemory.set(sessionId, done);
+    const scope = anchor?.windowIdentity ?? windowIdentity;
+    trackAnchorCleanup("action", sessionId, scope, actionId, () =>
+      retryActionCleanup(sessionId, actionId, scope)
+    );
   }
+  lastReadable.get(sessionId)?.delete(actionId);
   anchorBindings.delete(actionId);
-  const removedMemory = pendingInMemory.get(sessionId)?.delete(actionId) ?? false;
-  if (pendingInMemory.get(sessionId)?.size === 0) pendingInMemory.delete(sessionId);
-  const next = current?.filter((item) => item.actionId !== actionId);
-  const changed = removedMemory || (current !== null && next?.length !== current.length);
-  if (!changed) return;
+  memory?.delete(actionId);
+  if (!memory?.size) pendingInMemory.delete(sessionId);
+  publishActionConclusion(sessionId, actionId, anchor?.windowIdentity ?? windowIdentity);
+  emitChanged(sessionId);
+}
+function retryActionCleanup(sessionId: string, actionId: string, windowIdentity?: string) {
+  const storage = safeStorage();
+  if (!storage) return;
   try {
     const key = actionAnchorStorageKey(sessionId);
-    if (next && next.length === 0) storage?.removeItem(key);
-    else if (next) storage?.setItem(key, JSON.stringify(next));
+    const current = readWritableAnchors(storage, sessionId);
+    if (
+      current.some(
+        (item) =>
+          item.actionId === actionId &&
+          (!item.windowIdentity || item.windowIdentity === windowIdentity)
+      )
+    ) {
+      const next = current.filter((item) => item.actionId !== actionId);
+      if (next.length) storage.setItem(key, JSON.stringify(next));
+      else storage.removeItem(key);
+      if (readWritableAnchors(storage, sessionId).some((item) => item.actionId === actionId))
+        return;
+    }
+    concludedInMemory.get(sessionId)?.delete(actionId);
+    trackAnchorCleanup("action", sessionId, windowIdentity, actionId);
+    emitChanged(sessionId, true);
   } catch {
-    // 存储失败不阻止通知内存状态的变化。
+    /* 原动作已经结案，保留本地清理按钮 */
   }
-  emitChanged(sessionId);
 }
 
 // ============================================================
@@ -330,6 +426,8 @@ export function serverOperationToAnchorKind(operation: string): OpenCodeActionAn
     case "set_agent":
       return "set_agent";
     case "retract":
+    case "promote_inbox":
+    case "prioritize_outbox":
     case "retract_outbox":
     case "rebind_outbox":
       return "retract";
@@ -344,6 +442,7 @@ export function serverOperationToAnchorKind(operation: string): OpenCodeActionAn
  *  服务端清单仍可按行核对）。 */
 export interface OpenCodeRecoveryRow extends OpenCodeActionAnchor {
   ledger?: { state: string; nativeId?: string };
+  operation?: string;
 }
 
 export function mergeServerActionAnchors(
@@ -361,7 +460,11 @@ export function mergeServerActionAnchors(
     discovered.delete(anchor.actionId);
     return row?.state === undefined
       ? anchor
-      : { ...anchor, ledger: { state: row.state, nativeId: row.nativeId } };
+      : {
+          ...anchor,
+          operation: row.operation,
+          ledger: { state: row.state, nativeId: row.nativeId },
+        };
   });
   let added = 0;
   for (const row of discovered.values()) {
@@ -372,7 +475,11 @@ export function mergeServerActionAnchors(
     merged.push(
       row.state === undefined
         ? anchor
-        : { ...anchor, ledger: { state: row.state, nativeId: row.nativeId } }
+        : {
+            ...anchor,
+            operation: row.operation,
+            ledger: { state: row.state, nativeId: row.nativeId },
+          }
     );
     added += 1;
   }
