@@ -330,6 +330,30 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --test dsh_web_home_r01_test -- --test-threads=1
 
+      # #233：六个必要分支仅在 macOS 编译，另一个跨平台用例验证请求身份。
+      # staging_fixture 使用临时 HOME、配对测试设备和替身；这里不触碰真实桌面。
+      - name: Run macOS Codex attachment staging tests
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/codex-staging.log"
+          cargo test --locked --test codex_ipc_remote -- codex_staging --test-threads=1 --format pretty --color never | tee "$result"
+          # cargo 对零匹配也返回 0。要求每个既有用例实际通过；允许新增，但不允许忽略。
+          for case_name in \
+            invalid_request_identity_stops_before_any_write \
+            resolves_unique_target_before_comparing_declared_tool \
+            never_recreates_a_removed_project \
+            png_roundtrips_and_rejects_ambiguous_or_wrong_session \
+            aborted_body_does_not_write_or_dispatch \
+            revocation_while_reading_a_valid_upload_leaves_no_object \
+            rejects_non_png_oversize_truncated_sidecar_mismatch_and_revoked_device; do
+            grep -Fxq "test codex_staging_${case_name} ... ok" "$result" || {
+              echo "::error::Missing passing test: codex_staging_${case_name}"
+              exit 1
+            }
+          done
+          grep -Eq '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$result"
+
       - name: Check macOS Release with codex-ordinary-native
         working-directory: src-tauri
         run: cargo check --locked --release --features codex-ordinary-native

@@ -4755,6 +4755,24 @@ enum SessionSendLookupError {
     Failed,
 }
 
+/// 暂存对象只绑定设备和会话 ID。先核实裸 SID 唯一，再比对声明的工具；
+/// 不能先按工具过滤，否则不同工具恰好共用 SID 时会把歧义误判成唯一。
+fn find_codex_staging_target(
+    sessions: Vec<crate::session::Session>,
+    session_id: &str,
+    expected_tool: &str,
+) -> Result<Option<crate::session::Session>, SessionSendLookupError> {
+    let session = unique_file_session(sessions, session_id, None)
+        .map_err(|_| SessionSendLookupError::Ambiguous)?;
+    if session
+        .as_ref()
+        .is_some_and(|s| s.agent_type.tool_id() != expected_tool)
+    {
+        return Err(SessionSendLookupError::ToolMismatch);
+    }
+    Ok(session)
+}
+
 fn find_request_session_for_send(
     st: &Arc<RemoteState>,
     session_id: &str,
@@ -9462,14 +9480,13 @@ pub async fn session_attachment(
         let probe_instance = params.get("instanceId").cloned();
         let session = match tokio::task::spawn_blocking(move || {
             if codex_staging {
-                unique_file_session(
+                find_codex_staging_target(
                     (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached)
                         .data
                         .sessions,
                     &probe_sid,
-                    None,
+                    &expected_tool,
                 )
-                .map_err(|_| SessionSendLookupError::Ambiguous)
             } else {
                 find_request_session_for_send(
                     &probe_st,
