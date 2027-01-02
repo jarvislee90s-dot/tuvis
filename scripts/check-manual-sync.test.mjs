@@ -201,10 +201,44 @@ test("refuses incomplete history, missing origin/main, and unknown CLI flags", (
   const shallow = mkdtempSync(path.join(tmpdir(), "tuvis-manual-shallow-"));
   t.after(() => rmSync(shallow, { recursive: true, force: true }));
   git(shallow, "clone", "--depth=1", "--template=", pathToFileURL(root).href, ".");
-  expectResult(launch(shallow, process.execPath, [checker]), 1, /shallow/i);
+  for (const args of [[], ["--strict"]]) {
+    expectResult(
+      launch(shallow, process.execPath, [checker, ...args]),
+      1,
+      /git fetch --unshallow origin/
+    );
+  }
   expectResult(check(["--strct"]), 1, /usage/i);
   git(root, "update-ref", "-d", "refs/remotes/origin/main");
-  expectResult(check(), 1, /origin\/main/);
+  for (const args of [[], ["--strict"]]) {
+    expectResult(check(args), 1, /git fetch origin refs\/heads\/main:refs\/remotes\/origin\/main/);
+  }
+});
+// Use a real local remote and tracking ref; no network, synthetic origin/main or tag.
+test("only a fetched, landed source can certify the second phase; cached evidence works offline", (t) => {
+  const upstream = base(t);
+  const root = mkdtempSync(path.join(tmpdir(), "tuvis-manual-translator-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, "clone", "--template=", pathToFileURL(upstream.root).href, ".");
+  const check = (args = []) => launch(root, process.execPath, [checker, ...args]);
+  const src = path.join(root, manual, "zh", target);
+  const en = path.join(root, manual, "en", target);
+  writeFileSync(src, chinese + "待复核的新说明\n");
+  writeFileSync(en, english(upstream.stamp) + "New instructions.\n");
+  git(root, "commit", "-qam", "reviewed bilingual draft; keep existing stamp");
+  const pending = git(root, "rev-parse", "HEAD");
+  expectResult(check(), 0, /DRIFTED 08-mobile-remote/);
+  expectResult(check(["--strict"]), 1, /DRIFTED 08-mobile-remote/);
+  writeFileSync(en, english(pending) + "New instructions.\n");
+  const unpublished = /INVALID 08-mobile-remote[^\n]*origin\/main[^\n]*fetch/i;
+  for (const args of [[], ["--strict"]]) expectResult(check(args), 1, unpublished);
+  // Land the exact Chinese source in the temporary upstream's main.
+  git(upstream.root, "pull", "--ff-only", pathToFileURL(root).href, "main");
+  expectResult(check(["--strict"]), 1, unpublished); // cached tracking ref is still old
+  git(root, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main");
+  // Unreachable URL: a complete cached checkout must work without any fetch.
+  git(root, "remote", "set-url", "origin", pathToFileURL(path.join(root, "offline")).href);
+  for (const args of [[], ["--strict"]]) expectResult(check(args), 0, /13 synced, 0 drifted/);
 });
 test("replacement refs do not substitute source bytes; caller Git environment does not select a different checkout", (t) => {
   const { root, file, stamp, check } = base(t);

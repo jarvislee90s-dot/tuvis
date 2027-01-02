@@ -23,6 +23,7 @@ const required = [
   "13-faq.md",
 ];
 const mainRef = "refs/remotes/origin/main";
+const mainRefspec = "refs/heads/main:" + mainRef;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function decode(buffer) {
   return decoder.decode(buffer);
@@ -55,8 +56,15 @@ export function checkManualSync(root, strict = false) {
   if (realpathSync(query("rev-parse", "--show-toplevel")) !== root)
     throw new Error("run from the Git worktree root");
   if (query("rev-parse", "--is-shallow-repository") !== "false")
-    throw new Error("shallow Git history; fetch full history and origin/main");
-  const main = query("show-ref", "--verify", "--hash", mainRef);
+    throw new Error("shallow Git history; run git fetch --unshallow origin " + mainRefspec);
+  let main;
+  try {
+    main = query("show-ref", "--verify", "--hash", mainRef);
+  } catch (error) {
+    throw new Error("cannot resolve " + mainRef + "; run git fetch origin " + mainRefspec, {
+      cause: error,
+    });
+  }
   if (query("cat-file", "-t", main) !== "commit") throw new Error(mainRef + " is not a commit");
   const head = query("show-ref", "--head", "--verify", "--hash", "HEAD");
   const common = query("merge-base", head, main);
@@ -108,8 +116,20 @@ export function checkManualSync(root, strict = false) {
     if (!sources.has(stamp)) {
       if (stamp.length !== head.length || query("cat-file", "-t", stamp) !== "commit")
         throw new Error("stamp is not a full commit ID");
-      git("merge-base", "--is-ancestor", stamp, main);
-      git("merge-base", "--is-ancestor", stamp, head);
+      for (const [tip, hint] of [
+        [
+          main,
+          "origin/main; land the Chinese revision first, then git fetch origin " + mainRefspec,
+        ],
+        [head, "HEAD; integrate the landed Chinese revision into this checkout"],
+      ]) {
+        try {
+          git("merge-base", "--is-ancestor", stamp, tip);
+        } catch (error) {
+          if (error.status !== 1) throw error;
+          throw new Error("source " + stamp + " is not an ancestor of " + hint);
+        }
+      }
       sources.set(stamp, tree(stamp, "zh"));
     }
     const blob = sources.get(stamp).get(name);

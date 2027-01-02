@@ -1,5 +1,5 @@
 # Mobile Dashboard & Remote Injection
-[tuvis-manual-source]: # (<!-- synced-with: 80982ef982c21d25563314adf0ecdcf5665ecef3 -->)
+[tuvis-manual-source]: # (<!-- synced-with: 1e005eb008ea3f914f1900e9a7eedd61adcccdb3 -->)
 
 **Fresh-install defaults**: with no historical database (including legacy-brand data), Remote Access starts enabled, the release app attempts to register launch at login once, and remote-message device signatures are off. Enable individual channels as needed; upgrades keep their previous state. Turning a switch off is respected on later launches. Launch-at-login status reflects the operating system; a failed registration can be retried in Settings.
 

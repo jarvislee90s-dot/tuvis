@@ -1,5 +1,5 @@
 # Usage Statistics
-[tuvis-manual-source]: # (<!-- synced-with: 279f44ce4ce0923da9f9d7381a85ebedad5707a7 -->)
+[tuvis-manual-source]: # (<!-- synced-with: 1e005eb008ea3f914f1900e9a7eedd61adcccdb3 -->)
 
 One ledger shows at a glance how many tokens each tool burns — collected automatically, read locally, zero telemetry.
 
@@ -13,7 +13,7 @@ Collection cadence: an initial catch-up runs after launch. Showing the usage pag
 
 ## Opening the big board
 
-The usage dashboard is one of the main window's four top-level tabs (Messages / Resources / Usage / Output Speed) — click the tab to get there; the usage button in the title bar remains and now opens the Usage tab directly, and legacy entry points such as the pet minibar's "Details »" still wake the main window and select the Usage tab.
+The usage dashboard is one of the main window's four top-level tabs (Messages / Resources / Model Usage / Output Speed) — click the tab to get there; the usage button in the title bar remains and now opens the Model Usage tab directly, and legacy entry points such as the pet minibar's "Details »" still wake the main window and select the Usage tab.
 
 ![Usage dashboard](../img/usage-dashboard.png)
 
@@ -56,7 +56,7 @@ The dashboard still defaults to the last 7 days. Each card shares the page-level
 
 ## Minibar
 
-Hover the pet for about half a second and the popup that appears is the minibar (the pet's right-click "Today's usage" brings it back anytime): its 5 metric rows are pinned in order (new input + hit rate / cache hit + output / four-bucket breakdown / errors / longest single turn); the time range (today / last 5 hours / last 7 days) and the tool row count (1–7) follow the settings; the trailing "Details »" opens the Usage tab in the main window. The "Today" figures in **Settings → Usage statistics** share the same source.
+Hover the pet for about half a second and the popup that appears is the minibar (the pet's right-click "Today's usage" brings it back anytime): its 5 metric rows are pinned in order (new input + hit rate / cache hit + output / four-bucket breakdown / errors / longest single turn); the time range (today / last 5 hours / last 7 days) and the tool row count (1–7) follow the settings; the trailing "Details »" opens the Usage tab in the main window. The "Today" figures in **Settings → Usage** share the same source.
 
 ## Recent TPS (short-window sampling)
 
@@ -87,8 +87,8 @@ The main window's fourth tab, **Output Speed**, provides **three independent on-
 - **Total tool time is currently "—"**: only tool durations that can be reliably attributed to the current model call are accumulated, and today's sources generally provide no such attribution (hover the tile for this note); the usage page's original work-activity statistics (all-tools basis) are unaffected.
 - **Sampling, not full coverage; empty buckets stay empty**: ranges and time buckets aggregate only the collected valid calls — a bucket with no valid sample stays empty (never drawn as 0, never estimated); where the measured line breaks, a gray dashed segment is a **visual connector only** (legend: "dashed connects only, no samples", with a strict-break style available); failures, cancellations and unalignable retries enter no speed, but timeable failures/cancellations do count into "total time" and the detail counters (candidate / failed / cancelled) — the speed n and the total time therefore need not agree;
 - **A 24-hour fact window**: ranges aggregate raw numeric facts from the last 24 hours. Native records are assigned to buckets by completion time; text estimates use the last observed text growth. There is no early down-sampling or older history; an empty range is a data empty state, not automatically a collection fault (check "Collection management" for source states);
-- **Same-window entry**: Output Speed sits beside Messages / Resources / Usage as a main-window top-level tab; switching pages never stops session monitoring or notifications, and each page keeps its own range and selection. Output Speed defaults to the last five hours, independently of Model Usage. Native file collection slows in the background; authorized Codex text observation continues while the speed page is hidden. Output missed while offline or before observation began cannot be backfilled. Bucket width is not the collection interval;
-- **Collection management and natural restarts**: "Collection management" at the speed page's top right and **Settings → Usage statistics** share the same component. Codex text estimation can be stopped or started independently; stopping preserves history and native response statistics. Turning off the master collection permission also stops it. Expand details for the reference encoding, rule, resource identity and timing boundary. Claude and OpenCode installation uses preview and confirmation and takes effect on the next launch; Tuvis does not restart the Harness;
+- **Same-window entry**: Output Speed sits beside Messages / Resources / Model Usage as a main-window top-level tab; switching pages never stops session monitoring or notifications, and each page keeps its own range and selection. Output Speed defaults to the last five hours, independently of Model Usage. Native file collection slows in the background; authorized Codex text observation continues while the speed page is hidden. Output missed while offline or before observation began cannot be backfilled. Bucket width is not the collection interval;
+- **Collection management and natural restarts**: "Collection management" at the speed page's top right and **Settings → Usage** share the same component. Codex text estimation can be stopped or started independently; stopping preserves history and native response statistics. Turning off the master collection permission also stops it. Expand details for the reference encoding, rule, resource identity and timing boundary. Claude and OpenCode installation uses preview and confirmation and takes effect on the next launch; Tuvis does not restart the Harness;
 - **WorkBuddy compatibility and recovery**: WorkBuddy 5.8.3 Mac records whose numbers are string-shaped are now accepted (older versions skipped the whole source); after upgrading, recent records (last 24 hours) that an old cursor had skipped are recovered automatically within bounds and deduplicated — only speed facts are recovered; the token/cost ledger and other sources are untouched.
 
 ## Collection criteria at a glance
