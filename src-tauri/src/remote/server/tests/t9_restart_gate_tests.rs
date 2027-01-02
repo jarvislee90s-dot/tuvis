@@ -405,6 +405,68 @@ async fn opencode_real_sqlite_multi_row_turn_boundaries() {
         Some("opencode:part:prt_new".into()),
         "旧已答不得覆盖新待答"
     );
+    let evidence = || crate::remote::content::native_pending_question_evidence("opencode", sid, 40);
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 3),
+        None,
+        "可能截断不能签发身份"
+    );
+    for (kind, data) in [
+        ("assistant", "null"),
+        ("assistant", r#"{"content":"unknown"}"#),
+        ("assistant", r#"{"content":[null]}"#),
+        ("assistant", r#"{"content":[17]}"#),
+        ("assistant", r#"{"content":[["text"]]}"#),
+        ("assistant", r#"{"content":[{}]}"#),
+        ("assistant", r#"{"content":[{"type":null}]}"#),
+        ("assistant", r#"{"content":[{"type":42}]}"#),
+        ("assistant", r#"{"content":[{"type":""}]}"#),
+        ("assistant", r#"{"content":[{"type":"   "}]}"#),
+        ("assistant", r#"{"content":[{"type":"future-part"}]}"#),
+        (
+            "assistant",
+            r#"{"content":[{"type":"text","text":"ok"},null]}"#,
+        ),
+        ("future-turn", "{}"),
+    ] {
+        insert(4, kind, data.to_string());
+        assert_eq!(evidence(), None, "无法判断回合边界：{kind} {data}");
+        db.execute("DELETE FROM session_message WHERE seq=4", [])
+            .unwrap();
+        assert_eq!(evidence().as_deref(), Some("opencode:part:prt_new"));
+    }
+    insert(
+        4,
+        "assistant",
+        r#"{"content":[{"type":"text","text":"正文"},{"type":"reasoning","text":"分析"}]}"#
+            .to_string(),
+    );
+    assert_eq!(
+        evidence().as_deref(),
+        Some("opencode:part:prt_new"),
+        "正常正文和推理不撤销待答"
+    );
+    db.execute("DELETE FROM session_message WHERE seq=4", [])
+        .unwrap();
+    insert(4, "user", "{}".to_string());
+    assert_eq!(evidence(), None, "新用户回合使旧待答失效");
+    insert(5, "assistant", assistant("", "pending"));
+    assert_eq!(evidence(), None, "无原生 part 身份不能签发锚点");
+    insert(6, "assistant", assistant("prt_next", "pending"));
+    assert_eq!(evidence().as_deref(), Some("opencode:part:prt_next"));
+    db.execute_batch("CREATE TABLE session_part (message_id TEXT);")
+        .unwrap();
+    assert_eq!(
+        evidence(),
+        None,
+        "存在分表就必须能读 message id，禁止套用旧库兼容"
+    );
+    db.execute_batch("DROP TABLE session_part;").unwrap();
+    insert(7, "assistant", assistant("", "pending"));
+    assert_eq!(evidence(), None, "新待答缺身份不能复用上一项");
+    insert(8, "assistant", assistant("prt_other", "pending"));
+    insert(8, "user", "{}".to_string());
+    assert_eq!(evidence(), None, "同序号不能可靠确定回合先后");
     // ② 旧 pending → 新 idle ⇒ 已结束
     db.execute("DELETE FROM session_message WHERE session_id = ?1", [sid])
         .unwrap();

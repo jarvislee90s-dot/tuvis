@@ -101,6 +101,10 @@ pub mod codes {
     pub const OC_SEND_TOO_LONG: &str = "OC_SEND_TOO_LONG";
     /// 本端当前不拥有该会话的原生写入入口（归属未选中或已交出）：零写出。
     pub const OC_ROUTE_NOT_OWNED: &str = "OC_ROUTE_NOT_OWNED";
+    /// 同一会话对应多个窗口，需要先选择具体窗口。
+    pub const OC_WINDOW_SELECTION_REQUIRED: &str = "OC_WINDOW_SELECTION_REQUIRED";
+    /// 已选中原窗，但同 SID 还有其它窗口，未证实上游写效果相互隔离。
+    pub const OC_WINDOW_SCOPE_SHARED: &str = "OC_WINDOW_SCOPE_SHARED";
     /// G1 换窗并发守卫：回声验证锁定的窗口身份（window_pid/window_boot）与取得
     /// 派发权时的伴表路由版本（route_version）不再全等——验证之后、写出之前同服务
     /// 显式重选换了窗口（或绕了一圈换回），旧请求不得再用旧窗口授权写出。零写出、
@@ -143,6 +147,8 @@ pub mod codes {
     /// 原生只读、旧动作核对与本地安全操作不受影响。恢复 = 工程侧按升级复验流程
     ///（E1/E1c → 登记）把该组合登记进注册表。
     pub const OC_GATE_SEMANTICS_UNPROVEN: &str = "OC_GATE_SEMANTICS_UNPROVEN";
+    /// 安装级绑定密钥丢失、损坏或系统钥匙串暂不可用（严禁静默重建；降级只读并提供重试入口）。
+    pub const OC_BINDING_KEY_UNAVAILABLE: &str = "OC_BINDING_KEY_UNAVAILABLE";
     /// H5/I2 统一端到端预算耗尽（**在取得派发权之前、授权写出提交之前或原生请求
     /// 发出之前产生**）：预算覆盖服务端动作链接收 → 正式回执全链。派发前超时 ⇒
     /// 尽快落「确定未发送」可核对结论（not_sent 墓碑碑文 `budget_exhausted`），**此后
@@ -157,11 +163,29 @@ pub mod codes {
 }
 
 /// 内部错误分类：对外只输出受控 `code` 与固定文案。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeError {
     pub code: String,
     pub message: String,
+    // 仅供本次拒绝的 S8 诊断。旧记录没有拒绝点证据，不从码或文案推断。
+    #[serde(skip)]
+    d24_blocked: bool,
+}
+
+impl PartialEq for NativeError {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code && self.message == other.message
+    }
+}
+
+impl std::fmt::Debug for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 impl NativeError {
@@ -171,7 +195,24 @@ impl NativeError {
         Self {
             code: code.to_string(),
             message: message.to_string(),
+            d24_blocked: false,
         }
+    }
+
+    pub(super) fn d24_blocked() -> Self {
+        Self {
+            d24_blocked: true,
+            ..super::attribution_evidence::unproven_error()
+        }
+    }
+
+    pub(super) fn is_d24_blocked(&self) -> bool {
+        self.d24_blocked
+    }
+
+    #[cfg(all(windows, feature = "opencode-coordinator-tests"))]
+    pub fn fixture_info_unavailable(code: &str) -> Self {
+        Self::new(code, "fixture explicit service info unavailable")
     }
 }
 
@@ -310,10 +351,45 @@ pub struct NativeReadCapabilities {
     pub reconnect_command: bool,
 }
 
+/// 逐操作结构/语义兼容性（不等于此刻是否允许发起写入）。
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Compatibility {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// 逐操作统一视图决策：`compatibility` 描述结构/语义支持；`allowed` 描述此刻是否
+/// 允许发起（真正写入时仍会独立终验）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OperationDecision {
+    pub compatibility: Compatibility,
+    pub allowed: bool,
+    pub reason_code: Option<String>,
+}
+
+/// macOS 归属取证摘要（脱敏：不含可重放令牌、凭据、私有 URL 或 PID）。
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, PartialEq, Eq, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MacosAdmissionEvidence {
+    pub observer_state: String,
+    pub h02_applicable: bool,
+    pub verification_state: String,
+    pub bridge_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
 /// 手机可见的原生视图：不透传服务认证、raw permissions、任意 metadata。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicNativeView {
+    /// 已有正式配置，尚无首回合。此时只可主动发新消息，不能以配置代签队列续发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_mode_only: Option<bool>,
     /// 当前投影行到原生记录 ID；持久书签只保存 ID，不保存跨请求 seq。
     pub message_ids: BTreeMap<i64, String>,
     pub session_id: String,
@@ -366,6 +442,14 @@ pub struct PublicNativeView {
     pub forms_unavailable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) operation_decisions: BTreeMap<String, OperationDecision>,
     pub inbox: Vec<InboxView>,
     pub runtime_state: String,
     /// Session.Info.permissions 的原始规则；**不是**合并后的最终有效权限。
@@ -385,8 +469,69 @@ pub struct PublicNativeView {
     /// 来源是消息记录里 `state.metadata.answers` + `state.input.questions` 与选项 label：
     /// 表单被作答后上游会删除该表单（`/form/{id}` 从此 404），所以「历史里仍能看到答案」
     /// 只能靠这份随回合落盘的正式记录（实机复验发现）。缺席 = 未答/不可读。
+    /// 动作账本与视图修订号（T4 A04）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_dispatch_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_dispatch_reason: Option<&'static str>,
+    /// 当前运行回合（busy turn）的不透明对象修订号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_revision: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub question_answers: BTreeMap<i64, Vec<NativeFormAnswerView>>,
+}
+
+#[cfg(feature = "opencode-coordinator-tests")]
+impl PublicNativeView {
+    /// 仅供 `opencode-coordinator-tests` 构造最小合成视图，不代表真实 `NativeHub::view` 链路。
+    pub fn coordinator_test_fixture_with_messages(
+        session_id: &str,
+        service_id: &str,
+        service_pid: u32,
+        service_url: &str,
+        messages: Vec<SessionMessage>,
+    ) -> Self {
+        Self {
+            initial_mode_only: None,
+            message_ids: Default::default(),
+            session_id: session_id.into(),
+            model: None,
+            service_id: Some(service_id.into()),
+            service_pid: Some(service_pid),
+            service_url: Some(service_url.into()),
+            directory: None,
+            binding_required: false,
+            desktop_bound: true,
+            binding_token: String::new(),
+            revision: 1,
+            complete: true,
+            partial_reason: None,
+            capabilities: Default::default(),
+            read_capabilities: Default::default(),
+            messages,
+            pending: Vec::new(),
+            pending_unavailable: None,
+            forms_unavailable: None,
+            permissions_unavailable: None,
+            messages_unavailable: None,
+            inbox_unavailable: None,
+            agents_unavailable: None,
+            operation_decisions: Default::default(),
+            inbox: Vec::new(),
+            runtime_state: "ready".into(),
+            permission_rules: Vec::new(),
+            permission_rules_known: true,
+            files: Default::default(),
+            tool_call_ids: Default::default(),
+            capability_revision: None,
+            previous_dispatch_revision: None,
+            previous_dispatch_reason: None,
+            object_revision: None,
+            question_answers: Default::default(),
+        }
+    }
 }
 
 /// 原生 Session.Info.permissions 的一条原始规则。只展示 action/resource/effect 三个
@@ -439,15 +584,15 @@ pub enum PendingView {
     Permission {
         id: String,
         title: String,
-        /// 本端实际放行的决定词（只可能来自 once/reject）。
+        /// 本端按操作与条目实际放行的决定词（once/reject/always）。
         decisions: Vec<String>,
         context_token: String,
         /// 原生审批项声明的**永久规则模式**（`data.save` 的字符串数组）。
         ///
         /// 「永久允许」真正落盘的是模式（如 `cat *`），不是本次请求的 `resources`
         /// （如 `cat a.txt`）；本字段是给前端的只读契约（wire 词 `savePatterns`），
-        /// 让前端能在卡片上区分「本次资源」与「永久的模式」。条目缺失/非字符串被
-        /// 忽略，空数组表示原生没有声明任何可保存模式（不代表放行 always）。
+        /// 让前端能在卡片上区分「本次资源」与「永久的模式」。缺失、空数组或任一
+        /// 条目无效均返回空数组，禁止只按部分范围放行 always。
         ///
         /// 注意：本枚举的 `rename_all` 只作用于**变体名**，字段名不会被改写成
         /// camelCase（与 `context_token` 同源）——因此这里显式声明 wire 名。
@@ -463,10 +608,36 @@ pub enum PendingView {
     },
 }
 
+/// 当前设备看见的撤回屏障。只在逐窗响应副本装配，不写进跨设备共享快照。
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum RetractBlock {
+    OwnPending,
+    OtherPending,
+    RevokedPending,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) struct RetractReviewItem {
+    pub action_id: String,
+    pub state: ActionState,
+}
+
 /// 原生 inbox 项（queue = 排队待消费，steer = 打断注入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retract_block: Option<RetractBlock>,
+    /// 仅表示可尝试取得取消证据。实际取稿必须另验原动作 settled / inbox_cancelled。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retract_receipt_available: Option<bool>,
+    /// 只公布附件数量。文件名、内容和来源均不进入公开视图。
+    pub attachment_count: usize,
     pub id: String,
     pub text: String,
     pub delivery: DeliveryKind,
@@ -476,6 +647,9 @@ pub struct InboxView {
     ///
     /// 这个词只描述「本端能证明的事实」，不代表回合结果（回合结果看正式记录）。
     pub state: String,
+    /// 原生 inbox 项的不透明对象修订号（绑定条目 ID、原文、投递态与当前观察回合）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_revision: Option<String>,
 }
 
 /// 已解析的原生表单。`content_hash` 是身份锚：内容变化即换 token。
@@ -649,12 +823,14 @@ pub enum NativeOperation {
     SetOutboxPaused(OutboxPausePayload),
     RetractOutbox(OutboxRetractPayload),
     RebindOutbox(OutboxRetractPayload),
-    /// 插队派发**既有队列行**：载荷只有 `targetActionId`（复用
-    /// [`OutboxRetractPayload`] 的 `deny_unknown_fields`——带 `text`/`content` 等正文
-    /// 副本一律反序列化失败 = 400）。派发的是原行冻结的正文与 `clientMessageId`，
-    /// 唯一允许的改动是投递方式 queue → steer（OpenCode 原生 steer 自带打断当前回合，
-    /// 不需要先调 stop_session）。不经本地 FIFO，也不新增第二个写入口。
-    PrioritizeOutbox(OutboxRetractPayload),
+    /// 插队或空闲立即发送**既有队列行**：载荷只有 `targetActionId` 与可选的
+    /// `expectedState`（`deny_unknown_fields`——带 `text`/`content` 等正文副本一律
+    /// 反序列化失败 = 400）。派发的是原行冻结的正文与 `clientMessageId`。
+    /// - `expectedState = Some(Idle)`：空闲立即发送，走普通 `DeliveryKind::Queue`，
+    ///   不打断、不 steer；若目标已变忙则拒绝（`OC_SESSION_BUSY`）。
+    /// - `expectedState = Some(Busy) | None`：运行中插队，投递方式 queue → steer
+    ///   （OpenCode 原生 steer 自带打断当前回合，不需要先调 stop_session）。
+    PrioritizeOutbox(OutboxPrioritizePayload),
     StopSession(StopSessionPayload),
     SetAgent(SetAgentPayload),
 }
@@ -683,6 +859,9 @@ pub struct NativeAgentOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeAgentView {
+    /// 仅当已核验的 Session.Info 没有 agent 字段时成立；旧载荷没有该标记即未知。
+    #[serde(default)]
+    pub unspecified: bool,
     pub current: Option<String>,
     pub options: Vec<NativeAgentOption>,
     /// 当前会话模型（只读展示，与 `PublicNativeView.model` 同源同判据）。
@@ -708,6 +887,23 @@ pub struct OutboxPausePayload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OutboxRetractPayload {
     pub target_action_id: String,
+}
+
+/// 队列行立即派发的预期会话状态（分流空闲直接发送与运行中插队）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxPrioritizeState {
+    Idle,
+    Busy,
+}
+
+/// `prioritize_outbox` 载荷：不含正文副本，可选 `expectedState` 冻结用户看到的动作意图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutboxPrioritizePayload {
+    pub target_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<OutboxPrioritizeState>,
 }
 
 /// `send` 载荷。
@@ -823,4 +1019,184 @@ pub struct OpenCodeActionListEntry {
     pub native_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_dead: Option<bool>,
+}
+
+/// T4（A04）逐操作修订号请求头。
+pub(crate) const HEADER_CAPABILITY_REVISION: &str = "x-opencode-capability-revision";
+pub(crate) const HEADER_INBOX_ATTACHMENT_CONFIRMATION: &str =
+    "x-opencode-inbox-attachment-confirmation";
+pub(crate) const HEADER_OBJECT_REVISION: &str = "x-opencode-object-revision";
+pub(crate) const HEADER_PREVIOUS_DISPATCH_REVISION: &str = "x-opencode-previous-dispatch-revision";
+pub(crate) const HEADER_OUTBOX_ROW_REVISION: &str = "x-opencode-outbox-row-revision";
+/// 逐操作准入规则版本（参与 `capabilityRevision` 摘要）。
+pub(crate) const ADMISSION_RULE_REVISION: &str = "opencode-per-op-admission-v1";
+
+/// 修订号比对：双方都必须是非空字符串且逐字相等。
+pub(crate) fn same_revision(expected: Option<&str>, current: Option<&str>) -> bool {
+    matches!((expected, current), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+/// 入口处一次性解析的客户端观测修订号。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ObservedRevisions {
+    /// 仅在服务端于新撤回入口冻结，不接收客户端传值，也不持久化。
+    pub(crate) retract_click: Option<std::sync::Arc<super::actions::RetractClick>>,
+    /// 仅本次撤回请求持有，必须由独立请求头明确确认，不写账本。
+    pub inbox_attachment_confirmation: Option<String>,
+    pub previous_dispatch_revision: Option<String>,
+    pub capability_revision: Option<String>,
+    pub object_revision: Option<String>,
+    pub outbox_row_revision: Option<String>,
+    /// 来自同一次服务端预检，不接受客户端传入，亦不进入持久化命令。
+    #[cfg(target_os = "macos")]
+    pub legacy: Option<std::sync::Arc<super::projection::MacClick>>,
+}
+
+impl ObservedRevisions {
+    pub(crate) fn matches_inbox_item(&self, revision: &str, attachment_count: usize) -> bool {
+        same_revision(self.object_revision.as_deref(), Some(revision))
+            && self.inbox_attachment_confirmation.as_deref()
+                == (attachment_count > 0).then_some(revision)
+    }
+}
+
+/// 长度前缀规范化摘要（SHA-256 hex），避免分隔符歧义。
+pub(crate) fn revision_digest(namespace: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update([0u8]);
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 计算不透明的 `capabilityRevision`（确定性哈希，不含时间戳/轮询计数/消息正文/凭据）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapabilityRevisionInput<'a> {
+    pub platform: &'a str,
+    pub window_binding: &'a str,
+    pub device_id: &'a str,
+    pub listener_generation: u64,
+    pub service_id: &'a str,
+    pub service_pid: u32,
+    pub service_started_at_ms: i64,
+    pub service_creation: u64,
+    pub project_id: &'a str,
+    pub directory: &'a str,
+    pub route_version: Option<i64>,
+    pub tui_sha256: &'a str,
+    pub service_sha256: &'a str,
+    pub contract_sha256: &'a str,
+    pub rule_revision: &'a str,
+}
+
+pub(crate) fn compute_capability_revision(input: &CapabilityRevisionInput<'_>) -> String {
+    let listener = input.listener_generation.to_string();
+    let pid = input.service_pid.to_string();
+    let started = input.service_started_at_ms.to_string();
+    let creation = input.service_creation.to_string();
+    let route_rev = input
+        .route_version
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let digest = revision_digest(
+        "oc-cap-v1",
+        &[
+            input.platform,
+            input.window_binding,
+            input.device_id,
+            &listener,
+            input.service_id,
+            &pid,
+            &started,
+            &creation,
+            input.project_id,
+            input.directory,
+            &route_rev,
+            input.tui_sha256,
+            input.service_sha256,
+            input.contract_sha256,
+            input.rule_revision,
+        ],
+    );
+    format!("cap-v1-{digest}")
+}
+
+/// 计算当前 busy turn 的 `objectRevision`。非运行态且无 turn ID 时返回 `None`。
+pub(crate) fn compute_busy_turn_object_revision(
+    session_id: &str,
+    runtime_state: &str,
+    turn_id: Option<&str>,
+    native_busy: Option<i64>,
+) -> Option<String> {
+    let turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+    if runtime_state != "running" && turn.is_none() {
+        return None;
+    }
+    let digest = revision_digest(
+        "oc-turn-v2",
+        &[
+            session_id,
+            runtime_state,
+            turn.unwrap_or_default(),
+            &native_busy
+                .map(|stamp| stamp.to_string())
+                .unwrap_or_default(),
+        ],
+    );
+    Some(format!("turn-v2-{digest}"))
+}
+
+/// 整项参与摘要，包含正文、状态、投递方式、创建证据和有序附件。
+/// 调用方先规范化 JSON 对象键序，数组保持原顺序。只保留最终摘要。
+pub(crate) fn compute_inbox_object_revision(session_id: &str, item: &Value, turn: &str) -> String {
+    let digest = revision_digest("oc-inbox-v2", &[session_id, &item.to_string(), turn]);
+    format!("inbox-v2-{digest}")
+}
+
+/// 计算本地 outbox 行的 `rowRevision`（绑定属主、作用域、动作 ID、目标路由、状态与冻结载荷摘要）。
+pub(crate) fn compute_outbox_row_revision(
+    owner: &str,
+    scope: &str,
+    action_id: &str,
+    target_route: &str,
+    row_status: &str,
+    payload_digest: &str,
+) -> String {
+    let digest = revision_digest(
+        "oc-outbox-row-v1",
+        &[
+            owner,
+            scope,
+            action_id,
+            target_route,
+            row_status,
+            payload_digest,
+        ],
+    );
+    format!("row-v1-{digest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_op_revision_requires_two_matching_values() {
+        assert!(same_revision(Some("r1"), Some("r1")));
+        assert!(!same_revision(Some("r1"), Some("r2")));
+        assert!(!same_revision(Some("r1"), None));
+        assert!(!same_revision(None, Some("r1")));
+        assert!(!same_revision(None, None));
+        assert!(!same_revision(Some(""), Some("")));
+        assert!(!same_revision(Some(""), Some("r1")));
+        assert!(!same_revision(Some("r1"), Some("")));
+    }
 }

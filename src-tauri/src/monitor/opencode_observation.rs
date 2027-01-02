@@ -43,12 +43,19 @@ use std::time::Duration;
 
 use crate::adapter::AgentProcess;
 use crate::services::opencode_native::binding_gate::LockedWindow;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::services::opencode_native::platform_target::{
+    process_alive_state, terminal_candidate, ProcessAliveState, TerminalPresence,
+};
+
+#[cfg(any(windows, target_os = "macos"))]
+use crate::services::opencode_native::platform_target::terminal_presence;
 
 /// 观察新鲜阈值（毫秒）：超过即从「新鲜确认态」转入「保留态」语义（附件约束 4 +
 /// 复审 M2；N 按 3s 扫描节奏定为 5 个扫描周期，记录于模块文档）。
 pub const OBSERVATION_FRESH_MS: i64 = 15_000;
 /// 采集节奏：略快于 3s 扫描，保证解析侧每次消费都有近 2s 内的读数可取。
-const COLLECT_CADENCE_MS: u64 = 2_000;
+pub(crate) const COLLECT_CADENCE_MS: u64 = 2_000;
 /// 单次 HTTP 读数超时（回环 + 插件进程内同步读，正常亚毫秒；1.5s 已是极宽上限）。
 const FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 响应体上限（/health、/current 都是小 JSON；64KB 与 opencode_native 同量级）。
@@ -92,6 +99,8 @@ pub struct Registration {
     pub boot: String,
     /// 插件回环 HTTP 端口（listen(0) 由内核分配）。
     pub port: u16,
+    /// 新版指针还须有以本 boot 命名、内容相同的存续凭证。
+    pub lease: bool,
 }
 
 /// 登记文件 JSON 形态（多余字段如 `at` 忽略；缺必需字段即非法）。
@@ -100,6 +109,16 @@ struct RegistrationFile {
     pid: u32,
     boot: String,
     port: u16,
+    #[serde(default, deserialize_with = "parse_lease_marker")]
+    lease: bool,
+}
+
+fn parse_lease_marker<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    if bool::deserialize(de)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("invalid observer lease"))
+    }
 }
 
 /// 一扇已核验窗口的观察（身份三元组 = pid + boot id + 进程启动时间，附件约束 1）。
@@ -111,12 +130,81 @@ pub struct WindowObservation {
     pub started_at_ms: i64,
     /// 读数时刻（epoch 毫秒）；新鲜度阈值以此为锚。
     pub observed_at_ms: i64,
-    /// 验收本次观察时冻结的 Windows 进程创建时刻（FILETIME 100ns）。
+    /// 验收本次观察时冻结的原生进程创建时刻：
+    /// - Windows：`GetProcessTimes` 的 100 ns `FILETIME`；
+    /// - macOS：`macos_process::process_creation` 的微秒级 `PROC_PIDTBSDINFO`。
+    ///
     /// 与 `started_at_ms` 同一次采集写入；消费侧只读这份证据，绝不在出卡或
     /// 分流时按当前 pid 重查（pid 复用会把新进程身份补到旧窗口上）。
-    #[cfg(windows)]
+    #[cfg(any(test, windows, target_os = "macos"))]
     pub process_creation: Option<u64>,
     pub route: ResolvedObservation,
+}
+
+/// 只记成员变化，不记成功心跳。最后一窗离开后仍保留修订，防止同 boot 切走再回。
+/// 有界表满时一次性推进所有 SID 的下界，不能因淘汰恢复旧修订。
+#[cfg(target_os = "macos")]
+struct MembershipRevisions {
+    by_session: HashMap<String, (u128, Option<String>)>,
+    floor: u128,
+    latest: u128,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for MembershipRevisions {
+    fn default() -> Self {
+        let nonce = rand::random::<u128>();
+        Self {
+            by_session: HashMap::new(),
+            floor: nonce,
+            latest: nonce,
+        }
+    }
+}
+
+// 隔离单例只取起止计数差，区分采样间失联、原生证明变化与显式退役。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod scope_counts {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub(crate) static MASTER_MISSING: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DISCONNECTED: AtomicU64 = AtomicU64::new(0);
+    thread_local! { pub(crate) static FILE_VIEWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    pub(super) static CHANGED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WITNESS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static RETIRED: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn snapshot() -> [u64; 5] {
+        [&MASTER_MISSING, &DISCONNECTED, &CHANGED, &WITNESS, &RETIRED]
+            .map(|counter| counter.load(Relaxed))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MembershipRevisions {
+    fn current(&self, sid: &str) -> u128 {
+        self.by_session.get(sid).map_or(self.floor, |entry| entry.0)
+    }
+
+    fn changed(&mut self, route: &ResolvedObservation) {
+        let (ResolvedObservation::Opened { session_id, .. }
+        | ResolvedObservation::Retained { session_id, .. }) = route
+        else {
+            return;
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        scope_counts::CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.advance(session_id);
+    }
+
+    fn advance(&mut self, session_id: &str) {
+        self.latest = self.latest.wrapping_add(1);
+        if self.by_session.len() >= 4096 {
+            self.by_session.clear();
+            self.floor = self.latest;
+        }
+        self.by_session
+            .insert(session_id.to_owned(), (self.latest, None));
+    }
 }
 
 /// 进程内观察状态（fix round 3 合并单锁）：观察缓存 + 磁盘登记身份主张共用一把锁——
@@ -124,61 +212,359 @@ pub struct WindowObservation {
 ///（采集层写、解析层读；读写都是亚微秒级内存操作，无 IO 持锁）。
 #[derive(Default)]
 struct ObservationState {
+    #[cfg(target_os = "macos")]
+    membership: MembershipRevisions,
     /// pid → 最近一次成功核验的观察（权威身份来源）。
     observations: HashMap<u32, WindowObservation>,
     /// pid → 最近一拍磁盘登记身份主张（boot，**不经 HTTP 核验**，只作消费侧 boot
     /// 比对与换代失效的输入）。
     claims: HashMap<u32, String>,
-    #[cfg(windows)]
+    /// 与观察一同冻结的采集根与端点。复核不能另猜 HOME 或按 PID 补取新端口。
+    registrations: HashMap<u32, SampleSource>,
+    disconnected: HashMap<u32, DisconnectedSource>,
+    // 展示 TTL / 容量淘汰不证明终端退出。只留拒写所需的进程代际和最后 SID。
+    unresolved: HashMap<u32, (u64, String)>,
+    #[cfg(any(windows, target_os = "macos"))]
     loaded_observers: HashMap<u32, LoadedObserver>,
 }
 
-#[cfg(windows)]
+/// 仅保留最后核实过的只读事实。业务动作和队列另有自己的持久化生命周期。
+#[cfg(any(windows, target_os = "macos", test))]
+const DISCONNECTED_TTL: Duration = Duration::from_secs(60);
+const MAX_DISCONNECTED: usize = 128;
+
+#[derive(Clone)]
+struct DisconnectedSource {
+    source: SampleSource,
+    since: std::time::Instant,
+}
+
+/// 每次 HTTP 验收建立独立的 Arc。并发读者持有旧 Arc 期间，即使同毫秒、同路由、
+/// 同一进程和插件再次验收，旧读者也不能把新记录撤销。失联保留同一个 Arc。
+type SampleSource = std::sync::Arc<(PathBuf, Registration)>;
+
+struct FrozenSample {
+    observation: WindowObservation,
+    source: SampleSource,
+    disconnected: bool,
+}
+
+impl FrozenSample {
+    fn registration(&self) -> &Registration {
+        &self.source.1
+    }
+
+    fn home(&self) -> &Path {
+        &self.source.0
+    }
+
+    fn current_registration(&self) -> Option<Registration> {
+        registration_for_incarnation(
+            self.home(),
+            &LockedWindow {
+                pid: self.observation.pid,
+                started_at_ms: self.observation.started_at_ms,
+                boot: Some(self.observation.boot_id.clone()),
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleValidity {
+    Current,
+    Disconnected,
+    Replaced,
+    Retired,
+}
+
+impl FrozenSample {
+    fn check_registration(&self, validity: SampleValidity) -> SampleValidity {
+        if validity == SampleValidity::Retired {
+            return validity;
+        }
+        match self.current_registration() {
+            Some(reg) if &reg != self.registration() => SampleValidity::Replaced,
+            None => SampleValidity::Disconnected,
+            Some(_) if self.disconnected => SampleValidity::Disconnected,
+            Some(_) => validity,
+        }
+    }
+}
+
+impl ObservationStore {
+    /// 单窗核对同样只写回原版本。版本冲突不表示原窗已关闭。
+    fn check_sample(&self, sample: &FrozenSample, validity: SampleValidity) -> bool {
+        let pid = sample.observation.pid;
+        let validity = sample.check_registration(validity);
+        let mut state = self.lock();
+        if !state.matches_sample(pid, Some(sample)) {
+            return false;
+        }
+        state.apply_validity(pid, validity);
+        validity == SampleValidity::Current
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn sample_validity(
+    sample: &FrozenSample,
+    presence: &impl Fn(u32, u64) -> TerminalPresence,
+) -> SampleValidity {
+    let row = &sample.observation;
+    match row
+        .process_creation
+        .map(|creation| presence(row.pid, creation))
+    {
+        Some(TerminalPresence::Closed) => SampleValidity::Retired,
+        Some(TerminalPresence::Live) => {
+            #[cfg(windows)]
+            if !windows_sample_fresh(row) {
+                return SampleValidity::Disconnected;
+            }
+            SampleValidity::Current
+        }
+        _ => SampleValidity::Disconnected,
+    }
+}
+
+impl ObservationState {
+    fn apply_validity(&mut self, pid: u32, validity: SampleValidity) {
+        match validity {
+            SampleValidity::Current => {}
+            SampleValidity::Disconnected => self.disconnect(pid),
+            SampleValidity::Replaced => self.forget_display(pid),
+            SampleValidity::Retired => self.forget(pid),
+        }
+    }
+
+    fn forget_display(&mut self, pid: u32) {
+        #[cfg(any(windows, target_os = "macos"))]
+        let unresolved = self.observations.get(&pid).and_then(|row| {
+            let (ResolvedObservation::Opened { session_id, .. }
+            | ResolvedObservation::Retained { session_id, .. }) = &row.route
+            else {
+                return None;
+            };
+            Some((row.process_creation?, session_id.clone()))
+        });
+        // 仅展示失效。TTL 后已没有完整行；再次换登记时仍需保留上次的拒写证据。
+        self.clear_display_fields(pid);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(route) = unresolved {
+            self.unresolved.insert(pid, route);
+        }
+    }
+
+    /// 确认终端退出或进程换代才清除紧凑证据。成功验收新路由时另行替换。
+    fn forget(&mut self, pid: u32) {
+        self.unresolved.remove(&pid);
+        self.clear_display_fields(pid);
+    }
+
+    fn clear_display_fields(&mut self, pid: u32) {
+        #[cfg(target_os = "macos")]
+        if let Some(old) = self.observations.get(&pid) {
+            self.membership.changed(&old.route);
+        }
+        self.observations.remove(&pid);
+        self.claims.remove(&pid);
+        self.registrations.remove(&pid);
+        self.disconnected.remove(&pid);
+        #[cfg(any(windows, target_os = "macos"))]
+        self.loaded_observers.remove(&pid);
+    }
+
+    fn disconnect(&mut self, pid: u32) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.loaded_observers.remove(&pid);
+        if let Some(source) = self.registrations.remove(&pid) {
+            #[cfg(all(test, target_os = "macos"))]
+            scope_counts::DISCONNECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            if let Some(old) = self.observations.get(&pid) {
+                self.membership.changed(&old.route);
+            }
+            self.disconnected.insert(
+                pid,
+                DisconnectedSource {
+                    source,
+                    since: std::time::Instant::now(),
+                },
+            );
+            if self.disconnected.len() > MAX_DISCONNECTED {
+                if let Some((&oldest, _)) = self
+                    .disconnected
+                    .iter()
+                    .min_by_key(|(_, source)| source.since)
+                {
+                    self.forget_display(oldest);
+                }
+            }
+        }
+    }
+
+    fn source(&self, pid: u32) -> Option<&SampleSource> {
+        self.registrations
+            .get(&pid)
+            .or_else(|| self.disconnected.get(&pid).map(|lost| &lost.source))
+    }
+
+    fn freeze(&self, pid: u32) -> Option<FrozenSample> {
+        let source = self.source(pid)?;
+        let observation = self.observations.get(&pid)?;
+        if observation.boot_id != source.1.boot || self.claims.get(&pid) != Some(&source.1.boot) {
+            return None;
+        }
+        Some(FrozenSample {
+            observation: observation.clone(),
+            source: std::sync::Arc::clone(source),
+            disconnected: self.disconnected.contains_key(&pid),
+        })
+    }
+
+    fn matches_sample(&self, pid: u32, frozen: Option<&FrozenSample>) -> bool {
+        match frozen {
+            None => self.source(pid).is_none() && !self.observations.contains_key(&pid),
+            Some(sample) => {
+                self.source(pid)
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &sample.source))
+                    && self.observations.get(&pid) == Some(&sample.observation)
+                    && self.claims.get(&pid) == Some(&sample.registration().boot)
+                    && self.disconnected.contains_key(&pid) == sample.disconnected
+            }
+        }
+    }
+}
+
+/// 必须先按缓存中的同代身份取候选，再在锁外访问操作系统，并按原记录条件式回收。
+/// 插件正常退出后 PID 文件可能消失，因此不能只从本拍枚举出的路径推断死亡。
+#[cfg(any(windows, target_os = "macos"))]
+fn reconcile_observations(home: &Path, presence: &impl Fn(u32, u64) -> TerminalPresence) {
+    let candidates: Vec<_> = {
+        let mut state = state_lock();
+        let expired: Vec<_> = state
+            .disconnected
+            .iter()
+            .filter(|(_, entry)| entry.since.elapsed() >= DISCONNECTED_TTL)
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in expired {
+            state.forget_display(pid);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        state.loaded_observers.retain(|_, loaded| {
+            (0..=OBSERVATION_FRESH_MS).contains(
+                &chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(loaded.observed_at_ms),
+            )
+        });
+        // 无任何已核观察的单拍主张不能独立续命。
+        let ObservationState {
+            observations,
+            claims,
+            ..
+        } = &mut *state;
+        claims.retain(|pid, _| observations.contains_key(pid));
+        state
+            .observations
+            .keys()
+            .filter_map(|&pid| state.freeze(pid))
+            .filter(|sample| sample.home() == home)
+            .collect()
+    };
+    for sample in candidates {
+        STATE.check_sample(&sample, sample_validity(&sample, presence));
+    }
+    // 只清理已确认不存在或换代的紧凑拒写记录。无需重读登记、扫描宿主或发 HTTP。
+    let pending: Vec<_> = state_lock()
+        .unresolved
+        .iter()
+        .map(|(&pid, (creation, _))| (pid, *creation))
+        .collect();
+    for (pid, creation) in pending {
+        let gone = match crate::services::opencode_native::process_creation(pid) {
+            Some(now) => now != creation,
+            None => process_alive_state(pid) == ProcessAliveState::Absent,
+        };
+        if gone {
+            let mut state = state_lock();
+            if state
+                .unresolved
+                .get(&pid)
+                .is_some_and(|current| current.0 == creation)
+            {
+                state.unresolved.remove(&pid);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone)]
 struct LoadedObserver {
-    boot: String,
-    started_at_ms: i64,
     observed_at_ms: i64,
     root: PathBuf,
     loaded_id: Option<String>,
 }
 
-#[cfg(windows)]
-pub(crate) fn loaded_observers() -> Vec<(PathBuf, Option<String>)> {
-    loaded_observers_using(&process_fact, |window| {
-        observer_home().is_some_and(|home| windows_registration_current(&home, window))
-    })
+/// 每个仍有效的窗口对应一项。旧版没有来源目录时保留未知，防止其它新窗代签。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn loaded_observers() -> Vec<Option<(PathBuf, Option<String>)>> {
+    loaded_observers_using(terminal_presence)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn loaded_observers_using(
-    process: &dyn Fn(u32) -> Option<i64>,
-    registration_current: impl Fn(&LockedWindow) -> bool,
-) -> Vec<(PathBuf, Option<String>)> {
-    let now = chrono::Utc::now().timestamp_millis();
-    let candidates: Vec<_> = {
+    presence: impl Fn(u32, u64) -> TerminalPresence,
+) -> Vec<Option<(PathBuf, Option<String>)>> {
+    // 只查采集已验收的有限集合。超预算不发布子集，避免遗漏旧版本窗口。
+    const MAX_WINDOWS: usize = 128;
+    let samples: Vec<_> = {
         let state = state_lock();
+        if state.registrations.len() > MAX_WINDOWS {
+            return Vec::new();
+        }
         state
-            .loaded_observers
-            .iter()
-            .filter(|(pid, observer)| {
-                (0..=OBSERVATION_FRESH_MS).contains(&now.saturating_sub(observer.observed_at_ms))
-                    && state.claims.get(pid) == Some(&observer.boot)
-            })
-            .map(|(&pid, observer)| (pid, observer.clone()))
+            .registrations
+            .keys()
+            .filter_map(|&pid| state.freeze(pid))
             .collect()
     };
-    candidates
-        .into_iter()
-        .filter_map(|(pid, observer)| {
-            (generation_matches(observer.started_at_ms, process(pid))
-                && registration_current(&LockedWindow {
-                    pid,
-                    started_at_ms: observer.started_at_ms,
-                    boot: Some(observer.boot),
-                }))
-            .then_some((observer.root, observer.loaded_id))
+    for sample in &samples {
+        let row = &sample.observation;
+        if !generation_matches(row.started_at_ms, process_fact(row.pid))
+            || sample.check_registration(sample_validity(sample, &presence))
+                != SampleValidity::Current
+        {
+            return Vec::new();
+        }
+    }
+    // 不在持锁时查进程或文件。读完后对整个集合再验一次，防止跨代拼接或漏掉新窗。
+    let state = state_lock();
+    let now = chrono::Utc::now().timestamp_millis();
+    if state.registrations.len() != samples.len()
+        || samples.iter().any(|sample| {
+            let row = &sample.observation;
+            !state.matches_sample(row.pid, Some(sample))
+                || !(0..=OBSERVATION_FRESH_MS).contains(&now.saturating_sub(row.observed_at_ms))
         })
+    {
+        return Vec::new();
+    }
+    // 失联和展示已过期的窗口仍需等待重新验收或确认退出。只附一项未知，
+    // 不扩展 PID 集合、不触发额外探测，也不能由其他窗口的版本代签。
+    let uncertain = !state.disconnected.is_empty() || !state.unresolved.is_empty();
+    samples
+        .iter()
+        .map(|sample| {
+            state
+                .loaded_observers
+                .get(&sample.observation.pid)
+                .map(|loaded| (loaded.root.clone(), loaded.loaded_id.clone()))
+        })
+        .chain(uncertain.then_some(None))
         .collect()
 }
 
@@ -192,7 +578,7 @@ impl ObservationStore {
     }
 
     fn view(&self) -> ObservationView {
-        view_from_state(&self.lock())
+        view_from_state(self, self.lock())
     }
 }
 
@@ -212,8 +598,15 @@ fn state_lock() -> std::sync::MutexGuard<'static, ObservationState> {
 #[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
 pub fn reset_observation_state_for_tests() {
     let mut state = state_lock();
+    #[cfg(target_os = "macos")]
+    {
+        state.membership = MembershipRevisions::default();
+    }
     state.observations.clear();
     state.claims.clear();
+    state.registrations.clear();
+    state.disconnected.clear();
+    state.unresolved.clear();
     state.loaded_observers.clear();
 }
 
@@ -236,13 +629,22 @@ pub fn registration_dir_for(home: &Path) -> PathBuf {
 /// 解析登记文件字节（pid 必须为正、boot 非空；port 由 u16 类型天然限域）。
 pub(crate) fn parse_registration(bytes: &[u8]) -> Option<Registration> {
     let file: RegistrationFile = serde_json::from_slice(bytes).ok()?;
-    if file.pid == 0 || file.boot.trim().is_empty() {
+    if file.pid == 0
+        || file.boot.trim().is_empty()
+        || (file.lease
+            && (file.boot.len() > 128
+                || !file
+                    .boot
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))))
+    {
         return None;
     }
     Some(Registration {
         pid: file.pid,
         boot: file.boot,
         port: file.port,
+        lease: file.lease,
     })
 }
 
@@ -261,6 +663,17 @@ pub(crate) fn parse_current(current: &serde_json::Value) -> ResolvedObservation 
     let Some(route) = current.get("route") else {
         return ResolvedObservation::Unknown;
     };
+    #[cfg(target_os = "macos")]
+    if route.get("type").and_then(|v| v.as_str()) == Some("session")
+        && route.get("directory").is_some_and(|v| {
+            v.as_str().is_none_or(|dir| {
+                !Path::new(dir).is_absolute() || dir.trim() != dir || dir.contains('\0')
+            })
+        })
+    {
+        // 显式无效值不能降格为未提供字段。采集端按失证断开旧登记。
+        return ResolvedObservation::Unknown;
+    }
     match route.get("type").and_then(|t| t.as_str()) {
         Some("home") => ResolvedObservation::Home,
         Some("session") => match route.get("sessionID").and_then(|s| s.as_str()) {
@@ -277,10 +690,36 @@ pub(crate) fn parse_current(current: &serde_json::Value) -> ResolvedObservation 
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn r3_location_distinguishes_missing_from_invalid_route() {
+    let mut route = serde_json::json!({"route":{"type":"session","sessionID":"ses_original"}});
+    assert!(matches!(
+        parse_current(&route),
+        ResolvedObservation::Opened {
+            directory: None,
+            ..
+        }
+    ));
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::json!(false),
+        serde_json::json!(3),
+        serde_json::json!(""),
+        serde_json::json!("relative"),
+    ] {
+        route["route"]["directory"] = bad;
+        assert!(
+            matches!(parse_current(&route), ResolvedObservation::Unknown),
+            "invalid directory accepted"
+        );
+    }
+}
+
 /// 吸收一次成功读数（纯函数，锁内调用）：核验 `/health` 身份（boot + pid 逐字一致，
 /// 防同用户进程抢占端口后冒名），核验通过且路由形状已知才写快照。
 /// 返回是否写入（false = 拒绝；既有快照保持不变，由新鲜度兜底降级）。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn absorb_observation(
     snapshot: &mut HashMap<u32, WindowObservation>,
     reg: &Registration,
@@ -292,7 +731,7 @@ pub(crate) fn absorb_observation(
     absorb_observation_inner(snapshot, reg, started_at_ms, health, current, now_ms)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn absorb_observation_with_creation(
     snapshot: &mut HashMap<u32, WindowObservation>,
     reg: &Registration,
@@ -323,7 +762,7 @@ fn absorb_observation_inner(
     health: &serde_json::Value,
     current: &serde_json::Value,
     now_ms: i64,
-    #[cfg(windows)] creation: u64,
+    #[cfg(any(windows, target_os = "macos"))] creation: u64,
 ) -> bool {
     let health_pid = health.get("pid").and_then(|p| p.as_u64());
     let health_boot = health.get("boot").and_then(|b| b.as_str());
@@ -336,8 +775,8 @@ fn absorb_observation_inner(
         // 保留既有观察直到新鲜度降级（约束 3「不清卡」）
         return false;
     }
-    // Windows 创建身份来自 HTTP 读取前捕获且在验收时复核的同一代际。
-    #[cfg(windows)]
+    // 原生创建身份来自 HTTP 读取前捕获且在验收时复核的同一代际（Windows FILETIME / macOS 微秒）。
+    #[cfg(any(windows, target_os = "macos"))]
     let process_creation = Some(creation);
     snapshot.insert(
         reg.pid,
@@ -346,8 +785,11 @@ fn absorb_observation_inner(
             boot_id: reg.boot.clone(),
             started_at_ms,
             observed_at_ms: now_ms,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             process_creation,
+            // Linux 测试也覆盖 Windows 宿主判定。普通观察没有原生创建证据。
+            #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+            process_creation: None,
             route,
         },
     );
@@ -406,10 +848,9 @@ pub(crate) fn generation_matches(collected_started_at_ms: i64, current: Option<i
     current == Some(collected_started_at_ms)
 }
 
-/// 失效某 pid 的缓存观察（窗口死亡 / 换代 / 迟到写回被拒 / 登记 boot 换代时调用）。
-/// 注意：与身份主张联动的复合操作（采集层的换代失效、登记清理）应经 [`state_lock`]
-/// 在同一把锁内同时改两个字段，不留可拼不一致视图的窗口。
-pub(crate) fn invalidate(pid: u32) {
+/// 仅供测试清理单个夹具。生产失效必须在锁内核对登记代际，不能按 PID 盲删。
+#[cfg(test)]
+fn invalidate(pid: u32) {
     state_lock().observations.remove(&pid);
 }
 
@@ -425,21 +866,121 @@ pub(crate) fn boot_claim_conflicts_with_cached(
 /// 消费视图：claims 与 observations 的**一次捕获**产物（同一锁内复制，逐字段一致）。
 #[derive(Default)]
 pub(crate) struct ObservationView {
+    /// 整份快照持续竞争，不能解释为无观察、单窗或旧轨资格。
+    pub unstable: bool,
     pub observations: HashMap<u32, WindowObservation>,
     pub claims: HashMap<u32, String>,
+    /// 与活动集合互斥，只含 Retained，不能给活动卡或写入提供新鲜证明。
+    pub disconnected: HashMap<u32, WindowObservation>,
+    pub(crate) unresolved: HashMap<u32, (u64, String)>,
 }
 
 /// 一致视图捕获（fix round 3）：消费侧必须一次取锁同时拿到 claims 与 observations——
 /// 分两次取锁会拼出跨代际不一致视图（用 A 主张否掉换代后 B 的有效观察 → 无谓丢卡）。
 pub(crate) fn consistent_view() -> ObservationView {
     let state = state_lock();
-    view_from_state(&state)
+    view_from_state(&STATE, state)
 }
 
-fn view_from_state(state: &ObservationState) -> ObservationView {
+fn view_from_state<'a>(
+    store: &'a ObservationStore,
+    state: std::sync::MutexGuard<'a, ObservationState>,
+) -> ObservationView {
+    view_from_state_using(
+        store,
+        state,
+        #[cfg(any(windows, target_os = "macos"))]
+        terminal_candidate,
+    )
+}
+
+/// 最多取三次完整快照。采集通常两秒才更新一次，持续变化时交给调用方报告
+/// 失联，不能把冲突窗口静默排除后给出“唯一窗口”。
+const MAX_VIEW_ATTEMPTS: usize = 3;
+
+fn view_from_state_using<'a>(
+    store: &'a ObservationStore,
+    mut state: std::sync::MutexGuard<'a, ObservationState>,
+    #[cfg(any(windows, target_os = "macos"))] presence: impl Fn(u32, u64) -> TerminalPresence,
+) -> ObservationView {
+    for _ in 0..MAX_VIEW_ATTEMPTS {
+        let mut view = ObservationView {
+            claims: state.claims.clone(),
+            ..Default::default()
+        };
+        let candidates: Vec<_> = state
+            .observations
+            .keys()
+            .filter_map(|&pid| state.freeze(pid))
+            .collect();
+        drop(state);
+        // 所有系统取证、登记读取均在锁外完成，整批判定前不发布单行。
+        let checked: Vec<_> = candidates
+            .into_iter()
+            .map(|sample| {
+                #[cfg(any(windows, target_os = "macos"))]
+                let validity = sample_validity(&sample, &presence);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let validity = SampleValidity::Current;
+                let status = sample.check_registration(validity);
+                (sample, status)
+            })
+            .collect();
+
+        state = store.lock();
+        // 包括已经核验过的窗，也包括冻结时不存在的新窗。冲突不是退役，整批重取。
+        if state.observations.len() != checked.len()
+            || state.claims != view.claims
+            || checked
+                .iter()
+                .any(|(sample, _)| !state.matches_sample(sample.observation.pid, Some(sample)))
+        {
+            // 另一扇窗刷新不应抹去本轮已发现的失联。只向版本仍匹配的原行
+            // 写回失效，冲突行不动，本轮的活动子集一律不发布。
+            for (sample, status) in &checked {
+                if *status != SampleValidity::Current
+                    && state.matches_sample(sample.observation.pid, Some(sample))
+                {
+                    state.apply_validity(sample.observation.pid, *status);
+                }
+            }
+            continue;
+        }
+        for (sample, status) in &checked {
+            state.apply_validity(sample.observation.pid, *status);
+        }
+        view.unresolved.clone_from(&state.unresolved);
+        drop(state);
+        for (sample, status) in checked {
+            let mut observation = sample.observation;
+            let pid = observation.pid;
+            match status {
+                SampleValidity::Current => {
+                    view.observations.insert(pid, observation);
+                }
+                SampleValidity::Disconnected => {
+                    if let ResolvedObservation::Opened {
+                        session_id,
+                        directory,
+                    } = observation.route
+                    {
+                        observation.route = ResolvedObservation::Retained {
+                            session_id,
+                            directory,
+                        };
+                        view.disconnected.insert(pid, observation);
+                    }
+                }
+                SampleValidity::Replaced | SampleValidity::Retired => {
+                    view.claims.remove(&pid);
+                }
+            }
+        }
+        return view;
+    }
     ObservationView {
-        observations: state.observations.clone(),
-        claims: state.claims.clone(),
+        unstable: true,
+        ..Default::default()
     }
 }
 
@@ -453,8 +994,11 @@ pub(crate) fn resolved_for_processes_with(
     processes
         .iter()
         .map(|p| {
+            let Some(observation) = view.observations.get(&p.pid) else {
+                return (p.pid, ResolvedObservation::Unknown);
+            };
             let resolved = resolve_with(
-                view.observations.get(&p.pid),
+                Some(observation),
                 now_ms,
                 process_fact(p.pid),
                 view.claims.get(&p.pid).map(String::as_str),
@@ -464,7 +1008,7 @@ pub(crate) fn resolved_for_processes_with(
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn resolved_for_processes_with_creation(
     processes: &[AgentProcess],
     process_fact: &dyn Fn(u32) -> Option<i64>,
@@ -495,7 +1039,7 @@ fn resolved_for_processes_with_creation(
 pub fn resolved_for_processes(processes: &[AgentProcess]) -> Vec<(u32, ResolvedObservation)> {
     let now = chrono::Utc::now().timestamp_millis();
     let view = consistent_view();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return resolved_for_processes_with_creation(
         processes,
         &process_fact,
@@ -503,7 +1047,7 @@ pub fn resolved_for_processes(processes: &[AgentProcess]) -> Vec<(u32, ResolvedO
         &view,
         now,
     );
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     resolved_for_processes_with(processes, &process_fact, &view, now)
 }
 
@@ -518,27 +1062,31 @@ pub fn fresh_opened_window(session_id: &str) -> Option<LockedWindow> {
     find_opened_window(session_id, None, false)
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn fresh_opened_window_for_pid(session_id: &str, pid: u32) -> Option<LockedWindow> {
     find_opened_window(session_id, Some(pid), false)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(PartialEq, Eq)]
 pub struct WindowsOpened {
     pub session_id: String,
     pub directory: Option<String>,
     pub identity: String,
     pub pid: u32,
-    /// Windows GetProcessTimes FILETIME（100ns），观察产生时冻结；看板/跃迁/seen
-    /// 只使用此身份，不再携带 sysinfo 毫秒启动时刻。
+    /// Windows GetProcessTimes FILETIME（100ns）或 macOS PROC_PIDTBSDINFO 微秒，观察产生时冻结；
+    /// 看板/跃迁/seen 只使用此身份，不再携带 sysinfo 毫秒启动时刻。
     pub process_creation: u64,
     /// 插件自登记的 boot 代际（WindowsWindowKey 的一部分）。
     pub boot: Option<String>,
 }
 
 /// 手机读侧直接取窗口观察，不经过旧终端路径按会话 ID 去重的卡片。
-#[cfg(windows)]
 /// 集成夹具经产品看板路径取窗口观察（与看板同一只读入口）。
-#[cfg(any(test, feature = "opencode-coordinator-tests"))]
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    any(test, feature = "opencode-coordinator-tests")
+))]
 pub fn windows_opened_sessions_for_tests(
     home: &Path,
     session_id: Option<&str>,
@@ -546,20 +1094,168 @@ pub fn windows_opened_sessions_for_tests(
     windows_opened_sessions(home, session_id)
 }
 
-#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    any(test, feature = "opencode-coordinator-tests")
+))]
 pub(crate) fn windows_opened_sessions(home: &Path, session_id: Option<&str>) -> Vec<WindowsOpened> {
     STATE.windows_opened_sessions(home, session_id)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl ObservationStore {
     pub(crate) fn windows_opened_sessions(
         &self,
         home: &Path,
         session_id: Option<&str>,
     ) -> Vec<WindowsOpened> {
-        let now = chrono::Utc::now().timestamp_millis();
+        self.windows_opened_sessions_checked(home, session_id)
+            .unwrap_or_default()
+    }
+
+    /// None 表示一整批仍不稳定，Some(empty) 才表示稳定地没有匹配窗口。
+    pub(crate) fn windows_opened_sessions_checked(
+        &self,
+        home: &Path,
+        session_id: Option<&str>,
+    ) -> Option<Vec<WindowsOpened>> {
+        self.window_set_checked(home, session_id, false)
+            .map(|(opened, _)| opened)
+    }
+
+    /// 原窗扫描已经做过整组实体与登记检查。这里仅冻结内存成员和修订，
+    /// 全组中任何未上板、未解析或失联成员都不能被当作唯一窗。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn archive_members(&self) -> HashMap<String, (u128, Vec<String>)> {
+        let Ok(state) = self.0.try_lock() else {
+            return HashMap::new();
+        };
+        let mut blocked: std::collections::HashSet<_> = state
+            .unresolved
+            .values()
+            .map(|(_, sid)| sid.clone())
+            .collect();
+        let mut groups = HashMap::new();
+        for (&pid, row) in &state.observations {
+            let sid = match &row.route {
+                ResolvedObservation::Opened { session_id, .. } => session_id,
+                ResolvedObservation::Retained { session_id, .. } => {
+                    blocked.insert(session_id.clone());
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(creation) = row
+                .process_creation
+                .filter(|_| !state.disconnected.contains_key(&pid) && state.freeze(pid).is_some())
+            else {
+                blocked.insert(sid.clone());
+                continue;
+            };
+            let locked = LockedWindow {
+                pid,
+                started_at_ms: row.started_at_ms,
+                boot: Some(row.boot_id.clone()),
+            };
+            groups
+                .entry(sid.clone())
+                .or_insert_with(|| (state.membership.current(sid), Vec::new()))
+                .1
+                .push(windows_window_key(&locked, creation));
+        }
+        groups.retain(|sid, (_, ids)| {
+            ids.sort_unstable();
+            !blocked.contains(sid)
+        });
+        groups
+    }
+
+    /// 提交归档时已持有本机 DB 锁，不得等待观察锁。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_membership_revision(&self, sid: &str) -> Option<u128> {
+        Some(self.0.try_lock().ok()?.membership.current(sid))
+    }
+
+    pub(crate) fn membership_revision(&self, sid: &str) -> u128 {
+        #[cfg(target_os = "macos")]
+        return self.lock().membership.current(sid);
+        #[cfg(windows)]
+        {
+            let _ = sid;
+            0
+        }
+    }
+
+    /// 原生取证可能比观察心跳慢。只允许同一成员修订的完整结果推进历史，
+    /// 同证据不变，失证也记一次变化。只存脱敏摘要，锁内不做 I/O 或散列。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_native_scope(
+        &self,
+        sid: &str,
+        expected: u128,
+        witness: String,
+    ) -> Option<u128> {
+        let mut state = self.lock();
+        let history = &mut state.membership;
+        if history.current(sid) != expected {
+            return None;
+        }
+        let (revision, previous) = history
+            .by_session
+            .entry(sid.to_owned())
+            .or_insert((expected, None));
+        if previous.as_ref().is_some_and(|old| old != &witness) {
+            #[cfg(all(test, target_os = "macos"))]
+            scope_counts::WITNESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            history.latest = history.latest.wrapping_add(1);
+            *revision = history.latest;
+        }
+        *previous = Some(witness);
+        Some(*revision)
+    }
+
+    /// 原服务的正式响应或唯一物理对端已经与旧目标冲突。只撤销读取开始时
+    /// 的那一代，不能用拒绝路径顺手给新目标赋权，也不能覆盖另一份较新的确认。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn invalidate_native_scope(
+        &self,
+        sid: &str,
+        expected: u128,
+        epoch_current: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut state = self.lock();
+        // 锁内只读取监听代际原子值。新监听读取成员修订也必须经此锁。
+        if state.membership.current(sid) != expected || !epoch_current() {
+            return false;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        scope_counts::RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.membership.advance(sid);
+        true
+    }
+
+    /// 与读侧从同一批观察提取写冲突。失联/过期项只撤权，不返回成可读窗。
+    pub(crate) fn windows_write_set_checked(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Option<(Vec<WindowsOpened>, bool)> {
+        self.window_set_checked(home, Some(session_id), true)
+    }
+
+    fn window_set_checked(
+        &self,
+        home: &Path,
+        session_id: Option<&str>,
+        check_unresolved: bool,
+    ) -> Option<(Vec<WindowsOpened>, bool)> {
+        #[cfg(all(test, target_os = "macos"))]
+        scope_counts::FILE_VIEWS.with(|n| n.set(n.get() + 1));
         let view = self.view();
+        if view.unstable {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
         let mut opened: Vec<_> = view
             .observations
             .iter()
@@ -599,7 +1295,32 @@ impl ObservationStore {
             })
             .collect();
         opened.sort_unstable_by_key(|window| window.pid);
-        opened
+        let mut unresolved = false;
+        if check_unresolved {
+            // 缓存中本来指向同 SID，却因过期、失联、采样期间登记变化等未成为 Opened。
+            let opened_pids: std::collections::HashSet<_> =
+                opened.iter().map(|window| window.pid).collect();
+            unresolved=view.observations.values().chain(view.disconnected.values()).any(|row|{
+                matches!(&row.route, ResolvedObservation::Opened {session_id:sid,..} | ResolvedObservation::Retained{session_id:sid,..} if Some(sid.as_str())==session_id)
+                && !opened_pids.contains(&row.pid)
+            });
+            for (&pid, route) in &view.unresolved {
+                if Some(route.1.as_str()) != session_id {
+                    continue;
+                }
+                if terminal_candidate(pid, route.0) == TerminalPresence::Closed {
+                    let mut state = self.lock();
+                    if state.unresolved.get(&pid) == Some(route) {
+                        state.unresolved.remove(&pid);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    unresolved = true;
+                }
+            }
+        }
+        Some((opened, unresolved))
     }
 }
 
@@ -615,7 +1336,7 @@ impl ObservationStore {
 /// 与 `windows_opened_window` 的区别：本函数**不查登记文件新鲜度**、不做挑战核验，
 /// 只回答「观察记录是否指该会话 + 代际一致」。它只用于**本请求亲手拉起并已精确定位**
 /// 的进程上做会话归属限定，安全边界由 pid+代际先行成立。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_opened_session_for(
     pid: u32,
     creation_ms: u64,
@@ -627,28 +1348,29 @@ pub(crate) fn windows_opened_session_for(
 }
 
 /// 持久 confirmed 前的身份复核：给定**投影实际使用的** `expected_identity` 与原
-/// FILETIME，只读观察仍须是同 PID/同代际的 `Opened{session_id}` 且身份全等。
+/// OS 创建代际（Windows FILETIME / macOS 微秒），只读观察仍须是同 PID/同代际的
+/// `Opened{session_id}` 且身份全等。
 /// 不再按裸 SID 另找候选——避免认到同 SID 兄弟窗或换代后的 boot；任一不符 → false。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_opened_identity_matches(
     pid: u32,
-    creation_filetime: u64,
+    creation_raw: u64,
     session_id: &str,
     expected_identity: &str,
 ) -> bool {
-    if creation_filetime == 0 || expected_identity.trim().is_empty() {
+    if creation_raw == 0 || expected_identity.trim().is_empty() {
         return false;
     }
     STATE
         .windows_opened_window(session_id, pid, Some(expected_identity))
         .is_some_and(|(_, creation)| {
-            creation == creation_filetime
+            creation == creation_raw
                 && crate::services::opencode_native::process_creation(pid) == Some(creation)
         })
 }
 
 /// 首句只能提交给已报告首页、尚未打开别的会话的本次新窗。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_creation_observer_ready(pid: u32, creation_ms: u64) -> bool {
     matches!(
         windows_creation_observation(pid, creation_ms),
@@ -656,12 +1378,12 @@ pub(crate) fn windows_creation_observer_ready(pid: u32, creation_ms: u64) -> boo
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn windows_creation_observation(pid: u32, creation_ms: u64) -> Option<ResolvedObservation> {
     let view = consistent_view();
     let observation = view.observations.get(&pid)?;
     let frozen_creation = observation.process_creation?;
-    let frozen_ms = (frozen_creation / 10_000).checked_sub(11_644_473_600_000)?;
+    let frozen_ms = crate::services::opencode_native::process_creation_to_unix_ms(frozen_creation)?;
     if frozen_ms != creation_ms
         || crate::services::opencode_native::process_creation(pid) != Some(frozen_creation)
     {
@@ -675,7 +1397,7 @@ fn windows_creation_observation(pid: u32, creation_ms: u64) -> Option<ResolvedOb
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_window_key(window: &LockedWindow, creation: u64) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -689,7 +1411,7 @@ pub(crate) fn windows_window_key(window: &LockedWindow, creation: u64) -> String
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl ObservationStore {
     pub(crate) fn windows_opened_window(
         &self,
@@ -697,13 +1419,10 @@ impl ObservationStore {
         pid: u32,
         identity: Option<&str>,
     ) -> Option<(LockedWindow, u64)> {
-        let window = match identity {
-            Some(_) => self.find_opened_window(session_id, Some(pid), false),
-            None => self
-                .find_opened_window(session_id, None, true)
-                .filter(|window| window.pid == pid),
-        }?;
         let view = self.view();
+        let window = view
+            .find_opened_window(session_id, identity.map(|_| pid), identity.is_none())
+            .filter(|window| window.pid == pid)?;
         let observation = view.observations.get(&pid)?;
         if observation.started_at_ms != window.started_at_ms
             || Some(observation.boot_id.as_str()) != window.boot.as_deref()
@@ -736,12 +1455,24 @@ impl ObservationStore {
         expected_pid: Option<u32>,
         require_unique: bool,
     ) -> Option<LockedWindow> {
+        self.view()
+            .find_opened_window(session_id, expected_pid, require_unique)
+    }
+}
+
+impl ObservationView {
+    fn find_opened_window(
+        &self,
+        session_id: &str,
+        expected_pid: Option<u32>,
+        require_unique: bool,
+    ) -> Option<LockedWindow> {
         self.find_opened_window_using(
             session_id,
             expected_pid,
             require_unique,
             |pid, _observation| {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if _observation.process_creation.is_none()
                     || crate::services::opencode_native::process_creation(pid)
                         != _observation.process_creation
@@ -760,10 +1491,12 @@ impl ObservationStore {
         require_unique: bool,
         current_start: impl Fn(u32, &WindowObservation) -> Option<i64>,
     ) -> Option<LockedWindow> {
+        if self.unstable {
+            return None;
+        }
         let now = chrono::Utc::now().timestamp_millis();
-        let view = self.view();
         let mut locked: Option<LockedWindow> = None;
-        for (pid, observation) in view.observations.iter() {
+        for (pid, observation) in &self.observations {
             if expected_pid.is_some_and(|expected| expected != *pid) {
                 continue;
             }
@@ -775,7 +1508,7 @@ impl ObservationStore {
                 Some(observation),
                 now,
                 Some(started),
-                view.claims.get(pid).map(String::as_str),
+                self.claims.get(pid).map(String::as_str),
             );
             let ResolvedObservation::Opened {
                 session_id: opened, ..
@@ -823,19 +1556,72 @@ fn plugin_boot_changed_using(
     registration_for_incarnation(&home, window).is_some_and(|reg| reg.boot != boot)
 }
 
-fn registration_for_incarnation(home: &Path, window: &LockedWindow) -> Option<Registration> {
+/// 登记指针及凭证都只允许本目录普通文件，大小、最终路径、文件类型均逐次复核。
+fn read_observer_bytes(path: &Path) -> Option<(i64, Vec<u8>)> {
     use std::io::Read as _;
-    let path = registration_dir_for(home).join(format!("{}.json", window.pid));
-    let file = std::fs::File::open(&path).ok()?;
-    if !verify_incarnation(file_mtime_ms(&path)?, window.started_at_ms) {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 4096 {
         return None;
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    let modified = metadata.modified().ok()?;
+    let mtime = i64::try_from(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()?;
     let mut bytes = Vec::new();
-    file.take(4096).read_to_end(&mut bytes).ok()?;
-    parse_registration(&bytes).filter(|reg| reg.pid == window.pid)
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 4096).then_some((mtime, bytes))
 }
 
-#[cfg(windows)]
+fn read_registration_file(path: &Path) -> Option<(i64, Registration)> {
+    let (mtime, bytes) = read_observer_bytes(path)?;
+    let reg = parse_registration(&bytes)?;
+    if path.file_name()? != std::ffi::OsStr::new(&format!("{}.json", reg.pid)) {
+        return None;
+    }
+    if reg.lease {
+        let live = path.with_file_name(format!("{}.{}.live", reg.pid, reg.boot));
+        if read_observer_bytes(&live)?.1 != bytes || read_observer_bytes(path)?.1 != bytes {
+            return None;
+        }
+    }
+    Some((mtime, reg))
+}
+
+fn registration_for_incarnation(home: &Path, window: &LockedWindow) -> Option<Registration> {
+    let path = registration_dir_for(home).join(format!("{}.json", window.pid));
+    let (mtime, reg) = read_registration_file(&path)?;
+    verify_incarnation(mtime, window.started_at_ms).then_some(reg)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn windows_registration_current(home: &Path, window: &LockedWindow) -> bool {
     home.is_absolute()
         && registration_for_incarnation(home, window)
@@ -848,9 +1634,9 @@ pub fn production_process_fact(pid: u32) -> Option<i64> {
     process_fact(pid)
 }
 
-/// 登记文件是否该被清理（纯函数）：pid 无存活进程（`process_fact` = None，插件与
+/// 旧登记是否应停止消费（纯函数）：pid 无存活进程（`process_fact` = None，插件与
 /// TUI 共亡后的残迹）或文件早于当前进程代际（PID 复用前的旧残迹）→ 清理。
-/// 活进程的新鲜登记不动（采集还要用它）。代际判定复用 [`verify_incarnation`]。
+/// 仅用于内存失效，绝不删除共享登记。代际判定复用 [`verify_incarnation`]。
 pub(crate) fn should_prune_registration(
     file_mtime_ms: i64,
     pid: u32,
@@ -863,7 +1649,7 @@ pub(crate) fn should_prune_registration(
 }
 
 /// 生产采集入口（异步，约定 2s 一拍）：枚举登记目录 → 身份核验 → 回环读 /health +
-/// /current → 吸收快照。**任何一步失败静默降级**（不写快照 / 清理残迹文件），绝不
+/// /current → 吸收快照。**任何一步失败静默降级**（不写快照 / 退役内存事实），绝不
 /// 影响扫描主链路。登记目录不存在 = 全机未装插件 = 全部未知（约束 8）。
 pub async fn collect_once() {
     let Some(home) = observer_home() else {
@@ -872,10 +1658,40 @@ pub async fn collect_once() {
     collect_once_in(&home).await;
 }
 
-#[cfg(all(windows, any(test, feature = "opencode-coordinator-tests")))]
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    any(test, feature = "opencode-coordinator-tests")
+))]
 #[doc(hidden)]
 pub async fn collect_once_in_for_tests(home: &Path) {
     collect_once_in(home).await;
+}
+
+#[cfg(test)]
+pub(crate) fn window_scope_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SNAPSHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SNAPSHOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn observation_for_pid_for_tests(pid: u32) -> Option<WindowObservation> {
+    state_lock().observations.get(&pid).cloned()
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn expire_window_fixture(pid: u32) {
+    let mut state = state_lock();
+    if let Some(lost) = state.disconnected.get_mut(&pid) {
+        lost.since -= DISCONNECTED_TTL;
+    } else {
+        state.observations.get_mut(&pid).unwrap().observed_at_ms -= OBSERVATION_FRESH_MS + 1;
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn remove_observation_for_pid_for_tests(pid: u32) {
+    let mut state = state_lock();
+    state.forget(pid);
 }
 
 /// 旧夹具签名暂留用于交接。安全登记后端接入前不枚举目录、不访问端口。
@@ -889,6 +1705,112 @@ pub async fn collect_once_with_process_for_tests(
 }
 
 async fn collect_once_in(home: &Path) {
+    collect_once_in_using(
+        home,
+        #[cfg(any(windows, target_os = "macos"))]
+        terminal_candidate,
+    )
+    .await;
+}
+
+fn observer_identity(payload: &serde_json::Value, reg: &Registration) -> bool {
+    payload.get("pid").and_then(|value| value.as_u64()) == Some(u64::from(reg.pid))
+        && payload.get("boot").and_then(|value| value.as_str()) == Some(reg.boot.as_str())
+}
+
+#[cfg(any(windows, test))]
+/// 旧插件仅沿用历史观察契约，不把旧数据说成已经读过新版 tty。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObserverHost {
+    LegacyVerified,
+    TtyVerified,
+}
+
+#[cfg(any(windows, test))]
+fn windows_host_from_current(
+    reg: &Registration,
+    current: &serde_json::Value,
+) -> Option<ObserverHost> {
+    if !observer_identity(current, reg) {
+        return None;
+    }
+    match (reg.lease, current.get("lease"), current.get("tty")) {
+        (false, None, None) => Some(ObserverHost::LegacyVerified),
+        (true, Some(serde_json::Value::Bool(true)), Some(tty))
+            if tty.get("stdin").and_then(|v| v.as_bool()) == Some(true)
+                && tty.get("stdout").and_then(|v| v.as_bool()) == Some(true) =>
+        {
+            Some(ObserverHost::TtyVerified)
+        }
+        _ => None,
+    }
+}
+
+/// Windows 的进程状态只证明进程在。宿主资格必须来自同一代、同 boot
+/// 的已验收读数，且当前登记与 lease 仍在，不能从裸 FILETIME 合成。
+#[cfg(any(windows, test))]
+pub(crate) fn windows_observer_host(pid: u32, creation: u64) -> Option<ObserverHost> {
+    let sample = state_lock().freeze(pid)?;
+    if sample.observation.process_creation != Some(creation) {
+        return None;
+    }
+    let validity = if windows_sample_fresh(&sample.observation) {
+        SampleValidity::Current
+    } else {
+        SampleValidity::Disconnected
+    };
+    STATE
+        .check_sample(&sample, validity)
+        .then_some(if sample.registration().lease {
+            ObserverHost::TtyVerified
+        } else {
+            ObserverHost::LegacyVerified
+        })
+}
+
+#[cfg(any(windows, test))]
+fn windows_sample_fresh(observation: &WindowObservation) -> bool {
+    (0..=OBSERVATION_FRESH_MS).contains(
+        &chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(observation.observed_at_ms),
+    )
+}
+
+/// 共享 PID 路径没有原子条件删除。即使本轮已确认旧进程死亡，也只退休
+/// 捕获的内存身份，永不按路径删除后继刚刚写下的登记或探针授权。
+fn retire_registration(home: &Path, reg: &Registration, frozen: Option<&FrozenSample>) {
+    if let Some(sample) =
+        frozen.filter(|sample| sample.home() == home && sample.registration() == reg)
+    {
+        STATE.check_sample(sample, SampleValidity::Retired);
+    }
+}
+
+async fn collect_once_in_using(
+    home: &Path,
+    #[cfg(any(windows, target_os = "macos"))] presence: impl Fn(u32, u64) -> TerminalPresence
+        + Send
+        + Sync,
+) {
+    collect_once_with_facts(
+        home,
+        #[cfg(any(windows, target_os = "macos"))]
+        presence,
+        process_fact,
+    )
+    .await;
+}
+
+async fn collect_once_with_facts(
+    home: &Path,
+    #[cfg(any(windows, target_os = "macos"))] presence: impl Fn(u32, u64) -> TerminalPresence
+        + Send
+        + Sync,
+    process_start: impl Fn(u32) -> Option<i64> + Send + Sync,
+) {
+    #[cfg(any(windows, target_os = "macos"))]
+    reconcile_observations(home, &presence);
     let dir = registration_dir_for(home);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return; // 未装插件 / 目录未建：静默降级为无观察
@@ -899,109 +1821,158 @@ async fn collect_once_in(home: &Path) {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(mtime) = file_mtime_ms(&path) else {
+        let Some((mtime, reg)) = read_registration_file(&path) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Some(reg) = parse_registration(&bytes) else {
-            continue; // 非法登记不清理（可能是外来文件），仅跳过
-        };
-        if should_prune_registration(mtime, reg.pid, &process_fact) {
-            // 插件与 TUI 共亡（R0b §9.4 场景 5）后的残迹 / PID 复用前的旧代际残迹：
-            // 登记文件一并清理（登记是 Tuvis 私有目录，清理只碰自己的文件）；
-            // 缓存与身份主张同一把锁内同步失效（复审 M1：窗口死亡/换代不得留旧观察
-            // 给新窗口）
-            let _ = std::fs::remove_file(&path);
-            // 探针控制文件残迹一并清理（I5）：同 pid 的旧授权不得留给复用 pid 的
-            // 新窗口。
-            crate::services::opencode_native::binding_gate::remove_probe_control_residue(
-                home, reg.pid,
-            );
+        let inspected = state_lock().freeze(reg.pid);
+        let lose_inspected = || {
+            if let Some(sample) = inspected
+                .as_ref()
+                .filter(|s| s.home() == home && s.registration() == &reg)
             {
-                let mut state = state_lock();
-                state.observations.remove(&reg.pid);
-                state.claims.remove(&reg.pid);
-                #[cfg(windows)]
-                state.loaded_observers.remove(&reg.pid);
+                STATE.check_sample(sample, SampleValidity::Disconnected);
             }
+        };
+        let start = process_start(reg.pid);
+        if should_prune_registration(mtime, reg.pid, &|_| start) {
+            #[cfg(any(windows, target_os = "macos"))]
+            if start.is_none() && process_alive_state(reg.pid) != ProcessAliveState::Absent {
+                lose_inspected();
+                continue; // 权限或瞬时读取失败不能删除登记。
+            }
+            retire_registration(home, &reg, inspected.as_ref());
+            continue;
+        }
+        let Some(started) = start else {
+            continue;
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        let Some(creation) = crate::services::opencode_native::process_creation(reg.pid) else {
+            lose_inspected();
+            continue;
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        if presence(reg.pid, creation) != TerminalPresence::Live
+            || !crate::services::opencode_native::process_creation_to_unix_ms(creation)
+                .is_some_and(|ms| u64::try_from(mtime).is_ok_and(|mtime| mtime >= ms))
+        {
+            lose_inspected();
+            continue;
+        }
+        let window = LockedWindow {
+            pid: reg.pid,
+            started_at_ms: started,
+            boot: Some(reg.boot.clone()),
+        };
+        if registration_for_incarnation(home, &window).as_ref() != Some(&reg) {
+            lose_inspected();
             continue;
         }
         // 身份主张登记（fix round 2，复审 M1 残余）：磁盘登记的 boot 每拍刷新；
         // 与缓存 boot 冲突 = 同 pid(+同启动时间) 换代登记（伪造/异常复用）→
         // **立即**失效旧缓存——即使本轮 HTTP 读失败，旧观察也不再被消费/保留。
         // 主张登记与冲突失效在同一把锁内完成（fix round 3：不留可拼视图的窗口）
-        {
+        let before_http = {
             let mut state = state_lock();
-            let conflicted =
-                boot_claim_conflicts_with_cached(state.observations.get(&reg.pid), &reg.boot);
-            state.claims.insert(reg.pid, reg.boot.clone());
-            if conflicted {
-                state.observations.remove(&reg.pid);
-            }
-        }
-        let Some(started) = process_fact(reg.pid) else {
-            continue;
-        };
-        #[cfg(windows)]
-        let Some(creation) = crate::services::opencode_native::process_creation(reg.pid) else {
-            continue;
-        };
-        // 读失败（端口拒绝=窗口刚退 / 超时 / 非 200）：保留既有快照（约束 3），
-        // 下一拍重试；过期后由消费侧保留态语义接管（复审 M2）
-        let health = fetch_json(client, reg.port, "/health").await;
-        let current = match health {
-            Some(_) => fetch_json(client, reg.port, "/current").await,
-            None => None,
-        };
-        #[cfg(windows)]
-        {
-            // 进程启动时间在热重载时不变。等完 HTTP 后重查登记，把撤销/换代与读超时分开。
-            let live_registration = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| parse_registration(&bytes))
-                .filter(|claim| claim.pid == reg.pid);
-            if live_registration.as_ref() != Some(&reg) {
-                let mut state = state_lock();
-                if state.claims.get(&reg.pid) == Some(&reg.boot) {
-                    state.observations.remove(&reg.pid);
-                    state.loaded_observers.remove(&reg.pid);
-                    match live_registration {
-                        Some(claim) => state.claims.insert(reg.pid, claim.boot),
-                        None => state.claims.remove(&reg.pid),
-                    };
-                }
+            if !state.matches_sample(reg.pid, inspected.as_ref()) {
                 continue;
             }
+            let conflicted =
+                boot_claim_conflicts_with_cached(state.observations.get(&reg.pid), &reg.boot);
+            if conflicted
+                || state
+                    .source(reg.pid)
+                    .is_some_and(|source| source.0 != home || source.1 != reg)
+            {
+                state.forget_display(reg.pid);
+            }
+            state.claims.insert(reg.pid, reg.boot.clone());
+            state.freeze(reg.pid)
+        };
+        let health = fetch_json(client, reg.port, "/health").await;
+        let current = if health
+            .as_ref()
+            .is_some_and(|value| observer_identity(value, &reg))
+        {
+            fetch_json(client, reg.port, "/current").await
+        } else {
+            None
+        };
+        let current_valid = match &current {
+            // 旧版 macOS 插件的 /current 不带身份。只兼容双字段均缺席的旧形态，
+            // 前后两次健康检查及同代登记均须一致，不能忽略显式冲突。
+            #[cfg(target_os = "macos")]
+            Some(value)
+                if !reg.lease
+                    && value.get("lease").is_none()
+                    && value.get("pid").is_none()
+                    && value.get("boot").is_none() =>
+            {
+                fetch_json(client, reg.port, "/health")
+                    .await
+                    .as_ref()
+                    .is_some_and(|health| observer_identity(health, &reg))
+            }
+            #[cfg(windows)]
+            Some(value) => windows_host_from_current(&reg, value).is_some(),
+            #[cfg(not(windows))]
+            Some(value) => {
+                observer_identity(value, &reg)
+                    && match value.get("lease") {
+                        Some(marker) => reg.lease && marker == true,
+                        None => !reg.lease,
+                    }
+            }
+            None => false,
+        };
+        // 热重载不改变进程启动时间。即使 HTTP 超时也要复查同 PID、boot 和端口。
+        let live_registration = registration_for_incarnation(home, &window);
+        if live_registration.as_ref() != Some(&reg) || !current_valid {
+            let mut state = state_lock();
+            if state.claims.get(&reg.pid) == Some(&reg.boot)
+                && state.matches_sample(reg.pid, before_http.as_ref())
+            {
+                match live_registration {
+                    Some(claim) if claim != reg => {
+                        state.forget_display(reg.pid);
+                        state.claims.insert(reg.pid, claim.boot);
+                    }
+                    _ => state.disconnect(reg.pid),
+                }
+            }
+            continue;
         }
         let (Some(health), Some(current)) = (health, current) else {
             continue;
         };
-        // 迟到写回闸（复审 M1）：采集期间进程退出/换代 → 本次读数不得写回，
-        // 缓存一并失效（防同 PID 复用的新进程继承旧窗口的会话卡）
-        if !generation_matches(started, process_fact(reg.pid)) {
-            invalidate(reg.pid);
-            continue;
-        }
-        #[cfg(windows)]
-        if crate::services::opencode_native::process_creation(reg.pid) != Some(creation) {
-            invalidate(reg.pid);
-            continue;
-        }
+        let final_start = process_start(reg.pid);
+        #[cfg(any(windows, target_os = "macos"))]
+        let final_presence = presence(reg.pid, creation);
+        #[cfg(any(windows, target_os = "macos"))]
+        let retired = final_presence == TerminalPresence::Closed;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let retired = false;
+        #[cfg(any(windows, target_os = "macos"))]
+        let unknown = final_presence == TerminalPresence::Unknown;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let unknown = false;
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = state_lock();
-        #[cfg(windows)]
+        if state.claims.get(&reg.pid) != Some(&reg.boot)
+            || !state.matches_sample(reg.pid, before_http.as_ref())
         {
-            if state.claims.get(&reg.pid) != Some(&reg.boot)
-                || [&health, &current].iter().any(|payload| {
-                    payload.get("pid").and_then(|value| value.as_u64()) != Some(u64::from(reg.pid))
-                        || payload.get("boot").and_then(|value| value.as_str())
-                            != Some(reg.boot.as_str())
-                })
-            {
-                continue;
-            }
+            continue;
+        }
+        if retired || final_start.is_some_and(|current| current != started) {
+            state.forget(reg.pid);
+            continue;
+        }
+        if unknown || final_start.is_none() {
+            state.disconnect(reg.pid);
+            continue;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
             if let Some(root) = current
                 .get("installRoot")
                 .and_then(|value| value.as_str())
@@ -1011,8 +1982,6 @@ async fn collect_once_in(home: &Path) {
                 state.loaded_observers.insert(
                     reg.pid,
                     LoadedObserver {
-                        boot: reg.boot.clone(),
-                        started_at_ms: started,
                         observed_at_ms: now,
                         root,
                         loaded_id: current
@@ -1031,8 +2000,8 @@ async fn collect_once_in(home: &Path) {
                 state.loaded_observers.remove(&reg.pid);
             }
         }
-        #[cfg(windows)]
-        absorb_observation_with_creation(
+        #[cfg(any(windows, target_os = "macos"))]
+        let accepted = absorb_observation_with_creation(
             &mut state.observations,
             &reg,
             started,
@@ -1041,8 +2010,8 @@ async fn collect_once_in(home: &Path) {
             now,
             creation,
         );
-        #[cfg(not(windows))]
-        absorb_observation(
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let accepted = absorb_observation(
             &mut state.observations,
             &reg,
             started,
@@ -1050,6 +2019,32 @@ async fn collect_once_in(home: &Path) {
             &current,
             now,
         );
+        if accepted {
+            #[cfg(target_os = "macos")]
+            {
+                let next = &state.observations[&reg.pid];
+                let previous = before_http.as_ref().map(|sample| &sample.observation);
+                if previous.is_none_or(|old| {
+                    old.route != next.route
+                        || old.boot_id != next.boot_id
+                        || old.process_creation != next.process_creation
+                        || now.saturating_sub(old.observed_at_ms) > OBSERVATION_FRESH_MS
+                }) {
+                    let route = next.route.clone();
+                    if let Some(old) = previous {
+                        state.membership.changed(&old.route);
+                    }
+                    state.membership.changed(&route);
+                }
+            }
+            state.unresolved.remove(&reg.pid);
+            state.disconnected.remove(&reg.pid);
+            state
+                .registrations
+                .insert(reg.pid, (home.to_path_buf(), reg).into());
+        } else {
+            state.disconnect(reg.pid);
+        }
     }
 }
 
@@ -1113,7 +2108,7 @@ async fn read_json_body_capped(mut response: reqwest::Response) -> Option<serde_
 /// 生产进程事实：pid 的启动时刻（epoch 毫秒；拿不到 = 进程已死，fail-closed）。
 /// 与 services::opencode_native::projection::production_process_fact 同款实现
 ///（sysinfo 启动秒 × 1000；0/负值拒绝）。
-fn process_fact(pid: u32) -> Option<i64> {
+pub(crate) fn process_fact(pid: u32) -> Option<i64> {
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
@@ -1123,12 +2118,6 @@ fn process_fact(pid: u32) -> Option<i64> {
         return None;
     }
     started_secs.checked_mul(1000)
-}
-
-fn file_mtime_ms(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-    let secs = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    i64::try_from(secs.as_millis()).ok()
 }
 
 /// TUI 侧只读插件资产（装载形态 `<OpenCode 配置目录>/plugins/tuvis-route-observer/tui.mjs`，
@@ -1152,6 +2141,66 @@ mod tests {
     /// Windows 夹具冻结的进程创建时刻（只用于测试观察结构，不写生产路径）。
     const PROCESS_CREATION_FIXTURE: u64 = 133_000_000_000_000_000;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_shared_session_fix1_delayed_native_scope_cannot_undo_loss() {
+        let store = ObservationStore::default();
+        let initial = store.membership_revision("sid");
+        assert_eq!(
+            store.record_native_scope("sid", initial, "proof".into()),
+            Some(initial)
+        );
+        let lost = store
+            .record_native_scope("sid", initial, String::new())
+            .unwrap();
+        assert_ne!(lost, initial);
+        assert_eq!(
+            store.record_native_scope("sid", initial, "proof".into()),
+            None
+        );
+        assert_eq!(store.membership_revision("sid"), lost);
+        let restored = store
+            .record_native_scope("sid", lost, "proof".into())
+            .unwrap();
+        assert_ne!(restored, initial);
+        assert_ne!(restored, lost);
+        assert_eq!(
+            store.record_native_scope("sid", restored, "proof".into()),
+            Some(restored)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_shared_session_store_lifetime_and_history_are_part_of_revision() {
+        let store = std::sync::Arc::new(ObservationStore::default());
+        let other_handle = store.clone();
+        let opened = ResolvedObservation::Opened {
+            session_id: "sid".into(),
+            directory: None,
+        };
+        store.lock().membership.changed(&opened);
+        let original = store.membership_revision("sid");
+        assert_eq!(other_handle.membership_revision("sid"), original);
+        let restarted = ObservationStore::default();
+        restarted.lock().membership.changed(&opened);
+        assert_ne!(restarted.membership_revision("sid"), original);
+        let mut state = store.lock();
+        state.membership.changed(&ResolvedObservation::Opened {
+            session_id: "other".into(),
+            directory: None,
+        });
+        assert_eq!(state.membership.current("sid"), original);
+        for i in 0..4096 {
+            state.membership.changed(&ResolvedObservation::Opened {
+                session_id: format!("other-{i}"),
+                directory: None,
+            });
+        }
+        assert!(state.membership.by_session.len() <= 4096);
+        assert_ne!(state.membership.current("sid"), original);
+    }
+
     fn absorb_test_observation(
         snapshot: &mut HashMap<u32, WindowObservation>,
         reg: &Registration,
@@ -1167,7 +2216,7 @@ mod tests {
             health,
             current,
             now_ms,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             PROCESS_CREATION_FIXTURE,
         )
     }
@@ -1200,7 +2249,7 @@ mod tests {
             boot_id: BOOT.to_string(),
             started_at_ms: STARTED_AT_MS,
             observed_at_ms,
-            #[cfg(windows)]
+            #[cfg(any(test, windows, target_os = "macos"))]
             process_creation: Some(PROCESS_CREATION_FIXTURE),
             route,
         }
@@ -1220,6 +2269,7 @@ mod tests {
             pid: SYNTHETIC_PID,
             boot: BOOT.to_owned(),
             port: PORT,
+            lease: false,
         };
         let health = json!({ "boot": BOOT, "pid": SYNTHETIC_PID });
         let current = current_session("ses_old_inflight");
@@ -1612,6 +2662,9 @@ mod tests {
         ];
         let fact = |pid: u32| (pid == 11).then_some(STARTED_AT_MS);
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::from([(11u32, stored(11, 10_000, opened_a()))]),
             claims: HashMap::from([(11u32, BOOT.to_string())]),
         };
@@ -1635,6 +2688,9 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
         };
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::from([(PID, stored(PID, 10_000, opened_a()))]),
             claims: HashMap::from([(PID, BOOT.to_string())]),
         };
@@ -1665,6 +2721,9 @@ mod tests {
         let mut observation = stored(PID, 10_000, opened_a());
         observation.process_creation = None;
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::from([(PID, observation)]),
             claims: HashMap::from([(PID, BOOT.to_string())]),
         };
@@ -1693,6 +2752,9 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
         };
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::from([(PID, stored(PID, 10_000, opened_a()))]),
             claims: HashMap::from([(PID, BOOT.to_string())]),
         };
@@ -1718,6 +2780,9 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
         }];
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::from([(11u32, stored(11, 10_000, opened_a()))]),
             claims: HashMap::from([(11u32, BOOT.to_string())]),
         };
@@ -1887,6 +2952,9 @@ mod tests {
         let obs_a = HashMap::from([(11u32, stored(11, 10_000, opened_a()))]); // boot = BOOT
                                                                               // boot 轴冲突（同 pid 同启动时间、主张换代）
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: obs_a.clone(),
             claims: HashMap::from([(11u32, "forged-boot".to_string())]),
         };
@@ -1898,6 +2966,9 @@ mod tests {
         );
         // 主张一致 → 确认态
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: obs_a.clone(),
             claims: HashMap::from([(11u32, BOOT.to_string())]),
         };
@@ -1905,6 +2976,9 @@ mod tests {
         assert_eq!(resolved[0].1, opened_a(), "三元组全等 → 确认态");
         // 主张缺失 → boot 轴不启用
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: obs_a,
             claims: HashMap::new(),
         };
@@ -1942,6 +3016,9 @@ mod tests {
 
         // 拍 1：A 主张 + A 观察（同代际新鲜）→ 出卡
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: obs_a.clone(),
             claims: HashMap::from([(11u32, BOOT.to_string())]),
         };
@@ -1953,6 +3030,9 @@ mod tests {
 
         // 换代拍：B 主张已登记、B 观察尚未核验（读失败/在途）→ 诚实 Unknown
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: HashMap::new(),
             claims: HashMap::from([(11u32, "new-boot".to_string())]),
         };
@@ -1964,6 +3044,9 @@ mod tests {
 
         // 拍 3：B 主张 + B 观察（新代际核验成功）→ **最终产卡**，不因内部不一致继续丢卡
         let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
             observations: obs_b.clone(),
             claims: HashMap::from([(11u32, "new-boot".to_string())]),
         };
@@ -2046,7 +3129,7 @@ mod tests {
         // 登记 JSON 键锁：插件写出的对象与 Registration 字段（pid/boot/port）逐键一致
         assert!(
             TUI_PLUGIN_ASSET
-                .contains("JSON.stringify({ pid: process.pid, boot: BOOT, port, at: Date.now() })"),
+                .contains("JSON.stringify({ pid: process.pid, boot: BOOT, port, at: Date.now(), lease: true })"),
             "登记 JSON 键（pid/boot/port）必须与 Registration 字段一致"
         );
         // H03 echo-challenge 探针通道锁：控制文件名 / 交付键 / ack 协议形态两端一致
@@ -2330,8 +3413,869 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn same_sid_store() -> (tempfile::TempDir, ObservationStore) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ObservationStore::default();
+        for pid in [PID, PID + 1] {
+            let reg = Registration {
+                pid,
+                ..registration()
+            };
+            std::fs::write(
+                dir.join(format!("{pid}.json")),
+                json!({"pid":pid,"boot":BOOT,"port":PORT}).to_string(),
+            )
+            .unwrap();
+            let mut state = store.lock();
+            state.claims.insert(pid, BOOT.into());
+            state.observations.insert(
+                pid,
+                stored(pid, chrono::Utc::now().timestamp_millis() - 100, opened_a()),
+            );
+            state
+                .registrations
+                .insert(pid, (home.path().to_owned(), reg).into());
+        }
+        (home, store)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_archive_fix1_batch_members_reject_unresolved_and_retained_siblings() {
+        let (_home, store) = same_sid_store();
+        let before = scope_counts::FILE_VIEWS.with(|n| n.get());
+        let groups = store.archive_members();
+        assert_eq!(groups["ses_a"].1.len(), 2);
+        assert_eq!(groups["ses_a"].0, store.membership_revision("ses_a"));
+        store
+            .lock()
+            .unresolved
+            .insert(PID + 2, (PROCESS_CREATION_FIXTURE, "ses_a".into()));
+        assert!(store.archive_members().is_empty());
+        {
+            let mut state = store.lock();
+            state.unresolved.clear();
+            state.observations.get_mut(&PID).unwrap().route = ResolvedObservation::Retained {
+                session_id: "ses_a".into(),
+                directory: None,
+            };
+        }
+        assert!(store.archive_members().is_empty());
+        assert_eq!(scope_counts::FILE_VIEWS.with(|n| n.get()), before);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn refresh_same_sid(store: &ObservationStore, pid: u32) -> i64 {
+        let mut state = store.lock();
+        let source = state.registrations[&pid].as_ref().clone();
+        state.registrations.insert(pid, source.into());
+        let observed = &mut state.observations.get_mut(&pid).unwrap().observed_at_ms;
+        *observed += 1;
+        *observed
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_retry_keeps_other_windows_confirmed_loss() {
+        let (_home, store) = same_sid_store();
+        let seen = std::cell::Cell::new(false);
+        let view = view_from_state_using(&store, store.lock(), |pid, _| {
+            if pid == PID && !seen.replace(true) {
+                refresh_same_sid(&store, PID + 1);
+                TerminalPresence::Unknown
+            } else {
+                TerminalPresence::Live
+            }
+        });
+        assert!(!view.unstable);
+        assert!(
+            view.disconnected.contains_key(&PID),
+            "不能因为 B 刷新，丢失 A 的失联证据"
+        );
+        assert!(view.observations.contains_key(&(PID + 1)));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_new_sibling_during_verification_is_included() {
+        let (_home, store) = same_sid_store();
+        let sibling = {
+            let mut state = store.lock();
+            let sample = state.freeze(PID + 1).unwrap();
+            state.forget(PID + 1);
+            sample
+        };
+        let published = std::cell::Cell::new(false);
+        let view = view_from_state_using(&store, store.lock(), |_, _| {
+            if !published.replace(true) {
+                let mut state = store.lock();
+                state.claims.insert(PID + 1, BOOT.to_owned());
+                state
+                    .observations
+                    .insert(PID + 1, sibling.observation.clone());
+                state
+                    .registrations
+                    .insert(PID + 1, std::sync::Arc::clone(&sibling.source));
+            }
+            TerminalPresence::Live
+        });
+        assert!(!view.unstable);
+        assert_eq!(view.observations.len(), 2);
+        assert!(view
+            .find_opened_window_using("ses_a", None, true, |_, row| Some(row.started_at_ms))
+            .is_none());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_dual_window_refresh_never_implies_single_window() {
+        let (_home, store) = same_sid_store();
+        let refreshed = std::cell::Cell::new(None);
+        let view = view_from_state_using(&store, store.lock(), |pid, _| {
+            if pid == PID + 1 && refreshed.get().is_none() {
+                refreshed.set(Some(refresh_same_sid(&store, pid)));
+            }
+            TerminalPresence::Live
+        });
+        assert!(!view.unstable);
+        assert_eq!(view.observations.len(), 2, "B 正常刷新不得只返回 A");
+        assert!(view
+            .find_opened_window_using("ses_a", None, true, |_, row| Some(row.started_at_ms))
+            .is_none());
+        assert_eq!(
+            view.observations[&(PID + 1)].observed_at_ms,
+            refreshed.get().unwrap()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_refresh_of_already_checked_window_retries_whole_view() {
+        let (_home, store) = same_sid_store();
+        let first = std::cell::Cell::new(None);
+        let refreshed = std::cell::Cell::new(None);
+        let view = view_from_state_using(&store, store.lock(), |pid, _| {
+            if let Some(previous) = first.get() {
+                if previous != pid && refreshed.get().is_none() {
+                    refreshed.set(Some(refresh_same_sid(&store, previous)));
+                }
+            } else {
+                first.set(Some(pid));
+            }
+            TerminalPresence::Live
+        });
+        assert_eq!(view.observations.len(), 2);
+        assert_eq!(
+            view.observations[&first.get().unwrap()].observed_at_ms,
+            refreshed.get().unwrap()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_continuous_refresh_never_publishes_writable_subset() {
+        let (_home, store) = same_sid_store();
+        let attempts = std::cell::Cell::new(0);
+        let view = view_from_state_using(&store, store.lock(), |pid, _| {
+            if pid == PID + 1 {
+                attempts.set(attempts.get() + 1);
+                assert!(attempts.get() <= 3, "整份视图只能有限重取");
+                refresh_same_sid(&store, pid);
+            }
+            TerminalPresence::Live
+        });
+        assert!(view.unstable);
+        assert!(
+            view.observations.is_empty(),
+            "持续竞争不能向唯一选窗提供单侧结果"
+        );
+        assert!(view
+            .find_opened_window_using("ses_a", None, true, |_, row| Some(row.started_at_ms))
+            .is_none());
+        assert!(attempts.get() > 1);
+        assert_eq!(store.lock().registrations.len(), 2);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_consumed_lease_loss_requires_new_http_even_after_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let pointer = dir.join(format!("{PID}.json"));
+        let lease = dir.join(format!("{PID}.{BOOT}.live"));
+        let bytes = json!({"pid":PID, "boot":BOOT, "port":PORT, "lease":true}).to_string();
+        std::fs::write(&pointer, &bytes).unwrap();
+        std::fs::write(&lease, &bytes).unwrap();
+        let (_, reg) = read_registration_file(&pointer).unwrap();
+        let origin = ObservationStore::default();
+        let sibling = ObservationStore::default();
+        for store in [&origin, &sibling] {
+            let mut state = store.lock();
+            state.claims.insert(PID, BOOT.into());
+            state.observations.insert(
+                PID,
+                stored(PID, chrono::Utc::now().timestamp_millis(), opened_a()),
+            );
+            state
+                .registrations
+                .insert(PID, (home.path().to_owned(), reg.clone()).into());
+        }
+        let read = |store: &ObservationStore| {
+            view_from_state_using(store, store.lock(), |pid, creation| {
+                assert_eq!((pid, creation), (PID, PROCESS_CREATION_FIXTURE));
+                TerminalPresence::Live
+            })
+        };
+        assert!(read(&origin).observations.contains_key(&PID));
+        std::fs::remove_file(&lease).unwrap();
+        assert!(read(&origin).disconnected.contains_key(&PID));
+        std::fs::write(&lease, &bytes).unwrap();
+        let second = read(&origin);
+        assert!(
+            second.observations.is_empty(),
+            "仅恢复文件不能重新获得旧 Opened"
+        );
+        assert_eq!(second.disconnected[&PID].route.session_id(), Some("ses_a"));
+        assert!(
+            read(&sibling).observations.contains_key(&PID),
+            "不能把另一仓库的同 PID 一并失效"
+        );
+        let delayed = view_from_state_using(&sibling, sibling.lock(), |_, _| {
+            let mut state = sibling.lock();
+            state
+                .registrations
+                .insert(PID, (home.path().to_owned(), reg.clone()).into());
+            TerminalPresence::Unknown
+        });
+        assert!(delayed.observations.is_empty());
+        assert!(
+            read(&sibling).observations.contains_key(&PID),
+            "同刻的新验收不能被旧消费失败撤销"
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_delayed_reaper_cannot_retire_same_millisecond_successor() {
+        let _guard = global_state_guard();
+        let home = tempfile::tempdir().unwrap();
+        let path = registration_dir_for(home.path());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(format!("{PID}.json")), registration_bytes()).unwrap();
+        let old = stored(PID, chrono::Utc::now().timestamp_millis(), opened_a());
+        let publish = || {
+            let mut state = state_lock();
+            state.claims.insert(PID, BOOT.into());
+            state.observations.insert(PID, old.clone());
+            state
+                .registrations
+                .insert(PID, (home.path().to_owned(), registration()).into());
+        };
+        publish();
+        reconcile_observations(home.path(), &|_, _| {
+            // 后继的时间、SID、boot、创建代际也完全相同，只有本次验收版本不同。
+            publish();
+            TerminalPresence::Closed
+        });
+        let mut state = state_lock();
+        let kept = state.registrations.contains_key(&PID);
+        state.forget(PID);
+        assert!(kept, "迟到的上一拍不能撤销新确认");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_location_malformed_route_disconnects_the_previous_live_sample() {
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        state_lock().forget(pid);
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            dir.join(format!("{pid}.json")),
+            json!({"pid":pid,"boot":BOOT,"port":port}).to_string(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for malformed in [false, true, false] {
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_http_request_head(&mut socket).await;
+                    let mut sample = json!({"pid":pid,"boot":BOOT,"route":{"type":"session","sessionID":"ses_loc"}});
+                    if malformed {
+                        sample["route"]["directory"] = serde_json::Value::Null;
+                    }
+                    write_http_json_response(&mut socket, &sample.to_string()).await;
+                }
+            }
+        });
+        let live = |_, _| TerminalPresence::Live;
+        collect_once_in_using(home.path(), live).await;
+        assert!(state_lock().registrations.contains_key(&pid));
+        let before = STATE.membership_revision("ses_loc");
+        collect_once_in_using(home.path(), live).await;
+        let lost = view_from_state_using(&STATE, state_lock(), live);
+        assert!(lost.disconnected.contains_key(&pid) && !lost.observations.contains_key(&pid));
+        collect_once_in_using(home.path(), live).await;
+        assert!(state_lock().registrations.contains_key(&pid));
+        assert_ne!(before, STATE.membership_revision("ses_loc"));
+        state_lock().forget(pid);
+        server.abort();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_terminal_presence_final_unknown_must_revoke_old_freshness() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        state_lock().forget(pid);
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            dir.join(format!("{pid}.json")),
+            json!({"pid":pid,"boot":BOOT,"port":port}).to_string(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                read_http_request_head(&mut sock).await;
+                let reply =
+                    json!({"pid":pid, "boot":BOOT,"route":{"type":"session","sessionID":"ses_f2"}});
+                write_http_json_response(&mut sock, &reply.to_string()).await;
+            }
+        });
+        let live = |_, _| TerminalPresence::Live;
+        collect_once_in_using(home.path(), live).await;
+        assert!(state_lock().registrations.contains_key(&pid));
+        let calls = AtomicUsize::new(0);
+        collect_once_in_using(home.path(), |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                TerminalPresence::Unknown
+            } else {
+                TerminalPresence::Live
+            }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "缓存清查、采集前、HTTP 返回后各一次"
+        );
+        let lost = view_from_state_using(&STATE, state_lock(), live);
+        collect_once_in_using(home.path(), live).await;
+        let fresh = view_from_state_using(&STATE, state_lock(), live);
+        let checks = AtomicUsize::new(0);
+        collect_once_with_facts(home.path(), live, |candidate| {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                process_fact(candidate)
+            } else {
+                None
+            }
+        })
+        .await;
+        let unreadable = view_from_state_using(&STATE, state_lock(), live);
+        state_lock().forget(pid);
+        server.abort();
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert!(unreadable.disconnected.contains_key(&pid));
+        assert!(!unreadable.observations.contains_key(&pid));
+        assert!(!lost.observations.contains_key(&pid));
+        assert!(lost.disconnected.contains_key(&pid));
+        assert!(fresh.observations.contains_key(&pid));
+    }
+
+    #[test]
+    fn r3_terminal_presence_windows_frozen_host_expires_or_loses_lease_without_filetime_change() {
+        let _guard = global_state_guard();
+        let pid = 0xffff_ffe0;
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{pid}.json"));
+        let live = dir.join(format!("{pid}.{BOOT}.live"));
+        let new = json!({"pid":pid,"boot":BOOT,"port":PORT,"lease":true}).to_string();
+        std::fs::write(&path, &new).unwrap();
+        std::fs::write(&live, &new).unwrap();
+        let (_, reg) = read_registration_file(&path).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let creation = PROCESS_CREATION_FIXTURE;
+        assert_eq!(windows_observer_host(pid, creation), None);
+        {
+            let mut state = state_lock();
+            state.observations.insert(pid, stored(pid, now, opened_a()));
+            state.claims.insert(pid, BOOT.into());
+            state
+                .registrations
+                .insert(pid, (home.path().to_owned(), reg).into());
+        }
+        assert_eq!(
+            windows_observer_host(pid, creation),
+            Some(ObserverHost::TtyVerified)
+        );
+        assert_eq!(windows_observer_host(pid, creation + 1), None);
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(windows_observer_host(pid, creation), None);
+        std::fs::write(&live, &new).unwrap();
+        state_lock()
+            .observations
+            .get_mut(&pid)
+            .unwrap()
+            .observed_at_ms = now - OBSERVATION_FRESH_MS - 1;
+        assert_eq!(windows_observer_host(pid, creation), None);
+        state_lock().forget(pid);
+    }
+
+    #[test]
+    fn r3_terminal_presence_windows_same_filetime_requires_legacy_or_fresh_tty() {
+        let mut reg = registration();
+        let mut current = json!({"pid":PID,"boot":BOOT,"route":{"type":"home"}});
+        assert_eq!(
+            windows_host_from_current(&reg, &current),
+            Some(ObserverHost::LegacyVerified)
+        );
+        reg.lease = true;
+        assert_eq!(windows_host_from_current(&reg, &current), None);
+        current["lease"] = json!(true);
+        for tty in [
+            json!(null),
+            json!({"stdin":true}),
+            json!({"stdin":1,"stdout":true}),
+            json!({"stdin":false,"stdout":true}),
+            json!({"stdin":true,"stdout":false}),
+        ] {
+            current["tty"] = tty;
+            assert_eq!(windows_host_from_current(&reg, &current), None);
+        }
+        current["tty"] = json!({"stdin":true,"stdout":true});
+        assert_eq!(
+            windows_host_from_current(&reg, &current),
+            Some(ObserverHost::TtyVerified)
+        );
+        reg.lease = false;
+        assert_eq!(windows_host_from_current(&reg, &current), None);
+        reg.lease = true;
+        current["boot"] = json!("another-boot");
+        assert_eq!(windows_host_from_current(&reg, &current), None);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_terminal_presence_unknown_history_is_bounded_and_expires_without_more_probes() {
+        let _guard = global_state_guard();
+        let home = tempfile::tempdir().unwrap();
+        let mut state = state_lock();
+        for offset in 0..(MAX_DISCONNECTED as u32 + 8) {
+            let pid = 0xffff_0200 + offset;
+            state.observations.insert(pid, stored(pid, 1, opened_a()));
+            state.claims.insert(pid, BOOT.into());
+            state.registrations.insert(
+                pid,
+                (
+                    home.path().to_owned(),
+                    Registration {
+                        pid,
+                        ..registration()
+                    },
+                )
+                    .into(),
+            );
+            state.disconnect(pid);
+        }
+        assert_eq!(state.disconnected.len(), MAX_DISCONNECTED);
+        for source in state.disconnected.values_mut() {
+            source.since -= DISCONNECTED_TTL;
+        }
+        drop(state);
+        reconcile_observations(home.path(), &|_, _| {
+            panic!("过期失联缓存不能再触发系统取证")
+        });
+        let state = state_lock();
+        assert!(state.disconnected.is_empty());
+        assert!(!state.observations.keys().any(|&pid| pid >= 0xffff_0200));
+    }
+
+    #[test]
+    fn r3_terminal_presence_new_pointer_needs_matching_live_record_and_safe_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("{PID}.json"));
+        let live = root.path().join(format!("{PID}.{BOOT}.live"));
+        let new = json!({"pid":PID,"boot":BOOT,"port":PORT,"lease":true}).to_string();
+        std::fs::write(&path, &new).unwrap();
+        assert!(read_registration_file(&path).is_none());
+        std::fs::write(&live, registration_bytes()).unwrap();
+        assert!(read_registration_file(&path).is_none());
+        std::fs::write(&live, &new).unwrap();
+        assert!(read_registration_file(&path).is_some());
+        std::fs::remove_file(&live).unwrap();
+        assert!(read_registration_file(&path).is_none());
+        for bad in [json!(false), json!(null), json!(1)] {
+            std::fs::write(
+                &path,
+                json!({"pid":PID,"boot":BOOT,"port":PORT,"lease":bad}).to_string(),
+            )
+            .unwrap();
+            assert!(read_registration_file(&path).is_none());
+        }
+        std::fs::write(
+            &path,
+            json!({"pid":PID,"boot":"../bad","port":PORT,"lease":true}).to_string(),
+        )
+        .unwrap();
+        assert!(read_registration_file(&path).is_none());
+        std::fs::write(&path, registration_bytes()).unwrap();
+        assert_eq!(read_registration_file(&path).unwrap().1, registration());
+        #[cfg(unix)]
+        {
+            std::fs::write(&path, &new).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(outside.path(), &new).unwrap();
+            std::os::unix::fs::symlink(outside.path(), live).unwrap();
+            assert!(read_registration_file(&path).is_none());
+        }
+    }
+
+    #[test]
+    fn r3_terminal_presence_stale_cleanup_cannot_unlink_successor_or_probe() {
+        let _guard = global_state_guard();
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = registration();
+        let path = dir.join(format!("{PID}.json"));
+        let probe = dir.join(format!("{PID}.probe"));
+        std::fs::write(&path, registration_bytes()).unwrap();
+        let (_, frozen) = read_registration_file(&path).unwrap();
+        assert_eq!(frozen, old);
+        let inspected = {
+            let mut state = state_lock();
+            state
+                .observations
+                .insert(PID, stored(PID, STARTED_AT_MS, opened_a()));
+            state.claims.insert(PID, BOOT.into());
+            state
+                .registrations
+                .insert(PID, (home.path().to_owned(), frozen.clone()).into());
+            state.freeze(PID).unwrap()
+        };
+        // 确定性停点：旧代判据完成后、进入清理前，后继已同时发布登记及探针。
+        let next = json!({"pid":PID, "boot":"next", "port":PORT+1}).to_string();
+        let next_probe = json!({"expectPid":PID,"expectBoot":"next"}).to_string();
+        std::fs::write(&path, &next).unwrap();
+        std::fs::write(&probe, &next_probe).unwrap();
+        state_lock().claims.insert(PID, "next".into());
+        retire_registration(home.path(), &frozen, Some(&inspected));
+        let claim = state_lock().claims.remove(&PID);
+        state_lock().forget(PID);
+        assert_eq!(claim.as_deref(), Some("next"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), next);
+        assert_eq!(std::fs::read_to_string(probe).unwrap(), next_probe);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_terminal_presence_missing_registration_preserves_recovery_until_reverified() {
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path = dir.join(format!("{pid}.json"));
+        let reg = json!({"pid":pid,"boot":BOOT,"port":port}).to_string();
+        std::fs::write(&path, &reg).unwrap();
+        let during_read = path.clone();
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let boot = if step == 3 { "next" } else { BOOT };
+                for current in [false, true] {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    read_http_request_head(&mut sock).await;
+                    if current && step == 1 {
+                        std::fs::remove_file(&during_read).unwrap();
+                    }
+                    let reply = json!({"pid":pid, "boot":boot,
+                        "route":{"type":"session","sessionID":format!("session_{step}")}});
+                    write_http_json_response(&mut sock, &reply.to_string()).await;
+                }
+            }
+        });
+        let live = |candidate, _| {
+            assert_eq!(candidate, pid);
+            TerminalPresence::Live
+        };
+        collect_once_in_using(home.path(), live).await;
+        let original = state_lock().observations[&pid].clone();
+        collect_once_in_using(home.path(), live).await;
+        let retained = state_lock().observations.get(&pid).cloned();
+        let lost = view_from_state_using(&STATE, state_lock(), live);
+        assert!(!lost.observations.contains_key(&pid));
+        assert_eq!(
+            lost.disconnected[&pid].route.session_id(),
+            Some("session_0")
+        );
+        assert!(matches!(
+            lost.disconnected[&pid].route,
+            ResolvedObservation::Retained { .. }
+        ));
+        std::fs::write(&path, &reg).unwrap();
+        assert!(!view_from_state_using(&STATE, state_lock(), live)
+            .observations
+            .contains_key(&pid));
+        collect_once_in_using(home.path(), live).await;
+        let recovered = state_lock().observations.get(&pid).cloned();
+        let fresh = view_from_state_using(&STATE, state_lock(), live);
+        assert!(fresh.observations.contains_key(&pid));
+        assert!(!fresh.disconnected.contains_key(&pid));
+        std::fs::write(
+            &path,
+            json!({"pid":pid,"boot":"next","port":port}).to_string(),
+        )
+        .unwrap();
+        collect_once_in_using(home.path(), live).await;
+        server.await.unwrap();
+        let mut state = state_lock();
+        let successor = state.observations.remove(&pid).unwrap();
+        state.registrations.remove(&pid);
+        state.claims.remove(&pid);
+        assert_eq!(retained, Some(original));
+        assert_eq!(recovered.unwrap().route.session_id(), Some("session_2"));
+        assert_eq!(successor.boot_id, "next");
+        assert_eq!(successor.route.session_id(), Some("session_3"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_terminal_presence_closed_or_missing_registration_reaps_only_frozen_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = global_state_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(registration_dir_for(home.path())).unwrap();
+        let calls = AtomicUsize::new(0);
+        let closed = |pid: u32, generation: u64| {
+            assert!(pid > 0xffff_0000);
+            assert_eq!(generation, PROCESS_CREATION_FIXTURE);
+            calls.fetch_add(1, Ordering::SeqCst);
+            TerminalPresence::Closed
+        };
+        let mut remaining = 0;
+        for round in 0..4 {
+            for index in 0..12 {
+                let pid = 0xffff_0100 + round * 12 + index;
+                let mut state = state_lock();
+                state.observations.insert(
+                    pid,
+                    stored(pid, chrono::Utc::now().timestamp_millis(), opened_a()),
+                );
+                state.claims.insert(pid, BOOT.into());
+                state.registrations.insert(
+                    pid,
+                    (
+                        home.path().to_owned(),
+                        Registration {
+                            pid,
+                            ..registration()
+                        },
+                    )
+                        .into(),
+                );
+            }
+            collect_once_in_using(home.path(), closed).await;
+            remaining += state_lock()
+                .observations
+                .keys()
+                .filter(|&&pid| pid > 0xffff_0000)
+                .count();
+        }
+        collect_once_in_using(home.path(), closed).await;
+        let mut state = state_lock();
+        for pid in 0xffff_0100..0xffff_0130 {
+            state.observations.remove(&pid);
+            state.claims.remove(&pid);
+            state.registrations.remove(&pid);
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 48);
+    }
+
+    /// 明示不一致不能降为旧插件兼容形态。只替换终端事实，不绕过真实登记、
+    /// HTTP、创建代际或状态锁；初次有效读数后再切换错误，验证旧窗立即失去资格。
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_terminal_presence_rejects_partial_or_conflicting_current_identity() {
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reg = json!({"pid": pid, "boot": BOOT, "port": port});
+        std::fs::write(dir.join(format!("{pid}.json")), reg.to_string()).unwrap();
+        let cases = [
+            json!({"pid": pid}),
+            json!({"boot": BOOT}),
+            json!({"pid": pid.to_string(), "boot": BOOT}),
+            json!({"pid": pid, "boot": 5}),
+            json!({"pid": pid, "boot": "retired"}),
+            json!({"pid": pid + 1, "boot": BOOT}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<serde_json::Value>(1);
+        let server = tokio::spawn(async move {
+            while let Some(mut current) = rx.recv().await {
+                current["route"] = json!({"type": "session", "sessionID":"ses_response"});
+                for body in [&reg, &current] {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    read_http_request_head(&mut sock).await;
+                    write_http_json_response(&mut sock, &body.to_string()).await;
+                }
+            }
+        });
+        let present = |candidate, _| {
+            assert_eq!(candidate, pid);
+            TerminalPresence::Live
+        };
+        for invalid in cases {
+            tx.send(json!({"pid":pid,"boot":BOOT})).await.unwrap();
+            collect_once_in_using(home.path(), present).await;
+            let prior = {
+                let state = state_lock();
+                assert!(state.registrations.contains_key(&pid));
+                state.observations[&pid].clone()
+            };
+            tx.send(invalid).await.unwrap();
+            collect_once_in_using(home.path(), present).await;
+            let state = state_lock();
+            assert!(!state.registrations.contains_key(&pid));
+            assert_eq!(state.observations[&pid], prior);
+        }
+        drop(tx);
+        server.await.unwrap();
+        let mut state = state_lock();
+        state.forget(pid);
+    }
+
+    /// 仅创建本轮的 PTY 与短命子进程。shell 退出后子进程继续读管道，
+    /// 原 PID、创建代际、观察器 /health 和 /current 均未改变。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_terminal_presence_revoked_pty_rejects_still_healthy_observer() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let _guard = global_state_guard();
+        let mut fixture = Command::new("python3")
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                r#"
+import os, pty, signal, sys
+r, w = os.pipe()
+gate, release = os.pipe()
+leader, master = pty.fork()
+if leader == 0:
+    os.close(r)
+    os.close(release)
+    signal.signal(signal.SIGHUP, lambda *_: os._exit(0))
+    signal.alarm(15)
+    if os.fork() == 0:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.alarm(15)
+        os.write(w, (str(os.getpid()) + '\n').encode())
+        os.read(gate, 1)
+        os.write(w, b'done\n')
+        os._exit(0)
+    signal.pause()
+    os._exit(0)
+os.close(w)
+os.close(gate)
+pipe = os.fdopen(r)
+print(pipe.readline().strip())
+sys.stdin.readline()
+os.close(master)
+assert os.waitpid(leader, 0)[1] == 0
+print('revoked')
+sys.stdin.readline()
+os.close(release)
+assert pipe.readline().strip() == 'done'
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(fixture.stdout.take().unwrap()).lines();
+        let pid: u32 = lines.next().unwrap().unwrap().parse().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reg = json!({"pid": pid, "boot": BOOT, "port": port});
+        std::fs::write(dir.join(format!("{pid}.json")), reg.to_string()).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                read_http_request_head(&mut sock).await;
+                let payload = json!({"pid":pid, "boot":BOOT, "route":{"type":"session", "sessionID":"ses_pty"}});
+                write_http_json_response(&mut sock, &payload.to_string()).await;
+            }
+        });
+        collect_once_in(home.path()).await;
+        let live = windows_opened_sessions(home.path(), Some("ses_pty"));
+        let creation = crate::services::opencode_native::process_creation(pid).unwrap();
+        let live_presence = terminal_presence(pid, creation);
+        let registration = dir.join(format!("{pid}.json"));
+        let changed = json!({"pid":pid,"boot":BOOT,"port":port.saturating_sub(1)});
+        std::fs::write(&registration, changed.to_string()).unwrap();
+        assert!(windows_opened_sessions(home.path(), Some("ses_pty")).is_empty());
+        std::fs::write(&registration, reg.to_string()).unwrap();
+        assert!(windows_opened_sessions(home.path(), Some("ses_pty")).is_empty());
+        collect_once_in(home.path()).await;
+        assert!(observation_for_pid_for_tests(pid).is_some());
+        writeln!(fixture.stdin.as_mut().unwrap()).unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "revoked");
+        let revoked_presence = terminal_presence(pid, creation);
+        let revoked = windows_opened_sessions(home.path(), Some("ses_pty"));
+        collect_once_in(home.path()).await;
+        let refreshed = windows_opened_sessions(home.path(), Some("ses_pty"));
+        let retained = observation_for_pid_for_tests(pid);
+        let still_healthy = fetch_json(http_client(), port, "/health").await.unwrap();
+        let still_open = fetch_json(http_client(), port, "/current").await.unwrap();
+        drop(fixture.stdin.take());
+        assert!(fixture.wait().unwrap().success());
+        server.abort();
+        remove_observation_for_pid_for_tests(pid);
+        assert!(retained.is_none(), "已确认关闭的缓存不能持续占用扫描预算");
+        assert_eq!(live_presence, TerminalPresence::Live);
+        assert_eq!(revoked_presence, TerminalPresence::Closed);
+        assert_eq!(live.len(), 1);
+        assert_eq!(still_healthy["boot"], BOOT);
+        assert_eq!(still_open["route"]["sessionID"], "ses_pty");
+        assert!(revoked.is_empty(), "已撤销 PTY 不得继续消费旧观察");
+        assert!(refreshed.is_empty(), "健康观察器不能让已撤销 PTY 续期");
+    }
+
     /// mock 观察者辅助：读一个无 body 的 HTTP 请求头。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     async fn read_http_request_head(sock: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt as _;
         let mut head = Vec::new();
@@ -2350,7 +4294,7 @@ mod tests {
     }
 
     /// mock 观察者辅助：回写 JSON 响应并关流。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     async fn write_http_json_response(sock: &mut tokio::net::TcpStream, body: &str) {
         use tokio::io::AsyncWriteExt as _;
         let response = format!(
@@ -2362,7 +4306,74 @@ mod tests {
         let _ = sock.shutdown().await;
     }
 
-    /// Windows 回归（登记换代 × 在途 /current 竞态）：采集已发出 /current 后挂起，
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_diagnostics_fix1_lost_observer_counts_as_unknown_until_retirement() {
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        state_lock().unresolved.insert(pid, (1, "fixture".into()));
+        let samples = loaded_observers_using(|_, _| TerminalPresence::Live);
+        state_lock().forget(pid);
+        assert!(samples.contains(&None));
+        assert!(!loaded_observers_using(|_, _| TerminalPresence::Live).contains(&None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_diagnostics_observer_load_uses_only_current_verified_samples() {
+        let _guard = global_state_guard();
+        let pid = std::process::id();
+        state_lock().forget(pid);
+        let home = tempfile::tempdir().unwrap();
+        let dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path = dir.join(format!("{pid}.json"));
+        let reg = json!({"pid":pid,"boot":BOOT,"port":port});
+        std::fs::write(&path, reg.to_string()).unwrap();
+        let root = home.path().join("config");
+        let id = "a".repeat(64);
+        let current =
+            json!({"pid":pid,"boot":BOOT,"route":{"type":"home"},"installRoot":root,"loadedId":id});
+        let server = tokio::spawn(async move {
+            for body in [
+                reg.clone(),
+                json!({"pid":pid,"boot":BOOT,"route":{"type":"home"}}),
+                reg.clone(),
+                current.clone(),
+                reg,
+                current,
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                read_http_request_head(&mut sock).await;
+                write_http_json_response(&mut sock, &body.to_string()).await;
+            }
+        });
+        let present = |_, _| TerminalPresence::Live;
+        collect_once_in_using(home.path(), present).await;
+        assert_eq!(loaded_observers_using(present), vec![None]);
+        collect_once_in_using(home.path(), present).await;
+        let registered = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        collect_once_in_using(home.path(), present).await;
+        assert_eq!(loaded_observers_using(present), vec![None]);
+        std::fs::write(&path, registered).unwrap();
+        assert_eq!(loaded_observers_using(present), vec![None]);
+        collect_once_in_using(home.path(), present).await;
+        server.await.unwrap();
+        assert_eq!(
+            loaded_observers_using(present),
+            vec![Some((root, Some(id)))]
+        );
+        assert!(loaded_observers_using(|_, _| TerminalPresence::Closed).is_empty());
+        std::fs::remove_file(path).unwrap();
+        assert!(loaded_observers_using(present).is_empty());
+        state_lock().forget(pid);
+    }
+
+    /// 双端回归（登记换代 × 在途 /current 竞态）：采集已发出 /current 后挂起，
     /// 测试把真实登记文件从旧 boot 推进到新 boot，再放行旧代际响应。旧响应迟到
     /// 返回后不得写入观察、不得装载旧 installRoot，身份主张必须推进到新 boot
     ///（同 pid 新代际不得继承旧窗口状态）。
@@ -2372,9 +4383,9 @@ mod tests {
     // 串行化锁是 std::sync::Mutex（与既有全局态用例共用）；本用例在 current-thread
     // 运行时上只等本地 mock 服务，持锁跨 await 不会阻塞任何需要该锁的任务。
     #[allow(clippy::await_holding_lock)]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
-    async fn windows_boot_advance_during_inflight_current_discards_old_reading() {
+    async fn r3_terminal_presence_boot_advance_during_inflight_current_discards_old_reading() {
         use tokio::sync::oneshot;
 
         const OLD_BOOT: &str = "windows-regression-old-boot";
@@ -2392,6 +4403,7 @@ mod tests {
             let mut state = state_lock();
             state.observations.remove(&pid);
             state.claims.remove(&pid);
+            #[cfg(any(windows, target_os = "macos"))]
             state.loaded_observers.remove(&pid);
         }
 
@@ -2443,7 +4455,12 @@ mod tests {
 
         let collect_home = home_path.clone();
         let mut collect = tokio::spawn(async move {
-            collect_once_in(&collect_home).await;
+            // 本进程承载 HTTP 夹具，不代表真实 TUI。只注入本用例的终端事实。
+            collect_once_in_using(&collect_home, move |candidate, _| {
+                assert_eq!(candidate, pid);
+                TerminalPresence::Live
+            })
+            .await;
         });
 
         // 若采集在 /current 之前就结束（登记被判残迹/目录未建），给出明确失败原因。
@@ -2490,6 +4507,7 @@ mod tests {
             let mut state = state_lock();
             state.observations.remove(&pid);
             state.claims.remove(&pid);
+            #[cfg(any(windows, target_os = "macos"))]
             state.loaded_observers.remove(&pid);
         }
 
@@ -2508,13 +4526,160 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn macos_window_observation_freezes_microsecond_creation_and_rejects_drift() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let pid = std::process::id();
+        let expected_creation = crate::services::opencode_native::process_creation(pid)
+            .expect("macOS 当前进程必须可取得微秒级 PROC_PIDTBSDINFO");
+        let started_ms = process_fact(pid).expect("当前进程启动时间");
+
+        // 1. 纯函数吸收：冻结真实微秒代际；传入漂移代际必须拒绝且不落快照。
+        let reg = Registration {
+            pid,
+            boot: BOOT.to_owned(),
+            port: PORT,
+            lease: false,
+        };
+        let health = json!({ "boot": BOOT, "pid": pid });
+        let current = current_session("ses_macos_obs");
+        let mut snapshot = HashMap::new();
+        assert!(!absorb_observation_with_creation(
+            &mut snapshot,
+            &reg,
+            started_ms,
+            &health,
+            &current,
+            started_ms + 10,
+            expected_creation + 1,
+        ));
+        assert!(snapshot.is_empty());
+        assert!(absorb_observation_with_creation(
+            &mut snapshot,
+            &reg,
+            started_ms,
+            &health,
+            &current,
+            started_ms + 10,
+            expected_creation,
+        ));
+        assert_eq!(
+            snapshot.get(&pid).and_then(|obs| obs.process_creation),
+            Some(expected_creation)
+        );
+
+        // 2. 消费侧校验：代际匹配返回 Opened，漂移或缺失返回 Unknown。
+        let proc_item = [AgentProcess {
+            pid,
+            cpu_usage: 0.0,
+            cwd: None,
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        }];
+        let view = ObservationView {
+            unstable: false,
+            disconnected: HashMap::new(),
+            unresolved: HashMap::new(),
+            observations: snapshot,
+            claims: HashMap::from([(pid, BOOT.to_owned())]),
+        };
+        assert_eq!(
+            resolved_for_processes_with_creation(
+                &proc_item,
+                &|_| Some(started_ms),
+                &|_| Some(expected_creation),
+                &view,
+                started_ms + 100
+            )[0]
+            .1,
+            ResolvedObservation::Opened {
+                session_id: "ses_macos_obs".to_owned(),
+                directory: None
+            }
+        );
+        assert_eq!(
+            resolved_for_processes_with_creation(
+                &proc_item,
+                &|_| Some(started_ms),
+                &|_| Some(expected_creation + 1),
+                &view,
+                started_ms + 100
+            )[0]
+            .1,
+            ResolvedObservation::Unknown
+        );
+
+        // 3. 隔离 collect_once_in 实采冻结：校验与 macos_process::process_creation 精确一致。
+        let home = tempfile::tempdir().expect("临时隔离 home");
+        let reg_dir = registration_dir_for(home.path());
+        std::fs::create_dir_all(&reg_dir).expect("建隔离登记目录");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 mock 观察者");
+        let port = listener.local_addr().expect("读取 mock 端口").port();
+        std::fs::write(
+            reg_dir.join(format!("{pid}.json")),
+            json!({ "pid": pid, "boot": BOOT, "port": port, "at": started_ms + 1000 }).to_string(),
+        )
+        .expect("写隔离登记文件");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.starts_with("GET /health ") {
+                    json!({ "pid": pid, "boot": BOOT }).to_string()
+                } else {
+                    json!({
+                        "route": { "type": "session", "sessionID": "ses_macos_live" },
+                        "at": started_ms + 1000
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = global_state_guard();
+        remove_observation_for_pid_for_tests(pid);
+        collect_once_in_using(home.path(), |candidate, creation| {
+            assert_eq!((candidate, creation), (pid, expected_creation));
+            TerminalPresence::Live
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        let captured = observation_for_pid_for_tests(pid);
+        remove_observation_for_pid_for_tests(pid);
+
+        let captured = captured.expect("collect_once_in 必须写入 macOS 观察");
+        assert_eq!(captured.process_creation, Some(expected_creation));
+        assert_eq!(
+            captured.route,
+            ResolvedObservation::Opened {
+                session_id: "ses_macos_live".to_owned(),
+                directory: None
+            }
+        );
+    }
+
     // ==== 测试注入缝 ====
 
     /// 全局快照/主张表是进程级共享态，触及它们的用例必须共用同一把锁串行化
     ///（家族先例：monitor::test_env::HOME_ENV_LOCK；并行 teardown 清空缓存会互踩他测）
     fn global_state_guard() -> std::sync::MutexGuard<'static, ()> {
-        static SNAPSHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SNAPSHOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        super::window_scope_test_lock()
     }
 
     fn set_snapshot_for_test(entries: Vec<WindowObservation>) {

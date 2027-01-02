@@ -155,3 +155,59 @@ it("cancels the pending retry when reselecting a binding", async () => {
   await advance(OPENCODE_NATIVE_READ_BUSY_WINDOW_MS * 2);
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it("T12g2 F1 读忙重试跨复联采用最后一次真实失败，保留原截止时间", async () => {
+  const old = busy();
+  const latest = busy();
+  read
+    .mockRejectedValueOnce(old)
+    .mockRejectedValueOnce(latest)
+    .mockImplementation(() => new Promise(() => {}));
+  const { result, rerender } = renderHook(
+    (epoch) => useOpenCodeNative("a", true, undefined, null, undefined, "window", false, epoch),
+    { initialProps: 0 }
+  );
+  await flush();
+  rerender(1);
+  expect(result.current.diagnosticFailure).toBeNull();
+  expect(result.current.readFailed).toBe(true);
+  await advance(OPENCODE_NATIVE_READ_BUSY_BACKOFF_MS[0]);
+  expect(result.current.diagnosticFailure?.error).toBe(latest);
+  expect(result.current.diagnosticFailure?.busy).toBe(true);
+  await advance(OPENCODE_NATIVE_READ_BUSY_WINDOW_MS - OPENCODE_NATIVE_READ_BUSY_BACKOFF_MS[0]);
+  expect(result.current.diagnosticFailure?.error).toBe(latest);
+  expect(result.current.error).toBe(latest);
+  expect(result.current.readBusy).toBe(false);
+  expect(result.current.readFailed).toBe(true);
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it.each([403, 409])("T12g2 F1 过期 %i 隐去阶段仍锁文件和写入，当前暂错不能解锁", async (status) => {
+  let reject!: (error: ApiError) => void;
+  read
+    .mockImplementationOnce(
+      () =>
+        new Promise((_resolve, fail) => {
+          reject = fail;
+        })
+    )
+    .mockRejectedValueOnce(new ApiError(500, "temporary"))
+    .mockResolvedValueOnce(view("a", 2));
+  const { result, rerender } = renderHook(
+    (epoch) => useOpenCodeNative("a", true, undefined, null, undefined, "window", false, epoch),
+    { initialProps: 0 }
+  );
+  rerender(1);
+  await act(async () => reject(new ApiError(status, "denied", { error: "DENIED" })));
+  expect(result.current.diagnosticFailure).toBeNull();
+  expect(result.current.error?.status).toBe(status);
+  expect(result.current.readFailed).toBe(true);
+  expect(result.current.fileBindingInvalidated).toBe(true);
+  await act(async () => result.current.refresh());
+  expect(result.current.diagnosticFailure?.error.status).toBe(500);
+  expect(result.current.fileBindingInvalidated).toBe(true);
+  await act(async () => result.current.refresh());
+  expect(result.current.readFailed).toBe(false);
+  expect(result.current.fileBindingInvalidated).toBe(false);
+  expect(read).toHaveBeenCalledTimes(3);
+});

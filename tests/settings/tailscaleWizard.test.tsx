@@ -295,6 +295,7 @@ describe("TailscaleWizard 步骤渲染与三态（§C2）", () => {
     });
     render(<TailscaleWizard />);
     await screen.findByRole("list", { name: "Setup steps" });
+    await screen.findByRole("button", { name: "Download installer automatically" });
     const download = stepRow("download");
     expect(download.getAttribute("aria-current")).toBe("step");
     fireEvent.click(

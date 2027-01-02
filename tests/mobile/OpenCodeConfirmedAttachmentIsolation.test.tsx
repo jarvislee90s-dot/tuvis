@@ -57,7 +57,10 @@ beforeEach(() => {
         confirmUrls.push(url);
         return confirmation;
       }
-      if (init?.method === "POST" && url.endsWith("/opencode/actions")) {
+      if (
+        init?.method === "POST" &&
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions")
+      ) {
         actionId = JSON.parse(String(init.body)).actionId;
         return response({ actionId, state: "unconfirmed" });
       }
@@ -70,6 +73,10 @@ beforeEach(() => {
           complete: true,
           readCapabilities: { confirmUnknown: true },
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+            attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           messages: [],
           pending: [],
           inbox: [],

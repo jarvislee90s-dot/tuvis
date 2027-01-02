@@ -26,6 +26,8 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
 });
 // tests/setup.ts 未初始化 i18n，显式引入（fallbackLng=en，与断言文案一致）
 import i18n from "@/i18n";
+import { openCodeMultiWindowIds } from "@/lib/sessionWindow";
+import { SessionGrid } from "@/components/sessions/SessionGrid";
 import { SessionCard } from "@/components/sessions/SessionCard";
 import type { Session } from "@/types/session";
 
@@ -231,4 +233,111 @@ describe("APP 卡头部重排（Task 6）", () => {
       })
     );
   });
+});
+
+it("逐窗内容：桌面旧载荷、单字段变化和失联都在同一卡上显示独立来源", () => {
+  const row = mk({
+    agentType: "opencode",
+    id: "abcdefgh123",
+    form: "cli",
+    windowIdentity: "original",
+    lastMessage: null,
+    lastActivityAt: "2026-12-26T12:00:00Z",
+    runtimeStateKnown: true,
+  });
+  const { container, rerender } = render(<SessionGrid sessions={[row]} />);
+  const title = titleRow(container);
+  const summary = title.nextElementSibling!;
+  expect(title).toHaveTextContent("Title unknown");
+  expect(title).toHaveAttribute("title", "Title unknown");
+  expect(summary).toHaveTextContent("Summary unknown");
+  const update = (over: Partial<Session>) => {
+    rerender(<SessionGrid sessions={[{ ...row, ...over }]} />);
+    expect(titleRow(container)).toBe(title);
+    expect(title.nextElementSibling).toBe(summary);
+  };
+  update({ summaryState: "empty" });
+  expect(summary).toHaveTextContent("(no message)");
+  update({ summaryState: "noText" });
+  expect(summary).toHaveTextContent("No text to preview");
+  update({ summaryState: "text", lastMessage: "  ", title: "\n " });
+  expect(summary).toHaveTextContent("Summary unknown");
+  expect(title).toHaveAttribute("title", "Title unknown");
+  update({ lastMessage: "Legacy preview" });
+  expect(summary).toHaveTextContent("Legacy preview");
+  update({ title: "Original", lastMessage: "Known", windowDisconnected: true });
+  expect(title).toHaveAttribute("title", "Original");
+  expect(summary).toHaveTextContent("Known");
+  expect(screen.getByText("Disconnected")).toBeVisible();
+  update({ summaryState: "unknown", windowDisconnected: true });
+  expect(summary).toHaveTextContent("Summary unknown");
+  update({ summaryState: "text", title: "Restored", lastMessage: "Ready" });
+  expect(screen.queryByText("Disconnected")).toBeNull();
+  expect(title).toHaveTextContent("Restored");
+  expect(summary).toHaveTextContent("Ready");
+  expect(row).toMatchObject({ title: null, lastMessage: null });
+});
+
+it.each([
+  ["opencode", undefined],
+  ["opencode", " "],
+  ["codex", "original"],
+] as const)("逐窗内容：%s 无有效原窗身份 %s 时保持原桌面回退", (agentType, windowIdentity) => {
+  const { container } = render(
+    <SessionCard
+      session={mk({ id: "abcdefgh123", agentType, windowIdentity, lastMessage: null })}
+    />
+  );
+  expect(titleRow(container)).toHaveTextContent("abcdefgh");
+  expect(screen.getByText("(no message)")).toBeVisible();
+});
+
+it("同 SID 的 OpenCode 原窗保留时间并逐卡显示 PID，单窗、无身份和同名会话不加标识", () => {
+  const original = mk({
+    agentType: "opencode",
+    form: "cli",
+    title: "Same",
+    windowIdentity: "opaque-A",
+    pid: 301,
+    lastActivityAt: new Date(Date.now() - 300000).toISOString(),
+  });
+  const other = { ...original, windowIdentity: "opaque-B", pid: 302 };
+  const sessions = [
+    original,
+    other,
+    { ...original, id: "other", windowIdentity: "opaque-C", pid: 303 },
+    { ...original, windowIdentity: undefined, pid: 304 },
+    mk({ agentType: "codex", windowIdentity: "opaque-D", pid: 305 }),
+    { ...original, windowIdentity: "opaque-E", pid: 0 },
+  ];
+  const { rerender } = render(<SessionGrid sessions={sessions} />);
+  expect(screen.getAllByText(/^Window /).map((el) => el.textContent)).toEqual([
+    "Window 301",
+    "Window 302",
+  ]);
+  expect(screen.getAllByText("5m")).toHaveLength(5);
+  invokeMock.mockResolvedValue({ type: "focused" });
+  for (const row of [original, other]) {
+    fireEvent.click(screen.getByText("Window " + row.pid));
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "focus_session",
+      expect.objectContaining({ sessionId: row.id, pid: row.pid })
+    );
+  }
+  rerender(<SessionGrid sessions={[original, sessions[2], sessions[3], sessions[4]]} />);
+  expect(screen.queryByText(/^Window /)).toBeNull();
+});
+
+it("重复原窗、空 SID、空身份和其他工具均不构成同会话多窗", () => {
+  const row = { agentType: "opencode", id: "one", windowIdentity: "a" };
+  expect(
+    openCodeMultiWindowIds([
+      row,
+      { ...row },
+      { ...row, windowIdentity: " " },
+      { ...row, agentType: "codex", windowIdentity: "b" },
+      { ...row, id: " " },
+      { ...row, id: " ", windowIdentity: "b" },
+    ])
+  ).toEqual(new Set());
 });

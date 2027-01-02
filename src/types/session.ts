@@ -42,12 +42,17 @@ export interface Session {
   dshInstanceId?: string;
   /** DSH 会话头确认的子 Agent 状态，未知时缺席。 */
   dshSubagent?: boolean;
-  /** Windows OpenCode 窗口代际标识，不是写授权。同 SID/同 PID 换代也会变化。 */
+  /** OpenCode 双端窗口代际标识，不是写授权。同 SID/同 PID 换代也会变化。 */
   windowIdentity?: string;
   /** Windows OpenCode 进程创建时刻（FILETIME，100ns）；裸扫描行也携带，用于 pid 复用分流。 */
   windowCreation?: number;
-  /** Windows 进程代际的无损十进制标识；不作为授权凭据。 */
+  /** 原生进程代际的无损十进制标识；不作为授权凭据。 */
   windowCreationKey?: string;
+  windowRevision?: number;
+  runtimeStateKnown?: boolean;
+  /** 原窗摘要的同批只读证据。旧载荷缺省时，不能据此推断无消息。 */
+  summaryState?: "unknown" | "empty" | "noText" | "text";
+  windowDisconnected?: boolean;
 }
 
 export interface SessionsResponse {

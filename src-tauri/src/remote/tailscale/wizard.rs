@@ -134,169 +134,6 @@ fn stage_installer_with(
     result
 }
 
-#[cfg(test)]
-mod onboarding_tests {
-    use super::*;
-    const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-
-    #[test]
-    fn mac_opens_system_installer_with_one_literal_package_argument() {
-        let pkg = std::path::Path::new("/Users/a b/Downloads/a'$(echo bad).pkg");
-        let cmd = installer_command(Platform::Mac, pkg).unwrap();
-        assert_eq!(cmd.get_program(), "/usr/bin/open");
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            vec![
-                "-a",
-                "/System/Library/CoreServices/Installer.app",
-                pkg.to_str().unwrap()
-            ]
-        );
-        let win = installer_command(Platform::Windows, pkg).unwrap();
-        assert_eq!(win.get_program(), "msiexec");
-        assert_eq!(
-            win.get_args().collect::<Vec<_>>(),
-            vec!["/i", pkg.to_str().unwrap()]
-        );
-    }
-
-    #[test]
-    fn installer_errors_include_exit_code_and_fall_back_to_stdout() {
-        let e = installer_exit_error("installer", Some(1), b"Must be run as root", b"");
-        assert!(e.contains("Must be run as root") && e.contains('1'), "{e}");
-        let e = installer_exit_error("installer", None, b"", b"");
-        assert!(!e.trim().is_empty());
-        assert!(installer_exit_error("msiexec", Some(2), b"out", b"err").contains("err"));
-    }
-
-    #[test]
-    fn download_is_staged_and_verified_before_package_becomes_visible() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("Downloads/Tailscale.pkg");
-        let legacy = dir.path().join("missing.pkg");
-        stage_installer_with(&dest, &legacy, HELLO_SHA, |part| {
-            assert!(!dest.exists());
-            assert_eq!(part.extension().unwrap(), "part");
-            std::fs::write(part, b"hello").map_err(|e| e.to_string())
-        })
-        .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
-        stage_installer_with(&dest, &legacy, HELLO_SHA, |_| panic!("有效包不得重下")).unwrap();
-    }
-
-    #[test]
-    fn valid_legacy_package_is_copied_and_bad_download_never_promoted() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("Downloads/Tailscale.pkg");
-        let legacy = dir.path().join("old.pkg");
-        std::fs::write(&legacy, b"hello").unwrap();
-        stage_installer_with(&dest, &legacy, HELLO_SHA, |_| panic!("应复用旧包")).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
-        std::fs::remove_file(&dest).unwrap();
-        std::fs::remove_file(&legacy).unwrap();
-        assert!(stage_installer_with(&dest, &legacy, HELLO_SHA, |part| {
-            std::fs::write(part, b"corrupt").map_err(|e| e.to_string())
-        })
-        .is_err());
-        assert!(!dest.exists());
-        assert_eq!(
-            std::fs::read_dir(dest.parent().unwrap()).unwrap().count(),
-            0
-        );
-        assert!(
-            stage_installer_with(&dest, &legacy, HELLO_SHA, |_| Err("网络失败".into())).is_err()
-        );
-        assert!(!dest.exists());
-    }
-
-    #[test]
-    fn system_extension_stopped_only_prompts_to_check_the_tailscale_client() {
-        if current_platform() != Platform::Mac {
-            return;
-        }
-        let readings = |backend_state: &str| CliReadings {
-            status: Some(TsStatus {
-                backend_state: backend_state.into(),
-                auth_url: String::new(),
-                dns_name: String::new(),
-                cert_domains: Vec::new(),
-            }),
-            shields: None,
-            funnel_json: Err("unused".into()),
-            system_extension_enabled: None,
-        };
-        let running = probe_steps_from(9420, false, &readings("Running"));
-        let running = running.iter().find(|s| s.id == "sys_ext").unwrap();
-        assert!(running.done, "Running 已直接证明客户端可用，无需额外操作");
-
-        let stopped = probe_steps_from(9420, false, &readings("Stopped"));
-        let stopped = stopped.iter().find(|s| s.id == "sys_ext").unwrap();
-        let reason = stopped.blocked_reason.as_deref().unwrap();
-        assert!(reason.contains("请检查客户端"), "{reason}");
-        assert!(
-            reason.contains("无法据此判断系统扩展是否已批准"),
-            "{reason}"
-        );
-        assert!(
-            !reason.contains("批准系统扩展"),
-            "不得把 Stopped 推断为未批准: {reason}"
-        );
-    }
-
-    #[test]
-    fn activated_system_extension_completes_before_login_without_marking_login_done() {
-        if current_platform() != Platform::Mac {
-            return;
-        }
-        let _serial = super::super::test_lock();
-        let extension_row = "*\t*\tW5364U7YZB\tio.tailscale.ipn.macsys.network-extension (1.102.4/101.102.4)\tTailscale Network Extension\t[activated enabled]";
-        let readings = CliReadings {
-            status: Some(TsStatus {
-                backend_state: "NeedsLogin".into(),
-                auth_url: "https://login.tailscale.com/a/test".into(),
-                dns_name: String::new(),
-                cert_domains: Vec::new(),
-            }),
-            shields: None,
-            funnel_json: Err("unused".into()),
-            system_extension_enabled: Some(true),
-        };
-        let states = probe_steps_from(9420, true, &readings);
-        assert!(states.iter().find(|s| s.id == "sys_ext").unwrap().done);
-        assert!(!states.iter().find(|s| s.id == "login").unwrap().done);
-        assert_eq!(system_extension_enabled_from(extension_row), Some(true));
-        assert_eq!(
-            system_extension_enabled_from(
-                "*\t*\tW5364U7YZB\tio.tailscale.ipn.macsys.network-extension\tTailscale Network Extension\t[terminated waiting to uninstall on reboot]"
-            ),
-            None
-        );
-
-        // 状态装配链：CLI status=NeedsLogin + OS 已激活证据时，第4步完成、第5步仍待登录。
-        set_system_extension_list_override(Some(extension_row));
-        super::super::set_run_cli_override(Some(Box::new(|args: &[&str]| {
-            match args {
-            ["status", "--json"] => Ok(r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/test","Self":{"DNSName":""},"CertDomains":[]}"#.into()),
-            ["get", "--json"] => Ok(r#"{"shields-up":true}"#.into()),
-            ["funnel", "status", "--json"] => Ok("{}".into()),
-            other => Err(format!("测试未应答的 CLI 调用: {other:?}")),
-        }
-        })));
-        let probe = wizard_status_with(9420, true);
-        let states = probe["states"].as_array().unwrap();
-        assert!(
-            states.iter().find(|s| s["id"] == "sys_ext").unwrap()["done"]
-                .as_bool()
-                .unwrap()
-        );
-        assert!(!states.iter().find(|s| s["id"] == "login").unwrap()["done"]
-            .as_bool()
-            .unwrap());
-        set_system_extension_list_override(None);
-        super::super::set_run_cli_override(None);
-    }
-}
-
 // ============================================================
 // 首次配置引导（§C2 一条龙）：平台步骤表 + 安装包资产表 + 逐步探测
 // ============================================================
@@ -1801,5 +1638,168 @@ pub(crate) fn run_step(step: &str, port: u16) -> Result<serde_json::Value, Strin
             )
         }
         other => Err(format!("未知向导步骤: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+    const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    #[test]
+    fn mac_opens_system_installer_with_one_literal_package_argument() {
+        let pkg = std::path::Path::new("/Users/a b/Downloads/a'$(echo bad).pkg");
+        let cmd = installer_command(Platform::Mac, pkg).unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/open");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec![
+                "-a",
+                "/System/Library/CoreServices/Installer.app",
+                pkg.to_str().unwrap()
+            ]
+        );
+        let win = installer_command(Platform::Windows, pkg).unwrap();
+        assert_eq!(win.get_program(), "msiexec");
+        assert_eq!(
+            win.get_args().collect::<Vec<_>>(),
+            vec!["/i", pkg.to_str().unwrap()]
+        );
+    }
+
+    #[test]
+    fn installer_errors_include_exit_code_and_fall_back_to_stdout() {
+        let e = installer_exit_error("installer", Some(1), b"Must be run as root", b"");
+        assert!(e.contains("Must be run as root") && e.contains('1'), "{e}");
+        let e = installer_exit_error("installer", None, b"", b"");
+        assert!(!e.trim().is_empty());
+        assert!(installer_exit_error("msiexec", Some(2), b"out", b"err").contains("err"));
+    }
+
+    #[test]
+    fn download_is_staged_and_verified_before_package_becomes_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Downloads/Tailscale.pkg");
+        let legacy = dir.path().join("missing.pkg");
+        stage_installer_with(&dest, &legacy, HELLO_SHA, |part| {
+            assert!(!dest.exists());
+            assert_eq!(part.extension().unwrap(), "part");
+            std::fs::write(part, b"hello").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        stage_installer_with(&dest, &legacy, HELLO_SHA, |_| panic!("有效包不得重下")).unwrap();
+    }
+
+    #[test]
+    fn valid_legacy_package_is_copied_and_bad_download_never_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Downloads/Tailscale.pkg");
+        let legacy = dir.path().join("old.pkg");
+        std::fs::write(&legacy, b"hello").unwrap();
+        stage_installer_with(&dest, &legacy, HELLO_SHA, |_| panic!("应复用旧包")).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::remove_file(&legacy).unwrap();
+        assert!(stage_installer_with(&dest, &legacy, HELLO_SHA, |part| {
+            std::fs::write(part, b"corrupt").map_err(|e| e.to_string())
+        })
+        .is_err());
+        assert!(!dest.exists());
+        assert_eq!(
+            std::fs::read_dir(dest.parent().unwrap()).unwrap().count(),
+            0
+        );
+        assert!(
+            stage_installer_with(&dest, &legacy, HELLO_SHA, |_| Err("网络失败".into())).is_err()
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn system_extension_stopped_only_prompts_to_check_the_tailscale_client() {
+        if current_platform() != Platform::Mac {
+            return;
+        }
+        let readings = |backend_state: &str| CliReadings {
+            status: Some(TsStatus {
+                backend_state: backend_state.into(),
+                auth_url: String::new(),
+                dns_name: String::new(),
+                cert_domains: Vec::new(),
+            }),
+            shields: None,
+            funnel_json: Err("unused".into()),
+            system_extension_enabled: None,
+        };
+        let running = probe_steps_from(9420, false, &readings("Running"));
+        let running = running.iter().find(|s| s.id == "sys_ext").unwrap();
+        assert!(running.done, "Running 已直接证明客户端可用，无需额外操作");
+
+        let stopped = probe_steps_from(9420, false, &readings("Stopped"));
+        let stopped = stopped.iter().find(|s| s.id == "sys_ext").unwrap();
+        let reason = stopped.blocked_reason.as_deref().unwrap();
+        assert!(reason.contains("请检查客户端"), "{reason}");
+        assert!(
+            reason.contains("无法据此判断系统扩展是否已批准"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("批准系统扩展"),
+            "不得把 Stopped 推断为未批准: {reason}"
+        );
+    }
+
+    #[test]
+    fn activated_system_extension_completes_before_login_without_marking_login_done() {
+        if current_platform() != Platform::Mac {
+            return;
+        }
+        let _serial = super::super::test_lock();
+        let extension_row = "*\t*\tW5364U7YZB\tio.tailscale.ipn.macsys.network-extension (1.102.4/101.102.4)\tTailscale Network Extension\t[activated enabled]";
+        let readings = CliReadings {
+            status: Some(TsStatus {
+                backend_state: "NeedsLogin".into(),
+                auth_url: "https://login.tailscale.com/a/test".into(),
+                dns_name: String::new(),
+                cert_domains: Vec::new(),
+            }),
+            shields: None,
+            funnel_json: Err("unused".into()),
+            system_extension_enabled: Some(true),
+        };
+        let states = probe_steps_from(9420, true, &readings);
+        assert!(states.iter().find(|s| s.id == "sys_ext").unwrap().done);
+        assert!(!states.iter().find(|s| s.id == "login").unwrap().done);
+        assert_eq!(system_extension_enabled_from(extension_row), Some(true));
+        assert_eq!(
+            system_extension_enabled_from(
+                "*\t*\tW5364U7YZB\tio.tailscale.ipn.macsys.network-extension\tTailscale Network Extension\t[terminated waiting to uninstall on reboot]"
+            ),
+            None
+        );
+
+        // 状态装配链：CLI status=NeedsLogin + OS 已激活证据时，第4步完成、第5步仍待登录。
+        set_system_extension_list_override(Some(extension_row));
+        super::super::set_run_cli_override(Some(Box::new(|args: &[&str]| {
+            match args {
+            ["status", "--json"] => Ok(r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/test","Self":{"DNSName":""},"CertDomains":[]}"#.into()),
+            ["get", "--json"] => Ok(r#"{"shields-up":true}"#.into()),
+            ["funnel", "status", "--json"] => Ok("{}".into()),
+            other => Err(format!("测试未应答的 CLI 调用: {other:?}")),
+        }
+        })));
+        let probe = wizard_status_with(9420, true);
+        let states = probe["states"].as_array().unwrap();
+        assert!(
+            states.iter().find(|s| s["id"] == "sys_ext").unwrap()["done"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(!states.iter().find(|s| s["id"] == "login").unwrap()["done"]
+            .as_bool()
+            .unwrap());
+        set_system_extension_list_override(None);
+        super::super::set_run_cli_override(None);
     }
 }

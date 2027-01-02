@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useAppTranslation } from "@/hooks/use-app-translation";
+import { useTranslation } from "react-i18next";
 import { formatInvokeError } from "@/lib/invokeError";
 import DshQuestionGroupCard from "./DshQuestionGroupCard";
 import {
@@ -21,7 +21,7 @@ export function useDshSessionQuestions(
   refreshTick: number,
   transcriptQuestionSeq: number | null
 ) {
-  const { t } = useAppTranslation();
+  const { t } = useTranslation();
   const transcriptWaiting = transcriptQuestionSeq !== null;
   const [approvalSnapshot, setApprovalSnapshot] = useState<{
     instanceId: string;

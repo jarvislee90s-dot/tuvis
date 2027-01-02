@@ -2,6 +2,7 @@
 import i18n from "@/i18n";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
 import { MAX_ATTACHMENT_BYTES } from "./attachments";
+import { revisionHeaders } from "./opencodeOperationState";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
 import type { ActionReceipt, CodexActionState } from "./codexIpcApi";
 // A5：ZCode 官方远控链接的 wire DTO 与桌面端**同一个形状**（type-only import：
@@ -64,6 +65,8 @@ export async function pairWithPin(pin: string): Promise<PairPinResult> {
     }
     throw new ApiError(r.status, `pair/pin ${r.status}`, data);
   }
+  invalidateHostPlatform();
+  beginRestorePairing();
   // 成功体在旧后端是 {"ok":true}、候选新后端额外带 paired/approved/hostId。
   // 解析失败不阻断配对（cookie 已落地）：按普通成功处理。
   let data: Record<string, unknown> | null = null;
@@ -220,30 +223,48 @@ export function currentHostPlatform(hostId?: string | null): string | null {
   return confirmedHostPlatform.platform;
 }
 
-function rememberHostPlatform(payload: unknown): void {
+// 其他工具使用最近一次成功平台；仅历史恢复的主机结束资格在重查时立即失效。
+let macRestoreHostId: string | null = null;
+let hostPlatformRequest = 0;
+const platformListeners = new Set<() => void>();
+export function subscribeHostPlatform(listener: () => void) {
+  platformListeners.add(listener);
+  return () => {
+    platformListeners.delete(listener);
+  };
+}
+function publishMacRestoreHost(hostId: string | null) {
+  macRestoreHostId = hostId;
+  for (const listener of platformListeners) listener();
+}
+function rememberHostPlatform(payload: unknown) {
   const host = (payload as { host?: { hostId?: unknown; platform?: unknown } } | null)?.host;
-  const platform = host?.platform;
-  if (typeof platform === "string" && platform.trim()) {
-    confirmedHostPlatform = {
-      hostId: typeof host?.hostId === "string" ? host.hostId.trim() : "",
-      platform: platform.trim(),
-    };
-  }
+  const platform = typeof host?.platform === "string" ? host.platform.trim() : "";
+  const hostId = typeof host?.hostId === "string" ? host.hostId.trim() : "";
+  if (platform) confirmedHostPlatform = { hostId, platform };
+  publishMacRestoreHost(platform === "macos" && hostId ? hostId : null);
+}
+function invalidateHostPlatform() {
+  confirmedHostPlatform = null;
+  hostPlatformRequest++;
+  publishMacRestoreHost(null);
 }
 
 export async function fetchHost<T = HostPayload>(
   signal?: AbortSignal,
   options?: { cachePlatform?: boolean }
 ): Promise<T | null> {
-  // F05 修复轮 2：可选 signal——Board 的 /host 重试链用应用层超时取消挂起请求
+  // 仅最新一次参与缓存的请求可以发布恢复资格。通用缓存仍保留上次成功的平台。
+  const request = options?.cachePlatform === false ? null : ++hostPlatformRequest;
+  if (request !== null) publishMacRestoreHost(null);
   const r =
     signal === undefined
       ? await fetch("/m/api/v1/host")
       : await fetch("/m/api/v1/host", { signal });
-  if (r.status === 403) return null; // 设备失效 → 与 sessions 同语义
+  if (r.status === 403) return null;
   if (!r.ok && options?.cachePlatform === false) throw new Error(`host ${r.status}`);
   const payload = (await r.json()) as T;
-  if (options?.cachePlatform !== false) rememberHostPlatform(payload);
+  if (r.ok && request === hostPlatformRequest && !signal?.aborted) rememberHostPlatform(payload);
   return payload;
 }
 
@@ -618,6 +639,59 @@ export interface SessionFileEntry {
   origin?: "user" | "tool_read" | "tool_write" | "session_artifact";
 }
 
+export type FileReadRejection =
+  "errWindowChanged" | "errHostChanged" | "errDeviceRevoked" | "errAccessUnverified";
+
+// 后端 FileRejectReason 与前端图片预算的明确拒绝只影响文件自身。
+const fileOnlyReasons = new Set([
+  "sensitive",
+  "too_large",
+  "not_found",
+  "not_file",
+  "permission_denied",
+  "io",
+  "image_dimensions_unknown",
+  "image_pixel_budget",
+]);
+
+/** gate 的空体 403、截断或互相矛盾的错误不能证明配对状态，只撤下同窗旧读取。 */
+export function fileReadRejection(
+  status: number | null,
+  data: Record<string, unknown> | null
+): FileReadRejection | null {
+  const code = data?.reasonCode ?? data?.error;
+  if (status === 403) {
+    if (
+      data?.reasonCode !== undefined &&
+      data.error !== undefined &&
+      data.reasonCode !== data.error
+    )
+      return "errAccessUnverified";
+    if (code === "forbidden") return "errDeviceRevoked";
+    if (code === "host_changed") return "errHostChanged";
+    return typeof code === "string" && fileOnlyReasons.has(code) ? null : "errAccessUnverified";
+  }
+  if (status === 409 && code === "host_changed") return "errHostChanged";
+  return status === 409 ? "errWindowChanged" : null;
+}
+
+/** 逐窗文件只认完整声明。绑定只进请求头，缺窗或空白声明不得降级为历史读取。 */
+function fileReadHeaders(agent: string, windowIdentity?: string, expectedBinding?: string) {
+  if (windowIdentity === undefined && expectedBinding === undefined) return undefined;
+  if (agent !== "opencode") throw new ApiError(409, "window_changed");
+  if (
+    !windowIdentity?.trim() ||
+    windowIdentity.trim() !== windowIdentity ||
+    (expectedBinding !== undefined &&
+      (!expectedBinding?.trim() || expectedBinding.trim() !== expectedBinding))
+  ) {
+    throw new ApiError(409, "window_changed");
+  }
+  return expectedBinding === undefined
+    ? undefined
+    : { "x-opencode-expected-binding": expectedBinding };
+}
+
 /** 拉取该会话涉及的文件表（/session-files，泛化提取）。一份数据两用：正文
  *  路径链接化（取 path 集）+ 文件面板列表（全字段）。增强能力：任何失败
  *  （含 404/403）静默降级为空表——详情页正文照常渲染。
@@ -636,13 +710,20 @@ export async function fetchSessionFiles(
     expectedHostId,
     instanceId,
     windowIdentity,
-  }: { expectedHostId: string | undefined; instanceId?: string; windowIdentity?: string }
+    expectedBinding,
+  }: {
+    expectedHostId: string | undefined;
+    instanceId?: string;
+    windowIdentity?: string;
+    expectedBinding?: string;
+  }
 ): Promise<{
   files: SessionFileEntry[];
   truncated: boolean;
   degraded: boolean;
   media?: DshMediaReference[];
 }> {
+  const headers = fileReadHeaders(agentType, windowIdentity, expectedBinding);
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
@@ -653,7 +734,24 @@ export async function fetchSessionFiles(
   if (!expectedHostId?.trim() || !agentType.trim()) throw new ApiError(409, "host_unverified");
   q.set("expected_host_id", expectedHostId);
   try {
-    const r = await fetch(`/m/api/v1/session-files/guarded?${q}`, { redirect: "error" });
+    const r = await fetch(`/m/api/v1/session-files/guarded?${q}`, {
+      redirect: "error",
+      ...(headers && { headers }),
+    });
+    if (agentType === "opencode" && windowIdentity && r.status === 403) {
+      const data = await r.json().catch(() => null);
+      throw new ApiError(403, "forbidden", data);
+    }
+    if (agentType === "opencode" && windowIdentity && r.status === 503) {
+      const data = await r.json().catch(() => null);
+      if (data?.reasonCode === "host_unverified" || data?.error === "host_unverified")
+        throw new ApiError(503, "host_unverified");
+    }
+    if (agentType === "opencode" && windowIdentity && r.status === 409) {
+      const data = await r.json().catch(() => null);
+      const changed = data?.error === "host_changed" || data?.reasonCode === "host_changed";
+      throw new ApiError(409, changed ? "host_changed" : "window_changed");
+    }
     if (expectedHostId && r.status === 409) throw new ApiError(409, "host_changed");
     if (!r.ok) return { files: [], truncated: false, degraded: true };
     const j = (await r.json()) as {
@@ -670,7 +768,8 @@ export async function fetchSessionFiles(
       degraded: false,
     };
   } catch (e) {
-    if (e instanceof ApiError && e.status === 409) throw e;
+    if (e instanceof ApiError && (e.status === 409 || e.status === 503 || e.status === 403))
+      throw e;
     return { files: [], truncated: false, degraded: true };
   }
 }
@@ -1017,6 +1116,7 @@ export async function fetchFile(
     identity: SessionTargetIdentity;
     instanceId?: string;
     windowIdentity?: string;
+    expectedBinding?: string;
   }
 ): Promise<FilePayload> {
   const { onProgress, signal, identity, instanceId, windowIdentity } = options;
@@ -1028,7 +1128,12 @@ export async function fetchFile(
   q.set("agent_type", identity.agentType.trim());
   if (instanceId) q.set("instanceId", instanceId);
   if (windowIdentity) q.set("windowIdentity", windowIdentity);
-  return fetchFilePayload(`/m/api/v1/file?${q}`, onProgress, signal);
+  return fetchFilePayload(
+    `/m/api/v1/file?${q}`,
+    onProgress,
+    signal,
+    fileReadHeaders(identity.agentType, windowIdentity, options.expectedBinding)
+  );
 }
 
 export function fetchDshMedia(
@@ -1058,12 +1163,13 @@ export function fetchStagedAttachmentPreview(
 async function fetchFilePayload(
   url: string,
   onProgress?: (loaded: number, total: number | null) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  headers?: HeadersInit
 ): Promise<FilePayload> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   let r: Response;
   try {
-    r = await fetch(url, { signal, redirect: "error" });
+    r = await fetch(url, { signal, redirect: "error", ...(headers && { headers }) });
   } catch (e) {
     if (signal?.aborted) throw e; // 主动中止：交给调用方按取消处理
     throw new ApiError(null, `MOBILE_NETWORK_FAIL:file: file 网络异常: ${String(e)}`);
@@ -1188,7 +1294,8 @@ export const DEGRADE_AFTER_FAILURES = 2;
 export function connectEvents(
   onSnapshot: (data: SessionsResponse) => void,
   onTransition: (data: TransitionEvent) => void,
-  onDegraded: () => void
+  onDegraded: () => void,
+  onRefresh: (data: SessionsResponse) => void = onSnapshot
 ): () => void {
   let es: EventSource | null = null;
   let failures = 0;
@@ -1229,13 +1336,17 @@ export function connectEvents(
       return;
     }
     es = next;
+    let firstSnapshot = true;
     next.addEventListener("snapshot", (e) => {
       if (stopped || degraded || es !== next) return;
       dispatch(e, (data: SessionsResponse) => {
         // C04 / C-1：SSE 快照同样是权威 (hostId, agentType, sessionId) 来源——
         // 登记供附件上传一类只拿得到 sessionId 的入口派生完整目标身份。
         rememberSessionsSnapshotTargets(data);
-        onSnapshot(data);
+        // 每次物理重连重新建立首帧基线。原窗后续全帧只更新内容，不吞同版通知。
+        const deliver = firstSnapshot ? onSnapshot : onRefresh;
+        firstSnapshot = false;
+        deliver(data);
       });
     });
     next.addEventListener("transition", (e) => {
@@ -1328,7 +1439,7 @@ export function rememberConfirmedHostId(hostId: string | null | undefined): void
   confirmedHostId = next;
   // C-7：主机身份被清空/切换时，平台能力缓存随之失效——不能拿上一台主机的
   // 平台判定本台是否支持新建会话。
-  if (confirmedHostPlatform?.hostId !== next) confirmedHostPlatform = null;
+  if (confirmedHostPlatform?.hostId !== next) invalidateHostPlatform();
   notifyIdentityChanged();
 }
 
@@ -1483,7 +1594,7 @@ export function resolveSessionTargetIdentity(
 export function resetConfirmedHostIdForTests(): void {
   confirmedHostId = "";
   // C-7：平台能力缓存与主机身份同源——测试隔离时一并清空，避免用例间串味。
-  confirmedHostPlatform = null;
+  invalidateHostPlatform();
   resetRememberedSessionToolsForTests();
   // 无条件通知：登记表可能变过（身份派生结果随之变化），订阅方需要重算一次。
   notifyIdentityChanged();
@@ -2149,7 +2260,12 @@ export async function uploadAttachment(
     onProgress?: (loaded: number, total: number) => void;
     identity: SessionTargetIdentity;
     context?:
-      | { route: "opencode_native"; bindingToken: string; windowIdentity?: string }
+      | {
+          route: "opencode_native";
+          bindingToken: string;
+          windowIdentity?: string;
+          capabilityRevision?: string;
+        }
       | { route: "legacy" | "codex_desktop_staging" }
       | { instanceId: string; route?: never };
   }
@@ -2181,8 +2297,12 @@ export async function uploadAttachment(
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/m/api/v1/session-attachment?${q}`);
     xhr.setRequestHeader("content-type", "application/octet-stream");
-    if (context?.route === "opencode_native")
+    if (context?.route === "opencode_native") {
       xhr.setRequestHeader("x-opencode-expected-binding", context.bindingToken);
+      for (const [key, value] of Object.entries(revisionHeaders(context.capabilityRevision))) {
+        xhr.setRequestHeader(key, value);
+      }
+    }
     const onAbort = () => xhr.abort(); // 既有取消语义：上传中移除 chip = 中断上传
     signal?.addEventListener("abort", onAbort, { once: true });
     // 只限制无进展时间，慢速上传可以持续续期。字节传完不代表电脑已落盘。
@@ -3602,8 +3722,120 @@ export type SessionOpenResult =
       windowIdentity?: string;
     }
   | { status: "pending"; code?: string; trustPromptExpected?: boolean; restoreAttemptId?: string }
-  | { status: "abandoned" }
-  | { status: "failed"; error: string };
+  | { status: "abandoned"; restoreAttemptId?: string }
+  | { status: "not_sent"; restoreAttemptId: string }
+  | { status: "failed"; error: string; restoreAttemptId?: string };
+
+const RESTORE_PAIRING_KEY = "tuvis.archive.restore.pairing";
+const RESTORE_PAIRING_PENDING = RESTORE_PAIRING_KEY + ".pending";
+const RESTORE_PAIRING_CONFIRMED = RESTORE_PAIRING_KEY + ".confirmed";
+// Cookie 已换代，先记待完成的随机标记。正常跨页共享，配额不足时至少保留本页刷新屏障。
+let pendingPairing: string | null = null;
+function beginRestorePairing() {
+  const marker = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+  // 本页一旦经历换代，就不能再因共享数据丢失退回未换代的 existing。
+  // 该标志贯穿本标签生命周期，成功、失败及清理待写日志都不能移除它。
+  try {
+    sessionStorage.setItem(RESTORE_PAIRING_CONFIRMED, "required");
+  } catch {
+    /* 仍需共享记录保护 */
+  }
+  let previous: string | null;
+  try {
+    localStorage.removeItem(RESTORE_PAIRING_CONFIRMED);
+    previous = localStorage.getItem(RESTORE_PAIRING_KEY);
+  } catch {
+    // 无法读出旧代际时不能在恢复后猜测，须重新配对。
+    const unavailable = "unavailable";
+    pendingPairing = unavailable;
+    try {
+      // Cookie 在同源各页共享。首次读取失败也必须先阻止其他标签沿用旧记录。
+      localStorage.setItem(RESTORE_PAIRING_PENDING, unavailable);
+      if (localStorage.getItem(RESTORE_PAIRING_PENDING) === unavailable) {
+        pendingPairing = null;
+        return;
+      }
+    } catch {
+      /* 共享存储不可用时保留本页阻断 */
+    }
+    try {
+      sessionStorage.setItem(RESTORE_PAIRING_PENDING, unavailable);
+    } catch {
+      /* 两处存储均被禁用 */
+    }
+    return;
+  }
+  pendingPairing = JSON.stringify({ previous, marker });
+  try {
+    sessionStorage.setItem(RESTORE_PAIRING_PENDING, pendingPairing);
+  } catch {
+    /* 共享记录仍可保护刷新 */
+  }
+  try {
+    localStorage.setItem(RESTORE_PAIRING_PENDING, pendingPairing);
+  } catch {
+    /* 共享存储写失败时仍保留本页屏障 */
+  }
+  retryRestorePairing();
+}
+
+function pairingJournal() {
+  return (
+    localStorage.getItem(RESTORE_PAIRING_PENDING) ??
+    sessionStorage.getItem(RESTORE_PAIRING_PENDING) ??
+    pendingPairing
+  );
+}
+
+export function retryRestorePairing() {
+  try {
+    const journal = pairingJournal();
+    if (!journal) return;
+    const { previous, marker } = JSON.parse(journal);
+    if (
+      (previous !== null && typeof previous !== "string") ||
+      typeof marker !== "string" ||
+      !/^\d+(?:-\d+){3}$/.test(marker)
+    )
+      return;
+    const current = localStorage.getItem(RESTORE_PAIRING_KEY);
+    if (current === previous) {
+      localStorage.setItem(RESTORE_PAIRING_KEY, marker);
+      if (localStorage.getItem(RESTORE_PAIRING_KEY) !== marker) return;
+    }
+    // 只为本次已写入且仍匹配的随机标记留成功证明。旧页不能替其他标记签收。
+    if (localStorage.getItem(RESTORE_PAIRING_KEY) === marker) {
+      localStorage.setItem(RESTORE_PAIRING_CONFIRMED, marker);
+      if (localStorage.getItem(RESTORE_PAIRING_CONFIRMED) !== marker) return;
+    }
+    // 新配对已先提交则只清旧日志，禁止覆盖后来者。
+    for (const storage of [localStorage, sessionStorage]) {
+      if (storage.getItem(RESTORE_PAIRING_PENDING) === journal)
+        storage.removeItem(RESTORE_PAIRING_PENDING);
+    }
+    pendingPairing = null;
+  } catch {
+    /* 仅由用户再次重读或重新配对恢复，不能沿用旧标记 */
+  }
+}
+
+export function restorePairingMarker(): string | null {
+  try {
+    if (pairingJournal() !== null) return null;
+    const current = localStorage.getItem(RESTORE_PAIRING_KEY);
+    // 其他标签完成配对后，本页即便没有换代记录也必须核对共享证明。
+    const required = sessionStorage.getItem(RESTORE_PAIRING_CONFIRMED) !== null;
+    const confirmed = localStorage.getItem(RESTORE_PAIRING_CONFIRMED);
+    if ((required || confirmed !== null) && (!current || current !== confirmed)) return null;
+    return current ?? "existing";
+  } catch {
+    return null;
+  }
+}
+
+export function canEndMacRestore(hostId: string): boolean {
+  return macRestoreHostId === hostId;
+}
 
 /** 一键 resume（R5；F4：`opts.abandon` = 显式放弃在途待确认恢复）：
  *  请求电脑本机打开终端 + cd 项目目录 + 恢复会话 + 聚焦。
@@ -3654,18 +3886,26 @@ export async function sessionOpen(
 }
 
 export type SessionOpenStatus =
-  | { status: "pending"; restoreAttemptId: string }
+  | { status: "pending" | "not_sent" | "abandoned"; restoreAttemptId: string }
   | { status: "confirmed"; restoreAttemptId: string; windowIdentity: string };
 
 /** 只读核对一次恢复尝试；不会重新派发起窗。 */
 export async function fetchSessionOpenStatus(
   sessionId: string,
   restoreAttemptId: string,
+  expectedHostId: string,
   signal?: AbortSignal
 ): Promise<SessionOpenStatus> {
-  const query = new URLSearchParams({ sessionId, restoreAttemptId });
-  const response = await fetch(`/m/api/v1/session-open/status?${query}`, { signal });
-  if (!response.ok) throw new ApiError(response.status, `session-open/status ${response.status}`);
+  const query = new URLSearchParams({ sessionId, restoreAttemptId, expectedHostId });
+  const response = await fetch(`/m/api/v1/session-open/status?${query}`, {
+    signal,
+    redirect: "error",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const data = response.status === 404 ? await response.json().catch(() => null) : null;
+    throw new ApiError(response.status, `session-open/status ${response.status}`, data);
+  }
   return (await response.json()) as SessionOpenStatus;
 }
 

@@ -469,6 +469,7 @@ fn rebind_enqueue_window_guard_refusal_keeps_source_intact() {
         Some("act_h1r_src"),
         Some(&expected(7, 500, Some("boot-1"))),
         false,
+        None,
     )
     .unwrap();
     assert!(!enqueued, "换窗后替换必须整体拒绝");

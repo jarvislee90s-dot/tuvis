@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import type { Session, SessionsResponse } from "@/types/session";
 import { useSessionJump } from "@/hooks/useSessionJump";
+import { openCodeWindowKey } from "@/lib/sessionWindow";
 import { useSessionsQuery } from "@/lib/query/queries/sessions";
 import { useScanSnapshotSync } from "@/lib/query/queries/scanBus";
 import { sessionTitleOrUndefined } from "@/lib/sessionTitle";
@@ -373,7 +374,7 @@ export function FoxbellPet() {
   useEffect(() => {
     if (!data) return;
     const sessions = applyPendingSessions(data.sessions);
-    sessionIndexRef.current = new Map(sessions.map((s) => [s.id, s]));
+    sessionIndexRef.current = new Map(sessions.map((s) => [openCodeWindowKey(s) ?? s.id, s]));
     const r = computePetStatus(sessions, statusStateRef.current, Date.now());
     statusStateRef.current = r.state;
     setCards(r.cards);
@@ -463,6 +464,7 @@ export function FoxbellPet() {
             agentType: session.agentType,
             sessionId: session.id,
             status: session.status,
+            windowIdentity: session.windowIdentity,
             instanceId: session.dshInstanceId,
           });
     } catch (error) {
@@ -482,7 +484,7 @@ export function FoxbellPet() {
     ) {
       const currentData = queryClient.getQueryData<SessionsResponse>(SESSIONS_QUERY_KEY);
       const currentSession = currentData?.sessions.find(
-        (candidate) => candidate.id === card.id && candidate.agentType === session.agentType
+        (candidate) => sessionKey(candidate) === readKey
       );
       // 结算后的缓存已叠加有效 pending；若会话不再可见，不要复活旧卡或过期进程索引。
       if (!currentData || currentSession) {

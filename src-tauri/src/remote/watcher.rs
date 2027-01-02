@@ -9,7 +9,6 @@ use std::time::Duration;
 use once_cell::sync::Lazy;
 use tokio::sync::broadcast;
 
-#[cfg(windows)]
 use crate::session::AgentType;
 use crate::session::{Session, SessionStatus};
 
@@ -170,13 +169,19 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         last_version = snap.version;
         // 身份在扫描行产生时已冻结，随快照一路传到这里。之后旧事件可能迟到、
         // pid 也可能已被复用，消费侧只读快照自带值，绝不重查当前 pid。
-        #[cfg(windows)]
         let creations = snap.window_creations.clone();
-        #[cfg(not(windows))]
-        let creations = HashMap::new();
+        // 原生窗有独立全帧通知。不能把失联或未知的 Idle 占位发成完成跃迁，
+        // 也不能按裸 SID 比较两张不同原窗。旧 B2 行仍由这里逐进程比较。
+        let current: Vec<_> = snap
+            .data
+            .sessions
+            .iter()
+            .filter(|row| snap.opencode_windows.for_session(row).is_none())
+            .cloned()
+            .collect();
         for e in diff_transitions_at_version(
             &prev,
-            &snap.data.sessions,
+            &current,
             now_ms(),
             &prev_creations,
             &creations,
@@ -187,7 +192,7 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
-        prev = snap.data.sessions.clone();
+        prev = current;
         prev_creations = creations;
     }
 }
@@ -222,37 +227,28 @@ pub fn diff_transitions_with_relay(
     prev: &[Session],
     curr: &[Session],
     now: i64,
-    #[allow(unused_variables)] prev_creations: &HashMap<u32, u64>,
-    #[allow(unused_variables)] creations: &HashMap<u32, u64>,
+    prev_creations: &HashMap<u32, u64>,
+    creations: &HashMap<u32, u64>,
     scan_epoch: u64,
     relay_observations: &[crate::adapter::scan_bus::RelayObservation],
 ) -> Vec<TransitionEvent> {
     // 键取 (工具, 会话 id, DSH 实例)：审查 I4②——多实例下同名/同 ID 会话不串
     // （实例归属变化视为不同卡，不发伪跃迁；非 DSH 恒 None 不影响既有键）。
-    let prev_map: HashMap<(&'static str, &str, Option<&str>), &Session> = prev
-        .iter()
-        .map(|s| {
-            (
-                (
-                    s.agent_type.tool_id(),
-                    s.id.as_str(),
-                    s.dsh_instance_id.as_deref(),
-                ),
-                s,
-            )
-        })
-        .collect();
+    fn key(row: &Session) -> (&str, &str, Option<&str>, Option<u32>) {
+        (
+            row.agent_type.tool_id(),
+            &row.id,
+            row.dsh_instance_id.as_deref(),
+            (row.agent_type == AgentType::OpenCode).then_some(row.pid),
+        )
+    }
+    let prev_map: HashMap<_, _> = prev.iter().map(|s| (key(s), s)).collect();
     curr.iter()
         .filter_map(|c| {
-            let p = prev_map.get(&(
-                c.agent_type.tool_id(),
-                c.id.as_str(),
-                c.dsh_instance_id.as_deref(),
-            ))?;
+            let p = prev_map.get(&key(c))?;
             // **Task 7**：前后两份快照各用自己冻结的代际比较。同一 (工具, 会话) 的
             // pid 在两次扫描之间被复用（同 pid、不同创建时刻）时，这是**新进程的
             // 新行**，不是旧行的状态跃迁——按跃迁下发会把旧代际的最后状态糊到新卡上。
-            #[cfg(windows)]
             if c.agent_type == AgentType::OpenCode
                 && prev_creations.get(&p.pid).copied() != creations.get(&c.pid).copied()
             {
@@ -277,12 +273,10 @@ pub fn diff_transitions_with_relay(
                     last_message: c.last_message.clone(),
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     dsh_instance_id: c.dsh_instance_id.clone(),
-                    #[cfg(windows)]
                     window_creation: (c.agent_type == AgentType::OpenCode)
                         .then(|| creations.get(&c.pid).copied())
                         .flatten(),
-                    #[cfg(not(windows))]
-                    window_creation: None,
+
                     pid: Some(c.pid),
                     snapshot_version: None,
                     ts: now,
@@ -589,9 +583,8 @@ mod tests {
 
     /// Windows 冻结身份：事件产生时记录 OpenCode 进程创建时刻；不同代际即使
     /// sessionId/pid 相同，携带的 windowCreation 也必须不同。消费侧不得重查 pid。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    #[cfg(windows)]
     fn diff_freezes_opencode_window_creation_from_captured_scan() {
         use crate::session::AgentType as SessionAgentType;
         let mut prev = session("same", SessionStatus::Idle, "p");
