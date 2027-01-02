@@ -208,6 +208,8 @@ struct PayloadShape<'a> {
     _input: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "output", borrow)]
     _output: Option<&'a serde_json::value::RawValue>,
+    #[serde(rename = "unified_diff", borrow)]
+    _unified_diff: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "role", borrow)]
     _role: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "content", borrow)]
@@ -397,6 +399,9 @@ fn expected_output(payload: &Value, custom: bool) -> ExpectedOutput {
         return ExpectedOutput::Unproven;
     }
     let supported = match name {
+        // remote/files.rs records this Desktop rollout shape. A matched ordinary text
+        // result is still required; interactive calls or novel result formats stay pending.
+        "view_image" => argument_object.len() == 1 && nonempty_text(argument_object.get("path")),
         "exec_command" => nonempty_text(argument_object.get("cmd")),
         "shell_command" | "bash" => nonempty_text(argument_object.get("command")),
         "spawn_agent" => {
@@ -646,6 +651,15 @@ pub(crate) fn scan(
                     unassigned_input = true
                 }
                 ("turn_context", _) if current_ended && !current.is_empty() => unknown = true,
+                // Upstream legacy ContextCompactedEvent is a unit struct; TurnDiffEvent
+                // has exactly unified_diff: String. Neither creates nor cancels a pending
+                // operation. Reject novel shapes rather than skipping unknown payloads.
+                ("event_msg", Some("context_compacted"))
+                    if payload.as_object().is_some_and(|o| o.len() == 1) => {}
+                ("event_msg", Some("turn_diff"))
+                    if payload.as_object().is_some_and(|o| {
+                        o.len() == 2 && o.get("unified_diff").is_some_and(Value::is_string)
+                    }) => {}
                 ("response_item", Some("reasoning"))
                 | (
                     "event_msg",
@@ -744,6 +758,55 @@ mod tests {
         ])
         .is_err());
     }
+    #[test]
+    fn stop239_readonly_image_call_requires_a_paired_output_and_keeps_questions() {
+        let view = r#"{"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":"{\"path\":\"example.png\"}","call_id":"image"}}"#;
+        let output = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"image","output":"Image displayed"}}"#;
+        assert_eq!(
+            run(&[META, START, view, output, DONE]).unwrap().pending,
+            StopPending::Clear
+        );
+        assert_eq!(
+            run(&[META, START, view, ABORT]).unwrap().pending,
+            StopPending::Present
+        );
+        assert_eq!(
+            run(&[META, START, view, output, ASK, ABORT])
+                .unwrap()
+                .pending,
+            StopPending::Present
+        );
+    }
+
+    #[test]
+    fn stop239_known_noninteractive_diagnostics_neither_taint_history_nor_clear_a_question() {
+        let old = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}"#;
+        let compacted = r#"{"type":"event_msg","payload":{"type":"context_compacted"}}"#;
+        let diff = r#"{"type":"event_msg","payload":{"type":"turn_diff","unified_diff":"sample"}}"#;
+        assert_eq!(
+            run(&[META, old, compacted, diff, WRONG, START, DONE])
+                .unwrap()
+                .pending,
+            StopPending::Clear
+        );
+        assert_eq!(
+            run(&[META, old, ASK, compacted, diff, WRONG, START, DONE])
+                .unwrap()
+                .pending,
+            StopPending::Present
+        );
+        for malformed in [
+            r#"{"type":"event_msg","payload":{"type":"turn_diff","unified_diff":false}}"#,
+            r#"{"type":"event_msg","payload":{"type":"context_compacted","questions":[]}}"#,
+            r#"{"type":"event_msg","payload":{"type":"turn_diff","unified_diff":"a","unified_diff":"b"}}"#,
+        ] {
+            assert_ne!(
+                run(&[META, START, malformed, DONE]).ok().map(|s| s.pending),
+                Some(StopPending::Clear)
+            );
+        }
+    }
+
     #[test]
     fn stop239_pending_absence_must_be_proven() {
         assert_eq!(

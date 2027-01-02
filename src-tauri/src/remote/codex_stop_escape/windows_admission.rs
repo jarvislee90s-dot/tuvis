@@ -191,6 +191,54 @@ fn issue_at(
     Some(dto)
 }
 
+/// Called under the same DeviceStore lock as claim, after checking the original turn's
+/// ledger and the whole thread's hold. Absence alone is not evidence.
+pub(crate) fn past_reference_witness(frozen: &FrozenStop, previous: &str) -> Option<String> {
+    let cache = cache().try_lock().ok()?;
+    past_reference_at(&cache, frozen, Some(previous), Instant::now())
+}
+
+/// Missing/corrupt local metadata: an old request cannot start if this caller has
+/// no live unspent ticket on *any* turn here and SQLite has no pending hold.
+pub(crate) fn no_live_scope_ticket(device: &str, host: &str, session: &str) -> bool {
+    let now = Instant::now();
+    cache().try_lock().ok().is_some_and(|c| {
+        !c.values().any(|t| {
+            t.expires > now
+                && t.spent.is_none()
+                && t.frozen.device == device
+                && t.frozen.host == host
+                && t.frozen.session == session
+                && t.frozen.thread == session
+        })
+    })
+}
+fn past_reference_at(
+    cache: &Cache,
+    frozen: &FrozenStop,
+    previous: Option<&str>,
+    now: Instant,
+) -> Option<String> {
+    previous
+        .filter(|reference| reference_matches_scope(frozen, reference))
+        .filter(|reference| {
+            // A reference from another scope never reaches this lookup, even
+            // after it has been pruned. Still check an extant record's identity
+            // before pruning. A missing record cannot admit
+            // with lookup or consume_once; an extant same-scope record must
+            // have expired by Instant or already have been irreversibly spent.
+            cache
+                .values()
+                .find(|e| e.read_reference == *reference)
+                .is_none_or(|e| {
+                    e.frozen.device == frozen.device
+                        && same_target(&e.frozen, frozen)
+                        && (e.expires <= now || e.spent.is_some())
+                })
+        })
+        .map(str::to_owned)
+}
+
 /// A recovery read only attests the old reference cannot admit a future Stop
 /// for this authenticated caller and exact newly observed target. A scope tag
 /// allows rejection of mismatched references even when entries have been pruned.
@@ -208,24 +256,7 @@ fn issue_with_previous_at(
     now: Instant,
     unix_ms: i64,
 ) -> Option<(StopTarget, Option<String>)> {
-    let witness = previous
-        .filter(|reference| reference_matches_scope(&frozen, reference))
-        .filter(|reference| {
-            // A reference from another scope never reaches this lookup, even
-            // after it has been pruned. Still check an extant record's identity
-            // before pruning. A missing record cannot admit
-            // with lookup or consume_once; an extant same-scope record must
-            // have expired by Instant or already have been irreversibly spent.
-            cache
-                .values()
-                .find(|e| e.read_reference == *reference)
-                .is_none_or(|e| {
-                    e.frozen.device == frozen.device
-                        && same_target(&e.frozen, &frozen)
-                        && (e.expires <= now || e.spent.is_some())
-                })
-        })
-        .map(str::to_owned);
+    let witness = past_reference_at(cache, &frozen, previous, now);
     let target = issue_at(cache, frozen, channel, now, unix_ms)?;
     // Never describe the very confirmation just issued as non-admissible,
     // including in the negligible event of a random nonce collision.

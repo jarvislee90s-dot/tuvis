@@ -13,6 +13,8 @@ pub(crate) mod windows_admission;
 pub(crate) mod windows_attempt_dto;
 #[cfg(all(windows, feature = "codex-ordinary-native"))]
 pub(crate) mod windows_ledger;
+#[cfg(any(test, all(windows, feature = "codex-ordinary-native")))]
+pub(crate) mod windows_preview;
 pub(crate) mod windows_route;
 
 use serde::Serialize;
@@ -51,6 +53,23 @@ pub enum ComposerControlState {
     WindowMismatch,
 }
 
+/// Authenticated GET only, not proof of a particular outcome and never write authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PastStopGuard {
+    pub host_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub read_reference: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardScope {
+    pub host_id: String,
+    pub session_id: String,
+}
+
 /// 下发给 `GET /session-send-info`、`GET /codex/thread` 与 `GET /codex/stop-escape` 的只读逃生能力字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +84,10 @@ pub struct StopEscapeInfo {
     /// It proves non-admissibility for that caller/current target, not past I/O.
     #[serde(skip)]
     pub previous_stop_target_no_longer_admissible: Option<String>,
+    #[serde(skip)]
+    pub past_stop_guard: Option<PastStopGuard>,
+    #[serde(skip)]
+    pub clear_damaged_guard: Option<GuardScope>,
     pub available: bool,
     pub channel: StopEscapeChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,6 +109,8 @@ impl StopEscapeInfo {
             target: None,
             stop_attempt: None,
             previous_stop_target_no_longer_admissible: None,
+            past_stop_guard: None,
+            clear_damaged_guard: None,
             available: true,
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
@@ -102,6 +127,8 @@ impl StopEscapeInfo {
             target: None,
             stop_attempt: None,
             previous_stop_target_no_longer_admissible: None,
+            past_stop_guard: None,
+            clear_damaged_guard: None,
             available: true,
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
@@ -124,6 +151,8 @@ impl StopEscapeInfo {
             target: None,
             stop_attempt: None,
             previous_stop_target_no_longer_admissible: None,
+            past_stop_guard: None,
+            clear_damaged_guard: None,
             available: false,
             channel: StopEscapeChannel::None,
             reason_code: Some(code),

@@ -285,6 +285,16 @@ async fn call_with_previous(
     body: Option<Value>,
     previous: Option<&str>,
 ) -> (StatusCode, Value) {
+    call_with_recovery(app, path, device, body, previous, None).await
+}
+async fn call_with_recovery(
+    app: &axum::Router,
+    path: &str,
+    device: Option<&str>,
+    body: Option<Value>,
+    previous: Option<&str>,
+    recovery: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder =
         Request::builder()
             .uri(path)
@@ -294,6 +304,9 @@ async fn call_with_previous(
     }
     if let Some(previous) = previous {
         builder = builder.header("X-Tuvis-Previous-Stop-Target", previous);
+    }
+    if let Some(recovery) = recovery {
+        builder = builder.header("X-Tuvis-Stop-Recovery", recovery.to_string());
     }
     let req = if let Some(body) = body {
         builder
@@ -588,6 +601,19 @@ async fn stop239_http_verified_ipc_duplicate_devices_and_other_pause() {
     let (s, body) = call(&f.app, RESUME, Some(DEVICE_ID), Some(reference(attempt))).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["stopAttempt"]["phase"], "resumed");
+    let path = format!("{GET}?sessionId={THREAD}");
+    let (_, recovered) = call_with_recovery(
+        &f.app,
+        &path,
+        Some(DEVICE_ID),
+        None,
+        None,
+        Some(json!({"hostId":HOST,"turnId":TURN_ID,"attemptId":attempt["attemptId"]})),
+    )
+    .await;
+    assert_eq!(recovered["stopAttempt"], body["stopAttempt"]);
+    assert!(recovered["stopEscape"]["target"].is_null());
+
     assert_eq!(dedicated(&f), 0);
     assert_eq!(
         count(
@@ -813,6 +839,32 @@ async fn stop239_http_recovery_reference_is_read_only_and_scoped() {
     assert_eq!(recovered["stopEscape"]["target"]["turnId"], TURN_ID);
     assert_ne!(recovered["stopEscape"]["target"]["token"], target["token"]);
     assert_ne!(recovered["stopEscape"]["target"]["readReference"], previous);
+    assert_eq!(count(&f.conn, "SELECT total_changes()"), changes);
+    let recovery = json!({"hostId":HOST,"turnId":TURN_ID});
+    let (_, past) = call_with_recovery(
+        &f.app,
+        &path,
+        Some(DEVICE_ID),
+        None,
+        Some(previous),
+        Some(recovery.clone()),
+    )
+    .await;
+    assert_eq!(
+        past["pastStopGuard"],
+        json!({"hostId":HOST,"sessionId":THREAD,"turnId":TURN_ID,"readReference":previous})
+    );
+    assert!(past["stopEscape"]["target"].is_null());
+    let (_, foreign) = call_with_recovery(
+        &f.app,
+        &path,
+        Some(DEV2),
+        None,
+        Some(previous),
+        Some(recovery),
+    )
+    .await;
+    assert!(foreign["pastStopGuard"].is_null());
     assert_eq!(count(&f.conn, "SELECT total_changes()"), changes);
     let (_, pruned) =
         call_with_previous(&f.app, &path, Some(DEVICE_ID), None, Some(previous)).await;

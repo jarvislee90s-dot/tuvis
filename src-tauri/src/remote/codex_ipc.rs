@@ -4640,7 +4640,7 @@ pub(crate) async fn windows_ordinary_stop_preview(
     device: Option<&str>,
     session: &crate::session::Session,
 ) -> Option<super::codex_stop_escape::StopEscapeInfo> {
-    windows_ordinary_stop_preview_with_previous(st, device, session, None).await
+    windows_ordinary_stop_preview_with_previous(st, device, session, None, None).await
 }
 
 /// Same caller-only observation for all three GETs. Independent of the earliest
@@ -4651,6 +4651,7 @@ async fn windows_ordinary_stop_preview_with_previous(
     device: Option<&str>,
     session: &crate::session::Session,
     previous: Option<String>,
+    recovery: Option<StopRecoveryRead>,
 ) -> Option<super::codex_stop_escape::StopEscapeInfo> {
     use super::codex_stop_escape::{
         windows_admission::issue_with_previous, windows_attempt_dto::StopAttemptDto,
@@ -4670,17 +4671,86 @@ async fn windows_ordinary_stop_preview_with_previous(
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
     let (s, d, id) = (st.clone(), device.to_owned(), session.id.clone());
+    let previous_read = previous.clone();
     let lookup = tokio::task::spawn_blocking(move || {
+        use super::codex_stop_escape::{
+            windows_admission::past_reference_witness, windows_route::FrozenStop, PastStopGuard,
+        };
+        use crate::database::dao::codex_windows_stop_attempt as stop;
         let scope = stop239_read_scope(&s, &d, &id)?;
-        let hold = s
-            .codex_control
-            .router
-            .store()
-            .read_pending_windows_stop(&scope.host, &scope.key.thread_id)
-            .map_err(|_| "stop_state_busy")?;
-        Ok::<_, &'static str>((hold, permit))
+        // Read the dedicated hold first. A historical lookup can never hide a different active hold.
+        let (hold, past, clean) = s.store.with(|conn| {
+            if !matches!(
+                super::pairing::device_valid_checked(conn, &d, (s.now_source)()),
+                Ok(true)
+            ) {
+                return Err("stop_device_unapproved");
+            }
+            let hold = stop::read_pending_attempt(conn, &scope.host, &scope.key.thread_id)
+                .map_err(|_| "stop_state_busy")?;
+            if hold.is_some() {
+                return Ok((hold, None, None));
+            }
+            let Some(saved) = recovery.filter(|r| r.host_id == scope.host) else {
+                return Ok((None, None, None));
+            };
+            if saved.damaged {
+                let clean = super::codex_stop_escape::windows_admission::no_live_scope_ticket(
+                    &d,
+                    &scope.host,
+                    &id,
+                )
+                .then_some(super::codex_stop_escape::GuardScope {
+                    host_id: scope.host,
+                    session_id: id,
+                });
+                return Ok((None, None, Some(clean)));
+            }
+            let target = stop::Target {
+                host_id: scope.host,
+                session_id: id.clone(),
+                thread_id: scope.key.thread_id,
+                turn_id: saved.turn_id.ok_or("stop_target_unverified")?,
+            };
+            let row = stop::read_attempt(conn, &target).map_err(|_| "stop_state_busy")?;
+            if let Some(row) = row {
+                return Ok((
+                    saved
+                        .attempt_id
+                        .as_ref()
+                        .is_none_or(|a| a == &row.reference().attempt_id)
+                        .then_some(row),
+                    None,
+                    None,
+                ));
+            }
+            if saved.attempt_id.is_some() {
+                return Ok((None, None, None));
+            }
+            let frozen = FrozenStop {
+                device: d,
+                host: target.host_id,
+                session: id,
+                thread: target.thread_id,
+                turn: target.turn_id,
+                generation: String::new(),
+            };
+            // Scope tag excludes generation by design, and no new ticket is issued by this branch.
+            let past = previous_read
+                .as_deref()
+                .and_then(|r| past_reference_witness(&frozen, r))
+                .map(|read_reference| PastStopGuard {
+                    host_id: frozen.host,
+                    session_id: frozen.session,
+                    turn_id: frozen.turn,
+                    read_reference,
+                });
+            Ok((None, past, None))
+        })?;
+        Ok::<_, &'static str>((hold, past, clean, permit))
     });
-    let (hold, _permit) = match tokio::time::timeout_at(deadline.into(), lookup).await {
+    let (hold, past, clean, _permit) = match tokio::time::timeout_at(deadline.into(), lookup).await
+    {
         Ok(Ok(Ok(data))) => data,
         Ok(Ok(Err(reason))) => return denied(&reason),
         _ => return denied("stop_state_busy"),
@@ -4690,14 +4760,50 @@ async fn windows_ordinary_stop_preview_with_previous(
         info.stop_attempt = Some(StopAttemptDto::from(&hold));
         return Some(info);
     }
-    let prepared = match observe_windows_stop_route(st, device, &session.id, deadline).await {
-        Ok(p) => p,
-        Err(reason) => return denied(&reason),
+    if let Some(past) = past {
+        let mut info = StopEscapeInfo::unavailable("stop_previous_target_retired", false);
+        info.past_stop_guard = Some(past);
+        return Some(info);
+    }
+    if let Some(clean) = clean {
+        let mut info = StopEscapeInfo::unavailable("stop_local_guard_unavailable", false);
+        info.clear_damaged_guard = clean;
+        return Some(info); // no new confirmation while testing whether old confirmations have drained.
+    }
+    // Share only the UI projection, never raw proof, a worker, a ticket or POST permission.
+    // Each caller independently checks auth, current IPC generation, hold and tombstone below.
+    use super::codex_stop_escape::windows_preview::PreviewFlights;
+    use crate::services::codex_desktop_ipc::adapter::StopIpcFacts;
+    type Projection = (StopRoute, (u64, u64, u64), StopIpcFacts, std::time::Instant);
+    static FLIGHTS: std::sync::OnceLock<PreviewFlights<Result<Projection, String>>> =
+        std::sync::OnceLock::new();
+    let cache = FLIGHTS.get_or_init(PreviewFlights::new);
+    let key = [
+        st.codex_control.owner_boot().to_owned(),
+        device.to_owned(),
+        session.id.clone(),
+    ];
+    let (route, runtime_generation, observed_ipc, proof_expiry) = match cache
+        .read(key, deadline, async {
+            let obs = observe_windows_stop_route(st, device, &session.id, deadline).await?;
+            Ok((
+                obs.route,
+                obs.runtime_generation,
+                obs.observed_ipc,
+                obs.pre.expires_at(),
+            ))
+        })
+        .await
+    {
+        Some(Ok(result)) => result,
+        Some(Err(reason)) => return denied(&reason),
+        None => return denied("stop_state_busy"),
     };
+    let deadline = deadline.min(proof_expiry);
     if std::time::Instant::now() >= deadline {
         return denied("stop_state_busy");
     }
-    let (frozen, channel) = match prepared.route {
+    let (frozen, channel) = match route {
         StopRoute::Ipc(f) => (f, StopEscapeChannel::DesktopIpc),
         StopRoute::WindowsNarrow(f) => (f, StopEscapeChannel::NarrowUiStop),
         StopRoute::Unavailable(r) => return denied(&r),
@@ -4707,13 +4813,19 @@ async fn windows_ordinary_stop_preview_with_previous(
     // holding the same DeviceStore lock as claim. Otherwise a delayed GET could
     // publish a sibling nonce from a pre-claim no-hold observation after the
     // winning claim has retired its entire cohort.
-    let runtime_generation = prepared.runtime_generation;
+    let observed_pid = session.pid as u32;
     let s = st.clone();
     let recheck = tokio::task::spawn_blocking(move || {
         use crate::database::dao::codex_windows_stop_attempt as stop;
         let _permit = _permit;
         let scope = stop239_read_scope(&s, &frozen.device, &frozen.session)?;
+        let ipc = s.codex_control.adapter.stop_ipc_facts(&scope.key)?;
         if scope.host != frozen.host
+            || scope.pid != observed_pid
+            || !super::codex_stop_escape::windows_route::same_stop_ipc_generation(
+                &observed_ipc,
+                &ipc,
+            )
             || scope.key.thread_id != frozen.thread
             || scope.runtime_generation != Some(runtime_generation)
             || std::time::Instant::now() >= deadline
@@ -4790,6 +4902,7 @@ async fn windows_ordinary_stop_preview_with_previous(
     device: Option<&str>,
     session: &crate::session::Session,
     _previous: Option<String>,
+    _recovery: Option<StopRecoveryRead>,
 ) -> Option<super::codex_stop_escape::StopEscapeInfo> {
     use super::codex_stop_escape::{
         windows_route::{resolve_stop_route, StopScope},
@@ -11483,6 +11596,35 @@ pub struct StopEscapeQuery {
     pub session_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopRecoveryRead {
+    host_id: String,
+    turn_id: Option<String>,
+    #[serde(default)]
+    damaged: bool,
+    attempt_id: Option<String>,
+}
+impl StopRecoveryRead {
+    fn from_header(headers: &HeaderMap) -> Option<Self> {
+        let value = headers.get("X-Tuvis-Stop-Recovery")?.to_str().ok()?;
+        if value.len() > 2048 {
+            return None;
+        }
+        let saved: Self = serde_json::from_str(value).ok()?;
+        let valid =
+            |id: &str| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
+        (valid(&saved.host_id)
+            && (if saved.damaged {
+                saved.turn_id.is_none() && saved.attempt_id.is_none()
+            } else {
+                saved.turn_id.as_deref().is_some_and(valid)
+                    && saved.attempt_id.as_deref().is_none_or(valid)
+            }))
+        .then_some(saved)
+    }
+}
+
 /// GET /codex/stop-escape：零写库、零原生写；Windows ordinary 可以签发有界内存确认票。
 pub async fn stop_escape_status(
     State(st): State<Arc<RemoteState>>,
@@ -11528,9 +11670,14 @@ pub async fn stop_escape_status(
                     .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         })
         .map(str::to_owned);
-    let stop_escape = if let Some(info) =
-        windows_ordinary_stop_preview_with_previous(&st, Some(&_device_id), &session, previous)
-            .await
+    let stop_escape = if let Some(info) = windows_ordinary_stop_preview_with_previous(
+        &st,
+        Some(&_device_id),
+        &session,
+        previous,
+        StopRecoveryRead::from_header(&headers),
+    )
+    .await
     {
         info
     } else {
@@ -11607,6 +11754,12 @@ pub async fn stop_escape_status(
     });
     if let Some(attempt) = stop_escape.stop_attempt.as_ref() {
         payload["stopAttempt"] = serde_json::json!(attempt);
+    }
+    if let Some(clean) = &stop_escape.clear_damaged_guard {
+        payload["clearDamagedGuard"] = serde_json::json!(clean);
+    }
+    if let Some(past) = &stop_escape.past_stop_guard {
+        payload["pastStopGuard"] = serde_json::json!(past);
     }
     if let Some(reference) = stop_escape
         .previous_stop_target_no_longer_admissible

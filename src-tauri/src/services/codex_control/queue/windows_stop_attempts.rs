@@ -76,13 +76,6 @@ impl ActionStore {
             }
         }
     }
-    pub(crate) fn read_pending_windows_stop(
-        &self,
-        host: &str,
-        thread: &str,
-    ) -> Result<Option<stop::Attempt>> {
-        self.with_stop239_read(|c| stop::read_pending_attempt(c, host, thread))
-    }
     pub(crate) fn read_windows_stop(&self, target: &stop::Target) -> Result<Option<stop::Attempt>> {
         self.with_stop239_read(|c| stop::read_attempt(c, target))
     }
