@@ -188,6 +188,185 @@ describe("stop239 shared Windows stop", () => {
     expect(interruptWindowsCodexTurn).not.toHaveBeenCalled();
   });
 
+  const recordKey = "tuvis:windows-stop-pending-v1:" + JSON.stringify(["test-device", "h", "s"]);
+  const checkId = "r:" + "1".repeat(32);
+  it.each(["broken", null])(
+    "never carries the first check into the same scope on re-entry (%s)",
+    async (raw) => {
+      if (raw !== null) sessionStorage.setItem(recordKey, raw);
+      let blocked = raw === null;
+      const read = Storage.prototype.getItem;
+      const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+        this: Storage,
+        k
+      ) {
+        if (blocked && k === recordKey) throw new Error("access denied");
+        return read.call(this, k);
+      });
+      try {
+        vi.mocked(fetchCodexStopEscape).mockImplementation(async (_s, _signal, _ref, recovery) =>
+          recovery && "damaged" in recovery
+            ? recovery.checkId === checkId
+              ? { ...unavailable, clearDamagedGuard: { hostId: "h", sessionId: "s" } }
+              : { ...unavailable, damagedCheckId: checkId }
+            : unavailable
+        );
+        const h = renderHook(
+          (enabled: boolean) => useWindowsCodexStop(enabled, "s", "h", "t1", "test-device"),
+          { initialProps: true }
+        );
+        await flush();
+        blocked = false;
+        await act(async () => h.result.current.refresh());
+        blocked = raw === null;
+        h.rerender(false);
+        h.rerender(true);
+        await flush();
+        blocked = false;
+        vi.mocked(fetchCodexStopEscape).mockClear();
+        await act(async () => h.result.current.refresh());
+        expect(vi.mocked(fetchCodexStopEscape).mock.lastCall?.[3]).toEqual({
+          hostId: "h",
+          damaged: true,
+        });
+        expect(h.result.current.reasonCode).toBe("stop_local_guard_unavailable");
+        expect(interruptWindowsCodexTurn).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  );
+
+  it("rejects a delayed old-cohort clear and stale refresh callback on re-entry", async () => {
+    sessionStorage.setItem(recordKey, "broken");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue(unavailable);
+    const h = renderHook(
+      (enabled: boolean) => useWindowsCodexStop(enabled, "s", "h", "t1", "test-device"),
+      { initialProps: true }
+    );
+    await flush();
+    const old = deferred<CodexStopEscapeSnapshot | null>();
+    vi.mocked(fetchCodexStopEscape).mockResolvedValueOnce({
+      ...unavailable,
+      damagedCheckId: checkId,
+    });
+    const firstRefresh = h.result.current.refresh;
+    await act(async () => firstRefresh());
+    vi.mocked(fetchCodexStopEscape).mockImplementationOnce(() => old.promise);
+    act(() => {
+      void firstRefresh();
+    });
+    h.rerender(false);
+    h.rerender(true);
+    await flush();
+    vi.mocked(fetchCodexStopEscape).mockClear();
+    await act(async () => firstRefresh());
+    await act(async () =>
+      old.resolve({ ...unavailable, clearDamagedGuard: { hostId: "h", sessionId: "s" } })
+    );
+    expect(fetchCodexStopEscape).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(recordKey)).toBe("broken");
+    expect(h.result.current.reasonCode).toBe("stop_local_guard_unavailable");
+  });
+
+  it("discards the damaged cohort after a storage read fails even if the same bytes return", async () => {
+    sessionStorage.setItem(recordKey, "broken");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue({ ...unavailable, damagedCheckId: checkId });
+    const h = mount();
+    await flush();
+    await act(async () => h.result.current.refresh());
+    const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    try {
+      await act(async () => h.result.current.refresh());
+    } finally {
+      spy.mockRestore();
+    }
+    await act(async () => h.result.current.refresh());
+    expect(vi.mocked(fetchCodexStopEscape).mock.lastCall?.[3]).toEqual({
+      hostId: "h",
+      damaged: true,
+    });
+    expect(sessionStorage.getItem(recordKey)).toBe("broken");
+  });
+
+  it.each(["stop", "resume"] as const)(
+    "recovers the intact %s anchor on the same page after storage returns",
+    async (kind) => {
+      const guard = {
+        turnId: "t1",
+        frontDone: true,
+        frontUntilMs: Date.now(),
+        ...(kind === "stop"
+          ? {
+              stop: {
+                hostId: "h",
+                sessionId: "s",
+                turnId: "t1",
+                channel: "desktop_ipc",
+                generationDigest: "g",
+                readReference: "a".repeat(64),
+              },
+            }
+          : { resume: { attemptId: "a", revision: 1 } }),
+      };
+      sessionStorage.setItem(recordKey, JSON.stringify(guard));
+      const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+        throw new Error("denied");
+      });
+      vi.mocked(fetchCodexStopEscape).mockResolvedValue(unavailable);
+      const h = mount();
+      try {
+        await flush();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(h.result.current.reasonCode).toBe("stop_local_guard_unavailable");
+      await act(async () => h.result.current.refresh());
+      expect(vi.mocked(fetchCodexStopEscape).mock.lastCall?.[3]).toEqual({
+        hostId: "h",
+        turnId: "t1",
+        ...(kind === "resume" ? { attemptId: "a" } : {}),
+      });
+      expect(h.result.current.result).toBe("uncertain");
+      expect(sessionStorage.getItem(recordKey)).toBe(JSON.stringify(guard));
+      vi.mocked(fetchCodexStopEscape).mockResolvedValue(
+        kind === "stop"
+          ? {
+              ...unavailable,
+              pastStopGuard: {
+                hostId: "h",
+                sessionId: "s",
+                turnId: "t1",
+                readReference: "a".repeat(64),
+              },
+            }
+          : { ...unavailable, stopAttempt: attempt({ phase: "resumed", revision: 2 }) }
+      );
+      await act(async () => h.result.current.refresh());
+      expect(h.result.current.result).toBeNull();
+      expect(sessionStorage.getItem(recordKey)).toBeNull();
+      expect(interruptWindowsCodexTurn).not.toHaveBeenCalled();
+      expect(resumeWindowsStopAttempt).not.toHaveBeenCalled();
+    }
+  );
+
+  it("never offers an inert Resume while a verified hold is blocked by inaccessible storage", async () => {
+    sessionStorage.setItem(recordKey, "broken");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue({
+      ...unavailable,
+      stopAttempt: attempt({ phase: "interrupted", canResume: true, canReconcile: false }),
+    });
+    const h = mount();
+    await flush();
+    expect(h.result.current.attemptFresh).toBe(true);
+    expect(h.result.current.reasonCode).toBe("stop_local_guard_unavailable");
+    expect(h.result.current.attempt?.canResume).toBe(false);
+    await act(async () => h.result.current.resume());
+    expect(resumeWindowsStopAttempt).not.toHaveBeenCalled();
+  });
+
   it("open twice and cancel are zero writes; same evidence new token never replaces frozen token", async () => {
     const h = mount();
     await flush();

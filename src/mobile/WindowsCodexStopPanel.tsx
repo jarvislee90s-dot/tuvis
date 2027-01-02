@@ -222,7 +222,12 @@ export function WindowsCodexStopAttemptCard({ control, readOnly }: Props) {
       {!resumed && !stale && (
         <p>
           {i18n.t(
-            prefix + (verified && control.result !== "uncertain" ? "verifiedNext" : "unknownNext")
+            prefix +
+              (verified && control.reasonCode === "stop_local_guard_unavailable"
+                ? "heldGuardNext"
+                : verified && control.result !== "uncertain"
+                  ? "verifiedNext"
+                  : "unknownNext")
           )}
         </p>
       )}

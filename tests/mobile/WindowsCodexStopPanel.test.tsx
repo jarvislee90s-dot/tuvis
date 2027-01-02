@@ -115,6 +115,22 @@ describe("stop239 product stop panels", () => {
     );
     expect(screen.getByTestId("windows-stop-attempt")).toHaveTextContent("Queue is still paused");
   });
+  it("shows a usable recovery path instead of suggesting Resume with a damaged guard", async () => {
+    await i18n.changeLanguage("en");
+    const c = control({
+      attempt: { ...attempt, phase: "interrupted", canResume: false, canReconcile: false },
+      reasonCode: "stop_local_guard_unavailable",
+    });
+    render(<WindowsCodexStopAttemptCard control={c} />);
+    expect(screen.queryByTestId("windows-stop-resume")).toBeNull();
+    expect(screen.queryByText(/Resume only the Stop-specific/)).toBeNull();
+    expect(screen.getByTestId("windows-stop-attempt")).toHaveTextContent(
+      "another already-authorized device"
+    );
+    fireEvent.click(screen.getByTestId("windows-stop-attempt-refresh"));
+    expect(c.refresh).toHaveBeenCalledTimes(1);
+    expect(c.resume).not.toHaveBeenCalled();
+  });
   it("unconfirmed resume keeps the verified turn evidence but offers no repeat resume", async () => {
     await i18n.changeLanguage("en");
     const c = control({

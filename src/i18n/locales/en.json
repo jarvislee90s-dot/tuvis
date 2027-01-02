@@ -3383,6 +3383,7 @@
         "pending": "A desktop request is awaiting an answer. Resolve it on the original desktop first.",
         "queueProtected": "The queue is protected by a pause. Check the original pause rather than sending a new Stop.",
         "previousTargetRetired": "The old confirmation can no longer submit. This does not prove the turn stopped. Refresh to see current actions.",
+        "heldGuardNext": "Keep the queue paused. To resume, check this turn on another already-authorized device with working session storage and use Resume there only if offered. Do not send another Stop.",
         "localGuardUnavailable": "This page cannot read or save its duplicate-prevention record. Allow session storage, check the original turn on the computer, then refresh. The phone can clear a damaged record only after the host confirms there is no pending Stop or live old ticket. It will not resend or resume the queue.",
         "profileUnverified": "The Stop control for this Windows version has not been verified. Use Stop on the original desktop.",
         "attemptExists": "A Stop attempt already exists. Check the original result without sending again.",

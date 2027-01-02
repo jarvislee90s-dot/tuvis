@@ -87,10 +87,21 @@ function validReadReference(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
-function loadUnknown(key: string | undefined, hostId: string, sessionId: string) {
-  if (!key) return { storageOkay: false };
+function readGuardBytes(key: string | undefined): string | null | undefined {
   try {
-    const raw = sessionStorage.getItem(key);
+    return key ? sessionStorage.getItem(key) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function loadUnknown(key: string | undefined, hostId: string, sessionId: string) {
+  return parseGuard(readGuardBytes(key), hostId, sessionId);
+}
+
+function parseGuard(raw: string | null | undefined, hostId: string, sessionId: string) {
+  if (raw === undefined) return { storageOkay: false };
+  try {
     if (raw === null) return { storageOkay: true };
     // Only trusted shape is restored; corrupt or unfamiliar contents fail
     // closed rather than removing the guard and enabling another write.
@@ -412,7 +423,7 @@ export function useWindowsCodexStop(
   const pendingReadOrder = useRef(0);
   const actionSeq = useRef(0);
   const retireWaitRef = useRef<(() => void) | null>(null);
-  const damagedCheck = useRef<{ scope: string; raw: string | null; id: string } | null>(null);
+  const damagedCheck = useRef<{ raw: string | null; id: string } | null>(null);
   const turnRef = useRef<string | null | undefined>(observedTurn);
 
   const invalidateRead = useCallback(() => {
@@ -435,13 +446,14 @@ export function useWindowsCodexStop(
   );
 
   const publish = useCallback(
-    (desired: View): boolean => {
+    (desired: View, fromStorage = false): boolean => {
       let next = desired;
       let stored = true;
       // Persist the pending guard before network bytes. Clearing it requires
       // an authoritative outcome or a positive distinct/same-turn witness.
       // Layout initialization loads existing storage instead of modifying it.
       if (
+        !fromStorage &&
         next.serial === live.current.serial &&
         next.scopeKey === live.current.scopeKey &&
         next.unknown !== live.current.unknown
@@ -466,6 +478,8 @@ export function useWindowsCodexStop(
           };
         }
       }
+      if (next.storageOkay || next.unknown || next.serial !== live.current.serial)
+        damagedCheck.current = null;
       live.current = next;
       if (rememberedEpoch === currentPairingEpoch()) {
         if (
@@ -517,6 +531,7 @@ export function useWindowsCodexStop(
     publish(next);
     return () => {
       active.current = false;
+      damagedCheck.current = null;
       invalidateRead();
       retireWaitRef.current?.();
       retireWaitRef.current = null;
@@ -535,47 +550,48 @@ export function useWindowsCodexStop(
       const controller = new AbortController();
       readInFlight.current = controller;
       const timer = setTimeout(() => controller.abort(), READ_DEADLINE_MS);
-      const unresolved = live.current.unknown;
-      const previousRef =
-        !live.current.stopping && !live.current.attemptBusy && frontSettled(unresolved)
-          ? unresolved?.stop?.readReference
-          : undefined;
-      const damagedRead =
-        (manual || damagedCheck.current?.scope === scopeKey) &&
+      // A check follows one observed occurrence, never a revisited view or
+      // the same bytes after a failed read / intervening value. No readable
+      // valid marker is rewritten or mistaken for damaged storage.
+      const inspectGuard =
         !live.current.storageOkay &&
-        !unresolved &&
-        !!storageKey &&
-        !live.current.stopping &&
-        !live.current.attemptBusy;
-      const initialDamagedValue = (() => {
-        if (!damagedRead || !storageKey) return undefined;
-        try {
-          return sessionStorage.getItem(storageKey);
-        } catch {
-          return undefined;
-        }
-      })();
-      const recovery =
-        unresolved &&
+        !live.current.unknown &&
         !live.current.stopping &&
         !live.current.attemptBusy &&
-        frontSettled(unresolved)
+        (manual || !!damagedCheck.current);
+      const raw = inspectGuard ? readGuardBytes(storageKey) : undefined;
+      if (damagedCheck.current?.raw !== raw) damagedCheck.current = null;
+      const restored = inspectGuard ? parseGuard(raw, hostId, sessionId).unknown : undefined;
+      if (restored) {
+        publish(
+          {
+            ...live.current,
+            unknown: restored,
+            storageOkay: true,
+            result: restored.knownNotSent ? "not_sent" : "uncertain",
+            attemptFresh: false,
+          },
+          true
+        );
+      }
+      const unresolved = live.current.unknown;
+      const canReadOriginal =
+        !live.current.stopping && !live.current.attemptBusy && frontSettled(unresolved);
+      const previousRef = canReadOriginal ? unresolved?.stop?.readReference : undefined;
+      const probingDamage =
+        inspectGuard && !unresolved && raw !== undefined && (manual || !!damagedCheck.current);
+      const recovery =
+        unresolved && canReadOriginal
           ? {
               hostId,
               turnId: unresolved.turnId,
               ...(unresolved.resume ? { attemptId: unresolved.resume.attemptId } : {}),
             }
-          : damagedRead &&
-              initialDamagedValue !== undefined &&
-              (manual || damagedCheck.current?.raw === initialDamagedValue)
+          : probingDamage
             ? {
                 hostId,
                 damaged: true as const,
-                ...(damagedCheck.current?.scope === scopeKey &&
-                initialDamagedValue !== undefined &&
-                initialDamagedValue === damagedCheck.current.raw
-                  ? { checkId: damagedCheck.current.id }
-                  : {}),
+                ...(damagedCheck.current ? { checkId: damagedCheck.current.id } : {}),
               }
             : undefined;
       // A manual refresh supersedes an earlier probe. Background ticks never
@@ -616,54 +632,35 @@ export function useWindowsCodexStop(
         });
         return;
       }
-      if (
-        (manual || damagedCheck.current?.scope === scopeKey) &&
-        damagedRead &&
-        initialDamagedValue !== undefined &&
-        snapshot.damagedCheckId &&
-        storageKey
-      ) {
-        try {
-          if (sessionStorage.getItem(storageKey) === initialDamagedValue) {
-            damagedCheck.current = {
-              scope: scopeKey,
-              raw: initialDamagedValue,
-              id: snapshot.damagedCheckId,
-            };
-          }
-        } catch {
-          /* storage still unavailable */
-        }
-      }
       let repairedGuard = false;
       if (
-        (manual ||
-          (damagedCheck.current?.scope === scopeKey &&
-            damagedCheck.current.raw === initialDamagedValue)) &&
-        initialDamagedValue !== undefined &&
+        probingDamage &&
         storageKey &&
         !next.storageOkay &&
         !next.unknown &&
         !next.stopping &&
-        !next.attemptBusy &&
-        !snapshot.stopAttempt &&
-        !snapshot.stopEscape.target &&
-        snapshot.stopEscape.available === false &&
-        snapshot.clearDamagedGuard?.hostId === hostId &&
-        snapshot.clearDamagedGuard?.sessionId === sessionId
+        !next.attemptBusy
       ) {
-        try {
-          if (
-            sessionStorage.getItem(storageKey) === initialDamagedValue &&
-            !loadUnknown(storageKey, hostId, sessionId).unknown
-          ) {
+        const currentRaw = readGuardBytes(storageKey);
+        if (currentRaw === undefined || currentRaw !== raw) {
+          damagedCheck.current = null;
+        } else if (
+          !snapshot.stopAttempt &&
+          !snapshot.stopEscape.target &&
+          snapshot.stopEscape.available === false &&
+          snapshot.clearDamagedGuard?.hostId === hostId &&
+          snapshot.clearDamagedGuard?.sessionId === sessionId
+        ) {
+          try {
             sessionStorage.removeItem(storageKey); // local only; neither a receipt nor a permission
             next = { ...next, storageOkay: true, result: null };
-            damagedCheck.current = null;
             repairedGuard = true;
+          } catch {
+            /* keep read-only until storage is writable */
           }
-        } catch {
-          /* keep read-only until storage is writable */
+          damagedCheck.current = null;
+        } else if (snapshot.damagedCheckId) {
+          damagedCheck.current = { raw: currentRaw, id: snapshot.damagedCheckId };
         }
       }
       const rawTarget = snapshot.stopEscape.target;
@@ -800,10 +797,13 @@ export function useWindowsCodexStop(
       }
       publish(closeInvalidFrozen(next, turnRef.current));
     },
-    [hostId, invalidateRead, publish, scopeValid, scopeKey, sessionId, storageKey]
+    [hostId, invalidateRead, publish, scopeValid, sessionId, storageKey]
   );
 
-  const refresh = useCallback(() => runRefresh(true), [runRefresh]);
+  const renderSerial = view.serial;
+  const refresh = useCallback(async () => {
+    if (live.current.serial === renderSerial) await runRefresh(true);
+  }, [renderSerial, runRefresh]);
 
   useLayoutEffect(() => {
     if (turnRef.current === observedTurn) return;
@@ -819,8 +819,8 @@ export function useWindowsCodexStop(
       frozen: undefined,
       frozenDeadline: undefined,
     });
-    void refresh();
-  }, [invalidateRead, observedTurn, publish, refresh, scopeValid]);
+    void runRefresh(false);
+  }, [invalidateRead, observedTurn, publish, runRefresh, scopeValid]);
 
   useEffect(() => {
     if (!enabled || !hostId || !sessionId) return;
@@ -1214,7 +1214,7 @@ export function useWindowsCodexStop(
 
   const a = visible.attempt;
   const attempt =
-    a && (!visible.attemptFresh || visible.unknown)
+    a && (!visible.storageOkay || !visible.attemptFresh || visible.unknown)
       ? { ...a, canResume: false, canReconcile: visible.attemptFresh && a.canReconcile }
       : a;
   const canStop = !!candidate(visible, observedTurn);
