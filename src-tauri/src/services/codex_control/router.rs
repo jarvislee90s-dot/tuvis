@@ -2112,9 +2112,11 @@ impl CodexControlRouter {
         // 迁移前形态、携带不了任何在途证据，永久保留会让空闲线程的**每条**新消息
         // 都进队列（用户实机「明明没在运行却全排队」）。真实停止保护一律带绑定。
         self.clear_stale_stop_pauses(&ctx.key);
-        let paused_with_older = self.queue_paused_or_fallback(&ctx.key)
-            && matches!(self.store.next_queued(&ctx.key), Ok(Some(h)) if h.ctx.action_id != ctx.action_id);
-        if paused_with_older && !queue_only && bypass_paused_queue {
+        let stop_review = self.store.windows_stop_held(&ctx.key).unwrap_or(true);
+        let paused_with_older = stop_review
+            || self.queue_paused_or_fallback(&ctx.key)
+                && matches!(self.store.next_queued(&ctx.key), Ok(Some(h)) if h.ctx.action_id != ctx.action_id);
+        if paused_with_older && !stop_review && !queue_only && bypass_paused_queue {
             return self.send_bypassing_paused_queue(&ctx, &view, front).await;
         }
         // S2 入队门 ③：未处理原生请求（含不支持的审批/问答）——「待审批时新普通
@@ -2266,7 +2268,9 @@ impl CodexControlRouter {
             }));
         // Task7：持锁后让位——有效优先意图在册 → 只排队（授权保留，不拒一条再
         // 抢下一条）。
-        if self.priority_intent_yields(&ctx.key) {
+        if self.priority_intent_yields(&ctx.key)
+            || self.store.windows_stop_held(&ctx.key).unwrap_or(true)
+        {
             return queued_outcome(&ctx.action_id, view);
         }
         if let Err(e) = self.store.create_bypass_grant(&ctx.action_id, &ctx.key) {
@@ -2890,6 +2894,9 @@ impl CodexControlRouter {
         if head.ctx.key != *key {
             return Ok(PrioritizeOutcome::StillQueued("thread_mismatch"));
         }
+        if self.store.windows_stop_held(key).unwrap_or(true) {
+            return Ok(PrioritizeOutcome::StillQueued("windows_stop_review"));
+        }
         // 插队不要求「队列已暂停」（2026-10-31 用户裁决：「插队的行为就是停止进程
         // 之后，直接把这个消息打出去」）。
         //
@@ -3134,6 +3141,15 @@ impl CodexControlRouter {
                 }
                 return completed_stored(&ctx.action_id, &view);
             }
+        }
+        if self.store.windows_stop_held(&ctx.key).unwrap_or(true) {
+            let outcome = self
+                .finish_not_sent(&ctx.action_id, "windows_stop_review")
+                .await;
+            if let Some(hook) = effect.on_settled.as_ref() {
+                hook(Delivery::NotSent);
+            }
+            return outcome;
         }
         // 路径与效果目标只由 reserve 胜者同事务冻结；active 不借 kind 记成 idle 成功。
         match self
@@ -3823,6 +3839,9 @@ impl CodexControlRouter {
         lease: &mut Option<WriterLease>,
         source_generation: Option<u64>,
     ) -> HeadOutcome {
+        if self.store.windows_stop_held(&head.ctx.key).unwrap_or(true) {
+            return HeadOutcome::Busy("windows_stop_review");
+        }
         // 在等待新鲜快照之前冻结前序，后续只核对这同一个回合；同一时刻把期望
         // 前序 id 交给写边界，供适配器在同一次镜像读取里核对 tail/pending/输入态。
         let (relay_predecessor, auto_relay_recheck) = if automatic {
@@ -3865,6 +3884,9 @@ impl CodexControlRouter {
         // 凭证——意图动作只经接管路径派发）。
         if self.priority_intent_yields(&head.ctx.key) {
             return HeadOutcome::Busy(BUSY_BEFORE_WRITE_REASON);
+        }
+        if self.store.windows_stop_held(&head.ctx.key).unwrap_or(true) {
+            return HeadOutcome::Busy("windows_stop_review");
         }
         // §12.1：新鲜门 await 之后、真正 queued→reserved 之前再核一次暂停；
         // 不能让 fresh 等待期间发生的暂停越过领取点。

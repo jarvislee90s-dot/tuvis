@@ -1011,6 +1011,38 @@ fn latest_turn_status(
     }
 }
 
+fn stop_sql_basis(stage: ReaderStage) -> Result<protocol::BusyBasis, ReaderError> {
+    match stage {
+        ReaderStage::History => Ok(protocol::BusyBasis::History),
+        ReaderStage::State => Ok(protocol::BusyBasis::State),
+        _ => Err(status_unrecognized(stage)),
+    }
+}
+
+fn stop_read_transaction<T>(
+    conn: &rusqlite::Connection,
+    thread: &str,
+    stage: ReaderStage,
+    read: impl FnOnce(&rusqlite::Connection, &str, ReaderStage) -> Result<Option<T>, ReaderError>,
+) -> Result<Option<T>, ReaderError> {
+    conn.execute_batch("BEGIN")
+        .map_err(|e| map_sql_error(&e, stage))?;
+    // The narrow proof's read function distinguishes exact table/true absence from
+    // malformed objects (VIEW, case alias, virtual table). No stale-state fallback.
+    let result = read(conn, thread, stage);
+    match result {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| map_sql_error(&e, stage))?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 fn classify_status(status: &str) -> Option<bool> {
     match status {
         "inProgress" | "in_progress" => Some(true),
@@ -1434,6 +1466,14 @@ impl<'a> Session<'a> {
             Args::VerifyWatermarkA(verify) => {
                 self.bind(&verify.expected)?;
                 self.verify_watermark(&verify.watermark)
+            }
+            Args::CaptureStopProofA(capture) => {
+                self.bind(&capture.expected)?;
+                self.capture_stop_proof(&capture.expected, &capture.target_turn_id)
+            }
+            Args::ReadStopProofA(read) => {
+                self.bind(&read.expected)?;
+                self.read_stop_proof(&read.expected, &read.pre)
             }
             Args::ReadAppendEvidenceA(append) => {
                 self.bind(&append.expected)?;
@@ -1931,6 +1971,281 @@ impl<'a> Session<'a> {
                 None => Err(status_unrecognized(ReaderStage::State)),
             },
         }
+    }
+
+    // #239 narrow proof. The same bound reader owns all handles and closes them before replying.
+    // ReadBusyA alone does not identify a turn; query exact latest turn ID + status and reject
+    // duplicate latest ordinals, duplicate IDs, missing fields, or unrecognized statuses.
+    fn stop_turn_status(&mut self) -> Result<(String, i64, String, ReaderStage), ReaderError> {
+        fn latest(
+            conn: &rusqlite::Connection,
+            thread: &str,
+            stage: ReaderStage,
+        ) -> Result<Option<(String, i64, String)>, ReaderError> {
+            use crate::remote::codex_native_queue_reader::stop_proof::{
+                latest_turn, LatestTurnError,
+            };
+            latest_turn(conn, thread).map_err(|error| match error {
+                LatestTurnError::Sql(error) => map_sql_error(&error, stage),
+                LatestTurnError::Ambiguous => status_unrecognized(stage),
+            })
+        }
+        // Prefer history exactly as read_busy does; no fallback for a malformed or ambiguous
+        // table/status. Each before/after read is a separate short read transaction.
+        if self.history.is_some() {
+            if self.history_conn.is_none() {
+                let remaining = self.busy_remaining();
+                let (conn, proof) = self
+                    .history
+                    .as_mut()
+                    .ok_or_else(|| binding_mismatch(ReaderStage::History))?
+                    .open()?;
+                self.history_conn = Some((conn, proof));
+                self.configure_history(remaining)?;
+                self.observer.reached(ReaderPoint::AfterSqliteOpen)?;
+            }
+            let conn = &self
+                .history_conn
+                .as_ref()
+                .ok_or_else(|| binding_mismatch(ReaderStage::History))?
+                .0;
+            self.diag.history_status_queries += 1;
+            if let Some(value) =
+                stop_read_transaction(conn, self.scope.thread_id, ReaderStage::History, latest)?
+            {
+                return Ok((value.0, value.1, value.2, ReaderStage::History));
+            }
+        } else if !self.history_proven_absent {
+            return Err(read_unavailable(ReaderStage::History));
+        }
+        let (_, conn, _) = self
+            .state
+            .as_ref()
+            .ok_or_else(|| binding_mismatch(ReaderStage::State))?;
+        self.diag.state_status_queries += 1;
+        stop_read_transaction(conn, self.scope.thread_id, ReaderStage::State, latest)?
+            .map(|value| (value.0, value.1, value.2, ReaderStage::State))
+            .ok_or_else(|| status_unrecognized(ReaderStage::State))
+    }
+
+    fn stop_index_snapshot(
+        &mut self,
+        expected: &protocol::Expected,
+    ) -> Result<crate::remote::codex_native_queue_reader::stop_proof::StopIndexRow, ReaderError>
+    {
+        use crate::remote::codex_native_queue_reader::stop_proof::{thread_index, LatestTurnError};
+        let stage = ReaderStage::State;
+        let (_, conn, _) = self.state.as_ref().ok_or_else(|| binding_mismatch(stage))?;
+        self.diag.state_index_query_attempts += 1;
+        let row =
+            stop_read_transaction(conn, self.scope.thread_id, stage, |conn, thread, stage| {
+                thread_index(conn, thread).map_err(|error| match error {
+                    LatestTurnError::Sql(error) => map_sql_error(&error, stage),
+                    LatestTurnError::Ambiguous => status_unrecognized(stage),
+                })
+            })?
+            .ok_or_else(|| not_found(stage))?;
+        if row.archived != 0 || row.source != expected.source || !is_app_source(&row.source) {
+            return Err(source_unproven(stage));
+        }
+        if !super::same_bound_path_text(row.rollout_path.trim(), Path::new(&expected.rollout.path))
+        {
+            return Err(binding_mismatch(ReaderStage::Rollout));
+        }
+        let rollout = self
+            .rollout
+            .as_ref()
+            .ok_or_else(|| binding_mismatch(ReaderStage::Rollout))?;
+        let expected_id = (
+            u64::from(expected.rollout.file_id.volume),
+            expected.rollout.file_id.index,
+        );
+        if rollout.id != expected_id || file_stamp_lite(&rollout.pin.handle)?.id != expected_id {
+            return Err(binding_mismatch(ReaderStage::Rollout));
+        }
+        if expected.history.file_id.0.is_none()
+            && !matches!(
+                d1::probe_absence(Path::new(&expected.history.path)),
+                d1::AbsenceProbe::Absent
+            )
+        {
+            return Err(binding_mismatch(ReaderStage::History));
+        }
+        Ok(row)
+    }
+
+    fn stop_sample(
+        &mut self,
+        target: &str,
+        pre: Option<&protocol::StopPreProof>,
+    ) -> Result<
+        (
+            LiteStamp,
+            crate::remote::codex_native_queue_reader::stop_proof::Scan,
+        ),
+        ReaderError,
+    > {
+        use crate::remote::codex_native_queue_reader::stop_proof;
+        let rollout = self
+            .rollout
+            .as_mut()
+            .ok_or_else(|| binding_mismatch(ReaderStage::Rollout))?;
+        let stamp = file_stamp_lite(&rollout.pin.handle)?;
+        if stamp.id != rollout.id || stamp.created == 0 {
+            return Err(watermark_generation_changed());
+        }
+        if let Some(pre) = pre {
+            let expected_id = (
+                u64::from(pre.watermark.file_id.volume),
+                pre.watermark.file_id.index,
+            );
+            if stamp.id != expected_id
+                || stamp.created != pre.watermark.file_created
+                || stamp.len < pre.watermark.file_len
+            {
+                return Err(watermark_generation_changed());
+            }
+        }
+        self.diag.rollout_sample_reads += 1;
+        rollout
+            .pin
+            .handle
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| read_unavailable(ReaderStage::Rollout))?;
+        let scan = stop_proof::scan(
+            &mut rollout.pin.handle,
+            stamp.len,
+            self.scope.thread_id,
+            target,
+            pre,
+        )
+        .map_err(|_| snapshot_incomplete())?;
+        if hex32(&sha256_prefix(&rollout.pin.handle, stamp.len)?) != scan.digest
+            || file_stamp_lite(&rollout.pin.handle)? != stamp
+        {
+            return Err(watermark_prefix_mismatch());
+        }
+        Ok((stamp, scan))
+    }
+
+    fn stop_recheck_sample(&self, stamp: LiteStamp, digest: &str) -> Result<(), ReaderError> {
+        let rollout = self
+            .rollout
+            .as_ref()
+            .ok_or_else(|| binding_mismatch(ReaderStage::Rollout))?;
+        if file_stamp_lite(&rollout.pin.handle)? != stamp
+            || hex32(&sha256_prefix(&rollout.pin.handle, stamp.len)?) != digest
+            || file_stamp_lite(&rollout.pin.handle)? != stamp
+        {
+            return Err(watermark_prefix_mismatch());
+        }
+        Ok(())
+    }
+
+    fn capture_stop_proof(
+        &mut self,
+        expected: &protocol::Expected,
+        target: &str,
+    ) -> Result<protocol::ReaderSuccess, ReaderError> {
+        let original_index = self.stop_index_snapshot(expected)?;
+        let before = self.stop_turn_status()?;
+        let (stamp, scan) = self.stop_sample(target, None)?;
+        let after = self.stop_turn_status()?;
+        self.stop_recheck_sample(stamp, &scan.digest)?;
+        if self.stop_index_snapshot(expected)? != original_index {
+            return Err(binding_mismatch(ReaderStage::State));
+        }
+        if before != after
+            || after.0 != target
+            || classify_status(&after.2) != Some(true)
+            || scan.current != target
+            || scan.terminal != protocol::StopTerminal::None
+            || scan.pending == protocol::StopPending::Unknown
+        {
+            return Err(status_unrecognized(ReaderStage::Rollout));
+        }
+        let proof = protocol::StopPreProof {
+            watermark: protocol::Watermark {
+                file_id: os_file_id_to_dto(stamp.id, ReaderStage::Rollout)?,
+                file_created: stamp.created,
+                session_meta_id: self.scope.thread_id.to_string(),
+                file_len: stamp.len,
+                record_count: scan.count,
+                prefix_sha256: scan.digest,
+            },
+            anchor: protocol::StopTurnAnchor {
+                turn_id: target.to_string(),
+                start_ordinal: scan.start_ordinal,
+                start_end: scan.start_end,
+                sql_basis: stop_sql_basis(after.3)?,
+                sql_ordinal: after.1,
+                pending: scan.pending,
+            },
+            scope_sha256: protocol::StopPreProof::scope_digest(expected)
+                .ok_or_else(snapshot_incomplete)?,
+        };
+        if !proof.eligible(expected, target) {
+            return Err(snapshot_incomplete());
+        }
+        Ok(protocol::ReaderSuccess::CaptureStopProofA(proof))
+    }
+
+    fn read_stop_proof(
+        &mut self,
+        expected: &protocol::Expected,
+        pre: &protocol::StopPreProof,
+    ) -> Result<protocol::ReaderSuccess, ReaderError> {
+        use protocol::{BusyState, StopTerminal};
+        let target = &pre.anchor.turn_id;
+        if !pre.eligible(expected, target) {
+            return Err(binding_mismatch(ReaderStage::Rollout));
+        }
+        let original_index = self.stop_index_snapshot(expected)?;
+        let before = self.stop_turn_status()?;
+        let (stamp, scan) = self.stop_sample(target, Some(pre))?;
+        let after = self.stop_turn_status()?;
+        self.stop_recheck_sample(stamp, &scan.digest)?;
+        if self.stop_index_snapshot(expected)? != original_index {
+            return Err(binding_mismatch(ReaderStage::State));
+        }
+        if before != after || after.0 != scan.current {
+            return Err(status_unrecognized(ReaderStage::Rollout));
+        }
+        let busy = if classify_status(&after.2) == Some(true) {
+            BusyState::Busy
+        } else {
+            BusyState::Idle
+        };
+        if after.0 == *target
+            && match scan.terminal {
+                StopTerminal::None => busy != BusyState::Busy,
+                StopTerminal::Interrupted => after.2 != "interrupted",
+                StopTerminal::OtherTerminal => !matches!(after.2.as_str(), "completed" | "failed"),
+            }
+        {
+            return Err(status_unrecognized(ReaderStage::Rollout));
+        }
+        let proof = protocol::StopProof {
+            target_turn_id: target.clone(),
+            terminal: scan.terminal,
+            terminal_end: protocol::Nullable(scan.terminal_end),
+            current_turn_id: scan.current,
+            current_sql_basis: stop_sql_basis(after.3)?,
+            current_sql_ordinal: after.1,
+            busy_state: busy,
+            pending: scan.pending,
+            complete: true,
+            same_scope: true,
+            prefix_verified: true,
+            sample_len: stamp.len,
+            pre_binding_sha256: pre
+                .binding_digest(expected)
+                .ok_or_else(snapshot_incomplete)?,
+        };
+        if !proof.matches_pre(expected, pre) {
+            return Err(snapshot_incomplete());
+        }
+        Ok(protocol::ReaderSuccess::ReadStopProofA(proof))
     }
 
     // --------------------------------------------------------

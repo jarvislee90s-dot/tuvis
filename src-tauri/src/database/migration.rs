@@ -4246,6 +4246,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.commit().map_err(error)?;
     }
 
+    // #239：新增独占账本由 schema::init 幂等安装；既有同名对象不重建。
+    // 在完整迁移后也只核验，不把专属域不兼容升级为共享数据库启动失败。
+    if crate::database::schema::verify_windows_stop_attempt_schema(conn).is_err() {
+        log::warn!("Windows Stop 账本迁移未获形状资格，专属操作保持禁用");
+    }
+
     Ok(())
 }
 
@@ -6611,5 +6617,61 @@ mod b1_hint_migration_tests {
         assert_eq!(archive_rows(&c).len(), 2);
         assert!(!table_exists(&c, "session_archive_legacy"));
         assert!(!table_exists(&c, "session_archive_legacy_pk"));
+    }
+}
+
+#[cfg(test)]
+mod stop239_schema_tests {
+    use super::*;
+
+    #[test]
+    fn stop239_upgrade_keeps_manual_pending_and_native_ledger() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!(
+            "../../tests/fixtures/codex_stop239_pre_attempt.sql"
+        ))
+        .unwrap();
+        // 三张表来自上一版已提交真实 DDL，未用候选 init 预建其他表或新账本。
+        c.execute_batch(
+            "INSERT INTO codex_queue_pause(thread_id, paused_at, pause_reason, pause_token, pause_turn_id)
+                 VALUES ('t',10,'manual','manual-token',NULL), ('t',20,'interrupt_pending','pending-token','turn-old');
+             INSERT INTO codex_actions(action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,created_at,updated_at,compat_outstanding,compat_turn_id)
+                 VALUES ('nq','phone','phone','t','send','hash','cm','accepted','desktop_native_queue',1,2,1,'turn-old');
+             INSERT INTO codex_native_queue_actions(action_id,ticket_digest,host_generation,package_version,cli_version,cli_path_digest,rollout_path_digest,watermark_json,phase,might_have_submitted,observed_turn_id,created_at,updated_at)
+                 VALUES ('nq','ticket','gen','v','v','cli','rollout','{\"v\":1}','observed_in_thread',1,'turn-old',1,2);"
+        ).unwrap();
+        let snapshot = || {
+            let mut stmt = c.prepare("SELECT pause_reason,pause_token,pause_turn_id,paused_at FROM codex_queue_pause ORDER BY paused_at").unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let ledger = c.query_row("SELECT a.state,a.compat_outstanding,a.compat_turn_id,n.phase,n.might_have_submitted,n.observed_turn_id,n.watermark_json FROM codex_actions a JOIN codex_native_queue_actions n USING(action_id) WHERE action_id='nq'",[],|r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).unwrap();
+            (rows, ledger)
+        };
+        let before = snapshot();
+        assert_eq!(before.0[0].1, "manual-token");
+        assert_eq!(before.1 .3, "observed_in_thread");
+        for _ in 0..2 {
+            // 与安装升级的实际启动顺序一致；其它域在这个最小旧库夹具中尚未创建。
+            crate::database::schema::init(&c).unwrap();
+            migrate(&c).unwrap();
+            // 首次升级与重复启动必须拥有窄域表。
+            let ddl: String = c.query_row("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='codex_windows_stop_attempt'", [], |r| r.get(0)).unwrap();
+            assert!(ddl.contains("PRIMARY KEY (host_id, thread_id, turn_id)"));
+            assert_eq!(
+                snapshot(),
+                before,
+                "旧人工暂停、interrupt_pending 与原生账本应逐字段保留"
+            );
+        }
     }
 }

@@ -2508,6 +2508,14 @@ mod task2_completion_cas_direct_tests {
         conn: &Connection,
         cancel_from_call: Option<u32>,
     ) -> rusqlite::Result<NativeQueueFreezeOutcome> {
+        freeze_with_cancel_mode(conn, cancel_from_call, false)
+    }
+
+    fn freeze_with_cancel_mode(
+        conn: &Connection,
+        cancel_from_call: Option<u32>,
+        claimed_local: bool,
+    ) -> rusqlite::Result<NativeQueueFreezeOutcome> {
         let approved = |_: &Connection| true;
         let now_source = || NOW;
         let watermark = FormalWatermark {
@@ -2548,7 +2556,11 @@ mod task2_completion_cas_direct_tests {
             watermark_precheck: None,
             cancelled: &cancelled_gate,
         };
-        freeze_native_queue_action_conn(conn, &request)
+        if claimed_local {
+            freeze_claimed_local_native_queue_action_conn(conn, &request)
+        } else {
+            freeze_native_queue_action_conn(conn, &request)
+        }
     }
 
     fn assert_freeze_rolled_back(conn: &Connection, label: &str) {
@@ -2650,5 +2662,249 @@ mod task2_completion_cas_direct_tests {
             .query_row("SELECT count(*) FROM codex_actions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(actions, 1);
+    }
+
+    #[test]
+    fn stop239_native_queue_freeze_and_local_flush_both_stop_at_review_hold() {
+        let conn = mem();
+        seed_freeze_fixture(&conn);
+        crate::database::dao::codex_actions::set_queue_pause_conn(
+            &conn,
+            FREEZE_THREAD,
+            "windows_stop_review",
+            "review",
+            Some("turn"),
+            NOW,
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        assert!(matches!(
+            freeze_with_cancel(&conn, None).unwrap(),
+            NativeQueueFreezeOutcome::QueuePaused
+        ));
+        assert_eq!(before, conn.total_changes());
+        assert_freeze_rolled_back(&conn, "Stop review protects remote freeze");
+        conn.execute(
+            "INSERT INTO codex_actions(action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,queued_text,created_at,updated_at)
+             VALUES(?1,?2,'iPhone',?3,'send','h','cm','queued','desktop_native_queue','text',?4,?4)",
+            params![FREEZE_ACTION,FREEZE_DEVICE,FREEZE_THREAD,NOW],
+        ).unwrap();
+        let before = conn.total_changes();
+        assert!(matches!(
+            freeze_with_cancel_mode(&conn, None, true).unwrap(),
+            NativeQueueFreezeOutcome::QueuePaused
+        ));
+        assert_eq!(before, conn.total_changes());
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM codex_actions WHERE action_id=?1",
+                [FREEZE_ACTION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM codex_write_revoke", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM codex_native_queue_actions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[cfg(feature = "codex-ordinary-native")]
+    #[test]
+    fn stop239_scoped_verified_resume_reopens_native_fifo_only_after_manual_hold_cleared() {
+        use crate::database::dao::codex_actions::{
+            clear_queue_pause_owned_conn, native_queue_dispatch_barrier_conn,
+            next_native_queue_local_conn, queue_pause_conn, set_queue_pause_conn,
+        };
+        use crate::database::dao::codex_windows_stop_attempt::{
+            prepare_native_fifo_review_fixture, resume_native_fifo_review_fixture,
+        };
+        let conn = mem();
+        seed_freeze_fixture(&conn);
+        let a = FREEZE_ACTION;
+        let b = "native-fifo-B";
+        for action in [a, b] {
+            conn.execute(
+                "INSERT INTO codex_actions(action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,queued_text,created_at,updated_at)
+                 VALUES(?1,?2,'iPhone',?3,'send','h',?1,'queued','desktop_native_queue',?1,?4,?4)",
+                params![action,FREEZE_DEVICE,FREEZE_THREAD,NOW],
+            ).unwrap();
+        }
+        set_queue_pause_conn(
+            &conn,
+            FREEZE_THREAD,
+            "manual",
+            "manual-first",
+            None,
+            NOW - 1,
+        )
+        .unwrap();
+        let (attempt, proof) = prepare_native_fifo_review_fixture(&conn, FREEZE_THREAD);
+
+        // These are the actual ordinary scheduler's two guard queries and FIFO
+        // head lookup. Native CLI itself is not run in this DAO fixture.
+        let eligible = || {
+            if queue_pause_conn(&conn, FREEZE_THREAD).unwrap().is_some()
+                || native_queue_dispatch_barrier_conn(&conn, FREEZE_THREAD).unwrap()
+            {
+                None
+            } else {
+                next_native_queue_local_conn(&conn, FREEZE_THREAD)
+                    .unwrap()
+                    .map(|row| row.action_id)
+            }
+        };
+        assert!(
+            eligible().is_none(),
+            "review plus manual holds block both A/B"
+        );
+        resume_native_fifo_review_fixture(&conn, &attempt, proof);
+        assert_eq!(
+            queue_pause_conn(&conn, FREEZE_THREAD)
+                .unwrap()
+                .unwrap()
+                .2
+                .as_deref(),
+            Some("manual-first")
+        );
+        assert!(
+            eligible().is_none(),
+            "scoped resume does not remove manual hold"
+        );
+        assert!(clear_queue_pause_owned_conn(&conn, FREEZE_THREAD, "manual-first").unwrap());
+
+        let freeze = |action: &str| {
+            let watermark = FormalWatermark {
+                file_identity: (7, 11),
+                file_created: 13,
+                session_meta_id: FREEZE_THREAD.into(),
+                file_len: 0,
+                record_count: 0,
+                prefix_sha256: [0; 32],
+            };
+            let now = || NOW;
+            let approved = |_: &Connection| true;
+            let cancelled = || false;
+            freeze_claimed_local_native_queue_action_conn(
+                &conn,
+                &NativeQueueFreezeRequest {
+                    action_id: action,
+                    device_id: FREEZE_DEVICE,
+                    device_name: "iPhone",
+                    thread_id: FREEZE_THREAD,
+                    ticket_digest: FREEZE_DIGEST,
+                    host_id: crate::remote::codex_native_queue::HOST_ID,
+                    payload_hash: "payload",
+                    signature_applied: Some(false),
+                    host_generation: FREEZE_GENERATION,
+                    package_version: FREEZE_PACKAGE,
+                    cli_version: FREEZE_PACKAGE,
+                    cli_path_digest: "cli-digest",
+                    rollout_path_digest: "rollout-digest",
+                    watermark: &watermark,
+                    now_source: &now,
+                    approved: &approved,
+                    watermark_current: None,
+                    watermark_precheck: Some(WatermarkPrecheck {
+                        passed: true,
+                        host_generation: FREEZE_GENERATION,
+                        thread_id: FREEZE_THREAD,
+                        checked_at_mono_ms: monotonic_ms(),
+                        max_age_ms: 2000,
+                    }),
+                    cancelled: &cancelled,
+                },
+            )
+            .unwrap()
+        };
+        let digest = "a".repeat(64);
+        let settle_and_complete = |action: &str, turn: &str| {
+            let receipt = NativeQueueSettleFacts {
+                phase: NativeQueuePhase::QueuedWaiting,
+                cli_exit_code: Some(0),
+                cli_queue_id: Some(action),
+                reason_code: None,
+            };
+            assert_eq!(
+                settle_native_queue_conn(&conn, action, &receipt, NOW).unwrap(),
+                1
+            );
+            assert_eq!(
+                settle_native_queue_conn(&conn, action, &receipt, NOW).unwrap(),
+                0,
+                "replayed CLI receipt"
+            );
+            assert!(
+                eligible().is_none(),
+                "accepted receipt alone cannot release next head"
+            );
+            assert!(advance_native_queue_phase_conn(
+                &conn,
+                action,
+                NativeQueuePhase::QueuedWaiting,
+                NativeQueuePhase::ObservedInThread,
+                &NativeQueuePhaseEvidence {
+                    observed_user_record_end: Some(10),
+                    observed_turn_id: Some(turn),
+                    observed_prefix_digest: Some(&digest),
+                    ..NativeQueuePhaseEvidence::default()
+                },
+                NOW
+            )
+            .unwrap());
+            assert!(advance_native_queue_phase_conn(
+                &conn,
+                action,
+                NativeQueuePhase::ObservedInThread,
+                NativeQueuePhase::RepliedCompleted,
+                &NativeQueuePhaseEvidence {
+                    observed_user_record_end: Some(10),
+                    expected_anchor: NativeQueueExpectedAnchor {
+                        observed_user_record_end: Some(10),
+                        observed_turn_id: Some(turn),
+                        observed_prefix_digest: Some(&digest),
+                    },
+                    completion: Some(NativeQueueCompletionEvidence {
+                        started_record_end: 20,
+                        complete_record_end: 30,
+                        turn_id: Some(turn),
+                        started_count: 1,
+                        complete_count: 1,
+                        formal_reply_count: 1
+                    }),
+                    ..NativeQueuePhaseEvidence::default()
+                },
+                NOW
+            )
+            .unwrap());
+        };
+        // Track actual DAO freeze winners and their accepted/terminal receipts.
+        for (next, turn) in [(a, "turn-A"), (b, "turn-B")] {
+            assert_eq!(eligible().as_deref(), Some(next));
+            assert!(matches!(freeze(next), NativeQueueFreezeOutcome::Frozen(_)));
+            assert!(eligible().is_none(), "reserved writer is a barrier");
+            settle_and_complete(next, turn);
+        }
+        assert!(eligible().is_none());
+        assert_eq!(conn.query_row(
+            "SELECT count(*) FROM codex_actions a JOIN codex_native_queue_actions n ON n.action_id=a.action_id WHERE a.state='accepted' AND n.phase='replied_completed'",
+            [],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM write_audit WHERE result='reserved'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
     }
 }

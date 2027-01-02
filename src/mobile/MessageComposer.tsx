@@ -5853,6 +5853,10 @@ export default function MessageComposer({
     }, 800);
   };
   const handleStopTurn = () => {
+    if (turnControl?.openStopConfirmation) {
+      turnControl.openStopConfirmation();
+      return;
+    }
     if (turnControl) {
       void turnControl.stop().then(() => {
         onQueueChanged?.();
@@ -6441,7 +6445,7 @@ export default function MessageComposer({
           ),
         }
       : null,
-    (turnControl?.turnRunning && !turnControl.canStop) ||
+    (turnControl?.turnRunning && !turnControl.canStop && !turnControl.openStopConfirmation) ||
     (claudeTerminalRunning &&
       !hasDraft &&
       (claudeStop.phase === "checking" || claudeStop.phase === "unavailable"))

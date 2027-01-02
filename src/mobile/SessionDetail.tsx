@@ -85,6 +85,7 @@ import QuestionSkipControls from "./QuestionSkipControls";
 import {
   fetchCodexAdaptStatus,
   fetchCodexStopEscape,
+  isStopAttempt,
   updateCodexAdaptSettings,
   type CodexAsyncQuestionView,
   type ProjectedMessage,
@@ -148,7 +149,14 @@ import MessageComposer, { type ComposerDraftRequest } from "./MessageComposer";
 import { OpenCodeWindowDetachedContext } from "./OpenCodeNativePanel";
 import ZcodeControlPanel from "./ZcodeControlPanel";
 // T05：页面共享停止控制器（composer 主按钮/紧凑入口与队列面板打断共用同一实例）
-import { useCodexTurnControl } from "./useCodexTurnControl";
+import { useCodexTurnControl, type CodexTurnControl } from "./useCodexTurnControl";
+import { useWindowsCodexStop } from "./useWindowsCodexStop";
+import { subscribeWindowsCallerStop } from "./windowsStopObservation";
+import {
+  WindowsCodexStopConfirmation,
+  WindowsCodexStopStatus,
+  WindowsCodexStopAttemptCard,
+} from "./WindowsCodexStopPanel";
 import { CodexReadonlyPendingCard } from "./CodexReadonlyPendingCard";
 import type { PendingCardSnapshot } from "./codexIpcApi";
 import DshInlineMedia from "./DshInlineMedia";
@@ -158,6 +166,7 @@ import SplitHandle from "./SplitHandle";
 import {
   ApiError,
   currentConfirmedHostId,
+  currentHostPlatform,
   consoleEntryErrorCopy,
   fetchSessionFiles,
   fetchSessionMessages,
@@ -1036,21 +1045,107 @@ function SessionDetailContent({
   // T05：页面共享停止控制器——**单例在本层持有**，composer 主按钮/紧凑入口与
   // 队列面板打断确认共用（stopping 互斥闸防多按钮各发一次破坏性打断；结果分诊、
   // 30 秒预算、Unknown 纪律都在 hook 内）。非 App 形态投影恒 null → 惰性控制器。
-  const [currentCodexSendInfo, setCurrentCodexSendInfo] = useState<SendInfo | null>(null);
+  const sessionPairingEpoch = useSyncExternalStore(
+    subscribePairingEpoch,
+    currentPairingEpoch,
+    currentPairingEpoch
+  );
+  const [lastCodexSendInfo, setCurrentCodexSendInfo] = useState<{
+    epoch: number;
+    sessionId: string;
+    info: SendInfo;
+  } | null>(null);
+  // A same-host re-pair can leave the old composer DTO in React state until the
+  // next read returns. Never associate a new Stop ticket with that old device.
+  const currentCodexSendInfo =
+    lastCodexSendInfo?.epoch === sessionPairingEpoch && lastCodexSendInfo.sessionId === session.id
+      ? lastCodexSendInfo.info
+      : null;
   const [liveStopEscape, setLiveStopEscape] = useState<{
     sessionId: string;
     info: StopEscapeInfo;
   } | null>(null);
-  const effectiveStopEscape =
+  const legacyStopEscape =
     (liveStopEscape?.sessionId === session.id ? liveStopEscape.info : undefined) ??
     currentCodexSendInfo?.stopEscape ??
     codexState?.stopEscape;
-  const codexTurnControl = useCodexTurnControl(
+  const stopHost = expectedHostId ?? currentConfirmedHostId();
+  const platform = currentHostPlatform(stopHost);
+  const isOrdinaryNativeSession =
+    appForm && currentCodexSendInfo?.codexWindowsText?.environment === "ordinary_native";
+  // A missing platform on an ordinary session is not evidence for the legacy
+  // macOS accessibility path. Until send-info is known, don't offer a legacy
+  // Stop on an unclassified Windows app either.
+  const windowsOrdinaryStop =
+    isOrdinaryNativeSession && platform !== "macos" && platform !== "linux";
+  const awaitingStopScope =
+    appForm &&
+    platform !== "macos" &&
+    platform !== "linux" &&
+    (currentCodexSendInfo === null ||
+      (currentCodexSendInfo.route === "desktop_native_queue" &&
+        !currentCodexSendInfo.codexWindowsText?.environment));
+  const winStop = useWindowsCodexStop(
+    windowsOrdinaryStop && !attachmentsReadOnly,
+    session.id,
+    currentCodexSendInfo?.hostId && currentCodexSendInfo.hostId !== stopHost ? undefined : stopHost,
+    codexState && !codexState.stale ? codexState.activeTurnId : undefined,
+    currentCodexSendInfo?.pairingScope
+  );
+  const observeCallerStop = winStop.observeCallerStop;
+  const currentPairingScope = currentCodexSendInfo?.pairingScope;
+  useLayoutEffect(() => {
+    if (!windowsOrdinaryStop) return;
+    return subscribeWindowsCallerStop((read) => {
+      if (
+        read.sessionId !== session.id ||
+        read.hostId !== stopHost ||
+        read.hostId !== currentConfirmedHostId() ||
+        read.pairingEpoch !== currentPairingEpoch() ||
+        (read.pairingScope && read.pairingScope !== currentPairingScope)
+      )
+        return;
+      const attempt =
+        isStopAttempt(read.attempt) &&
+        read.attempt.hostId === stopHost &&
+        read.attempt.sessionId === session.id
+          ? read.attempt
+          : undefined;
+      observeCallerStop(read.order, read.info, attempt);
+    });
+  }, [windowsOrdinaryStop, session.id, stopHost, observeCallerStop, currentPairingScope]);
+  const effectiveStopEscape = windowsOrdinaryStop
+    ? winStop.info
+    : awaitingStopScope
+      ? undefined
+      : legacyStopEscape;
+  const legacyTurnControl = useCodexTurnControl(
     codexState,
     session.id,
     codex.refresh,
     effectiveStopEscape
   );
+  // Ordinary Stop is independent of ordinary Send. Both page entry points open
+  // the *same* frozen dialog; none has a direct legacy interrupt fallback.
+  const codexTurnControl: CodexTurnControl =
+    windowsOrdinaryStop || awaitingStopScope
+      ? {
+          ...legacyTurnControl,
+          canStop: windowsOrdinaryStop && winStop.canStop,
+          turnRunning:
+            winStop.canStop ||
+            winStop.stopping ||
+            currentCodexSendInfo?.codexWindowsText?.presentation === "native_queue_busy_local",
+          stopping: winStop.stopping,
+          result: null,
+          activeTurnId: winStop.info?.target?.turnId ?? null,
+          openStopConfirmation: winStop.openStopConfirmation,
+          stop: async () => null,
+          canContinue: false,
+          continuing: false,
+          continueTurn: async () => null,
+        }
+      : legacyTurnControl;
   /** 每条消息的附件上下文（同回合提示词 / 每回合 12 图预算）：以 canonical 合并顺序
    *  的 loadedMessages 为准，翻页合并后仍只按真实回合取提示词，不借上一回合。 */
   const artifactContexts = useMemo(
@@ -1208,11 +1303,6 @@ function SessionDetailContent({
     setCodexSendGate(undefined);
     setShowNativeHistory(null);
   }, [session.id]);
-  const sessionPairingEpoch = useSyncExternalStore(
-    subscribePairingEpoch,
-    currentPairingEpoch,
-    currentPairingEpoch
-  );
   // F8/R6：send-info 外部刷新信号——三类**后端真实状态变化**都推进此 tick，
   // composer 据此事件驱动重拉（不做时刻轮询、不引 Tauri channel）：
   // ① 同页打断受理/恢复队列（CodexQueuePanel 的 onQueueStateChanged）；
@@ -1239,6 +1329,21 @@ function SessionDetailContent({
     setQueueTick((t) => t + 1);
     bumpSendInfo();
   }, [bumpSendInfo]);
+  // Polling short-lived Windows Stop tickets must not churn the text ticket
+  // or pending edits. Only refresh the existing queue on actual queue facts
+  // or an attempt transition (the native route has no dependable SSE here).
+  const windowsQueueFacts =
+    windowsOrdinaryStop && winStop.queueFactsKey
+      ? JSON.stringify([
+          winStop.queueFactsKey,
+          winStop.attempt?.attemptId,
+          winStop.attempt?.revision,
+          winStop.result,
+        ])
+      : null;
+  useEffect(() => {
+    if (windowsQueueFacts !== null) bumpQueue();
+  }, [windowsQueueFacts, bumpQueue]);
   // T05 刷新通知：停止落地（任何结果——含不确定）→ 队列与 send-info 各刷新一次
   // （回合终态、屏障释放、打断后的持久暂停都可能已变化；与队列面板 F8 同一链路）
   useEffect(() => {
@@ -1304,14 +1409,12 @@ function SessionDetailContent({
   );
   // ordinary_native 无 IPC SSE 帧推送：以低开销 2.5s 只读轮询对齐桌面端三态变化
   // （切前台窗口 / 桌面端手动停止 / 暂停恢复）；首帧不立即同步请求以免干扰单测。
-  const isOrdinaryNativeSession =
-    appForm && currentCodexSendInfo?.codexWindowsText?.environment === "ordinary_native";
   const lastStopEscapeSigRef = useRef<string | null>(null);
   useEffect(() => {
     lastStopEscapeSigRef.current = null;
   }, [session.id]);
   useEffect(() => {
-    if (!isOrdinaryNativeSession) return;
+    if (!isOrdinaryNativeSession || windowsOrdinaryStop) return;
     let alive = true;
     const sid = session.id;
     const timer = setInterval(() => {
@@ -1330,7 +1433,7 @@ function SessionDetailContent({
       alive = false;
       clearInterval(timer);
     };
-  }, [isOrdinaryNativeSession, session.id, bumpQueue]);
+  }, [isOrdinaryNativeSession, windowsOrdinaryStop, session.id, bumpQueue]);
   // R16：**稳定来源路由**——Codex App 会话只走投影+新控件，断链也不回旧 TUI 卡；
   // CLI 会话保持旧的终端卡路径。
   useEffect(() => {
@@ -1803,13 +1906,15 @@ function SessionDetailContent({
   const [refreshTick, setRefreshTick] = useState(0);
   const onCodexSendInfo = useCallback(
     (info: SendInfo | null) => {
-      setCurrentCodexSendInfo(info);
+      setCurrentCodexSendInfo(
+        info ? { epoch: currentPairingEpoch(), sessionId: session.id, info } : null
+      );
       setNqSendInfo(info?.route === "desktop_native_queue" ? info : null);
       if (info && (info.pairingScope || info.hostId)) {
         onEditScopeChange(JSON.stringify([info.pairingScope ?? null, info.hostId ?? null]));
       }
     },
-    [onEditScopeChange]
+    [onEditScopeChange, session.id]
   );
   /** **B2.4 修复轮 1（Important 5）**：composer 在 `submitted` 后请求立即重读
    *  消息（复用本页 `refreshTick` 既有读取链；不做新轮询协议）。 */
@@ -4194,13 +4299,27 @@ function SessionDetailContent({
           ) && (
             <CodexReadonlyPendingCard
               cards={codexPendingCards}
-              stopEscape={effectiveStopEscape}
+              stopEscape={
+                windowsOrdinaryStop && effectiveStopEscape
+                  ? { ...effectiveStopEscape, available: winStop.canStop }
+                  : effectiveStopEscape
+              }
               stopping={codexTurnControl.stopping}
               onStopEscape={() => {
-                void codexTurnControl.stop();
+                if (codexTurnControl.openStopConfirmation) codexTurnControl.openStopConfirmation();
+                else void codexTurnControl.stop();
               }}
             />
           )}
+        {windowsOrdinaryStop && (
+          <>
+            <WindowsCodexStopConfirmation control={winStop} />
+            <WindowsCodexStopStatus control={winStop} />
+            {codexState === null && (
+              <WindowsCodexStopAttemptCard control={winStop} readOnly={attachmentsReadOnly} />
+            )}
+          </>
+        )}
         {/* 任务 11-C：停止完成后提示自然语言续发并保持本地队列暂停。 */}
         {appForm &&
           session.agentType === "codex" &&
@@ -4549,6 +4668,14 @@ function SessionDetailContent({
                     readOnly={attachmentsReadOnly}
                     nativeQueueMode={queueNativeMode}
                     turnControl={appForm ? codexTurnControl : undefined}
+                    windowsStopCard={
+                      windowsOrdinaryStop ? (
+                        <WindowsCodexStopAttemptCard
+                          control={winStop}
+                          readOnly={attachmentsReadOnly}
+                        />
+                      ) : undefined
+                    }
                   />
                 );
               })()}
@@ -4712,7 +4839,8 @@ function SessionDetailContent({
         }
         turnControl={
           appForm &&
-          (nqSendInfo === null ||
+          (windowsOrdinaryStop ||
+            nqSendInfo === null ||
             effectiveStopEscape?.channel === "narrow_ui_stop" ||
             effectiveStopEscape?.continueChannel === "narrow_ui_continue")
             ? codexTurnControl

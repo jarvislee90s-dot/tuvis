@@ -54,6 +54,8 @@ export type CodexTurnStopResult =
 /** 控制器对外契约（跨任务固定；T06 增补 `activeTurnId` 为纯增量——旧消费方不受影响）：
  *  输入当前投影 + sessionId，输出以下六件。 */
 export interface CodexTurnControl {
+  /** A scoped Windows Stop opens the page's confirmation, never the legacy interrupt. */
+  openStopConfirmation?: () => void;
   /** 可执行停止：三元组齐备（新鲜 + 运行中 + interrupt.allowed + 有目标） */
   canStop: boolean;
   /** 模型回合运行中（最后已知运行态，含断链保留视图）——与发送 HTTP busy

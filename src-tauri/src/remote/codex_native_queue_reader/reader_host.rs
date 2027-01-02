@@ -449,6 +449,12 @@ fn write_success(
             &protocol::VerifyResult { verified: true },
             diag,
         ),
+        ReaderSuccess::CaptureStopProofA(proof) => {
+            protocol::encode_success_payload(&request.id, request.op, proof, diag)
+        }
+        ReaderSuccess::ReadStopProofA(proof) => {
+            protocol::encode_success_payload(&request.id, request.op, proof, diag)
+        }
         ReaderSuccess::ReadAppendEvidenceA(evidence) => {
             protocol::encode_success_payload(&request.id, request.op, evidence, diag)
         }

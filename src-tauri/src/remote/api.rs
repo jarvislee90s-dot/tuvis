@@ -7856,6 +7856,23 @@ pub async fn session_send_info(
     // `remote.codex_windows_ipc_text_compat` 两个偏好 + 全部共享门），再把结论
     // 投影成既有响应形状。编排层未覆盖的窄路径才落回下方旧 D24 申报体。
     //
+    // Ordinary text eligibility/offer and Stop are independent. Override only the
+    // caller's JSON, including text-refusal paths; no ticket goes in shared state.
+    let windows_stop = super::codex_ipc::windows_ordinary_stop_preview(
+        &st,
+        super::gate::extract_device(&headers).as_deref(),
+        &session,
+    )
+    .await;
+    let with_scope = |status, mut view: serde_json::Value| {
+        if let Some(ref stop) = windows_stop {
+            view["stopEscape"] = serde_json::json!(stop);
+            if let Some(attempt) = stop.stop_attempt.as_ref() {
+                view["stopAttempt"] = serde_json::json!(attempt);
+            }
+        }
+        with_scope(status, view)
+    };
     // 位置纪律：会话解析之后、NQ 分支与任何签票/派发之前；只读、零写、零 CLI。
     //
     // 2026-12-10（计划 Task 4）：普通 Windows dev 的资格**不要求客户端预选路由**
@@ -8493,7 +8510,7 @@ pub async fn session_send_info(
     if hub_route {
         body["route"] = serde_json::json!("desktop_ipc");
     }
-    if codex_app_form(&session) {
+    if windows_stop.is_none() && codex_app_form(&session) {
         let target_busy_or_pending = matches!(
             session.status,
             crate::session::SessionStatus::Processing

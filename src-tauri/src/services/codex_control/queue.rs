@@ -6,6 +6,9 @@
 //! （SQL 全在闭包内完成），**绝不跨 await 持 DB 锁**（调度等待在 `CodexControlRouter`
 //! 的 tokio 锁上）。DB 失败一律 `StoreError::Database` 向上传播，调用方（router）
 //! 据此零投递。
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+mod windows_stop_attempts;
+
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -2236,9 +2239,8 @@ impl ActionStore {
                 })
                 .transpose()?;
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(((inserted, priority), running, persistent))
         });
@@ -2270,9 +2272,8 @@ impl ActionStore {
             let cleared = dao::clear_queue_pause_owned_conn(c, &key.thread_id, pause_token)
                 .map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((cleared, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2315,6 +2316,11 @@ impl ActionStore {
                 |row| row.get(0),
             ).map_err(db_err)
         })
+    }
+
+    /// Unlike legacy pause reasons, an unresolved Stop cannot be bypassed.
+    pub(crate) fn windows_stop_held(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+        self.with(|c| dao::has_windows_stop_hold_conn(c, &key.thread_id).map_err(db_err))
     }
 
     /// 读 Thread 暂停状态（None = 未暂停）。
@@ -2440,15 +2446,20 @@ impl ActionStore {
                     (Some(_), true) => QueuePauseClear::Stale,
                 };
                 let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-                let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                    .map_err(db_err)?
-                    .is_empty();
+                let persistent = dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 return Ok((outcome, running, persistent));
             };
-            let cleared = dao::clear_queue_pause_owned_conn(
-                &tx, &key.thread_id, pause_token.expect("matched pause has a token"),
-            ).map_err(db_err)?;
+            // #239：即使旧客户端提交正确 token，也不能解除 Windows 专属 Stop
+            // hold；只能经专属正式证明 + revision CAS 恢复。拒绝时不要核销旧
+            // Turn 结果，也不要清除任何 linked priority hold。
+            let cleared = if pause_reason == "windows_stop_review" {
+                false
+            } else {
+                dao::clear_queue_pause_owned_conn(
+                    &tx, &key.thread_id, pause_token.expect("matched pause has a token"),
+                ).map_err(db_err)?
+            };
             if cleared {
                 tx.execute(
                     "DELETE FROM codex_queue_pause WHERE thread_id=?1 AND pause_reason='priority_hold'
@@ -2484,14 +2495,12 @@ impl ActionStore {
                 }
             }
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent = dao::thread_has_stop_protection_conn(&tx, &key.thread_id).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             let outcome = if cleared {
                 QueuePauseClear::Cleared
             } else {
-                // 同一连接刚读到目标，正常不可达；仍保守按过期处理，绝不改删他行。
+                // 专属 Stop hold 或已变化令牌：拒绝普通恢复，绝不改删他行。
                 QueuePauseClear::Stale
             };
             Ok((outcome, running, persistent))
@@ -2593,9 +2602,8 @@ impl ActionStore {
         let result = self.with(|c| {
             let claimed = dao::claim_stop_attempt_conn(c, action_id, now_ms()).map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((claimed, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2618,9 +2626,8 @@ impl ActionStore {
             let resolved = dao::resolve_stop_attempt_unknown_conn(c, action_id, reason, now_ms())
                 .map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((resolved, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -2641,9 +2648,8 @@ impl ActionStore {
             let released =
                 dao::release_stop_attempt_conn(c, action_id, now_ms()).map_err(db_err)?;
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
-                .map_err(db_err)?
-                .is_empty();
+            let persistent =
+                dao::thread_has_stop_protection_conn(c, &key.thread_id).map_err(db_err)?;
             Ok((released, running, persistent))
         });
         finish_stop_write(ticket, result)
@@ -3161,6 +3167,73 @@ mod tests {
             QueuePauseClear::Stale
         );
         assert!(store.queue_pause_owned(&key, &next.token).unwrap());
+    }
+
+    #[test]
+    fn stop239_old_resume_cannot_clear_dedicated_hold_or_linked_priority() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        store
+            .set_queue_pause(&key, "manual", "manual", None)
+            .unwrap();
+        let (_, hold) = store
+            .set_queue_pauses(
+                &key,
+                "windows_stop_review",
+                "windows-stop",
+                Some("turn"),
+                Some("prioritized"),
+            )
+            .unwrap();
+        let hold = hold.unwrap();
+        store.with(|c| {
+            c.execute(
+                "INSERT INTO codex_actions(action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,created_at,updated_at,compat_outstanding,compat_turn_id)
+                 VALUES ('previous','phone','phone',?1,'send','hash','cm','accepted','desktop_ipc',1,2,0,'turn')",
+                [&key.thread_id],
+            ).map_err(db_err)?;
+            Ok(())
+        }).unwrap();
+
+        assert!(!store.clear_queue_pause_owned(&key, "windows-stop").unwrap());
+        assert_eq!(
+            store.clear_queue_pause(&key, None).unwrap(),
+            QueuePauseClear::IdentityRequired
+        );
+        assert_eq!(
+            store.clear_queue_pause(&key, Some("windows-stop")).unwrap(),
+            QueuePauseClear::Stale
+        );
+        assert!(store.queue_pause_owned(&key, "windows-stop").unwrap());
+        assert!(store.queue_pause_owned(&key, &hold.token).unwrap());
+        let old_turn = store
+            .with(|c| {
+                c.query_row(
+                    "SELECT compat_turn_id FROM codex_actions WHERE action_id='previous'",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map_err(db_err)
+            })
+            .unwrap();
+        assert_eq!(
+            old_turn.as_deref(),
+            Some("turn"),
+            "拒绝旧恢复不得核销旧结果"
+        );
+
+        assert_eq!(
+            store.clear_queue_pause(&key, Some("manual")).unwrap(),
+            QueuePauseClear::Cleared
+        );
+        assert_eq!(
+            store.queue_pause(&key).unwrap().unwrap().pause_reason,
+            "windows_stop_review"
+        );
+        assert!(
+            store.stop_pause_rows(&key).unwrap().is_empty(),
+            "专属 hold 不参与自动 settle"
+        );
     }
 
     #[test]

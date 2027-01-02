@@ -1094,6 +1094,28 @@ pub(crate) fn stop_pause_rows_conn(
     rows.collect()
 }
 
+/// 专属 Windows Stop 核对暂停不属于普通越队授权可绕过的暂停。
+pub(crate) fn has_windows_stop_hold_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id=?1 AND pause_reason='windows_stop_review')",
+        [thread_id],
+        |r| r.get(0),
+    )
+}
+
+/// The question-skip live gate must see every effective Stop protection,
+/// while the legacy settlement reader may only enumerate its own stop rows.
+pub(crate) fn thread_has_stop_protection_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    Ok(has_windows_stop_hold_conn(conn, thread_id)?
+        || !stop_pause_rows_conn(conn, thread_id)?.is_empty())
+}
+
 /// 读 Thread 暂停状态（None = 无任何暂停行 = 未暂停；Some = **最早行**——首次
 /// 暂停时间与原因保留，重复/并发打断不覆盖审计起点）。复审 R-T2：EXISTS 任意
 /// 行即暂停——多行共存下后受理打断的保护不再寄居在别人的行上。
@@ -1143,7 +1165,7 @@ pub(crate) fn clear_queue_pause_owned_conn(
 ) -> rusqlite::Result<bool> {
     let n = conn.execute(
         "DELETE FROM codex_queue_pause \
-         WHERE thread_id = ?1 AND pause_token = ?2",
+         WHERE thread_id = ?1 AND pause_token = ?2 AND pause_reason <> 'windows_stop_review'",
         params![thread_id, pause_token],
     )?;
     Ok(n > 0)
@@ -4511,6 +4533,9 @@ pub(crate) fn claim_write_right_conn(
    SELECT 1 FROM codex_actions AS own JOIN codex_actions AS ax ON ax.thread_id = own.thread_id \
    WHERE own.action_id = ?1 AND ax.action_id <> own.action_id AND ax.route IN ('desktop_ax', 'desktop_uia', 'desktop_native_queue') \
    AND ax.compat_outstanding = 1 AND ax.barrier_force_released_at IS NULL\
+ ) AND NOT EXISTS (\
+   SELECT 1 FROM codex_actions AS own JOIN codex_queue_pause AS p ON p.thread_id=own.thread_id \
+   WHERE own.action_id=?1 AND p.pause_reason='windows_stop_review'\
  ) ON CONFLICT(action_id) DO UPDATE SET claimed_at = excluded.claimed_at \
  WHERE revoked_at IS NULL",
         params![action_id, now_ms],
@@ -5047,7 +5072,7 @@ pub(crate) fn threads_with_stop_facts_conn(conn: &Connection) -> rusqlite::Resul
          UNION \
          SELECT DISTINCT thread_id FROM codex_queue_pause \
          WHERE pause_reason IN \
-         ('interrupt_pending','interrupt_accepted','interrupt_uncertain','cancel_pending') \
+         ('interrupt_pending','interrupt_accepted','interrupt_uncertain','cancel_pending','windows_stop_review') \
          ORDER BY 1",
     )?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -9376,5 +9401,38 @@ mod tests {
         .unwrap();
         assert_eq!(clear_interrupt_pending_pause_conn(&c, THREAD).unwrap(), 0);
         assert!(queue_pause_conn(&c, THREAD).unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod stop239_pause_guard_tests {
+    use super::*;
+
+    #[test]
+    fn stop239_legacy_cleanup_retains_dedicated_hold() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        let t = "thread";
+        assert!(set_queue_pause_conn(&c, t, "manual", "m", None, 1).unwrap());
+        assert!(set_queue_pause_conn(&c, t, "interrupt_pending", "i", Some("turn"), 2).unwrap());
+        assert!(set_queue_pause_conn(&c, t, "windows_stop_review", "w", Some("turn"), 3).unwrap());
+        assert_eq!(
+            stop_pause_rows_conn(&c, t).unwrap(),
+            vec![(Some("i".into()), Some("turn".into()))]
+        );
+        assert!(clear_queue_pause_owned_conn(&c, t, "m").unwrap());
+        assert_eq!(clear_interrupt_pending_pause_conn(&c, t).unwrap(), 1);
+        assert!(
+            !clear_queue_pause_owned_conn(&c, t, "w").unwrap(),
+            "legacy revert/settle 不得释放专属 token"
+        );
+        assert_eq!(
+            queue_pause_conn(&c, t).unwrap(),
+            Some((3, "windows_stop_review".into(), Some("w".into())))
+        );
+        assert_eq!(
+            queue_pause_view_conn(&c, t).unwrap(),
+            Some(("windows_stop_review".into(), false, Some("w".into())))
+        );
     }
 }

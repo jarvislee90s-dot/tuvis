@@ -6,7 +6,7 @@
 //!
 //! 平台边界：
 //! - macOS：实机验证通过，走 `macos_ax`（`AXPress`）。
-//! - Windows：未做 UIA 活体取证，已清理 UIA 路径并保持零 UIA / 零 COM 依赖；
+//! - Windows：未做 UIA 活体取证，Legacy 路径保持禁用。#239 提供独立只读探针，生产窄通道 profile 为空；
 //!   统一返回 `Unavailable`（Desktop IPC 可用时仍优先走 `desktop_ipc`）。
 //!
 //! 语义白名单纪律：
@@ -19,6 +19,11 @@ use serde::Serialize;
 
 #[cfg(target_os = "macos")]
 pub mod macos_ax;
+
+#[cfg(any(windows, test))]
+pub(crate) mod windows_stop;
+#[cfg(windows)]
+pub mod windows_uia;
 
 /// 遍历树最大深度上限。
 pub const MAX_WALK_DEPTH: usize = 48;

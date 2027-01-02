@@ -35,7 +35,7 @@
 //   共用同一状态机；直接换共用组件会丢失两段确认与暂停语义（宿主契约变更不在
 //   T12 范围）。D24 的「每回合只派一条」已在服务端 router/flush 生效；共享组件
 //   的生产接线留给后续按来源核验的批次（T17 验收面）。
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import i18n from "@/i18n";
 import {
   fetchCodexQueue,
@@ -334,7 +334,9 @@ export default function CodexQueuePanel({
   hasDraft = false,
   readOnly = false,
   nativeQueueMode = false,
+  windowsStopCard,
 }: {
+  windowsStopCard?: ReactNode;
   onEditDraft?: (draft: {
     sessionId: string;
     actionId: string;
@@ -774,7 +776,14 @@ export default function CodexQueuePanel({
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
     const pauseToken = view?.queuePauseToken;
-    if (disconnectedRef.current || disconnected || operationBusy || !pauseToken) return;
+    if (
+      disconnectedRef.current ||
+      disconnected ||
+      operationBusy ||
+      !pauseToken ||
+      view?.queuePauseReason === "windows_stop_review"
+    )
+      return;
     stopQueueObservation();
     setResumeBusy(true);
     setNote(null);
@@ -794,6 +803,7 @@ export default function CodexQueuePanel({
     operationBusy,
     sessionId,
     view?.queuePauseToken,
+    view?.queuePauseReason,
     load,
     onQueueStateChanged,
     stopQueueObservation,
@@ -988,7 +998,7 @@ export default function CodexQueuePanel({
     ]
   );
 
-  if (view === null) return null;
+  if (view === null) return <>{windowsStopCard}</>;
   // 零条待发时，普通运行态由发送区显示；只保留需人工核对或解除的屏障。
   const needsManualResume = view.queuePaused === true && !stopPauseAutoResumes;
   const emptyHidden =
@@ -1001,12 +1011,13 @@ export default function CodexQueuePanel({
   // 收尾 GET [] 把队列清空时，复用同一 note 反馈区域最小呈现（未操作空队列
   // note 为空仍按原自隐，不加壳不加新入口）。
   if (emptyHidden) {
-    if (note === null) return null;
+    if (note === null) return <>{windowsStopCard}</>;
     return (
       <div
         data-testid="codex-queue-panel"
         className="rounded-xl border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2"
       >
+        {windowsStopCard}
         <p
           data-testid="codex-queue-note"
           className="mt-1 text-xs text-slate-600 first:mt-0 dark:text-slate-300"
@@ -1123,6 +1134,7 @@ export default function CodexQueuePanel({
           {i18n.t(expanded ? "mobile.codex.queue.summaryHide" : "mobile.codex.queue.summaryView")}
         </button>
       </div>
+      {windowsStopCard}
       {expanded && (
         <>
           {needsManualVerify && (
@@ -1145,24 +1157,28 @@ export default function CodexQueuePanel({
                   className="text-xs text-amber-700 dark:text-amber-400"
                 >
                   {i18n.t(
-                    stopPauseAutoResumes
-                      ? "mobile.codex.queue.stopPauseNote"
-                      : "mobile.codex.queue.pausedNote"
+                    view.queuePauseReason === "windows_stop_review"
+                      ? "mobile.codex.windowsStop.legacyHold"
+                      : stopPauseAutoResumes
+                        ? "mobile.codex.queue.stopPauseNote"
+                        : "mobile.codex.queue.pausedNote"
                   )}
                 </p>
-                {!disconnected && (!stopPauseAutoResumes || manualStopPauseRecovery) && (
-                  <button
-                    type="button"
-                    data-testid="codex-queue-resume"
-                    disabled={operationBusy || !view.queuePauseToken}
-                    onClick={() => {
-                      void resumeQueue();
-                    }}
-                    className="mt-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                  >
-                    {i18n.t("mobile.codex.queue.resume")}
-                  </button>
-                )}
+                {!disconnected &&
+                  view.queuePauseReason !== "windows_stop_review" &&
+                  (!stopPauseAutoResumes || manualStopPauseRecovery) && (
+                    <button
+                      type="button"
+                      data-testid="codex-queue-resume"
+                      disabled={operationBusy || !view.queuePauseToken}
+                      onClick={() => {
+                        void resumeQueue();
+                      }}
+                      className="mt-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                    >
+                      {i18n.t("mobile.codex.queue.resume")}
+                    </button>
+                  )}
               </div>
             )}
           {disconnected && view.actions.some((a) => a.state === "queued") && (

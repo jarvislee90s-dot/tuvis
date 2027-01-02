@@ -344,6 +344,9 @@ struct AdapterInner {
     /// 持锁核验并 `tx.commit()`。锁序：`permit_gate -> DeviceStore -> final_gate_sync -> (conn / mirrors -> owners)`。
     /// 绝不在此锁内读取设置库、绝不反向获取 `permit_gate` 或 `DeviceStore`。
     final_gate_sync: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(all(test, windows, feature = "codex-ordinary-native"))]
+    stop239_resume_commit_gate_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+
     /// 静态写门版本：每次 `set_profile`、`set_auto_adapt_gate` 或 `adapt_fact` 变化/清空递增。
     static_gate_version: AtomicU64,
     estimate_pins: std::sync::atomic::AtomicUsize,
@@ -670,6 +673,11 @@ struct InteractionFacts {
     questions: Vec<QuestionFact>,
     /// 当前活动回合（定向打断的安全阀核对；镜像事实）。
     active_turn_id: Option<String>,
+    /// Epoch/lease generation/mirror revision of the prepublished active turn.
+    stop_frame: Option<(u64, u64, u64)>,
+    /// Unique terminal tail of the exact prepublished idle mirror revision.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    stop_latest_terminal: Option<String>,
 }
 
 /// J01：组答题写入时绑定的**完整动作身份**（来源 + 成员 key/token）。
@@ -725,6 +733,9 @@ impl InteractionFacts {
                 })
                 .collect(),
             active_turn_id: None,
+            stop_frame: None,
+            #[cfg(all(windows, feature = "codex-ordinary-native"))]
+            stop_latest_terminal: None,
         }
     }
 }
@@ -929,6 +940,11 @@ pub struct LiveClearExpectation {
     pub static_gate_version: u64,
 }
 
+/// A separate opaque expectation for a verified Stop's own hold. It neither
+/// grants Send nor depends on whether this Desktop build supports text Send.
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) struct StopResumeClearExpectation(LiveClearExpectation, String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveCommitCheck {
     Clear,
@@ -1069,6 +1085,103 @@ impl AutoRelayFirstPoll {
             },
         );
         result.unwrap_or_else(|_| Poll::Ready(Err("state_unknown".into())))
+    }
+}
+
+// Dedicated Stop write gate, separate from ordinary actions. The caller serializes
+// device authorization and the durable proof check with its callback; this module
+// serializes owner/connection/policy changes with the actual first poll.
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) type StopPoll = std::task::Poll<Result<std::io::Result<usize>, String>>;
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) type StopWriteDeviceGate =
+    Arc<dyn Fn(&mut dyn FnMut() -> StopPoll) -> StopPoll + Send + Sync>;
+
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) struct StopFirstPoll {
+    adapter: DesktopIpcAdapter,
+    key: ThreadKey,
+    turn: String,
+    route: crate::database::dao::codex_windows_stop_attempt::EvidenceRoute,
+    deadline: std::time::Instant,
+    boundary: Arc<crate::database::dao::codex_windows_stop_attempt::WriteBoundary>,
+    device_gate: StopWriteDeviceGate,
+    entered: Option<crate::database::dao::codex_windows_stop_attempt::Entered>,
+}
+
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+impl StopFirstPoll {
+    pub(crate) fn poll(
+        &mut self,
+        poll_io: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
+    ) -> StopPoll {
+        use std::task::Poll;
+        let reject = || Poll::Ready(Err("stop_target_unverified".into()));
+        let mut io = Some(poll_io);
+        let mut admitted_poll = || {
+            let result = self.adapter.with_stop_ipc_facts(&self.key, |facts| {
+                if !facts.matches_claimed_stop(&self.route, &self.turn)
+                    || std::time::Instant::now() >= self.deadline
+                {
+                    return reject();
+                }
+                if self.entered.is_none() {
+                    self.entered = self.boundary.try_enter(self.deadline);
+                    if self.entered.is_none() {
+                        return reject();
+                    }
+                }
+                // Retain Entered across Pending and the frame continuation. A timeout,
+                // cancellation or reply alone cannot prove the frame writer has finished.
+                match io.take() {
+                    Some(poll_io) => poll_io().map(Ok),
+                    None => reject(),
+                }
+            });
+            result.unwrap_or_else(|_| reject())
+        };
+        (self.device_gate)(&mut admitted_poll)
+    }
+}
+
+/// Stop-only per-key policy and owner facts. No transcript or process handles.
+#[derive(Debug, Clone)]
+pub(crate) struct StopIpcFacts {
+    pub connected: bool,
+    pub operation: super::capability::OperationStatus,
+    pub connection_epoch: u64,
+    pub owner_epoch: u64,
+    pub owner_generation: u64,
+    pub write_generation: u64,
+    pub policy_version: u64,
+    pub fresh: bool,
+    pub active_turn: Option<String>,
+}
+
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+impl StopIpcFacts {
+    /// Equality is exact; never reinterpret a stale IPC authorization as a UIA route.
+    pub(crate) fn matches_claimed_stop(
+        &self,
+        route: &crate::database::dao::codex_windows_stop_attempt::EvidenceRoute,
+        turn: &str,
+    ) -> bool {
+        use crate::database::dao::codex_windows_stop_attempt::EvidenceRoute;
+        matches!(route, EvidenceRoute::Ipc {
+            connection_epoch, owner_epoch, owner_generation,
+            write_generation, policy_version,
+        } if *connection_epoch != 0 && self.connection_epoch == *connection_epoch
+            && *owner_epoch == *connection_epoch && self.owner_epoch == *owner_epoch
+            && *owner_generation != 0 && self.owner_generation == *owner_generation
+            && *write_generation != 0 && self.write_generation == *write_generation
+            && *policy_version != 0 && self.policy_version == *policy_version)
+            && self.connected
+            && self.fresh
+            && self.operation.implemented
+            && self.operation.allowed
+            && self.operation.reason_code.is_none()
+            && self.operation.evidence != super::capability::EvidenceSource::None
+            && self.active_turn.as_deref() == Some(turn)
     }
 }
 
@@ -1319,6 +1432,8 @@ impl DesktopIpcAdapter {
                 followings: Mutex::new(FollowingSet::default()),
                 remote_write_generation: Arc::default(),
                 final_gate_sync: Arc::new(tokio::sync::Mutex::new(())),
+                #[cfg(all(test, windows, feature = "codex-ordinary-native"))]
+                stop239_resume_commit_gate_hook: std::sync::Mutex::new(None),
                 static_gate_version: AtomicU64::new(1),
                 estimate_pins: std::sync::atomic::AtomicUsize::new(0),
                 connection_lifecycle: tokio::sync::Mutex::new(()),
@@ -3376,6 +3491,25 @@ impl DesktopIpcAdapter {
             queue_paused,
         );
         facts.active_turn_id = mirror.active_turn_id();
+        facts.stop_frame = mirror
+            .lease()
+            .zip(mirror.revision())
+            .map(|(lease, rev)| (lease.epoch, lease.generation, rev));
+        #[cfg(all(windows, feature = "codex-ordinary-native"))]
+        {
+            facts.stop_latest_terminal = mirror
+                .raw_state()
+                .filter(|raw| {
+                    raw.pointer("/threadRuntimeStatus/type")
+                        .and_then(Value::as_str)
+                        == Some("idle")
+                })
+                .filter(|_| !facts.stale && facts.active_turn_id.is_none())
+                .and_then(|raw| {
+                    super::history_view::HistoryView::new(raw).stop_latest_unique_terminal()
+                })
+                .map(str::to_owned);
+        }
         self.store_interaction_facts(key, facts);
         self.overlay_question_display_locked(key, Some(mirror), &mut projection);
         (projection, witnesses)
@@ -7160,6 +7294,243 @@ impl DesktopIpcAdapter {
         }
     }
 
+    /// Strict in-memory per-operation policy. Excludes general projection, package
+    /// verification, display fallbacks, subscription, observed() and evidence refresh.
+    fn cached_stop_policy(&self) -> Result<super::capability::OperationStatus, &'static str> {
+        let op = CodexOperation::Interrupt;
+        let shipped = self.current_caps().interrupt;
+        let mut context = OperationContext {
+            target_fresh: true, // the caller independently checks the live connection and owner
+            auto_adapt_enabled: self.adapt_enabled_cached(),
+            ..Default::default()
+        };
+        context.shipped.insert(op, shipped);
+        if !shipped {
+            let (contract, identified, error) = self.current_contract_facts();
+            context.contract_identified = identified;
+            context.contract_error = error;
+            let contract_has_stop = contract.contains_key(&op);
+            context.contract = contract;
+            // Preserve explicit adapt-denied even if the socket has gone away. An
+            // old positive display record is used ONLY to deny, never to allow.
+            if !context.auto_adapt_enabled
+                && self
+                    .inner
+                    .display_support
+                    .try_lock()
+                    .map_err(|_| "stop_state_busy")?
+                    .as_ref()
+                    .is_some_and(|record| {
+                        matches!(
+                            record.support.get(&op),
+                            Some(super::capability::SupportState::Supported)
+                        )
+                    })
+            {
+                return Err(super::reason_code::OPERATION_AUTO_ADAPT_OFF);
+            }
+            if !contract_has_stop {
+                if let Some(target) = self.observed_target() {
+                    if let Some(source) = self
+                        .inner
+                        .observed_operations
+                        .try_lock()
+                        .map_err(|_| "stop_state_busy")?
+                        .clone()
+                    {
+                        let has = source
+                            .peek_fresh(&target, op)
+                            .ok_or("stop_ipc_evidence_unavailable")?;
+                        context.observed.insert(op, has);
+                    }
+                }
+            }
+        }
+        OperationPolicy
+            .evaluate(&context)
+            .operations
+            .remove(&op)
+            .ok_or("stop_policy_unknown")
+    }
+
+    /// Read-only observation for an ordinary Windows Stop. It never starts a follow,
+    /// builds history, refreshes evidence or emits a projection. Contention is not
+    /// evidence of disconnection (in particular it must not authorize a fallback).
+    pub(crate) fn stop_ipc_facts(&self, key: &ThreadKey) -> Result<StopIpcFacts, &'static str> {
+        self.with_stop_ipc_facts(key, |facts| facts.clone())
+    }
+
+    /// Exact Stop snapshot while holding the same mutation-order gate as
+    /// connection replacement, mirror/owner changes and policy revocation.
+    /// Use only for a bounded synchronous commit or first-poll callback.
+    pub(crate) fn with_stop_ipc_facts<R>(
+        &self,
+        key: &ThreadKey,
+        read: impl FnOnce(&StopIpcFacts) -> R,
+    ) -> Result<R, &'static str> {
+        let _order = self
+            .inner
+            .final_gate_sync
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        if !self.is_remote_admitting() {
+            return Err("stop_writes_disabled");
+        }
+        let epoch = self.connection_epoch();
+        let conn = self.inner.conn.try_lock().map_err(|_| "stop_state_busy")?;
+        let connected = match conn.as_ref() {
+            Some(c) if !c.is_closed() && c.epoch() != epoch => {
+                return Err("stop_target_unverified")
+            }
+            c => c.is_some_and(|c| !c.is_closed()),
+        };
+        let mirrors = self
+            .inner
+            .mirrors
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        let owners = self
+            .inner
+            .owners
+            .try_lock()
+            .map_err(|_| "stop_state_busy")?;
+        let owner = owners.current(key);
+        let mirror = mirrors.get(key);
+        let fresh = mirror.is_some_and(|m| {
+            !m.is_stale()
+                && m.raw_state().is_some()
+                && owner.as_ref().is_some_and(|lease| {
+                    &lease.key == key && owners.is_current(lease) && m.lease() == Some(lease)
+                })
+        });
+        let active_turn = if connected && fresh {
+            let (owner, rev) = owner
+                .as_ref()
+                .zip(mirror.and_then(|m| m.revision()))
+                .ok_or("stop_target_unverified")?;
+            let facts = self
+                .inner
+                .interaction_facts
+                .try_lock()
+                .map_err(|_| "stop_state_busy")?;
+            let published = facts
+                .get(key)
+                .filter(|f| !f.stale && f.stop_frame == Some((owner.epoch, owner.generation, rev)))
+                .ok_or("stop_target_unverified")?;
+            if published
+                .active_turn_id
+                .as_ref()
+                .is_some_and(|s| s.len() > 256)
+            {
+                return Err("stop_target_unverified");
+            }
+            published.active_turn_id.clone()
+        } else {
+            None
+        };
+        let owner_epoch = owner.as_ref().map_or(0, |l| l.epoch);
+        let owner_generation = owner.as_ref().map_or(0, |l| l.generation);
+        drop(owners);
+        drop(mirrors);
+        drop(conn);
+        let operation = self.cached_stop_policy()?;
+        let facts = StopIpcFacts {
+            connected,
+            operation,
+            connection_epoch: epoch,
+            owner_epoch,
+            owner_generation,
+            write_generation: self.capture_write_generation(),
+            policy_version: self.static_gate_version(),
+            fresh,
+            active_turn,
+        };
+        // Coordinated stop may enter Stopping directly under the lifecycle mutex,
+        // without this adapter's final_gate_sync. Reuse its first-write gate so
+        // the lifecycle token cannot change between the frozen snapshot and
+        // native first poll/admission or a synchronous claim commit.
+        self.inner
+            .remote_write_generation
+            .with_first_write(facts.write_generation, || {
+                if self.inner.stopping.load(Ordering::SeqCst) {
+                    Err("stop_writes_disabled")
+                } else {
+                    Ok(read(&facts))
+                }
+            })
+            .ok_or("stop_writes_disabled")?
+    }
+
+    /// Claim commit under the same adapter facts gate as the actual first poll.
+    /// Caller has already taken the authorized DeviceStore / permit gate.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) fn with_stop_claim_gate(
+        &self,
+        key: &ThreadKey,
+        turn: &str,
+        route: &crate::database::dao::codex_windows_stop_attempt::EvidenceRoute,
+        commit: impl FnOnce() -> Result<(), crate::database::dao::codex_windows_stop_attempt::Refusal>,
+    ) -> Result<(), crate::database::dao::codex_windows_stop_attempt::Refusal> {
+        use crate::database::dao::codex_windows_stop_attempt::Refusal;
+        self.with_stop_ipc_facts(key, |facts| {
+            if facts.matches_claimed_stop(route, turn) {
+                commit()
+            } else {
+                Err(Refusal::Stale)
+            }
+        })
+        .map_err(|_| Refusal::Unavailable)?
+    }
+
+    /// Narrow Stop is never a fall-through for a rejected IPC authorization.
+    /// The caller already holds the device permit gate and a frozen verified
+    /// UIA candidate; this rechecks only IPC absence and the authorization
+    /// generations, without new observation or provider calls.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) fn with_stop_narrow_facts<R>(
+        &self,
+        key: &ThreadKey,
+        turn: &str,
+        expected: &StopIpcFacts,
+        commit: impl FnOnce() -> R,
+    ) -> Result<R, crate::database::dao::codex_windows_stop_attempt::Refusal> {
+        use super::reason_code as codes;
+        use crate::database::dao::codex_windows_stop_attempt::Refusal;
+        self.with_stop_ipc_facts(key, |f| {
+            let op = &f.operation;
+            // Exactly the T1 route policy: explicit/current absence only.
+            let policy_eligible = match op.reason_code.as_deref() {
+                Some(c) => matches!(
+                    c,
+                    codes::OPERATION_TARGET_STALE
+                        | codes::OPERATION_NO_EVIDENCE
+                        | codes::OPERATION_NOT_IMPLEMENTED
+                        | codes::OPERATION_CONTRACT_UNMATCHED
+                ),
+                None => op.allowed,
+            };
+            let missing_ipc = !f.connected
+                || (!op.implemented || op.evidence == super::capability::EvidenceSource::None);
+            let target_current = !f.connected
+                || (f.fresh
+                    && f.connection_epoch != 0
+                    && f.owner_epoch == f.connection_epoch
+                    && f.owner_generation != 0
+                    && f.active_turn.as_deref() == Some(turn));
+            if crate::remote::codex_stop_escape::windows_route::same_stop_ipc_generation(
+                expected, f,
+            ) && policy_eligible
+                && missing_ipc
+                && target_current
+            {
+                Ok(commit())
+            } else {
+                Err(Refusal::Stale)
+            }
+        })
+        .map_err(|_| Refusal::Unavailable)?
+    }
+
     /// 当前 IPC 连接代际。
     pub fn connection_epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::SeqCst)
@@ -7247,6 +7618,203 @@ impl DesktopIpcAdapter {
             write_generation,
             static_gate_version,
         })
+    }
+
+    /// Stop review recovery needs a proven live Idle/Clear target, not text
+    /// Send capability. Called only while final_gate_sync is held. No history
+    /// rebuild, new follow, probe, or DB read is allowed here.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    fn stop_resume_clear_locked(
+        &self,
+        key: &ThreadKey,
+        original_turn: &str,
+        write_generation: u64,
+        static_gate_version: u64,
+    ) -> Result<LiveClearExpectation, LiveCommitCheck> {
+        let unknown = LiveCommitCheck::Unconfirmed;
+        if write_generation == 0
+            || static_gate_version == 0
+            || !self.is_remote_admitting()
+            || self.capture_write_generation() != write_generation
+            || self.static_gate_version() != static_gate_version
+        {
+            return Err(unknown);
+        }
+        let epoch = self.connection_epoch();
+        let conn = self.inner.conn.try_lock().map_err(|_| unknown)?;
+        if epoch == 0
+            || !conn
+                .as_ref()
+                .is_some_and(|c| !c.is_closed() && c.epoch() == epoch)
+        {
+            return Err(unknown);
+        }
+        let mirrors = self.inner.mirrors.try_lock().map_err(|_| unknown)?;
+        let owners = self.inner.owners.try_lock().map_err(|_| unknown)?;
+        let owner_lease = owners.current(key).ok_or(unknown)?;
+        let mirror = mirrors.get(key).ok_or(unknown)?;
+        let revision = mirror.revision().ok_or(unknown)?;
+        if owner_lease.key != *key
+            || owner_lease.epoch != epoch
+            || owner_lease.generation == 0
+            || !owners.is_current(&owner_lease)
+            || mirror.lease() != Some(&owner_lease)
+            || mirror.is_stale()
+        {
+            return Err(unknown);
+        }
+        // A missing/malformed request array is not proof of zero pending requests.
+        // Read this exact raw frame plus its revision-matched published facts;
+        // do not reconstruct history under a SQL commit gate.
+        let raw = mirror.raw_state().ok_or(unknown)?;
+        let requests = raw
+            .get("requests")
+            .and_then(Value::as_array)
+            .ok_or(unknown)?;
+        if !requests.is_empty() {
+            return Err(LiveCommitCheck::Pending);
+        }
+        match raw
+            .get("threadRuntimeStatus")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+        {
+            Some("idle") => {}
+            Some("active") => return Err(LiveCommitCheck::Busy),
+            _ => return Err(unknown),
+        }
+        let facts = self
+            .inner
+            .interaction_facts
+            .try_lock()
+            .map_err(|_| unknown)?;
+        let published = facts
+            .get(key)
+            .filter(|f| !f.stale && f.stop_frame == Some((epoch, owner_lease.generation, revision)))
+            .ok_or(unknown)?;
+        if !published.pending.is_empty() {
+            return Err(LiveCommitCheck::Pending);
+        }
+        // The aggregate IPC projection marks historical failed turns as
+        // "failed" even when the exact raw frame explicitly declares Idle.
+        // Raw systemError/unknown were rejected above; any real in-progress
+        // turn makes this same-frame projection active or has active_turn_id.
+        // The caller additionally requires independent fresh formal Idle/Clear.
+        if published.active_turn_id.is_some() || published.runtime_status == "active" {
+            return Err(LiveCommitCheck::Busy);
+        }
+        if !matches!(published.runtime_status.as_str(), "idle" | "failed") {
+            return Err(unknown);
+        }
+        if original_turn.is_empty()
+            || published.stop_latest_terminal.as_deref() != Some(original_turn)
+        {
+            return Err(unknown);
+        }
+        Ok(LiveClearExpectation {
+            key: key.clone(),
+            epoch,
+            owner_lease,
+            revision: Some(revision),
+            write_generation,
+            static_gate_version,
+        })
+    }
+
+    /// Read the exact live source used by the Stop-specific final gate. We do
+    /// not open the text Send gate or infer Idle from missing/disconnected data.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) async fn capture_stop_resume_clear_expectation(
+        &self,
+        key: &ThreadKey,
+        original_turn: &str,
+        write_generation: u64,
+        static_gate_version: u64,
+    ) -> Option<StopResumeClearExpectation> {
+        let _order = self.inner.final_gate_sync.try_lock().ok()?;
+        let clear = self
+            .stop_resume_clear_locked(key, original_turn, write_generation, static_gate_version)
+            .ok()?;
+        self.inner
+            .remote_write_generation
+            .with_first_write(write_generation, || {
+                (!self.inner.stopping.load(Ordering::SeqCst))
+                    .then_some(StopResumeClearExpectation(clear, original_turn.to_owned()))
+            })
+            .flatten()
+    }
+
+    /// Stop-specific final SQL commit. The live identity/pending/Idle revision
+    /// is frozen under the adapter mutation-order gate. Coordinated Stop
+    /// enters Stopping directly under RemoteWriteGeneration's mutex, so
+    /// holding final_gate_sync alone is insufficient: serialize the actual
+    /// commit against that generation lock as well.
+    ///
+    /// This is called on spawn_blocking, never on an async IPC worker.
+    /// Caller already owns the outer authenticated DeviceStore/permit and
+    /// runtime gates; no callback may reenter them, adapter locks, or lifecycle.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) fn with_stop_resume_commit_gate<R>(
+        &self,
+        key: &ThreadKey,
+        expected: StopResumeClearExpectation,
+        commit: impl FnOnce() -> R,
+    ) -> Result<R, LiveCommitCheck> {
+        let _order = self.inner.final_gate_sync.blocking_lock();
+        let StopResumeClearExpectation(expected, original_turn) = expected;
+        let live = self.stop_resume_clear_locked(
+            key,
+            &original_turn,
+            expected.write_generation,
+            expected.static_gate_version,
+        )?;
+        if live != expected {
+            return Err(LiveCommitCheck::Unconfirmed);
+        }
+        self.inner
+            .remote_write_generation
+            .with_first_write(expected.write_generation, || {
+                if self.inner.stopping.load(Ordering::SeqCst) {
+                    return Err(LiveCommitCheck::Unconfirmed);
+                }
+                #[cfg(test)]
+                {
+                    let hook = self
+                        .inner
+                        .stop239_resume_commit_gate_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                Ok(commit())
+            })
+            .ok_or(LiveCommitCheck::Unconfirmed)?
+    }
+
+    #[cfg(all(test, windows, feature = "codex-ordinary-native"))]
+    pub(crate) fn set_stop239_resume_commit_gate_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .inner
+            .stop239_resume_commit_gate_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(all(test, windows, feature = "codex-ordinary-native"))]
+    pub(crate) async fn disable_text_send_for_stop239_test(&self) {
+        let _guard = self.inner.final_gate_sync.lock().await;
+        let mut profile = self.current_profile();
+        assert_eq!(profile.evidence, super::profile::EvidenceLevel::Shipped);
+        profile.capabilities.send = false;
+        self.set_profile(profile);
+        assert!(self.send_gate_static_cached().is_err());
+        assert!(self.send_gate_static().is_err());
     }
 
     #[cfg(all(test, feature = "codex-native-queue-core"))]
@@ -8761,6 +9329,81 @@ impl DesktopIpcAdapter {
             None,
             None,
             write_generation,
+        )
+        .await
+    }
+
+    /// Windows ordinary-only Stop: claim is provided by the durable attempt store.
+    /// It has no fallback and never acquires another owner or reconnects here.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    pub(crate) async fn interrupt_windows_stop_claimed(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: &str,
+        route: crate::database::dao::codex_windows_stop_attempt::EvidenceRoute,
+        deadline: std::time::Instant,
+        boundary: Arc<crate::database::dao::codex_windows_stop_attempt::WriteBoundary>,
+        device_gate: StopWriteDeviceGate,
+    ) -> RpcOutcome {
+        let envelope = super::types::new_uuid();
+        if std::time::Instant::now() >= deadline {
+            return not_sent(&envelope, "front_budget_exhausted");
+        }
+        if !self
+            .stop_ipc_facts(key)
+            .is_ok_and(|facts| facts.matches_claimed_stop(&route, expected_turn_id))
+        {
+            return not_sent(&envelope, "stop_target_unverified");
+        }
+        let (lease, validity) = {
+            let owners = self.inner.owners.lock().await;
+            match current_lease(&owners, key) {
+                Some(lease) => {
+                    let valid = owners.validity(&lease);
+                    (lease, valid)
+                }
+                None => return not_sent(&envelope, "stop_target_unverified"),
+            }
+        };
+        let Some(conn) = self.inner.conn.lock().await.clone() else {
+            return not_sent(&envelope, "disconnected");
+        };
+        let Ok(version) = conn.version_of("thread-follower-interrupt-turn") else {
+            return not_sent(&envelope, "capability_unavailable");
+        };
+        let first_poll = StopFirstPoll {
+            adapter: self.clone(),
+            key: key.clone(),
+            turn: expected_turn_id.into(),
+            route,
+            deadline,
+            boundary,
+            device_gate,
+            entered: None,
+        };
+        conn.request_windows_stop_claimed(
+            RpcRequest {
+                method: "thread-follower-interrupt-turn".into(),
+                params: json!({
+                    "conversationId": key.thread_id,
+                    "mode": "user-stop",
+                    "expectedTurnId": expected_turn_id,
+                }),
+                version: Some(version),
+                target: Some(lease),
+                mutating: true,
+                validity: Some(validity),
+                source_client_id: None,
+                timeout_ms: None,
+                action_id: None,
+                compat_licensed: false,
+                deadline: Some(tokio::time::Instant::from_std(deadline)),
+                pre_dispatch_turns: Default::default(),
+                interaction_recheck: None,
+                async_write_recheck: None,
+                wire_text: None,
+            },
+            first_poll,
         )
         .await
     }
@@ -15214,6 +15857,528 @@ mod b1_connection_cleanup_transition_tests {
                 .map_err(|e| e.to_string())
         }
     }
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    async fn stop239_resume_clear_fixture() -> (DesktopIpcAdapter, ThreadKey, Peer) {
+        let (io, remote) = tokio::io::duplex(65536);
+        let mut profile = super::super::profile::profile_for("windows", "26.1013.3656.0").unwrap();
+        // Deliberately test read-only text capability with a positive Stop profile.
+        // This does not register any real Windows build capability.
+        profile.capabilities.interrupt = true;
+        let a = DesktopIpcAdapter::new(
+            Arc::new(OneConnector(std::sync::Mutex::new(None))),
+            profile.clone(),
+        );
+        let conn = super::super::connection::spawn_with_tuning_and_close_sync(
+            Box::new(io),
+            profile,
+            1,
+            Default::default(),
+            Arc::default(),
+            Some(a.inner.final_gate_sync.clone()),
+        );
+        a.inner.epoch.store(1, Ordering::SeqCst);
+        *a.inner.conn.lock().await = Some(conn.clone());
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "resume-fixture".into(),
+        };
+        let owner = a
+            .inner
+            .owners
+            .lock()
+            .await
+            .bind(key.clone(), "owner".into(), 1);
+        let mut mirror = ThreadMirror::new(key.clone());
+        mirror
+            .apply(
+                &owner,
+                &json!({"type":"snapshot","revision":1,
+            "conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},
+                "turnHistory":{"kind":"canonical","history":{"isComplete":true,
+                    "entitiesByKey":{"turn:target":{"turnId":"stop-target","status":"completed","items":[]}},
+                    "islands":[{"entries":[{"key":"turn:target","value":"turn:target"}]}]}}}}),
+            )
+            .unwrap();
+        let operations = super::super::capability::EffectiveOperations::default();
+        let mut facts = InteractionFacts::from_projection(
+            &mirror.project(a.current_caps()),
+            operations.clone(),
+            operations,
+            false,
+        );
+        facts.stop_frame = Some((owner.epoch, owner.generation, 1));
+        facts.stop_latest_terminal = mirror
+            .raw_state()
+            .and_then(|raw| {
+                super::super::history_view::HistoryView::new(raw).stop_latest_unique_terminal()
+            })
+            .map(str::to_owned);
+        a.inner.mirrors.lock().await.insert(key.clone(), mirror);
+        a.inner
+            .interaction_facts
+            .lock()
+            .unwrap()
+            .insert(key.clone(), facts);
+        let mut peer = Peer {
+            io: remote,
+            decoder: super::super::codec::FrameDecoder::new(),
+            frames: VecDeque::new(),
+        };
+        let init = timeout(Duration::from_secs(3), peer.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        peer.send(
+            json!({"type":"response","requestId":init["requestId"],"resultType":"success",
+            "method":"initialize","handledByClientId":"owner","result":{"clientId":"owner"}}),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(3), async {
+            while conn.initialized_client().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        a.disable_text_send_for_stop239_test().await;
+        (a, key, peer)
+    }
+
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop239_resume_clear_is_not_text_send_and_rejects_stop_first() {
+        let (a, key, _peer) = stop239_resume_clear_fixture().await;
+        let generation = a.capture_write_generation();
+        let policy = a.static_gate_version();
+        // Red against old generic clear policy: exact Idle/Clear yet text Send disabled.
+        assert!(a
+            .capture_live_clear_expectation(&key, generation, policy)
+            .await
+            .is_none());
+        let expected = a
+            .capture_stop_resume_clear_expectation(&key, "stop-target", generation, policy)
+            .await
+            .expect("Stop-specific clear remains available");
+        // A published in-progress turn contradicting Idle must not clear the hold.
+        {
+            let _order = a.inner.final_gate_sync.lock().await;
+            a.inner
+                .interaction_facts
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .active_turn_id = Some("other-turn".into());
+        }
+        assert!(a
+            .capture_stop_resume_clear_expectation(&key, "stop-target", generation, policy)
+            .await
+            .is_none());
+        {
+            let _order = a.inner.final_gate_sync.lock().await;
+            a.inner
+                .interaction_facts
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .active_turn_id = None;
+        }
+        assert!(a.begin_remote_stop().is_some());
+        let result = tokio::task::spawn_blocking(move || {
+            a.with_stop_resume_commit_gate(&key, expected, || panic!("stopping first: zero commit"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err::<(), _>(LiveCommitCheck::Unconfirmed));
+    }
+
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop239_resume_clear_accepts_historical_failed_not_live_error() {
+        let (a, key, _peer) = stop239_resume_clear_fixture().await;
+        for (revision, raw_runtime, tail_status, tail_id, newer, allowed) in [
+            (2, "idle", "completed", "stop-target", false, true),
+            (3, "idle", "inProgress", "stop-target", false, false),
+            (4, "systemError", "completed", "stop-target", false, false),
+            (5, "unknown", "completed", "stop-target", false, false),
+            (6, "idle", "completed", "stop-target", true, false),
+            (7, "idle", "completed", "different-target", false, false),
+        ] {
+            {
+                let _order = a.inner.final_gate_sync.lock().await;
+                let owner = a.inner.owners.lock().await.current(&key).unwrap();
+                let mut mirrors = a.inner.mirrors.lock().await;
+                let mirror = mirrors.get_mut(&key).unwrap();
+                let mut snapshot = json!({
+                    "type":"snapshot","revision":revision,
+                    "conversationState":{
+                        "turns":[], "requests":[],
+                        "threadRuntimeStatus":{"type":raw_runtime},
+                        "turnHistory":{"kind":"canonical","history":{
+                            "isComplete":true,
+                            "entitiesByKey":{
+                                "turn:old":{"turnId":"historical-failed","status":"failed","items":[]},
+                                "turn:tail":{"turnId":tail_id,"status":tail_status,"items":[]}
+                            },
+                            "islands":[{"entries":[
+                                {"key":"turn:old","value":"turn:old"},
+                                {"key":"turn:tail","value":"turn:tail"}
+                            ]}]
+                        }}
+                    }
+                });
+                if newer {
+                    let history = snapshot
+                        .pointer_mut("/conversationState/turnHistory/history")
+                        .unwrap();
+                    history["entitiesByKey"]["turn:newer"] =
+                        json!({"turnId":"newer-completed","status":"completed","items":[]});
+                    history["islands"][0]["entries"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"key":"turn:newer","value":"turn:newer"}));
+                }
+                mirror.apply(&owner, &snapshot).unwrap();
+                let projection = mirror.project(a.current_caps());
+                if allowed {
+                    // This must be produced by actual mirror aggregation, not
+                    // an injected contradictory runtime_status test field.
+                    assert_eq!(projection.runtime_status, "failed");
+                    assert!(mirror.active_turn_id().is_none());
+                }
+                let operations = super::super::capability::EffectiveOperations::default();
+                let mut facts = InteractionFacts::from_projection(
+                    &projection,
+                    operations.clone(),
+                    operations,
+                    false,
+                );
+                facts.active_turn_id = mirror.active_turn_id();
+                facts.stop_frame = Some((owner.epoch, owner.generation, revision));
+                facts.stop_latest_terminal = mirror
+                    .raw_state()
+                    .and_then(|raw| {
+                        super::super::history_view::HistoryView::new(raw)
+                            .stop_latest_unique_terminal()
+                    })
+                    .map(str::to_owned);
+                a.inner
+                    .interaction_facts
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), facts);
+            }
+            let clear = a
+                .capture_stop_resume_clear_expectation(
+                    &key,
+                    "stop-target",
+                    a.capture_write_generation(),
+                    a.static_gate_version(),
+                )
+                .await;
+            assert_eq!(clear.is_some(), allowed, "{raw_runtime}/{tail_status}");
+            if let Some(clear) = clear {
+                let a = a.clone();
+                let key = key.clone();
+                assert_eq!(
+                    tokio::task::spawn_blocking(move || a.with_stop_resume_commit_gate(
+                        &key,
+                        clear,
+                        || 7
+                    ))
+                    .await
+                    .unwrap(),
+                    Ok(7)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop239_resume_sql_commit_wins_before_coordinated_stop() {
+        let (a, key, _peer) = stop239_resume_clear_fixture().await;
+        let expected = a
+            .capture_stop_resume_clear_expectation(
+                &key,
+                "stop-target",
+                a.capture_write_generation(),
+                a.static_gate_version(),
+            )
+            .await
+            .unwrap();
+        let (inside_tx, mut inside_rx) = tokio::sync::mpsc::channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        a.set_stop239_resume_commit_gate_hook_for_test(Some(Arc::new(move || {
+            let _ = inside_tx.try_send(());
+            release_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })));
+        let committed = Arc::new(AtomicBool::new(false));
+        let db = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        db.lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE accepted (x INTEGER)")
+            .unwrap();
+        let writer = {
+            let a = a.clone();
+            let committed = committed.clone();
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut db = db.lock().unwrap();
+                let tx = db.transaction().unwrap();
+                tx.execute("INSERT INTO accepted VALUES(1)", []).unwrap();
+                a.with_stop_resume_commit_gate(&key, expected, || {
+                    tx.commit().unwrap();
+                    committed.store(true, Ordering::SeqCst);
+                })
+            })
+        };
+        timeout(Duration::from_secs(3), inside_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+        let mut stopper = {
+            let a = a.clone();
+            let committed = committed.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = attempted_tx.send(());
+                let stop = a.begin_remote_stop();
+                (stop, committed.load(Ordering::SeqCst))
+            })
+        };
+        attempted_rx.await.unwrap();
+        let early = timeout(Duration::from_millis(100), &mut stopper).await;
+        // Always release the fixture even on old-code failures, avoiding deadlock.
+        release_tx.send(()).unwrap();
+        let result = writer.await.unwrap();
+        let stop_was_blocked = early.is_err();
+        let stop_result = match early {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => stopper.await.unwrap(),
+        };
+        assert!(
+            stop_was_blocked,
+            "coordinated stop must serialize with actual SQL commit"
+        );
+        assert_eq!(result, Ok(()));
+        assert!(stop_result.0.is_some() && stop_result.1);
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM accepted", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        a.set_stop239_resume_commit_gate_hook_for_test(None);
+    }
+
+    /// Real connection writer + in-memory duplex peer: mutate auth, target or
+    /// policy while a frame is parked at the writer gate, after initial route
+    /// validation. The setup uses synthetic shipped capability strictly in tests.
+    #[cfg(all(windows, feature = "codex-ordinary-native"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop239_claimed_writer_rechecks_at_first_poll() {
+        use super::super::types::Delivery;
+        use crate::database::dao::codex_windows_stop_attempt::{EvidenceRoute, WriteBoundary};
+        for change in [
+            "none", "device", "turn", "policy", "closed", "stopping", "deadline",
+        ] {
+            let (io, remote) = tokio::io::duplex(65536);
+            let mut profile =
+                super::super::profile::profile_for("windows", "26.1013.3656.0").unwrap();
+            profile.capabilities.interrupt = true; // test-only, no production profile mutation
+            let a = DesktopIpcAdapter::new(
+                Arc::new(OneConnector(std::sync::Mutex::new(None))),
+                profile.clone(),
+            );
+            let conn = super::super::connection::spawn_with_tuning_and_close_sync(
+                Box::new(io),
+                profile,
+                1,
+                Default::default(),
+                Arc::default(),
+                Some(a.inner.final_gate_sync.clone()),
+            );
+            a.inner.epoch.store(1, Ordering::SeqCst);
+            *a.inner.conn.lock().await = Some(conn.clone());
+            let key = ThreadKey {
+                host_id: "local".into(),
+                thread_id: "fixture-thread".into(),
+            };
+            let owner = a
+                .inner
+                .owners
+                .lock()
+                .await
+                .bind(key.clone(), "owner".into(), 1);
+            let mut mirror = ThreadMirror::new(key.clone());
+            mirror.apply(&owner, &json!({"type":"snapshot","revision":1,
+                "conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"active"}}})).unwrap();
+            let operations = super::super::capability::EffectiveOperations::default();
+            let mut facts = InteractionFacts::from_projection(
+                &mirror.project(a.current_caps()),
+                operations.clone(),
+                operations,
+                false,
+            );
+            facts.active_turn_id = Some("original-turn".into());
+            facts.stop_frame = Some((owner.epoch, owner.generation, 1));
+            a.inner.mirrors.lock().await.insert(key.clone(), mirror);
+            a.inner
+                .interaction_facts
+                .lock()
+                .unwrap()
+                .insert(key.clone(), facts);
+            let mut peer = Peer {
+                io: remote,
+                decoder: super::super::codec::FrameDecoder::new(),
+                frames: VecDeque::new(),
+            };
+            let init = timeout(Duration::from_secs(3), peer.receive())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(init["method"], "initialize");
+            peer.send(
+                json!({"type":"response","requestId":init["requestId"],"resultType":"success",
+                "method":"initialize","handledByClientId":"owner","result":{"clientId":"owner"}}),
+            )
+            .await
+            .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while conn.initialized_client().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let snap = a.stop_ipc_facts(&key).unwrap();
+            let route = EvidenceRoute::Ipc {
+                connection_epoch: snap.connection_epoch,
+                owner_epoch: snap.owner_epoch,
+                owner_generation: snap.owner_generation,
+                write_generation: snap.write_generation,
+                policy_version: snap.policy_version,
+            };
+            assert!(snap.matches_claimed_stop(&route, "original-turn"));
+            let auth = Arc::new(AtomicBool::new(true));
+            let auth_gate = auth.clone();
+            let gate: StopWriteDeviceGate = Arc::new(move |poll| {
+                if auth_gate.load(Ordering::SeqCst) {
+                    poll()
+                } else {
+                    std::task::Poll::Ready(Err("device_revoked".into()))
+                }
+            });
+            let boundary = Arc::new(WriteBoundary::default());
+            let pending = Arc::new(tokio::sync::Notify::new());
+            conn.set_write_right_gate(Some(pending.clone()));
+            let deadline = std::time::Instant::now()
+                + Duration::from_millis(if change == "deadline" { 400 } else { 3000 });
+            let task = {
+                let a = a.clone();
+                let key = key.clone();
+                let boundary = boundary.clone();
+                tokio::spawn(async move {
+                    a.interrupt_windows_stop_claimed(
+                        &key,
+                        "original-turn",
+                        route,
+                        deadline,
+                        boundary,
+                        gate,
+                    )
+                    .await
+                })
+            };
+            timeout(Duration::from_secs(3), async {
+                while !conn.write_right_gate_reached() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            match change {
+                "device" => auth.store(false, Ordering::SeqCst),
+                "turn" => {
+                    let _gate = a.inner.final_gate_sync.lock().await;
+                    a.inner
+                        .interaction_facts
+                        .lock()
+                        .unwrap()
+                        .get_mut(&key)
+                        .unwrap()
+                        .active_turn_id = Some("new-turn".into());
+                }
+                "policy" => {
+                    let _gate = a.inner.final_gate_sync.lock().await;
+                    a.inner.static_gate_version.fetch_add(1, Ordering::SeqCst);
+                }
+                "closed" => {
+                    a.revoke_remote_writes_synced().await;
+                }
+                "stopping" => {
+                    assert!(a.begin_remote_stop().is_some());
+                }
+                "deadline" => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                }
+                _ => {}
+            }
+            pending.notify_one();
+            if change == "none" {
+                let frame = timeout(Duration::from_secs(3), peer.receive())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame["method"], "thread-follower-interrupt-turn");
+                assert_eq!(frame["params"]["expectedTurnId"], "original-turn");
+                peer.send(json!({"type":"response","requestId":frame["requestId"],"resultType":"success",
+                    "method":"thread-follower-interrupt-turn","handledByClientId":"owner","result":{"ok":true}})).await.unwrap();
+                let outcome = timeout(Duration::from_secs(3), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outcome.delivery, Delivery::Accepted);
+                assert!(boundary
+                    .try_enter(std::time::Instant::now() + Duration::from_secs(1))
+                    .is_none());
+            } else {
+                let outcome = timeout(Duration::from_secs(3), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(outcome.delivery, Delivery::Accepted, "{change}");
+                assert!(
+                    timeout(Duration::from_millis(100), peer.receive())
+                        .await
+                        .is_err(),
+                    "{change}"
+                );
+                // No actual writer boundary was entered; the synthetic test boundary remains unused.
+                assert!(
+                    boundary
+                        .try_enter(std::time::Instant::now() + Duration::from_secs(1))
+                        .is_some(),
+                    "{change}"
+                );
+            }
+            a.begin_shutdown();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b1_late_connection_cleanup_preserves_fresh_current_lease_mirror() {
         let (client, server) = tokio::io::duplex(65536);

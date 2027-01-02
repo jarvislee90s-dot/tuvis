@@ -28,6 +28,10 @@
 pub mod protocol;
 pub mod reader_client;
 mod reader_host;
+mod stop_deadline;
+pub(crate) mod stop_proof;
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+mod stop_read_proof;
 // Task 1：启动范围对位（父端私有启动描述 + reader 侧核对）需要从
 // `codex_native_queue_identity`（绑定内核的父模块）访问，故提升为 `pub(crate)`；
 // 其余内容仍是模块私有，不构成对外 API。

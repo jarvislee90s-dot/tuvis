@@ -27,6 +27,9 @@ pub mod codex_ipc_probe;
 ))]
 pub mod codex_native_queue;
 pub(crate) mod codex_question_display;
+// #239 的原 scope 复用正式 reader wire 类型，只编入 Windows ordinary 产品路径。
+#[cfg(all(windows, feature = "codex-ordinary-native"))]
+pub(crate) mod codex_windows_stop_attempt;
 pub mod extension;
 pub mod heartbeat_seen;
 pub mod inject_queue;

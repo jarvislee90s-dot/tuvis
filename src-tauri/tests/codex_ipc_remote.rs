@@ -40095,3 +40095,92 @@ async fn c03_first_byte_then_failure_after_final_eligibility_is_unknown_for_owne
     );
     assert_eq!(run.c_state, ActionState::Queued, "C 保持排队，不越队");
 }
+
+#[tokio::test]
+async fn stop239_auth_http_async_single_and_group_cannot_bypass_review_hold() {
+    let mut f = fixture_ipc_unknown_interrupt(vec![codex_app_session(THREAD)], false);
+    let mut peer = f.peer.take().unwrap();
+    let questions = follow_with_async_group(&f, &mut peer, "idle", 2).await;
+    let key = f.thread_key();
+    f.hub_store()
+        .set_queue_pause(&key, "manual", "manual-first", None)
+        .unwrap();
+    f.hub_store()
+        .set_queue_pause(&key, "windows_stop_review", "review-second", Some("t"))
+        .unwrap();
+    let single = serde_json::json!({
+        "sessionId":THREAD, "actionId":"stop239-http-single",
+        "questionKey":questions[0].0,"contextToken":questions[0].1,
+        "answer":"甲","bypassPausedQueue":true
+    })
+    .to_string();
+    let group = group_body("stop239-http-group", &questions, "甲");
+    for (route, body) in [("async-answer", single), ("async-answer-group", group)] {
+        let result = f
+            .app
+            .clone()
+            .oneshot(req(
+                "POST",
+                &format!("/m/api/v1/codex/{route}"),
+                Some(COOKIE),
+                Some(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 409);
+        let json: serde_json::Value = serde_json::from_str(&body_string(result).await).unwrap();
+        assert_eq!(json["error"], "windows_stop_review");
+        assert!(!peer_has_traffic(&mut peer).await);
+    }
+    let db = f.conn.lock().unwrap();
+    let count = |query| db.query_row(query, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM codex_actions WHERE action_id LIKE 'stop239-http-%'"),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM codex_interaction_claims WHERE action_id LIKE 'stop239-http-%'"
+        ),
+        0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM codex_bypass_grant WHERE action_id LIKE 'stop239-http-%'"),
+        0
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM codex_queue_pause"), 2);
+}
+
+#[tokio::test]
+async fn stop239_disabled_ordinary_legacy_interrupt_keeps_durable_hold() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let key = f.thread_key();
+    f.hub_store()
+        .set_queue_pause(&key, "windows_stop_review", "persisted", Some("old-turn"))
+        .unwrap();
+    let result = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/turn/interrupt",
+            Some(COOKIE),
+            Some(serde_json::json!({"sessionId":THREAD,"turnId":"old-turn"}).to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 409);
+    let body: serde_json::Value = serde_json::from_str(&body_string(result).await).unwrap();
+    assert_eq!(body["error"], "windows_stop_review");
+    assert!(!peer_has_traffic(&mut peer).await);
+    assert_eq!(
+        f.hub_store()
+            .queue_pause(&key)
+            .unwrap()
+            .unwrap()
+            .pause_token
+            .as_deref(),
+        Some("persisted")
+    );
+}

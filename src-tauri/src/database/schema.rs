@@ -1758,5 +1758,211 @@ pub fn init(conn: &Connection) -> Result<(), rusqlite::Error> {
             conn.execute_batch(ddl)?;
         }
     }
+    // #239: 独占域安装/校验不影响共享库启动。任何失败均由 Stop DAO
+    // 在实际访问时重新核验并拒绝；绝不删除/改写同名旧对象。
+    if ensure_windows_stop_attempt_schema(conn).is_err() {
+        log::warn!("Windows Stop 账本 schema 不可用，专属操作保持禁用");
+    }
     Ok(())
+}
+
+// #239: 形状必须与本版本安装的 DDL 一致（包含 CHECK、NOT NULL、唯一性与复合
+// 持久身份）。不接受「列恰好都在」但缺约束、不同语义的候选或历史同名对象。
+const WINDOWS_STOP_ATTEMPT_DDL: &str = "CREATE TABLE codex_windows_stop_attempt (
+    host_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE,
+    pause_token TEXT NOT NULL UNIQUE,
+    route TEXT NOT NULL CHECK (route IN ('ipc','narrow_ui_stop')),
+    phase TEXT NOT NULL CHECK (phase IN ('claimed','accepted','uncertain','interrupted','terminal_verified','resumed')),
+    revision INTEGER NOT NULL CHECK (typeof(revision)='integer' AND revision>=1),
+    scope_json TEXT NOT NULL,
+    pre_watermark_json TEXT NOT NULL,
+    dispatcher_json TEXT NOT NULL,
+    dispatch_done INTEGER NOT NULL CHECK (dispatch_done IN (0,1)),
+    terminal_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    reason_code TEXT NOT NULL,
+    PRIMARY KEY (host_id, thread_id, turn_id)
+)";
+
+fn ensure_windows_stop_attempt_schema(conn: &Connection) -> rusqlite::Result<()> {
+    // IF NOT EXISTS 只处理并发首次安装；真实资格由后面的严格 shape 决定。
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='codex_windows_stop_attempt' COLLATE NOCASE)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        let ddl = WINDOWS_STOP_ATTEMPT_DDL.replacen(
+            "CREATE TABLE ",
+            "CREATE TABLE IF NOT EXISTS main.",
+            1,
+        );
+        conn.execute_batch(&ddl)?;
+    }
+    verify_windows_stop_attempt_schema(conn)
+}
+
+/// #239: 仅实际 DAO 在自己的同一数据库快照中调用，启动时校验成功不是未来的许可。
+/// 保守不接受改写的 DDL（包括等价的人工重建），额外触发器/索引、临时同名对象或
+/// 绕过 CHECK 的连接也拒绝。仅拒绝专属域，保护在册 pause 不自动解除。
+pub(crate) fn verify_windows_stop_attempt_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let ddl: Option<String> = conn.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='codex_windows_stop_attempt' AND tbl_name='codex_windows_stop_attempt'",
+        [],
+        |r| r.get(0),
+    ).optional()?;
+    if ddl.as_deref() != Some(WINDOWS_STOP_ATTEMPT_DDL) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let unsafe_schema: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE tbl_name='codex_windows_stop_attempt' AND type<>'table' AND NOT(type='index' AND sql IS NULL))
+             OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='codex_windows_stop_attempt' COLLATE NOCASE OR tbl_name='codex_windows_stop_attempt' COLLATE NOCASE)",
+        [],
+        |r| r.get(0),
+    )?;
+    let check_disabled: bool =
+        conn.query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))?;
+    // 确认真实索引，而不只相信 sqlite_schema.sql。
+    let unique_shapes = {
+        let mut stmt = conn.prepare(
+            "SELECT name, origin FROM pragma_index_list('codex_windows_stop_attempt','main') WHERE \"unique\"=1 AND partial=0 ORDER BY name"
+        )?;
+        let indexes = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut shapes = Vec::new();
+        for (name, origin) in indexes {
+            let mut stmt = conn.prepare("SELECT name FROM pragma_index_xinfo(?1,'main') WHERE key=1 AND coll='BINARY' AND desc=0 ORDER BY seqno")?;
+            let columns = stmt
+                .query_map([&name], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            shapes.push((origin, columns));
+        }
+        shapes.sort();
+        shapes
+    };
+    let expected = vec![
+        (
+            "pk".into(),
+            vec!["host_id".into(), "thread_id".into(), "turn_id".into()],
+        ),
+        ("u".into(), vec!["attempt_id".into()]),
+        ("u".into(), vec!["pause_token".into()]),
+    ];
+    if unsafe_schema || check_disabled || unique_shapes != expected {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod stop239_schema_shape_tests {
+    use super::*;
+
+    #[test]
+    fn stop239_schema_constraints_match_actual_sqlite_writes() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        verify_windows_stop_attempt_schema(&c).unwrap();
+        let insert = |host: &str,
+                      thread: &str,
+                      turn: &str,
+                      attempt: &str,
+                      token: &str,
+                      route: &str,
+                      phase: &str,
+                      revision: i64,
+                      done: i64| {
+            c.execute("INSERT INTO codex_windows_stop_attempt(host_id,thread_id,turn_id,attempt_id,pause_token,route,phase,revision,scope_json,pre_watermark_json,dispatcher_json,dispatch_done,created_at,updated_at,reason_code)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'{}','{}','{}',?9,1,1,'claimed')",
+              rusqlite::params![host,thread,turn,attempt,token,route,phase,revision,done])
+        };
+        insert("h", "t", "turn", "a", "p", "ipc", "claimed", 1, 0).unwrap();
+        assert!(
+            insert(
+                "h",
+                "t",
+                "turn",
+                "b",
+                "q",
+                "narrow_ui_stop",
+                "claimed",
+                1,
+                0
+            )
+            .is_err(),
+            "stable composite target"
+        );
+        assert!(
+            insert("h", "t", "new", "a", "q", "ipc", "claimed", 1, 0).is_err(),
+            "attempt uniqueness"
+        );
+        assert!(
+            insert("h", "t", "new", "b", "p", "ipc", "claimed", 1, 0).is_err(),
+            "token uniqueness"
+        );
+        assert!(insert("h", "t", "new", "b", "q", "unknown", "claimed", 1, 0).is_err());
+        assert!(insert("h", "t", "new", "b", "q", "ipc", "unknown", 1, 0).is_err());
+        assert!(insert("h", "t", "new", "b", "q", "ipc", "claimed", 0, 0).is_err());
+        assert!(insert("h", "t", "new", "b", "q", "ipc", "claimed", 1, 2).is_err());
+        insert(
+            "h",
+            "other",
+            "turn",
+            "b",
+            "q",
+            "narrow_ui_stop",
+            "claimed",
+            1,
+            0,
+        )
+        .unwrap();
+        verify_windows_stop_attempt_schema(&c).unwrap();
+        let original: (String,String,i64) = c.query_row("SELECT route,phase,dispatch_done FROM codex_windows_stop_attempt WHERE attempt_id='a'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(original, ("ipc".into(), "claimed".into(), 0));
+    }
+
+    #[test]
+    fn stop239_schema_refuses_unknown_object_without_touching_legacy_data() {
+        use crate::database::migration::migrate;
+        // same-name table, same-shape but missing CHECK, and view all disable only Stop.
+        for ddl in [
+            "CREATE TABLE codex_windows_stop_attempt (opaque TEXT); INSERT INTO codex_windows_stop_attempt VALUES ('keep');".to_owned(),
+            WINDOWS_STOP_ATTEMPT_DDL.replace(" CHECK (route IN ('ipc','narrow_ui_stop'))",""),
+            "CREATE VIEW codex_windows_stop_attempt AS SELECT 'keep' AS opaque".to_owned(),
+        ] {
+            let c=Connection::open_in_memory().unwrap();
+            init(&c).unwrap();
+            c.execute_batch("DROP TABLE codex_windows_stop_attempt; INSERT INTO codex_queue_pause(thread_id,paused_at,pause_reason,pause_token,pause_turn_id) VALUES('t',1,'windows_stop_review','pause','turn')").unwrap();
+            c.execute_batch(&ddl).unwrap();
+            let object = || c.query_row("SELECT type,sql FROM main.sqlite_schema WHERE name='codex_windows_stop_attempt'",[],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+            let before = object();
+            migrate(&c).unwrap();
+            assert_eq!(object(),before,"不得修改未知同名对象");
+            assert!(verify_windows_stop_attempt_schema(&c).is_err());
+            assert_eq!(c.query_row("SELECT pause_reason,pause_token FROM codex_queue_pause WHERE thread_id='t'",[],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap(),("windows_stop_review".into(),"pause".into()));
+        }
+    }
+
+    #[test]
+    fn stop239_schema_runtime_guard_rejects_changed_shape_or_check_bypass() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        verify_windows_stop_attempt_schema(&c).unwrap();
+        for (create, clear) in [
+            ("CREATE TRIGGER steal AFTER UPDATE ON codex_windows_stop_attempt BEGIN SELECT 1; END", "DROP TRIGGER steal"),
+            ("CREATE UNIQUE INDEX changed ON codex_windows_stop_attempt(thread_id)", "DROP INDEX changed"),
+            ("CREATE TEMP VIEW codex_windows_stop_attempt AS SELECT 1", "DROP VIEW temp.codex_windows_stop_attempt"),
+            ("PRAGMA ignore_check_constraints=ON", "PRAGMA ignore_check_constraints=OFF")
+        ] {
+            c.execute_batch(create).unwrap();
+            assert!(verify_windows_stop_attempt_schema(&c).is_err());
+            c.execute_batch(clear).unwrap();
+            verify_windows_stop_attempt_schema(&c).unwrap();
+        }
+    }
 }

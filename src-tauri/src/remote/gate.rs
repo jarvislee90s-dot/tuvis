@@ -433,7 +433,11 @@ pub async fn gate(State(state): State<Arc<RemoteState>>, req: Request, next: Nex
     // 设备有效性判定与 403 分诊完全不变。
     let read_only_create_request_status =
         req.method() == axum::http::Method::GET && path == "/session-create/request-status";
-    let read_only_status = read_only_restore_status || read_only_create_request_status;
+    let read_only_status = read_only_restore_status
+        || read_only_create_request_status
+        || (req.method() == axum::http::Method::GET
+            && path == "/codex/stop-escape"
+            && super::codex_ipc::windows_ordinary_stop_assembled());
     #[cfg(windows)]
     if native_queue_candidate && !windows_native_queue_route_allowed(req.method(), &path) {
         return unauthorized_for(&path);

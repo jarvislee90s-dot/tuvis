@@ -799,6 +799,11 @@ pub struct ObservedTarget {
 pub trait ObservedOperationsSource: Send + Sync {
     /// 该完整目标下已确认成功的操作；`None`/未知目标 → 空表。
     fn observed(&self, target: Option<&ObservedTarget>) -> BTreeMap<CodexOperation, bool>;
+    /// Strict Stop observation: no DB access, target registration, refresh or publish.
+    /// An unimplemented source or expired/contended cache is unknown, never a grant.
+    fn peek_fresh(&self, _target: &ObservedTarget, _op: CodexOperation) -> Option<bool> {
+        None
+    }
 }
 
 impl DesktopContractEvidence {
