@@ -127,7 +127,7 @@ export function checkManualSync(root, strict = false) {
           git("merge-base", "--is-ancestor", stamp, tip);
         } catch (error) {
           if (error.status !== 1) throw error;
-          throw new Error("source " + stamp + " is not an ancestor of " + hint);
+          throw new Error("source " + stamp + " is not an ancestor of " + hint, { cause: error });
         }
       }
       sources.set(stamp, tree(stamp, "zh"));
