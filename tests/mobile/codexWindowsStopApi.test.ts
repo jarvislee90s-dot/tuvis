@@ -36,6 +36,46 @@ function server(body: unknown, status = 200) {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("stop239 caller-scoped wire contract", () => {
+  it("carries scoped recovery only in private GET headers and accepts an exact no-ticket idle witness", async () => {
+    const recovery = { hostId: "h", turnId: "turn" };
+    const proof = { ...recovery, sessionId: "session", readReference: target.readReference };
+    const idle = {
+      stopEscape: { available: false, channel: "none", requiresAxPermission: false },
+      pastStopGuard: proof,
+    };
+    const request = () =>
+      fetchCodexStopEscape("session", undefined, target.readReference, recovery);
+    const f = server(idle);
+    expect((await request())?.pastStopGuard).toEqual(proof);
+    expect(new Headers(f.mock.calls[0][1]?.headers).get("X-Tuvis-Stop-Recovery")).toBe(
+      JSON.stringify(recovery)
+    );
+    expect(f.mock.calls[0][0]).not.toContain("turn");
+    server({ ...idle, pastStopGuard: { ...proof, hostId: "other" } });
+    expect((await request())?.pastStopGuard).toBeUndefined();
+    server({ ...idle, stopAttempt: attempt });
+    expect((await request())?.pastStopGuard).toBeUndefined();
+  });
+  it("keeps a damaged guard check read-only, caller scoped and out of the URL", async () => {
+    const checkId = "r:" + "c".repeat(32);
+    const denied = { available: false, channel: "none", requiresAxPermission: false };
+    const f = server({ stopEscape: denied, damagedCheckId: checkId });
+    const first = { hostId: "h", damaged: true as const };
+    expect(
+      (await fetchCodexStopEscape("session", undefined, undefined, first))?.damagedCheckId
+    ).toBe(checkId);
+    await fetchCodexStopEscape("session", undefined, undefined, { ...first, checkId });
+    expect(f.mock.calls[1][0]).not.toContain(checkId);
+    expect(new Headers(f.mock.calls[1][1]?.headers).get("X-Tuvis-Stop-Recovery")).toBe(
+      JSON.stringify({ ...first, checkId })
+    );
+    expect((await fetchCodexStopEscape("session"))?.damagedCheckId).toBeUndefined();
+    server({ stopEscape: denied, clearDamagedGuard: { hostId: "other", sessionId: "session" } });
+    expect(
+      (await fetchCodexStopEscape("session", undefined, undefined, first))?.clearDamagedGuard
+    ).toBeUndefined();
+  });
+
   it("returns the sibling attempt independently of the queue's earliest pause", async () => {
     server({
       stopEscape: { available: false, channel: "none", requiresAxPermission: false },

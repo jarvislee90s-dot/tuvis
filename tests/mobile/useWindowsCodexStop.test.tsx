@@ -98,6 +98,96 @@ afterEach(() => {
 });
 
 describe("stop239 shared Windows stop", () => {
+  it("recovers a lost Stop on an idle turn only from exact host non-admission, even after reload", async () => {
+    const h = mount();
+    await flush();
+    act(() => h.result.current.openStopConfirmation());
+    vi.mocked(interruptWindowsCodexTurn).mockRejectedValue(new Error("offline"));
+    await act(async () => h.result.current.confirmStop());
+    h.unmount();
+    advancePairingEpoch();
+    const witness = {
+      hostId: "h",
+      sessionId: "s",
+      turnId: "t1",
+      readReference: ticket().readReference!,
+    };
+    const idle = { ...unavailable, queuePaused: false };
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue(idle);
+    const r = mount();
+    await flush();
+    expect(r.result.current.result).toBe("uncertain");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue({
+      ...idle,
+      pastStopGuard: { ...witness, turnId: "wrong" },
+    });
+    await act(async () => r.result.current.refresh());
+    expect(r.result.current.result).toBe("uncertain");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue({ ...idle, pastStopGuard: witness });
+    await act(async () => r.result.current.refresh());
+    expect(r.result.current.result).toBeNull();
+    expect(r.result.current.queuePauseKnown).toBe(true);
+    expect(r.result.current.canStop).toBe(false);
+    expect(sessionStorage.length).toBe(0);
+    expect(interruptWindowsCodexTurn).toHaveBeenCalledTimes(1);
+    expect(resumeWindowsStopAttempt).not.toHaveBeenCalled();
+  });
+
+  it("lost Resume retrieves its exact persisted tombstone even after reload without an active turn", async () => {
+    const held = attempt({ phase: "terminal_verified", canResume: true, canReconcile: false });
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue({ ...unavailable, stopAttempt: held });
+    const h = mount();
+    await flush();
+    vi.mocked(resumeWindowsStopAttempt).mockRejectedValue(new Error("lost reply"));
+    await act(async () => h.result.current.resume());
+    h.unmount();
+    advancePairingEpoch();
+    vi.mocked(fetchCodexStopEscape).mockImplementation(
+      async (_session, _signal, _previous, recovery) =>
+        recovery?.hostId === "h" && recovery.turnId === "t1" && recovery.attemptId === "a"
+          ? {
+              ...unavailable,
+              stopAttempt: { ...held, phase: "resumed", revision: 2, canResume: false },
+              queuePaused: true,
+            }
+          : unavailable
+    );
+    const r = mount();
+    await flush();
+    expect(r.result.current.attempt?.phase).toBe("resumed");
+    expect(r.result.current.queuePaused).toBe(true); // unrelated manual pause
+    expect(r.result.current.result).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(resumeWindowsStopAttempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("manual refresh repairs a corrupt tab guard only after the host proves no old admission or hold", async () => {
+    const key = "tuvis:windows-stop-pending-v1:" + JSON.stringify(["test-device", "h", "s"]);
+    sessionStorage.setItem(key, "broken");
+    vi.mocked(fetchCodexStopEscape).mockResolvedValue(unavailable);
+    const h = mount();
+    await flush();
+    await act(async () => h.result.current.refresh());
+    expect(h.result.current.canStop).toBe(false);
+    expect(sessionStorage.getItem(key)).toBe("broken");
+    vi.mocked(fetchCodexStopEscape).mockImplementation(async (_s, _signal, _prev, recovery) =>
+      recovery && "damaged" in recovery && recovery.damaged
+        ? recovery.checkId === "r:" + "d".repeat(32)
+          ? { ...unavailable, clearDamagedGuard: { hostId: "h", sessionId: "s" } }
+          : { ...unavailable, damagedCheckId: "r:" + "d".repeat(32) }
+        : available()
+    );
+    await act(async () => h.result.current.refresh());
+    expect(sessionStorage.getItem(key)).toBe("broken");
+    // A background poll settles the explicitly started check even if the other GETs keep issuing tickets.
+    await act(async () => vi.advanceTimersByTimeAsync(2500));
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(h.result.current.canStop).toBe(false);
+    await act(async () => h.result.current.refresh());
+    expect(h.result.current.canStop).toBe(true);
+    expect(interruptWindowsCodexTurn).not.toHaveBeenCalled();
+  });
+
   it("open twice and cancel are zero writes; same evidence new token never replaces frozen token", async () => {
     const h = mount();
     await flush();
@@ -602,7 +692,8 @@ describe("stop239 shared Windows stop", () => {
     expect(fetchCodexStopEscape).toHaveBeenLastCalledWith(
       "s",
       expect.any(AbortSignal),
-      "a".repeat(64)
+      "a".repeat(64),
+      { hostId: "h", turnId: "t1" }
     );
     expect(h.result.current.canStop).toBe(false);
     vi.mocked(fetchCodexStopEscape).mockResolvedValue({
@@ -811,7 +902,8 @@ describe("stop239 shared Windows stop", () => {
       expect(fetchCodexStopEscape).toHaveBeenLastCalledWith(
         "s",
         expect.any(AbortSignal),
-        "a".repeat(64)
+        "a".repeat(64),
+        { hostId: "h", turnId: "t1" }
       );
       if (mode === "lost_receipt") expect(h.result.current.canStop).toBe(false);
       vi.mocked(fetchCodexStopEscape).mockImplementation(async (_sid, _signal, previous) => ({
@@ -997,7 +1089,8 @@ describe("stop239 shared Windows stop", () => {
     expect(fetchCodexStopEscape).toHaveBeenLastCalledWith(
       "s",
       expect.any(AbortSignal),
-      "a".repeat(64)
+      "a".repeat(64),
+      { hostId: "h", turnId: "t1" }
     );
     expect(h.result.current.canStop).toBe(true);
     expect(interruptWindowsCodexTurn).toHaveBeenCalledTimes(1);

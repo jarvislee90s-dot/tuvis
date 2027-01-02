@@ -29,6 +29,8 @@ function isLedgerPhaseReason(reasonCode: string): boolean {
 // Never translate a server-supplied code into an arbitrary locale key.
 export function windowsStopReasonText(reasonCode?: string | null): string {
   switch (reasonCode) {
+    case "stop_previous_target_retired":
+      return i18n.t(prefix + "previousTargetRetired");
     case "stop_local_guard_unavailable":
       return i18n.t(prefix + "localGuardUnavailable");
     case "stop_windows_profile_unverified":

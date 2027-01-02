@@ -1614,7 +1614,24 @@ export function resumeWindowsStopAttempt(a: StopAttempt) {
 
 const CODEX_STOP_ESCAPE_PATH = "/m/api/v1/codex/stop-escape";
 
+export interface StopRecoveryRead {
+  hostId: string;
+  turnId?: string;
+  damaged?: true;
+  checkId?: string;
+  attemptId?: string;
+}
+export interface PastStopGuard {
+  hostId: string;
+  sessionId: string;
+  turnId: string;
+  readReference: string;
+}
+
 export interface CodexStopEscapeSnapshot {
+  pastStopGuard?: PastStopGuard;
+  damagedCheckId?: string;
+  clearDamagedGuard?: { hostId: string; sessionId: string };
   /** Server-verified non-admission of the supplied old nonce; never a write receipt. */
   previousStopTargetNoLongerAdmissible?: string;
   stopAttempt?: StopAttempt;
@@ -1628,14 +1645,27 @@ export interface CodexStopEscapeSnapshot {
 export async function fetchCodexStopEscape(
   sessionId: string,
   signal?: AbortSignal,
-  previousStopReadReference?: string
+  previousStopReadReference?: string,
+  recovery?: StopRecoveryRead
 ): Promise<CodexStopEscapeSnapshot | null> {
   try {
     const r = await fetch(`${CODEX_STOP_ESCAPE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
       method: "GET",
-      ...(isStopReadReference(previousStopReadReference)
+      ...(recovery || isStopReadReference(previousStopReadReference)
         ? {
-            headers: { "X-Tuvis-Previous-Stop-Target": previousStopReadReference },
+            headers: {
+              ...(isStopReadReference(previousStopReadReference)
+                ? { "X-Tuvis-Previous-Stop-Target": previousStopReadReference }
+                : {}),
+              ...(recovery
+                ? {
+                    "X-Tuvis-Stop-Recovery": JSON.stringify(recovery).replace(
+                      /[^\x20-\x7e]/g,
+                      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")
+                    ),
+                  }
+                : {}),
+            },
             cache: "no-store" as const,
             redirect: "error" as const,
           }
@@ -1644,6 +1674,9 @@ export async function fetchCodexStopEscape(
     });
     if (!r.ok) return null;
     const raw = (await r.json()) as {
+      pastStopGuard?: PastStopGuard;
+      damagedCheckId?: string;
+      clearDamagedGuard?: { hostId: string; sessionId: string };
       previousStopTargetNoLongerAdmissible?: unknown;
       stopAttempt?: unknown;
       stopEscape?: StopEscapeInfo;
@@ -1667,6 +1700,37 @@ export async function fetchCodexStopEscape(
       return null;
     return {
       stopEscape: raw.stopEscape,
+      ...(recovery?.damaged &&
+      !raw.stopAttempt &&
+      !raw.clearDamagedGuard &&
+      !raw.stopEscape.available &&
+      !raw.stopEscape.target &&
+      typeof raw.damagedCheckId === "string" &&
+      /^r:[0-9a-f]{32}$/.test(raw.damagedCheckId)
+        ? { damagedCheckId: raw.damagedCheckId }
+        : {}),
+
+      ...(recovery?.damaged &&
+      !raw.stopAttempt &&
+      raw.stopEscape.available === false &&
+      !raw.stopEscape.target &&
+      raw.clearDamagedGuard?.hostId === recovery.hostId &&
+      raw.clearDamagedGuard?.sessionId === sessionId
+        ? { clearDamagedGuard: raw.clearDamagedGuard }
+        : {}),
+
+      ...(recovery &&
+      !recovery.attemptId &&
+      !raw.stopAttempt &&
+      raw.stopEscape.available === false &&
+      !raw.stopEscape.target &&
+      raw.pastStopGuard?.hostId === recovery.hostId &&
+      raw.pastStopGuard?.turnId === recovery.turnId &&
+      raw.pastStopGuard?.sessionId === sessionId &&
+      isStopReadReference(previousStopReadReference) &&
+      raw.pastStopGuard?.readReference === previousStopReadReference
+        ? { pastStopGuard: raw.pastStopGuard }
+        : {}),
       ...(isStopReadReference(previousStopReadReference) &&
       raw.previousStopTargetNoLongerAdmissible === previousStopReadReference &&
       raw.stopEscape.available === true &&
