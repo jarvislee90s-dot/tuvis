@@ -155,6 +155,9 @@ pub(crate) fn observe_narrow_candidate(
     Ok((result, route))
 }
 
+#[cfg(feature = "codex-ordinary-native")]
+type FreshClaimCheck = dyn FnOnce(&mut dyn FnMut()) -> bool + Send;
+
 /// Non-clonable dispatch authority; T4 supplies a fresh claim check and keeps cancellation /
 /// completion state. A cancelled or timed-out permit cannot start a late call.
 #[allow(dead_code)]
@@ -163,7 +166,7 @@ pub(crate) struct StopPermit {
     bound: Candidate,
     boundary: Arc<Boundary>,
     durable: Arc<crate::database::dao::codex_windows_stop_attempt::WriteBoundary>,
-    fresh: Box<dyn FnOnce(&mut dyn FnMut()) -> bool + Send>,
+    fresh: Box<FreshClaimCheck>,
 }
 #[allow(dead_code)]
 #[cfg(feature = "codex-ordinary-native")]

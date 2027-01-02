@@ -3,6 +3,7 @@
 // isolated reader/parser with real synthetic history); never use a live Desktop.
 use super::*;
 use crate::database::dao::codex_windows_stop_attempt::Refusal;
+use crate::remote::codex_ipc::HubEvent;
 use crate::remote::codex_native_queue_reader::protocol::{
     BusyBasis, BusyState, Expected, FileId, LocatedObject, MaybeAbsentObject, Nullable, Roots,
     SessionMetaExpectation, StopPending, StopPreProof, StopProof, StopTerminal, StopTurnAnchor,

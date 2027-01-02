@@ -4463,7 +4463,7 @@ fn stop239_read_scope_detail(
         host,
         key,
         runtime_generation: super::ordinary_dev_native_send::stop239_runtime_stamp(),
-        pid: s.pid as u32,
+        pid: s.pid,
     })
 }
 
@@ -4758,7 +4758,7 @@ async fn windows_ordinary_stop_preview_with_previous(
     let (hold, past, clean, _permit) = match tokio::time::timeout_at(deadline.into(), lookup).await
     {
         Ok(Ok(Ok(data))) => data,
-        Ok(Ok(Err(reason))) => return denied(&reason),
+        Ok(Ok(Err(reason))) => return denied(reason),
         _ => return denied("stop_state_busy"),
     };
     if let Some(hold) = hold {
@@ -4821,7 +4821,7 @@ async fn windows_ordinary_stop_preview_with_previous(
     // holding the same DeviceStore lock as claim. Otherwise a delayed GET could
     // publish a sibling nonce from a pre-claim no-hold observation after the
     // winning claim has retired its entire cohort.
-    let observed_pid = session.pid as u32;
+    let observed_pid = session.pid;
     let s = st.clone();
     let recheck = tokio::task::spawn_blocking(move || {
         use crate::database::dao::codex_windows_stop_attempt as stop;
