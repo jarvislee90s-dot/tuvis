@@ -5,6 +5,8 @@ The dashboard is Tuvis's main screen: sessions from eight AI coding tools on one
 
 ![Session dashboard](../img/dashboard.png)
 
+Tuvis distinguishes OpenCode cards by terminal window. If several windows show the same session, check which one you selected. An unknown title, summary or status does not establish that a session is empty or idle. A disconnected card can retain earlier content. Refresh its details after reconnecting. Switching sessions or closing a window leaves pending messages with their original target. See [mobile remote control](./08-mobile-remote.md) to recover them.
+
 ## Board layout
 
 - **Top-bar status summary**: "N sessions" on the left is the total card count; when items need your attention, a red "N pending" counter appears on the right.

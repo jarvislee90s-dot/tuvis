@@ -33,6 +33,7 @@ const form = {
 };
 let posts: string[];
 let failedWrites: string[];
+let idle: boolean;
 
 beforeEach(() => {
   sessionStorage.clear();
@@ -40,6 +41,7 @@ beforeEach(() => {
   MockEventSource.reset();
   posts = [];
   failedWrites = [];
+  idle = false;
   const setItem = Storage.prototype.setItem;
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
     if (key === actionAnchorStorageKey(sessionId)) {
@@ -75,10 +77,15 @@ beforeEach(() => {
               (key) => [key, { allowed: true, evidence: "contract", reasonCode: null }]
             )
           ),
+          operationDecisions: Object.fromEntries(
+            ["send", "permission_once", "permission_reject", "stop_session", "set_agent"].map(
+              (key) => [key, { compatibility: "supported", allowed: true, reasonCode: null }]
+            )
+          ),
           messages: [],
-          pending: [permission],
+          pending: idle ? [] : [permission],
           inbox: [],
-          runtimeState: "running",
+          runtimeState: idle ? "ready" : "running",
           files: {},
           route: "opencode_native",
           routeReasonCode: null,
@@ -179,6 +186,7 @@ describe("非发送动作恢复锚写入失败", () => {
   });
 
   it("切模式时阻止业务 POST 并提示存储失败", async () => {
+    idle = true;
     render(<OpenCodeNativePanel sessionId={sessionId} />);
     fireEvent.change(await screen.findByTestId("native-mode-select"), {
       target: { value: "plan" },

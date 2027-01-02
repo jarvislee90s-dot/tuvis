@@ -1,4 +1,6 @@
 // 六态 → 桌宠灯色差分推导（纯函数，spec §5）。卡片=状态展示，事件/未读=差分。
+import { displaySessionTitle, hasKnownStatus, openCodeWindowKey } from "@/lib/sessionWindow";
+import i18n from "@/i18n";
 import type { Session, SessionStatus } from "@/types/session";
 import { getAgentLabel } from "@/lib/agentBadge";
 
@@ -18,6 +20,8 @@ export interface PetEntry {
   prevColor: StatusColor | null;
   unread: boolean;
   title: string;
+  /** 展示缺失的标题时，保持原排序，避免切换语言改变前六张卡。 */
+  sortTitle?: string;
   lines: string[];
 }
 
@@ -81,14 +85,17 @@ function cardLines(color: StatusColor, session: Session): string[] {
   return [session.lastMessage ? truncate(session.lastMessage) : "运行中"];
 }
 
-/** 卡片题头与看板一致（问题 3）：工具名 + 项目文件夹 + 会话名/聊天 hash，
- *  如 "Kimi Code    core   session..."；无会话名时回退项目名 */
-export function cardTitle(session: Session): string {
+function formatCardTitle(session: Session, title: string | null): string {
   const agent = getAgentLabel(session.agentType, session.form);
   const parts = [agent, session.projectName];
-  const name = session.title || session.id.slice(0, 8);
+  const name = title || session.id.slice(0, 8);
   if (name) parts.push(name);
   return parts.filter(Boolean).join("    ");
+}
+
+/** 卡片题头与看板一致。原窗标题暂缺时不展示会话 ID。 */
+export function cardTitle(session: Session): string {
+  return formatCardTitle(session, displaySessionTitle(session, i18n.t));
 }
 
 export function computePetStatus(
@@ -107,8 +114,10 @@ export function computePetStatus(
   const events = { newWaiting: [] as string[], newCompletion: [] as string[] };
 
   for (const s of sessions) {
+    if (!hasKnownStatus(s)) continue;
+    const id = openCodeWindowKey(s) ?? s.id;
     const color = statusColor(s.status);
-    const p = prev?.[s.id];
+    const p = prev?.[id];
     const completion = !first && !!p?.prevColor && p.prevColor !== "green" && color === "green";
     // P2-6（issue #34）：首帧消费后端权威未读——宠物窗口重建/兔维斯 重启后既存未读卡
     // 没有本地转绿差分可回放，只能靠 payload 的 unread 点亮（此前 first 强制 false
@@ -118,15 +127,16 @@ export function computePetStatus(
     const light: PetLight | null =
       color === "red" ? "waiting" : color === "yellow" ? "running" : unread ? "done" : null;
     const title = cardTitle(s);
-    state[s.id] = {
+    state[id] = {
       light,
       prevColor: color,
       unread,
       title,
+      sortTitle: s.title?.trim() ? title : formatCardTitle(s, s.title),
       lines: cardLines(color, s),
     };
-    if (completion) events.newCompletion.push(s.id);
-    if (!first && color === "red" && p?.prevColor !== "red") events.newWaiting.push(s.id);
+    if (completion) events.newCompletion.push(id);
+    if (!first && color === "red" && p?.prevColor !== "red") events.newWaiting.push(id);
   }
 
   // 会话从 payload 消失（终端/APP 关闭）→ 立即清卡，与看板行为一致（T1 收敛）：
@@ -156,7 +166,9 @@ export function cardsFromState(state: PetStatusState): PetCard[] {
       unread: e.unread,
     }))
     .sort(
-      (a, b) => LIGHT_RANK[a.light] - LIGHT_RANK[b.light] || a.title.localeCompare(b.title, "zh")
+      (a, b) =>
+        LIGHT_RANK[a.light] - LIGHT_RANK[b.light] ||
+        (state[a.id].sortTitle ?? a.title).localeCompare(state[b.id].sortTitle ?? b.title, "zh")
     );
 }
 

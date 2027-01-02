@@ -13,8 +13,8 @@
 //
 // 端点交付（约束 2，禁止端口扫描）：插件在 setup 时把 {pid, boot, port} 自述写入
 // ~/.tuvis/opencode-tui/<pid>.json（0600，目录 0700）；兔维斯侧只读该登记文件。
-// 尽力清理：cleanup 时删除登记文件与探针控制文件（SIGKILL 等异常退出由兔维斯侧
-// 残迹清理兜底）。
+// 新版还必须持有 <pid>.<boot>.live 的同内容凭证。退出只撤自己的凭证，
+// 共享指针可残留，不能据此判断在场。探针控制文件由 Rust 写门按轮清理。
 //
 // 只读边界（H03 收窄）：**除探针会话 ack 标题外不写任何 OpenCode 数据**——
 // 不驱动路由导航（router.navigate 契约不触碰）、不订阅事件、不写用户会话/配置。
@@ -40,6 +40,7 @@
 //   复验 E1/E1c（H02 结论速览 9）。
 
 import http from "node:http";
+import tty from "node:tty";
 import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -70,15 +71,14 @@ export default {
     }
     // 同一 TUI 进程可能复用模块并再次 setup，每次启用都需要独立身份。
     const BOOT = crypto.randomUUID();
+    let retired = false;
     // Windows 只做观察（看板读取）：原生 echo-challenge 不属于已验证旧终端能力，
     // 不得在 Windows 写探针会话标题。macOS 保留原生 ack 循环。
     const nativeEchoSupported = process.platform !== "win32";
     let installRoot = null;
-    if (!nativeEchoSupported) {
-      try {
-        installRoot = path.resolve(fileURLToPath(import.meta.url), "../../..");
-      } catch {} // 无本地资产路径时不冒充已加载某个目录。
-    }
+    try {
+      installRoot = path.resolve(fileURLToPath(import.meta.url), "../../..");
+    } catch {} // 无本地资产路径时不冒充已加载某个目录。
     // 探针控制文件缓存（每 tick 重读，文件极小；写门每轮 challenge 前重写 → 自愈陈旧）。
     function readProbeControl() {
       try {
@@ -110,6 +110,7 @@ export default {
     // 授权复核（I5/I6）：控制文件仍在场 ∧ 仍是同一轮次 ∧ 进程代际匹配 ∧ 未过期。
     // 写 ack 前调用一次；不符 = 授权已被撤销/换轮/过期 → 放弃本 tick。
     function authorizedFor(control, nonce) {
+      if (retired) return false;
       const current = readProbeControl();
       if (!current) return false; // 已撤销（轮次结束）
       if (current.expectPid !== process.pid) return false;
@@ -196,57 +197,63 @@ export default {
           route = null; // 读失败 → route=null → 消费侧按「未知」处理（不冒充首页）
         }
         res.writeHead(200, { "content-type": "application/json" });
-        const observation = { route, at: Date.now() };
+        const observation = { route, at: Date.now(), pid: process.pid, boot: BOOT, lease: true };
         if (!nativeEchoSupported) {
-          // 取实际加载的资产位置，不以 Tuvis 或 TUI 的配置环境变量推测。
-          observation.installRoot = installRoot;
-          if (/^[a-f0-9]{64}$/.test(loadedId)) observation.loadedId = loadedId;
-          observation.boot = BOOT;
-          observation.pid = process.pid;
+          // 每次读当前宿主，不缓存 setup 时的输入输出状态。
+          try {
+            observation.tty = { stdin: tty.isatty(0), stdout: tty.isatty(1) };
+          } catch {
+            observation.tty = null;
+          }
         }
+        // 双端只报实际加载模块的身份，不回读磁盘或猜测配置目录。
+        observation.installRoot = installRoot;
+        if (/^[a-f0-9]{64}$/.test(loadedId)) observation.loadedId = loadedId;
         res.end(JSON.stringify(observation));
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
       res.end("{}");
     });
-    let registered = null;
+    const pointer = `${REGISTRATION_DIR}/${process.pid}.json`;
+    const live = `${REGISTRATION_DIR}/${process.pid}.${BOOT}.live`;
+    let published = false;
+    function retireLease() {
+      if (!published) return;
+      try {
+        fs.rmSync(live, { force: true });
+        published = false;
+      } catch {}
+    }
     server.listen(0, "127.0.0.1", () => {
+      if (retired) return;
       const port = server.address().port;
+      const temporary = `${live}.tmp`;
+      let pending = false;
       try {
         fs.mkdirSync(REGISTRATION_DIR, { recursive: true, mode: 0o700 });
-        registered = `${REGISTRATION_DIR}/${process.pid}.json`;
-        fs.writeFileSync(
-          registered,
-          JSON.stringify({ pid: process.pid, boot: BOOT, port, at: Date.now() }),
-          { mode: 0o600 }
-        );
-        fs.chmodSync(registered, 0o600);
+        const bytes = JSON.stringify({ pid: process.pid, boot: BOOT, port, at: Date.now(), lease: true });
+        fs.writeFileSync(live, bytes, { mode: 0o600, flag: "wx" });
+        published = true;
+        fs.writeFileSync(temporary, bytes, { mode: 0o600, flag: "wx" });
+        pending = true;
+        fs.renameSync(temporary, pointer);
       } catch {
-        registered = null; // 登记写失败：观察不可达，消费侧保持「未知」
+        retireLease();
+        if (pending) {
+          try {
+            fs.rmSync(temporary, { force: true });
+          } catch {}
+        }
       }
     });
     return () => {
+      retired = true;
       if (typeof ackTimer !== "undefined" && ackTimer) {
         clearInterval(ackTimer);
       }
-      if (registered) {
-        try {
-          // Windows 热重载可能先登记后继实例。旧实例只能撤销自己的 boot。
-          if (
-            nativeEchoSupported ||
-            JSON.parse(fs.readFileSync(registered, "utf8")).boot === BOOT
-          ) {
-            fs.rmSync(registered, { force: true });
-          }
-        } catch {}
-      }
-      // 仅 echo-challenge 路径接触探针控制文件。
-      if (nativeEchoSupported) {
-        try {
-          fs.rmSync(`${REGISTRATION_DIR}/${process.pid}${PROBE_CONTROL_SUFFIX}`, { force: true });
-        } catch {}
-      }
+      // 即使后继恰在此处发布，前任也只能删除自己的 boot 专属文件。
+      retireLease();
       try {
         server.close();
       } catch {}

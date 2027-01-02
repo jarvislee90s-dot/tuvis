@@ -13,8 +13,17 @@
 //   窗口耗尽或遇确定性错误才上报 error（见 readBusy / readFailed 文档）。
 // - 不接管轮询：首批只有修订号事件流；断流后按固定退避重连，每次重连成功/失败都只是
 //   一次只读重拉，不做「失败即提交」的任何补偿动作。
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useReducer,
+} from "react";
 import { ApiError } from "./api";
+import { currentPairingEpoch } from "./pairing-epoch";
 import {
   OPENCODE_NATIVE_EVENTS_PATH,
   fetchOpenCodeView,
@@ -40,9 +49,17 @@ function isTransientReadBusyError(e: unknown): e is ApiError {
 export interface UseOpenCodeNativeResult {
   /** 最近一次成功读取的权威投影；null = 尚未读到（加载中 / 拉取失败）。 */
   view: PublicNativeView | null;
+  /** 本次视图读请求发起时的配对代际，不以回包时的配对补签旧读。 */
+  viewPairingEpoch: number | undefined;
+  /** 读取开始后原窗曾失联，旧快照不能证明消息为空或授权新写。 */
+  staleWindowRead: boolean;
+  /** 已证失效的旧绑定在重读失败后仍不能用于文件读取。 */
+  fileBindingInvalidated: boolean;
   /** 最近一次读取的错误（清除时机 = 下一次成功读取）；null = 无错误。静默重试
    *  窗口内的瞬态「读忙」不入此字段（见 readBusy）。 */
   error: ApiError | null;
+  /** 仅供诊断：同一展示作用域的读失败，配对代次由面板再核对。静默读忙不展示阶段。 */
+  diagnosticFailure: { pairingEpoch: number; error: ApiError; busy: boolean } | null;
   /** 瞬态「读忙」（503 `OC_READ_BUSY`）静默重试中：true = 5 秒窗口内正在退避重读。
    *  此时 error 保持 null、当前 view 保留，但写入口必须照常锁定（见 readFailed）。 */
   readBusy: boolean;
@@ -53,6 +70,9 @@ export interface UseOpenCodeNativeResult {
   readFailed: boolean;
   /** 手动只读重拉（SSE 事件 / 断线 / 用户点击「重新读取」共用同一出口）。 */
   refresh: () => void;
+  /** 单次确认失效后，必须等强制重读（或其后续重试）成功，原视图不能再授权。 */
+  refreshPreviousDispatch: () => void;
+  dispatchRefreshPending: boolean;
   /** 用户显式确认后重新选择当前目标；失败时保留原视图和绑定。 */
   reselect: (bindingToken: string, routeVersion?: number) => Promise<boolean>;
 }
@@ -63,16 +83,56 @@ export default function useOpenCodeNative(
   onSnapshot?: (view: PublicNativeView) => void,
   initialBindingToken?: string | null,
   initialRouteVersion?: number,
-  windowIdentity?: string
+  windowIdentity?: string,
+  windowDetached = false,
+  windowReadEpoch = 0
 ): UseOpenCodeNativeResult {
   const snapshotCallback = useRef(onSnapshot);
   useEffect(() => {
     snapshotCallback.current = onSnapshot;
   }, [onSnapshot]);
-  const [view, setView] = useState<PublicNativeView | null>(null);
-  const [error, setError] = useState<ApiError | null>(null);
-  /** 瞬态读忙静默重试中（对外的只读展示态；写门由 readFailed 合并判定）。 */
-  const [readBusy, setReadBusy] = useState(false);
+  const [dispatchRefreshPending, setDispatchRefreshPending] = useState(false);
+  // 每次失联、恢复都换一个展示标记。读取在发起时捕获标记，晚到的视图仍按原规则
+  // 采纳，但不能续用旧空结论或授权新写。原窗失联代次也覆盖同批复联，不进入订阅或刷新依赖。
+  const displayScope = useMemo(
+    () => ({ sessionId, windowIdentity, windowDetached, windowReadEpoch }),
+    [sessionId, windowIdentity, windowDetached, windowReadEpoch]
+  );
+  const displayScopeRef = useRef(displayScope);
+  useLayoutEffect(() => {
+    displayScopeRef.current = displayScope;
+  }, [displayScope]);
+  const [snapshot, setSnapshot] = useState<{
+    view: PublicNativeView;
+    scope: typeof displayScope;
+    pairingEpoch: number;
+  } | null>(null);
+  type ReadFailure = {
+    scope: typeof displayScope;
+    pairingEpoch: number;
+    error: ApiError;
+    busy: boolean;
+  };
+  // 旧错误仍参与写门、文件失权与恢复，只按请求发起代次筛选诊断。
+  const [{ failure, fileBindingInvalidated }, setFailure] = useReducer(
+    (
+      previous: { failure: ReadFailure | null; fileBindingInvalidated: boolean },
+      next: ReadFailure | null
+    ) => ({
+      failure: next,
+      fileBindingInvalidated:
+        next !== null &&
+        (previous.fileBindingInvalidated ||
+          next.error.status === 403 ||
+          next.error.status === 404 ||
+          next.error.status === 409),
+    }),
+    { failure: null, fileBindingInvalidated: false }
+  );
+  const error = failure?.error ?? null;
+  const [busyFailure, setBusyFailure] = useState<ReadFailure | null>(null);
+  const readBusy = busyFailure !== null;
+  const diagnosticFailure = busyFailure ?? failure;
   const [binding, setBinding] = useState<string | null>(null);
   const bindingRef = useRef<string | null>(null);
   /** 代际：换会话/关闭/卸载 +1；迟到响应按代际作废（不写 state） */
@@ -93,7 +153,7 @@ export default function useOpenCodeNative(
   }>({ timer: null, deadlineTimer: null, deadlineAt: null, attempt: 0 });
   /** 最近一次「读忙」的原始错误：截止时间到点时原样上报（错误条显示 OC_READ_BUSY），
    *  不凭空造一个码，也不把主动 abort 误报成网络失败。 */
-  const busyErrorRef = useRef<ApiError | null>(null);
+  const busyErrorRef = useRef<ReadFailure | null>(null);
   const selectingRef = useRef(false);
   /** 当前会话（回调闭包里读 ref，避免依赖项抖动） */
   const sessionRef = useRef(sessionId);
@@ -137,7 +197,7 @@ export default function useOpenCodeNative(
   /** 清空瞬态读忙重试（ref + readBusy 状态）：幂等；下一次「读忙」重新计 5 秒。 */
   const clearReadBusyRetry = useCallback(() => {
     cancelReadBusyRetry();
-    setReadBusy(false);
+    setBusyFailure(null);
   }, [cancelReadBusyRetry]);
 
   /** 单次只读重拉：成功后清错误；失败（含受控拒绝）保留上一份视图。 */
@@ -156,9 +216,13 @@ export default function useOpenCodeNative(
       const ctrl = new AbortController();
       inflightRef.current = ctrl;
       const sid = sessionRef.current;
+      const scope = displayScopeRef.current;
+      const pairingEpoch = currentPairingEpoch();
+      const setError = (error: ApiError) => setFailure({ scope, pairingEpoch, error, busy: false });
       fetchOpenCodeView(sid, ctrl.signal, bindingRef.current, windowRef.current)
         .then((next) => {
           if (generation !== generationRef.current || inflightRef.current !== ctrl) return; // 旧代际：不落地
+          if (next.sessionId !== sid) return; // 错会话响应：不落地
           // 已收到权威响应（含随后才发现的绑定/版本不符）：静默读忙重试到此为止。
           clearReadBusyRetry();
           if (
@@ -222,8 +286,11 @@ export default function useOpenCodeNative(
             pendingRevisionRef.current = null;
           }
           snapshotCallback.current?.(next);
-          setView(next);
-          setError(null);
+          // 仅通过当前代际及 inflightRef 校验的 GET 可结束等待。重选若正进行，
+          // pendingReloadRef 会在重选后另读一次，不能用较早发起的重选结果解锁。
+          setDispatchRefreshPending(false);
+          setSnapshot({ view: next, scope, pairingEpoch });
+          setFailure(null);
         })
         .catch((e: unknown) => {
           if (generation !== generationRef.current || inflightRef.current !== ctrl) return;
@@ -237,13 +304,14 @@ export default function useOpenCodeNative(
           // true，全部写入口照常锁定）。退避 300→600→1000ms 单飞串行；窗口耗尽后
           // 才停止重试并按确定性错误上报（面板出红框 +「重新读取」）。
           if (isTransientReadBusyError(e)) {
+            const busyFailure = { scope, pairingEpoch, error: e, busy: true };
+            busyErrorRef.current = busyFailure;
             const retry = readRetryRef.current;
             const now = Date.now();
             // C1：首次读忙锁定单一绝对截止时间（后续每拍共用同一 deadline）。
             if (retry.deadlineAt === null) {
               retry.deadlineAt = now + OPENCODE_NATIVE_READ_BUSY_WINDOW_MS;
               retry.attempt = 0;
-              busyErrorRef.current = e;
               retry.deadlineTimer = setTimeout(() => {
                 retry.deadlineTimer = null;
                 // 代际令牌：切会话/关闭启用/卸载后旧截止定时器即使漏清也不落地。
@@ -251,14 +319,14 @@ export default function useOpenCodeNative(
                 // 到点主动 abort 在途 fetch（最后一拍可能还在途），清定时器，
                 // readBusy 收敛为 error；写入口保持锁定（error !== null）。
                 inflightRef.current?.abort();
-                const busyError = busyErrorRef.current ?? e;
+                const latestBusy = busyErrorRef.current ?? busyFailure;
                 clearReadBusyRetry();
-                setError(busyError);
+                setFailure({ ...latestBusy, busy: false });
               }, OPENCODE_NATIVE_READ_BUSY_WINDOW_MS);
             }
             const remaining = retry.deadlineAt - now;
             if (remaining > 0) {
-              setReadBusy(true);
+              setBusyFailure(busyFailure);
               // 单飞：已有退避在排就不叠加（多次读失败共用同一条重试链）。
               if (retry.timer === null) {
                 const step = Math.min(
@@ -344,6 +412,12 @@ export default function useOpenCodeNative(
     load(true);
   }, [enabled, load]);
 
+  const refreshPreviousDispatch = useCallback(() => {
+    if (!enabled) return;
+    setDispatchRefreshPending(true);
+    load(true);
+  }, [enabled, load]);
+
   const reselect = useCallback(
     async (bindingToken: string, routeVersion?: number): Promise<boolean> => {
       if (!enabled || !bindingToken || selectingRef.current) return false;
@@ -356,6 +430,9 @@ export default function useOpenCodeNative(
       inflightRef.current?.abort();
       const ctrl = new AbortController();
       inflightRef.current = ctrl;
+      const scope = displayScopeRef.current;
+      const pairingEpoch = currentPairingEpoch();
+      const setError = (error: ApiError) => setFailure({ scope, pairingEpoch, error, busy: false });
       try {
         const next = await fetchOpenCodeView(
           sessionRef.current,
@@ -364,6 +441,7 @@ export default function useOpenCodeNative(
           windowRef.current
         );
         if (generation !== generationRef.current || inflightRef.current !== ctrl) return false;
+        if (next.sessionId !== sessionRef.current) return false;
         if (
           next.bindingToken !== bindingToken ||
           (routeVersion !== undefined && next.routeVersion !== routeVersion)
@@ -386,8 +464,8 @@ export default function useOpenCodeNative(
         if (pendingRevisionRef.current !== null) pendingReloadRef.current = true;
         pendingRevisionRef.current = null;
         snapshotCallback.current?.(next);
-        setView(next);
-        setError(null);
+        setSnapshot({ view: next, scope, pairingEpoch });
+        setFailure(null);
         return true;
       } catch (error) {
         if (
@@ -424,8 +502,9 @@ export default function useOpenCodeNative(
     pendingRevisionRef.current = null;
     // 切会话 / 关闭启用 / 换窗口 / 换绑定：旧目标的瞬态读忙重试必须作废。
     clearReadBusyRetry();
-    setView(null);
-    setError(null);
+    setDispatchRefreshPending(false);
+    setSnapshot(null);
+    setFailure(null);
     initialVersionRef.current = initialRouteVersion;
     bindingRef.current = initialBindingToken ?? null;
     setBinding(initialBindingToken ?? null);
@@ -524,11 +603,17 @@ export default function useOpenCodeNative(
   );
 
   return {
-    view,
+    diagnosticFailure: diagnosticFailure?.scope === displayScope ? diagnosticFailure : null,
+    view: snapshot?.view ?? null,
+    viewPairingEpoch: snapshot?.pairingEpoch,
+    staleWindowRead: snapshot !== null && snapshot.scope !== displayScope,
+    fileBindingInvalidated: windowIdentity !== undefined && fileBindingInvalidated,
     error,
     readBusy,
     readFailed: error !== null || readBusy,
     refresh,
+    refreshPreviousDispatch,
+    dispatchRefreshPending,
     reselect,
   };
 }

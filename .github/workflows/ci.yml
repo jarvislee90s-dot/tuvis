@@ -215,6 +215,11 @@ jobs:
   opencode-macos:
     name: OpenCode macOS regression
     runs-on: macos-15-intel
+    # 原生归属测试复制并启动整个 libtest 二进制，再真读其 SHA-256。
+    # 同 Backend Checks 的 test profile：去除无关调试信息，保留 debug_assertions、
+    # 未优化测试代码、真实进程/摘要和所有 freshness、归属、耗时断言。
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.backend == 'true'
     steps:
@@ -229,10 +234,109 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:mobile
+      - name: Compile macOS OpenCode libtests
+        working-directory: src-tauri
+        run: |
+          # JSON 产物记录走 stdout，真实 compiler diagnostics 仍由 Cargo 渲染到 stderr。
+          cargo test --locked --features opencode-coordinator-tests --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tuvis-opencode-libtests.jsonl"
+
+      # 先编译独立的小型真实 scope 服务（单独 target-dir/lock，依赖已经由主工程下载）。
+      - name: Compile isolated OpenCode scope service
+        working-directory: src-tauri
+        run: cargo build --locked --offline --manifest-path tests/fixtures/opencode-native/scope-service/Cargo.toml --target-dir target/opencode-scope-fixture
+
+      # 仅使用 Cargo 本次报告的编译产物路径，禁止猜测 target/debug/deps。
+      # 单例最多 5 分钟；其失败暂不阻断原有测试。仅已执行的单例失败维持红灯，
+      # 诊断工具未能运行该单例时则明确记为 unavailable，不替代原有测试门禁。
+      - name: Measure real window admission on this Intel build
+        id: mac_scope_probe
+        timeout-minutes: 5
+        continue-on-error: true
+        working-directory: src-tauri
+        env:
+          TUVIS_TEST_SCOPE_CLOCK: "1"
+        run: |
+          set -euo pipefail
+          uname -m; sw_vers -productVersion; rustc -V
+          harness="$(python3 - "$RUNNER_TEMP/tuvis-opencode-libtests.jsonl" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          manifest = Path("Cargo.toml").resolve()
+          source = (manifest.parent / "src/lib.rs").resolve()
+          def same_path(value, expected):
+              if not isinstance(value, str):
+                  return False
+              path = Path(value)
+              return path.is_absolute() and path.resolve() == expected
+
+          artifacts = set()
+          completed = False
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              for line in stream:
+                  event = json.loads(line)
+                  if event.get("reason") == "build-finished":
+                      completed = event.get("success") is True
+                  if (
+                      event.get("reason") == "compiler-artifact"
+                      and same_path(event.get("manifest_path"), manifest)
+                      and event["target"]["name"] == "multi_agents_manager_lib"
+                      and same_path(event["target"]["src_path"], source)
+                      and event["profile"]["test"] is True
+                      and isinstance(event.get("executable"), str)
+                  ):
+                      artifacts.add(event["executable"])
+          if not completed or len(artifacts) != 1:
+              sys.exit("Expected exactly one current libtest executable from a successful Cargo build")
+          executable = Path(artifacts.pop())
+          if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+              sys.exit("Cargo libtest executable is not available")
+          print(executable)
+          PY
+          )"
+          case_name="services::opencode_native::macos_m4_n4::window_scope_tests::file_delivery::r3_files_changed_binding_after_read"
+          # 固定阶段、时间与计数，不输出合成夹具的完整视图。
+          python3 - "$harness" "$case_name" <<'PY' 2>&1 |
+          import os, signal, subprocess, sys
+          # 在 runner 5 分钟兜底之前结束诊断进程组，超时仍按失败退出。
+          probe = subprocess.Popen(
+              [sys.argv[1], sys.argv[2], "--exact", "--test-threads=1", "--nocapture"],
+              start_new_session=True,
+          )
+          try:
+              status = probe.wait(timeout=180)
+          except subprocess.TimeoutExpired:
+              try:
+                  os.killpg(probe.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              probe.wait()
+              sys.exit("error: exact macOS diagnostic exceeded 180 seconds")
+          sys.exit(status if status >= 0 else 128 - status)
+          PY
+            awk -v output="$GITHUB_OUTPUT" '
+              /^running [0-9]+ tests?$/ && !seen{count=$2; ran=($2==1); seen=1; print; fflush()}
+              match($0, /MAC_SCOPE fixture_binary_bytes=[0-9]+$/){
+                fixture=1; print substr($0,RSTART,RLENGTH); fflush()
+              }
+              match($0, /MAC_SCOPE phase=[a-z_]+ elapsed_ms=[0-9]+ observation_age_ms=(Some\(-?[0-9]+\)|None)$/){
+                print substr($0,RSTART,RLENGTH); fflush()
+              }
+              /^test result:|^error: exact macOS diagnostic exceeded 180 seconds$/{print; fflush()}
+              END{
+                print "MAC_SCOPE exact_test_count=" (count == "" ? "unknown" : count)
+                print "ran_exact=" (ran ? "true" : "false") >> output
+                if (!ran || !fixture) exit 1
+              }'
+
       - name: Run macOS OpenCode tests
+        id: mac_opencode_scope
         working-directory: src-tauri
         run: |
           cargo test --locked --features opencode-coordinator-tests --lib opencode_native -- --test-threads=4
+
+      - name: Run macOS OpenCode follow-up tests
+        working-directory: src-tauri
+        run: |
           cargo test --locked --features opencode-coordinator-tests --lib close_does_not_kill_opencode
           cargo test --locked --features opencode-coordinator-tests --test opencode_native_remote --test opencode_pin_readonly --test opencode_attachment_binding_regression
 
@@ -243,6 +347,20 @@ jobs:
       - name: Check macOS Release with codex-ordinary-native
         working-directory: src-tauri
         run: cargo check --locked --release --features codex-ordinary-native
+
+      # 不让额外的独立 fixture 自测抢先阻断原 native suite。
+      - name: Verify isolated OpenCode physical fixture
+        working-directory: src-tauri
+        run: cargo test --locked --offline --manifest-path tests/fixtures/opencode-native/scope-service/Cargo.toml --target-dir target/opencode-scope-fixture --test physical_service -- --nocapture
+
+      - name: Report unavailable macOS diagnostic
+        if: ${{ !cancelled() && steps.mac_scope_probe.outcome != 'success' && steps.mac_scope_probe.outputs.ran_exact != 'true' }}
+        run: echo '::warning::macOS diagnostic unavailable (exact test not executed); only the original full suite is authoritative'
+
+      # 原生单例有执行证据但失败/超时/未完成应有标记：不放行真正的原生负证据。
+      - name: Enforce failed macOS diagnostic when actually executed
+        if: ${{ !cancelled() && steps.mac_scope_probe.outcome != 'success' && steps.mac_scope_probe.outputs.ran_exact == 'true' }}
+        run: exit 1
 
   build:
     name: Build verification

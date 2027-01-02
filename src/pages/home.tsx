@@ -48,6 +48,7 @@ import { LegacySkillMigrationDialog } from "@/components/resources/LegacySkillMi
 import { ToolFilterChips } from "@/components/sessions/ToolFilterChips";
 import { AGENT_BADGE } from "@/lib/agentBadge";
 import { filterByAgent, loadToolFilter, saveToolFilter, type ToolFilter } from "@/lib/toolFilter";
+import { hasKnownStatus } from "@/lib/sessionWindow";
 import type { WorkspaceTab } from "@/types/workspace";
 
 export default function HomePage() {
@@ -67,8 +68,10 @@ export default function HomePage() {
   // 快照值本身不参与渲染（故不做 useMemo，列表长度仅个位数）
   useSyncExternalStore(subscribePendingSessions, getPendingSessionsVersion);
   const visibleSessions = applyPendingSessions(sessions);
-  const visibleTotalCount = visibleSessions.length;
-  const visibleWaitingCount = visibleSessions.filter((s) => s.status === "waiting").length;
+  const visibleTotalCount = visibleSessions.filter((s) => !s.windowDisconnected).length;
+  const visibleWaitingCount = visibleSessions.filter(
+    (s) => hasKnownStatus(s) && s.status === "waiting"
+  ).length;
 
   // 按工具筛选（2026-10-11）：单选 chips + localStorage 记忆（重启保持上次选择，
   // 首次默认「全部」）；纯筛选不动排序，计数条保持全量口径（与移动端 Board 一致）
@@ -86,7 +89,7 @@ export default function HomePage() {
   // 生命周期——普通未读卡只标已读（卡面保留）、数据驱动绿卡/已读卡整卡移除；
   // 命令结算走 `settleSessionMutation`（applied=false 由 epoch 门控，超时回滚）。
   const finishedCards = visibleSessions.filter(
-    (s) => s.status === "idle" || s.status === "finished"
+    (s) => hasKnownStatus(s) && (s.status === "idle" || s.status === "finished")
   );
   const clearFinishedCards = async () => {
     if (finishedCards.length === 0) return;
@@ -98,6 +101,7 @@ export default function HomePage() {
           agentType: s.agentType,
           sessionId: s.id,
           status: s.status,
+          windowIdentity: s.windowIdentity,
           instanceId: s.dshInstanceId,
         })),
       });

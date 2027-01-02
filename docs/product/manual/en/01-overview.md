@@ -23,7 +23,7 @@ Tuvis supports eight AI coding tools today. Each tool differs in how open it is,
 | MCP management                | ✅ JSON     | ✅ TOML         | ✅ JSONC                                    | ✅ JSON   | ✅ JSON   | ✅ JSON subtree | ❌          | ✅ JSON  |
 | Mobile · message viewing      | ✅          | ✅              | ✅                                          | ✅        | ✅        | ✅            | ✅            | ❌       |
 | Mobile · file preview         | ✅          | ✅              | ✅                                          | ✅        | ✅        | ✅            | ✅            | ❌       |
-| Mobile · sending & remote control | ✅ terminal injection | ✅ CLI injection / APP Desktop IPC | ✅ native channel (per-operation on Windows) | ✅ terminal injection | ❌ | ✅ official bridge | ✅ native channel | ❌ |
+| Mobile · sending & remote control | ✅ terminal injection | ✅ CLI injection / APP Desktop IPC | ✅ native channel (checked per window and action) | ✅ terminal injection | ❌ | ✅ official bridge | ✅ native channel | ❌ |
 | Mobile · session creation     | 🧪          | 🧪              | ✅ native on macOS / managed launch on Windows | 🧪     | ❌        | ❌            | ❌            | ❌       |
 | Token usage collection        | ✅          | ✅              | ✅                                          | ✅        | ✅        | ✅            | ✅            | ❌       |
 

@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
-import { sessionIdentityKey, windowGeneration } from "./board-logic";
+import { sessionIdentityKey, unknownWindow, windowGeneration } from "./board-logic";
 import PairPage from "./PairPage";
 import RemoteSettings from "./RemoteSettings";
 import SessionDetail, { type SessionDetailPresentation, type WindowHeader } from "./SessionDetail";
@@ -67,6 +67,7 @@ import {
 } from "./workspace-layout";
 import BoardSplitHandle from "./BoardSplitHandle";
 import i18n from "@/i18n";
+import { displaySessionTitle } from "@/lib/sessionWindow";
 import type { Session } from "@/types/session";
 
 /** Session 字段全为原始值（string|number|boolean|null）→ 逐字段浅比较即全等。
@@ -255,6 +256,9 @@ export default function App() {
   // 内容保持原 windowIdentity 命名空间，绝不与新窗混用。活匹配回来（用户重选
   // 成功后同 id + 新 windowIdentity 的 live 行出现）即清除；返回看板也清除。
   const [windowDetached, setWindowDetached] = useState(false);
+  // 失联只淘汰原窗口的读取，避免邻窗的失联同时清掉其它工作区的预览。
+  const [windowReadEpochs, setWindowReadEpochs] = useState<Record<string, number>>({});
+  const nextWindowReadEpoch = useRef(0);
   // 用户显式重选成功后由面板回调：当拍 sessions 里可能还没有新窗的 live 行，
   // 记下目标 windowIdentity，下一拍 handleSessionsChanged 据此从 selected.id 的
   // 行里找新窗替换（找不到则保持 detached 等下一拍，绝不按裸 SID 静默切换）。
@@ -327,17 +331,13 @@ export default function App() {
   const [windowHeader, setWindowHeader] = useState<WindowHeader | null>(null);
   const header = windowHeader?.key === activeWorkspaceKey ? windowHeader : null;
   const windowScoped = selected?.windowIdentity !== undefined;
+  const headerTitle = selected && displaySessionTitle(selected, i18n.t);
   const headerProject =
     header?.project ||
     selected?.projectName ||
     (windowScoped ? i18n.t("mobile.status.windowLabel", { pid: selected?.pid }) : "");
   const windowUnknown =
-    header?.unknown ??
-    (windowScoped &&
-      !(
-        (selected as Session & { runtimeStateKnown?: boolean }).runtimeStateKnown ??
-        selected?.lastActivityAt !== ""
-      ));
+    windowDetached || (header?.unknown ?? (selected !== null && unknownWindow(selected)));
   const subscribeWorkspace = useCallback(
     (onChange: () => void) => {
       if (activeWorkspaceKey === null) return () => {};
@@ -720,7 +720,7 @@ export default function App() {
       }
       selectedRef.current = session;
       detachedRebindRef.current = null;
-      setWindowDetached(false);
+      setWindowDetached(session.windowDisconnected === true);
       setSelected(session);
       setConversationAttention(false);
       // 入场按点击当下的实际容器与根字号复核，不能沿用固定 880/1200 或旧倍率快照。
@@ -775,6 +775,7 @@ export default function App() {
       readingReturn: null,
     }));
     setWorkspaceStore(createWorkspaceStore());
+    setWindowReadEpochs({});
   }, []);
 
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
@@ -895,6 +896,27 @@ export default function App() {
     setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
     applyRemoteTheme();
   }, []);
+  // 同批内失联又复联时，最终展示仍是原窗，但批次前发起的读取已不能授权。
+  // 只保留最新已接收全量快照里的在场窗口。消失即丢弃代次；即便用户正在看
+  // 其它窗口，原窗再次出现也拿到新代次。相同快照复用状态，历史窗口不积累。
+  const handleAcceptedSnapshot = useCallback((sessions: Session[]) => {
+    const live = new Set(
+      sessions
+        .filter(
+          (row) => row.agentType === "opencode" && row.windowIdentity && !row.windowDisconnected
+        )
+        .map(sessionIdentityKey)
+    );
+    const epoch = ++nextWindowReadEpoch.current;
+    setWindowReadEpochs((previous) => {
+      if (
+        Object.keys(previous).length === live.size &&
+        [...live].every((key) => previous[key] !== undefined)
+      )
+        return previous;
+      return Object.fromEntries([...live].map((key) => [key, previous[key] ?? epoch]));
+    });
+  }, []);
   // Board 每拍数据上报（回调引用稳定）：按会话身份找回活会话替换 selected。
   // 已绑定窗口下卡保留只读详情，不拿旧快照或同 SID 的兄弟窗口补位。
   // 字段全等 → 复用旧引用（React bail out，零重渲染）
@@ -906,6 +928,7 @@ export default function App() {
     const reboundWindow = detachedRebindRef.current;
     const live = sessions.find(
       (s) =>
+        !s.windowDisconnected &&
         s.agentType === prev.agentType &&
         s.id === prev.id &&
         (s.agentType !== "opencode" ||
@@ -1134,8 +1157,10 @@ export default function App() {
               {hasSelection && selected !== null ? (
                 <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
                   {headerProject}
-                  {windowUnknown ? ` · ${i18n.t("mobile.status.windowUnknown")}` : ""}
-                  {selected.title ? ` · ${selected.title}` : ""}
+                  {windowUnknown
+                    ? ` · ${i18n.t(windowDetached ? "sessions.disconnected" : "mobile.status.windowUnknown")}`
+                    : ""}
+                  {headerTitle ? ` · ${headerTitle}` : ""}
                 </span>
               ) : (
                 <span className="min-w-0 flex-1" />
@@ -1357,6 +1382,7 @@ export default function App() {
                 selectedSessionKey={selected === null ? null : sessionIdentityKey(selected)}
                 onOpenHistory={onOpenHistory}
                 onSessionsChanged={handleSessionsChanged}
+                onAcceptedSnapshot={handleAcceptedSnapshot}
                 createRequestActive={createRequestActive}
                 onCreateRequestActiveChange={setCreateRequestActive}
                 // C11：看板单一顶栏的齿轮菜单（布局直达 + 远程设置）。
@@ -1391,6 +1417,7 @@ export default function App() {
                   key={activeWorkspaceKey}
                   session={selected}
                   windowDetached={windowDetached}
+                  windowReadEpoch={windowReadEpochs[sessionIdentityKey(selected)] ?? 0}
                   onWindowIdentityChanged={onWindowIdentityChanged}
                   onBack={handleWorkspaceBack}
                   workspaceKey={activeWorkspaceKey}
@@ -1471,7 +1498,9 @@ export default function App() {
       )}
       {/* T07：设置页面层是工作区外壳的兄弟层——外壳整体 inert 但仍挂载，
           Board / SessionDetail 的草稿、滚动、筛选与预览目标不丢失。 */}
-      {paired === true && settingsOpen && <RemoteSettings onBack={closeSettings} />}
+      {paired === true && settingsOpen && (
+        <RemoteSettings hostId={hostIdentity} onBack={closeSettings} />
+      )}
       {paired === true && hostIdentity !== null && historyOpen && (
         <ArchiveWorkspace
           tier={layoutState.tier}

@@ -180,6 +180,7 @@ mod r1_mutation_scan_tests {
         let before_scans = scan_bus::scan_total();
         let items: Vec<DismissItem> = (0..10)
             .map(|i| DismissItem {
+                window_identity: None,
                 agent_type: "claude".to_string(),
                 session_id: format!("r1-batch-{i}"),
                 instance_id: None,
@@ -242,6 +243,7 @@ mod r1_mutation_scan_tests {
         let sink = mid_scan_epoch.clone();
         let result = apply_dismissals(
             vec![DismissItem {
+                window_identity: None,
                 agent_type: "claude".to_string(),
                 session_id: "f5-epoch-order".to_string(),
                 status: "idle".to_string(),
@@ -816,6 +818,8 @@ pub struct DismissItem {
     /// H07 最终批 I5：DSH 卡的已读按实例限定（None = 非 DSH / 旧客户端）
     #[serde(default)]
     pub instance_id: Option<String>,
+    #[serde(default)]
+    pub window_identity: Option<String>,
 }
 
 /// 批量变更内核（R1，测试可直调）：逐项按**未读池权威**分流——
@@ -843,8 +847,31 @@ fn apply_dismissals(
             })
             .collect();
     let mut to_dismiss = Vec::new();
+    let snapshot = crate::adapter::scan_bus::snapshot();
+    let empty = Default::default();
+    let windows = snapshot
+        .as_ref()
+        .map(|s| &s.opencode_windows)
+        .unwrap_or(&empty);
     for it in items {
         let tool = it.agent_type.to_lowercase();
+        if tool == "opencode"
+            && (it.window_identity.is_some()
+                || windows.active.iter().any(|w| w.session_id == it.session_id))
+        {
+            if let Some(scope) = crate::adapter::opencode::dismissal_scope(
+                &it.session_id,
+                it.window_identity.as_deref(),
+                &it.status,
+                windows,
+                snapshot
+                    .as_ref()
+                    .map_or(&[], |s| s.data.sessions.as_slice()),
+            ) {
+                to_dismiss.push((tool, scope, it.status.to_lowercase()));
+            }
+            continue;
+        }
         let key = (
             tool.clone(),
             it.session_id.clone(),
@@ -890,12 +917,14 @@ pub async fn dismiss_session_card(
     agent_type: String,
     session_id: String,
     status: String,
+    window_identity: Option<String>,
     // H07 最终批 I5：DSH 卡按实例限定已读
     instance_id: Option<String>,
 ) -> MutationOutcome {
     // R9：单卡与批量共用 apply_dismissals（未读池权威分流 + 一次补扫），
     // 避免两条路径对「未读卡 X = 已读」的判定漂移
     let item = DismissItem {
+        window_identity,
         agent_type,
         session_id,
         status,

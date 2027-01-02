@@ -1530,7 +1530,7 @@ fn finish_cost_row(group: GroupAcc) -> Result<CostRow, UsageError> {
         attribution_kind: group.attribution_kind,
         token_usage: group.token_usage,
         cache_hit_rate: (group.request_total > 0)
-            .then(|| group.cache_read as f64 / group.request_total as f64),
+            .then_some(group.cache_read as f64 / group.request_total as f64),
         estimated_usd,
         estimated_cny,
         usd_converted,
@@ -2444,7 +2444,7 @@ fn finish_parent_group(group: &GroupAcc) -> Result<ParentGroupSummary, UsageErro
         display_model_name,
         token_usage: group.token_usage,
         cache_hit_rate: (group.request_total > 0)
-            .then(|| group.cache_read as f64 / group.request_total as f64),
+            .then_some(group.cache_read as f64 / group.request_total as f64),
         estimated_usd: (usd.priced_tokens > 0).then(|| usd_string(usd.amount_scaled)),
         estimated_cny: (cny.priced_tokens > 0).then(|| cny_string(cny.amount_scaled)),
         usd_converted: usd.any_converted,
@@ -2516,7 +2516,7 @@ impl ParentCostAcc {
 }
 
 fn coverage_of(token_usage: i64, priced_tokens: i64) -> Option<f64> {
-    (token_usage > 0).then(|| priced_tokens as f64 / token_usage as f64)
+    (token_usage > 0).then_some(priced_tokens as f64 / token_usage as f64)
 }
 
 fn cost_status_of(token_usage: i64, priced_tokens: i64) -> CostStatus {

@@ -219,6 +219,22 @@ fn rejects_ambiguous_peer_when_one_tui_connects_to_two_services() {
 }
 
 #[test]
+fn rejects_when_second_service_reverse_row_is_missing_b2() {
+    // B2 核心回归：W 同时连 A 与 B，但 B 反向入向记录缺失时绝不误放行 A。
+    let rows = [
+        tui_row(A_TUI_PID, A_TUI_PORT, A_SERVICE_PORT),
+        service_row(A_SERVICE_PID, A_SERVICE_PORT, A_TUI_PORT),
+        listener_row(A_SERVICE_PID, A_SERVICE_PORT),
+        tui_row(A_TUI_PID, A_TUI_PORT + 1, B_SERVICE_PORT),
+    ];
+
+    assert!(
+        select_established_peer(A_TUI_PID, &rows).is_none(),
+        "missing reverse row for service B must fail closed instead of returning A"
+    );
+}
+
+#[test]
 fn rejects_listening_only_tui_socket() {
     let rows = [
         listener_row(A_TUI_PID, A_TUI_PORT),

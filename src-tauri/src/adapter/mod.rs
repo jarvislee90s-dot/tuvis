@@ -1,6 +1,44 @@
 // AgentAdapter trait + 枚举 + 会话发现调度器
 // 移植自 agent-sessions agent/mod.rs，扩展支持 Codex CLI/APP 和 OpenCode
 
+// 仅隔离实机单测限定枚举范围。空集合禁止扫描，未登记时保留全机扫描。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) static R3_SCAN_PIDS: Mutex<Option<Vec<sysinfo::Pid>>> = Mutex::new(None);
+
+// 新建/恢复实机组把服务与所有本轮 TUI 都交给生产进程分类器。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) static R3_LAUNCH_PIDS: Mutex<Option<Vec<(sysinfo::Pid, u64)>>> = Mutex::new(None);
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn r3_launch_scope() -> Option<Vec<sysinfo::Pid>> {
+    let owners = R3_LAUNCH_PIDS.lock().unwrap().clone()?;
+    Some(
+        owners
+            .into_iter()
+            .map(|(pid, created)| {
+                assert!(
+                    crate::services::opencode_native::process_creation(pid.as_u32())
+                        == Some(created),
+                    "isolated launch participant changed"
+                );
+                pid
+            })
+            .collect(),
+    )
+}
+
+// 独占实机进程只输出固定阶段名和相对时间，不记录 PID、目录、SID 或响应。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) static R3_LAUNCH_CLOCK: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn r3_launch_stage(label: &'static str) {
+    if let Some(start) = R3_LAUNCH_CLOCK.get() {
+        eprintln!("delivery +{}ms {label}", start.elapsed().as_millis());
+    }
+}
+
 pub mod cadence;
 pub mod claude;
 pub mod codex;
@@ -83,6 +121,10 @@ fn expire_stale_wait_marks_by_screen_truth(
 ) {
     for s in all_sessions {
         let tool = s.agent_type.tool_id().to_string();
+        // 原窗的等待事实只来自原生投影，旧 SID 标记不能触发终端屏读。
+        if s.agent_type == AgentType::OpenCode {
+            continue;
+        }
         let stale_wait = wait_marks
             .get(&(tool.clone(), s.id.clone()))
             .is_some_and(|ts| now_ts - ts > WAIT_MARK_STALE_SECS);
@@ -1383,30 +1425,58 @@ pub fn cached_codex_app_ids() -> Option<Vec<String>> {
         .map(|snapshot| select_codex_app_ids(&snapshot.data.sessions))
 }
 
-/// 会话级去重：同一 (工具, session id) 只保留首张卡。
-/// 全局防线：任何解析器的"文件级/进程级复制"型 bug（如 opencode 多进程同会话、
-/// codex 每轮新 rollout）在这里统一兜住，一处修复覆盖全部工具
-pub fn dedup_sessions(sessions: &mut Vec<Session>) {
-    // R05（复审 P2）：DSH 卡的内部身份含实例段——A/B 同 ID 两卡共存；其他工具
-    // 二元键语义逐字保留（实例段恒空串）。
-    let mut seen: std::collections::HashSet<(String, String, String)> =
-        std::collections::HashSet::new();
+/// 未核验行维持原来的工具、DSH 实例和 SID 口径。只有同批已核验窗可另立身份。
+pub fn dedup_sessions(sessions: &mut Vec<Session>, windows: &opencode::OpenCodeWindows) {
+    let mut seen = HashSet::new();
     sessions.retain(|s| {
+        let window = windows.for_session(s).map(|w| w.identity.as_str());
         seen.insert((
-            s.agent_type.tool_id().to_string(),
+            s.agent_type.tool_id(),
             s.dsh_instance_id.clone().unwrap_or_default(),
             s.id.clone(),
+            window,
         ))
     });
 }
 
-/// R05（复审 P2）：状态缓存键——DSH 会话含实例段（同 ID 跨实例不串上一轮
-/// 状态）；其他工具原样 session id。
-pub(crate) fn status_cache_key(s: &Session) -> String {
+fn status_cache_key(s: &Session, windows: &opencode::OpenCodeWindows) -> String {
+    if let Some(w) = windows.for_session(s) {
+        return opencode::window_session_key(&w.identity, &s.id);
+    }
     match &s.dsh_instance_id {
         Some(inst) => format!("{inst}\u{1f}{}", s.id),
         None => s.id.clone(),
     }
+}
+
+/// 原窗 Idle 占位不代表已核实的空闲。缓存与暂离必须使用同一状态。
+fn effective_status(s: &Session, windows: &opencode::OpenCodeWindows) -> String {
+    if windows
+        .for_session(s)
+        .is_some_and(|w| !w.runtime_state_known)
+    {
+        "Unknown".to_owned()
+    } else {
+        format!("{:?}", s.status)
+    }
+}
+
+fn retain_visible_sessions(
+    sessions: &mut Vec<Session>,
+    windows: &opencode::OpenCodeWindows,
+    dismissals: &HashSet<(String, String, String)>,
+) {
+    sessions.retain(|s| {
+        let scope = windows
+            .for_session(s)
+            .map(|w| opencode::window_session_key(&w.identity, &s.id))
+            .unwrap_or_else(|| s.id.clone());
+        !dismissals.contains(&(
+            s.agent_type.tool_id().to_owned(),
+            scope,
+            effective_status(s, windows).to_lowercase(),
+        ))
+    });
 }
 
 /// 兼容入口：委托扫描总线读共享快照（冷启动无快照时同步首扫）。
@@ -1737,7 +1807,15 @@ fn refresh_processes_two_stage(
     now: Instant,
 ) -> (usize, Option<Instant>) {
     // 第一段：全量刷新名字层（进程枚举本身即带名字，无需额外系统调用）
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let scope = ProcessesToUpdate::All;
+    #[cfg(all(test, target_os = "macos"))]
+    let owned = R3_SCAN_PIDS.lock().unwrap().clone();
+    #[cfg(all(test, target_os = "macos"))]
+    let scope = owned
+        .as_deref()
+        .map(ProcessesToUpdate::Some)
+        .unwrap_or(scope);
+    system.refresh_processes_specifics(scope, true, ProcessRefreshKind::nothing());
 
     // 候选集 = 名字命中「解释器 + adapter 声明名 + 特殊宿主名」白名单。
     // 非候选进程的 cmd/cwd/exe 保持为空：所有 adapter 的发现入口要么按名字命中
@@ -2574,6 +2652,8 @@ mod candidate_whitelist_tests {
 /// 能力，恢复完成后产物随通道一起丢弃（Important-2 结构保证）。原
 /// `get_all_sessions_inner` 组合入口已拆为 walk/commit 两段（Important-2）。
 pub(crate) struct WalkedScan {
+    #[cfg(target_os = "macos")]
+    pub(crate) archive_scan: crate::services::opencode_native::projection::ArchiveScan,
     pub(crate) persisted_clears: Option<ClearKeys>,
     pub(crate) spool_groups: Vec<crate::monitor::hooks::ClearSpoolGroup>,
     pub(crate) pending_clears: std::collections::HashSet<String>,
@@ -2596,14 +2676,42 @@ pub(crate) struct WalkedScan {
     /// WorkBuddy 心跳消失补偿计划（预算内的读取/计算产物；提交段只做落库与
     /// 观测消费——Important-2b）
     pub(crate) workbuddy_compensation: crate::monitor::workbuddy_parser::WorkbuddyCompensationPlan,
-    /// Windows OpenCode 扫描行的**进程创建身份**，在「该行与进程事实关联的那一刻」
-    /// 冻结（即本函数内解析出会话之后立即捕获，先于任何提交/发布）。
-    ///
-    /// 键 = (session_id, pid)，值 = `GetProcessTimes` FILETIME。这里必须前移到
-    /// 遍历段而不是在 walk 返回后按 pid 补查：补查拿到的是**当下**进程身份，
-    /// 若该 pid 在此期间被复用，就会把新进程身份贴到旧扫描行上。
-    #[cfg(windows)]
-    pub(crate) window_creations: std::collections::HashMap<(String, u32), u64>,
+    /// 扫描时冻结的窗口归属与旧端兼容用的创建代际。不得在提交或消费时重查。
+    pub(crate) opencode_windows: opencode::OpenCodeWindows,
+    pub(crate) window_creations: HashMap<(String, u32), u64>,
+}
+
+/// 候选进程为空时仍可能有存续未知的前帧原窗。只核对其失联或退役事实，不产活动卡。
+#[cfg(any(windows, target_os = "macos"))]
+fn collect_window_rows(
+    processes: &[AgentProcess],
+    captured: &HashMap<u32, (i64, u64)>,
+    read_view: impl FnOnce() -> crate::monitor::opencode_observation::ObservationView,
+    previous: Option<&scan_bus::Snapshot>,
+) -> (Vec<Session>, opencode::OpenCodeWindows) {
+    if processes.is_empty() {
+        let mut windows = opencode::OpenCodeWindows::default();
+        if let Some(previous) = previous.filter(|snap| {
+            !snap.opencode_windows.active.is_empty()
+                || !snap.opencode_windows.disconnected.is_empty()
+        }) {
+            crate::monitor::opencode_parser::retain_disconnected(
+                &mut windows,
+                captured,
+                &read_view(),
+                chrono::Utc::now().timestamp_millis(),
+                previous,
+            );
+        }
+        return (Vec::new(), windows);
+    }
+    crate::monitor::opencode_parser::scan_windows(
+        processes,
+        captured,
+        &read_view(),
+        chrono::Utc::now().timestamp_millis(),
+        previous,
+    )
 }
 
 /// 遍历段（可 detached 的纯遍历）：进程刷新 + 会话解析 + 去重/宿主存活过滤 +
@@ -2612,13 +2720,15 @@ pub(crate) struct WalkedScan {
 /// 无害）；**状态提交一律不得进本函数**（Important-2 哨兵测试
 /// `walk_phase_alone_performs_no_state_commits` 钉住）。
 pub(crate) fn get_all_sessions_walk() -> WalkedScan {
+    #[cfg(target_os = "macos")]
+    let archive_epoch = crate::database::dao::archive::archive_epoch();
     // W5：未勾选工具不参与会话扫描（看板卡/通知随之静默）
     let adapters: Vec<Box<dyn AgentAdapter>> = enabled_adapters();
 
     // Phase 1: 两段式刷新共享 System 快照，发现所有进程。
     // 全量进程（约 400+）只刷新名字层；候选 PID 每轮读 cmd/cwd/exe，CPU 状态/展示
     // 按 OpenClaw 与卡面两档采样（F8）。adapter 的发现入口只关心名字命中白名单的少量进程。
-    let (all_processes, workbuddy_host_alive, display_cpu_by_pid) = {
+    let (all_processes, workbuddy_host_alive, display_cpu_by_pid, captured_process_creations) = {
         let mut guard = lock_shared_system(&SHARED_SYSTEM);
         let system_was_initialized = guard.is_some();
         // 首次初始化只建空 System（廉价）；字段由下面两段刷新填充
@@ -2666,7 +2776,14 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
                 process.cpu_usage = *cpu;
             }
         }
-        (all_processes, workbuddy_host_alive, display_cpu_by_pid)
+        // sysinfo 启动秒与原生无损代际同时冻结，后面不再按 PID 重取身份。
+        let captured = capture_process_creations(system, &adapters, &all_processes);
+        (
+            all_processes,
+            workbuddy_host_alive,
+            display_cpu_by_pid,
+            captured,
+        )
     }; // 释放 System 锁 — 下方文件 I/O 无需持锁
 
     // 记录「本轮在跑的工具」：覆盖表中的无事件工具据本信号把节奏下限锁在 Idle 10s
@@ -2688,24 +2805,37 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
     // 搬家要动 trait 与全部适配器；收益（微秒级）与风险不匹配。若将来该库变大或出现
     // 写锁长持有，再按「发现阶段只做纯 os 查询」重构。
 
-    // **创建身份在进程事实产生时冻结**：此刻拿到的是本轮这批 pid 的当下身份，
-    // 与随后解析出的行属于同一批进程事实。放到解析之后按 pid 再查是不安全的——
-    // 即使同一轮且没有 await，pid 也可能已被复用，那时查到的是**另一个进程**。
-    #[cfg(windows)]
-    let captured_process_creations = capture_process_creations(&adapters, &all_processes);
-
     // Phase 2: 解析会话（文件 I/O）
     let mut all_sessions: Vec<Session> = Vec::new();
+    #[allow(unused_mut)]
+    let mut opencode_windows = opencode::OpenCodeWindows::default();
     let mut suppressed_conflict_ids = std::collections::HashSet::new();
     for (adapter, processes) in adapters.iter().zip(all_processes.iter()) {
         // L1 零进程零解析（会话扫描预算契约，见 AgentAdapter::find_sessions 文档与
-        // monitor::session_scan）：无进程 = 无会话，跳过该工具全部文件 / DB 扫描。
+        // monitor::session_scan）：无进程时不解析会话。原窗存续核对与会话解析分开。
         // 中心化守卫——新工具注册进 get_all_adapters() 即自动受保护
-        let (sessions, conflicts) = if processes.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            adapter.find_sessions_with_conflicts(processes)
+        let ordinary_rows = || {
+            if processes.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                adapter.find_sessions_with_conflicts(processes)
+            }
         };
+        #[cfg(any(windows, target_os = "macos"))]
+        let (sessions, conflicts) = if adapter.agent_type() == AgentType::OpenCode {
+            let (rows, windows) = collect_window_rows(
+                processes,
+                &captured_process_creations,
+                crate::monitor::opencode_observation::consistent_view,
+                scan_bus::snapshot().as_deref(),
+            );
+            opencode_windows = windows;
+            (rows, Vec::new())
+        } else {
+            ordinary_rows()
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let (sessions, conflicts) = ordinary_rows();
         // 每个 adapter 每轮一行，INFO 会按轮次无限刷屏（挂机档 30s/轮也照涨），降为 DEBUG；
         // 人工排障所需的跃迁信息仍由 scan_bus 的 `mode →` INFO 承担
         log::debug!(
@@ -2722,7 +2852,23 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
     let raw_sessions = all_sessions.clone();
 
     // 会话级去重（见 dedup_sessions 注释）
-    dedup_sessions(&mut all_sessions);
+    dedup_sessions(&mut all_sessions, &opencode_windows);
+    // 在有预算的遍历线程中合并，仅限正式逐窗行。原始文件身份已冻结，
+    // 暂离、状态缓存和桌面发布尚未判定，不改写文件或动作目标。
+    #[cfg(target_os = "macos")]
+    let archive_scan = if opencode_windows.active.is_empty() {
+        Default::default()
+    } else {
+        crate::remote::native_state()
+            .opencode_native
+            .merge_board_for_archive(&mut all_sessions, &mut opencode_windows, archive_epoch)
+    };
+    #[cfg(windows)]
+    if !opencode_windows.active.is_empty() {
+        crate::remote::native_state()
+            .opencode_native
+            .merge_board_display(&mut all_sessions, &mut opencode_windows);
+    }
 
     // F8：状态判定在 adapter 解析时使用每 PID 的累计 CPU 差分；卡面字段则读取独立的
     // 30 秒展示缓存，避免状态判定与展示发布互相降频。
@@ -2773,9 +2919,10 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
         crate::monitor::workbuddy_parser::compensate_vanished_heartbeats_prepare();
     // 行身份来自**上面已捕获的进程事实**：这里只做 (pid → creation) 的关联，
     // 绝不再访问进程表。没有对应捕获的行走「未知」，不用新身份补旧记录。
-    #[cfg(windows)]
     let window_creations = freeze_row_creations(&all_sessions, &captured_process_creations);
     WalkedScan {
+        #[cfg(target_os = "macos")]
+        archive_scan,
         sessions: all_sessions,
         raw_sessions,
         suppressed_conflict_ids,
@@ -2787,47 +2934,44 @@ pub(crate) fn get_all_sessions_walk() -> WalkedScan {
         persisted_clears: persisted_clear_keys(&events_dir),
         pending_clears,
         workbuddy_compensation,
-        #[cfg(windows)]
+        opencode_windows,
         window_creations,
     }
 }
 
-/// 在**进程事实产生的那一刻**为 OpenCode 候选进程冻结创建身份（pid → FILETIME）。
-///
-/// 为什么必须在这里：本函数紧接 `find_processes` 之后执行，拿到的就是这批 pid 的
-/// 当下身份。若等到解析出行之后再按 pid 查，即使同一轮、没有 await，pid 也可能
-/// 已被复用——那时读到的是**另一个进程**的身份，会把新代际贴到旧行上。
-///
-/// 只对 OpenCode 进程取值：看板 `window_creations` 的全部消费方都是 OpenCode 原生
-/// 卡片。取不到身份的走「未知」，宁可不登记。
-#[cfg(windows)]
+/// 与候选进程同批采样。原生创建值用于精确匹配，整秒启动值沿用观察器的口径。
 fn capture_process_creations(
-    adapters: &[Box<dyn AgentAdapter>],
-    all_processes: &[Vec<AgentProcess>],
-) -> std::collections::HashMap<u32, u64> {
-    // 使用本次扫描的同一组 adapter，避免配置变化造成进程分组错位。
-    let mut captured = std::collections::HashMap::new();
-    for (adapter, processes) in adapters.iter().zip(all_processes.iter()) {
-        if adapter.agent_type() != AgentType::OpenCode {
-            continue;
-        }
-        for process in processes {
-            if let Some(creation) = crate::services::opencode_native::process_creation(process.pid)
-            {
-                captured.insert(process.pid, creation);
-            }
-        }
+    _system: &System,
+    _adapters: &[Box<dyn AgentAdapter>],
+    _all_processes: &[Vec<AgentProcess>],
+) -> HashMap<u32, (i64, u64)> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        _adapters
+            .iter()
+            .zip(_all_processes)
+            .filter(|(adapter, _)| adapter.agent_type() == AgentType::OpenCode)
+            .flat_map(|(_, processes)| processes)
+            .filter_map(|p| {
+                let process = _system.process(sysinfo::Pid::from_u32(p.pid))?;
+                let started = i64::try_from(process.start_time())
+                    .ok()?
+                    .checked_mul(1000)?;
+                let creation = crate::services::opencode_native::process_creation(p.pid)?;
+                (started > 0 && creation > 0).then_some((p.pid, (started, creation)))
+            })
+            .collect()
     }
-    captured
+    #[cfg(not(any(windows, target_os = "macos")))]
+    HashMap::new()
 }
 
 /// 把**已捕获的进程事实**关联到扫描行（键 = (session_id, pid)）。
 ///
 /// 这里只查哈希表，不访问进程表：没有捕获的行走「未知」。
-#[cfg(windows)]
 fn freeze_row_creations(
     sessions: &[crate::session::Session],
-    captured: &std::collections::HashMap<u32, u64>,
+    captured: &HashMap<u32, (i64, u64)>,
 ) -> std::collections::HashMap<(String, u32), u64> {
     sessions
         .iter()
@@ -2835,7 +2979,7 @@ fn freeze_row_creations(
         .filter_map(|session| {
             captured
                 .get(&session.pid)
-                .map(|creation| ((session.id.clone(), session.pid), *creation))
+                .map(|(_, creation)| ((session.id.clone(), session.pid), *creation))
         })
         .collect()
 }
@@ -2846,6 +2990,8 @@ fn freeze_row_creations(
 /// 固有阻塞边界（明示保留）；普通目录遍历已在预算内的遍历段完成（Important-2b）。
 pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
     let WalkedScan {
+        #[cfg(target_os = "macos")]
+        archive_scan,
         sessions: mut all_sessions,
         raw_sessions: _,
         suppressed_conflict_ids: _,
@@ -2858,8 +3004,8 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
         pending_clears,
         workbuddy_compensation,
         // 身份由 scan_bus 从遍历产物直接取用并随快照发布；提交段不参与、不改写。
-        #[cfg(windows)]
-            window_creations: _,
+        opencode_windows,
+        window_creations: _,
     } = walked;
     load_pending_unread_retries();
     prune_pending_unread_retries(chrono::Utc::now().timestamp_millis());
@@ -2909,7 +3055,7 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
                 return true;
             }
             let was_green_prev = matches!(
-                crate::database::find_status(&status_cache_key(s)).as_deref(),
+                crate::database::find_status(&status_cache_key(s, &opencode_windows)).as_deref(),
                 Some("Idle") | Some("Finished")
             );
             let tool = s.agent_type.tool_id().to_string();
@@ -2950,6 +3096,11 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
     // 先跑事件判定（会更新会话状态与 grace），收集本批问答事件；再一次性落库。
     let mut actions: Vec<HookMarkAction> = Vec::with_capacity(all_sessions.len());
     for session in &mut all_sessions {
+        // 原生逐窗行不能借用按 SID 保存的其它工具 Hook 或 PID 复用前的宽限期。
+        if opencode_windows.for_session(session).is_some() {
+            actions.push(HookMarkAction::None);
+            continue;
+        }
         actions.push(match hook_events.get(&session.id) {
             Some(event) => apply_hook_event_to_session(session, event, &mut grace, now_ts),
             None => {
@@ -3084,6 +3235,9 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
         // 叠加层：任一等待标记在场 → 强制 Waiting（抽为 apply_wait_mark_overlay，
         // F3② 可测缝；T8：问题标记与审批标记同享强制语义——问答卡以 waiting 态为
         // 挂载门，且会话在看板保持红色可见）
+        if opencode_windows.for_session(session).is_some() {
+            continue;
+        }
         apply_wait_mark_overlay(
             session,
             wait_marks.contains_key(&(tool.clone(), session.id.clone()))
@@ -3122,9 +3276,7 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
     // 之后（status 已是最终值），排序之前。状态变化后 key 不匹配自然重现
     {
         let dismissals = crate::monitor::SESSION_DISMISALS.lock().unwrap();
-        crate::monitor::filter_dismissed_cards(&mut all_sessions, &|tool, sid, status| {
-            dismissals.contains(&(tool.to_string(), sid.to_string(), status.to_string()))
-        });
+        retain_visible_sessions(&mut all_sessions, &opencode_windows, &dismissals);
     }
 
     // 按状态优先级排序（比较器见 session_sort_cmp）
@@ -3148,9 +3300,9 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
             continue;
         }
         let _ = crate::database::update_session_status(
-            &status_cache_key(session),
+            &status_cache_key(session, &opencode_windows),
             &format!("{:?}", session.agent_type),
-            &format!("{:?}", session.status),
+            &effective_status(session, &opencode_windows),
         );
     }
     // 历史会话登记（spec 2026-09-20-mobile-archive-history §5）：扫描的旁路消费者，
@@ -3159,9 +3311,19 @@ pub(crate) fn get_all_sessions_commit(walked: WalkedScan) -> SessionsResponse {
     // 无 cwd 会话与写放大守卫在 DAO 内处理
     #[cfg(test)]
     COMMIT_REGISTER_CALLS.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if opencode_windows.active.is_empty() {
+        crate::database::register_sessions(&all_sessions);
+    } else {
+        archive_scan.register(&all_sessions, &opencode_windows);
+    }
+    #[cfg(not(target_os = "macos"))]
     crate::database::register_sessions(&all_sessions);
     // 清理不再活跃的会话缓存
-    let active_ids: HashSet<String> = all_sessions.iter().map(status_cache_key).collect();
+    let active_ids: HashSet<String> = all_sessions
+        .iter()
+        .map(|row| status_cache_key(row, &opencode_windows))
+        .collect();
     crate::database::cleanup_stale_sessions(&active_ids);
 
     SessionsResponse {
@@ -6365,7 +6527,7 @@ fn sync_unread_sessions(active: &mut Vec<Session>, deleted_workbuddy: &HashSet<S
             // review F1：迁移触发——状态缓存此刻存的是上一轮状态（回合末尾才统一更新），
             // 仅「上一轮非绿 → 本轮绿」才插入；持续绿色只刷新在场行展示字段，
             // 「跳转已读」删掉的行不再被电平 upsert 复活
-            let prev = crate::database::find_status(&status_cache_key(s));
+            let prev = crate::database::find_status(&status_cache_key(s, &Default::default()));
             let record = crate::database::dao::unread::UnreadSessionRecord {
                 tool_id: tool.clone(),
                 session_id: s.id.clone(),
@@ -6998,11 +7160,274 @@ mod dedup_tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn dedup_keeps_first_per_agent_and_session_id() {
+    fn r3_scan_window_identity_f1_last_candidate_lost() {
+        use super::{collect_window_rows, scan_bus, AgentProcess};
+        use crate::monitor::opencode_observation::{
+            ObservationView, ResolvedObservation, WindowObservation,
+        };
+        let _lock = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let previous = scan_bus::publish_window_fixture(&[(11, "a", "ses_X")]);
+        let retained = || {
+            let mut view = ObservationView::default();
+            view.disconnected.insert(
+                11,
+                WindowObservation {
+                    pid: 11,
+                    boot_id: "a".into(),
+                    started_at_ms: 1000,
+                    observed_at_ms: 2000,
+                    process_creation: Some(previous.window_creations[&11]),
+                    route: ResolvedObservation::Retained {
+                        session_id: "ses_X".into(),
+                        directory: None,
+                    },
+                },
+            );
+            view
+        };
+        let other = AgentProcess {
+            pid: 22,
+            cpu_usage: 0.,
+            cwd: None,
+            exe: None,
+            form: ProcessForm::Cli,
+        };
+        let (_, multi) =
+            collect_window_rows(&[other], &Default::default(), retained, Some(&previous));
+        assert_eq!(multi.disconnected.len(), 1);
+        let (rows, single) =
+            collect_window_rows(&[], &Default::default(), retained, Some(&previous));
+        assert!(rows.is_empty() && single.active.is_empty());
+        assert_eq!(single.disconnected.len(), 1);
+        assert_eq!(
+            single.disconnected[0].0.identity,
+            multi.disconnected[0].0.identity
+        );
+        let mut prior = (*previous).clone();
+        prior.opencode_windows = single;
+        prior.data.sessions.clear();
+        let (_, again) = collect_window_rows(&[], &Default::default(), retained, Some(&prior));
+        assert_eq!(again.disconnected.len(), 1);
+        let (_, retired) = collect_window_rows(
+            &[],
+            &Default::default(),
+            ObservationView::default,
+            Some(&prior),
+        );
+        assert!(retired.active.is_empty() && retired.disconnected.is_empty());
+        let (_, empty) = collect_window_rows(
+            &[],
+            &Default::default(),
+            || panic!("无候选且无原窗，不采集"),
+            None,
+        );
+        assert!(empty.disconnected.is_empty());
+        scan_bus::reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_scan_window_identity_f1_unknown_dismiss_reappears_on_confirmed_idle() {
+        use super::{retain_visible_sessions, scan_bus};
+        let _lock = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let frame = scan_bus::publish_window_fixture(&[(11, "a", "ses_X")]);
+        let mut windows = frame.opencode_windows.clone();
+        let target = &windows.active[0].identity;
+        let hide = |status| {
+            super::opencode::dismissal_scope(
+                "ses_X",
+                Some(target),
+                status,
+                &windows,
+                &frame.data.sessions,
+            )
+        };
+        assert_eq!(hide("idle"), None, "陈旧空闲状态不能写入未知态的暂离键");
+        let scope = hide("unknown").unwrap();
+        let dismissals = std::collections::HashSet::from([(
+            "opencode".to_string(),
+            scope,
+            "unknown".to_string(),
+        )]);
+        let mut rows = frame.data.sessions.clone();
+        retain_visible_sessions(&mut rows, &windows, &dismissals);
+        assert!(rows.is_empty(), "未知态必须按 unknown 暂离");
+        windows.active[0].runtime_state_known = true;
+        let mut confirmed = frame.data.sessions.clone();
+        retain_visible_sessions(&mut confirmed, &windows, &dismissals);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].status, SessionStatus::Idle);
+        scan_bus::reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_board_snapshot_mobile_snapshot_dismissal_then_cold_prefetch() {
+        use super::{retain_visible_sessions, scan_bus};
+        let _serial = crate::services::opencode_native::windows_projection_test_serial_for_tests();
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let input = [(41, "a", "ses_X"), (42, "b", "ses_X")];
+        let frame = scan_bus::publish_window_fixture(&input);
+        let mut dismissals = std::collections::HashSet::new();
+        let hub = crate::services::opencode_native::NativeHub::with_sources(
+            crate::remote::pairing::DeviceStore::memory(),
+            crate::services::opencode_native::types::DiscoveryInput {
+                state_file: "unused-state".into(),
+                home: "unused-home".into(),
+            },
+            std::sync::Arc::new(|_| None),
+            None,
+            None,
+        );
+        for (index, w) in frame.opencode_windows.active.iter().enumerate() {
+            dismissals.insert((
+                "opencode".to_owned(),
+                super::opencode::window_session_key(&w.identity, "ses_X"),
+                "unknown".to_owned(),
+            ));
+            let hidden = scan_bus::publish_window_fixture_with(&input, |rows, windows| {
+                retain_visible_sessions(rows, windows, &dismissals);
+            });
+            assert_eq!(hidden.opencode_windows.active.len(), 1 - index);
+            assert!(!hidden.data.sessions.iter().any(|s| s.pid == w.pid));
+            assert_eq!(
+                scan_bus::current_board_snapshot().data.sessions.len(),
+                1 - index
+            );
+        }
+        hub.set_windows_display_prefetch_test_response_for_tests(
+            std::time::Duration::ZERO,
+            Some("同窗原生标题".into()),
+            "idle",
+        );
+        let restored = scan_bus::publish_window_fixture_with(&input, |rows, windows| {
+            hub.merge_board_display(rows, windows);
+            retain_visible_sessions(rows, windows, &dismissals);
+        });
+        assert_eq!(restored.opencode_windows.active.len(), 2);
+        assert!(restored
+            .opencode_windows
+            .active
+            .iter()
+            .all(|w| w.runtime_state_known));
+        assert!(restored
+            .data
+            .sessions
+            .iter()
+            .all(|s| s.title.as_deref() == Some("同窗原生标题")));
+        assert_eq!(hub.windows_display_prefetch_test_hits_for_tests(), 2);
+        hub.clear_windows_display_prefetch_test_response_for_tests();
+        scan_bus::reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_scan_window_identity_dedup_sessions() {
+        use super::{scan_bus, status_cache_key};
+        let _lock = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let frames = [
+            vec![(111, "a", "ses_X")],
+            vec![(111, "a", "ses_X"), (222, "b", "ses_Y")],
+            vec![(111, "a", "ses_Y"), (222, "b", "ses_Y")],
+            vec![(222, "b", "ses_Y")],
+            vec![],
+        ]
+        .map(|rows| scan_bus::publish_window_fixture(&rows));
+        let counts = frames.each_ref().map(|frame| frame.data.sessions.len());
+        assert_eq!(counts, [1, 2, 2, 1, 0]);
+        let w3 = &frames[2];
+        let keys = |frame: &scan_bus::Snapshot| {
+            frame
+                .data
+                .sessions
+                .iter()
+                .map(|s| status_cache_key(s, &frame.opencode_windows))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(keys(w3)[0], keys(w3)[1]);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_status_cache(session_id TEXT PRIMARY KEY,
+            agent_type TEXT, status TEXT, last_seen TEXT, previous_status TEXT)",
+        )
+        .unwrap();
+        let store = |index: usize, status| {
+            crate::database::session::update_session_status_conn(
+                &db,
+                &keys(w3)[index],
+                "opencode",
+                status,
+            )
+        };
+        assert_eq!(store(0, "Processing"), None);
+        assert_eq!(store(1, "Waiting"), None);
+        assert_eq!(store(0, "Idle").as_deref(), Some("Processing"));
+        assert_eq!(store(1, "Idle").as_deref(), Some("Waiting"));
+        assert_eq!(keys(w3)[1], keys(&frames[3])[0]);
+        assert_ne!(keys(&frames[1])[0], keys(w3)[0]);
+        assert_eq!(
+            frames[1].opencode_windows.active[0].identity,
+            w3.opencode_windows.active[0].identity
+        );
+        let reboot = scan_bus::publish_window_fixture(&[(111, "new", "ses_Y")]);
+        assert_ne!(keys(&reboot)[0], keys(w3)[0]);
+        assert_eq!(w3.opencode_windows.active[0].boot, "a");
+        assert_eq!(w3.window_creations.len(), 2);
+        let mut known = w3.opencode_windows.clone();
+        for window in &mut known.active {
+            window.runtime_state_known = true;
+        }
+        let windows = &known;
+        let hide = |identity| {
+            super::opencode::dismissal_scope("ses_Y", identity, "idle", windows, &w3.data.sessions)
+        };
+        assert_eq!(hide(None), None);
+        assert_eq!(hide(Some("stale-boot")), None);
+        let scope = hide(Some(&windows.active[0].identity)).unwrap();
+        let mut visible = w3.data.sessions.clone();
+        super::retain_visible_sessions(
+            &mut visible,
+            windows,
+            &std::collections::HashSet::from([("opencode".to_string(), scope, "idle".to_string())]),
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].pid, 222);
+        assert_eq!(windows.active[1].session_id, visible[0].id);
+        let mut mixed = w3.data.sessions.clone();
+        mixed.push(mixed[0].clone());
+        mixed.push(fake("ses_Y", 333)); // 尚无原生身份的原 B2 行
+        let mut other = fake("ses_Y", 111);
+        other.agent_type = AgentType::Claude;
+        mixed.push(other.clone());
+        mixed.push(other);
+        dedup_sessions(&mut mixed, &w3.opencode_windows);
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(mixed[2].pid, 333);
+        let scope =
+            super::opencode::dismissal_scope("ses_Y", None, "idle", windows, &mixed).unwrap();
+        let mut legacy_visible = mixed.clone();
+        super::retain_visible_sessions(
+            &mut legacy_visible,
+            windows,
+            &std::collections::HashSet::from([("opencode".to_string(), scope, "idle".to_string())]),
+        );
+        assert_eq!(legacy_visible.len(), 3);
+        assert!(legacy_visible.iter().all(|s| s.pid != 333));
+        assert_eq!(mixed[3].agent_type, AgentType::Claude);
+        scan_bus::reset_for_test();
+    }
+
+    #[test]
+    fn dedup_sessions_without_verified_windows_keeps_first_per_agent_and_session_id() {
         // 同 (工具, session id) 双 pid（opencode 多进程同会话实测形态）+ 一条不同 id
         let mut sessions = vec![fake("ses_A", 111), fake("ses_A", 222), fake("ses_B", 333)];
-        dedup_sessions(&mut sessions);
+        dedup_sessions(&mut sessions, &Default::default());
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].pid, 111); // 保留首张
         assert_eq!(sessions[1].id, "ses_B");

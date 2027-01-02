@@ -602,6 +602,18 @@ pub fn read_file_safe_with_roots(
     home: Option<&str>,
     _protected_roots: &[PathBuf],
 ) -> Result<(Vec<u8>, String), FileRejectReason> {
+    read_file_at(session_cwd, path.trim(), false, home, None)
+}
+
+/// 已核验 OpenCode 逐窗投影的原始文件名，不能 trim 后改读相邻文件。
+/// 与日常读取共用 canonicalize、句柄、普通文件、暂存区和大小检查。
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn read_opencode_window_file(
+    session_cwd: &str,
+    path: &str,
+    home: Option<&str>,
+    _protected_roots: &[PathBuf],
+) -> Result<(Vec<u8>, String), FileRejectReason> {
     read_file_at(session_cwd, path, false, home, None)
 }
 
@@ -624,7 +636,13 @@ pub fn read_file_safe_candidate(
         Err(FileRejectReason::PermissionDenied)
     }
     #[cfg(unix)]
-    read_file_at(session_cwd, path, false, home, Some((scope, session_id)))
+    read_file_at(
+        session_cwd,
+        path.trim(),
+        false,
+        home,
+        Some((scope, session_id)),
+    )
 }
 
 #[cfg(unix)]
@@ -667,7 +685,7 @@ pub(super) fn open_verified_dir_identity(path: &Path) -> Result<(PathBuf, u64, u
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) fn read_fixture_file(path: &str) -> Result<(Vec<u8>, String), FileRejectReason> {
-    read_file_at("", path, true, None, None)
+    read_file_at("", path.trim(), true, None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -730,7 +748,7 @@ fn read_file_at(
         };
     // 相对路径：候选仅允许以与批准会话绑定的已验证项目目录为基点；
     // 日用全盘语义仍按会话 cwd 解析。
-    let mut full = PathBuf::from(path.trim());
+    let mut full = PathBuf::from(path);
     if full.is_relative() {
         #[cfg(unix)]
         if let Some((_, _, verified_project)) = candidate_roots {
@@ -1490,16 +1508,21 @@ pub fn extract_paths_from_messages_with(msgs: &[SessionMessage], windows: bool) 
 /// `cwd` 必须是该窗已验原生 `directory`：相对产物路径按它绝对化，与预览侧同源。
 /// 唯一调用方是 `/session-files` 的 Windows 逐窗分支（api.rs），故按目标平台收窄；
 /// 其它平台无逐窗投影调用面，Linux 编译单元不再保留死代码。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn extract_file_entries_from_messages(
     msgs: &[SessionMessage],
-    cwd: Option<&str>,
+    directory: &str,
 ) -> Vec<FileEntry> {
     let mut merger = EntryMerger::new(cfg!(windows));
+    merger.window_directory = Some(directory.into());
     merger.absorb_messages(msgs);
-    merger.merge_artifact_fallback(&extract_artifact_candidates(msgs), cwd);
+    merger.merge_artifact_fallback(&extract_artifact_candidates(msgs), Some(directory));
+    // 按同一索引填充输出键，保证展示、工具路径和正文兜底对文件身份的判断一致。
+    for (key, index) in merger.index.drain() {
+        merger.out[index].file_key = Some(key);
+    }
     let mut out = merger.finish();
-    filter_artifacts_by_existence(&mut out, cwd, &|path| path.exists());
+    filter_artifacts_by_existence(&mut out, Some(directory), &|path| path.exists());
     out
 }
 
@@ -1510,6 +1533,8 @@ pub(crate) struct EntryMerger {
     index: HashMap<String, usize>,
     out: Vec<FileEntry>,
     windows: bool,
+    /// 仅逐窗文件投影传入；原始目录与文件名两端空格均是路径的一部分。
+    window_directory: Option<PathBuf>,
 }
 
 impl EntryMerger {
@@ -1518,7 +1543,18 @@ impl EntryMerger {
             index: HashMap::new(),
             out: Vec::new(),
             windows,
+            window_directory: None,
         }
+    }
+
+    fn window_key(&self, path: &str) -> Option<String> {
+        let directory = self.window_directory.as_ref()?;
+        let absolute: PathBuf = directory
+            .join(path)
+            .components()
+            .filter(|part| !matches!(part, std::path::Component::CurDir))
+            .collect();
+        Some(normalize_key(&absolute.to_string_lossy(), self.windows))
     }
 
     /// 消息流吸收（tool-call 参数路径 + user 正文内联附件标记）
@@ -1598,7 +1634,9 @@ impl EntryMerger {
     /// 未命中建行。modified 与 origin==ToolWrite 同步（字段保留为前端既有消费面）。
     /// 会话产物池不经此函数落池（走 [`Self::merge_artifact_fallback`]）
     pub(crate) fn merge(&mut self, path: &str, seq: i64, ts: Option<i64>, origin: FileOrigin) {
-        let key = normalize_key(path, self.windows);
+        let key = self
+            .window_key(path)
+            .unwrap_or_else(|| normalize_key(path, self.windows));
         self.merge_with_key(path, key, seq, ts, origin);
     }
 
@@ -1623,11 +1661,16 @@ impl EntryMerger {
         // file_identity_key 重算的键——否则「工具侧相对路径 + 正文相对链接」这类
         // 同形形态会因一边绝对化、一边没绝对化而匹配不上，同一文件出两行
         let mut preexisting: HashSet<String> = self.index.keys().cloned().collect();
-        for e in &self.out {
-            preexisting.insert(file_identity_key(&e.path, cwd, self.windows));
+        // 逐窗索引已经统一按原始目录绝对化，不能再混入裁掉空格的通用键。
+        if self.window_directory.is_none() {
+            for e in &self.out {
+                preexisting.insert(file_identity_key(&e.path, cwd, self.windows));
+            }
         }
         for (path, seq, ts) in candidates {
-            let key = file_identity_key(path, cwd, self.windows);
+            let key = self
+                .window_key(path)
+                .unwrap_or_else(|| file_identity_key(path, cwd, self.windows));
             if preexisting.contains(&key) {
                 continue;
             }

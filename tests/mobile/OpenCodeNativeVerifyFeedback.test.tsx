@@ -67,6 +67,13 @@ function installServer(routes: Routes) {
             permission_reject: { allowed: true, evidence: "reject", reasonCode: null },
             ...routes.capabilities,
           },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_once: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_always: { compatibility: "supported", allowed: true, reasonCode: null },
+            permission_reject: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
+          permissionRulesKnown: true,
           readCapabilities: routes.readCapabilities ?? { readActionList: true },
           messages: [],
           pending: routes.pending ?? [],
@@ -139,7 +146,7 @@ describe("「核对结果」一次性反馈", () => {
     expect(screen.queryByTestId("native-action-verify-success")).toBeNull();
   });
 
-  it("仍未确认：显示映射后的原因，关闭提醒移除此行（不重发）", async () => {
+  it("仍未确认：显示映射后的原因，关闭提醒只收起提示并保留恢复入口（不重发）", async () => {
     addActionAnchor(session, { actionId: "act_lost", kind: "decide", targetId: "per_lost" });
     installServer({
       verify: { actionId: "act_lost", state: "unconfirmed", reasonCode: "write_refused" },
@@ -153,11 +160,13 @@ describe("「核对结果」一次性反馈", () => {
     );
     // 行在核对失败时保留（锚未收敛）
     expect(screen.getByTestId("native-action-anchor")).toBeTruthy();
-    // 关闭提醒：整行与本组件的「未确认动作」区一起收起，零额外 POST。
+    // 关闭提醒不能隐藏未决锁和恢复入口，零额外 POST。
     fireEvent.click(screen.getByTestId("native-action-verify-dismiss"));
     expect(screen.queryByTestId("native-action-verify-note")).toBeNull();
-    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
-    expect(screen.queryByTestId("native-unresolved-actions")).toBeNull();
+    expect(screen.getAllByTestId("native-action-verify")).toHaveLength(1);
+    expect(screen.getAllByTestId("native-action-abandon")).toHaveLength(1);
+    expect(screen.getByTestId("native-unresolved-actions")).toBeVisible();
+    expect(verifyPostCount()).toBe(1);
     // 只是本地 UI 收起：重新挂载后锚仍在、仍可核对（账本/动作未改写）。
     cleanup();
     render(<OpenCodeNativePanel sessionId={session} />);
@@ -183,15 +192,17 @@ describe("「核对结果」一次性反馈", () => {
     expect(verifyPostCount()).toBe(1);
   });
 
-  it("关闭全部：一键收起所有未确认动作行", async () => {
+  it("关闭全部：收起核对提示，保留所有未确认动作的恢复入口", async () => {
     addActionAnchor(session, { actionId: "act_all_a", kind: "decide", targetId: "per_a" });
     addActionAnchor(session, { actionId: "act_all_b", kind: "retract", targetId: "msg_b" });
     installServer({});
     render(<OpenCodeNativePanel sessionId={session} />);
     expect(await screen.findAllByTestId("native-action-anchor")).toHaveLength(2);
     fireEvent.click(screen.getByTestId("native-action-dismiss-all"));
-    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
-    expect(screen.queryByTestId("native-unresolved-actions")).toBeNull();
+    expect(screen.getAllByTestId("native-action-verify")).toHaveLength(2);
+    expect(screen.getAllByTestId("native-action-abandon")).toHaveLength(2);
+    expect(screen.getByTestId("native-unresolved-actions")).toBeVisible();
+    expect(verifyPostCount()).toBe(0);
   });
 
   // 独立复审：稳定态「原因被丢」的候选根因 = 核对在首次 /view 确认绑定之前发起，
@@ -433,16 +444,26 @@ describe("永久允许：展示实际保存的规则模式", () => {
     expect(patterns.closest('[data-testid="native-pending-permission"]')).not.toBeNull();
   });
 
-  it("savePatterns 缺失或空数组：保持原样（不渲染模式行）", async () => {
+  it("savePatterns 缺失或空数组：不提供永久允许或模式行", async () => {
     installServer({ pending: [permission()] });
     const view = render(<OpenCodeNativePanel sessionId={session} />);
-    await screen.findByTestId("native-pending-permission-always-hint");
+    await screen.findByTestId("native-pending-permission");
+    expect(screen.queryByTestId("native-pending-permission-always-hint")).toBeNull();
+    expect(screen.getAllByTestId("native-decision").map((b) => b.dataset.decision)).toEqual([
+      "once",
+      "reject",
+    ]);
     expect(screen.queryByTestId("native-pending-permission-always-patterns")).toBeNull();
     view.unmount();
 
     installServer({ pending: [permission([])] });
     render(<OpenCodeNativePanel sessionId={session} />);
-    await screen.findByTestId("native-pending-permission-always-hint");
+    await screen.findByTestId("native-pending-permission");
+    expect(screen.queryByTestId("native-pending-permission-always-hint")).toBeNull();
+    expect(screen.getAllByTestId("native-decision").map((b) => b.dataset.decision)).toEqual([
+      "once",
+      "reject",
+    ]);
     expect(screen.queryByTestId("native-pending-permission-always-patterns")).toBeNull();
   });
 });

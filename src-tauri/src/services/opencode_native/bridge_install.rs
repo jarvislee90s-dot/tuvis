@@ -15,8 +15,6 @@ mod config_file;
 pub(in crate::services) use config_file::edit_config;
 
 const PLUGIN_SOURCE: &str = include_str!("plugin.mjs");
-#[cfg(not(windows))]
-const PLUGIN_ENTRY_PREFIX: &str = "file://";
 
 #[derive(Clone, Debug)]
 pub struct BridgeInstall {
@@ -200,26 +198,29 @@ impl BridgeInstall {
         &self.opencode_config
     }
 
-    /// 插件在 OpenCode 配置里的条目。Windows 必须生成标准 file URL（空格、`#`、`%`
+    /// 插件在 OpenCode 配置里的条目。双端统一生成标准 file URL（空格、`#`、`%`
     /// 都要被编码）；转换失败直接报错，不退回原始路径拼接——拼接出来的条目会被
     /// OpenCode 当作相对路径或截断到 `#`，属于静默损坏配置。
     fn plugin_entry(&self) -> Result<String, String> {
-        #[cfg(windows)]
-        {
-            url::Url::from_file_path(&self.paths.plugin_dir)
-                .map(|url| url.to_string())
-                .map_err(|_| {
-                    "OPENCODE_BRIDGE_PLUGIN_PATH_UNENCODABLE: 插件目录无法转成标准 file URL"
-                        .to_string()
-                })
-        }
+        url::Url::from_file_path(&self.paths.plugin_dir)
+            .map(|url| url.to_string())
+            .map_err(|_| {
+                "OPENCODE_BRIDGE_PLUGIN_PATH_UNENCODABLE: 插件目录无法转成标准 file URL".to_string()
+            })
+    }
+
+    /// 兼容识别旧版非 Windows 写入的未编码 `file://<raw_path>` 条目，
+    /// 仅在与标准 URL 不同时返回，供 install/uninstall/status 平滑迁移与清理。
+    fn legacy_raw_plugin_entry(&self, encoded_entry: &str) -> Option<String> {
         #[cfg(not(windows))]
         {
-            Ok(format!(
-                "{}{}",
-                PLUGIN_ENTRY_PREFIX,
-                self.paths.plugin_dir.to_string_lossy()
-            ))
+            let raw = format!("file://{}", self.paths.plugin_dir.to_string_lossy());
+            (raw != encoded_entry).then_some(raw)
+        }
+        #[cfg(windows)]
+        {
+            let _ = encoded_entry;
+            None
         }
     }
 
@@ -336,21 +337,31 @@ impl BridgeInstall {
             marker.as_deref(),
             asset_hash(expected).as_bytes(),
         )?;
+        let legacy_entry = self.legacy_raw_plugin_entry(&entry);
         let backup = self.backup_path();
         edit_config(&self.opencode_config, |content, original| {
+            let cleaned = match legacy_entry.as_deref() {
+                Some(raw) => remove_all_string_array(content, "plugins", raw)?,
+                None => content.to_string(),
+            };
             let next =
-                crate::services::mcp::jsonc::upsert_string_array(content, "plugins", &entry)?;
+                crate::services::mcp::jsonc::upsert_string_array(&cleaned, "plugins", &entry)?;
             config_file::keep_first_backup(&backup, original.unwrap_or(b"{}"))?;
             Ok(next)
         })?;
         Ok(self.status())
     }
 
-    /// 移除 Tuvis 自己的插件条目，保留其它条目、注释与插件文件（便于复核/重装）。
+    /// 移除 Tuvis 自己的插件条目（含全部重复的旧版未编码遗留条目），保留其它条目、注释与插件文件（便于复核/重装）。
     pub fn uninstall(&self) -> Result<BridgeInstallStatus, String> {
         let entry = self.plugin_entry()?;
+        let legacy_entry = self.legacy_raw_plugin_entry(&entry);
         edit_config(&self.opencode_config, |content, _| {
-            crate::services::mcp::jsonc::remove_string_array(content, "plugins", &entry)
+            let next = remove_all_string_array(content, "plugins", &entry)?;
+            match legacy_entry.as_deref() {
+                Some(raw) => remove_all_string_array(&next, "plugins", raw),
+                None => Ok(next),
+            }
         })?;
         Ok(self.status())
     }
@@ -386,7 +397,15 @@ impl BridgeInstall {
         use BridgeIntegrity::*;
         let registered = read_config_text(&self.opencode_config).and_then(|text| {
             let entry = self.plugin_entry()?;
-            crate::services::mcp::jsonc::string_array_contains(&text, "plugins", &entry)
+            let has_encoded =
+                crate::services::mcp::jsonc::string_array_contains(&text, "plugins", &entry)?;
+            let has_legacy = match self.legacy_raw_plugin_entry(&entry) {
+                Some(raw) => {
+                    crate::services::mcp::jsonc::string_array_contains(&text, "plugins", &raw)?
+                }
+                None => false,
+            };
+            Ok((has_encoded, has_legacy))
         });
         let asset = self
             .validate_asset_dirs()
@@ -396,7 +415,7 @@ impl BridgeInstall {
         } else {
             Ok(None)
         };
-        let config_registered = matches!(registered, Ok(true));
+        let config_registered = matches!(registered, Ok((true, _)) | Ok((_, true)));
         let integrity = match (&registered, &asset, &marker) {
             (_, Err(state), _) | (_, _, Err(state)) => *state,
             (Err(_), _, _) => Unreadable,
@@ -405,14 +424,16 @@ impl BridgeInstall {
             {
                 Conflict
             }
-            (Ok(false), Ok(None), Ok(None)) => Missing,
+            (Ok((false, false)), Ok(None), Ok(None)) => Missing,
             (_, Ok(None), _) => Partial,
             (_, Ok(Some(bytes)), Ok(marker)) if !Self::asset_owned(bytes, marker.as_deref()) => {
                 Conflict
             }
-            (Ok(false), Ok(Some(_)), _) => Partial,
-            (Ok(true), Ok(Some(bytes)), _) if bytes == PLUGIN_SOURCE.as_bytes() => Current,
-            (Ok(true), Ok(Some(_)), _) => Outdated,
+            (Ok((false, false)), Ok(Some(_)), _) => Partial,
+            // 仍存在旧版未编码条目（无论是否已与标准 URL 重复）时报告 Outdated，触发迁移清理。
+            (Ok((_, true)), Ok(Some(_)), _) => Outdated,
+            (Ok((true, false)), Ok(Some(bytes)), _) if bytes == PLUGIN_SOURCE.as_bytes() => Current,
+            (Ok((true, false)), Ok(Some(_)), _) => Outdated,
         };
         BridgeInstallStatus {
             plugin_path: self.paths.plugin_file.to_string_lossy().into_owned(),
@@ -423,6 +444,18 @@ impl BridgeInstall {
             integrity,
         }
     }
+}
+
+fn remove_all_string_array(content: &str, key: &str, value: &str) -> Result<String, String> {
+    let mut current = content.to_string();
+    while crate::services::mcp::jsonc::string_array_contains(&current, key, value)? {
+        let next = crate::services::mcp::jsonc::remove_string_array(&current, key, value)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    Ok(current)
 }
 
 fn read_config_text(path: &Path) -> Result<String, String> {
@@ -1137,5 +1170,105 @@ mod tests {
             .collect();
         entries.sort();
         assert_eq!(entries, ["bridge", "opencode.json"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn per_op_mac_installer_registers_a_directory_with_index_js() {
+        let _serial = install_test_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        let installer = BridgeInstall::production(&home, None);
+        let status = installer.install().unwrap();
+        assert!(status.plugin_installed && status.config_registered);
+        let paths = installer.paths();
+        let bytes = std::fs::read(installer.opencode_config()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = cfg["plugins"][0].as_str().unwrap();
+        let registered = tauri::Url::parse(entry).unwrap().to_file_path().unwrap();
+        assert_eq!(registered, paths.plugin_dir);
+        assert_eq!(paths.plugin_file, registered.join("index.js"));
+        assert_eq!(
+            std::fs::read(&paths.plugin_file).unwrap(),
+            PLUGIN_SOURCE.as_bytes()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn legacy_unencoded_file_entry_is_migrated_and_uninstalled_cleanly() {
+        let _serial = install_test_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dir with spaces#1");
+        let bridge_dir = root.join("bridge");
+        let config = tmp.path().join("opencode.json");
+        let installer = BridgeInstall::new(BridgePaths::in_dir(bridge_dir), config.clone());
+        let encoded = installer.plugin_entry().unwrap();
+        let legacy_raw = format!("file://{}", installer.paths.plugin_dir.to_string_lossy());
+        assert_ne!(encoded, legacy_raw);
+        assert!(encoded.contains("dir%20with%20spaces%231"));
+
+        // 1) 仅有旧未编码条目 + 随包插件 -> status 报 Outdated，install 迁移替换无残留。
+        std::fs::create_dir_all(&installer.paths.plugin_dir).unwrap();
+        std::fs::write(&installer.paths.plugin_file, PLUGIN_SOURCE.as_bytes()).unwrap();
+        std::fs::write(
+            installer.marker_path(),
+            asset_hash(PLUGIN_SOURCE.as_bytes()),
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            serde_json::json!({"plugins": ["keep-user", legacy_raw]}).to_string(),
+        )
+        .unwrap();
+
+        let before = installer.status();
+        assert_eq!(before.integrity, BridgeIntegrity::Outdated);
+        assert!(before.config_registered);
+
+        let after = installer.install().unwrap();
+        assert_eq!(after.integrity, BridgeIntegrity::Current);
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(parsed["plugins"], serde_json::json!(["keep-user", encoded]));
+
+        // 2) 同时残留旧未编码条目与新编码条目 -> status 报 Outdated，uninstall 一并清理。
+        std::fs::write(
+            &config,
+            serde_json::json!({"plugins": ["keep-user", legacy_raw, encoded]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(installer.status().integrity, BridgeIntegrity::Outdated);
+        installer.uninstall().unwrap();
+        let cleaned: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(cleaned["plugins"], serde_json::json!(["keep-user"]));
+        assert_eq!(installer.status().integrity, BridgeIntegrity::Partial);
+
+        // 3) 多个重复的旧未编码条目 -> install 与 uninstall 必须全部清净且保留其他插件。
+        std::fs::write(
+            &config,
+            serde_json::json!({"plugins": ["keep-1", legacy_raw, legacy_raw, "keep-2"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            installer.install().unwrap().integrity,
+            BridgeIntegrity::Current
+        );
+        let migrated: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(
+            migrated["plugins"],
+            serde_json::json!(["keep-1", "keep-2", encoded])
+        );
+
+        std::fs::write(
+            &config,
+            serde_json::json!({"plugins": ["keep-1", legacy_raw, encoded, legacy_raw, "keep-2"]})
+                .to_string(),
+        )
+        .unwrap();
+        installer.uninstall().unwrap();
+        let wiped: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(wiped["plugins"], serde_json::json!(["keep-1", "keep-2"]));
     }
 }

@@ -140,6 +140,87 @@ describe("版本跃迁与新代际待确认", () => {
     expect(vibrate).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["opencode", "claude"] as const)(
+    "累计 256 个目标后，A 更新版本、B 和 %s C 首次出现时三条同版边沿各生效一次",
+    async (agentType) => {
+      const rows = [
+        card("a"),
+        card("b"),
+        {
+          ...card("c"),
+          agentType,
+          windowCreationKey: agentType === "claude" ? undefined : card("c").windowCreationKey,
+        },
+      ];
+      const changed = vi.fn();
+      render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onSessionsChanged={changed} />);
+      await advance(0);
+      emit("snapshot", { ...snapshot(10, rows), bootId: "boot-a" });
+      await advance(0);
+      act(() => {
+        const stream = MockEventSource.latest();
+        for (let index = 0; index < 256; index++) {
+          stream.emit("transition", {
+            ...event(index === 0 ? "a" : "old-" + index, 11, undefined, "idle"),
+            flapFromSubagentActivity: true,
+          });
+        }
+      });
+      expect(vibrate).not.toHaveBeenCalled();
+      const updates = rows.map((row) => ({
+        ...event(row.id, 12),
+        agentType: row.agentType,
+        windowCreationKey: row.windowCreationKey,
+        lastMessage: "新消息-" + row.id,
+      }));
+      for (const update of updates) emit("transition", update);
+      await advance(0);
+      expect(vibrate).toHaveBeenCalledTimes(3);
+      const current = () =>
+        (changed.mock.calls.at(-1)?.[0] as Session[]).map(({ id, status, lastMessage }) => [
+          id,
+          status,
+          lastMessage,
+        ]);
+      const expected = rows.map(({ id }) => [id, "waiting", "新消息-" + id]);
+      expect(current()).toEqual(expected);
+      for (const update of [...updates, ...updates]) emit("transition", update);
+      emit("transition", { ...event("a", 11), lastMessage: "旧消息" });
+      await advance(0);
+      expect(vibrate).toHaveBeenCalledTimes(3);
+      expect(current()).toEqual(expected);
+    }
+  );
+
+  it("单版本超过 256 个在板目标时，每张卡独立消费且旧边沿不重放", async () => {
+    const rows = Array.from({ length: 260 }, (_, index) => card("row-" + index));
+    await start(rows);
+    const batch = (version: number) =>
+      act(() => {
+        for (const row of rows) MockEventSource.latest().emit("transition", event(row.id, version));
+      });
+    batch(12);
+    expect(vibrate).toHaveBeenCalledTimes(rows.length);
+    batch(12);
+    batch(11);
+    expect(vibrate).toHaveBeenCalledTimes(rows.length);
+  }, 15000);
+
+  it("256 个历史槽淘汰后旧事件不能在低版本快照补出卡片时重新获得提醒", async () => {
+    await start([card("live")]);
+    act(() => {
+      for (let i = 0; i < 260; i++)
+        MockEventSource.latest().emit("transition", event("lost-" + i, 12));
+    });
+    await advance(35_001);
+    emit("snapshot", snapshot(11, [card("lost-0"), card("live")]));
+    emit("transition", event("lost-0", 12));
+    expect(vibrate).not.toHaveBeenCalled();
+    emit("transition", event("live", 12));
+    emit("transition", event("lost-0", 13));
+    expect(vibrate).toHaveBeenCalledTimes(2);
+  });
+
   it("重复事件只提醒一次", async () => {
     await start([card("a")]);
     const e = event("a", 11);

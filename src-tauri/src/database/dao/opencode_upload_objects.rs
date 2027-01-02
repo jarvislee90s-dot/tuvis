@@ -145,6 +145,75 @@ pub fn get_object_readonly(
         .optional()
 }
 
+/// 按受控副本路径查找上传授权对象（macOS `physical_v2` 核验设备/会话归属与期望 SHA-256 用）。
+///
+/// 若 `opencode_upload_objects` 表尚未创建（旧库或未签发过对象），返回 `Ok(None)`。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn find_by_copy_path(
+    conn: &Connection,
+    copy_path: &str,
+) -> rusqlite::Result<Option<UploadObjectRecord>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='opencode_upload_objects')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT object_id,device_id,session_id,window_identity,window_pid,window_creation,window_boot,
+                service_id,runtime_pid,runtime_started_at_ms,service_creation,address,directory,location,project_id,
+                copy_path,volume_serial,file_id,root_volume_serial,root_file_id,size_bytes,sha256,created_at,expires_at,
+                consumed_at,consumed_by_action_id
+         FROM main.opencode_upload_objects WHERE copy_path=?1 ORDER BY created_at DESC LIMIT 1",
+        params![copy_path],
+        object_from_row,
+    )
+    .optional()
+}
+
+/// 原预留一直独占附件，直到同事务写入确定未发送的墓碑。只释放本设备、本动作、
+/// 本代目标的对象，已认领、队列、普通操作或仍待核对的行均不能走此出口。
+#[cfg(target_os = "macos")]
+pub(crate) fn release_unsent_intent(
+    conn: &Connection,
+    row: &super::opencode_actions::ActionRow,
+) -> rusqlite::Result<()> {
+    let eligible: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.opencode_native_actions a
+         WHERE a.action_id=?1 AND a.device_id=?2 AND a.state='not_sent' AND a.reason_code IS NOT NULL
+           AND a.operation='send' AND a.previous_dispatch_v1 IS NOT NULL AND a.dispatch_epoch IS NULL
+           AND NOT EXISTS(SELECT 1 FROM main.opencode_outbox o WHERE o.action_id=a.action_id))
+         AND EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='opencode_upload_objects')",
+        params![row.action_id, row.device_id], |r| r.get(0),
+    )?;
+    if eligible {
+        conn.execute(
+            "UPDATE main.opencode_upload_objects SET consumed_at=NULL,consumed_by_action_id=NULL
+             WHERE consumed_by_action_id=?1 AND device_id=?2 AND session_id=?3 AND service_id=?4
+               AND runtime_pid=?5 AND runtime_started_at_ms=?6 AND directory=?7",
+            params![
+                row.action_id,
+                row.device_id,
+                row.session_id,
+                row.service_id,
+                row.runtime_pid,
+                row.runtime_started_at_ms,
+                row.directory
+            ],
+        )?;
+        let remains:bool=conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.opencode_upload_objects WHERE consumed_by_action_id=?1 AND device_id=?2)",
+            params![row.action_id, row.device_id], |r|r.get(0),
+        )?;
+        if remains {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(())
+}
+
 /// 消费以单条条件更新原子认领；调用方须在同一事务完成其余业务校验。
 pub fn claim_consume(
     tx: &Transaction<'_>,
