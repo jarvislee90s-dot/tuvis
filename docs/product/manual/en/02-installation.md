@@ -1,4 +1,5 @@
 # Download and Installation
+[tuvis-manual-source]: # (<!-- synced-with: 7938f3837fc46a4b520679e8fe362aa8c07ec530 -->)
 
 **Fresh-install defaults**: with no historical database (including legacy-brand data), Remote Access starts enabled, the release app attempts to register launch at login once, and remote-message device signatures are off. Enable individual channels as needed; upgrades keep their previous state. Turning a switch off is respected on later launches. Launch-at-login status reflects the operating system; a failed registration can be retried in Settings.
 

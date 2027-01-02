@@ -1,4 +1,5 @@
 # Mobile Dashboard & Remote Injection
+[tuvis-manual-source]: # (<!-- synced-with: 1e005eb008ea3f914f1900e9a7eedd61adcccdb3 -->)
 
 **Fresh-install defaults**: with no historical database (including legacy-brand data), Remote Access starts enabled, the release app attempts to register launch at login once, and remote-message device signatures are off. Enable individual channels as needed; upgrades keep their previous state. Turning a switch off is respected on later launches. Launch-at-login status reflects the operating system; a failed registration can be retried in Settings.
 
@@ -16,7 +17,16 @@ The mobile board is the desktop dashboard served as-is to your phone's browser: 
 
 The board is served directly by the desktop process (local-first): data never leaves your machine and nothing is hosted on a third-party platform — the tunnel only forwards the connection.
 
-## Four channel cards
+## Enabling remote access
+
+1. Confirm Remote Access is enabled in the tray right-click menu, or open **Settings → Remote Access**;
+2. Inside **Settings → Remote Access**, enable channels as needed (LAN / quick tunnel / own domain / external domain (no domain needed) — independent switches, can run together);
+3. An address is shown only after it has been verified reachable from the public side; enabled channels auto-restore after a reboot;
+4. The tray menu shows the address directly, like `http://192.168.x.x:9420/m`.
+
+![Settings → Remote Access (channels / access password / devices)](../img/remote-settings.png)
+
+### Four channel cards
 
 **Settings → Remote Access** offers **four channel cards, each with its own switch and usable simultaneously**:
 
@@ -31,22 +41,15 @@ The board is served directly by the desktop process (local-first): data never le
 
 The PIN applies to **all four channels** (**including access from this computer**): enter it once per device for **180 days**, and after a PIN change every device must re-enter it.
 
-## Connecting a channel
+### External-domain setup wizard
 
-How to connect: confirm "Enable Remote Access" is on → enable the channel you want → click its card to reveal the address / QR code (**the link already contains the PIN, so scanning fills it in automatically**) → open it on your phone (**the URL must end with `/m`**). **The first run of "External domain (no domain needed)" goes through the card's wizard**: click "One-click setup" and it walks through detect → download from the official source with checksum verification → install (the system installer opens on macOS; an MSI wizard opens on Windows) → sign in to Tailscale (Tuvis turns the authorization link into a button; you finish in the browser) → turn off "block incoming connections" → enable Funnel → **reachability verification** — no command line at any point; on macOS you also approve Tailscale's system extension once in System Settings, and the first Funnel enablement may additionally need one browser approval (or none at all).
-
-**The address is only shown after it passes a real check from outside the tailnet**: while verifying or not yet effective, the card honestly reports "taking effect" and gives the expected wait for the situation (several minutes, potentially around ten minutes, for public DNS; about 1–2 minutes when recovering after boot) — it never puts a dead link in front of you. Once verified it is re-checked periodically (about once a minute, less often when idle) and continues read-only checks on failure; an explicit repair requires your confirmation. The address never changes, paired devices never need re-pairing, and **Tuvis restores the channel automatically on every boot** (it waits for the Tailscale backend to be ready before re-enabling, so it never wipes a config that is still coming back).
+**The first run of "External domain (no domain needed)" goes through the card's wizard**: click "One-click setup" and it walks through detect → download from the official source with checksum verification → install (the system installer opens on macOS; an MSI wizard opens on Windows) → sign in to Tailscale (Tuvis turns the authorization link into a button; you finish in the browser) → turn off "block incoming connections" → enable Funnel → **reachability verification** — no command line at any point; on macOS you also approve Tailscale's system extension once in System Settings, and the first Funnel enablement may additionally need one browser approval (or none at all).
 
 > **Stated honestly**: the platform notes inside the wizard match the implementation — on Windows only the second half has been tested on a real machine (detect, enable, revoke and restart recovery after "installed / signed in"), while the **install and sign-in flow has not been run end to end**; on macOS the **write paths** (enable / revoke / self-heal) are **not yet verified on a real machine** either (read-only probing has been). The wizard says so on the spot per platform and does not pretend the whole flow has been verified.
 
-## Enabling remote access
+### Address visibility and recovery after boot
 
-1. Confirm Remote Access is enabled in the tray right-click menu, or open **Settings → Remote Access**;
-2. Inside **Settings → Remote Access**, enable channels as needed (LAN / quick tunnel / own domain / external domain (no domain needed) — independent switches, can run together);
-3. An address is shown only after it has been verified reachable from the public side; enabled channels auto-restore after a reboot;
-4. The tray menu shows the address directly, like `http://192.168.x.x:9420/m`.
-
-![Settings → Remote Access (channels / access password / devices)](../img/remote-settings.png)
+**The address is only shown after it passes a real check from outside the tailnet**: while verifying or not yet effective, the card honestly reports "taking effect" and gives the expected wait for the situation (several minutes, potentially around ten minutes, for public DNS; about 1–2 minutes when recovering after boot) — it never puts a dead link in front of you. Once verified it is re-checked periodically (about once a minute, less often when idle) and continues read-only checks on failure; an explicit repair requires your confirmation. The address never changes, paired devices never need re-pairing, and **Tuvis restores the channel automatically on every boot** (it waits for the Tailscale backend to be ready before re-enabling, so it never wipes a config that is still coming back).
 
 ## Opening the board on your phone
 
@@ -67,7 +70,7 @@ The screenshot above shows the site's interactive demo.
 
 ## What your phone can do
 
-- **See the cards**: traffic-light session cards for all eight tools; state changes push in about 2 seconds (banner + sound + vibration), degrading to 3-second polling if the stream drops;
+- **See the cards**: traffic-light session cards for all eight tools; state changes arrive over SSE in about 2 seconds with a banner, sound and vibration. Tap the banner to open that session. A broken stream falls back to 3-second polling; refresh after connectivity returns to reconnect. The server applies the same transition deduplication used for desktop notifications;
 - **See the files**: the file panel aggregates session files with preview (markdown / code / images) and split-screen layouts; four sources — beyond "uploaded by me", "tool reads", and "tool reads & writes", there is "**Session artifacts**": generated files that appeared in the conversation as a link or backtick path and still exist on disk (reports, charts, data produced by scripts/commands; only previewable types like md / images / html / json make the list). Files the tool actually rewrote still show as "tool reads & writes". Artifacts with relative paths need the session working directory — **currently Codex sessions only** (sessions inside the Codex app and the other seven tools list absolute-path artifacts only); paths inside triple-backtick code blocks do not count as artifacts (`~~~` fences and indented blocks are not recognized yet);
 - **Codex APP message and file links**: recognized file paths in message bodies open the preview; uploaded/referenced images, generated images, and files changed or viewed also appear as structured artifacts with accurate source labels. A file entry can jump to its latest message reference by searching the current tail and at most four earlier pages (up to 50 messages per page); it does not keep loading beyond that range. If a path is overwritten, preview reads the current file on disk and does not retain historical versions.
 - **Codex APP queue**. Sending immediately delivers only the selected item and leaves the rest paused. Editing restores the message only after withdrawal succeeds. Replace or append to an existing draft.
@@ -101,12 +104,13 @@ The session detail page (ZCode-style conversation view, unified across all eight
 
 - Expand details while running (thinking / tool calls are collapsible), auto-collapse to the final summary once a turn completes
 - Markdown rendering (headings / lists / tables / code highlighting); project file paths in the text become clickable links
-- **File panel**: aggregates the files a session touched, newest first, with document/image filters and a **200 / 500 / 1000 message** look-back range; **modified** files are highlighted and **read-only** ones are neutral (both previewable), and tapping the secondary line reveals the full path. The four sources — including "**Session artifacts**" — are described under "What your phone can do" above
+- **File panel**: aggregates the files a session touched, newest first, with document/image filters and a **200 / 500 / 1000 message** look-back range; **modified** files are highlighted and **read-only** ones are neutral (both previewable), and tapping the secondary line reveals the full path. See "What your phone can do" for **Session artifacts** (since v0.5.8) and Codex APP structured artifacts (since v0.6.0)
 - **File preview** supports eligible text and image files up to 20 MiB each in split or full screen. Upload limits depend on the attachment source.
 - **Transfer progress and honest bandwidth disclosure**: uploads and downloads both show a **progress bar** (bytes transferred / percentage / instantaneous rate / ETA); **when the rate or the total size is unknown it shows bytes transferred only and never invents a percentage**. On a bandwidth-limited tunnel channel the file panel and the attachment area say **in place** that this is a channel limit, not a malfunction, with time estimates based on this channel's measured rate (about 1.5 minutes to download and 3.3 minutes to upload a 20 MB attachment) and a **full-speed upgrade path** (install Tailscale on your phone and join the tailnet to connect directly, 1–2 orders of magnitude faster)
-- **Message bookmarks**: mark a spot to revisit with a colored dot (up to 10, one per color), jump back by tapping it, delete individually or clear all; stored in the browser — refresh-proof, cleared when Tuvis restarts or the tab is closed
+- **Message bookmarks**: tap **+ Bookmark** and pick a color to mark a spot (up to 10, one per color), jump back by tapping it, open **Manage** to delete one or all. Bookmarks survive refresh and returning via the board to the same session; they clear when Tuvis restarts or the browser tab closes
 - **Font size**: 50% / 75% / 100% / 125% for message text, file content, and the question / options / free-input text of Codex async question cards; interface controls and buttons such as submit do not scale
 - **Archived history**: finished or unreachable sessions stop cluttering the board — registry-based archiving (history page lazy-loads 1/3/7 days), tap a card for a read-only detail view with one-tap reactivation; board cards can be closed/archived (CLI sessions stop their process, APP sessions get a true "close"). **Exception: an OpenCode card on macOS or Windows cannot end its process from the phone** (terminating by PID cannot be bound atomically to a process-generation check); the request is refused explicitly and never kills the shared service — end it on the desktop instead
+- **Reading earlier messages**: sessions open at the newest message. Scroll to the top and choose “Load earlier messages”; your reading position is preserved.
 
 ## Send, queue and approve
 
@@ -119,15 +123,6 @@ The session detail page (ZCode-style conversation view, unified across all eight
 
 WorkBuddy sessions are read-only. OpenClaw is available on the desktop board only.
 
-- **Codex Desktop remote control (experimental, verified per operation)**: Tuvis reads the installed Desktop contract and verifies each operation separately. Bidirectional dismissal after idle async answers is verified on Windows `26.1103.3517.0`. The app shows the reason when an operation lacks supporting evidence. Recognized file references in message bodies open the existing preview; returning from a preview searches the current tail plus at most four earlier pages for the latest reference. Preview always reads the file's current contents and does not retain historical versions. See the capability matrix below.
-
-|             Session detail · messages              |            Send · queue & jump            |
-| :------------------------------------------------: | :---------------------------------------: |
-| ![Session detail](../img/mobile-detail-v0.5.0.png) |  ![Send](../img/mobile-send-v0.5.0.png)   |
-|                **Approvals · plan**                |          **Q&A · multi-select**           |
-|   ![Approvals](../img/mobile-approve-v0.5.0.png)   | ![Q&A](../img/mobile-question-v0.5.0.png) |
-
-
 ### DSH native controls and official console
 
 1. On your computer, open **Settings → Remote access → ③ Tool-specific settings → DSH**, select a Desktop or Web instance, and enable remote control. Follow the card through plugin installation, host restart, and authorization until it shows Ready. Turning control off revokes access before waiting for the host to exit and uninstalling the plugin. Use **Retry close** if closing fails.
@@ -138,9 +133,19 @@ WorkBuddy sessions are read-only. OpenClaw is available on the desktop board onl
 
 The file panel and transcript share the preview UI. You can open verified `present` deliverables. Native media without verified host read access shows as unavailable. macOS offers read-only subagent lists and details. Isolated macOS Desktop verification covered sending and settings readback. macOS Web writes, native Windows behavior, and real console round trips over all four channels await validation. Windows Web instance attribution is unavailable. Use the desktop for system directory pickers, in-app billing, and app updates.
 
-### Codex Desktop adaptive control (experimental)
+|             Session detail · messages              |            Send · queue & jump            |
+| :------------------------------------------------: | :---------------------------------------: |
+| ![Session detail](../img/mobile-detail-v0.5.0.png) |  ![Send](../img/mobile-send-v0.5.0.png)   |
+|                **Approvals · plan**                |          **Q&A · multi-select**           |
+|   ![Approvals](../img/mobile-approve-v0.5.0.png)   | ![Q&A](../img/mobile-question-v0.5.0.png) |
 
-Tuvis reads the running Desktop contract and unlocks actions per operation — plain messages, blocking Q&A (multi-question / multi-value / free text), command and file approvals (accept / decline / cancel), targeted interrupt, and async answers while idle or running. An unknown build attempts sends under target/state/protocol guards; destructive actions stay evidence-gated. Desktop sessions never fall back to headless.
+### Codex Desktop remote control (experimental; verified per operation)
+
+Tuvis checks the contract of the installed, running Codex Desktop per operation. Bidirectional dismissal of an idle async question has been verified on Windows `26.1103.3517.0`; actions without evidence show their limits.
+
+The phone distinguishes **Verified** (on-device evidence for that build), **Auto-adapt (not fully unlocked)** (experimental compatible sending) and **Not unlocked**. On unknown builds, sending and state are available according to runtime checks. Interrupts and approvals remain evidence-gated. Tuvis probes the build read-only against its bundled schema (15-second server limit); while the probe is running the phone shows a checking state, not a premature refusal. Only a confirmed unavailable result is shown as locked. There is no longer a separate compatibility-send switch in Settings. **Compatible sending can still target the wrong conversation.**
+
+Command approvals have on-device evidence: accept/decline on `26.1013.4894.0`, and the pending request shape on `26.1016.6573.0`. File approvals have evidence from the official method table and call sites, **not a completed end-to-end device test**. For linked file previews and jump-back limits, see “What your phone can do” above. The full phone journey and two-platform product acceptance remain outstanding; see `docs/engineering/acceptance/2026-10-20-codex-app-product-acceptance.md`.
 
 - **Skip and restore async questions**. In a single-question group, select “Skip this question” and choose to skip it in Tuvis only. Eligible Windows sessions can pair with the desktop card and attempt to close it. Tuvis shows the two results separately. “Restore display” brings back the Tuvis card. Handle the desktop card on Desktop. Groups with multiple questions can still be archived and restored.
 - **Blocking question cards**. Use “Previous” and “Next” to move between questions, then submit once from the last question. “Skip (Tuvis only)” collapses the whole card in this tab. Select “Still pending · expand” to reopen it. The page keeps your place and draft until you refresh, when you start again at the first question. Pending desktop questions still restrict ordinary sends.
@@ -163,7 +168,7 @@ Tuvis reads the running Desktop contract and unlocks actions per operation — p
 Open session options for provider, model, reasoning effort and collaboration mode. On macOS `4.2.0.11320`, mode changes require matching protocol and configuration. Check the reported mode after applying. With an empty draft, Stop uses the dedicated queue operation for a uniquely identified foreground execution and pauses the local queue. Enter a new draft after refreshing. The old page cannot submit again.
 - **The "?" under the attachment "+"**: it reveals the **existing** attachment-storage note (attachments land in your project directory under `.tuvis-attachments/<session>/`, are excluded from local git, and the folder can be cleared wholesale when the project wraps up). It only toggles the note — it never opens the file picker, uploads, or sends.
 - **Pending cards: blue = question, red = approval, plan approval has its own label**: for a **group** of questions only one is shown at a time ("Question n of N") with options stacked vertically; answers are staged on the phone in the original question order, and a single "Submit" on the confirmation page sends **one** submission for the whole group — never a per-question message to the terminal. Approval cards offer only the **existing restricted options** (allow once / deny); the command body is collapsed by default and read-only when expanded (it is never submitted). **Plan approval (`ExitPlanMode`/`plan_approval`) renders as a dedicated "Plan approval" card**: when the host card has exactly one `approve` option and `single_select` is available, it offers "Approve and start implementation"; approval resolves the existing pending interaction, not a normal message. You can also enter feedback and choose "Send feedback": the host keeps plan mode and sends the text back to the agent as plan feedback instead of approving; Tuvis never fabricates an approval frame. If the card shape is not exact, the capability is closed, or the action fails, the card explains why and keeps "Open official page". Other non-answerable types such as MCP forms keep the generic read-only reason. When the command body was truncated, the card says "The content is not fully shown — check it on the official side" and removes "Allow once" (Deny and "Open official page" stay).
-- **Tuvis outbox (the new local queue)**: while a turn is running, or when the local outbox already has items, sending from the phone stores the message in **Tuvis's own outbox** first and does not hand it to ZCode yet. The list is expanded by default and shows "Item N | first 20 grapheme clusters | Send this one / Edit / Retract" per row. A successful enqueue means "added to the Tuvis outbox", **not that ZCode accepted it**. A page refresh or Tuvis restart keeps pure pending items. If a send was accepted before the restart but its terminal state cannot be proven, the queue shows "Results to review" and pauses; click **"Confirm and resume queue"** — confirmation only clears the barrier and never resends the old message, then only the still-pending items are delivered. While review is outstanding, "Resume queue / Send this one" explain the reason and stay disabled, so a click never silently succeeds without sending. Full text and attachment references stay in the local business table and never enter logs, audit or evidence.
+- **Tuvis outbox (the new local queue)**: while a turn is running, or when the local outbox already has items, sending from the phone stores the message in **Tuvis's own outbox** first and does not hand it to ZCode yet. The list is expanded by default and shows each item’s position, summary and available actions. A successful enqueue means "added to the Tuvis outbox", **not that ZCode accepted it**. A page refresh or Tuvis restart keeps pure pending items. If a send was accepted before the restart but its terminal state cannot be proven, the queue shows "Results to review" and pauses; click **"Confirm and resume queue"** — confirmation only clears the barrier and never resends the old message, then only the still-pending items are delivered. While review is outstanding, "Resume queue / Send this one" explain the reason and stay disabled, so a click never silently succeeds without sending. Full text and attachment references stay in the local business table and never enter logs, audit or evidence.
 - **"Send this one" sends exactly one item**: if a turn is running, Tuvis asks for confirmation, then stops that turn and sends only the selected item; the other pending items stay paused. If the stop result is unknown, **the item is not sent** and is marked for review; Tuvis never re-stops or resends under a new ID.
 - **Edit and retract**: only queued items qualify. Edit restores the full text and attachment references; when the composer already has text Tuvis first asks replace / merge / cancel (cancel is the default) and never overwrites continued writing. Edit/retract racing with automatic delivery has one winner; the loser refreshes the real state instead of claiming success.
 - **The official queue remains a separate observation**: it contains items ZCode itself accepted, with a different source from the Tuvis outbox. Official remove/edit/reorder/resume still sit behind the W0 real-host gate in normal builds; when unverified, their buttons stay disabled with a reason. Never read "N items in the Tuvis outbox" as "N items in the official queue".

@@ -1,6 +1,7 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
 import path from "node:path";
+import { checkManualSync } from "./check-manual-sync.mjs";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { fileURLToPath } from "node:url";
@@ -317,8 +318,24 @@ async function loadMessages() {
 async function main() {
   try {
     await loadMessages();
+    // 版本文件以脚本目录为准；不能让钩子继承的 Git 上下文把提交/打标转到另一仓。
+    const selector = Object.keys(process.env).find((key) =>
+      /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|SHALLOW_FILE|GRAFT_FILE|NAMESPACE|REPLACE_REF_BASE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT)$/i.test(
+        key
+      )
+    );
+    if (selector)
+      throw new Error(
+        "Release refused: ambient Git selector " +
+          selector +
+          ". Use a clean shell in the release checkout."
+      );
+    if ((await realpath(run("git rev-parse --show-toplevel"))) !== (await realpath(rootDir))) {
+      throw new Error("Release refused: the Git worktree does not own these version files.");
+    }
     ensureCleanWorkingTree();
     const branch = ensureMainBranch();
+    if (!checkManualSync(rootDir, true)) throw new Error("Manual translations need review.");
 
     const { packageVersion: currentVersion } = await loadCurrentVersions();
 
