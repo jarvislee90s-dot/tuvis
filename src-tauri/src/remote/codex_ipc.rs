@@ -4695,16 +4695,22 @@ async fn windows_ordinary_stop_preview_with_previous(
                 return Ok((None, None, None));
             };
             if saved.damaged {
-                let clean = super::codex_stop_escape::windows_admission::no_live_scope_ticket(
-                    &d,
-                    &scope.host,
-                    &id,
-                )
-                .then_some(super::codex_stop_escape::GuardScope {
-                    host_id: scope.host,
-                    session_id: id,
-                });
-                return Ok((None, None, Some(clean)));
+                use super::codex_stop_escape::windows_admission::{
+                    check_damaged_scope, DamagedRead,
+                };
+                let (clean, next_check) =
+                    match check_damaged_scope(&d, &scope.host, &id, saved.check_id.as_deref()) {
+                        DamagedRead::Clear => (
+                            Some(super::codex_stop_escape::GuardScope {
+                                host_id: scope.host,
+                                session_id: id,
+                            }),
+                            None,
+                        ),
+                        DamagedRead::Pending(id) => (None, Some(id)),
+                        DamagedRead::Unavailable => (None, None),
+                    };
+                return Ok((None, None, Some((clean, next_check))));
             }
             let target = stop::Target {
                 host_id: scope.host,
@@ -4765,9 +4771,10 @@ async fn windows_ordinary_stop_preview_with_previous(
         info.past_stop_guard = Some(past);
         return Some(info);
     }
-    if let Some(clean) = clean {
+    if let Some((clean, next_check)) = clean {
         let mut info = StopEscapeInfo::unavailable("stop_local_guard_unavailable", false);
         info.clear_damaged_guard = clean;
+        info.damaged_check_id = next_check;
         return Some(info); // no new confirmation while testing whether old confirmations have drained.
     }
     // Share only the UI projection, never raw proof, a worker, a ticket or POST permission.
@@ -4782,6 +4789,7 @@ async fn windows_ordinary_stop_preview_with_previous(
         st.codex_control.owner_boot().to_owned(),
         device.to_owned(),
         session.id.clone(),
+        session.pid.to_string(),
     ];
     let (route, runtime_generation, observed_ipc, proof_expiry) = match cache
         .read(key, deadline, async {
@@ -11603,6 +11611,7 @@ struct StopRecoveryRead {
     turn_id: Option<String>,
     #[serde(default)]
     damaged: bool,
+    check_id: Option<String>,
     attempt_id: Option<String>,
 }
 impl StopRecoveryRead {
@@ -11616,9 +11625,16 @@ impl StopRecoveryRead {
             |id: &str| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
         (valid(&saved.host_id)
             && (if saved.damaged {
-                saved.turn_id.is_none() && saved.attempt_id.is_none()
+                saved.turn_id.is_none()
+                    && saved.attempt_id.is_none()
+                    && saved.check_id.as_deref().is_none_or(|v| {
+                        v.len() == 34
+                            && v.starts_with("r:")
+                            && v[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                    })
             } else {
-                saved.turn_id.as_deref().is_some_and(valid)
+                saved.check_id.is_none()
+                    && saved.turn_id.as_deref().is_some_and(valid)
                     && saved.attempt_id.as_deref().is_none_or(valid)
             }))
         .then_some(saved)
@@ -11754,6 +11770,9 @@ pub async fn stop_escape_status(
     });
     if let Some(attempt) = stop_escape.stop_attempt.as_ref() {
         payload["stopAttempt"] = serde_json::json!(attempt);
+    }
+    if let Some(id) = &stop_escape.damaged_check_id {
+        payload["damagedCheckId"] = serde_json::json!(id);
     }
     if let Some(clean) = &stop_escape.clear_damaged_guard {
         payload["clearDamagedGuard"] = serde_json::json!(clean);

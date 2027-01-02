@@ -12,7 +12,7 @@ struct Flight<V> {
     result: OnceCell<(Instant, V)>,
 }
 pub(crate) struct PreviewFlights<V> {
-    entries: Mutex<HashMap<[String; 3], Arc<Flight<V>>>>,
+    entries: Mutex<HashMap<[String; 4], Arc<Flight<V>>>>,
 }
 impl<V: Clone> PreviewFlights<V> {
     pub(crate) fn new() -> Self {
@@ -22,7 +22,7 @@ impl<V: Clone> PreviewFlights<V> {
     }
     pub(crate) async fn read(
         &self,
-        key: [String; 3],
+        key: [String; 4],
         deadline: Instant,
         init: impl Future<Output = V>,
     ) -> Option<V> {
@@ -73,7 +73,12 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let flights = PreviewFlights::new();
         let run = |device: &str| {
-            let key = ["boot".into(), device.to_owned(), "session".into()];
+            let key = [
+                "boot".into(),
+                device.to_owned(),
+                "session".into(),
+                "41".into(),
+            ];
             flights.read(key, Instant::now() + Duration::from_millis(750), async {
                 tokio::task::yield_now().await;
                 calls.fetch_add(1, Ordering::SeqCst)

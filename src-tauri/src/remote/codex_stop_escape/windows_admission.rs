@@ -198,12 +198,39 @@ pub(crate) fn past_reference_witness(frozen: &FrozenStop, previous: &str) -> Opt
     past_reference_at(&cache, frozen, Some(previous), Instant::now())
 }
 
-/// Missing/corrupt local metadata: an old request cannot start if this caller has
-/// no live unspent ticket on *any* turn here and SQLite has no pending hold.
-pub(crate) fn no_live_scope_ticket(device: &str, host: &str, session: &str) -> bool {
+/// Only non-authorizing references that already existed when the phone reported its
+/// corrupt local record could have belonged to that record. Later GETs must neither
+/// extend the recovery nor lose their own confirmations.
+struct DamagedCheck {
+    scope: [String; 3],
+    original: std::collections::HashSet<String>,
+    until: Instant,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DamagedRead {
+    Clear,
+    Pending(String),
+    Unavailable,
+}
+
+pub(crate) fn check_damaged_scope(
+    device: &str,
+    host: &str,
+    session: &str,
+    previous: Option<&str>,
+) -> DamagedRead {
+    static CHECKS: OnceLock<Mutex<HashMap<String, DamagedCheck>>> = OnceLock::new();
+    let Ok(tickets) = cache().try_lock() else {
+        return DamagedRead::Unavailable;
+    };
+    let Ok(mut checks) = CHECKS.get_or_init(Default::default).try_lock() else {
+        return DamagedRead::Unavailable;
+    };
+    let scope = [device.to_owned(), host.to_owned(), session.to_owned()];
     let now = Instant::now();
-    cache().try_lock().ok().is_some_and(|c| {
-        !c.values().any(|t| {
+    checks.retain(|_, c| c.until > now);
+    let live = || {
+        tickets.values().filter(|t| {
             t.expires > now
                 && t.spent.is_none()
                 && t.frozen.device == device
@@ -211,7 +238,39 @@ pub(crate) fn no_live_scope_ticket(device: &str, host: &str, session: &str) -> b
                 && t.frozen.session == session
                 && t.frozen.thread == session
         })
-    })
+    };
+    if let Some((id, check)) = previous
+        .and_then(|id| checks.get_key_value(id))
+        .filter(|(_, c)| c.scope == scope)
+    {
+        return if live().any(|t| check.original.contains(&t.read_reference)) {
+            DamagedRead::Pending(id.clone())
+        } else {
+            DamagedRead::Clear
+        };
+    }
+    let original: std::collections::HashSet<_> = live().map(|t| t.read_reference.clone()).collect();
+    if original.is_empty() {
+        return DamagedRead::Clear;
+    }
+    // Correlation records expire without releasing any actual ticket or durable hold.
+    // A lost or foreign reference starts from the *current* set, never from an empty set.
+    if checks.len() >= 256 || checks.values().filter(|c| c.scope[0] == device).count() >= 32 {
+        return DamagedRead::Unavailable;
+    }
+    let id = format!("r:{:032x}", rand::random::<u128>());
+    if checks.contains_key(&id) {
+        return DamagedRead::Unavailable;
+    }
+    checks.insert(
+        id.clone(),
+        DamagedCheck {
+            scope,
+            original,
+            until: now + Duration::from_secs(90),
+        },
+    );
+    DamagedRead::Pending(id)
 }
 fn past_reference_at(
     cache: &Cache,
@@ -686,6 +745,56 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn stop239_damaged_guard_waits_for_every_live_ticket_on_this_device_and_session() {
+        let device = "damaged-guard-private-test-device";
+        let frozen = frozen(device);
+        let a = issue(frozen.clone(), StopEscapeChannel::DesktopIpc).unwrap();
+        let b = issue(
+            FrozenStop {
+                turn: "next".into(),
+                ..frozen.clone()
+            },
+            StopEscapeChannel::DesktopIpc,
+        )
+        .unwrap();
+        let check =
+            |id: Option<&str>| check_damaged_scope(device, &frozen.host, &frozen.session, id);
+        let DamagedRead::Pending(start) = check(None) else {
+            panic!("live old cohort");
+        };
+        let clean = || check(Some(&start)) == DamagedRead::Clear;
+        assert!(!clean());
+        assert_eq!(
+            check_damaged_scope("damaged-guard-other", &frozen.host, &frozen.session, None),
+            DamagedRead::Clear
+        );
+        assert_eq!(
+            check_damaged_scope(device, &frozen.host, "other", None),
+            DamagedRead::Clear
+        );
+        // Tickets issued by unrelated background previews after our first recovery read
+        // must not widen the original damaged marker's possible admission cohort.
+        let late = issue(frozen.clone(), StopEscapeChannel::DesktopIpc).unwrap();
+        expire_reference_for_test(&a.read_reference);
+        assert!(!clean());
+        expire_reference_for_test(&b.read_reference);
+        assert!(
+            clean(),
+            "three GET producers must not indefinitely renew this local guard"
+        );
+        assert!(lookup(
+            &late.token,
+            device,
+            &frozen.host,
+            &frozen.session,
+            &frozen.turn
+        )
+        .is_ok());
+        assert!(past_reference_witness(&frozen, &a.read_reference).is_some());
+        assert!(past_reference_witness(&frozen, &b.read_reference).is_none());
+    }
+
     #[test]
     fn stop239_bounded_cache_keeps_live_confirmations() {
         let mut cache = Cache::new();

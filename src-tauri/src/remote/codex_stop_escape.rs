@@ -88,6 +88,8 @@ pub struct StopEscapeInfo {
     pub past_stop_guard: Option<PastStopGuard>,
     #[serde(skip)]
     pub clear_damaged_guard: Option<GuardScope>,
+    #[serde(skip)]
+    pub damaged_check_id: Option<String>,
     pub available: bool,
     pub channel: StopEscapeChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +113,7 @@ impl StopEscapeInfo {
             previous_stop_target_no_longer_admissible: None,
             past_stop_guard: None,
             clear_damaged_guard: None,
+            damaged_check_id: None,
             available: true,
             channel: StopEscapeChannel::DesktopIpc,
             reason_code: None,
@@ -129,6 +132,7 @@ impl StopEscapeInfo {
             previous_stop_target_no_longer_admissible: None,
             past_stop_guard: None,
             clear_damaged_guard: None,
+            damaged_check_id: None,
             available: true,
             channel: StopEscapeChannel::NarrowUiStop,
             reason_code: None,
@@ -153,6 +157,7 @@ impl StopEscapeInfo {
             previous_stop_target_no_longer_admissible: None,
             past_stop_guard: None,
             clear_damaged_guard: None,
+            damaged_check_id: None,
             available: false,
             channel: StopEscapeChannel::None,
             reason_code: Some(code),

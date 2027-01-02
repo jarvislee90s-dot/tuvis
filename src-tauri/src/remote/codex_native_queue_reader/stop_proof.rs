@@ -200,6 +200,8 @@ struct PayloadShape<'a> {
     turn_attribution: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "call_id", borrow)]
     _call_id: Option<&'a serde_json::value::RawValue>,
+    #[serde(rename = "namespace", borrow)]
+    _namespace: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "name", borrow)]
     _name: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "arguments", borrow)]
@@ -253,6 +255,8 @@ fn check_attribution(payload: &Value, turn: Option<&str>) -> Result<(), ()> {
 #[derive(Debug)]
 enum ExpectedOutput {
     Ordinary,
+    Image,
+    Checklist,
     Question(HashSet<String>),
     Unproven,
 }
@@ -345,6 +349,68 @@ fn nonempty_text(value: Option<&Value>) -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
+// Positive DTO subsets of the Windows package's traceable CLI contract
+// (0.166.0-alpha.6). A template name, arbitrary nonempty text, or a new nested
+// schema is never sufficient to settle either operation.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChecklistShape {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "explanation")]
+    _explanation: Option<String>,
+    plan: Vec<ChecklistStep>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChecklistStep {
+    step: String,
+    status: String,
+}
+fn is_checklist(raw: &str, kind: Option<&str>) -> bool {
+    serde_json::from_str::<ChecklistShape>(raw).is_ok_and(|p| {
+        p.kind.as_deref() == kind
+            && !p.plan.is_empty()
+            && p.plan.iter().all(|s| {
+                !s.step.trim().is_empty()
+                    && matches!(s.status.as_str(), "pending" | "in_progress" | "completed")
+            })
+    })
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InlineImage<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    image_url: &'a str,
+    detail: &'a str,
+}
+fn has_image_result(raw: Option<&serde_json::value::RawValue>) -> bool {
+    let Some([item]) = raw.and_then(|r| serde_json::from_str::<[InlineImage; 1]>(r.get()).ok())
+    else {
+        return false;
+    };
+    let Some((prefix, body)) = item.image_url.split_once(";base64,") else {
+        return false;
+    };
+    let bytes = body.trim_end_matches('=');
+    item.kind == "input_image"
+        && matches!(item.detail, "high" | "original")
+        && matches!(
+            prefix,
+            "data:application/octet-stream"
+                | "data:image/png"
+                | "data:image/jpeg"
+                | "data:image/webp"
+                | "data:image/gif"
+        )
+        && !bytes.is_empty()
+        && body.len().is_multiple_of(4)
+        && body.len() - bytes.len() <= 2
+        && bytes
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
 fn expected_output(payload: &Value, custom: bool) -> ExpectedOutput {
     let Some(name) = id(payload.get("name")) else {
         return ExpectedOutput::Unproven;
@@ -398,10 +464,30 @@ fn expected_output(payload: &Value, custom: bool) -> ExpectedOutput {
     if argument_object.contains_key("questions") {
         return ExpectedOutput::Unproven;
     }
+    if name == "view_image" || name == "update_plan" {
+        if payload.get("namespace").is_some_and(|n| !n.is_null()) {
+            return ExpectedOutput::Unproven;
+        }
+        return if name == "view_image"
+            && argument_object
+                .keys()
+                .all(|k| matches!(k.as_str(), "path" | "detail"))
+            && nonempty_text(argument_object.get("path"))
+            && argument_object
+                .get("detail")
+                .is_none_or(|d| matches!(d.as_str(), Some("high" | "original")))
+        {
+            ExpectedOutput::Image
+        } else if name == "update_plan"
+            && !argument_object.contains_key("type")
+            && is_checklist(arguments, None)
+        {
+            ExpectedOutput::Checklist
+        } else {
+            ExpectedOutput::Unproven
+        };
+    }
     let supported = match name {
-        // remote/files.rs records this Desktop rollout shape. A matched ordinary text
-        // result is still required; interactive calls or novel result formats stay pending.
-        "view_image" => argument_object.len() == 1 && nonempty_text(argument_object.get("path")),
         "exec_command" => nonempty_text(argument_object.get("cmd")),
         "shell_command" | "bash" => nonempty_text(argument_object.get("command")),
         "spawn_agent" => {
@@ -417,7 +503,15 @@ fn expected_output(payload: &Value, custom: bool) -> ExpectedOutput {
     }
 }
 
-fn has_recognized_output(payload: &Value, expected: &ExpectedOutput) -> bool {
+fn has_recognized_output(
+    payload: &Value,
+    expected: &ExpectedOutput,
+    raw: Option<&serde_json::value::RawValue>,
+) -> bool {
+    if matches!(expected, ExpectedOutput::Image) {
+        return has_image_result(raw);
+    }
+
     // Current observed output representation is nonempty text. Unknown representations
     // remain unproven, rather than treating the mere call_id as completion.
     let Some(output) = payload
@@ -429,7 +523,8 @@ fn has_recognized_output(payload: &Value, expected: &ExpectedOutput) -> bool {
     };
     match expected {
         ExpectedOutput::Ordinary => true,
-        ExpectedOutput::Unproven => false,
+        ExpectedOutput::Image | ExpectedOutput::Unproven => false,
+        ExpectedOutput::Checklist => output == "Plan updated",
         ExpectedOutput::Question(ids) => serde_json::from_str::<QuestionOutput>(output)
             .ok()
             .is_some_and(|value| {
@@ -600,7 +695,9 @@ pub(crate) fn scan(
                     // Do not erase an outstanding call or downgrade uncertainty on a malformed
                     // or late result. A terminal event must have followed an actual matched
                     // response *during the same still-active turn* to establish absence.
-                    if current_ended || !has_recognized_output(payload, &tracked.expected) {
+                    if current_ended
+                        || !has_recognized_output(payload, &tracked.expected, payload_shape._output)
+                    {
                         unknown = true;
                     } else {
                         calls.remove(call);
@@ -651,6 +748,8 @@ pub(crate) fn scan(
                     unassigned_input = true
                 }
                 ("turn_context", _) if current_ended && !current.is_empty() => unknown = true,
+                ("event_msg", Some("plan_update"))
+                    if is_checklist(shape.payload.get(), Some("plan_update")) => {}
                 // Upstream legacy ContextCompactedEvent is a unit struct; TurnDiffEvent
                 // has exactly unified_diff: String. Neither creates nor cancels a pending
                 // operation. Reject novel shapes rather than skipping unknown payloads.
@@ -761,7 +860,7 @@ mod tests {
     #[test]
     fn stop239_readonly_image_call_requires_a_paired_output_and_keeps_questions() {
         let view = r#"{"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":"{\"path\":\"example.png\"}","call_id":"image"}}"#;
-        let output = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"image","output":"Image displayed"}}"#;
+        let output = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"image","output":[{"type":"input_image","image_url":"data:application/octet-stream;base64,AA==","detail":"high"}]}}"#;
         assert_eq!(
             run(&[META, START, view, output, DONE]).unwrap().pending,
             StopPending::Clear
@@ -775,6 +874,63 @@ mod tests {
                 .unwrap()
                 .pending,
             StopPending::Present
+        );
+    }
+
+    #[test]
+    fn stop239_novel_or_malformed_image_output_is_not_proof() {
+        let view = r#"{"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":"{\"path\":\"img.png\"}","call_id":"v"}}"#;
+        for body in [
+            r#""Image displayed""#,
+            "[]",
+            r#"[{"type":"input_image","image_url":"not-an-image","detail":"high"}]"#,
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"low"}]"#,
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"high","other":1}]"#,
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"high","detail":"original"}]"#,
+        ] {
+            let o = format!(
+                r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"v","output":{body}}}}}"#
+            );
+            assert_ne!(
+                run(&[META, START, view, &o, DONE]).unwrap().pending,
+                StopPending::Clear
+            );
+        }
+    }
+    #[test]
+    fn stop239_checklist_is_not_a_proposed_plan_question_only_with_its_exact_reply() {
+        let call = r#"{"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"p","arguments":"{\"plan\":[{\"step\":\"Inspect\",\"status\":\"in_progress\"}]}"}}"#;
+        let result = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"p","output":"Plan updated"}}"#;
+        let update = r#"{"type":"event_msg","payload":{"type":"plan_update","plan":[{"step":"Inspect","status":"in_progress"}]}}"#;
+        assert_eq!(
+            run(&[META, START, call, update, result, DONE])
+                .unwrap()
+                .pending,
+            StopPending::Clear
+        );
+        assert_eq!(
+            run(&[META, START, call, update, ABORT]).unwrap().pending,
+            StopPending::Present
+        );
+        assert_eq!(
+            run(&[META, START, call, result, DONE]).unwrap().pending,
+            StopPending::Clear
+        );
+        assert_eq!(
+            run(&[META, START, ASK, call, result, DONE])
+                .unwrap()
+                .pending,
+            StopPending::Present
+        );
+        let wrong = result.replace("Plan updated", "some other content");
+        assert_ne!(
+            run(&[META, START, call, &wrong, DONE]).unwrap().pending,
+            StopPending::Clear
+        );
+        let novel = call.replace("in_progress", "awaiting_approval");
+        assert_ne!(
+            run(&[META, START, &novel, result, DONE]).unwrap().pending,
+            StopPending::Clear
         );
     }
 
