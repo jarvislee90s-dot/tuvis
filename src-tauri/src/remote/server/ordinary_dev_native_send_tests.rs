@@ -5527,90 +5527,177 @@ async fn ordinary_dev_native_send_busy_enqueues_to_local_queue_zero_cli() {
 
 #[tokio::test]
 async fn ordinary_dev_native_send_local_queue_retract_and_edit_before_claim() {
-    let f = Fixture::new();
-    let (jar, _device_id) = pair(&f.app).await;
-    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Busy);
-
-    let mut ids = Vec::new();
-    for msg in ["first queued", "second queued"] {
-        let (_, view) = request(
-            &f.app,
-            "GET",
-            &format!("/m/api/v1/session-send-info?session_id={THREAD_A}"),
-            &jar,
-            None,
-        )
-        .await;
-        assert_eq!(view["queueLocalOnly"], true, "{view}");
-        let (st_code, body) = request(
-            &f.app,
-            "POST",
-            "/m/api/v1/session-send",
-            &jar,
-            Some(json!({
-                "sessionId": THREAD_A,
-                "text": msg,
-                "expectedHostId": "test-host-stable",
-                "agentType": "codex",
-                "actionId": view["actionId"],
-                "actionTicket": view["actionTicket"],
-                "codexRoute": nq::ROUTE,
-            })),
-        )
-        .await;
-        assert_eq!(st_code, StatusCode::OK, "{body}");
-        ids.push(view["actionId"].as_str().unwrap().to_string());
+    use crate::remote::codex_native_queue_identity::NqBusy;
+    use crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once as flush;
+    let project = tempfile::tempdir().unwrap();
+    let att_dir = project.path().join(".tuvis-attachments").join(THREAD_A);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let file = att_dir.join("tail.txt");
+    std::fs::write(&file, b"synthetic attachment").unwrap();
+    let long = format!(
+        "A{}\n<file path=\"{}\">",
+        "研究段落".repeat(70),
+        file.display()
+    );
+    let edited = long.replacen('A', "X", 1);
+    let mut a = session();
+    a.form = crate::session::ProcessForm::App;
+    a.project_path = project.path().to_string_lossy().into_owned();
+    let f = Fixture::with_sessions(vec![a.clone()]);
+    let st = state(&f.store, vec![a]);
+    let (jar, _) = pair(&f.app).await;
+    f.set_reader_busy(NqBusy::Busy);
+    let mut ids = vec![];
+    for (i, msg) in [long.as_str(), "B", "C"].into_iter().enumerate() {
+        let (_, offer) = get_info(&f, &jar).await;
+        let (id, ticket) = issue_fields(&offer);
+        let (status, v) = post_nq(&f, &jar, &id, &ticket, msg).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["position"], i + 1);
+        ids.push(id);
     }
-
-    // 就地编辑第二条正文
-    let (edit_st, edit_body) = request(
+    let list = format!("/m/api/v1/codex/queue?session_id={THREAD_A}");
+    let (_, before) = request(&f.app, "GET", &list, &jar, None).await;
+    assert_eq!(
+        before["actions"][0]["textPreview"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        120
+    );
+    assert!(!before.to_string().contains("tail.txt"));
+    let source = format!(
+        "/m/api/v1/codex/queue/edit-source?session_id={THREAD_A}&action_id={}",
+        ids[0]
+    );
+    let (status, v) = request(&f.app, "GET", &source, &jar, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["text"], long);
+    let (status, updated) = request(
         &f.app,
         "POST",
         "/m/api/v1/codex/queue/edit",
         &jar,
         Some(json!({
-            "sessionId": THREAD_A,
-            "actionId": ids[1],
-            "text": "edited second queued",
+            "sessionId":THREAD_A,"actionId":ids[0],"text":edited,"expectedRevision":v["revision"],
         })),
     )
     .await;
-    assert_eq!(
-        edit_st,
-        StatusCode::OK,
-        "未 claim 前应允许编辑: {edit_body}"
-    );
-    assert_eq!(edit_body["text"], "edited second queued", "{edit_body}");
-
-    // 撤回第一条
-    let (ret_st, ret_body) = request(
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["text"], edited);
+    let (_, after) = request(&f.app, "GET", &list, &jar, None).await;
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(after["actions"][i]["actionId"], id.as_str());
+        assert_eq!(after["actions"][i]["position"], i + 1);
+    }
+    let (status, _) = request(
         &f.app,
         "POST",
         "/m/api/v1/codex/queue/retract",
         &jar,
-        Some(json!({ "actionId": ids[0] })),
+        Some(json!({"actionId":ids[1]})),
     )
     .await;
-    assert_eq!(ret_st, StatusCode::OK, "未 claim 前应允许撤回: {ret_body}");
-
-    // 恢复空闲后自动派发：只派发第二条（已编辑正文），第一条已撤回绝不派发
-    *f.expected_text.lock().unwrap() = "edited second queued".to_string();
-    install_ordinary_fixture_busy(crate::remote::codex_native_queue_identity::NqBusy::Idle);
-    let mut a = session();
-    a.form = crate::session::ProcessForm::App;
-    let st = state(&f.store, vec![a]);
-    crate::remote::ordinary_dev_native_send::flush_ordinary_local_queue_once(&st).await;
-
-    assert_eq!(nq::cli_exec_count(), 1, "只应派发未撤回的那 1 条");
-    let conn = Connection::open(&f.path).unwrap();
-    let s0: String = conn
-        .query_row(
-            "SELECT state FROM codex_actions WHERE action_id=?1",
-            [&ids[0]],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(s0, "cancelled");
+    assert_eq!(status, StatusCode::OK);
+    let (status, pause) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/pause",
+        &jar,
+        Some(json!({"sessionId":THREAD_A})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    f.set_reader_busy(NqBusy::Idle);
+    flush(&st).await;
+    assert_eq!(nq::cli_exec_count(), 0);
+    let (status, resume) = request(
+        &f.app,
+        "POST",
+        "/m/api/v1/codex/queue/resume",
+        &jar,
+        Some(json!({"sessionId":THREAD_A,"pauseToken":pause["pauseToken"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resume}");
+    *f.expected_text.lock().unwrap() = edited.clone();
+    flush(&st).await;
+    assert_eq!(nq::cli_exec_count(), 1);
+    assert_eq!(
+        request(&f.app, "GET", &source, &jar, None).await.0,
+        StatusCode::CONFLICT
+    );
+    // Feed the fake host's append-only evidence, never release a production barrier by hand.
+    // The scripted reader is thread-local (never fall back to a real child process).
+    // Run the same prepare → unlock/read → settle phases on its owning fixture thread.
+    let reconcile_a = || {
+        let host = nq::reconciliation_host_facts(THREAD_A);
+        let generation = host.host_generation.as_deref();
+        let busy = delivery::reconcile_busy_from_host(&host);
+        let inputs = f
+            .store
+            .with(|c| delivery::prepare_reconcile_reader(c, &ids[0], generation, busy))
+            .unwrap()
+            .unwrap();
+        let append = inputs.read_append().unwrap();
+        f.store
+            .with(|c| {
+                delivery::reconcile_native_queue_history_prepared(
+                    c,
+                    &ids[0],
+                    generation,
+                    busy,
+                    (st.now_source)(),
+                    Some(Ok(append)),
+                )
+            })
+            .unwrap()
+            .unwrap()
+            .phase
+    };
+    use delivery::NativeQueuePhase;
+    let rollout = repair_task4_rollout_path(&f);
+    repair_task4_append_records(
+        &rollout,
+        &[
+            repair_task4_event("task_started"),
+            repair_task4_user(&edited),
+        ],
+    );
+    assert_eq!(reconcile_a(), NativeQueuePhase::ObservedInThread);
+    flush(&st).await;
+    assert_eq!(nq::cli_exec_count(), 1);
+    repair_task4_append_records(
+        &rollout,
+        &[
+            repair_task4_assistant("ok"),
+            repair_task4_event("task_complete"),
+        ],
+    );
+    assert_eq!(reconcile_a(), NativeQueuePhase::RepliedCompleted);
+    *f.expected_text.lock().unwrap() = "C".into();
+    flush(&st).await;
+    assert_eq!(nq::cli_exec_count(), 2);
+    flush(&st).await;
+    assert_eq!(nq::cli_exec_count(), 2);
+    let states = f.store.with(|c| {
+        let mut stmt = c
+            .prepare("SELECT action_id,state FROM codex_actions ORDER BY seq")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    });
+    assert_eq!(
+        states,
+        vec![
+            (ids[0].clone(), "accepted".to_string()),
+            (ids[1].clone(), "cancelled".to_string()),
+            (ids[2].clone(), "accepted".to_string())
+        ]
+    );
 }
 
 #[tokio::test]

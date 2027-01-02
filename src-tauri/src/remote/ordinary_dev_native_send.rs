@@ -3203,10 +3203,11 @@ pub(crate) async fn flush_ordinary_local_queue_once(
         };
         if !validate_path_reference_attachments(&session.project_path, &thread_id, &raw_text) {
             let _ = st.store.with(|conn| {
-                conn.execute(
-                    "UPDATE codex_actions SET state='rejected', queued_text=NULL, updated_at=?2 \
-                     WHERE action_id=?1 AND state='queued'",
-                    rusqlite::params![&head.action_id, now],
+                crate::database::dao::codex_native_queue::reject_invalid_local_body(
+                    conn,
+                    &head.action_id,
+                    &head.payload_hash,
+                    now,
                 )
             });
             continue;

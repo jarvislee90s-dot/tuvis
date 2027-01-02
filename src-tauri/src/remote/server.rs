@@ -2239,6 +2239,10 @@ fn api_router_with_events(
             post(super::codex_ipc::action_manual_resume),
         )
         .route("/codex/queue", get(super::codex_ipc::queue_view))
+        .route(
+            "/codex/queue/edit-source",
+            get(super::codex_ipc::queue_edit_source),
+        )
         .route("/codex/queue/edit", post(super::codex_ipc::queue_edit))
         .route(
             "/codex/queue/retract",

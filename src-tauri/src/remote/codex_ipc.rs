@@ -6274,12 +6274,114 @@ pub async fn queue_retract(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueEditSourceQuery {
+    session_id: String,
+    action_id: String,
+}
+
+fn native_edit_refusal(r: crate::database::dao::codex_actions::NativeEditRefusal) -> Response {
+    use crate::database::dao::codex_actions::NativeEditRefusal::*;
+    match r {
+        DeviceRefused => forbidden_defense(),
+        NotFound => error_body(StatusCode::NOT_FOUND, "no_action", None),
+        AlreadyClaimed => error_body(StatusCode::CONFLICT, "already_claimed", None),
+        Stale => error_body(StatusCode::CONFLICT, "edit_conflict", None),
+        RevisionRequired => error_body(
+            StatusCode::PRECONDITION_REQUIRED,
+            "edit_revision_required",
+            Some("CODEX_QUEUE_EDIT_REVISION_REQUIRED: 请刷新页面并重新打开完整原文"),
+        ),
+    }
+}
+
+enum QueueEditTargetError {
+    NoSession,
+    Internal,
+}
+
+impl IntoResponse for QueueEditTargetError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NoSession => not_found(),
+            Self::Internal => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        }
+    }
+}
+
+async fn queue_edit_target(
+    st: &Arc<RemoteState>,
+    session_id: &str,
+) -> Result<(crate::session::Session, ThreadKey), QueueEditTargetError> {
+    let probe_st = st.clone();
+    let sid = session_id.to_owned();
+    let target = tokio::task::spawn_blocking(move || {
+        let snapshot = (probe_st.fresh_session_snapshot)(super::server::FreshSessionMode::Cached);
+        if snapshot.degraded {
+            return None;
+        }
+        let mut sessions = snapshot.data.sessions.into_iter().filter(|s| s.id == sid);
+        let session = sessions.next()?;
+        if sessions.next().is_some() || session.form != crate::session::ProcessForm::App {
+            return None;
+        }
+        let key = resolve_session_thread_key(&probe_st, &session)?;
+        (key.thread_id == sid).then_some((session, key))
+    })
+    .await
+    .map_err(|_| QueueEditTargetError::Internal)?;
+    target.ok_or(QueueEditTargetError::NoSession)
+}
+
+/// Full body for a single owned, still queued native send; never included in queue snapshots.
+pub async fn queue_edit_source(
+    State(st): State<Arc<RemoteState>>,
+    headers: HeaderMap,
+    query: Result<Query<QueueEditSourceQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return bad_request();
+    };
+    let (sid, action) = (q.session_id.trim(), q.action_id.trim());
+    if sid.is_empty() || action.is_empty() {
+        return bad_request();
+    }
+    let Some((device, _)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let (_, key) = match queue_edit_target(&st, sid).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    match st.store.with(|conn| {
+        crate::database::dao::codex_actions::native_queue_edit_source_conn(
+            conn,
+            action,
+            &device,
+            &key.thread_id,
+            (st.now_source)(),
+        )
+    }) {
+        Ok(Ok((text, revision))) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "actionId":action,"text":text,"revision":revision
+            }),
+        ),
+        Ok(Err(r)) => native_edit_refusal(r),
+        Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueEditReq {
     pub session_id: String,
     pub action_id: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }
 
 /// 编辑队列条目：
@@ -6301,21 +6403,17 @@ pub async fn queue_edit(
     let Some((device_id, _)) = device_identity(st.as_ref(), &headers) else {
         return forbidden_defense();
     };
-    let probe_st = st.clone();
-    let sid = session_id.to_string();
-    let session =
-        match tokio::task::spawn_blocking(move || find_session_sync(&probe_st, &sid)).await {
-            Ok(Some(v)) => v,
-            Ok(None) => return not_found(),
-            Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
-        };
-    let Some(key) = resolve_session_thread(&st, &session) else {
-        return not_found();
-    };
+    // Preserve legacy retract-for-edit resolution. The native read and versioned
+    // write share an ambiguity-rejecting fresh lookup.
     if let Some(new_text) = req.text {
         if new_text.trim().is_empty() {
             return bad_request();
         }
+        let (session, key) = match queue_edit_target(&st, session_id).await {
+            Ok(v) => v,
+            Err(err) => return err.into_response(),
+        };
+        let _ = &session; // Attachment validation is compiled only on native platforms.
         #[cfg(all(
             any(windows, target_os = "macos"),
             any(feature = "codex-native-queue-core", all(debug_assertions, test))
@@ -6334,10 +6432,7 @@ pub async fn queue_edit(
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         };
-        let now = (st.now_source)();
-        use crate::database::dao::codex_actions::{
-            edit_native_queue_local_conn, LocalQueueEditOutcome,
-        };
+        use crate::database::dao::codex_actions::edit_native_queue_local_conn;
         return match st.store.with(|conn| {
             edit_native_queue_local_conn(
                 conn,
@@ -6346,10 +6441,11 @@ pub async fn queue_edit(
                 &key.thread_id,
                 &new_text,
                 &payload_hash,
-                now,
+                req.expected_revision.as_deref(),
+                (st.now_source)(),
             )
         }) {
-            Ok(LocalQueueEditOutcome::Updated(_)) => json_no_store(
+            Ok(Ok(())) => json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
                     "actionId": action_id,
@@ -6357,15 +6453,25 @@ pub async fn queue_edit(
                     "state": "queued",
                 }),
             ),
-            Ok(LocalQueueEditOutcome::AlreadyClaimed) => {
-                error_body(StatusCode::CONFLICT, "already_claimed", None)
-            }
-            Ok(LocalQueueEditOutcome::NotFound) => {
-                error_body(StatusCode::NOT_FOUND, "no_action", None)
-            }
+            Ok(Err(r)) => native_edit_refusal(r),
             Err(_) => error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
         };
     }
+    // An incomplete versioned write is never an instruction to withdraw.
+    if req.expected_revision.is_some() {
+        return bad_request();
+    }
+    let probe_st = st.clone();
+    let sid = session_id.to_string();
+    let session =
+        match tokio::task::spawn_blocking(move || find_session_sync(&probe_st, &sid)).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return not_found(),
+            Err(_) => return error_body(StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
+        };
+    let Some(key) = resolve_session_thread(&st, &session) else {
+        return not_found();
+    };
     let store = st.codex_control.router.store();
     match store.get_for_device(action_id, &device_id) {
         Ok(Some(_))

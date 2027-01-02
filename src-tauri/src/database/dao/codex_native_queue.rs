@@ -422,6 +422,63 @@ pub(crate) fn freeze_native_queue_action_conn(
     Ok(Frozen(NativeQueueFrozenAction { row, facts }))
 }
 
+/// The worker validates a snapshot outside the write transaction. If an editor
+/// won since then, neither claiming nor discarding that snapshot may touch the new body.
+#[cfg(any(test, windows, target_os = "macos"))]
+fn reserve_local_body(
+    tx: &rusqlite::Transaction<'_>,
+    action: &str,
+    device: &str,
+    thread: &str,
+    hash: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE codex_actions SET state='reserved', queued_text=NULL,
+         compat_outstanding=1, updated_at=?2
+         WHERE action_id=?3 AND device_id=?4 AND thread_id=?5
+           AND route='desktop_native_queue' AND kind='send' AND state='queued' AND payload_hash=?1",
+        params![hash, now, action, device, thread],
+    )? == 1)
+}
+
+#[cfg(any(test, windows, target_os = "macos"))]
+pub(crate) fn reject_invalid_local_body(
+    conn: &Connection,
+    action: &str,
+    hash: &str,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE codex_actions SET state='rejected', queued_text=NULL, updated_at=?2
+                  WHERE action_id=?1 AND state='queued' AND route='desktop_native_queue'
+                    AND kind='send' AND payload_hash=?3",
+        params![action, now, hash],
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn local_flush_cannot_claim_or_reject_an_edited_snapshot() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::database::schema::init(&db).unwrap();
+    db.execute("INSERT INTO codex_actions (action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,queued_text,created_at,updated_at)
+       VALUES ('A','dev','phone','thread','send','edited','cmid','queued','desktop_native_queue','new body',0,0)",[]).unwrap();
+    assert_eq!(reject_invalid_local_body(&db, "A", "stale", 1).unwrap(), 0);
+    let tx = db.transaction().unwrap();
+    assert!(!reserve_local_body(&tx, "A", "dev", "thread", "stale", 1).unwrap());
+    let body: String = tx
+        .query_row(
+            "SELECT queued_text FROM codex_actions WHERE action_id='A' AND state='queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(body, "new body");
+    assert!(reserve_local_body(&tx, "A", "dev", "thread", "edited", 1).unwrap());
+    tx.commit().unwrap();
+}
+
 /// 将普通原生队列中的本地 `queued` 条目原子升级为 `reserved` + `about_to_spawn`。
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn freeze_claimed_local_native_queue_action_conn(
@@ -460,20 +517,14 @@ pub(crate) fn freeze_claimed_local_native_queue_action_conn(
     if !claim_write_right_conn(&tx, req.action_id, now)? {
         return Ok(ClaimRefused);
     }
-    let updated = tx.execute(
-        "UPDATE codex_actions SET state='reserved', queued_text=NULL, payload_hash=?1, \
-         compat_outstanding=1, updated_at=?2 \
-         WHERE action_id=?3 AND device_id=?4 AND thread_id=?5 \
-           AND route='desktop_native_queue' AND state='queued'",
-        params![
-            req.payload_hash,
-            now,
-            req.action_id,
-            req.device_id,
-            req.thread_id,
-        ],
-    )?;
-    if updated != 1 {
+    if !reserve_local_body(
+        &tx,
+        req.action_id,
+        req.device_id,
+        req.thread_id,
+        req.payload_hash,
+        now,
+    )? {
         return Ok(Cancelled);
     }
     let summary = serde_json::json!({

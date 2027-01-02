@@ -3453,6 +3453,207 @@ async fn queue_view_exposes_action_route() {
 }
 
 #[tokio::test]
+async fn native_queue_edit_target_lookup_preserves_http_errors_on_both_routes() {
+    use serde_json::json;
+    let f = fixture_ipc(vec![]);
+    for (status, code) in [(404, "no_session"), (500, "internal")] {
+        let mut state = fixture_state(f.conn.clone(), vec![], |store| {
+            Arc::new(CodexControlHub::disabled_with_store(store))
+        });
+        if status == 500 {
+            Arc::get_mut(&mut state).unwrap().fresh_session_snapshot =
+                Box::new(|_| panic!("simulated snapshot task failure"));
+        }
+        let app = router(state);
+        for request in [
+            req("GET", &format!("/m/api/v1/codex/queue/edit-source?session_id={THREAD}&action_id=entry"), Some(COOKIE), None),
+            req("POST", "/m/api/v1/codex/queue/edit", Some(COOKIE), Some(json!({
+                "sessionId": THREAD, "actionId": "entry", "text": "synthetic draft", "expectedRevision": "r1"
+            }).to_string())),
+        ] {
+            let r = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(r.status(), status);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body_string(r).await).unwrap(), json!({"error":code}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_queue_edit_source_is_scoped_and_unversioned_or_stale_writes_never_win() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    const OTHER: &str = "0f1e2d3c-9999-4222-8333-444455556666";
+    let f = fixture_ipc(vec![codex_app_session(THREAD), codex_app_session(OTHER)]);
+    seed_device(&f.conn, "other-dev", "second phone");
+    let text = format!("{}\nTAIL", "long synthetic message ".repeat(16));
+    f.conn.lock().unwrap().execute("INSERT INTO codex_actions
+        (action_id,device_id,device_name,thread_id,kind,payload_hash,client_message_id,state,route,queued_text,created_at,updated_at)
+        VALUES ('entry','dev-1','phone',?1,'send',?2,'cmid','queued','desktop_native_queue',?3,0,0)",
+        rusqlite::params![THREAD,Sha256::digest(text.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>(),text]).unwrap();
+    let read = |sid: &str, cookie: Option<&str>| {
+        f.app.clone().oneshot(req(
+            "GET",
+            &format!("/m/api/v1/codex/queue/edit-source?session_id={sid}&action_id=entry"),
+            cookie,
+            None,
+        ))
+    };
+    let write = |v: Value| {
+        f.app.clone().oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/edit",
+            Some(COOKIE),
+            Some(v.to_string()),
+        ))
+    };
+    let source = |rev: Option<&str>, body: &str| {
+        let mut q = json!({"sessionId":THREAD,"actionId":"entry","text":body});
+        if let Some(r) = rev {
+            q["expectedRevision"] = json!(r);
+        }
+        q
+    };
+    let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+    for (sid, cookie) in [
+        (OTHER, Some(COOKIE)),
+        (THREAD, Some("mam_device=other-dev")),
+    ] {
+        let r = read(sid, cookie).await.unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(!body_string(r).await.contains("TAIL"));
+    }
+    // The same session string must not rebind an old Desktop action to a CLI card,
+    // nor resolve two different cards by whichever happened to be scanned first.
+    let mut cli = codex_app_session(THREAD);
+    cli.form = ProcessForm::Cli;
+    for cards in [vec![cli.clone()], vec![codex_app_session(THREAD), cli]] {
+        let alt = fixture_on(
+            f.conn.clone(),
+            cards,
+            |store| Arc::new(CodexControlHub::disabled_with_store(store)),
+            None,
+        );
+        let r = alt
+            .app
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/codex/queue/edit-source?session_id={THREAD}&action_id=entry"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(parse(body_string(r).await), json!({"error":"no_session"}));
+    }
+    {
+        let mut s = fixture_state(f.conn.clone(), vec![codex_app_session(THREAD)], |store| {
+            Arc::new(CodexControlHub::disabled_with_store(store))
+        });
+        let state = Arc::get_mut(&mut s).unwrap();
+        let good = std::mem::replace(
+            &mut state.fresh_session_snapshot,
+            Box::new(|_| unreachable!()),
+        );
+        state.fresh_session_snapshot = Box::new(move |mode| {
+            let mut snapshot = good(mode);
+            snapshot.degraded = true;
+            snapshot
+        });
+        let r = router(s)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/codex/queue/edit-source?session_id={THREAD}&action_id=entry"),
+                Some(COOKIE),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(parse(body_string(r).await), json!({"error":"no_session"}));
+    }
+    let r = read(THREAD, Some(COOKIE)).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("no-store"));
+    let a = parse(body_string(r).await);
+    assert_eq!(a["text"], text);
+    assert_eq!(a["actionId"], "entry");
+    let first = a["revision"].as_str().unwrap();
+    let missing = write(source(None, "preview")).await.unwrap();
+    assert_eq!(missing.status(), 428);
+    assert_eq!(missing.headers()["cache-control"], "no-store");
+    assert_eq!(
+        parse(body_string(missing).await),
+        json!({
+            "error": "edit_revision_required",
+            "reason": "CODEX_QUEUE_EDIT_REVISION_REQUIRED: 请刷新页面并重新打开完整原文"
+        })
+    );
+    assert_eq!(write(source(Some(first), " ")).await.unwrap().status(), 400);
+    assert_eq!(write(source(Some(first), "B")).await.unwrap().status(), 200);
+    let b = parse(body_string(read(THREAD, Some(COOKIE)).await.unwrap()).await);
+    assert_ne!(b["revision"], first);
+    assert_eq!(
+        write(source(b["revision"].as_str(), &text))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let a2 = parse(body_string(read(THREAD, Some(COOKIE)).await.unwrap()).await);
+    assert_ne!(a2["revision"], first);
+    let stale = write(source(Some(first), "obsolete")).await.unwrap();
+    assert_eq!(stale.status(), 409);
+    assert_eq!(parse(body_string(stale).await)["error"], "edit_conflict");
+    assert_eq!(
+        parse(body_string(read(THREAD, Some(COOKIE)).await.unwrap()).await),
+        a2
+    );
+    let seq: i64 = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM write_audit WHERE action='codex_local_edit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq, 2);
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE codex_actions SET state='reserved' WHERE action_id='entry'",
+            [],
+        )
+        .unwrap();
+    for r in [
+        read(THREAD, Some(COOKIE)).await.unwrap(),
+        write(source(a2["revision"].as_str(), "late"))
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(r.status(), 409);
+        assert_eq!(parse(body_string(r).await)["error"], "already_claimed");
+    }
+    f.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE remote_devices SET revoked=1 WHERE id='dev-1'", [])
+        .unwrap();
+    let r = read(THREAD, Some(COOKIE)).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(!body_string(r).await.contains("TAIL"));
+}
+
+#[tokio::test]
 async fn queue_prioritize_rejects_desktop_native_queue_with_409() {
     let other_thread = "0f1e2d3c-9999-4222-8333-444455556666";
     let mut f = fixture_ipc(vec![

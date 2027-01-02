@@ -1959,7 +1959,9 @@ describe("Task 9: desktop_native_queue 忙时 Tuvis 本地待发队列控件", (
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/m/api/v1/codex/queue/edit")) {
+      if (url.includes("/codex/queue/edit-source?"))
+        return Response.json({ actionId, text: "原始本地排队文案", revision: "test-rev" });
+      if (url.endsWith("/m/api/v1/codex/queue/edit")) {
         editPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         queueActions = [
           {
