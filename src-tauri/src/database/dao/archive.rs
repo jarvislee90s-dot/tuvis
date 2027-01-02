@@ -61,6 +61,81 @@ pub fn register_sessions(sessions: &[Session]) {
     register_sessions_conn(&conn, sessions);
 }
 
+#[cfg(target_os = "macos")]
+static DELETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn archive_epoch() -> u64 {
+    DELETE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn register_verified(
+    sessions: &[Session],
+    verified: &[(&str, u32, &str)],
+    epoch: u64,
+    current: impl Fn(&str) -> bool,
+) {
+    register_verified_locked(&DB, sessions, verified, epoch, current);
+}
+
+#[cfg(target_os = "macos")]
+fn register_verified_locked(
+    db: &std::sync::Mutex<Connection>,
+    sessions: &[Session],
+    verified: &[(&str, u32, &str)],
+    epoch: u64,
+    current: impl Fn(&str) -> bool,
+) {
+    // 竞争时保留原有登记路径，本次短效事实不得排队到锁释放后再补写。
+    if let Ok(conn) = db.try_lock() {
+        register_current_conn(&conn, sessions, verified, epoch, current);
+    } else if sessions.iter().any(|s| !s.project_path.trim().is_empty()) {
+        register_sessions_conn(&db.lock().unwrap(), sessions);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn register_current_conn(
+    conn: &Connection,
+    sessions: &[Session],
+    verified: &[(&str, u32, &str)],
+    epoch: u64,
+    current: impl Fn(&str) -> bool,
+) -> usize {
+    // 与删除共用连接锁。仅在最终仍可见的同窗上登记副本，不改动看板和文件目标。
+    let mut written = register_sessions_conn(conn, sessions);
+    if archive_epoch() != epoch {
+        return written;
+    }
+    for &(sid, pid, directory) in verified {
+        let Some(row) = sessions.iter().find(|s| {
+            s.agent_type == AgentType::OpenCode
+                && s.pid == pid
+                && s.id == sid
+                && s.project_path.is_empty()
+        }) else {
+            continue;
+        };
+        // 没有跨目录迁移依据。查询失败也不覆盖原记录。
+        if !matches!(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM session_archive WHERE session_id=?1 AND instance_key='' AND agent_type='opencode' AND project_path<>?2)",
+            params![sid, directory], |row| row.get::<_,bool>(0)), Ok(true)) {
+            continue;
+        }
+        let mut copy = row.clone();
+        copy.project_path = directory.to_owned();
+        copy.project_name = std::path::Path::new(directory)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or(directory)
+            .to_owned();
+        if current(sid) {
+            written += register_sessions_conn(conn, &[copy]);
+        }
+    }
+    written
+}
 /// 同上（连接注入版）。无 project_path 会话跳过（无法 resume，归档无价值——spec §5）
 pub fn register_sessions_conn(conn: &Connection, sessions: &[Session]) -> usize {
     let mut written = 0usize;
@@ -311,6 +386,10 @@ pub fn delete_archive(target: Option<&ArchiveDeleteTarget>) -> usize {
 /// 版本缺失（`None` / 空白串）**fail closed**：不发 SQL、直接 0（端点层另有 400
 /// `version_required` 门；DAO 兜底保证任何调用面都不可能退回「只按身份删」）。
 pub fn delete_archive_conn(conn: &Connection, target: Option<&ArchiveDeleteTarget>) -> usize {
+    #[cfg(target_os = "macos")]
+    if target.is_none_or(|t| t.agent_type == "opencode") {
+        DELETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     match target {
         Some(target) if target.session_id.is_empty() => conn
             .execute(
@@ -350,6 +429,16 @@ mod tests {
     use super::*;
     use crate::session::{AgentType, Session, SessionStatus};
 
+    #[cfg(target_os = "macos")]
+    fn register_verified_conn(
+        conn: &Connection,
+        sessions: &[Session],
+        verified: &[(&str, u32, &str)],
+        epoch: u64,
+    ) -> usize {
+        register_current_conn(conn, sessions, verified, epoch, |_| true)
+    }
+
     fn mem_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn).unwrap();
@@ -386,6 +475,101 @@ mod tests {
             dsh_instance_id: None,
             dsh_subagent: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_archive_sid_only_empty_session_preserves_board() {
+        let conn = mem_conn();
+        let rows = [sess_of("sid", "", None, AgentType::OpenCode)];
+        let verified = [("sid", 7, "/native/project")];
+        assert_eq!(
+            register_verified_conn(&conn, &rows, &verified, archive_epoch()),
+            1
+        );
+        assert!(rows[0].project_path.is_empty());
+        assert_eq!(
+            query_archive_all_conn(&conn)[0].project_path,
+            "/native/project"
+        );
+        assert_eq!(
+            register_verified_conn(&conn, &rows, &verified, archive_epoch()),
+            0
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_archive_different_location_does_not_overwrite_or_cross_tools() {
+        let conn = mem_conn();
+        let rows = [
+            sess_of("sid", "", None, AgentType::OpenCode),
+            sess("sid", "/codex", None),
+        ];
+        assert_eq!(
+            register_verified_conn(&conn, &rows, &[("sid", 7, "/old")], archive_epoch()),
+            2
+        );
+        assert_eq!(
+            register_verified_conn(&conn, &rows, &[("sid", 7, "/new")], archive_epoch()),
+            0
+        );
+        let records = query_archive_all_conn(&conn);
+        assert!(records
+            .iter()
+            .any(|r| r.agent_type == "opencode" && r.project_path == "/old"));
+        assert!(records
+            .iter()
+            .any(|r| r.agent_type == "codex" && r.project_path == "/codex"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_archive_busy_connection_discards_short_lived_evidence() {
+        let db = std::sync::Mutex::new(mem_conn());
+        let rows = [sess_of("sid", "", None, AgentType::OpenCode)];
+        let holder = db.lock().unwrap();
+        register_verified_locked(
+            &db,
+            &rows,
+            &[("sid", 7, "/project")],
+            archive_epoch(),
+            |_| panic!("busy evidence reused"),
+        );
+        assert!(query_archive_all_conn(&holder).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_archive_delete_clear_and_visibility() {
+        let conn = mem_conn();
+        let verified = [("sid", 7, "/native/project")];
+        let rows = [sess_of("sid", "", None, AgentType::OpenCode)];
+        let epoch = archive_epoch();
+        assert_eq!(register_verified_conn(&conn, &[], &verified, epoch), 0);
+        assert_eq!(
+            register_verified_conn(&conn, &rows, &[("sid", 8, "/other")], epoch),
+            0
+        );
+        assert_eq!(register_verified_conn(&conn, &rows, &verified, epoch), 1);
+        let old = query_archive_all_conn(&conn).pop().unwrap();
+        let target = ArchiveDeleteTarget {
+            session_id: "sid".into(),
+            agent_type: "opencode".into(),
+            instance_key: None,
+            project_path: Some(old.project_path),
+            expected_last_seen: Some(old.last_seen),
+        };
+        assert_eq!(delete_archive_conn(&conn, Some(&target)), 1);
+        assert_eq!(register_verified_conn(&conn, &rows, &verified, epoch), 0);
+        let epoch = archive_epoch();
+        assert_eq!(delete_archive_conn(&conn, None), 0);
+        assert_eq!(register_verified_conn(&conn, &rows, &verified, epoch), 0);
+        assert_eq!(
+            register_current_conn(&conn, &rows, &verified, archive_epoch(), |_| false),
+            0
+        );
+        assert!(query_archive_all_conn(&conn).is_empty());
     }
 
     #[test]

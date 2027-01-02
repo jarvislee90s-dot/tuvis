@@ -3313,36 +3313,52 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect(body.text).toContain('<image path="/project/.tuvis-attachments/sess-1/note.png">');
   });
 
-  it("macOS Claude 图片使用空格分隔，正文的换行不改写", async () => {
-    const { fetchHost } = await import("@/mobile/api");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        Response.json({ host: { hostId: DEFAULT_TEST_HOST_ID, platform: "macos" } })
-      )
-    );
-    await fetchHost();
-    installFetch();
-    routes.info = sendInfo();
-    routes.attach = { path: "/project/.tuvis-attachments/sess-1/photo.jpg", size: 2 };
-    render(
-      <MessageComposer
-        session={{ id: "sess-1", agentType: "claude", form: "cli" }}
-        expectedHostId={DEFAULT_TEST_HOST_ID}
-      />
-    );
-    const input = await screen.findByTestId("composer-input");
-    fireEvent.change(input, { target: { value: "第一行\n看图" } });
-    fireEvent.change(screen.getByTestId("attach-file-input"), {
-      target: { files: [pngFile("photo.jpg")] },
-    });
-    await screen.findByText("photo.jpg");
-    fireEvent.click(screen.getByTestId("composer-send"));
-    await waitFor(() => expect(sendCalls()).toHaveLength(1));
-    expect(JSON.parse(String(sendCalls()[0][1].body)).text).toBe(
-      '第一行\n看图 <image path="/project/.tuvis-attachments/sess-1/photo.jpg">'
-    );
-  });
+  it.each([false, true])(
+    "macOS Claude 图片使用空格分隔，正文的换行不改写（平台刷新在途 %s）",
+    async (refreshing) => {
+      const { fetchHost } = await import("@/mobile/api");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({ host: { hostId: DEFAULT_TEST_HOST_ID, platform: "macos" } })
+        )
+      );
+      await fetchHost();
+      installFetch();
+      routes.info = sendInfo();
+      routes.attach = { path: "/project/.tuvis-attachments/sess-1/photo.jpg", size: 2 };
+      render(
+        <MessageComposer
+          session={{ id: "sess-1", agentType: "claude", form: "cli" }}
+          expectedHostId={DEFAULT_TEST_HOST_ID}
+        />
+      );
+      const input = await screen.findByTestId("composer-input");
+      fireEvent.change(input, { target: { value: "第一行\n看图" } });
+      fireEvent.change(screen.getByTestId("attach-file-input"), {
+        target: { files: [pngFile("photo.jpg")] },
+      });
+      await screen.findByText("photo.jpg");
+      let complete!: (response: Response) => void;
+      if (refreshing)
+        vi.mocked(fetch).mockImplementationOnce(
+          () =>
+            new Promise<Response>((done) => {
+              complete = done;
+            })
+        );
+      const refresh = refreshing ? fetchHost() : null;
+      fireEvent.click(screen.getByTestId("composer-send"));
+      await waitFor(() => expect(sendCalls()).toHaveLength(1));
+      if (refresh) {
+        complete(Response.json({ host: { hostId: DEFAULT_TEST_HOST_ID, platform: "macos" } }));
+        await refresh;
+      }
+      expect(JSON.parse(String(sendCalls()[0][1].body)).text).toBe(
+        '第一行\n看图 <image path="/project/.tuvis-attachments/sess-1/photo.jpg">'
+      );
+    }
+  );
 
   it("选文件上传：chip 状态机 uploading→ready；发送文本含 <image path> 标记行", async () => {
     await sendIntoQueuedWithAttachment();
@@ -5936,6 +5952,13 @@ describe("评审 Blocker 1：候选路由的进入与退回", () => {
       capabilities: {
         send: { allowed: false, evidence: "", reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED" },
       },
+      operationDecisions: {
+        send: {
+          compatibility: "supported",
+          allowed: false,
+          reasonCode: "OC_INSTANCE_OWNERSHIP_UNVERIFIED",
+        },
+      },
       messages: [],
       pending: [],
       inbox: [],
@@ -5951,7 +5974,7 @@ describe("评审 Blocker 1：候选路由的进入与退回", () => {
     expect(screen.getByTestId("opencode-native-panel")).toBeTruthy();
     expect(screen.getByTestId("native-messages-toggle")).toBeTruthy();
     fireEvent.change(screen.getByTestId("native-input"), { target: { value: "待发送草稿" } });
-    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(screen.queryByTestId("native-send")).toBeNull();
     expect(screen.queryByTestId("native-route-fallback")).toBeNull();
     expect(screen.queryByTestId("composer-input")).toBeNull();
     expect(screen.queryByTestId("composer-send")).toBeNull();

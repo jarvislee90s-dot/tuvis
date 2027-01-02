@@ -23,7 +23,10 @@ function installServer() {
         confirms.push(url);
         return confirmResult;
       }
-      if (init?.method === "POST" && url.endsWith("/opencode/actions")) {
+      if (
+        init?.method === "POST" &&
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions")
+      ) {
         const body = JSON.parse(String(init.body)) as { actionId: string };
         sent.push(body.actionId);
         return response({ actionId: body.actionId, state: "unconfirmed" });
@@ -37,6 +40,9 @@ function installServer() {
           complete: true,
           readCapabilities: { confirmUnknown: true },
           capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+          operationDecisions: {
+            send: { compatibility: "supported", allowed: true, reasonCode: null },
+          },
           messages: [],
           pending: [],
           inbox: [],

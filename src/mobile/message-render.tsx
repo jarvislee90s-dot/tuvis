@@ -20,7 +20,7 @@ import { unified } from "unified";
 import i18n from "@/i18n";
 import { CopyableTextBlock, CopyButton, reactTextContent } from "./CopyableTextBlock";
 import type { ArtifactAddress, ArtifactNodeIdentity } from "./artifact-links";
-import type { SessionMessage } from "./api";
+import type { SessionMessage, SessionFileEntry } from "./api";
 
 /** 已知路径按长度降序（最长优先替换：路径互为前缀时不被短路径截断）。
  *  2026-10-09 T6 随渲染器从 SessionDetail 迁入（评审 P3-10：原处删除防死代码；
@@ -42,7 +42,154 @@ interface MarkdownNode {
 }
 
 /** 纯文本分段链接化：按已知路径把正文切成文本段与文件段（thinking / tool-result 用） */
-export function linkifySegments(text: string, files: string[]): LinkSegment[] {
+export function linkifySegments(text: string, files: string[], wholePath = false): LinkSegment[] {
+  if (!wholePath) return linkifyUnquoted(text, files, false);
+  // 逐窗引号里的空格属于原路径。整段不在清单时保留原文，不再找内部的较短文件名。
+  const result: LinkSegment[] = [];
+  let cursor = 0;
+  const pairs: Record<string, string> = {
+    '"': '"',
+    "'": "'",
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+    "『": "』",
+  };
+  // 每行按引号类型收集定界符。先确定完整序列，闭引号不再兼作下一对的起点。
+  const marks = new Map<string, number[]>();
+  const ends = new Map<number, number>();
+  const ambiguous = new Set<number>();
+  const afterWord = (at: number) => /[a-z0-9]/i.test(text[at - 1] ?? "");
+  const possessive = (at: number) => afterWord(at) && /\s/.test(text[at + 1] ?? "");
+  // 配对与保护区间共享同一登记点。相同起点的短片段不能截断已有路径。
+  function addRange(start: number, end: number, exact = false) {
+    if (start > end) return;
+    const previous = ends.get(start);
+    if (!exact || previous !== undefined) ambiguous.add(start);
+    ends.set(start, Math.max(previous ?? end, end));
+  }
+  function pairLine(lineEnd: number) {
+    const partials: number[] = [];
+    for (const [close, positions] of marks) {
+      if (close === '"' || close === "'") {
+        if (positions.length % 2) partials.push(positions[positions.length - 1]);
+        // 直单引号多出一枚时，优先将词尾所有格保留在原名中。
+        if (close === "'" && positions.length % 2) {
+          // 从左到右保留候选。下一枚若在词尾就不能开新对，或已能核实含撇号的全名。
+          let extra = -1;
+          for (let i = 1; i < positions.length; i += 2) {
+            if (!possessive(positions[i])) continue;
+            extra = i;
+            const next = positions[i + 1];
+            if (afterWord(next) || files.includes(text.slice(positions[i - 1] + 1, next))) break;
+          }
+          if (extra !== -1) positions.splice(extra, 1);
+        }
+        // 奇数序列的空隙不作裸匹配。若仅有一对相邻标记精确命中，单独保留这对。
+        if (positions.length % 2) {
+          if (positions.length > 1) {
+            const last = positions[positions.length - 1];
+            let exact = -1;
+            for (let i = 1; i < positions.length; i++) {
+              if (!files.includes(text.slice(positions[i - 1] + 1, positions[i]))) continue;
+              if (exact !== -1) {
+                exact = -1;
+                break;
+              }
+              exact = i;
+            }
+            if (exact === -1) addRange(positions[0], last);
+            else {
+              const start = positions[exact - 1];
+              const end = positions[exact];
+              addRange(positions[0], start - 1);
+              addRange(start, end, true);
+              addRange(end + 1, last);
+            }
+          }
+        } else {
+          for (let i = 0; i < positions.length; i += 2)
+            addRange(positions[i], positions[i + 1], true);
+        }
+        continue;
+      }
+      let open: number | undefined;
+      for (let i = 0; i < positions.length; i++) {
+        const at = positions[i];
+        if (text[at] !== close) {
+          if (open !== undefined) addRange(open, at - 1);
+          open = at;
+        } else if (open !== undefined) {
+          if (close === "’" && possessive(at) && text[positions[i + 1]] === close) continue;
+          addRange(open, at, true);
+          open = undefined;
+        }
+      }
+      if (open !== undefined) partials.push(open);
+    }
+    // 流式消息尚未闭合时，只保护到下一组独立引用或行尾，不把目录末段当成裸文件。
+    for (const start of partials) {
+      let end = start + 1;
+      while (end < lineEnd && !ends.has(end)) end++;
+      if (!/[/\\]/.test(text.slice(start + 1, end))) continue;
+      addRange(start, end - 1);
+    }
+    marks.clear();
+  }
+  for (const match of text.matchAll(/["'“”‘’「」『』\r\n]/gu)) {
+    const at = match.index!;
+    const ch = match[0];
+    if (ch === "\r" || ch === "\n") {
+      pairLine(at);
+      continue;
+    }
+    const close = pairs[ch] ?? ch;
+    const positions = marks.get(close) ?? [];
+    // 单词内撇号和首对之前的英语所有格不参与配对。
+    if (
+      (ch === "'" || ch === "’") &&
+      afterWord(at) &&
+      (/[a-z0-9]/i.test(text[at + 1] ?? "") || positions.length === 0)
+    )
+      continue;
+    positions.push(at);
+    marks.set(close, positions);
+  }
+  pairLine(text.length);
+  for (let start = 0; start < text.length; start++) {
+    let at = ends.get(start);
+    if (at === undefined) continue;
+    // 不同引号可能交错。沿起点扫描完整并集，仅无冲突的单个引用可精确匹配。
+    let conflict = ambiguous.has(start);
+    for (let inner = start + 1; inner <= at; inner++) {
+      const end = ends.get(inner);
+      if (end !== undefined) {
+        conflict = true;
+        at = Math.max(at, end);
+      }
+    }
+    const ch = text[at];
+    if (start > cursor) result.push(...linkifyUnquoted(text.slice(cursor, start), files, true));
+    const path = text.slice(start + 1, at);
+    const adjacent =
+      /[a-zA-Z0-9_./\\-]/.test(text[start - 1] ?? "") ||
+      /[a-zA-Z0-9_/\\-]/.test(text[at + 1] ?? "") ||
+      (text[at + 1] === "." && /\S/.test(text[at + 2] ?? ""));
+    if (!conflict && pairs[text[start]] === ch && !adjacent && path && files.includes(path)) {
+      result.push(
+        { type: "text", value: text[start] },
+        { type: "file", value: path },
+        { type: "text", value: ch }
+      );
+    } else result.push({ type: "text", value: text.slice(start, at + 1) });
+    cursor = at + 1;
+    start = at;
+  }
+  if (cursor < text.length) result.push(...linkifyUnquoted(text.slice(cursor), files, true));
+  return result;
+}
+
+function linkifyUnquoted(text: string, files: string[], wholePath: boolean): LinkSegment[] {
   let segments: LinkSegment[] = [{ type: "text", value: text }];
   for (const p of files) {
     if (!p) continue;
@@ -50,6 +197,20 @@ export function linkifySegments(text: string, files: string[]): LinkSegment[] {
     for (const seg of segments) {
       if (seg.type !== "text" || !seg.value.includes(p)) {
         next.push(seg);
+        continue;
+      }
+      if (wholePath) {
+        // 只在完整词边界接入逐窗链接，避免把另一个目录或更长文件名的子串变成按钮。
+        const boundary = (ch: string | undefined) =>
+          ch === undefined || /[\s"'‘’“”()（）[\]【】<>《》,，。;；、！？]/u.test(ch);
+        let start = 0;
+        for (let at = seg.value.indexOf(p); at !== -1; at = seg.value.indexOf(p, at + p.length)) {
+          if (!boundary(seg.value[at - 1]) || !boundary(seg.value[at + p.length])) continue;
+          if (start < at) next.push({ type: "text", value: seg.value.slice(start, at) });
+          next.push({ type: "file", value: p });
+          start = at + p.length;
+        }
+        if (start < seg.value.length) next.push({ type: "text", value: seg.value.slice(start) });
         continue;
       }
       const parts = seg.value.split(p);
@@ -139,7 +300,7 @@ function bodyNodeIdentity(nodeIndex: number | null): ArtifactNodeIdentity {
  *  每个可解析为本地目标的 link/linkReference、每个文本路径段各占一个序号；
  *  脚注定义内的链接不计数（保守省略 → 反查退化为同消息同文件，不猜节点）。
  *  `projectPath` 与渲染期解析必须同一基准，否则相对链接的本地判定会漂移。 */
-export function remarkFileLinks(files: string[], projectPath?: string) {
+export function remarkFileLinks(files: string[], projectPath?: string, wholePath = false) {
   return () => (tree: MarkdownNode, file: { value: unknown }) => {
     const source = typeof file.value === "string" ? file.value : "";
     /** UNC 改写用（原行为）：只存明确的 UNC 源文本，普通链接保持 `<a>`。 */
@@ -244,7 +405,7 @@ export function remarkFileLinks(files: string[], projectPath?: string) {
       )
         return [node];
       if (node.type === "text" && typeof node.value === "string") {
-        return linkifySegments(node.value, files).map((segment): MarkdownNode => {
+        return linkifySegments(node.value, files, wholePath).map((segment): MarkdownNode => {
           if (segment.type !== "file") return { type: "text", value: segment.value };
           const index = counted ? bodyIndex++ : null;
           return {
@@ -593,7 +754,44 @@ function remarkIsolateFootnoteIdentifiers() {
   };
 }
 
+/** 对齐后端 window_key。仅用当前投影的原始目录和清单明确给出的绝对键建立别名。
+ * 不折叠 ..（可能跨符号链接），不裁剪有效空格，不把 POSIX 文件名里的反斜杠当目录。 */
+function windowFileResolver(directory: string | undefined, entries: readonly SessionFileEntry[]) {
+  if (!directory) return undefined;
+  const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(directory);
+  if (!windows && !directory.startsWith("/")) return undefined;
+  const keyFor = (raw: string) => {
+    if (!windows && (raw.includes("\\") || directory.includes("\\"))) return null;
+    const path = windows ? raw.replace(/\\/g, "/") : raw;
+    if (windows && (/^[A-Za-z]:(?!\/)/.test(path) || /^\/(?!\/)/.test(path))) return null;
+    const absolute = windows ? /^(?:[A-Za-z]:\/|\/\/)/.test(path) : path.startsWith("/");
+    const joined = absolute ? path : directory + "/" + path;
+    const unified = windows ? joined.replace(/\\/g, "/").toLowerCase() : joined;
+    const root = unified.startsWith("//") && windows ? "//" : unified.startsWith("/") ? "/" : "";
+    return (
+      root +
+      unified
+        .split("/")
+        .filter((part) => part !== "" && part !== ".")
+        .join("/")
+    );
+  };
+  const aliases = new Map<string, string | null>();
+  for (const entry of entries) {
+    const key = keyFor(entry.path);
+    if (key !== null)
+      aliases.set(key, !aliases.has(key) && key === entry.fileKey ? entry.path : null);
+    if (entry.fileKey && entry.fileKey !== key) aliases.set(entry.fileKey, null);
+  }
+  return (path: string) => {
+    const key = keyFor(path);
+    return key === null ? null : (aliases.get(key) ?? null);
+  };
+}
+
 interface MarkdownLinkContext {
+  listedFilesOnly?: boolean;
+  resolveListedPath?: (path: string) => string | null;
   openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
   projectPath?: string;
@@ -648,7 +846,10 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
     const rawFragment =
       node?.properties?.dataTuvisFragment ?? node?.properties?.["data-tuvis-fragment"];
     const fragment = typeof rawFragment === "string" && rawFragment ? rawFragment : null;
-    if (context.readOnly === true) {
+    if (
+      context.readOnly === true ||
+      (context.listedFilesOnly && !context.files.has(internalPath))
+    ) {
       // 归档只读：保留链接文本、目标、片段与节点序号（data 属性供将来授权预览/
       // 反查接线），不生成按钮。
       return (
@@ -682,10 +883,18 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
       </button>
     );
   }
-  const docPath = resolveDocHref(href, context.projectPath, context.files);
+  const resolved = resolveDocHref(
+    href,
+    context.listedFilesOnly ? undefined : context.projectPath,
+    context.files
+  );
+  const docPath =
+    resolved !== null && !context.files.has(resolved)
+      ? (context.resolveListedPath?.(resolved) ?? resolved)
+      : resolved;
   if (docPath !== null) {
     const fragment = linkFragment(href);
-    if (context.readOnly === true) {
+    if (context.readOnly === true || (context.listedFilesOnly && !context.files.has(docPath))) {
       return (
         <span
           data-testid="doc-link-readonly"
@@ -730,6 +939,7 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
 };
 
 function MessageMarkdown({
+  wholePath,
   text,
   sorted,
   projectPath,
@@ -737,6 +947,7 @@ function MessageMarkdown({
 }: {
   text: string;
   sorted: string[];
+  wholePath: boolean;
   /** 相对链接解析基准；与反查收集器同一基准，nodeIndex 才不会漂移。 */
   projectPath?: string;
   components: Components;
@@ -764,7 +975,7 @@ function MessageMarkdown({
     <ReactMarkdown
       remarkPlugins={[
         remarkGfm,
-        remarkFileLinks(sorted, projectPath),
+        remarkFileLinks(sorted, projectPath, wholePath),
         remarkIsolateFootnoteIdentifiers,
       ]}
       remarkRehypeOptions={{ clobberPrefix: `user-content-${instanceId}-` }}
@@ -786,9 +997,13 @@ export function useMessageRenderers({
   artifactIdentity,
   onArtifactReference,
   readOnly = false,
+  listedFilesOnly = false,
+  windowEntries,
 }: {
   openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
+  listedFilesOnly?: boolean;
+  windowEntries?: readonly SessionFileEntry[];
   /** C13：相对文档链接的基准目录（会话工作区）；缺省时相对链接不猜基准。 */
   projectPath?: string;
   /** C13：会话 + 工具 + 已确认主机身份；给出时点击会额外上报单一地址表示。 */
@@ -804,6 +1019,10 @@ export function useMessageRenderers({
   readOnly?: boolean;
 }) {
   const sorted = sortedPaths(files);
+  const resolveListedPath = useMemo(
+    () => (windowEntries ? windowFileResolver(projectPath, windowEntries) : undefined),
+    [projectPath, windowEntries]
+  );
   // ↓ 以下 renderMarkdown / renderLinkifiedText / renderBody 三段 useCallback =
   // SessionDetail 原文整段搬迁（含 #file: 内链拦截 / md-body 排版层 / plan 与
   // plan-file 卡 / extractPlanBody 工具参数升格——所有分支语义与注释原样保留，
@@ -870,6 +1089,8 @@ export function useMessageRenderers({
           files,
           projectPath,
           readOnly,
+          listedFilesOnly,
+          resolveListedPath,
           messageId,
           artifactIdentity,
           onArtifactReference,
@@ -878,6 +1099,7 @@ export function useMessageRenderers({
         <MessageMarkdown
           text={text}
           sorted={sorted}
+          wholePath={listedFilesOnly}
           projectPath={projectPath}
           components={markdownComponents}
         />
@@ -890,6 +1112,8 @@ export function useMessageRenderers({
       files,
       projectPath,
       readOnly,
+      listedFilesOnly,
+      resolveListedPath,
       artifactIdentity,
       onArtifactReference,
     ]
@@ -899,7 +1123,7 @@ export function useMessageRenderers({
   const renderLinkifiedText = useCallback(
     (text: string, messageId?: string) => {
       let nodeIndex = 0;
-      return linkifySegments(text, sorted).map((seg, i) =>
+      return linkifySegments(text, sorted, listedFilesOnly).map((seg, i) =>
         seg.type === "text" ? (
           <span key={i}>{seg.value}</span>
         ) : readOnly ? (
@@ -928,7 +1152,7 @@ export function useMessageRenderers({
         )
       );
     },
-    [openFile, sorted, files, artifactIdentity, onArtifactReference, readOnly]
+    [openFile, sorted, files, artifactIdentity, onArtifactReference, readOnly, listedFilesOnly]
   );
 
   const renderBody = useCallback(
@@ -1047,7 +1271,7 @@ export function useMessageRenderers({
                   {name}
                 </span>
                 {/* 归档只读：没有授权预览端点，不渲染死按钮（文件名仍可见）。 */}
-                {!readOnly && (
+                {!readOnly && (!listedFilesOnly || files.has(full)) && (
                   <button
                     type="button"
                     data-testid={`plan-file-open-${m.seq}`}
@@ -1148,6 +1372,7 @@ export function useMessageRenderers({
       renderMarkdown,
       openFile,
       readOnly,
+      listedFilesOnly,
       files,
       artifactIdentity,
       onArtifactReference,

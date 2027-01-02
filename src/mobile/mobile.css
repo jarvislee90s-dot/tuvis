@@ -1958,6 +1958,12 @@ html[data-ui-scale="125"] {
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
+  /* 外层仅作防截断兜底滚动：隐藏自身滚动条视觉，确保每个分栏最右侧只有一条细条。 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.conversation-stack::-webkit-scrollbar {
+  display: none;
 }
 .conversation-stack > .conversation-history {
   min-height: min(14dvh, 96px);
@@ -2123,4 +2129,33 @@ textarea.composer-text:focus-visible,
     min-height: 44px;
     min-width: 44px;
   }
+}
+
+/* 方案 B（2026-12-23）：移动端极细主题滚动条，跟随明暗皮肤并避免 Windows 白底粗滚动条。 */
+:root {
+  color-scheme: light;
+}
+.dark {
+  color-scheme: dark;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--mut) 35%, transparent) transparent;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--mut) 35%, transparent);
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--mut) 58%, transparent);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }

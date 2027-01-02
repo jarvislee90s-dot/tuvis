@@ -31,11 +31,19 @@ import {
   currentConfirmedHostId,
   fetchDshMedia,
   fetchFile,
+  fileReadRejection,
+  type FileReadRejection,
   fetchHost,
   fetchStagedAttachmentPreview,
   type FilePayload,
 } from "./api";
-import { etaRemainingText, formatBytes, transferRateBps, type TransferSample } from "./board-logic";
+import {
+  sessionIdentityKey,
+  etaRemainingText,
+  formatBytes,
+  transferRateBps,
+  type TransferSample,
+} from "./board-logic";
 import type { ArtifactAddress } from "./artifact-links";
 import type { Session } from "@/types/session";
 
@@ -87,6 +95,10 @@ interface FilePreviewProps {
    *  `windowIdentity`，由后端按该窗已验原生 directory 解析相对路径。缺省回落
    *  `session.windowIdentity`（同源，避免调用方漏传）；都无 = 旧全局路径不变。 */
   windowIdentity?: string;
+  onFileRejected?: (reason: FileReadRejection) => void;
+  expectedBinding?: string;
+  windowReadEpoch?: number;
+  expectedHostId?: string;
 }
 
 type LoadState =
@@ -98,6 +110,8 @@ type LoadState =
       errorData: Record<string, unknown> | null;
     }
   | { phase: "ok"; payload: FilePayload };
+
+const LOADING_PREVIEW = { phase: "loading" } as const;
 
 /** 大文本只做有界纯文本分页，不把整篇交给高亮、Markdown 或 iframe。 */
 const LARGE_TEXT_THRESHOLD_CHARS = 256 * 1024;
@@ -223,14 +237,30 @@ export function classifyPreviewError(
  *  - `epoch`：配对代际是换主机/重配对的单调代际，作为缓存失效边界；旧代际的
  *    迟到回执与滚动采样都不会落进新代际。
  */
-function previewFrameKey(hostId: string, epoch: number, session: Session): string {
-  return `${epoch}|${hostId}|${session.agentType}:${session.id}`;
+function previewFrameKey(
+  hostId: string,
+  epoch: number,
+  session: Session,
+  windowIdentity?: string,
+  expectedBinding?: string,
+  windowReadEpoch?: number
+): string {
+  return JSON.stringify([
+    epoch,
+    hostId,
+    session.agentType,
+    session.id,
+    windowIdentity,
+    windowIdentity === undefined ? undefined : sessionIdentityKey(session),
+    expectedBinding,
+    windowReadEpoch,
+  ]);
 }
 
 /** 滚动锚 key：同一目标帧内的同一文件。阅读位置是「文件属性」——从消息打开还是
  *  从文件树新开都指向同一份内容，恢复位置不会串到别的主机/会话。 */
 function previewScrollKey(frameKey: string, filePath: string): string {
-  return `${frameKey}|${filePath}`;
+  return JSON.stringify([frameKey, filePath]);
 }
 
 /** 打开动作的来源（C13 评审 Major 3「区分恢复原预览与树中新开同一文件」）：
@@ -316,11 +346,20 @@ export default function FilePreview({
   address,
   openFrom,
   windowIdentity,
+  expectedBinding,
+  windowReadEpoch,
+  expectedHostId: frozenHost,
+  onFileRejected,
 }: FilePreviewProps) {
-  // 逐窗归属唯一取值点：显式 prop 优先，其次会话自带（同一份身份，两条入口一致）；
+  // 显式 prop 与会话必须一致，冲突交给文件 API 按无效声明拒绝。
   // DSH 媒体分支按 refId 取，不需要本值。
-  const windowIdentityTarget = windowIdentity ?? session.windowIdentity;
-  const [state, setState] = useState<LoadState>({ phase: "loading" }); // 手动重试信号（403 时文件可能已被 agent 补写回限内 / 网络恢复后再试）
+  const windowIdentityTarget =
+    windowIdentity !== undefined &&
+    session.windowIdentity !== undefined &&
+    windowIdentity !== session.windowIdentity
+      ? ""
+      : (windowIdentity ?? session.windowIdentity);
+  const [result, setState] = useState<LoadState>({ phase: "loading" }); // 手动重试信号（403 时文件可能已被 agent 补写回限内 / 网络恢复后再试）
   const [retryTick, setRetryTick] = useState(0);
   const [hostInvalidated, setHostInvalidated] = useState(false);
   /** C13：重新确认主机的进行态（防重复点击；`/host` 返回身份后才用新身份重试）。 */
@@ -349,15 +388,25 @@ export default function FilePreview({
     address.sessionId === session.id &&
     address.agentType === session.agentType;
   const addressHostId = addressInSession ? (address?.hostId?.trim() ?? "") : "";
-  const confirmedHostId = currentConfirmedHostId();
+  const confirmedHostId = frozenHost ?? currentConfirmedHostId();
   const ownerKey = JSON.stringify([
     pairingEpoch,
     session.agentType,
     session.id,
+    windowIdentityTarget,
+    expectedBinding,
+    windowReadEpoch,
     filePath,
     refreshKey,
   ]);
   const [verifiedHost, setVerifiedHost] = useState<{ owner: string; host: string } | null>(null);
+  const conflictingAddress =
+    session.agentType === "opencode" &&
+    windowIdentityTarget !== undefined &&
+    !!address &&
+    (!addressInSession ||
+      address.path !== filePath ||
+      (!!addressHostId && !!confirmedHostId && addressHostId !== confirmedHostId));
   const initialHostForOpen =
     addressHostId || (verifiedHost?.owner === ownerKey ? verifiedHost.host : confirmedHostId);
   const openSource: PreviewOpenSource =
@@ -367,7 +416,14 @@ export default function FilePreview({
       : addressInSession && address?.messageId
         ? "message"
         : "restore");
-  const frameKey = previewFrameKey(initialHostForOpen, pairingEpoch, session);
+  const frameKey = previewFrameKey(
+    initialHostForOpen,
+    pairingEpoch,
+    session,
+    windowIdentityTarget,
+    expectedBinding,
+    windowReadEpoch
+  );
   /** 一次「打开动作」的完整身份：帧 + 文件 + 显式重开计数。复核/迟到回执/缓存
    *  只对同一 openActionKey 生效；换文件、换主机代际、再点一次都算新动作。 */
   const openActionKey = JSON.stringify([
@@ -464,6 +520,10 @@ export default function FilePreview({
   // 注意：mode（宽窄屏/分屏切换）刻意不在依赖里——布局切换不是一次新的打开。
   useEffect(() => {
     if (hostInvalidated) return;
+    if (conflictingAddress) {
+      setState({ phase: "error", status: 409, errorData: null });
+      return;
+    }
     let alive = true;
     let objectUrl: string | null = null;
     const ctrl = new AbortController();
@@ -494,6 +554,7 @@ export default function FilePreview({
             signal: ctrl.signal,
             instanceId: session.dshInstanceId,
             windowIdentity: windowIdentityTarget,
+            expectedBinding,
           });
     read
       .then((p) => {
@@ -504,10 +565,20 @@ export default function FilePreview({
         if (p.kind === "image") objectUrl = p.url;
         setState({ phase: "ok", payload: p });
         setLoadedActionKey(actionKey);
-        loadedAnchorKeyRef.current = `${frameKey}|${filePath}`;
+        loadedAnchorKeyRef.current = previewScrollKey(frameKey, filePath);
       })
       .catch((e: unknown) => {
         if (alive && !ctrl.signal.aborted) {
+          if (
+            windowIdentityTarget &&
+            !stagedAttachmentId &&
+            !mediaRefId &&
+            e instanceof ApiError &&
+            isPairingEpochCurrent(pairingEpoch)
+          ) {
+            const rejection = fileReadRejection(e.status, e.data);
+            if (rejection) onFileRejected?.(rejection);
+          }
           setState({
             phase: "error",
             status: e instanceof ApiError ? e.status : null,
@@ -531,16 +602,23 @@ export default function FilePreview({
     refreshKey,
     pairingEpoch,
     hostInvalidated,
+    conflictingAddress,
+    onFileRejected,
     initialHostForOpen,
     openActionKey,
     frameKey,
     windowIdentityTarget,
+    expectedBinding,
   ]);
 
   // 路径末段作标题（分隔符双态：win 反斜杠 / unix 斜杠）
   const baseName = filePath.split(/[\\/]/).pop() || filePath;
 
   // 已认证请求的 403 响应可携带文件读取原因码；会话 404 与网络异常保留兜底文案。
+  const state: LoadState =
+    result.phase === "ok" && (loadedActionKey !== openActionKey || conflictingAddress)
+      ? LOADING_PREVIEW
+      : result;
   const errorReason =
     state.phase === "error"
       ? typeof (state.errorData ?? {})?.error === "string"
@@ -584,8 +662,15 @@ export default function FilePreview({
   // C13：失败分诊（400/403/409/503/404 各自可判定；见 classifyPreviewError 文档）。
   const triage =
     state.phase === "error" ? classifyPreviewError(state.status, state.errorData) : null;
+  const rejection =
+    windowIdentityTarget && state.phase === "error"
+      ? fileReadRejection(state.status, state.errorData)
+      : null;
   const errorText = (() => {
     if (state.phase !== "error" || triage === null) return "";
+    if (rejection) return i18n.t(`mobile.preview.${rejection}`);
+    if (windowIdentityTarget && state.status === 503 && errorReason === "OC_READ_BUSY")
+      return i18n.t("mobile.preview.errReadBusy");
     // 403 原因分诊文案走 i18n 键（M5 双语）；未列原因保留兜底。
     // D22（2026-11-12 note §三/§六）：sensitive 原因码已随预览目录准入取消退役，
     // 后端不再产生该分支（旧服务端残留值走 errUnpreviewable 兜底）
@@ -602,6 +687,8 @@ export default function FilePreview({
     if (triage.kind === "host_unverified") return i18n.t("mobile.preview.errHostUnverified");
     if (triage.kind === "bad_request") return i18n.t("mobile.preview.errBadRequest");
     if (triage.kind === "host_changed") return i18n.t("mobile.preview.errHostChanged");
+    if (triage.kind === "conflict" && windowIdentityTarget)
+      return i18n.t("mobile.preview.errWindowChanged");
     if (state.status === 403) return i18n.t("mobile.preview.errUnpreviewable");
     return i18n.t("mobile.preview.errLoadFailed");
   })();
@@ -685,7 +772,7 @@ export default function FilePreview({
   // 同一文件不得继承旧消息地址）；重挂（restore）时无 address prop 才回落到记住
   // 的那一份，返回看板再进来仍能精确反查。写入键 = 目标帧 + 文件，跨主机不串。
   useEffect(() => {
-    if (openSource !== "message" || !addressInSession) return;
+    if (openSource !== "message" || !addressInSession || conflictingAddress) return;
     if (
       address !== undefined &&
       address !== null &&
@@ -694,12 +781,24 @@ export default function FilePreview({
       initialHostForOpen !== ""
     )
       previewAddresses.set(scrollAnchorKey, { ...artifactAddress });
-  }, [openSource, addressInSession, address, scrollAnchorKey, artifactAddress, initialHostForOpen]);
+  }, [
+    openSource,
+    addressInSession,
+    address,
+    scrollAnchorKey,
+    artifactAddress,
+    initialHostForOpen,
+    conflictingAddress,
+  ]);
   /** 反查用地址：props 优先；restore 回落到本次记忆；tree 只用合成的最小地址。 */
   const locateAddress = useMemo<ArtifactAddress>(() => {
     if (addressInSession && address?.messageId !== undefined && address.messageId !== "")
       return artifactAddress;
-    const remembered = openSource === "tree" ? undefined : previewAddresses.get(scrollAnchorKey);
+    // 逐窗显式打开只能认这一次的地址，缺少正式消息 ID 时不可借历史点击。
+    const remembered =
+      openSource === "tree" || (windowIdentityTarget !== undefined && openSource !== "restore")
+        ? undefined
+        : previewAddresses.get(scrollAnchorKey);
     if (remembered !== undefined) {
       const merged: ArtifactAddress = { ...remembered };
       if (merged.hostId === undefined && artifactAddress.hostId !== undefined)
@@ -711,7 +810,14 @@ export default function FilePreview({
       return merged;
     }
     return artifactAddress;
-  }, [address, addressInSession, openSource, scrollAnchorKey, artifactAddress]);
+  }, [
+    address,
+    addressInSession,
+    openSource,
+    scrollAnchorKey,
+    artifactAddress,
+    windowIdentityTarget,
+  ]);
 
   // C13 手机 Back：预览内容滚动位置按「目标帧 + 文件」保存/恢复。关闭预览
   // （卸载）时写回最后一次采样；重新打开同一文件时在内容落地后恢复。
@@ -733,11 +839,13 @@ export default function FilePreview({
     const el = contentRef.current;
     if (el === null) return;
     const saved = previewScrollAnchors.get(scrollAnchorKey);
-    if (saved !== undefined && saved > 0 && el.scrollTop !== saved) {
+    if (saved !== undefined && saved > 0) {
       el.scrollTop = saved;
       scrollTopRef.current = saved;
+    } else if (windowIdentityTarget !== undefined) {
+      el.scrollTop = 0;
     }
-  }, [state.phase, loadedActionKey, openActionKey, scrollAnchorKey]);
+  }, [state.phase, loadedActionKey, openActionKey, scrollAnchorKey, windowIdentityTarget]);
 
   // 高亮 HTML 只在内容变化时重算；大文本走纯文本分页，绝不整篇高亮。
   // markdown 渲染态不需要高亮产物，跳过（既有优化，随分支条件同步）
@@ -764,7 +872,7 @@ export default function FilePreview({
     <section
       data-testid="file-preview"
       data-mode={mode}
-      data-artifact-message-id={locateAddress.messageId ?? undefined}
+      data-artifact-message-id={conflictingAddress ? undefined : locateAddress.messageId}
       data-artifact-path={artifactAddress.path}
       aria-label={i18n.t("mobile.preview.aria", { name: baseName })}
       className="flex h-full min-h-0 flex-col bg-[var(--pg)]"
@@ -787,20 +895,24 @@ export default function FilePreview({
         </span>
         {/* 定位最近正文引用（Task 7）：与文件池来源按钮同一有界查找；窄屏会先切回消息区。
             C13：把本预览的完整地址（含 messageId/fragment）一并交给调用方 */}
-        {onLocate && !hostInvalidated && triage?.kind !== "host_changed" && (
-          <button
-            type="button"
-            data-testid="preview-locate"
-            aria-label={i18n.t("mobile.artifacts.locate.action")}
-            title={i18n.t("mobile.artifacts.locate.action")}
-            onClick={() => onLocate(locateAddress)}
-            className="shrink-0 rounded-full border border-[var(--cb)] p-1 text-[var(--mut)] hover:bg-[var(--cb)] hover:text-[var(--tx)] dark:hover:bg-[var(--btnp)]"
-          >
-            <Crosshair size={14} />
-          </button>
-        )}
+        {onLocate &&
+          !rejection &&
+          !conflictingAddress &&
+          !hostInvalidated &&
+          triage?.kind !== "host_changed" && (
+            <button
+              type="button"
+              data-testid="preview-locate"
+              aria-label={i18n.t("mobile.artifacts.locate.action")}
+              title={i18n.t("mobile.artifacts.locate.action")}
+              onClick={() => onLocate(locateAddress)}
+              className="shrink-0 rounded-full border border-[var(--cb)] p-1 text-[var(--mut)] hover:bg-[var(--cb)] hover:text-[var(--tx)] dark:hover:bg-[var(--btnp)]"
+            >
+              <Crosshair size={14} />
+            </button>
+          )}
         {/* C13：失败可分诊——只有 triage 允许时才给普通重试 */}
-        {state.phase === "error" && triage?.retryable === true && (
+        {state.phase === "error" && !rejection && triage?.retryable === true && (
           <button
             type="button"
             data-testid="preview-retry"
@@ -811,17 +923,20 @@ export default function FilePreview({
           </button>
         )}
         {/* C13：身份类失败（400/409 host_changed）→ 重新确认主机，成功才用新身份重读 */}
-        {state.phase === "error" && triage?.reconfirmHost === true && !hostInvalidated && (
-          <button
-            type="button"
-            data-testid="preview-reconfirm-host"
-            disabled={reconfirmingHost}
-            onClick={() => void reconfirmHost()}
-            className="shrink-0 rounded-md bg-[var(--btnp)] px-2 py-1 text-xs text-[var(--btnpt)] disabled:opacity-60"
-          >
-            {i18n.t("mobile.preview.confirmHostAgain")}
-          </button>
-        )}
+        {state.phase === "error" &&
+          !rejection &&
+          triage?.reconfirmHost === true &&
+          !hostInvalidated && (
+            <button
+              type="button"
+              data-testid="preview-reconfirm-host"
+              disabled={reconfirmingHost}
+              onClick={() => void reconfirmHost()}
+              className="shrink-0 rounded-md bg-[var(--btnp)] px-2 py-1 text-xs text-[var(--btnpt)] disabled:opacity-60"
+            >
+              {i18n.t("mobile.preview.confirmHostAgain")}
+            </button>
+          )}
         {/* 布局切换控件（Bug 2，M3 验收）：T1 后切换器唯一实例在 SessionDetail 顶栏
             sheet bar（S5 裁决）——本控件仅 onModeChange 被显式传入时渲染
             （直接用法/既有测试场景），SessionDetail 不再传 */}
@@ -972,14 +1087,17 @@ export default function FilePreview({
         )}
         {/* C13：身份类失败引导（400 / 409 host_changed）——不是「刷新整个页面」这一
             唯一出口：页头「重新确认主机」可用新身份原地重读，刷新仍在场供旧页兜底 */}
-        {state.phase === "error" && triage?.reconfirmHost === true && !hostInvalidated && (
-          <div data-testid="preview-identity-recovery" role="status" className="mb-2 text-sm">
-            <p>{i18n.t("mobile.preview.identityRecovery")}</p>
-            <button type="button" className="underline" onClick={() => window.location.reload()}>
-              {i18n.t("mobile.preview.refreshPage")}
-            </button>
-          </div>
-        )}
+        {state.phase === "error" &&
+          !rejection &&
+          triage?.reconfirmHost === true &&
+          !hostInvalidated && (
+            <div data-testid="preview-identity-recovery" role="status" className="mb-2 text-sm">
+              <p>{i18n.t("mobile.preview.identityRecovery")}</p>
+              <button type="button" className="underline" onClick={() => window.location.reload()}>
+                {i18n.t("mobile.preview.refreshPage")}
+              </button>
+            </div>
+          )}
         {hostInvalidated && (
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-sm text-rose-600 dark:text-rose-400">

@@ -1318,6 +1318,8 @@ pub struct ServerHandle {
 #[cfg(not(windows))]
 pub struct ServerHandle {
     task: tauri::async_runtime::JoinHandle<()>,
+    #[cfg(target_os = "macos")]
+    reserved_listener_token: u64,
     tunnel_owner: u64,
 }
 
@@ -1343,6 +1345,8 @@ impl ServerHandle {
     pub fn for_tests(task: tauri::async_runtime::JoinHandle<()>) -> Self {
         Self {
             task,
+            #[cfg(target_os = "macos")]
+            reserved_listener_token: 0,
             tunnel_owner: 0,
         }
     }
@@ -1824,6 +1828,9 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
         // R5 一键 resume spawn 缝（Task 11）：生产 = 真 spawn 终端（wt / conhost /
         // macOS AppleScript）；session-open 端点消费
+        #[cfg(all(test, target_os = "macos"))]
+        resume_spawner: std::sync::Arc::new(opencode_r3::windows::launch::handoff),
+        #[cfg(not(all(test, target_os = "macos")))]
         resume_spawner: std::sync::Arc::new(crate::inject::resume::spawn_terminal),
         // C6 远程新建会话任务簿 + create 域缝束：真物化发现（真实家目录）、真 pid
         // 锚定（30s）、真 PATH 安装探测、真步距睡眠；任务簿内存态
@@ -2128,6 +2135,8 @@ pub struct OpenCodeBridgeView {
     pub bridge_management_supported: bool,
     pub install: crate::services::opencode_native::BridgeInstallStatus,
     pub bridge: Option<crate::services::opencode_native::BridgeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_ready: Option<bool>,
     pub reload_triggered: bool,
     pub reload_error: Option<String>,
 }
@@ -2151,7 +2160,7 @@ fn bridge_installer() -> Result<crate::services::opencode_native::BridgeInstall,
 /// 远控监听是否已真实绑定：JoinHandle 存在只代表任务已 spawn，bind 成功前仍不是
 /// 「远控在跑」。macOS 沿用句柄语义；Windows 要求**该句柄**已发布自己的监听令牌，
 /// 且该令牌仍是当前 HTTP 绑定，不能借用旧监听尚未清掉的全局标记。
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn remote_listener_live() -> bool {
     let slot = SERVER_HANDLE.lock().unwrap();
     let Some(handle) = slot.as_ref() else {
@@ -2272,11 +2281,16 @@ pub async fn opencode_bridge_view() -> OpenCodeBridgeView {
             Some(error),
         ),
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    let (bridge, ready) = native_state().opencode_native.bridge_diagnostics().await;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (bridge, ready) = (None, false);
     OpenCodeBridgeView {
         native_platform_supported: opencode_native::native_platform_supported(),
         bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
-        bridge: native_state().opencode_native.bridge_status().await,
+        bridge,
+        generation_ready: Some(ready),
         reload_triggered: false,
         reload_error: install_error,
     }
@@ -2287,14 +2301,11 @@ pub async fn opencode_bridge_install() -> Result<OpenCodeBridgeView, String> {
     let installer = bridge_installer()?;
     let install = installer.install()?;
     let hub = native_state();
-    if remote_listener_live() {
-        let epoch = hub.opencode_native.set_bridge_desired(true);
-        // 启动后复核代际：并发的卸载/停止已推进代际时，本次启动不得留下管道。
-        hub.opencode_native.start_production_bridge().await?;
-        if hub.opencode_native.bridge_epoch() != epoch {
-            // 被超越时回收自己那份：释放未确认必须上抛，不能报告安装完成。
-            hub.opencode_native.stop_bridge_at_checked(epoch).await?;
-        }
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some((token, epoch)) = hub.opencode_native.begin_bridge_command(true) {
+        hub.opencode_native
+            .start_production_bridge_for_listener(token, epoch)
+            .await?;
     }
     let reload = trigger_opencode_reload().await;
     Ok(OpenCodeBridgeView {
@@ -2302,6 +2313,7 @@ pub async fn opencode_bridge_install() -> Result<OpenCodeBridgeView, String> {
         bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
         bridge: hub.opencode_native.bridge_status().await,
+        generation_ready: None,
         reload_triggered: reload.is_ok(),
         reload_error: reload.err(),
     })
@@ -2333,9 +2345,25 @@ pub async fn opencode_bridge_uninstall() -> Result<OpenCodeBridgeView, String> {
         bridge_management_supported: cfg!(windows) || opencode_native::native_platform_supported(),
         install,
         bridge: hub.opencode_native.bridge_status().await,
+        generation_ready: None,
         reload_triggered: reload.is_ok(),
         reload_error: reload.err(),
     })
+}
+
+/// 供桌面与移动端薄命令复用的只读密钥重试读取（绝不静默重建密钥）。
+pub(crate) fn opencode_retry_binding_key_with(
+    store: &pairing::DeviceStore,
+) -> Result<&'static str, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::services::opencode_native::retry_read_macos_binding_key(store)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = store;
+        Err("unsupported")
+    }
 }
 
 pub async fn opencode_bridge_reload() -> Result<OpenCodeBridgeView, String> {
@@ -2347,75 +2375,42 @@ pub async fn opencode_bridge_reload() -> Result<OpenCodeBridgeView, String> {
         if !install.plugin_installed || !install.config_registered {
             return Err("OPENCODE_BRIDGE_NOT_INSTALLED".into());
         }
-        // 远控关闭时重载只更新配置，不启动管道。
-        if !remote_listener_live() {
-            return Ok(OpenCodeBridgeView {
-                native_platform_supported: opencode_native::native_platform_supported(),
-                bridge_management_supported: true,
-                install,
-                bridge: hub.opencode_native.bridge_status().await,
-                reload_triggered: false,
-                reload_error: None,
-            });
-        }
-        // Windows 在等待旧桥退出后，必须重新确认**原监听**仍在线，再条件置位
-        // desired=true；macOS 保留 terminal 兼容路径的原有关闭/重开顺序。
-        #[cfg(windows)]
-        {
-            let listener_token = hub.opencode_native.http_bound_token();
-            let close_epoch = hub.opencode_native.set_bridge_desired(false);
+        // 关闭与重开只认命令开始时的监听。无绑定时不启动桥，也不触发重载。
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some((token, close_epoch)) = hub.opencode_native.begin_bridge_command(false) {
             hub.opencode_native
                 .stop_bridge_at_checked(close_epoch)
                 .await?;
-            let Some(epoch) = hub
+            let epoch = hub
                 .opencode_native
-                .reopen_bridge_for_listener(close_epoch, listener_token)
-            else {
+                .reopen_bridge_for_listener(close_epoch, token)
+                .ok_or(crate::services::opencode_native::projection::BRIDGE_LIFECYCLE_SUPERSEDED)?;
+            hub.opencode_native
+                .start_production_bridge_for_listener(token, epoch)
+                .await?;
+            #[cfg(target_os = "macos")]
+            {
+                let reload = trigger_opencode_reload().await;
                 return Ok(OpenCodeBridgeView {
                     native_platform_supported: opencode_native::native_platform_supported(),
                     bridge_management_supported: true,
                     install,
                     bridge: hub.opencode_native.bridge_status().await,
-                    reload_triggered: false,
-                    reload_error: None,
+                    generation_ready: None,
+                    reload_triggered: reload.is_ok(),
+                    reload_error: reload.err(),
                 });
-            };
-            hub.opencode_native
-                .start_production_bridge_for_listener(listener_token)
-                .await?;
-            if hub.opencode_native.bridge_epoch() != epoch {
-                hub.opencode_native.stop_bridge_at_checked(epoch).await?;
             }
-            return Ok(OpenCodeBridgeView {
-                native_platform_supported: opencode_native::native_platform_supported(),
-                bridge_management_supported: true,
-                install,
-                bridge: hub.opencode_native.bridge_status().await,
-                reload_triggered: false,
-                reload_error: None,
-            });
         }
-        #[cfg(not(windows))]
-        {
-            let current = hub.opencode_native.set_bridge_desired(false);
-            hub.opencode_native.stop_bridge_at_checked(current).await?;
-            // 共用停机把 desired 置 false；显式 reload 是用户动作，必须重新打开，
-            // 否则 macOS「关闭 → 再启用」与 reload 都会静默跳过起桥。
-            let epoch = hub.opencode_native.set_bridge_desired_if(current, true)?;
-            hub.opencode_native.start_production_bridge().await?;
-            if hub.opencode_native.bridge_epoch() != epoch {
-                hub.opencode_native.stop_bridge_at_checked(epoch).await?;
-            }
-            let reload = trigger_opencode_reload().await;
-            return Ok(OpenCodeBridgeView {
-                native_platform_supported: opencode_native::native_platform_supported(),
-                bridge_management_supported: true,
-                install,
-                bridge: hub.opencode_native.bridge_status().await,
-                reload_triggered: reload.is_ok(),
-                reload_error: reload.err(),
-            });
-        }
+        Ok(OpenCodeBridgeView {
+            native_platform_supported: opencode_native::native_platform_supported(),
+            bridge_management_supported: true,
+            install,
+            bridge: hub.opencode_native.bridge_status().await,
+            generation_ready: None,
+            reload_triggered: false,
+            reload_error: None,
+        })
     }
 }
 
@@ -2875,6 +2870,8 @@ fn start_server_core_inner(
         {
             ServerHandle {
                 task: spawn(bind, port, owner),
+                #[cfg(target_os = "macos")]
+                reserved_listener_token: 0,
                 tunnel_owner: owner,
             }
         }
@@ -3129,7 +3126,7 @@ pub(crate) async fn run_server_task(
         hub,
         state,
         start_bridge_supported,
-        start_bridge,
+        move |_, _| start_bridge(),
         restore_tunnels,
         setup,
         cleanup,
@@ -3151,7 +3148,11 @@ pub(crate) async fn run_server_task_with_revision(
     hub: Arc<crate::services::opencode_native::NativeHub>,
     state: Arc<server::RemoteState>,
     start_bridge_supported: bool,
-    start_bridge: impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+    start_bridge: impl FnOnce(
+            u64,
+            u64,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
         + Send
         + 'static,
     restore_tunnels: impl FnOnce(u16) + Send + 'static,
@@ -3176,16 +3177,16 @@ pub(crate) async fn run_server_task_with_revision(
     // 不清旧监听的 HTTP 标记，避免把仍在线的一代误判为离线。
     // 令牌在 spawn 前已由调用方预留进 `reserved_listener_token`；这里读出同一个值，
     // 让整个任务（bind → 发布 → 起桥 → 退出清理）只认这一个身份。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let reserved = reserved_listener_token.load(std::sync::atomic::Ordering::SeqCst);
     #[cfg(not(windows))]
     let _ = (lan_intent_revision, lan_intent);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let reserved = 0;
     // 本任务的真实 bind 结果必须回执给启动方：成功、失败、取消都不能让等待方悬空。
     #[cfg(windows)]
     let mut bind_receipt = server::BindReceiptGuard::new(Arc::clone(&hub), reserved);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let launch_epoch = hub.bridge_epoch();
     #[cfg(not(windows))]
     let _ = &reserved_listener_token;
@@ -3205,7 +3206,7 @@ pub(crate) async fn run_server_task_with_revision(
             log::error!("远程服务器 bind 失败: {e}");
             // bind 失败是本次监听代际的失败收尾：必须撤销期望态并回收本代可能已
             // 存在的桥，绝不留 desired=true 让后续安装/重载误以为远控在跑。
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             if let Ok(epoch) = hub.set_bridge_desired_if(launch_epoch, false) {
                 hub.stop_bridge_at(epoch).await;
             }
@@ -3336,7 +3337,7 @@ pub(crate) async fn run_server_task_with_revision(
     // 不取锁、不 await），写任务在线令牌与 published。回执在 gate 外完成，等待方
     // 另按 SERVER_HANDLE→gate 复核，不会出现「撤销已生效但旧 token 收到 Ok」。
     #[cfg(windows)]
-    let publication: Result<(), (String, Option<windows_http_drain::DrainOwner>)> = {
+    let publication: Result<u64, (String, Option<windows_http_drain::DrainOwner>)> = {
         // 锁序：SERVER_HANDLE → LISTENER_ADMISSION → ownership_gate。先确认槽内仍是
         // 本任务同实例同令牌，且 master 意图未在 bind 期间被替换，再在 gate 内发布。
         // 排空队列检查必须与失败登记的「撤权 + 入队」共用 LISTENER_ADMISSION：否则
@@ -3417,64 +3418,120 @@ pub(crate) async fn run_server_task_with_revision(
                 {
                     LAN_BIND_RESTRICTED.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
-                Ok(())
+                Ok(epoch)
             }
         }
     };
     #[cfg(windows)]
-    if let Err((denial, failed_owner)) = publication {
-        // 本代 socket 已 bind 但从未发布、也从未进入 serve。失败登记已在
-        // LISTENER_ADMISSION 内原子撤权并（有桥时）入队。
-        //
-        // **回执前清理**：发布被拒时 listener 的所有权仍在本任务（只有发布成功
-        // 才会移交 `serve_on`），先同步关闭 socket、撤下同代 BOUND_ADDRESS、注销
-        // serve 控制面，再回执/等待失败项推进。`advance_failed_launch` 可能等待
-        // 其它代，若把清理留到作用域末尾，等待方已收到 Err 却仍占着端口与地址，
-        // 新代无法重绑或会把旧地址当成自己的绑定。
-        //
-        // **保留 `reserved_listener_token`**：句柄仍是本次预留的陈旧身份，直到任务
-        // 结束被下次启动当作「已完成句柄」取走。清掉会让失败分支伪装成「从未预留」，
-        // 失去对停止方/后续启动的代际证据。
-        drop(listener);
-        clear_bound_address(bound_token);
-        windows_http_drain::unregister_serve_control(bound_token);
-        let _ = listener_token.compare_exchange(
-            bound_token,
-            0,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        if failed_owner.is_none() {
-            // 无桥可释放的失败代：受检终态 = 「确认无资源」，可直接置位
-            // release_confirmed（与停止水位无关）。有桥时由 DrainWork 的
-            // 释放闭包在返回 Ok 后置位，未确认前回执不会被裁剪。
-            hub.confirm_http_bind_release(bound_token);
+    let bridge_epoch = match publication {
+        Ok(epoch) => epoch,
+        Err((denial, failed_owner)) => {
+            // 本代 socket 已 bind 但从未发布、也从未进入 serve。失败登记已在
+            // LISTENER_ADMISSION 内原子撤权并（有桥时）入队。
+            //
+            // **回执前清理**：发布被拒时 listener 的所有权仍在本任务（只有发布成功
+            // 才会移交 `serve_on`），先同步关闭 socket、撤下同代 BOUND_ADDRESS、注销
+            // serve 控制面，再回执/等待失败项推进。`advance_failed_launch` 可能等待
+            // 其它代，若把清理留到作用域末尾，等待方已收到 Err 却仍占着端口与地址，
+            // 新代无法重绑或会把旧地址当成自己的绑定。
+            //
+            // **保留 `reserved_listener_token`**：句柄仍是本次预留的陈旧身份，直到任务
+            // 结束被下次启动当作「已完成句柄」取走。清掉会让失败分支伪装成「从未预留」，
+            // 失去对停止方/后续启动的代际证据。
+            drop(listener);
+            clear_bound_address(bound_token);
+            windows_http_drain::unregister_serve_control(bound_token);
+            let _ = listener_token.compare_exchange(
+                bound_token,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if failed_owner.is_none() {
+                // 无桥可释放的失败代：受检终态 = 「确认无资源」，可直接置位
+                // release_confirmed（与停止水位无关）。有桥时由 DrainWork 的
+                // 释放闭包在返回 Ok 后置位，未确认前回执不会被裁剪。
+                hub.confirm_http_bind_release(bound_token);
+            }
+            bind_receipt.finish(Err(denial.clone()));
+            if let Some(owner) = failed_owner {
+                advance_failed_launch(owner).await;
+            }
+            cleanup(denial);
+            return;
         }
-        bind_receipt.finish(Err(denial.clone()));
-        if let Some(owner) = failed_owner {
-            advance_failed_launch(owner).await;
-        }
-        cleanup(denial);
-        return;
-    }
+    };
     // 成功回执在 gate 外完成：等待方返回前会再按 SERVER_HANDLE→gate 复核，
     // 因此这里回执 Ok 不会被误当成「仍在线」。
     #[cfg(windows)]
     bind_receipt.finish(Ok(()));
-    #[cfg(not(windows))]
-    {
-        // non-Windows 无 HTTP 令牌：真实 bind 成功即视为本任务已发布。
-        published.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = (&listener_token, bound_token);
+    #[cfg(target_os = "macos")]
+    let publication = {
+        let _transition = MACOS_LISTENER_TRANSITION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        hub.publish_macos_listener(bound_token)
+    };
+    #[cfg(target_os = "macos")]
+    let bridge_epoch = match publication {
+        Ok(epoch) => {
+            listener_token.store(bound_token, std::sync::atomic::Ordering::SeqCst);
+            published.store(true, std::sync::atomic::Ordering::SeqCst);
+            epoch
+        }
+        Err(error) => {
+            drop(listener);
+            cleanup(error);
+            return;
+        }
+    };
+    #[cfg(target_os = "macos")]
+    struct MacosListenerGuard {
+        hub: Arc<crate::services::opencode_native::NativeHub>,
+        token: u64,
+        published_token: Arc<std::sync::atomic::AtomicU64>,
     }
-    #[cfg(not(windows))]
-    let bridge_epoch = start_bridge_supported
-        .then(|| hub.set_bridge_desired_if(launch_epoch, true).ok())
-        .flatten();
+    #[cfg(target_os = "macos")]
+    impl Drop for MacosListenerGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let token = self.token;
+            let hub = self.hub.clone();
+            hub.revoke_http_bound_token(token);
+            hub.stop_outbox_for_listener(token);
+            let _ = self
+                .published_token
+                .compare_exchange(token, 0, SeqCst, SeqCst);
+            tokio::spawn(async move {
+                if let Err(error) = hub.stop_http_listener_bridge_checked(token, true).await {
+                    log::warn!("OpenCode 服务桥释放未确认: {error}");
+                }
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let macos_listener_guard = MacosListenerGuard {
+        hub: Arc::clone(&hub),
+        token: bound_token,
+        published_token: listener_token.clone(),
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let bridge_epoch = {
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        if start_bridge_supported {
+            match hub.set_bridge_desired_if(launch_epoch, true) {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    cleanup(error);
+                    return;
+                }
+            }
+        } else {
+            0
+        }
+    };
     #[cfg(windows)]
     let bridge_listener_owner = start_bridge_supported.then_some(bound_token);
-    #[cfg(not(windows))]
-    let bridge_listener_owner = bridge_epoch;
     // Windows：自发布成功起就保留本代清理责任。任务若在起桥/装配/serve 任一
     // await 处被取消，Drop 仍按本代令牌完成撤权、停 worker、关 SSE 并登记排空项。
     // 外部停服路径随后 `disarm`，由停服方推进同一 DrainWork，不重复登记。
@@ -3485,10 +3542,14 @@ pub(crate) async fn run_server_task_with_revision(
         bridge_listener_owner,
         Arc::clone(&serve_control),
     );
-    if bridge_listener_owner.is_some() {
-        if let Err(error) = start_bridge().await {
+    if start_bridge_supported {
+        if let Err(error) = start_bridge(bound_token, bridge_epoch).await {
             log::warn!("OpenCode 服务插件桥启动失败: {error}");
         }
+    }
+    #[cfg(target_os = "macos")]
+    if hub.http_bound_token() != bound_token {
+        return;
     }
     // 监听已成立：并发恢复隧道（探测/cloudflared 输出可能阻塞数十秒）。
     tauri::async_runtime::spawn_blocking(move || restore_tunnels(port));
@@ -3508,6 +3569,13 @@ pub(crate) async fn run_server_task_with_revision(
         // 必须只回收本代，不得调用全局停止。
         #[cfg(any(test, feature = "opencode-coordinator-tests"))]
         pass_assembly_start_hold().await;
+        #[cfg(target_os = "macos")]
+        {
+            if setup_state.opencode_native.http_bound_token() != bound_token {
+                return;
+            }
+            resume_outbox_for_listener(setup_state.clone(), bound_token);
+        }
         setup(setup_state.clone());
         #[cfg(windows)]
         if !setup_listener_current(&setup_hub, setup_owner) {
@@ -3539,14 +3607,22 @@ pub(crate) async fn run_server_task_with_revision(
         Arc::clone(&serve_control),
     )
     .await;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let result = server::serve_on(
+        listener,
+        server::lifecycle_router(server::router_with_static(state), bound_token),
+    )
+    .await;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = server::serve_on(listener, server::router_with_static(state)).await;
     #[cfg(windows)]
     let stopping = serve_control.shutdown_requested();
     // 控制面留在注册表中，直到同代 DrainWork 确认排空和清理完成。
     log::error!("远程服务器退出: {result:?}");
-    #[cfg(not(windows))]
-    if let Some(owner) = bridge_listener_owner {
+    #[cfg(target_os = "macos")]
+    drop(macos_listener_guard);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Some(owner) = start_bridge_supported.then_some(bridge_epoch) {
         let epoch = hub.set_bridge_desired_if(owner, false).unwrap_or(owner);
         hub.stop_bridge_at(epoch).await;
     }
@@ -3937,6 +4013,8 @@ fn start_server_with_mode_commit(
     {
         return Err("REMOTE_LAN_RESTRICTION_PENDING".into());
     }
+    #[cfg(target_os = "macos")]
+    ensure_macos_bridge_released(&STATE.opencode_native)?;
     // 交接闸：调用方已持 SERVER_HANDLE（提交内核与 spawn 闭包都在同一临界区内），
     // 这里再取 LISTENER_ADMISSION，把「旧释放未确认检查 → 新代预留/回执登记」串成
     // 一个同步边界。失败登记的「撤权 + 入队」持同一把锁，因此两者的相对顺序唯一：
@@ -3964,6 +4042,8 @@ fn start_server_with_mode_commit(
         std::sync::Arc::new(std::sync::Mutex::new(None));
     #[cfg(windows)]
     let bind_receipt_for_spawn = std::sync::Arc::clone(&bind_receipt);
+    #[cfg(target_os = "macos")]
+    let mut macos_reservation = None;
     let commit = start_server_core_inner(
         handle,
         || bind,
@@ -4000,14 +4080,20 @@ fn start_server_with_mode_commit(
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     STATE.opencode_native.register_http_bind_receipt(token);
             }
-            // 该克隆只服务 Windows 的 ServerTask 返回元组与 spawn 前令牌复核；
-            // 非 Windows 不消费监听令牌，不声明以免未使用变量告警。
+            // 该克隆只服务 Windows / macOS 的监听令牌传递；
+            // Linux 不消费监听令牌，不声明以免未使用变量告警。
             #[cfg(windows)]
             let task_reserved_listener_token = std::sync::Arc::clone(&reserved_listener_token);
             #[cfg(windows)]
             let setup_listener_token = std::sync::Arc::clone(&task_reserved_listener_token);
+
             let bridge_hub = Arc::clone(&STATE.opencode_native);
-            let bridge_listener_token = Arc::clone(&task_listener_token);
+            #[cfg(target_os = "macos")]
+            {
+                let token = bridge_hub.reserve_http_bound_token();
+                reserved_listener_token.store(token, std::sync::atomic::Ordering::SeqCst);
+                macos_reservation = Some(token);
+            }
             // 退出清理按本任务真实归属：owner 取自实际创建点；“曾发布”用每任务
             // 独立标志（共享 listener_token 会在自退时先清零，不能当历史事实）。
             let cleanup_owner = tunnel_owner;
@@ -4015,11 +4101,12 @@ fn start_server_with_mode_commit(
             let cleanup_published = std::sync::Arc::clone(&task_published);
             #[cfg(windows)]
             let startup_token = Arc::clone(&task_listener_token);
-            let bridge_start = move || {
-                let token = bridge_listener_token.load(std::sync::atomic::Ordering::SeqCst);
-                Box::pin(
-                    async move { bridge_hub.start_production_bridge_for_listener(token).await },
-                )
+            let bridge_start = move |token, epoch| {
+                Box::pin(async move {
+                    bridge_hub
+                        .start_production_bridge_for_listener(token, epoch)
+                        .await
+                })
                     as std::pin::Pin<
                         Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
                     >
@@ -4066,7 +4153,7 @@ fn start_server_with_mode_commit(
                         #[cfg(windows)]
                         let listener_token =
                             setup_listener_token.load(std::sync::atomic::Ordering::SeqCst);
-                        #[cfg(not(windows))]
+                        #[cfg(not(any(windows, target_os = "macos")))]
                         let listener_token = 0;
                         #[cfg(windows)]
                         crate::inject::queue::spawn_flush_loop_for_listener(
@@ -4076,6 +4163,7 @@ fn start_server_with_mode_commit(
                         #[cfg(not(windows))]
                         crate::inject::queue::spawn_flush_loop(setup_state.clone());
                         setup_state.codex_control.start(setup_state.clone());
+                        #[cfg(not(target_os = "macos"))]
                         server::start_opencode_outbox(&setup_state, listener_token);
                     }),
                     move |e| {
@@ -4117,6 +4205,10 @@ fn start_server_with_mode_commit(
         // 生产新建 owner 与槽位同临界区读取（调用方已持 SERVER_HANDLE 锁）。
         SERVER_INTENT_REVISION.load(std::sync::atomic::Ordering::SeqCst),
     )?;
+    #[cfg(target_os = "macos")]
+    if let (Some(handle), Some(token)) = (handle.as_mut(), macos_reservation) {
+        handle.reserved_listener_token = token;
+    }
     // 新建时激活隧道 owner（与句柄入槽同一临界区、同一 owner 值）；复用不改写。
     if commit.action == StartAction::Created && commit.owner != 0 {
         tunnel::activate_owner(commit.owner);
@@ -4397,6 +4489,35 @@ pub(crate) async fn stop_server_with_async(
     }
 }
 
+/// 仅串行化 macOS 的同步发布与原代暂停，绝不跨起桥、释放或网络等待。
+#[cfg(target_os = "macos")]
+static MACOS_LISTENER_TRANSITION: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+fn pause_macos_listener(
+    hub: &Arc<crate::services::opencode_native::NativeHub>,
+    token: u64,
+) -> BridgeStop {
+    let _transition = MACOS_LISTENER_TRANSITION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let token = if token == 0 {
+        hub.pending_macos_release().unwrap_or(0)
+    } else {
+        token
+    };
+    hub.revoke_http_bound_token(token);
+    if hub.http_bound_token() == 0 {
+        hub.pause();
+    } else {
+        hub.stop_outbox_for_listener(token);
+    }
+    BridgeStop::Listener {
+        hub: hub.clone(),
+        listener_token: token,
+    }
+}
+
 /// 停服的同步前半段（与调用方是否 async 无关）：abort 旧任务、断 SSE、吊销、
 /// 停通道、放电源、暂停各子系统，并返回**仍需等待**的桥释放动作、旧任务句柄与 Codex 停机票据。
 fn prepare_stop(
@@ -4409,6 +4530,15 @@ fn prepare_stop(
     StoppedServer,
     Option<crate::remote::codex_ipc::CodexStopTicket>,
 ) {
+    #[cfg(target_os = "macos")]
+    let bridge_stop = pause_macos_listener(
+        &state.opencode_native,
+        handle
+            .as_ref()
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |handle| handle.reserved_listener_token),
+    );
+    #[cfg(not(target_os = "macos"))]
     state.opencode_native.stop_outbox();
     let st_reg = state.sse_registry.clone();
     let st_store = state.store.clone();
@@ -4464,6 +4594,7 @@ fn prepare_stop(
     // 任务 8 / R2：OpenCode 原生交互——停远程 = **可恢复的 pause**，不是永久 shutdown。
     // 取消旧上游、关闭旧 watch、作废旧凭据；动作账本、路由归属、设备都留在共享存储，
     // 重开/热重启后 view/watch 重新发现即可恢复（旧在途投影由 hub 的代际检查拦住）。
+    #[cfg(not(target_os = "macos"))]
     state.opencode_native.pause();
     // 桥期望态随远控停止关闭：Windows 由 checked 入口一次性撤销监听发布资格并等待
     // 底层释放；非 Windows 保留可恢复的异步停机，再次开启时由启动路径重新置 true。
@@ -4484,7 +4615,7 @@ fn prepare_stop(
             }
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let bridge_stop = {
         let epoch = state.opencode_native.set_bridge_desired(false);
         BridgeStop::Lifecycle {
@@ -4501,13 +4632,13 @@ fn prepare_stop(
 /// 停服仍需等待的桥释放动作（同步前半段已经做完）。
 #[derive(Clone)]
 pub(crate) enum BridgeStop {
-    /// Windows：按**监听所有权**回收，并提供「底层确实释放」的确认结果。
-    #[cfg(windows)]
+    /// 按**监听所有权**回收，并提供「底层确实释放」的确认结果。
+    #[cfg(any(windows, target_os = "macos"))]
     Listener {
         hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
         listener_token: u64,
     },
-    /// 无监听令牌的回收：按启停代际停机（非 Windows 全部走这里）。
+    /// 无监听令牌的回收：按启停代际停机（不支持监听令牌的平台走这里）。
     #[cfg_attr(not(windows), allow(dead_code))]
     Lifecycle {
         hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
@@ -4520,7 +4651,7 @@ impl BridgeStop {
     /// 同端口重绑；`Lifecycle` 无底层释放可确认（非 Windows 语义）。
     pub(crate) async fn run(self) -> Result<(), String> {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             BridgeStop::Listener {
                 hub,
                 listener_token,
@@ -4529,11 +4660,11 @@ impl BridgeStop {
                     .await
             }
             BridgeStop::Lifecycle { hub, epoch } => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     hub.stop_bridge_at_checked(epoch).await
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     hub.stop_bridge_at(epoch).await;
                     Ok(())
@@ -4549,14 +4680,14 @@ pub(crate) fn bridge_stop_for_tests(
     hub: std::sync::Arc<crate::services::opencode_native::NativeHub>,
     listener_token: u64,
 ) -> BridgeStop {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         BridgeStop::Listener {
             hub,
             listener_token,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = listener_token;
         BridgeStop::Lifecycle { hub, epoch: 0 }
@@ -4701,7 +4832,9 @@ async fn stop_server_hot_restart_with_disabled(
                         .load(std::sync::atomic::Ordering::SeqCst);
                     windows_http_drain::serve_control(token).is_some()
                 });
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let may_recover = STATE.opencode_native.pending_macos_release().is_some();
+            #[cfg(not(any(windows, target_os = "macos")))]
             let may_recover = false;
             if !may_recover {
                 return Ok(false);
@@ -5079,9 +5212,21 @@ where
     .await
 }
 
+#[cfg(target_os = "macos")]
+fn ensure_macos_bridge_released(
+    hub: &crate::services::opencode_native::NativeHub,
+) -> Result<(), String> {
+    if hub.pending_macos_release().is_some() {
+        return Err("OPENCODE_LISTENER_RELEASE_UNCONFIRMED".into());
+    }
+    Ok(())
+}
+
 /// 生产开启路径：等真实 bind 回执后才发布成功（只给生产 `remote_toggle` 用）。
 async fn toggle_remote_and_wake_bound<F, D>(
     enabled: bool,
+    #[cfg(target_os = "macos")] hub: &crate::services::opencode_native::NativeHub,
+    wake: impl FnOnce(),
     mut set_enabled: impl FnMut(bool) -> Result<(), String>,
     drain_before_start: impl FnOnce() -> D,
     start: impl FnOnce() -> Result<StartBound, String>,
@@ -5095,6 +5240,12 @@ where
     if enabled {
         write_result?;
         // 排空失败保留开启意图和原工作项，允许同向重试。
+        // macOS 的关闭请求可能已取走任务句柄，原 socket 却未能受检释放。
+        // 只捕获未释放槽的原令牌，不持同步锁等待，也不重读后继监听代替原代。
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = hub.pending_macos_release() {
+            hub.stop_http_listener_bridge_checked(owner, true).await?;
+        }
         drain_before_start().await?;
         let mut created = false;
         let started = match start() {
@@ -5130,7 +5281,7 @@ where
             _ => {}
         }
     }
-    wake_zcode_hub_auto_connect();
+    wake();
     Ok(())
 }
 
@@ -5210,6 +5361,9 @@ pub async fn remote_toggle(enabled: bool) -> Result<(), String> {
     }
     toggle_remote_and_wake_bound(
         enabled,
+        #[cfg(target_os = "macos")]
+        &STATE.opencode_native,
+        wake_zcode_hub_auto_connect,
         |v| {
             // revision 与 DB 设置作为一个整体串行：旧调用不得在新意图之后落库。
             let _intent = REMOTE_INTENT_WRITE
@@ -6703,45 +6857,50 @@ fn lan_urls_for(bind: &str, ips: Vec<String>, port: u16) -> Vec<String> {
 }
 
 /// 快速关开时旧消费者仍可能在完成账本核对；等它自然退出再启动同一监听的新消费者。
-pub(crate) fn resume_opencode_outbox(state: std::sync::Arc<server::RemoteState>) {
-    use std::sync::atomic::Ordering;
+pub(crate) fn resume_opencode_outbox(state: Arc<server::RemoteState>) {
+    #[cfg(any(windows, target_os = "macos"))]
+    let listener_token = state.opencode_native.http_bound_token();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let listener_token = 0;
+    resume_outbox_for_listener(state, listener_token);
+}
+
+fn resume_outbox_for_listener(state: Arc<server::RemoteState>, listener_token: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    #[cfg(any(windows, target_os = "macos"))]
+    if listener_token == 0 || state.opencode_native.http_bound_token() != listener_token {
+        return;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     if !remote_listener_live() {
         return;
     }
-    #[cfg(windows)]
-    if !state.opencode_native.windows_text_send_supported() {
-        return;
-    }
-    #[cfg(not(windows))]
-    if !opencode_native::native_platform_supported() {
-        return;
-    }
-    #[cfg(windows)]
-    let listener_token = state.opencode_native.http_bound_token();
-    #[cfg(not(windows))]
-    let listener_token = 0;
-    let epoch = state
-        .opencode_native
-        .outbox_runtime()
-        .epoch
-        .load(Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
+    let epoch = state.opencode_native.outbox_runtime().epoch.load(SeqCst);
+    let resume = async move {
         let hub = &state.opencode_native;
-        while remote_listener_live()
-            && hub.outbox_runtime().epoch.load(Ordering::SeqCst) == epoch
+        while hub.outbox_runtime().epoch.load(SeqCst) == epoch
             && crate::services::opencode_native::policy::remote_enabled(&state.store)
         {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if hub.http_bound_token() != listener_token {
                 return;
             }
-            if !hub.outbox_previous_worker_running(epoch) {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            if !remote_listener_live() {
+                return;
+            }
+            if !hub.outbox_previous_worker_running(epoch, listener_token) {
                 server::start_opencode_outbox_at_epoch(&state, listener_token, Some(epoch));
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-    });
+    };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(resume);
+    } else {
+        tauri::async_runtime::spawn(resume);
+    }
 }
 
 /// 应用启动恢复（lib.rs setup 调用）：只读检查 OpenCode 插件，再恢复全局监听。
@@ -11306,3 +11465,429 @@ mod ordinary_dev_production_startup_tests {
         crate::remote::ordinary_dev_native_send::reset_runtime();
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod r3_listener_lifecycle {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+    use crate::services::opencode_native::{
+        types::DiscoveryInput, BridgeInstall, BridgePaths, NativeHub,
+    };
+    use std::time::Duration;
+
+    async fn wait_ready(hub: &NativeHub, token: u64) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while hub.windows_bound_ready() != Some(token) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn spawn_real(
+        state: Arc<server::RemoteState>,
+        root: &std::path::Path,
+    ) -> (u64, tokio::task::JoinHandle<()>) {
+        let hub = state.opencode_native.clone();
+        let reserved = hub.reserve_http_bound_token();
+        let paths = BridgePaths::in_dir(root.join("bridge"));
+        let input = DiscoveryInput {
+            home: root.into(),
+            state_file: root.join("state.json"),
+        };
+        let bridge = hub.clone();
+        let task = tokio::spawn(run_server_task_with_revision(
+            "127.0.0.1".into(),
+            0,
+            hub.clone(),
+            state,
+            true,
+            move |token, epoch| {
+                Box::pin(async move {
+                    assert_eq!(reserved, token);
+                    assert_eq!(epoch, bridge.bridge_epoch());
+                    bridge
+                        .start_bridge_with_token(paths, input, Arc::new(|_| None), token, epoch)
+                        .await
+                })
+            },
+            |_| {},
+            Arc::new(|_| {}),
+            |error| panic!("{error}"),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(reserved)),
+            0,
+            None,
+        ));
+        (reserved, task)
+    }
+
+    async fn start_real(
+        state: Arc<server::RemoteState>,
+        root: &std::path::Path,
+    ) -> (u64, tokio::task::JoinHandle<()>) {
+        let (token, task) = spawn_real(state.clone(), root);
+        wait_ready(&state.opencode_native, token).await;
+        (token, task)
+    }
+
+    #[tokio::test]
+    async fn r3_listener_lifecycle_direct_toggle_retries_original_release_before_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let (owner, task) = start_real(state.clone(), temp.path()).await;
+        let socket = hub.bridge_runtime().unwrap().socket_path().to_owned();
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::create_dir(&socket).unwrap();
+        let stop = pause_macos_listener(&hub, owner);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            stop.run().await.unwrap_err(),
+            "OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED"
+        );
+        // 后台 guard 也在障碍仍在时完成清理尝试。下一次动作只能是用户直接开启。
+        tokio::task::yield_now().await;
+        let mut started = None;
+        let mut writes = Vec::new();
+        let mut wake_count = 0;
+        let mut results = Vec::new();
+        for blocked in [true, false] {
+            if !blocked {
+                std::fs::remove_dir(&socket).unwrap();
+            }
+            let result = toggle_remote_and_wake_bound(
+                true,
+                &hub,
+                || wake_count += 1,
+                |value| {
+                    writes.push(value);
+                    Ok(())
+                },
+                || async { Ok(()) },
+                || {
+                    ensure_macos_bridge_released(&hub)?;
+                    started = Some(spawn_real(state.clone(), temp.path()));
+                    Ok(StartBound {
+                        action: StartAction::Created,
+                    })
+                },
+                || async { panic!("must not stop a different listener") },
+            )
+            .await;
+            if blocked {
+                assert!(started.is_none());
+                assert_eq!(hub.pending_macos_release(), Some(owner));
+                assert_eq!(hub.http_bound_token(), 0);
+            }
+            results.push(result);
+        }
+        assert_eq!(results[1], Ok(()));
+        assert_eq!(
+            results[0],
+            Err("OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED".into())
+        );
+        assert_eq!(writes, [true, true]);
+        assert_eq!(wake_count, 1);
+        let (next, task) = started.unwrap();
+        wait_ready(&hub, next).await;
+        assert_ne!(owner, next);
+        assert!(hub.pending_macos_release().is_none());
+        hub.stop_http_listener_bridge_checked(owner, true)
+            .await
+            .unwrap();
+        assert_eq!(hub.windows_bound_ready(), Some(next));
+        assert!(!hub.bridge_runtime().unwrap().is_stopped());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        hub.stop_http_listener_bridge_checked(next, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn r3_listener_lifecycle_release_failure_survives_lost_handle_and_blocks_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let (owner, task) = start_real(state.clone(), temp.path()).await;
+        let socket = hub.bridge_runtime().unwrap().socket_path().to_owned();
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::create_dir(&socket).unwrap();
+        let first = pause_macos_listener(&hub, owner);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            first.run().await.unwrap_err(),
+            "OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED"
+        );
+        for _ in 0..2 {
+            assert_eq!(hub.pending_macos_release(), Some(owner));
+            assert_eq!(
+                pause_macos_listener(&hub, 0).run().await.unwrap_err(),
+                "OPENCODE_BRIDGE_SOCKET_RELEASE_UNCONFIRMED"
+            );
+            assert!(hub.bridge_runtime().is_some());
+        }
+        let denied = hub.reserve_http_bound_token();
+        assert_eq!(
+            hub.publish_macos_listener(denied).unwrap_err(),
+            "OPENCODE_LISTENER_RELEASE_UNCONFIRMED"
+        );
+        assert_eq!(hub.http_bound_token(), 0);
+        std::fs::remove_dir(&socket).unwrap();
+        pause_macos_listener(&hub, 0).run().await.unwrap();
+        assert!(hub.bridge_runtime().is_none());
+        let (next, task) = start_real(state, temp.path()).await;
+        pause_macos_listener(&hub, owner).run().await.unwrap();
+        assert_eq!(hub.windows_bound_ready(), Some(next));
+        assert!(!hub.bridge_runtime().unwrap().is_stopped());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        hub.stop_http_listener_bridge_checked(next, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn r3_diagnostics_listener_consumer_and_handshake_are_independent() {
+        let root = tempfile::tempdir().unwrap();
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let (bridge, ready) = hub.bridge_diagnostics().await;
+        assert!(bridge.is_none() && !ready);
+        let (token, task) = start_real(state, root.path()).await;
+        let (bridge, ready) = hub.bridge_diagnostics().await;
+        assert!(ready);
+        assert_eq!(bridge.unwrap().live_peer_count, 0);
+        let stop = pause_macos_listener(&hub, token);
+        let (bridge, ready) = hub.bridge_diagnostics().await;
+        assert!(bridge.is_none() && !ready);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        stop.run().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_bridge_can_recover_by_install_on_same_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = BridgePaths::in_dir(root.join("bridge"));
+        std::fs::write(&paths.dir, "busy").unwrap();
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let (token, task) = start_real(state, root).await;
+        assert!(hub.bridge_runtime().is_none());
+        std::fs::remove_file(&paths.dir).unwrap();
+        let installer = BridgeInstall::new(paths.clone(), root.join("config/opencode.json"));
+        assert!(installer.install().unwrap().is_current());
+        let (owner, epoch) = hub.begin_bridge_command(true).unwrap();
+        assert_eq!(owner, token);
+        let input = DiscoveryInput {
+            home: root.into(),
+            state_file: root.join("state.json"),
+        };
+        hub.start_bridge_with_token(paths, input, Arc::new(|_| None), owner, epoch)
+            .await
+            .unwrap();
+        assert!(!hub.bridge_status().await.unwrap().attested);
+        assert_eq!(hub.windows_bound_ready(), Some(token));
+        let stop = pause_macos_listener(&hub, token);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        stop.run().await.unwrap();
+        assert!(hub.bridge_runtime().is_none());
+        assert_eq!(hub.windows_bound_ready(), None);
+    }
+
+    #[tokio::test]
+    async fn install_reload_disable_resume_and_late_old_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let paths = BridgePaths::in_dir(root.join("bridge"));
+        let installer = BridgeInstall::new(paths.clone(), root.join("config/opencode.json"));
+        assert!(installer.install().unwrap().is_current());
+        assert!(hub.bridge_runtime().is_none());
+        assert!(hub.begin_bridge_command(true).is_none());
+        let (first, old) = start_real(state.clone(), root).await;
+        let original = hub.bridge_runtime().unwrap();
+        assert!(!original.status().await.attested);
+        assert!(original.socket_path().exists());
+        let (token, close) = hub.begin_bridge_command(false).unwrap();
+        assert_eq!(token, first);
+        hub.stop_bridge_at_checked(close).await.unwrap();
+        assert!(original.is_stopped());
+        let reopen = hub.reopen_bridge_for_listener(close, first).unwrap();
+        let input = DiscoveryInput {
+            home: root.into(),
+            state_file: root.join("state.json"),
+        };
+        hub.start_bridge_with_token(
+            paths.clone(),
+            input.clone(),
+            Arc::new(|_| None),
+            first,
+            reopen,
+        )
+        .await
+        .unwrap();
+        assert!(!hub.bridge_runtime().unwrap().is_stopped());
+        crate::services::opencode_native::policy::set_remote_enabled(hub.store(), false).unwrap();
+        hub.stop_outbox();
+        assert_eq!(hub.windows_bound_ready(), None);
+        crate::services::opencode_native::policy::set_remote_enabled(hub.store(), true).unwrap();
+        resume_opencode_outbox(state.clone());
+        resume_opencode_outbox(state.clone());
+        wait_ready(&hub, first).await;
+        let (second, new) = start_real(state.clone(), root).await;
+        assert_ne!(first, second);
+        let (owner, install_epoch) = hub.begin_bridge_command(true).unwrap();
+        assert_eq!(owner, second);
+        hub.start_bridge_with_token(
+            paths.clone(),
+            input.clone(),
+            Arc::new(|_| None),
+            owner,
+            install_epoch,
+        )
+        .await
+        .unwrap();
+        let latest = hub.bridge_runtime().unwrap();
+        assert!(hub.reopen_bridge_for_listener(close, first).is_none());
+        assert!(hub
+            .start_bridge_with_token(paths, input, Arc::new(|_| None), first, reopen)
+            .await
+            .is_err());
+        let late_stop = pause_macos_listener(&hub, first);
+        old.abort();
+        assert!(old.await.unwrap_err().is_cancelled());
+        late_stop.run().await.unwrap();
+        hub.stop_http_listener_bridge_checked(first, true)
+            .await
+            .unwrap();
+        assert_eq!(hub.windows_bound_ready(), Some(second));
+        assert!(Arc::ptr_eq(&hub.bridge_runtime().unwrap(), &latest));
+        assert!(!latest.is_stopped());
+        new.abort();
+        assert!(new.await.unwrap_err().is_cancelled());
+        hub.stop_http_listener_bridge_checked(second, true)
+            .await
+            .unwrap();
+        assert!(hub.bridge_runtime().is_none());
+        assert_eq!(hub.windows_bound_ready(), None);
+        let (third, task) = start_real(state, root).await;
+        assert!(hub.bridge_runtime().is_some());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        hub.stop_http_listener_bridge_checked(third, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_failure_and_superseded_reservation_do_not_displace_live_listener() {
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let temp = tempfile::tempdir().unwrap();
+        let (owner, live) = start_real(state.clone(), temp.path()).await;
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = hub.reserve_http_bound_token();
+        let next = hub.reserve_http_bound_token();
+        for (port, reservation, expected) in [
+            (busy.local_addr().unwrap().port(), next, "RSERVER_BIND_FAIL"),
+            (0, old, "OPENCODE_BRIDGE_LIFECYCLE_SUPERSEDED"),
+        ] {
+            let published = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            run_server_task_with_revision(
+                "127.0.0.1".into(),
+                port,
+                hub.clone(),
+                state.clone(),
+                true,
+                |_, _| panic!("rejected bind started bridge"),
+                |_| panic!(),
+                Arc::new(|_| panic!()),
+                move |error| tx.send(error).unwrap(),
+                published.clone(),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(reservation)),
+                0,
+                None,
+            )
+            .await;
+            assert!(rx.await.unwrap().starts_with(expected));
+            assert!(!published.load(SeqCst));
+            assert_eq!(hub.windows_bound_ready(), Some(owner));
+            assert!(!hub.bridge_runtime().unwrap().is_stopped());
+        }
+        live.abort();
+        assert!(live.await.unwrap_err().is_cancelled());
+        hub.stop_http_listener_bridge_checked(owner, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_bind_starts_bridge_once_and_worker_for_bound_listener() {
+        let state = server::tests::test_state();
+        let hub = state.opencode_native.clone();
+        let token = Arc::new(AtomicU64::new(0));
+        let starts = Arc::new(AtomicU64::new(0));
+        let counter = starts.clone();
+        let reserved = hub.reserve_http_bound_token();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(run_server_task_with_revision(
+            "127.0.0.1".into(),
+            0,
+            hub.clone(),
+            state,
+            true,
+            move |_, _| {
+                Box::pin(async move {
+                    counter.fetch_add(1, SeqCst);
+                    Ok(())
+                })
+            },
+            |_| {},
+            Arc::new(move |_| {
+                tx.try_send(()).unwrap();
+            }),
+            |error| panic!("{error}"),
+            Arc::new(AtomicBool::new(false)),
+            token.clone(),
+            Arc::new(AtomicU64::new(reserved)),
+            0,
+            None,
+        ));
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(starts.load(SeqCst), 1);
+        let bound = token.load(SeqCst);
+        assert_ne!(bound, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while hub.windows_bound_ready().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hub.windows_bound_ready(), Some(bound));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.windows_bound_ready(), None);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod opencode_r3;

@@ -92,7 +92,7 @@ Single maintained source: [`docs/capabilities.json`](docs/capabilities.json), sh
 | Status hooks | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Mobile · message viewing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · file preview | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / App Desktop IPC · native queue | ✅ native · per-operation on Windows | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
+| Mobile · sending & remote control | ✅ terminal injection (experimental) | ✅ CLI terminal injection / App Desktop IPC · native queue | ✅ native · checked per window and action | ✅ terminal injection (experimental) | ❌ | ✅ official bridge | ✅ native channel | ❌ |
 | Mobile · session creation | 🧪 experimental | 🧪 experimental | ✅ native on macOS / managed launch on Windows | 🧪 experimental | ❌ | ❌ | ❌ | ❌ |
 | Token usage collection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Mobile · sub-agent observatory | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ◐ | ❌ |
@@ -103,7 +103,7 @@ The remote workspace brings messaging, queues, questions and approvals together.
 
 Codex CLI uses the terminal and offers answer cards only for verified question panels. Codex App prefers desktop IPC and falls back to the official native `codex queue` channel (plain text, workspace path attachments, and busy local queue auto-handoff, enabled in dev mode under evidence gates). macOS also provides title-verified narrow AX stop/continue and three-state auto-resume; Windows removes UIA stop/continue and stays zero-UIA.
 
-OpenCode supports native queuing, stopping, questions and approvals. The model is read-only. On Windows, individual writes require a registered v2.4.3 managed service launched with plain `opencode`. Explicit `--server` sessions are read-only. Windows history restore and some actions await on-device verification.
+On macOS and Windows, Tuvis checks OpenCode sending, stopping, questions and approvals separately. Busy sessions queue messages locally in Tuvis. Explicit `--server` sessions on Windows are read-only.
 
 DSH offers native questions and the official console. Verified official macOS builds allow one-time approval or denial only for Bash requests for `workspace-write` or `danger-full-access`. Handle plans and session-wide permissions in DSH. Windows native controls and macOS Web writes await verification. Windows Web lacks instance binding.
 

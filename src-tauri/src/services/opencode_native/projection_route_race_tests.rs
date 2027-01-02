@@ -5,6 +5,8 @@ async fn established() -> (Fixture, Peer, Arc<NativeHub>, NativeTarget, String) 
     let fixture = fixture();
     let peer = Peer::start(Script::new(&fixture.project.canonicalize().unwrap())).await;
     let hub = Arc::new(hub(&fixture, peer.port).with_test_ownership_evidence());
+    #[cfg(windows)]
+    hub.bind_test_listener_and_outbox().await;
     let (view, claim) = hub.view_and_claim(&fixture.card, true).await.expect("建立 A 路由");
     assert!(claim.owned);
     let route = hub.inner.store.with(|c| dao::route_conn(c, SESSION_ID).unwrap().unwrap());
@@ -271,6 +273,8 @@ async fn dead_generation_route_lets_explicit_reselect_register_new_binding() {
     let fixture = fixture();
     let peer = Peer::start(Script::new(&fixture.project.canonicalize().unwrap())).await;
     let hub = Arc::new(hub_with_dead_lock_fact(&fixture, peer.port));
+    #[cfg(windows)]
+    hub.bind_test_listener_and_outbox().await;
     let (view, claim) = hub.view_and_claim(&fixture.card, true).await.expect("建立存活路由");
     assert!(claim.owned);
     // 把路由行改写成「死亡代际」：锁定 pid 的进程事实返回 None（pid 消失）。
@@ -536,6 +540,8 @@ async fn pinned_window_write_failure_rolls_back_route_claim_atomically() {
         })
     }));
     let hub = Arc::new(raw_hub);
+    #[cfg(windows)]
+    hub.bind_test_listener_and_outbox().await;
     let (view, claim) = hub.view_and_claim(&fixture.card, true).await.expect("建立路由");
     assert!(claim.owned);
     // 前置：首次认领的选择事件已把窗口身份写入伴表。
@@ -692,6 +698,8 @@ async fn reselect_route_version_tracks_window_identity_change() {
         })
     }));
     let hub = Arc::new(raw_hub);
+    #[cfg(windows)]
+    hub.bind_test_listener_and_outbox().await;
     let version_of = || {
         snapshot(&hub)
             .0

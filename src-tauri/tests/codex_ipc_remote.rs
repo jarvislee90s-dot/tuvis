@@ -10358,14 +10358,8 @@ async fn c05_paused_thread_accepts_new_message_into_queue_then_prioritizes_it() 
 // Gate A 修复轮（S1 域）：活值回撤回归
 // ============================================================
 
-/// Gate A #1：自动适配关闭是对**未知 build 发送门**的活值回撤——兼容档连接在场
-/// （caps.send=true 已装入 profile）后翻转 `remote.codex_auto_adapt=false`：
-/// session-send 立即 403（`capability_unverified`，零新帧）、send-info 置灰（同码）。
-/// 不得等下次重连重算 profile 才拦（设计 §3.3「关闭 = 阻止普通发送」；S1 登记
-/// 「关闭时未知 build 发送门恒 false（活值）」）。
-#[tokio::test]
-async fn auto_adapt_off_retracts_send_gate_live_after_compat_connection() {
-    let mut f = fixture_unknown_build(vec![codex_app_session(THREAD)]);
+fn gate_a_live_fixture() -> Fixture {
+    let f = fixture_unknown_build(vec![codex_app_session(THREAD)]);
     // fixture 用 with_adapter 装配（不带生产门注入）：补注入**活值**门，令开关
     // 翻转对已连接的适配器即刻生效（与 production() 同款闭包）。
     let gate_store = f.state.store.clone();
@@ -10375,12 +10369,86 @@ async fn auto_adapt_off_retracts_send_gate_live_after_compat_connection() {
         .set_auto_adapt_gate(Some(Arc::new(move || {
             gate_store.with(multi_agents_manager_lib::remote::auto_adapt_enabled_conn)
         })));
+    f
+}
+
+// 兼容门回归先脚本化 Desktop 对端再等 POST；若真实 HTTP 提前拒绝，本就不会有帧。
+// 二者必须竞争等待：提早返回与超时均是失败，不可把零帧当成功，也不可挂住整套测试。
+async fn gate_a_expect_peer_step<T>(
+    phase: &'static str,
+    http: &mut tokio::task::JoinHandle<axum::response::Response>,
+    peer_step: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            biased;
+            result = http => {
+                let response = result.map_err(|e| format!("{phase}: POST task failed: {e}"))?;
+                let status = response.status();
+                // 仅提取机器码/投递状态，不打印正文、凭据或原始响应。
+                let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await.ok();
+                let body: serde_json::Value = bytes
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or_default();
+                let reason = body["reasonCode"].as_str()
+                    .or_else(|| body["receipt"]["reasonCode"].as_str())
+                    .unwrap_or("none");
+                let delivery = body["receipt"]["delivery"].as_str().unwrap_or("none");
+                Err(format!("{phase}: premature POST {status}; reason={reason}; delivery={delivery}"))
+            }
+            frame = peer_step => Ok(frame),
+        }
+    })
+    .await
+    .map_err(|_| format!("{phase}: timed out waiting for expected IPC step or POST response"))?
+}
+
+#[tokio::test]
+async fn gate_a_peer_wait_reports_early_http_refusal_without_sending() {
+    let mut f = gate_a_live_fixture();
+    f.state.store.with(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('remote.codex_auto_adapt','false')",
+            [],
+        ).unwrap();
+    });
+    let mut peer = f.peer.take().unwrap();
+    let app = f.app;
+    let mut request = tokio::spawn(async move {
+        app.oneshot(req(
+            "POST",
+            "/m/api/v1/session-send",
+            Some(COOKIE),
+            Some(send_body("已关闭时发送", Some("act-gate-a-early"), false)),
+        ))
+        .await
+        .unwrap()
+    });
+    let reason = gate_a_expect_peer_step("initialize", &mut request, peer.recv())
+        .await
+        .expect_err("真实静态门拒发，不应收到任何帧");
+    assert_eq!(
+        reason,
+        "initialize: premature POST 403 Forbidden; reason=capability_unverified; delivery=none"
+    );
+    assert!(!peer_has_traffic(&mut peer).await, "拒发不得写入对端");
+}
+
+/// Gate A #1：自动适配关闭是对**未知 build 发送门**的活值回撤——兼容档连接在场
+/// （caps.send=true 已装入 profile）后翻转 `remote.codex_auto_adapt=false`：
+/// session-send 立即 403（`capability_unverified`，零新帧）、send-info 置灰（同码）。
+/// 不得等下次重连重算 profile 才拦（设计 §3.3「关闭 = 阻止普通发送」；S1 登记
+/// 「关闭时未知 build 发送门恒 false（活值）」）。
+#[tokio::test]
+async fn auto_adapt_off_retracts_send_gate_live_after_compat_connection() {
+    let mut f = gate_a_live_fixture();
 
     // —— 第一发：缺省开 → 兼容档受理（连接建立、send 能力位快照记 true）——
     let mut peer = f.peer.take().unwrap();
     let app = f.app.clone();
     let body = send_body("关闭前消息", Some("act-gate-a-1"), false);
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         app.oneshot(req(
             "POST",
             "/m/api/v1/session-send",
@@ -10390,30 +10458,44 @@ async fn auto_adapt_off_retracts_send_gate_live_after_compat_connection() {
         .await
         .unwrap()
     });
-    drive_ensure(&mut peer, THREAD, vec![], "idle").await;
-    let frame = peer.recv().await;
-    assert_eq!(frame["method"], "thread-follower-start-turn");
-    confirm_client_message_identity(
-        &mut peer,
-        &frame,
-        "turn-gate-a-1",
-        "关闭前消息",
-        8,
-        "owner-1",
+    gate_a_expect_peer_step(
+        "initialize/discovery/following",
+        &mut task,
+        drive_ensure(&mut peer, THREAD, vec![], "idle"),
     )
-    .await;
-    peer.send(&serde_json::json!({
-        "type": "response", "requestId": frame["requestId"],
-        "resultType": "success", "method": "thread-follower-start-turn",
-        "handledByClientId": "owner-1",
-        "result": { "turn": { "id": "turn-gate-a-1", "status": "inProgress" } }
-    }))
-    .await;
+    .await
+    .expect("建立兼容档连接");
+    let frame = gate_a_expect_peer_step("thread-follower-start-turn", &mut task, peer.recv())
+        .await
+        .expect("缺省开启时必须实际派发");
+    assert_eq!(frame["method"], "thread-follower-start-turn");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        confirm_client_message_identity(
+            &mut peer,
+            &frame,
+            "turn-gate-a-1",
+            "关闭前消息",
+            8,
+            "owner-1",
+        )
+        .await;
+        peer.send(&serde_json::json!({
+            "type": "response", "requestId": frame["requestId"],
+            "resultType": "success", "method": "thread-follower-start-turn",
+            "handledByClientId": "owner-1",
+            "result": { "turn": { "id": "turn-gate-a-1", "status": "inProgress" } }
+        }))
+        .await;
+    })
+    .await
+    .expect("应答 / 确认兼容档发送在时限内完成");
     let r = tokio::time::timeout(Duration::from_secs(20), task)
         .await
         .expect("in time")
         .unwrap();
     assert_eq!(r.status(), 200, "缺省开：兼容档受理");
+    let opened: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(opened["receipt"]["delivery"], "accepted", "{opened}");
 
     // —— 翻转：显式关闭自动适配（活值，连接不重算）——
     f.state.store.with(|c| {
@@ -10444,23 +10526,26 @@ async fn auto_adapt_off_retracts_send_gate_live_after_compat_connection() {
     let v2: serde_json::Value = serde_json::from_str(&body_string(r2).await).unwrap();
     assert_eq!(v2["reasonCode"], "capability_unverified", "{v2}");
     assert_eq!(
-        count_start_turn_frames(&mut peer).await,
+        tokio::time::timeout(Duration::from_secs(5), count_start_turn_frames(&mut peer))
+            .await
+            .expect("关闭后对端未静默"),
         0,
         "关闭后不得有任何新 start-turn 帧（零投递）"
     );
 
     // —— send-info 同源置灰（同一理由码）——
-    let r3 = f
-        .app
-        .clone()
-        .oneshot(req(
+    let r3 = tokio::time::timeout(
+        Duration::from_secs(20),
+        f.app.clone().oneshot(req(
             "GET",
             &format!("/m/api/v1/session-send-info?session_id={THREAD}"),
             Some(COOKIE),
             None,
-        ))
-        .await
-        .unwrap();
+        )),
+    )
+    .await
+    .expect("关闭后 send-info 未返回")
+    .unwrap();
     assert_eq!(r3.status(), 200);
     let info: serde_json::Value = serde_json::from_str(&body_string(r3).await).unwrap();
     assert_eq!(info["injectable"], serde_json::json!(false), "{info}");

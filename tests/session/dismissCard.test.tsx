@@ -129,3 +129,82 @@ describe("App 卡 X 关闭（T2）", () => {
     warn.mockRestore();
   });
 });
+
+it("同 SID 的原窗只隐藏自己，退窗不移除另一窗或其它工具", async () => {
+  const { SessionGrid } = await import("@/components/sessions/SessionGrid");
+  const { applyPendingSessions, applyOptimisticSessionMutation, SESSIONS_QUERY_KEY } =
+    await import("@/lib/query/optimisticSessions");
+  const client = new QueryClient();
+  const a = mk({ agentType: "opencode", form: "cli", windowIdentity: "A", title: "window A" });
+  const b = { ...a, pid: 43, windowIdentity: "B", title: "window B" };
+  const c = mk({ title: "other tool" });
+  const grid = (sessions: Session[]) => (
+    <QueryClientProvider client={client}>
+      <SessionGrid sessions={sessions} />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(grid([a, b, c]));
+  const bNode = screen.getByText("window B");
+  client.setQueryData(SESSIONS_QUERY_KEY, { sessions: [a, b, c], totalCount: 3, waitingCount: 3 });
+  applyOptimisticSessionMutation(client, [a]);
+  expect(applyPendingSessions([a, b, c])).toEqual([b, c]);
+  expect(client.getQueryData(SESSIONS_QUERY_KEY)).toMatchObject({
+    sessions: [b, c],
+    totalCount: 2,
+  });
+  clearPendingSessions([a]);
+  rerender(grid([b, c]));
+  expect(screen.getByText("window B")).toBe(bNode);
+  expect(screen.getByText("other tool")).toBeTruthy();
+  rerender(grid([{ ...b, windowIdentity: "new-B" }, c]));
+  expect(screen.getByText("window B")).not.toBe(bNode);
+  fireEvent.click(screen.getAllByRole("button", { name: /Hide for now/i })[0]);
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith(
+      "dismiss_session_card",
+      expect.objectContaining({ windowIdentity: "new-B", sessionId: "s1" })
+    )
+  );
+});
+
+it("原窗失联后保留可信标题，禁用暂离和重新打开，不显示绿色完成态", () => {
+  renderCard(
+    mk({
+      agentType: "opencode",
+      form: "cli",
+      windowIdentity: "A",
+      title: "verified title",
+      status: "idle",
+      runtimeStateKnown: false,
+      windowDisconnected: true,
+      jumpSupported: false,
+    })
+  );
+  expect(screen.getByText("Disconnected")).toBeTruthy();
+  expect(screen.getByText("verified title")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Hide for now/i })).toBeDisabled();
+  expect(screen.getByTestId("session-open")).toBeDisabled();
+  expect(document.querySelector(".bg-green-500")).toBeNull();
+});
+
+it("原窗未知态暂离上送 unknown，恢复空闲后不再沿用该状态", async () => {
+  renderCard(
+    mk({
+      agentType: "opencode",
+      form: "cli",
+      status: "idle",
+      windowIdentity: "A",
+      runtimeStateKnown: false,
+    })
+  );
+  expect(screen.getByText("Status unknown")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /Hide for now/i }));
+  expect(invokeMock).toHaveBeenCalledWith(
+    "dismiss_session_card",
+    expect.objectContaining({
+      sessionId: "s1",
+      windowIdentity: "A",
+      status: "unknown",
+    })
+  );
+});

@@ -4,8 +4,7 @@
 // R1（2026-11-10）：活跃卡来源从「归一化 cwd 配最新 200 行 + project worktree 回退」的
 // 目录猜测改为「已核验窗口观察」——观察由异步采集层（monitor::opencode_observation，
 // TUI 只读插件按需同步读 router.current()）预先采好，本解析器只消费快照：
-// - `Opened{session_id}`（新鲜确认态）→ 按 ID 点读 DB 行出卡（元数据读取复用既有
-//   v1/v2 读路径）；
+// - `Opened{session_id}`（新鲜确认态）→ 双端按原窗出卡，不从默认库推测同源内容。
 // - `Retained{session_id}`（过期的最后确认记录）→ 保留观察但不产活跃卡；
 // - `Home`（首页）→ 不产卡（权威「无会话」）；
 // - `Unknown`（无观察/进程退出/同 PID 换代/过期且无确认打开历史）→ 不产卡也不冒充
@@ -105,6 +104,17 @@ pub(crate) fn schema_is_v2(conn: &Connection) -> bool {
     .is_ok()
 }
 
+/// 2.6.6 判据单点：`session_part` 表存在时，assistant 部件拆分存储在该表，
+/// `session_message.data.content` 可为空数组。parser 与 remote::content 共用此函数。
+pub(crate) fn has_session_part_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 impl Schema {
     /// 2.x 判据 = `session_v2` 表存在（[`schema_is_v2`] 单点）
     fn detect(conn: &Connection) -> Self {
@@ -150,6 +160,206 @@ pub(crate) fn get_opencode_sessions_with_db_for_test(
     get_opencode_sessions_with_db(db_path, processes, &[(process.pid, observation)])
 }
 
+/// macOS / Windows 原窗只使用本批宿主事实与观察器。默认库有同 SID 也无法证明
+/// 归属，故首次只发布路由事实，标题、消息、时间和运行态等待同窗投影。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn scan_windows(
+    processes: &[AgentProcess],
+    captured: &HashMap<u32, (i64, u64)>,
+    view: &super::opencode_observation::ObservationView,
+    now_ms: i64,
+    previous: Option<&crate::adapter::scan_bus::Snapshot>,
+) -> (Vec<Session>, crate::adapter::opencode::OpenCodeWindows) {
+    use super::opencode_observation::{resolve_with, windows_window_key};
+    use crate::adapter::opencode::{OpenCodeWindow, OpenCodeWindows};
+    use crate::services::opencode_native::binding_gate::LockedWindow;
+
+    let mut windows = OpenCodeWindows {
+        unstable: view.unstable,
+        ..Default::default()
+    };
+    let mut sessions = Vec::new();
+    if !view.unstable {
+        for process in processes {
+            let pid = process.pid;
+            let Some(&(started, creation)) = captured.get(&pid) else {
+                continue;
+            };
+            let Some(obs) = view.observations.get(&pid) else {
+                continue;
+            };
+            if obs.pid != pid
+                || started <= 0
+                || creation == 0
+                || obs.process_creation != Some(creation)
+                || obs.boot_id.is_empty()
+                || view.claims.get(&pid) != Some(&obs.boot_id)
+                || view.disconnected.contains_key(&pid)
+            {
+                continue;
+            }
+            let ResolvedObservation::Opened {
+                session_id,
+                directory,
+            } = resolve_with(
+                Some(obs),
+                now_ms,
+                Some(started),
+                view.claims.get(&pid).map(String::as_str),
+            )
+            else {
+                continue;
+            };
+            if session_id.trim().is_empty() {
+                continue;
+            }
+            let directory = directory.filter(|path| Path::new(path).is_absolute());
+            let window = LockedWindow {
+                pid,
+                started_at_ms: started,
+                boot: Some(obs.boot_id.clone()),
+            };
+            let identity = windows_window_key(&window, creation);
+            sessions.push(Session {
+                id: session_id.clone(),
+                agent_type: AgentType::OpenCode,
+                project_name: directory
+                    .as_deref()
+                    .and_then(|path| Path::new(path).file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                project_path: directory.clone().unwrap_or_default(),
+                title: None,
+                git_branch: None,
+                github_url: None,
+                // 与原生列表契约一致，Idle 仅为 wire 占位，runtimeStateKnown=false。
+                status: SessionStatus::Idle,
+                turn_termination: Default::default(),
+                last_message: None,
+                last_message_role: None,
+                last_message_subagent_report: false,
+                flap_from_subagent_activity: false,
+                last_activity_at: String::new(),
+                pid,
+                cpu_usage: process.cpu_usage,
+                active_subagent_count: 0,
+                form: process.form,
+                jump_supported: jump_supported_for(process.form),
+                unread: false,
+                unread_turned_green_at_ms: None,
+                dsh_instance_id: None,
+                dsh_subagent: None,
+            });
+            if !windows.active.iter().any(|w| w.identity == identity) {
+                windows.active.push(OpenCodeWindow {
+                    identity,
+                    pid,
+                    process_creation: creation,
+                    boot: obs.boot_id.clone(),
+                    session_id,
+                    directory,
+                    revision: 0,
+                    runtime_state_known: false,
+                    summary_state: Default::default(),
+                    display_lease: None,
+                });
+            }
+        }
+    }
+
+    if let Some(previous) = previous {
+        retain_disconnected(&mut windows, captured, view, now_ms, previous);
+    }
+    (sessions, windows)
+}
+
+/// 只核对前帧原窗的存续，不解析会话、不读取数据库，也不生成活动行。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn retain_disconnected(
+    windows: &mut crate::adapter::opencode::OpenCodeWindows,
+    captured: &HashMap<u32, (i64, u64)>,
+    view: &super::opencode_observation::ObservationView,
+    now_ms: i64,
+    previous: &crate::adapter::scan_bus::Snapshot,
+) {
+    windows.unstable = view.unstable;
+    // 失联只能延续上一帧已经发布的同窗同会话内容。Home、换代、明确退窗均移除。
+    let prior = &previous.opencode_windows;
+    let active = previous
+        .data
+        .sessions
+        .iter()
+        .filter_map(|row| prior.for_session(row).map(|window| (window, row)));
+    for (w, old) in active.chain(prior.disconnected.iter().map(|(w, row)| (w, row))) {
+        if captured
+            .get(&w.pid)
+            .is_some_and(|&(_, creation)| creation != w.process_creation)
+        {
+            continue;
+        }
+        let retained = view
+            .disconnected
+            .get(&w.pid)
+            .or_else(|| view.observations.get(&w.pid))
+            .is_some_and(|obs| {
+                obs.pid == w.pid
+                    && obs.boot_id == w.boot
+                    && obs.process_creation == Some(w.process_creation)
+                    && view.claims.get(&w.pid).is_none_or(|claim| *claim == w.boot)
+                    && match &obs.route {
+                        ResolvedObservation::Retained { session_id, .. } => {
+                            *session_id == w.session_id
+                        }
+                        ResolvedObservation::Opened { session_id, .. } => {
+                            *session_id == w.session_id
+                                && (!captured.contains_key(&w.pid)
+                                    || now_ms.saturating_sub(obs.observed_at_ms)
+                                        > super::opencode_observation::OBSERVATION_FRESH_MS)
+                        }
+                        _ => false,
+                    }
+            });
+        if view.unstable || retained {
+            let mut row = old.clone();
+            row.jump_supported = false;
+            row.turn_termination = Default::default();
+            let mut window = w.clone();
+            window.runtime_state_known = false;
+            window.summary_state = window.summary_state.retained();
+            window.clear_revoked_display(&mut row);
+            windows.disconnected.push((window, row));
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn get_opencode_sessions(processes: &[AgentProcess]) -> Vec<Session> {
+    if processes.is_empty() {
+        return Vec::new();
+    }
+    let captured = processes
+        .iter()
+        .filter_map(|process| {
+            Some((
+                process.pid,
+                (
+                    super::opencode_observation::process_fact(process.pid)?,
+                    crate::services::opencode_native::process_creation(process.pid)?,
+                ),
+            ))
+        })
+        .collect();
+    scan_windows(
+        processes,
+        &captured,
+        &super::opencode_observation::consistent_view(),
+        chrono::Utc::now().timestamp_millis(),
+        None,
+    )
+    .0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 /// 获取 OpenCode 会话（生产入口：DB 固定在 ~/.local/share/opencode/opencode.db）。
 /// 扫描预算豁免说明（monitor::session_scan）：SQLite 查询即按会话 ID 点查、零进程已
 /// 空判早退（L1），无"全量历史重扫"问题，故不接 L2/L3。
@@ -171,9 +381,16 @@ pub fn get_opencode_sessions(processes: &[AgentProcess]) -> Vec<Session> {
     )
 }
 
-/// DB 路径注入版（单测用）：与生产入口同逻辑。
+/// 历史 SQLite 读取链，仅供其它平台及已明确指定同源数据库的测试使用。
 /// `observations` = 各 TUI 进程（按 pid）的已核验窗口观察；
 /// Opened → 按 ID 出卡；Retained/Home/Unknown/无观察 → 不产活跃卡。
+#[cfg_attr(
+    all(not(test), any(windows, target_os = "macos")),
+    expect(
+        dead_code,
+        reason = "双端原窗无默认库同源证据，保留其它平台的历史读取入口"
+    )
+)]
 fn get_opencode_sessions_with_db(
     db_path: &Path,
     processes: &[AgentProcess],
@@ -675,25 +892,72 @@ fn get_v2_last_conversation_text(
     session_id: &str,
 ) -> (Option<String>, Option<String>) {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT type, data FROM session_message WHERE session_id = ?1 AND type IN ('user','assistant')
+        "SELECT id, type, data FROM session_message WHERE session_id = ?1 AND type IN ('user','assistant')
          ORDER BY seq DESC LIMIT 1",
     ) else {
         return (None, None);
     };
-    let Ok((mtype, data_json)) = stmt.query_row([session_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    let Ok((message_id, mtype, data_json)) = stmt.query_row([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     }) else {
         return (None, None);
     };
     let data = serde_json::from_str::<V2MessageData>(&data_json).ok();
     // user 消息文本在 data.text 顶层（无 content[]）——评审 I2：漏此分支时 user 尾
     // （「输入刚提交」/悬垂提交）卡片消息行退化为标题。与 content.rs v2 reader
-    // 的 user 分支同口径；assistant 仍走 content[] 提取。
-    let text = data.as_ref().and_then(|d| match &d.text {
-        Some(t) if !t.is_empty() => truncate_display_text(t),
-        _ => v2_message_text(&d.content),
+    // 的 user 分支同口径；assistant 仍走 content[] 提取，内联为空且存在
+    // session_part 表（OpenCode v2.6.6）时回退读取拆分表。
+    let text = data.as_ref().and_then(|d| {
+        let inline = match &d.text {
+            Some(t) if !t.is_empty() => truncate_display_text(t),
+            _ => v2_message_text(&d.content),
+        };
+        if inline.is_some() || mtype != "assistant" || !has_session_part_table(conn) {
+            return inline;
+        }
+        v2_session_part_text(conn, &message_id)
     });
     (Some(mtype), text)
+}
+
+/// 从 OpenCode v2.6.6 `session_part` 表提取 assistant 展示文本（按 ordinal 升序），
+/// 归一化后复用 `v2_message_text`（优先首个非空 text，其次首个非空 reasoning）。
+fn v2_session_part_text(conn: &Connection, message_id: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare("SELECT type, data FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC")
+        .ok()?;
+    let rows = stmt
+        .query_map([message_id], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+    let mut parts = Vec::new();
+    for (ptype, data_json) in rows.flatten() {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data_json) else {
+            continue;
+        };
+        let Some(obj) = value.as_object_mut() else {
+            continue;
+        };
+        if obj.get("type").is_none_or(serde_json::Value::is_null) {
+            if let Some(t) = ptype.filter(|s| !s.is_empty()) {
+                obj.insert("type".to_string(), serde_json::Value::String(t));
+            }
+        }
+        if obj
+            .get("text")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            continue;
+        }
+        parts.push(value);
+    }
+    v2_message_text(&parts)
 }
 
 /// 从 2.x `content[]` 提取展示文本：优先首个 text 元素，其次 reasoning；
@@ -1915,6 +2179,131 @@ mod v2_tests {
         assert_eq!(s.last_message.as_deref(), Some("刚输入的问题"));
     }
 
+    /// 建 v2.6.6 `session_part` 拆分表（夹具辅助）
+    fn create_session_part_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE session_part (
+                 message_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 type TEXT,
+                 call_id TEXT,
+                 time_created INTEGER,
+                 time_updated INTEGER,
+                 data TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+
+    /// v2.6.6：assistant 的 `data.content` 为空且存在 `session_part(reasoning, text)` 时，
+    /// 优先取首个非空 `text`（并跳过空白 text），且截断规则与内联完全一致。
+    #[test]
+    fn v266_session_part_prefers_text_and_truncates_like_inline() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        create_session_part_table(&conn);
+        ins_msg(
+            &conn,
+            "ma1",
+            "ses_v266",
+            "assistant",
+            1,
+            1000,
+            &assistant_data("[]", Some("stop")),
+        );
+        let long_text = "中".repeat(120);
+        // ordinal 0：reasoning；ordinal 1：空白 text（不得遮蔽后续非空 text）；
+        // ordinal 2：缺省 data.type（从列 type 回填）的超长 text。
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('ma1', 'ses_v266', 0, 'reasoning', NULL, 1001, 1001, '{\"type\":\"reasoning\",\"text\":\"先思考\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('ma1', 'ses_v266', 1, 'text', NULL, 1002, 1002, '{\"text\":\"   \"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('ma1', 'ses_v266', 2, 'text', NULL, 1003, 1003, ?1)",
+            [serde_json::json!({ "text": long_text }).to_string()],
+        )
+        .unwrap();
+
+        let (role, text) = get_v2_last_conversation_text(&conn, "ses_v266");
+        let expected = v2_message_text(&[serde_json::json!({ "type": "text", "text": long_text })]);
+        assert_eq!(role.as_deref(), Some("assistant"));
+        assert_eq!(text, expected);
+        assert_eq!(text.as_deref().map(|s| s.chars().count()), Some(103));
+    }
+
+    /// v2.6.6：assistant 的 `data.content` 为空且 `session_part` 只有 reasoning 时回退到 reasoning。
+    #[test]
+    fn v266_session_part_falls_back_to_reasoning_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        create_session_part_table(&conn);
+        ins_msg(
+            &conn,
+            "ma1",
+            "ses_reason",
+            "assistant",
+            1,
+            1000,
+            &assistant_data("[]", None),
+        );
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('ma1', 'ses_reason', 0, 'reasoning', NULL, 1001, 1001, '{\"text\":\"仅推理文本\"}')",
+            [],
+        )
+        .unwrap();
+
+        let (role, text) = get_v2_last_conversation_text(&conn, "ses_reason");
+        assert_eq!(role.as_deref(), Some("assistant"));
+        assert_eq!(text.as_deref(), Some("仅推理文本"));
+    }
+
+    /// 旧版 2.x 无 `session_part` 表时，内联 `data.content[]` 行为保持不变。
+    #[test]
+    fn v2_legacy_inline_content_without_session_part_table_unchanged() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        assert!(!has_session_part_table(&conn));
+        ins_msg(
+            &conn,
+            "ma1",
+            "ses_legacy",
+            "assistant",
+            1,
+            1000,
+            &assistant_data(
+                r#"[{"type":"reasoning","text":"推理"},{"type":"text","text":"内联结论"}]"#,
+                Some("stop"),
+            ),
+        );
+
+        let (role, text) = get_v2_last_conversation_text(&conn, "ses_legacy");
+        assert_eq!(role.as_deref(), Some("assistant"));
+        assert_eq!(text.as_deref(), Some("内联结论"));
+    }
+
     // ===== R03-2（2026-11-27）：回合结束证据 =====
     //
     // 纪律（brief 改动 2）：只填**已有事实**——abort 错误名 → Aborted；provider
@@ -2815,6 +3204,83 @@ mod window_observation_tests {
     use super::*;
     use crate::monitor::opencode_observation::ResolvedObservation;
     use crate::session::ProcessForm;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn r3_scan_window_identity_requires_current_generation_and_endpoint() {
+        use super::super::opencode_observation::{ObservationView, WindowObservation};
+        use crate::adapter::scan_bus;
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        use crate::adapter::opencode::OpenCodeSummaryState;
+        let previous =
+            scan_bus::publish_window_fixture_with(&[(11, "boot", "ses_A")], |_, windows| {
+                windows.active[0].summary_state = OpenCodeSummaryState::Empty;
+            });
+        let creation = previous.window_creations[&11];
+        let mut view = ObservationView::default();
+        view.claims.insert(11, "boot".into());
+        let mut obs = WindowObservation {
+            pid: 11,
+            boot_id: "boot".into(),
+            started_at_ms: 1000,
+            observed_at_ms: 2000,
+            process_creation: Some(creation),
+            route: opened(11, "ses_A").1,
+        };
+        view.observations.insert(11, obs.clone());
+        let current = HashMap::from([(11, (1000, creation))]);
+        let scan = |view: &ObservationView, captured: &HashMap<u32, (i64, u64)>, now| {
+            scan_windows(
+                &[fake_process(11, "/wrong")],
+                captured,
+                view,
+                now,
+                Some(&previous),
+            )
+        };
+        let (rows, windows) = scan(&view, &current, 2001);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].project_path.is_empty());
+        assert_eq!(windows.active.len(), 1);
+        for facts in [
+            HashMap::new(),
+            HashMap::from([(11, (1000, creation + 1))]),
+            HashMap::from([(11, (2000, creation))]),
+        ] {
+            assert!(scan(&view, &facts, 2001).0.is_empty());
+        }
+        view.claims.insert(11, "new-boot".into());
+        assert!(scan(&view, &current, 2001).0.is_empty());
+        view.claims.insert(11, "boot".into());
+        let (rows, stale) = scan(&view, &current, 99999);
+        assert!(rows.is_empty());
+        assert_eq!(stale.disconnected.len(), 1);
+        assert_eq!(
+            stale.disconnected[0].0.summary_state,
+            OpenCodeSummaryState::Unknown
+        );
+        view.observations.clear();
+        obs.route = retained(11, "ses_A").1;
+        view.disconnected.insert(11, obs.clone());
+        let (rows, lost) = scan(&view, &current, 99999);
+        assert!(rows.is_empty());
+        assert_eq!(lost.disconnected.len(), 1);
+        assert!(!lost.disconnected[0].1.jump_supported);
+        view.disconnected.clear();
+        obs.route = ResolvedObservation::Home;
+        view.observations.insert(11, obs.clone());
+        let (rows, home) = scan(&view, &current, 2001);
+        assert!(rows.is_empty() && home.disconnected.is_empty());
+        view = ObservationView {
+            unstable: true,
+            ..Default::default()
+        };
+        let (rows, busy) = scan(&view, &current, 2001);
+        assert!(rows.is_empty() && busy.unstable && busy.active.is_empty());
+        assert_eq!(busy.disconnected.len(), 1);
+        scan_bus::reset_for_test();
+    }
 
     fn fake_process(pid: u32, cwd: &str) -> AgentProcess {
         AgentProcess {

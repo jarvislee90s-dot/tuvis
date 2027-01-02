@@ -1,6 +1,8 @@
 //! 安装级绑定密钥的可注入初始化状态机。
 //!
 //! 本模块不访问平台存储；注册表及系统存储未完成前不得授予写权限。
+// WP-6 正式接线前，macOS（含 debug 与 release 非测试态）尚未消费全部初始化入口。
+#![cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -23,8 +25,10 @@ pub(super) struct SecretMaterial {
 }
 impl SecretMaterial {
     /// 转交零化密钥本体；调用方负责最小化持有范围。
-    /// 仅 release Windows 的凭据库路径持有真实密钥，测试构建用注入密钥不调用。
-    #[cfg(all(windows, not(debug_assertions)))]
+    /// Windows 仅在 release 凭据库路径消费；macOS 在 release（真实钥匙串）与
+    /// debug/test（进程内隔离存储）均经 `binding_key_macos::load_or_create` 消费。
+    #[cfg(any(all(windows, not(debug_assertions)), target_os = "macos"))]
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // R2-WP3 接线 macOS 凭据指纹计算
     pub(super) fn into_key(self) -> Zeroizing<[u8; 32]> {
         self.key
     }

@@ -20,7 +20,11 @@
 // 本文件只依赖既有测试替身：不构造真实会话、不启动 Cargo、不依赖网络或产品进程。
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { fetchFile, fetchSessionFiles } from "@/mobile/api";
+import { linkifySegments } from "@/mobile/message-render";
 import App from "@/mobile/App";
+import SessionDetail from "@/mobile/SessionDetail";
+import i18n from "@/i18n";
 import type { NativeFormResult, PublicNativeView } from "@/mobile/opencodeNativeApi";
 import type { Session, SessionsResponse } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
@@ -336,12 +340,15 @@ function isUnscopedNativeRead(raw: string): boolean {
   );
 }
 
-/** `/opencode/view` 的可选应答覆盖（只在「连续 stale→新 token」用例启用）。
+/** `/opencode/view` 的可选应答覆盖，可延迟以模拟已发出但还未返回的读取。
  *
  *  返回 Response = 由用例按 `X-OpenCode-Expected-Binding` 决定换代/stale；
  *  返回 null = 沿用默认的按窗口固定绑定视图。既有用例不传，行为不变。
  */
-type ViewResponder = (identity: WindowIdentity, expectedBinding: string | null) => Response | null;
+type ViewResponder = (
+  identity: WindowIdentity,
+  expectedBinding: string | null
+) => Response | Promise<Response> | null;
 
 /** 按 URL 分路的确定性 fetch 桩：覆盖 App/Board/SessionDetail 挂载所需最小端点。
  *
@@ -352,7 +359,8 @@ type ViewResponder = (identity: WindowIdentity, expectedBinding: string | null) 
 function installShellFetch(
   platform: "darwin" | "windows" = "darwin",
   sessionSource: () => SessionsResponse = dualWindowSessions,
-  viewResponder?: ViewResponder
+  viewResponder?: ViewResponder,
+  extra?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined
 ) {
   const sessionIdOf = (url: string) =>
     new URLSearchParams(new URL(url, "http://localhost").search).get("session_id");
@@ -360,6 +368,8 @@ function installShellFetch(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      const override = extra?.(url, init);
+      if (override) return override;
       if (url.includes("/m/api/v1/pair/status"))
         return Response.json({ paired: true, approved: true, hostId: "fixture-host" });
       if (url.includes("/session-messages"))
@@ -563,7 +573,408 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("原窗手动刷新", () => {
+  function expectReads(...reads: [WindowIdentity, string | null][]) {
+    const calls = vi.mocked(fetch).mock.calls;
+    expect(calls.filter(([url]) => String(url).includes("/session-messages"))).toEqual([]);
+    expect(calls.filter(([, init]) => (init?.method ?? "GET") !== "GET")).toEqual([]);
+    expect(
+      calls
+        .filter(([url]) => String(url).includes("/opencode/view"))
+        .map(([url, init]) => [
+          urlParam(String(url), "session_id"),
+          urlParam(String(url), "windowIdentity"),
+          new Headers(init?.headers).get("X-OpenCode-Expected-Binding"),
+        ])
+    ).toEqual(reads.map(([identity, token]) => [SESSION_ID, identity, token]));
+  }
+
+  const firstB: [WindowIdentity, null] = [WINDOW_B, null];
+  const boundB: [WindowIdentity, string] = [WINDOW_B, WINDOW_FIXTURES[WINDOW_B].bindingToken];
+
+  function delayedView() {
+    let finish!: (r: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    return { response, finish };
+  }
+
+  it.each(["下卡", "断开"])(
+    "失联代次：同批%s再复现，旧详情与迟到响应不能授权，邻窗和拒绝帧无影响",
+    async (kind) => {
+      const frame = (version: number, lost?: WindowIdentity, bootId = "current") => {
+        const source = dualWindowSessions();
+        return {
+          ...source,
+          version,
+          bootId,
+          totalCount: lost ? 1 : 2,
+          sessions: source.sessions.flatMap((row) =>
+            row.windowIdentity !== lost
+              ? [row]
+              : kind === "下卡"
+                ? []
+                : [{ ...row, windowDisconnected: true }]
+          ),
+        };
+      };
+      const initial = frame(1, undefined, "old");
+      const slow = delayedView();
+      const response = (identity: WindowIdentity, revision: number) =>
+        Response.json({
+          ...windowNativeView(identity, revision),
+          operationDecisions: { send: { compatibility: "supported", allowed: true } },
+        });
+      let reads = 0;
+      installShellFetch(
+        "darwin",
+        () => initial,
+        (identity) => (++reads === 2 ? slow.response : response(identity, reads))
+      );
+      installScriptedSse(initial);
+      render(<App />);
+      await openSecondWindow();
+      const input = await screen.findByTestId("native-input");
+      fireEvent.change(input, { target: { value: "保留乙窗草稿" } });
+      await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+      const board = boardEvents();
+      act(() => {
+        board.emit("snapshot", frame(3));
+        board.emit("snapshot", frame(4, WINDOW_A));
+        board.emit("snapshot", frame(5));
+        board.emit("snapshot", frame(5));
+        board.emit("snapshot", frame(4, WINDOW_B));
+        board.emit("snapshot", frame(99, WINDOW_B, "old"));
+        board.emit("snapshot", frame(6));
+      });
+      expect(screen.getByTestId("native-send")).toBeEnabled();
+      expectReads(firstB);
+      fireEvent.click(screen.getByTestId("detail-refresh"));
+      await waitFor(() => expect(reads).toBe(2));
+      for (const version of [7, 9]) {
+        act(() => {
+          board.emit("snapshot", frame(version, WINDOW_B));
+          board.emit("snapshot", frame(version + 1));
+        });
+        expect(screen.queryByTestId("native-window-detached")).toBeNull();
+        expect(screen.getByTestId("native-send")).toBeDisabled();
+        expect(screen.getByTestId("native-window-stale")).toBeVisible();
+        if (version === 7) await act(async () => slow.finish(response(WINDOW_B, 2)));
+        expect(screen.getByTestId("native-send")).toBeDisabled();
+        expect(reads).toBe(version === 7 ? 2 : 3);
+        fireEvent.click(screen.getByTestId("native-msg-1-toggle"));
+        fireEvent.click(screen.getByTestId("native-msg-1-toggle"));
+        expect(screen.getByTestId("native-input")).toBe(input);
+        expect(input).toHaveValue("保留乙窗草稿");
+        fireEvent.click(screen.getByTestId("native-messages-retry"));
+        await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+      }
+      expectReads(firstB, boundB, boundB, boundB);
+    }
+  );
+
+  it("首次读取还没有绑定时只按原窗重读，首包迟到不覆盖已采纳的正文和绑定", async () => {
+    const first = delayedView();
+    let pending = true;
+    installShellFetch("darwin", dualWindowSessions, (identity) =>
+      pending ? first.response : Response.json(windowNativeView(identity, 2))
+    );
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    expectReads(firstB);
+    pending = false;
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    expectReads(firstB, firstB);
+    expect(await screen.findByText("乙窗正文·修订2")).toBeVisible();
+    await act(async () =>
+      first.finish(Response.json({ ...windowNativeView(WINDOW_B, 1), bindingToken: "superseded" }))
+    );
+    await expectOpenNativeStream(WINDOW_B);
+    expect(screen.getByText("乙窗正文·修订2")).toBeVisible();
+    expectReads(firstB, firstB);
+  });
+
+  it("已知绑定失效仅按原窗核对，异目标持续拒绝并保留显式重选和草稿", async () => {
+    let changed = false;
+    installShellFetch("darwin", dualWindowSessions, (identity, binding) => {
+      if (changed && binding) return Response.json({ error: "OC_BINDING_STALE" }, { status: 409 });
+      return Response.json({
+        ...windowNativeView(changed ? WINDOW_A : identity, 1),
+        directory: "/tmp/opencode-same-id",
+        readCapabilities: { reselect: true },
+      });
+    });
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    expect(await screen.findByText("乙窗正文")).toBeVisible();
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "原稿" } });
+    changed = true;
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    expectReads(firstB, boundB, firstB);
+    expect(screen.getByTestId("native-reselect")).toBeEnabled();
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    expectReads(firstB, boundB, firstB, firstB);
+    expect(screen.getByText("乙窗正文")).toBeVisible();
+    expect(screen.queryByText("甲窗正文")).toBeNull();
+    expect(screen.getByTestId("native-reselect")).toBeEnabled();
+    expect(screen.getByTestId("native-input")).toBe(input);
+    expect(input).toHaveValue("原稿");
+  });
+
+  it("旧版无窗详情仍只刷新已保存历史，不额外读取原生正文", async () => {
+    installShellFetch();
+    vi.stubGlobal("EventSource", MockEventSource);
+    const session = { ...windowSession(WINDOW_B, 101, TITLE_B), windowIdentity: undefined };
+    render(<SessionDetail expectedHostId="fixture-host" session={session} onBack={() => {}} />);
+    await screen.findByTestId("native-history-switch");
+    fireEvent.click(screen.getByTestId("native-history-switch"));
+    const history = () =>
+      vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/session-messages"));
+    expect(history()).toHaveLength(1);
+    expect(currentViewUrls()).toHaveLength(1);
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    expect(history()).toHaveLength(2);
+    expect(currentViewUrls()).toHaveLength(1);
+  });
+
+  it("逐窗详情也刷新打开的文件面板，正文读取失败后可用同一按钮重试", async () => {
+    let fail = false;
+    installShellFetch("darwin", dualWindowSessions, () =>
+      fail ? Response.json({ error: "internal" }, { status: 500 }) : null
+    );
+    vi.stubGlobal("EventSource", MockEventSource);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+      />
+    );
+    expect(await screen.findByText("乙窗正文")).toBeVisible();
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    await screen.findByTestId("file-panel");
+    const files = () =>
+      vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/session-files"));
+    const before = files().length;
+    fail = true;
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    await screen.findByTestId("native-load-error");
+    expect(screen.getByText("乙窗正文")).toBeInTheDocument();
+    expect(files()).toHaveLength(before + 1);
+    fail = false;
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    await screen.findByText("乙窗正文·修订2");
+    expect(screen.queryByTestId("native-load-error")).toBeNull();
+    expect(files()).toHaveLength(before + 2);
+    for (const [url] of files()) {
+      expect(urlParam(String(url), "session_id")).toBe(SESSION_ID);
+      expect(urlParam(String(url), "windowIdentity")).toBe(WINDOW_B);
+    }
+    expectReads(firstB, boundB, boundB);
+  });
+
+  it("工作区顶栏在原窗复联后无修订通知也可重读，保留草稿且不读取兄弟窗", async () => {
+    let rows = dualWindowSessions();
+    installShellFetch("darwin", () => rows);
+    installScriptedSse(rows);
+    render(<App />);
+    await openSecondWindow();
+    expect(await screen.findByText("乙窗正文")).toBeVisible();
+    const input = screen.getByTestId("native-input");
+    fireEvent.change(input, { target: { value: "保留草稿" } });
+    const button = within(screen.getByTestId("workspace-bar")).getByRole("button", {
+      name: "刷新消息",
+    });
+    expectReads(firstB);
+    rows = singleWindowSessions(WINDOW_A, 101, TITLE_A);
+    act(() => boardEvents().emit("snapshot", rows));
+    expect(await screen.findByTestId("native-window-detached")).toBeVisible();
+    fireEvent.click(button);
+    rows = dualWindowSessions();
+    act(() => boardEvents().emit("snapshot", rows));
+    await waitFor(() => expect(screen.queryByTestId("native-window-detached")).toBeNull());
+    expectReads(firstB);
+    fireEvent.click(button);
+    expectReads(firstB, boundB);
+    expect(await screen.findByText("乙窗正文·修订2")).toBeVisible();
+    expect(screen.getByTestId("native-input")).toBe(input);
+    expect(input).toHaveValue("保留草稿");
+    expect(input).toBeEnabled();
+    expectReads(firstB, boundB);
+  });
+
+  it("独立详情英文页连点后只采纳最新正文，十秒轮询不重读原窗", async () => {
+    const slow = delayedView();
+    let count = 0;
+    installShellFetch("windows", dualWindowSessions, (identity) => {
+      count++;
+      return count === 2 ? slow.response : Response.json(windowNativeView(identity, count));
+    });
+    vi.stubGlobal("EventSource", MockEventSource);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const detail = () => (
+        <SessionDetail
+          expectedHostId="fixture-host"
+          session={windowSession(WINDOW_B, 101, TITLE_B)}
+          onBack={() => {}}
+        />
+      );
+      const mounted = render(detail());
+      expect(await screen.findByText("乙窗正文")).toBeVisible();
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+      mounted.rerender(detail());
+      const button = screen.getByRole("button", { name: "Refresh messages" });
+      const input = screen.getByTestId("native-input");
+      fireEvent.change(input, { target: { value: "draft" } });
+      const sendInfo = () =>
+        vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/session-send-info"));
+      const beforePoll = sendInfo().length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(sendInfo().length).toBeGreaterThan(beforePoll);
+      expectReads(firstB);
+      fireEvent.click(button);
+      expectReads(firstB, boundB);
+      fireEvent.change(input, { target: { value: "still editing" } });
+      fireEvent.click(button);
+      expect(await screen.findByText("乙窗正文·修订3")).toBeVisible();
+      await act(async () => slow.finish(Response.json(windowNativeView(WINDOW_B, 2))));
+      expect(screen.getByText("乙窗正文·修订3")).toBeVisible();
+      expect(screen.getByTestId("native-input")).toBe(input);
+      expect(input).toHaveValue("still editing");
+      expectReads(firstB, boundB, boundB);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("旧窗在途刷新不污染同 SID 新窗，重挂后不补发旧命令", async () => {
+    const slow = delayedView();
+    installShellFetch("darwin", dualWindowSessions, (identity, binding) =>
+      identity === WINDOW_B && binding ? slow.response : null
+    );
+    installScriptedSse();
+    const app = render(<App />);
+    await openSecondWindow();
+    expect(await screen.findByText("乙窗正文")).toBeVisible();
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    expectReads(firstB, boundB);
+    await openWindow(TITLE_A);
+    expect(await screen.findByText("甲窗正文")).toBeVisible();
+    await act(async () => slow.finish(Response.json(windowNativeView(WINDOW_B, 2))));
+    expect(screen.getByText("甲窗正文")).toBeVisible();
+    expect(screen.queryByText(/乙窗正文/)).toBeNull();
+    expectReads(firstB, boundB, [WINDOW_A, null]);
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    expect(await screen.findByText("甲窗正文·修订2")).toBeVisible();
+    app.unmount();
+    render(<App />);
+    await openSecondWindow();
+    expect(await screen.findByText("乙窗正文·修订2")).toBeVisible();
+    expectReads(
+      firstB,
+      boundB,
+      [WINDOW_A, null],
+      [WINDOW_A, WINDOW_FIXTURES[WINDOW_A].bindingToken],
+      firstB
+    );
+  });
+});
+
 describe("同 OpenCode id 双窗的前端身份隔离", () => {
+  it("失联写门：已选原窗失联时保持原作用域只读，恢复仅接受原身份", async () => {
+    let current = dualWindowSessions();
+    installShellFetch(
+      "windows",
+      () => current,
+      (identity) =>
+        Response.json({
+          ...windowNativeView(identity, ++viewReadCounts[identity]),
+          operationDecisions: { send: { compatibility: "supported", allowed: true } },
+        })
+    );
+    installScriptedSse(current);
+    render(<App />);
+    await openSecondWindow();
+    const input = await screen.findByTestId("native-input");
+    fireEvent.change(input, { target: { value: "乙窗草稿" } });
+    expect(screen.getByTestId("native-send")).toBeEnabled();
+    current = {
+      ...current,
+      totalCount: 1,
+      sessions: current.sessions.map((s) =>
+        s.windowIdentity === WINDOW_B
+          ? { ...s, windowDisconnected: true, runtimeStateKnown: false }
+          : s
+      ),
+    };
+    act(() => boardEvents().emit("snapshot", current));
+    expect(await screen.findByTestId("native-window-detached")).toBeVisible();
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    expect(detailHeader()).toHaveTextContent(TITLE_B);
+    expect(detailHeader()).not.toHaveTextContent(TITLE_A);
+    current = dualWindowSessions();
+    act(() => boardEvents().emit("snapshot", current));
+    await waitFor(() =>
+      expect(screen.queryByTestId("native-window-detached")).not.toBeInTheDocument()
+    );
+    expect(detailHeader()).toHaveTextContent(TITLE_B);
+    expect(screen.getByTestId("native-send")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("native-messages-retry"));
+    await waitFor(() => expect(screen.getByTestId("native-send")).toBeEnabled());
+    expect(input).toHaveValue("乙窗草稿");
+    expect(currentViewUrls().every((url) => urlParam(url, "windowIdentity") === WINDOW_B)).toBe(
+      true
+    );
+  });
+
+  it("原窗离线时保留只读卡，标题和运行态按版本恢复，旧帧不回滚", async () => {
+    const frame = (version: number, bootId: string, title: string, disconnected = false) => ({
+      ...dualWindowSessions(),
+      version,
+      bootId,
+      sessions: [
+        {
+          ...windowSession(WINDOW_A, 101, TITLE_A),
+          runtimeStateKnown: false,
+          windowRevision: version,
+        },
+        {
+          ...windowSession(WINDOW_B, 202, title),
+          runtimeStateKnown: true,
+          windowRevision: version,
+          windowDisconnected: disconnected,
+        },
+      ],
+      totalCount: disconnected ? 1 : 2,
+    });
+    const initial = frame(1, "old", TITLE_B);
+    installShellFetch("darwin", () => initial);
+    installScriptedSse(initial);
+    render(<App />);
+    expect(await screen.findByText(TITLE_B)).toBeVisible();
+    act(() => boardEvents().emit("snapshot", frame(2, "old", "标题更新", true)));
+    expect(await screen.findByText("标题更新")).toBeVisible();
+    expect(screen.getByText("已失联")).toBeVisible();
+    expect(screen.getByText("回合状态未知")).toBeVisible();
+    act(() => boardEvents().emit("snapshot", frame(1, "new", "已恢复")));
+    act(() => boardEvents().emit("snapshot", frame(99, "old", "旧帧")));
+    expect(await screen.findByText("已恢复")).toBeVisible();
+    expect(screen.queryByText("旧帧")).not.toBeInTheDocument();
+    expect(screen.queryByText("已失联")).not.toBeInTheDocument();
+    expect(currentViewUrls()).toEqual([]);
+  });
+
   it("两张窗卡各占一张，点第二张进入第二窗详情", async () => {
     const [first, second] = dualWindowSessions().sessions as Array<
       Session & { windowIdentity: string }
@@ -989,4 +1400,1248 @@ describe("同 OpenCode id 双窗的前端身份隔离", () => {
     expect(nativeEventSources().every((source) => streamIdentity(source) === WINDOW_B)).toBe(true);
     await expectOpenNativeStream(WINDOW_B, "bind-b-3");
   }, 20_000);
+});
+
+describe("逐窗文件", () => {
+  const path = "notes.txt ";
+  function list() {
+    return Response.json({
+      hostId: "fixture-host",
+      files: [{ path, lastSeq: 1, lastTs: null, hits: 1, modified: false }],
+      truncated: false,
+    });
+  }
+  function calls(type: string) {
+    return vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes(type));
+  }
+  function expectBound(type: string) {
+    const call = calls(type).at(-1)!;
+    expect(urlParam(String(call[0]), "windowIdentity")).toBe(WINDOW_B);
+    expect(urlParam(String(call[0]), "session_id")).toBe(SESSION_ID);
+    expect(urlParam(String(call[0]), "expected_host_id")).toBe("fixture-host");
+    const binding = WINDOW_FIXTURES[WINDOW_B].bindingToken;
+    expect(new Headers(call[1]?.headers).get("x-opencode-expected-binding") === binding).toBe(true);
+    expect(String(call[0]).includes(binding)).toBe(false);
+  }
+  it("外壳仅详情从已绑定清单打开文件，保留末尾空格", async () => {
+    installShellFetch("darwin", dualWindowSessions, undefined, (url) =>
+      url.includes("/session-files")
+        ? list()
+        : url.includes("/file?")
+          ? Response.json({ content: "取到原文件", mime: "text/plain" })
+          : undefined
+    );
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    await screen.findByText("乙窗正文");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-c"));
+    fireEvent.click(await screen.findByTestId("sheet-tab-files"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByText("取到原文件");
+    expectBound("/session-files");
+    expectBound("/file?");
+    expect(urlParam(String(calls("/file?")[0][0]), "path")).toBe(path);
+  });
+
+  it.each(["", "  ", undefined])("非法窗或只有绑定不退裸 SID (%s)", async (windowIdentity) => {
+    installShellFetch();
+    const identity = { agentType: "opencode", expectedHostId: "fixture-host" };
+    const opts = { windowIdentity, expectedBinding: "known" };
+    await expect(
+      fetchSessionFiles("opencode", SESSION_ID, 200, { ...identity, ...opts })
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(fetchFile(SESSION_ID, path, { identity, ...opts })).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("逐窗冲突与换机分诊，旧历史仍可读", async () => {
+    let error = "OC_BINDING_STALE";
+    installShellFetch("darwin", dualWindowSessions, undefined, (url) =>
+      url.includes("/session-files")
+        ? error
+          ? Response.json({ error }, { status: 409 })
+          : list()
+        : undefined
+    );
+    const opts = { windowIdentity: WINDOW_B, expectedHostId: "fixture-host" };
+    await expect(fetchSessionFiles("opencode", SESSION_ID, 200, opts)).rejects.toMatchObject({
+      status: 409,
+      message: "window_changed",
+    });
+    error = "host_changed";
+    await expect(fetchSessionFiles("opencode", SESSION_ID, 200, opts)).rejects.toMatchObject({
+      status: 409,
+      message: "host_changed",
+    });
+    error = "";
+    expect(
+      (await fetchSessionFiles("opencode", SESSION_ID, 200, { expectedHostId: "fixture-host" }))
+        .files
+    ).toHaveLength(1);
+  });
+
+  it("原生附件按原窗绑定读取，失联立即关闭，复联不能重投", async () => {
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) =>
+        Response.json({
+          ...windowNativeView(id, 1),
+          files: { "0": [{ name: path, mime: "text/plain", size: 1, previewPath: path }] },
+        }),
+      (url) =>
+        url.includes("/file?")
+          ? Response.json({ content: "已读附件", mime: "text/plain" })
+          : undefined
+    );
+    vi.stubGlobal("EventSource", MockEventSource);
+    const detail = (windowDetached: boolean) => (
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+        windowDetached={windowDetached}
+      />
+    );
+    const ui = render(detail(false));
+    fireEvent.click(await screen.findByTestId("native-file-preview"));
+    await screen.findByText("已读附件");
+    ui.rerender(detail(true));
+    expect(screen.queryByTestId("native-file-preview-overlay")).toBeNull();
+    ui.rerender(detail(false));
+    expect(screen.queryByTestId("native-file-preview")).toBeNull();
+    expect(calls("/file?")).toHaveLength(1);
+    expectBound("/file?");
+  });
+
+  it("同窗换绑不复用原点击或迟到的预览", async () => {
+    let changed = false;
+    let finish!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id, binding) => {
+        if (changed && binding === WINDOW_FIXTURES[id].bindingToken)
+          return Response.json({ error: "OC_BINDING_STALE" }, { status: 409 });
+        return Response.json({
+          ...windowNativeView(id, changed ? 2 : 1),
+          directory: "/project",
+          ...(changed ? { bindingToken: "next" } : {}),
+        });
+      },
+      (url) =>
+        url.includes("/session-files")
+          ? list()
+          : url.includes("/file?")
+            ? calls("/file?").length === 1
+              ? delayed
+              : Response.json({ content: "已明确重选", mime: "text/plain" })
+            : undefined
+    );
+    vi.stubGlobal("EventSource", MockEventSource);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+      />
+    );
+    await screen.findByText("乙窗正文");
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByTestId("file-preview");
+    changed = true;
+    fireEvent.click(screen.getByTestId("detail-refresh"));
+    await screen.findByText("乙窗正文·修订2");
+    await act(async () => finish(Response.json({ content: "旧内容", mime: "text/plain" })));
+    expect(screen.queryByTestId("file-preview")).toBeNull();
+    expect(screen.queryByText("旧内容")).toBeNull();
+    expect(calls("/file?")).toHaveLength(1);
+    expectBound("/file?");
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByText("已明确重选");
+    expect(
+      new Headers(calls("/file?").at(-1)?.[1]?.headers).get("x-opencode-expected-binding") ===
+        "next"
+    ).toBe(true);
+  });
+
+  it("原生同一路径两条正式消息，点第二条后只定位第二条，清单外链接不可打开", async () => {
+    const file = "/project/notes.txt";
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) =>
+        Response.json({
+          ...windowNativeView(id, 1),
+          directory: "/project",
+          messages: [0, 1].map((seq) => ({
+            seq,
+            role: "assistant",
+            kind: "assistant",
+            content: `[原文${seq}](${file}) [未知](/project/other.txt)`,
+            collapsed: false,
+            ts: 1,
+          })),
+          messageIds: { "0": "original", "1": "second" },
+        }),
+      (url) =>
+        url.includes("/session-files")
+          ? Response.json({
+              hostId: "fixture-host",
+              files: [{ path: file, lastSeq: 1, lastTs: null, hits: 2, modified: false }],
+            })
+          : url.includes("/file?")
+            ? Response.json({ content: "消息文件", mime: "text/plain" })
+            : undefined
+    );
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    await waitFor(() => expect(screen.getAllByTestId("doc-link")).toHaveLength(2));
+    fireEvent.click(screen.getAllByTestId("doc-link")[1]);
+    await screen.findByText("消息文件");
+    expectBound("/file?");
+    expect(screen.getByTestId("file-preview")).toHaveAttribute(
+      "data-artifact-message-id",
+      "second"
+    );
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    await waitFor(() =>
+      expect(screen.getByTestId("native-msg-1")).toHaveAttribute("data-jump-hit", "true")
+    );
+    expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it("重选预览和提交后回执核对期间点顶栏刷新，结束也不补读旧目标", async () => {
+    let changed = false;
+    let finishPreview!: (r: Response) => void;
+    let finishReceipt!: (r: Response) => void;
+    const preview = new Promise<Response>((resolve) => {
+      finishPreview = resolve;
+    });
+    const receipt = new Promise<Response>((resolve) => {
+      finishReceipt = resolve;
+    });
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id, binding) => {
+        if (changed && binding)
+          return Response.json({ error: "OC_BINDING_STALE" }, { status: 409 });
+        return Response.json({
+          ...windowNativeView(changed ? WINDOW_A : id, 1),
+          directory: "/project",
+          readCapabilities: { reselect: true },
+        });
+      },
+      (url) =>
+        url.includes("/route/preview?")
+          ? preview
+          : url.includes("/route/native/status?")
+            ? receipt
+            : url.endsWith("/route/native")
+              ? Response.json({}, { status: 503 })
+              : undefined
+    );
+    vi.stubGlobal("confirm", () => true);
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    await screen.findByText("乙窗正文");
+    changed = true;
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    fireEvent.click(await screen.findByTestId("native-reselect"));
+    expect(calls("/route/preview?")).toHaveLength(1);
+    const before = currentViewUrls().length;
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    expect(currentViewUrls()).toHaveLength(before);
+    await act(async () =>
+      finishPreview(
+        Response.json({
+          sessionId: SESSION_ID,
+          candidate: {
+            sessionId: SESSION_ID,
+            directory: "/project",
+            serviceId: "new",
+            pid: 2,
+            startedAtMs: 1,
+            bindingToken: "candidate",
+          },
+          expiresAtMs: 100,
+          previewToken: "mock",
+        })
+      )
+    );
+    const status = calls("/route/native/status?");
+    expect(status).toHaveLength(1);
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    expect(currentViewUrls()).toHaveLength(before);
+    await act(async () =>
+      finishReceipt(
+        Response.json({
+          sessionId: SESSION_ID,
+          requestId: urlParam(String(status[0][0]), "requestId"),
+          state: "not_applied",
+        })
+      )
+    );
+    expect(currentViewUrls()).toHaveLength(before);
+    expect(calls("/route/native").filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("绑定陈旧的清单不能保留已显示的预览，暂时失败后仍能手动恢复", async () => {
+    let status = 200;
+    installShellFetch("darwin", dualWindowSessions, undefined, (url) =>
+      url.includes("/session-files")
+        ? status === 200
+          ? list()
+          : Response.json(
+              { error: status === 409 ? "OC_BINDING_STALE" : "OC_READ_BUSY" },
+              { status }
+            )
+        : url.includes("/file?")
+          ? Response.json({ content: "窗口内容", mime: "text/plain" })
+          : undefined
+    );
+    vi.stubGlobal("EventSource", MockEventSource);
+    render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+      />
+    );
+    await screen.findByText("乙窗正文");
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByText("窗口内容");
+    for (const next of [409, 503, 200]) {
+      status = next;
+      await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+      expect(screen.queryByText("窗口内容")).toBeNull();
+      expect(calls("/file?")).toHaveLength(1);
+      if (next === 409)
+        expect(screen.getByText(i18n.t("mobile.preview.errWindowChanged"))).toBeInTheDocument();
+    }
+    await screen.findByTestId("file-row-0-open");
+    expectBound("/session-files");
+  });
+
+  it.each([true, false])(
+    "工作区切窗重挂须先核实绑定，邻窗失联不影响原窗，原窗换绑=%s",
+    async (changeBinding) => {
+      let changed = false;
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) =>
+          Response.json({
+            ...windowNativeView(id, 1),
+            ...(changed ? { bindingToken: "new-binding" } : {}),
+          }),
+        (url) =>
+          url.includes("/session-files")
+            ? list()
+            : url.includes("/file?")
+              ? Response.json({ content: "重挂前", mime: "text/plain" })
+              : undefined
+      );
+      installScriptedSse();
+      render(<App />);
+      await openSecondWindow();
+      await screen.findByText("乙窗正文");
+      fireEvent.click(screen.getByTestId("layout-control"));
+      fireEvent.click(screen.getByTestId("layout-option-c"));
+      fireEvent.click(await screen.findByTestId("file-row-0-open"));
+      await screen.findByText("重挂前");
+      fireEvent.click(screen.getByTestId("detail-back"));
+      await openWindow(TITLE_A);
+      await screen.findByText("甲窗正文");
+      const board = boardEvents();
+      act(() => {
+        board.emit("snapshot", singleWindowSessions(WINDOW_B, 101, TITLE_B));
+        board.emit("snapshot", dualWindowSessions());
+      });
+      expect(screen.getByTestId("native-window-stale")).toBeInTheDocument();
+      changed = changeBinding;
+      await openSecondWindow();
+      await screen.findByText("乙窗正文");
+      if (changeBinding) {
+        expect(calls("/file?")).toHaveLength(1);
+        expect(screen.queryByTestId("file-preview")).toBeNull();
+      } else {
+        await screen.findByText("重挂前");
+        expect(calls("/file?")).toHaveLength(2);
+        expectBound("/file?");
+      }
+    }
+  );
+
+  it("快速失联复联清除列表、旧弹层和图片 URL，只在原窗重读后恢复清单", async () => {
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      Object.assign(class extends URL {}, {
+        createObjectURL: () => "blob:owned",
+        revokeObjectURL: revoke,
+      })
+    );
+    const bytes = Uint8Array.from(
+      atob(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      ),
+      (c) => c.charCodeAt(0)
+    );
+    installShellFetch("darwin", dualWindowSessions, undefined, (url) =>
+      url.includes("/session-files")
+        ? list()
+        : url.includes("/file?")
+          ? new Response(bytes, { headers: { "content-type": "image/png" } })
+          : undefined
+    );
+    vi.stubGlobal("EventSource", MockEventSource);
+    const detail = (epoch: number) => (
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+        windowReadEpoch={epoch}
+      />
+    );
+    const ui = render(detail(0));
+    await screen.findByText("乙窗正文");
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByTestId("preview-image");
+    const before = calls("/session-files").length;
+    ui.rerender(detail(1));
+    expect(screen.queryByTestId("preview-image")).toBeNull();
+    expect(screen.queryByTestId("file-row-0-open")).toBeNull();
+    expect(revoke).toHaveBeenCalledWith("blob:owned");
+    expect(calls("/session-files")).toHaveLength(before);
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+    await screen.findByTestId("file-row-0-open");
+    expect(calls("/file?")).toHaveLength(1);
+    expectBound("/session-files");
+  });
+
+  it.each([1, 2])("外壳树打开只定位唯一正式原文，当前同路径出现 %i 次", async (count) => {
+    const file = "/project/unique.txt";
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) =>
+        Response.json({
+          ...windowNativeView(id, 1),
+          directory: "/project",
+          messages: Array.from({ length: count }, (_, seq) => ({
+            seq,
+            role: "assistant",
+            kind: "assistant",
+            content: `正文路径 ${file}`,
+            collapsed: false,
+            ts: 1,
+          })),
+          messageIds: { "0": "original", "1": "second" },
+        }),
+      (url) =>
+        url.includes("/session-files")
+          ? Response.json({
+              hostId: "fixture-host",
+              files: [{ path: file, lastSeq: 1, lastTs: null, hits: count, modified: false }],
+            })
+          : url.includes("/file?")
+            ? Response.json({ content: "树文件", mime: "text/plain" })
+            : undefined
+    );
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    await screen.findByTestId("native-msg-0");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-c"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByText("树文件");
+    expect(screen.getByTestId("file-preview")).not.toHaveAttribute("data-artifact-message-id");
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    if (count === 2) {
+      expect(await screen.findByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+      expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+      return;
+    }
+    await waitFor(() =>
+      expect(screen.getByTestId("native-msg-0")).toHaveAttribute("data-jump-hit", "true")
+    );
+    fireEvent.click(screen.getByTestId("file-link"));
+    await screen.findByText("树文件");
+    expect(calls("/file?")).toHaveLength(2);
+    expectBound("/file?");
+    expect(screen.getByTestId("file-preview")).toHaveAttribute(
+      "data-artifact-message-id",
+      "original"
+    );
+  });
+
+  function fileView(id: WindowIdentity, revision = 1) {
+    return Response.json({
+      ...windowNativeView(id, revision),
+      directory: "/project",
+      files: { "0": [{ name: path, mime: "text/plain", size: 1, previewPath: path }] },
+    });
+  }
+  function renderFileDetail() {
+    vi.stubGlobal("EventSource", MockEventSource);
+    return render(
+      <SessionDetail
+        expectedHostId="fixture-host"
+        session={windowSession(WINDOW_B, 101, TITLE_B)}
+        onBack={() => {}}
+      />
+    );
+  }
+  async function openTree() {
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+  }
+  function textFile() {
+    return Response.json({ content: "原窗文件正文", mime: "text/plain" });
+  }
+  async function refreshDetail() {
+    await act(async () => fireEvent.click(screen.getByTestId("detail-refresh")));
+  }
+
+  it("原窗确认 stale 后恢复失败，保留正文但禁用旧清单及附件，手动读成功恢复", async () => {
+    let stale = false;
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id, binding) =>
+        stale
+          ? Response.json(
+              { error: binding ? "OC_BINDING_STALE" : "internal" },
+              { status: binding ? 409 : 500 }
+            )
+          : fileView(id),
+      (url) =>
+        url.includes("/session-files") ? list() : url.includes("/file?") ? textFile() : undefined
+    );
+    renderFileDetail();
+    await screen.findByText("乙窗正文");
+    await openTree();
+    await screen.findByText("原窗文件正文");
+    stale = true;
+    await refreshDetail();
+    await screen.findByTestId("native-load-error");
+    expect(screen.getByText("乙窗正文")).toBeInTheDocument();
+    const count = calls("/session-files").length;
+    await refreshDetail();
+    expect(calls("/session-files")).toHaveLength(count);
+    expect(screen.queryByTestId("native-file-preview")).toBeNull();
+    expect(screen.queryByTestId("file-row-0-open")).toBeNull();
+    expect(screen.queryByTestId("file-preview")).toBeNull();
+    stale = false;
+    await refreshDetail();
+    await screen.findByTestId("native-file-preview");
+    await screen.findByTestId("file-row-0-open");
+    expect(calls("/file?")).toHaveLength(1);
+    expectBound("/session-files");
+  });
+
+  it("清单明确撤权时同窗已打开的单文件与附件一并退出", async () => {
+    let revoked = false;
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) => fileView(id),
+      (url) =>
+        url.includes("/session-files")
+          ? revoked
+            ? Response.json({ error: "forbidden" }, { status: 403 })
+            : list()
+          : url.includes("/file?")
+            ? textFile()
+            : undefined
+    );
+    renderFileDetail();
+    await screen.findByText("乙窗正文");
+    await openTree();
+    await screen.findByTestId("preview-code");
+    fireEvent.click(screen.getByTestId("native-file-preview"));
+    await screen.findByTestId("native-file-preview-text");
+    revoked = true;
+    await refreshDetail();
+    expect(screen.queryByTestId("native-file-preview-overlay")).toBeNull();
+    expect(screen.queryByTestId("file-preview")).toBeNull();
+    expect(screen.queryByTestId("file-row-0-open")).toBeNull();
+    expect(screen.getByText(i18n.t("mobile.preview.errDeviceRevoked"))).toBeVisible();
+  });
+
+  it.each([
+    [409, "OC_BINDING_STALE", "errWindowChanged"],
+    [409, "host_changed", "errHostChanged"],
+    [403, "forbidden", "errDeviceRevoked"],
+  ] as const)("单文件失效 %s %s 清除当前预览及原生附件读取入口", async (status, error, key) => {
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) => fileView(id),
+      (url) =>
+        url.includes("/session-files")
+          ? list()
+          : url.includes("/file?")
+            ? Response.json({ error }, { status })
+            : undefined
+    );
+    renderFileDetail();
+    await screen.findByText("乙窗正文");
+    await openTree();
+    await waitFor(() => expect(screen.queryByTestId("file-preview")).toBeNull());
+    expect(screen.queryByTestId("preview-retry")).toBeNull();
+    expect(screen.queryByTestId("preview-locate")).toBeNull();
+    expect(screen.queryByTestId("native-file-preview")).toBeNull();
+    expect(screen.getByText(i18n.t(`mobile.preview.${key}`))).toBeVisible();
+    expect(calls("/file?")).toHaveLength(1);
+  });
+  it.each([
+    "not_found",
+    "permission_denied",
+    "not_file",
+    "sensitive",
+    "io",
+    "too_large",
+    "image_dimensions_unknown",
+    "image_pixel_budget",
+  ])("文件自身 403 %s 不误报设备失权", async (error) => {
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) => fileView(id),
+      (url) =>
+        url.includes("/session-files")
+          ? list()
+          : url.includes("/file?")
+            ? Response.json({ error }, { status: 403 })
+            : undefined
+    );
+    renderFileDetail();
+    await screen.findByText("乙窗正文");
+    await openTree();
+    await screen.findByTestId("preview-error");
+    expect(screen.getByTestId("native-file-preview")).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByTestId("preview-back-list")));
+    expect(screen.getByTestId("file-row-0-open")).toBeInTheDocument();
+  });
+
+  it.each(["host_unverified", "OC_READ_BUSY"])(
+    "附件暂错 %s 可原目标重读，随后换机关闭同窗预览",
+    async (error) => {
+      let response = () => Response.json({ error }, { status: 503 });
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) => fileView(id),
+        (url) =>
+          url.includes("/session-files") ? list() : url.includes("/file?") ? response() : undefined
+      );
+      renderFileDetail();
+      await screen.findByText("乙窗正文");
+      fireEvent.click(screen.getByTestId("native-file-preview"));
+      const failure = await screen.findByTestId("native-file-preview-error");
+      expect(failure).toHaveTextContent(
+        i18n.t(
+          error === "host_unverified"
+            ? "mobile.preview.errHostUnverified"
+            : "mobile.preview.errReadBusy"
+        )
+      );
+      response = textFile;
+      fireEvent.click(screen.getByTestId("native-file-preview-retry"));
+      await screen.findByTestId("native-file-preview-text");
+      expectBound("/file?");
+      fireEvent.click(screen.getByTestId("native-file-preview-close"));
+      await openTree();
+      await screen.findByTestId("preview-code");
+      response = () => Response.json({ error: "host_changed" }, { status: 409 });
+      fireEvent.click(screen.getByTestId("native-file-preview"));
+      await waitFor(() => expect(screen.queryByTestId("file-preview")).toBeNull());
+      expect(screen.queryByTestId("native-file-preview-overlay")).toBeNull();
+      expect(screen.getByText(i18n.t("mobile.preview.errHostChanged"))).toBeVisible();
+    }
+  );
+
+  it.each(["离线", "视图失败"])(
+    "返回看板后原窗口 %s 不自动打开旧路径，可从清单显式打开",
+    async (kind) => {
+      let failed = false;
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) => (failed ? Response.json({ error: "internal" }, { status: 500 }) : fileView(id)),
+        (url) =>
+          url.includes("/session-files") ? list() : url.includes("/file?") ? textFile() : undefined
+      );
+      installScriptedSse();
+      render(<App />);
+      await openSecondWindow();
+      await screen.findByText("乙窗正文");
+      fireEvent.click(screen.getByTestId("layout-control"));
+      fireEvent.click(screen.getByTestId("layout-option-c"));
+      fireEvent.click(await screen.findByTestId("file-row-0-open"));
+      await screen.findByTestId("preview-code");
+      fireEvent.click(screen.getByTestId("detail-back"));
+      fireEvent.click(screen.getByTestId("detail-back"));
+      if (kind === "离线") {
+        const board = boardEvents();
+        act(() => {
+          board.emit("snapshot", singleWindowSessions(WINDOW_A, 101, TITLE_A));
+          board.emit("snapshot", dualWindowSessions());
+        });
+      } else failed = true;
+      await openSecondWindow();
+      await screen.findByTestId(failed ? "native-load-error" : "native-msg-0");
+      fireEvent.click(screen.getByTestId("layout-control"));
+      fireEvent.click(screen.getByTestId("layout-option-c"));
+      expect(calls("/file?")).toHaveLength(1);
+      if (failed) {
+        expect(screen.getByText(i18n.t("mobile.preview.verifyOriginal"))).toBeVisible();
+        fireEvent.click(screen.getByTestId("sheet-tab-files"));
+      }
+      fireEvent.click(await screen.findByTestId("file-row-0-open"));
+      await screen.findByTestId("preview-code");
+      expect(calls("/file?")).toHaveLength(2);
+    }
+  );
+
+  async function openMessages(
+    contents: () => string[],
+    ids: Record<string, string>,
+    files: { path: string; fileKey?: string }[],
+    directory = "/project",
+    firstThinking = false,
+    kinds?: string[]
+  ) {
+    vi.stubGlobal("innerWidth", 390);
+    installShellFetch(
+      "darwin",
+      dualWindowSessions,
+      (id) =>
+        Response.json({
+          ...windowNativeView(id, 1),
+          directory,
+          messages: contents().map((content, seq) => ({
+            seq,
+            role: "assistant",
+            kind: kinds?.[seq] ?? (firstThinking && seq === 0 ? "thinking" : "assistant"),
+            content,
+            ts: 1,
+            collapsed: false,
+          })),
+          messageIds: ids,
+        }),
+      (url) =>
+        url.includes("/session-files")
+          ? Response.json({
+              hostId: "fixture-host",
+              files: files.map((item) => ({
+                ...item,
+                lastTs: null,
+                lastSeq: 1,
+                hits: 1,
+                modified: false,
+              })),
+            })
+          : url.includes("/file?")
+            ? textFile()
+            : undefined
+    );
+    installScriptedSse();
+    render(<App />);
+    await openSecondWindow();
+    await screen.findByTestId("native-msg-0");
+  }
+  async function showTree() {
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-c"));
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    await screen.findByTestId("preview-code");
+  }
+
+  it("显式点缺少原生消息 ID 的相同链接，不继承上一次的正式消息地址", async () => {
+    await openMessages(() => ["notes.txt", "notes.txt"], { "0": "first" }, [{ path: "notes.txt" }]);
+    const links = await screen.findAllByTestId("file-link");
+    fireEvent.click(links[0]);
+    await screen.findByTestId("preview-code");
+    expect(screen.getByTestId("file-preview")).toHaveAttribute("data-artifact-message-id", "first");
+    fireEvent.click(screen.getByTestId("detail-back"));
+    fireEvent.click(screen.getAllByTestId("file-link")[1]);
+    await screen.findByTestId("preview-code");
+    expect(screen.getByTestId("file-preview")).not.toHaveAttribute("data-artifact-message-id");
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(screen.getByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+    expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it("一个原生 ID 同时投影思考与正文时按唯一链接定位正文行", async () => {
+    await openMessages(
+      () => ["思考", "读 notes.txt"],
+      { "0": "shared", "1": "shared" },
+      [{ path: "notes.txt" }],
+      "/project",
+      true
+    );
+    await showTree();
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(screen.getByTestId("native-msg-1")).toHaveAttribute("data-jump-hit", "true");
+    expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it.each(["消失", "同 ID 重复"])("单栏定位时原链接%s，保留可见提示和返回入口", async (reason) => {
+    let changed = false;
+    await openMessages(
+      () => (changed ? (reason === "消失" ? ["更新"] : ["notes.txt", "notes.txt"]) : ["notes.txt"]),
+      { "0": "same", "1": "same" },
+      [{ path: "notes.txt" }]
+    );
+    fireEvent.click(await screen.findByTestId("file-link"));
+    await screen.findByTestId("preview-code");
+    changed = true;
+    await refreshDetail();
+    await screen.findByTestId(reason === "消失" ? "native-msg-0" : "native-msg-1");
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(await screen.findByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+    expect(screen.getByTestId("file-preview")).toBeVisible();
+    expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it("逐窗正文和思考只链接独立完整路径，不截别的目录、扩展名和前后字符", async () => {
+    const content =
+      "xnotes.txt /other/notes.txt notes.txt.bak C:\\other\\notes.txt notes.txt2 notes.txt";
+    await openMessages(
+      () => [content, content],
+      { "0": "thinking", "1": "assistant" },
+      [{ path: "notes.txt" }],
+      "/project",
+      true
+    );
+    if (!within(screen.getByTestId("native-msg-0")).queryByText(/xnotes/))
+      fireEvent.click(screen.getByTestId("native-msg-0-toggle"));
+    for (const seq of [1, 0]) {
+      expect(
+        within(screen.getByTestId(`native-msg-${seq}`)).getAllByTestId("file-link")
+      ).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ["/project", "/project/notes.txt", "/project/notes.txt", "notes.txt"],
+    ["/project ", "/project /a b.txt ", "/project /a b.txt ", "a%20b.txt%20"],
+    ["C:\\Project", "C:\\Project\\notes.txt", "c:/project/notes.txt", "./notes.txt"],
+    ["/project", "notes.txt", "/project/notes.txt", "/project/notes.txt"],
+  ])(
+    "原生目录与清单键印证 Markdown 路径 %s %s，树反查与正文同源",
+    async (directory, original, fileKey, href) => {
+      await openMessages(
+        () => [`[报告](${href}#line)`],
+        { "0": "source" },
+        [{ path: original, fileKey }],
+        directory
+      );
+      await showTree();
+      fireEvent.click(screen.getByTestId("preview-locate"));
+      expect(screen.getByTestId("native-msg-0")).toHaveAttribute("data-jump-hit", "true");
+      fireEvent.click(screen.getByTestId("doc-link"));
+      await screen.findByTestId("preview-code");
+      expect(calls("/file?").map(([url]) => urlParam(String(url), "path"))).toEqual([
+        original,
+        original,
+      ]);
+      expectBound("/file?");
+    }
+  );
+
+  it.each([
+    [{ path: "/project/notes.txt", fileKey: "/other/notes.txt" }],
+    [{ path: "/other/notes.txt", fileKey: "/project/notes.txt" }],
+    [{ path: "/project/notes.txt" }],
+    [
+      { path: "/project/notes.txt", fileKey: "/project/notes.txt" },
+      { path: "/project/./notes.txt", fileKey: "/project/notes.txt" },
+    ],
+  ])("列表键、目录或路径互相冲突不代入相对链接 %j", async (...items) => {
+    await openMessages(() => ["[报告](notes.txt)"], { "0": "source" }, items);
+    await screen.findByTestId("doc-link-readonly");
+    expect(screen.queryByTestId("doc-link")).toBeNull();
+    expect(calls("/file?")).toHaveLength(0);
+  });
+
+  it.each([403, 404, 409])(
+    "视图 %i 后再 500 不能使旧原窗文件恢复，明确成功才恢复",
+    async (initial) => {
+      let status = 200;
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) =>
+          status === 200
+            ? fileView(id)
+            : Response.json(
+                {
+                  error:
+                    status === 409
+                      ? "OC_GENERATION_MISMATCH"
+                      : status === 403
+                        ? "forbidden"
+                        : "failed",
+                },
+                { status }
+              ),
+        (url) =>
+          url.includes("/session-files") ? list() : url.includes("/file?") ? textFile() : undefined
+      );
+      renderFileDetail();
+      await screen.findByTestId("native-file-preview");
+      fireEvent.click(screen.getByTestId("file-panel-button"));
+      await screen.findByTestId("file-row-0-open");
+      status = initial;
+      await refreshDetail();
+      expect(screen.queryByTestId("native-file-preview")).toBeNull();
+      const before = calls("/session-files").length;
+      status = 500;
+      await refreshDetail();
+      expect(screen.queryByTestId("native-file-preview")).toBeNull();
+      expect(calls("/session-files")).toHaveLength(before);
+      status = 200;
+      await refreshDetail();
+      await screen.findByTestId("native-file-preview");
+      await screen.findByTestId("file-row-0-open");
+      expectBound("/session-files");
+    }
+  );
+  it.each(["清单", "单文件"])(
+    "%s 已拒绝后读忙、主机暂不可核或断链不解除附件禁用",
+    async (source) => {
+      let phase = "normal";
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) => fileView(id),
+        (url) => {
+          if (url.includes("/file?"))
+            return Response.json({ error: "OC_BINDING_STALE" }, { status: 409 });
+          if (!url.includes("/session-files")) return;
+          if (phase === "normal") return list();
+          if (phase === "offline") return Promise.reject(new Error("offline"));
+          return Response.json({ error: phase }, { status: phase === "forbidden" ? 403 : 503 });
+        }
+      );
+      renderFileDetail();
+      await screen.findByTestId("native-file-preview");
+      fireEvent.click(screen.getByTestId("file-panel-button"));
+      const row = await screen.findByTestId("file-row-0-open");
+      if (source === "清单") {
+        phase = "forbidden";
+        await refreshDetail();
+      } else await act(async () => fireEvent.click(row));
+      expect(screen.queryByTestId("native-file-preview")).toBeNull();
+      for (phase of ["OC_READ_BUSY", "host_unverified", "offline"]) {
+        await refreshDetail();
+        expect(screen.queryByTestId("native-file-preview")).toBeNull();
+        expect(screen.queryByTestId("file-row-0-open")).toBeNull();
+      }
+      phase = "normal";
+      await refreshDetail();
+      await screen.findByTestId("native-file-preview");
+      await screen.findByTestId("file-row-0-open");
+      expect(calls("/file?")).toHaveLength(source === "清单" ? 0 : 1);
+    }
+  );
+
+  it.each([
+    ["文件", null],
+    ["附件", null],
+    ["清单", null],
+    ["文件", '{"error":'],
+    ["附件", '{"error":"unknown"}'],
+    ["附件", '{"error":"forbidden","reasonCode":"not_file"}'],
+  ] as const)(
+    "逐窗%s收到无法核实的 403（%s），清除同窗图片与旧操作，不冒充全局撤权",
+    async (source, body) => {
+      const revoke = vi.fn();
+      vi.stubGlobal(
+        "URL",
+        Object.assign(class extends URL {}, {
+          createObjectURL: () => "blob:owned",
+          revokeObjectURL: revoke,
+        })
+      );
+      const bytes = Uint8Array.from(
+        atob(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ),
+        (c) => c.charCodeAt(0)
+      );
+      let deny = false;
+      installShellFetch(
+        "darwin",
+        dualWindowSessions,
+        (id) => fileView(id),
+        (url) => {
+          if (url.includes("/session-files"))
+            return deny && source === "清单" ? new Response(body, { status: 403 }) : list();
+          if (url.includes("/file?"))
+            return deny
+              ? new Response(body, { status: 403 })
+              : new Response(bytes, { headers: { "content-type": "image/png" } });
+        }
+      );
+      renderFileDetail();
+      await screen.findByText("乙窗正文");
+      if (source === "文件") {
+        fireEvent.click(screen.getByTestId("native-file-preview"));
+        await screen.findByTestId("native-file-preview-image");
+      } else {
+        await openTree();
+        await screen.findByTestId("preview-image");
+      }
+      deny = true;
+      if (source === "清单") await refreshDetail();
+      else if (source === "文件") {
+        fireEvent.click(screen.getByTestId("file-panel-button"));
+        const row = await screen.findByTestId("file-row-0-open");
+        await act(async () => fireEvent.click(row));
+      } else await act(async () => fireEvent.click(screen.getByTestId("native-file-preview")));
+      expect(revoke).toHaveBeenCalledWith("blob:owned");
+      for (const id of [
+        "file-preview",
+        "native-file-preview-overlay",
+        "preview-locate",
+        "preview-retry",
+        "native-file-preview-retry",
+        "file-row-0-open",
+      ])
+        expect(screen.queryByTestId(id)).toBeNull();
+      expect(screen.getByText(i18n.t("mobile.preview.errAccessUnverified"))).toBeVisible();
+      expect(screen.queryByText(i18n.t("mobile.preview.errDeviceRevoked"))).toBeNull();
+      const count = calls("/file?").length;
+      deny = false;
+      await refreshDetail();
+      expect(calls("/file?")).toHaveLength(count);
+      await screen.findByTestId("file-row-0-open");
+      expectBound("/session-files");
+    }
+  );
+
+  it.each(["assistant", "thinking", "tool-result"])(
+    "原窗 %s 只匹配成对引号里的完整路径，不能从其它带空格名称借用后缀",
+    async (kind) => {
+      const line =
+        "\"/other/release notes.txt\" ‘前缀 notes.txt’ “C:\\other\\release notes.txt” 「报告 notes.txt」 『文件 notes.txt』 'a notes.txt' notes.txt";
+      await openMessages(
+        () => [line],
+        { "0": "source" },
+        [{ path: "notes.txt" }],
+        "/project",
+        false,
+        [kind]
+      );
+      const row = screen.getByTestId("native-msg-0");
+      if (!within(row).queryByText(/release/))
+        fireEvent.click(screen.getByTestId("native-msg-0-toggle"));
+      expect(within(row).getAllByTestId("file-link")).toHaveLength(1);
+      expect(row).toHaveTextContent("release notes.txt");
+    }
+  );
+
+  it("仅有其它目录的带引号路径时，树开同名末段不得定位该行", async () => {
+    await openMessages(() => ['"/other/release notes.txt"'], { "0": "source" }, [
+      { path: "notes.txt" },
+    ]);
+    await showTree();
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(screen.getByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+    expect(screen.getByTestId("native-msg-0")).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it.each([
+    ['"', '"', "release notes.txt"],
+    ["“", "”", "/project/release notes.txt"],
+    ["「", "」", "C:\\project\\release notes.txt"],
+    ["‘", "’", "release notes.txt "],
+  ])("完整引号路径 %s%s 仍可由原文打开，保留路径原样", async (left, right, original) => {
+    await openMessages(() => [`${left}${original}${right} [报告](notes.txt)`], { "0": "source" }, [
+      { path: "notes.txt" },
+      { path: original },
+    ]);
+    const row = screen.getByTestId("native-msg-0");
+    expect(within(row).getByTestId("doc-link")).toHaveAttribute("data-file-path", "notes.txt");
+    const link = within(row).getByTestId("file-link");
+    expect(link).toHaveAttribute("data-file-path", original);
+    fireEvent.click(link);
+    await screen.findByTestId("preview-code");
+    expect(urlParam(String(calls("/file?")[0][0]), "path")).toBe(original);
+    expectBound("/file?");
+  });
+
+  it("英文缩写的撇号不占用后续路径引号，带目录或扩展名的引号片段不作完整文件", async () => {
+    const line = `Don't open '/other/release notes.txt' or /other/"notes.txt" or "notes.txt".bak. Open "notes.txt" instead.`;
+    await openMessages(() => [line], { "0": "source" }, [{ path: "notes.txt" }]);
+    expect(within(screen.getByTestId("native-msg-0")).getAllByTestId("file-link")).toHaveLength(1);
+  });
+
+  it.each([
+    ["assistant", `查看 “/other/release notes.txt，“a.txt”`],
+    ["assistant", `查看 "/other/release notes.txt`],
+    ["assistant", `查看 "a.txt" 和 "/other/release notes.txt`],
+    ["assistant", `查看 'a.txt' 和 "/other/users' notes.txt"`],
+    ["assistant", `查看 "a.txt" 和 "/other/release notes.txt" 和 "`],
+    ["assistant", `The users' file is "/other/release notes.txt"`],
+    ["thinking", `The editors' report is 'C:\\other\\release notes.txt'`],
+    ["tool-result", `Unclosed “ then "/other/release notes.txt"`],
+    ["assistant", '查看 "/p/a.txt "和"/other/release notes.txt"'],
+    ["assistant", `Unclosed " then ‘/other/release notes.txt’`],
+    ["assistant", `Unclosed " then "/other/release notes.txt"`],
+    ["assistant", `See 'first' then ' other notes.txt'`],
+    ["assistant", `See 'first' then '@other notes.txt'`],
+    ["assistant", `See "/other/users' notes.txt ". Then "x"`],
+    ["thinking", `See "/other/release notes.txt " then "x" and "y"`],
+    ["tool-result", `See '/other/release notes.txt ' then 'x'`],
+    ["assistant", `Review '/other/users' notes.txt'`],
+    ["thinking", `Review ‘/other/James’ notes.txt’`],
+    ["thinking", `Don't use teams' drafts: "/other/O'Brien notes.txt"`],
+  ])("孤立引号或所有格不能让 %s 中的其它完整路径被截成同名末段：%s", async (kind, line) => {
+    await openMessages(
+      () => [line],
+      { "0": "source" },
+      [{ path: "notes.txt" }],
+      "/project",
+      false,
+      [kind]
+    );
+    const row = screen.getByTestId("native-msg-0");
+    if (!within(row).queryByText(/notes/))
+      fireEvent.click(screen.getByTestId("native-msg-0-toggle"));
+    expect(row.textContent).toContain(line);
+    expect(within(row).queryByTestId("file-link")).toBeNull();
+    await showTree();
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(screen.getByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+    expect(row).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it.each([
+    ['"', '"', "和"],
+    ["'", "'", "、"],
+    ["“", "”", " and "],
+    ["‘", "’", ". Then "],
+    ["「", "」", "，"],
+    ["『", "』", ""],
+  ])("同一行多组 %s%s 原文和文件段一一对应", (left, right, separator) => {
+    const paths = ["/p/a.txt ", "/other/release notes.txt", " 第三份.txt "];
+    const line = "查看 " + paths.map((path) => left + path + right).join(separator);
+    for (const expected of [[], paths.slice(0, 1), paths]) {
+      const segments = linkifySegments(line, [...expected, "notes.txt"], true);
+      expect(segments.map((segment) => segment.value).join("")).toBe(line);
+      expect(
+        segments.filter((segment) => segment.type === "file").map((segment) => segment.value)
+      ).toEqual(expected);
+    }
+  });
+
+  it.each([
+    [`查看 “/other/release notes.txt，“a.txt”`, "a.txt"],
+    [`Unclosed " then "/other/release notes.txt"`, "/other/release notes.txt"],
+    [`查看 '/other/release notes.txt，'a.txt'`, "a.txt"],
+  ])("残片后的清晰完整文件仍可打开：%s", async (line, path) => {
+    await openMessages(() => [line], { "0": "source" }, [{ path: "notes.txt" }, { path }]);
+    const row = screen.getByTestId("native-msg-0");
+    expect(row.textContent).toContain(line);
+    expect(within(row).getByTestId("file-link")).toHaveAttribute("data-file-path", path);
+  });
+
+  it.each(["查看 “说明” ", "查看 "])("同起点引号保护不能被短区间截断：%s", async (prefix) => {
+    const line = prefix + `'a.txt'“/other/users' notes.txt”`;
+    await openMessages(() => [line], { "0": "source" }, [{ path: "notes.txt" }, { path: "a.txt" }]);
+    const row = screen.getByTestId("native-msg-0");
+    expect(row.textContent).toContain(line);
+    expect(within(row).getByTestId("file-link")).toHaveAttribute("data-file-path", "a.txt");
+    await showTree();
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(screen.getByText(i18n.t("mobile.preview.errNativeLocate"))).toBeVisible();
+    expect(row).not.toHaveAttribute("data-jump-hit");
+  });
+
+  it("连续单引号中的所有格属于第二个原名，独立普通文件仍可点击", () => {
+    const paths = ["first.txt", "users' notes.txt", "report.txt"];
+    const line = "See 'first.txt' and 'users' notes.txt' then report.txt";
+    const segments = linkifySegments(line, [...paths, "notes.txt"], true);
+    expect(segments.map((segment) => segment.value).join("")).toBe(line);
+    expect(
+      segments.filter((segment) => segment.type === "file").map((segment) => segment.value)
+    ).toEqual(paths);
+  });
+
+  it("中文连接的第二个路径不能抢走第一个原名的点击和定位", async () => {
+    const path = "/p/a.txt ";
+    await openMessages(() => ['查看 "/p/a.txt "和"/other/release notes.txt"'], { "0": "source" }, [
+      { path: "notes.txt" },
+      { path },
+    ]);
+    const row = screen.getByTestId("native-msg-0");
+    const link = within(row).getByTestId("file-link");
+    expect(link).toHaveAttribute("data-file-path", path);
+    fireEvent.click(link);
+    await screen.findByTestId("preview-code");
+    expect(urlParam(String(calls("/file?")[0][0]), "path")).toBe(path);
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(row).toHaveAttribute("data-jump-hit", "true");
+  });
+
+  it.each(['"', "'"])("连续 %s 引用保留原名尾空格和独立的普通文件", async (quote) => {
+    const path = "/other/users' notes.txt ";
+    const line = `See ${quote}${path}${quote}. Then ${quote}x${quote} and report.txt`;
+    await openMessages(() => [line], { "0": "source" }, [
+      { path: "notes.txt" },
+      { path },
+      { path: "report.txt" },
+    ]);
+    const row = screen.getByTestId("native-msg-0");
+    const links = within(row).getAllByTestId("file-link");
+    expect(links.map((link) => link.getAttribute("data-file-path"))).toEqual([path, "report.txt"]);
+    fireEvent.click(links[0]);
+    await screen.findByTestId("preview-code");
+    expect(urlParam(String(calls("/file?")[0][0]), "path")).toBe(path);
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(row).toHaveAttribute("data-jump-hit", "true");
+  });
+
+  it.each([
+    [`The writers' file: `, '"', '"', "O'Brien notes.txt"],
+    [`See `, "'", "'", "users' notes.txt"],
+    [`The teams' file: `, "'", "'", "O'Brien notes.txt"],
+    [`Unclosed ‘ then `, "「", "」", "authors' notes.txt"],
+    [`It's the users' report: `, "“", "”", "C:\\project\\users' notes.txt"],
+  ])("所有格和其它未配对标点旁保留完整的带撇号路径：%s%s%s", async (prefix, left, right, path) => {
+    await openMessages(
+      () => [`${prefix}${left}${path}${right} [原文](notes.txt)`],
+      { "0": "source" },
+      [{ path: "notes.txt" }, { path }]
+    );
+    const row = screen.getByTestId("native-msg-0");
+    expect(within(row).getByTestId("doc-link")).toHaveAttribute("data-file-path", "notes.txt");
+    const link = within(row).getByTestId("file-link");
+    expect(link).toHaveAttribute("data-file-path", path);
+    fireEvent.click(link);
+    await screen.findByTestId("preview-code");
+    expect(urlParam(String(calls("/file?")[0][0]), "path")).toBe(path);
+    fireEvent.click(screen.getByTestId("preview-locate"));
+    expect(row).toHaveAttribute("data-jump-hit", "true");
+  });
 });

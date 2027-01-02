@@ -26,6 +26,55 @@ fn write_file(path: &Path, content: &[u8]) {
     fs::write(path, content).unwrap();
 }
 
+/// 两种实际分发形态都以文件内容的 marker 识别旧版。Windows 的 loadedId
+/// 是模板摘要，不等于最终安装文件摘要，旧 ID 不能被当作新资产。
+#[test]
+fn r3_terminal_presence_upgrade_managed_observer_with_and_without_loaded_id() {
+    use sha2::{Digest, Sha256};
+    let previous_id = "fd0a669c217945c3b7b0c99335b3832928d899875d4b71e87a3691fd6a7ad2dd";
+    let current_id: String = Sha256::digest(CURRENT)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_ne!(previous_id, current_id);
+    let template = std::str::from_utf8(CURRENT).unwrap();
+    let bundled = template.replace("__TUVIS_OBSERVER_LOADED_ID__", &current_id);
+    let previous = format!("const loadedId = \"{previous_id}\";\n");
+    for (old_asset, new_asset) in [(OLD, CURRENT), (previous.as_bytes(), bundled.as_bytes())] {
+        let root = TempDir::new().unwrap();
+        install_at(root.path(), old_asset).unwrap();
+        assert_eq!(
+            status_at(root.path(), new_asset).unwrap(),
+            InstallStatus::Outdated
+        );
+        assert_eq!(
+            install_at(root.path(), new_asset).unwrap(),
+            InstallStatus::Current
+        );
+        assert_eq!(fs::read(plugin(root.path())).unwrap(), new_asset);
+        assert_eq!(uninstall_at(root.path()).unwrap(), InstallStatus::Absent);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn r3_diagnostics_legacy_template_requires_explicit_upgrade_and_embeds_asset_identity() {
+    let root = TempDir::new().unwrap();
+    install_at(root.path(), CURRENT).unwrap();
+    assert_eq!(
+        installer::status_with_id_at(root.path()).unwrap(),
+        (InstallStatus::Outdated, None)
+    );
+    assert_eq!(fs::read(plugin(root.path())).unwrap(), CURRENT);
+    let (id, script) = installer::plugin_asset();
+    install_at(root.path(), script.as_bytes()).unwrap();
+    assert_eq!(
+        installer::status_with_id_at(root.path()).unwrap(),
+        (InstallStatus::Current, Some(id.clone()))
+    );
+    assert!(!script.contains("__TUVIS_OBSERVER_LOADED_ID__"));
+}
+
 #[test]
 fn fresh_install_writes_bundled_observer_to_autodiscovery_directory() {
     let root = TempDir::new().unwrap();

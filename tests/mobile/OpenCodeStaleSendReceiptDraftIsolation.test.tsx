@@ -14,6 +14,10 @@ vi.mock("@/mobile/useOpenCodeNative", () => ({
       revision: 1,
       complete: true,
       capabilities: { send: { allowed: true, evidence: "prompt", reasonCode: null } },
+      operationDecisions: {
+        send: { compatibility: "supported", allowed: true, reasonCode: null },
+        attachments: { compatibility: "supported", allowed: true, reasonCode: null },
+      },
       messages: [],
       pending: [],
       inbox: [],
@@ -70,7 +74,10 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/opencode/actions") && init?.method === "POST") {
+      if (
+        new URL(url, "http://localhost").pathname.endsWith("/opencode/actions") &&
+        init?.method === "POST"
+      ) {
         posts.push(JSON.parse(String(init.body)));
         return pending;
       }

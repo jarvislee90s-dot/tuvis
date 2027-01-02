@@ -168,6 +168,44 @@ type DeviceConns =
 #[derive(Clone, Copy, Debug)]
 pub struct ListenerOwner(pub(crate) u64);
 
+/// 仅 OpenCode 创建和恢复交付消费，不改变其他工具或 SSE 的监听语义。
+#[derive(Clone, Copy)]
+pub struct OpenCodeLifecycleListener(pub(crate) u64);
+
+#[cfg(target_os = "macos")]
+pub(super) fn lifecycle_router(router: Router, token: u64) -> Router {
+    router.layer(axum::Extension(OpenCodeLifecycleListener(token)))
+}
+
+/// 在内存测试路由上发布真实监听令牌，不启动 outbox、HTTP 服务或桥。
+#[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+pub fn lifecycle_router_for_tests(state: Arc<RemoteState>) -> Router {
+    let hub = &state.opencode_native;
+    let token = hub.reserve_http_bound_token();
+    assert!(hub.publish_http_listener_once(token));
+    lifecycle_router(router(state), token)
+}
+
+#[cfg(all(target_os = "macos", feature = "opencode-coordinator-tests"))]
+pub fn revoke_lifecycle_listener_for_tests(state: &RemoteState) {
+    let hub = &state.opencode_native;
+    let token = hub.http_bound_token();
+    assert_ne!(token, 0);
+    let epoch = hub
+        .outbox_runtime()
+        .epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    hub.revoke_http_bound_token(token);
+    hub.stop_outbox_for_listener(token);
+    assert_eq!(hub.http_bound_token(), 0);
+    assert_eq!(
+        hub.outbox_runtime()
+            .epoch
+            .load(std::sync::atomic::Ordering::SeqCst),
+        epoch
+    );
+}
+
 pub type CreateProgramResolver = dyn Fn(
         &str,
     ) -> Result<
@@ -1211,7 +1249,7 @@ impl CreateTaskHub {
                 Ok(())
             }),
             project_created_window: Box::new(|state, sid, target, device| {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     let mut windows = state
                         .opencode_native
@@ -1244,7 +1282,7 @@ impl CreateTaskHub {
                         .map(|view| (view, window.identity))
                         .map_err(|e| e.code.to_string())
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     let _ = (state, sid, target, device);
                     Err("unsupported platform".into())
@@ -1280,62 +1318,66 @@ impl CreateTaskHub {
                     Err("INJECT_STRICT_UNSUPPORTED: 当前平台无严格 PID 控制台注入面".to_string())
                 }
             }),
-            observer_ready: Box::new(|pid, creation_ms| {
-                #[cfg(windows)]
+            observer_ready: Box::new(|pid, creation_raw| {
+                #[cfg(any(windows, target_os = "macos"))]
                 {
-                    let Some(ms) = (creation_ms / 10_000).checked_sub(11_644_473_600_000) else {
+                    let Some(ms) =
+                        crate::services::opencode_native::process_creation_to_unix_ms(creation_raw)
+                    else {
                         return false;
                     };
-                    creation_ms != 0
+                    creation_raw != 0
                         && crate::services::opencode_native::process_creation(pid)
-                            == Some(creation_ms)
+                            == Some(creation_raw)
                         && crate::monitor::opencode_observation::windows_creation_observer_ready(
                             pid, ms,
                         )
                         && crate::services::opencode_native::process_creation(pid)
-                            == Some(creation_ms)
+                            == Some(creation_raw)
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
-                    let _ = (pid, creation_ms);
+                    let _ = (pid, creation_raw);
                     false
                 }
             }),
-            opened_probe: Box::new(|pid, creation_ms, sid| {
-                #[cfg(windows)]
+            opened_probe: Box::new(|pid, creation_raw, sid| {
+                #[cfg(any(windows, target_os = "macos"))]
                 {
-                    let ms = (creation_ms / 10_000).checked_sub(11_644_473_600_000)?;
-                    if creation_ms == 0
+                    let ms = crate::services::opencode_native::process_creation_to_unix_ms(
+                        creation_raw,
+                    )?;
+                    if creation_raw == 0
                         || crate::services::opencode_native::process_creation(pid)
-                            != Some(creation_ms)
+                            != Some(creation_raw)
                     {
                         return None;
                     }
                     let result = crate::monitor::opencode_observation::windows_opened_session_for(
                         pid, ms, sid,
                     )?;
-                    (crate::services::opencode_native::process_creation(pid) == Some(creation_ms))
+                    (crate::services::opencode_native::process_creation(pid) == Some(creation_raw))
                         .then_some(result)
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
-                    let _ = (pid, creation_ms, sid);
+                    let _ = (pid, creation_raw, sid);
                     None
                 }
             }),
-            window_identity_verify: Box::new(|pid, creation_filetime, sid, expected| {
-                #[cfg(windows)]
+            window_identity_verify: Box::new(|pid, creation_raw, sid, expected| {
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     crate::monitor::opencode_observation::windows_opened_identity_matches(
                         pid,
-                        creation_filetime,
+                        creation_raw,
                         sid,
                         expected,
                     )
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
-                    let _ = (pid, creation_filetime, sid, expected);
+                    let _ = (pid, creation_raw, sid, expected);
                     false
                 }
             }),
@@ -4076,12 +4118,12 @@ pub(crate) fn start_opencode_outbox_at_epoch(
             .resume_outbox_at_epoch(sessions, listener_token, epoch);
         return;
     }
-    // 写 worker 就绪绑定本次监听：没有已发布监听令牌就不启动，换代即退出。
-    #[cfg(windows)]
+    // 写 worker 就绪绑定本次监听：Windows / macOS 共用令牌约束，没有已发布监听令牌就回落/不启动。
+    #[cfg(any(windows, target_os = "macos"))]
     state
         .opencode_native
         .start_outbox_for_listener(sessions, listener_token);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = listener_token;
         state.opencode_native.start_outbox(sessions);
@@ -4313,9 +4355,9 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
     run_ordinary_dev_recovery(&state);
     // `serve` 是直接起监听的老入口（不经 start_server_core），它自己预先取令牌，
     // 语义仍是「预留早于 bind」。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let reserved = state.opencode_native.reserve_http_bound_token();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let reserved = 0;
     #[cfg(any(test, feature = "opencode-coordinator-tests"))]
     let (listener, bound_token) =
@@ -4336,13 +4378,30 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
         super::windows_http_drain::AcceptExitGuard::new(std::sync::Arc::clone(&listener_tracker));
     // bind 不再自行发布（生产终验统一在 ownership_gate 内完成）；本老入口自己
     // 直接 serve，没有外层终验，因此在此补一次同语义发布以保持原有行为。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !state
         .opencode_native
         .publish_http_listener_once(bound_token)
     {
         return Err("HTTP listener publication token is stale".into());
     }
+    #[cfg(target_os = "macos")]
+    struct MacosListenerRevokeGuard {
+        hub: Arc<crate::services::opencode_native::NativeHub>,
+        token: u64,
+    }
+    #[cfg(target_os = "macos")]
+    impl Drop for MacosListenerRevokeGuard {
+        fn drop(&mut self) {
+            self.hub.stop_outbox_for_listener(self.token);
+            self.hub.revoke_http_bound_token(self.token);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _macos_listener_guard = MacosListenerRevokeGuard {
+        hub: Arc::clone(&state.opencode_native),
+        token: bound_token,
+    };
     #[cfg(windows)]
     let _http_guard =
         HttpBoundGuard::new(Arc::clone(&state.opencode_native), bound_token).activate()?;
@@ -4369,7 +4428,13 @@ pub async fn serve(bind: &str, port: u16, state: Arc<RemoteState>) -> Result<(),
     let _ = bound_token;
     #[cfg(windows)]
     let result = serve_on(listener, router_with_static(state), serve_control).await;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let result = serve_on(
+        listener,
+        lifecycle_router(router_with_static(state), bound_token),
+    )
+    .await;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = serve_on(listener, router_with_static(state)).await;
     #[cfg(windows)]
     super::windows_http_drain::unregister_serve_control(bound_token);
@@ -4397,6 +4462,7 @@ pub(crate) fn test_remote_state_with_native_hub(
         }),
         board_snapshot_source: Some(Box::new(|| {
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: crate::session::SessionsResponse {
                     sessions: Vec::new(),
                     total_count: 0,
@@ -4826,10 +4892,440 @@ pub(crate) mod tests {
         std::sync::Arc::new(CreateTaskHub::stub())
     }
 
+    fn board_payload(count: u32) -> crate::session::SessionsResponse {
+        let sessions: Vec<_> = (1..=count)
+            .map(|n| {
+                inj_sess(
+                    &format!("s{n}"),
+                    crate::session::AgentType::Claude,
+                    n,
+                    crate::session::SessionStatus::Idle,
+                )
+            })
+            .collect();
+        crate::session::SessionsResponse {
+            total_count: sessions.len(),
+            sessions,
+            waiting_count: 0,
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_board_snapshot_mobile_snapshot_w1_to_w5() {
+        use crate::adapter::scan_bus;
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source =
+            Some(Box::new(scan_bus::current_board_snapshot));
+        persist_device(&state, "r3");
+        let app = router(state);
+        let a = (11, "boot-a", "ses_a");
+        let b = (22, "boot-b", "ses_b");
+        let shared = (22, "boot-b", "ses_a");
+        for (input, count) in [
+            (vec![a, a], 1),
+            (vec![a, b], 2),
+            (vec![a, shared], 2),
+            (vec![shared], 1),
+            (vec![], 0),
+        ] {
+            let frame = scan_bus::publish_window_fixture(&input);
+            let desktop = serde_json::json!(scan_bus::current_snapshot_read());
+            let get = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    "/m/api/v1/sessions",
+                    Some("mam_device=r3"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(get.status(), 200);
+            let get: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+            let sse = app
+                .clone()
+                .oneshot(req("GET", "/m/api/v1/events", Some("mam_device=r3"), None))
+                .await
+                .unwrap();
+            let sse = next_frame(&mut sse.into_body()).await;
+            let sse: serde_json::Value =
+                serde_json::from_str(sse.strip_prefix("event: snapshot\ndata: ").unwrap()).unwrap();
+            for v in [&desktop, &get, &sse] {
+                assert_eq!(v["version"], frame.version);
+            }
+            let keys = |v: &serde_json::Value| {
+                assert_eq!(v["totalCount"], count);
+                let rows = v["sessions"].as_array().unwrap();
+                assert_eq!(rows.len(), count);
+                rows.iter()
+                    .map(|r| {
+                        assert_eq!(r["summaryState"], "unknown");
+                        serde_json::json!([
+                            r["id"],
+                            r["pid"],
+                            r["windowIdentity"],
+                            r["windowCreationKey"],
+                            r["windowRevision"],
+                            r["status"],
+                            r["runtimeStateKnown"],
+                            r["summaryState"],
+                            r["title"],
+                            r["lastMessage"]
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let desktop_keys = keys(&desktop["data"]);
+            let get_keys = keys(&get);
+            let sse_keys = keys(&sse);
+            assert_eq!(desktop_keys, get_keys);
+            assert_eq!(get_keys, sse_keys);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_board_snapshot_mobile_snapshot_sse_updates_and_disconnect() {
+        use crate::adapter::scan_bus;
+        use crate::session::SessionStatus;
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source =
+            Some(Box::new(scan_bus::current_board_snapshot));
+        persist_device(&state, "r3");
+        let app = router(state.clone());
+        let a = (31, "a", "ses_X");
+        let b = (32, "b", "ses_X");
+        let first = scan_bus::publish_window_fixture(&[a, b]);
+        let mut body = app
+            .clone()
+            .oneshot(req("GET", "/m/api/v1/events", Some("mam_device=r3"), None))
+            .await
+            .unwrap()
+            .into_body();
+        async fn read(body: &mut Body) -> serde_json::Value {
+            let text = tokio::time::timeout(Duration::from_secs(2), next_frame(body))
+                .await
+                .expect("变更后应收到完整帧");
+            serde_json::from_str(text.strip_prefix("event: snapshot\ndata: ").unwrap()).unwrap()
+        }
+        let initial = read(&mut body).await;
+        assert_eq!(initial["version"], first.version);
+        assert_eq!(initial["sessions"][1]["summaryState"], "unknown");
+        use crate::adapter::opencode::OpenCodeSummaryState;
+        // 唯一变化是摘要证据，时间、正文和忙闲均未变，仍须唤醒 watch。
+        for summary in [
+            OpenCodeSummaryState::Empty,
+            OpenCodeSummaryState::NoText,
+            OpenCodeSummaryState::Unknown,
+        ] {
+            let frame = scan_bus::publish_window_fixture_with(&[a, b], |_, windows| {
+                windows.active[1].summary_state = summary;
+            });
+            let event = read(&mut body).await;
+            assert_eq!(event["version"], frame.version);
+            assert_eq!(event["sessions"][0]["summaryState"], "unknown");
+            assert_eq!(
+                event["sessions"][1]["summaryState"],
+                serde_json::json!(summary)
+            );
+            assert_eq!(event["sessions"][1]["windowRevision"], frame.version);
+        }
+        let publish = |title: &str, message: &str, status| {
+            scan_bus::publish_window_fixture_with(&[a, b], |rows, windows| {
+                rows[1].title = Some(title.into());
+                rows[1].last_message = Some(message.into());
+                rows[1].status = status;
+                windows.active[1].runtime_state_known = true;
+                windows.active[1].summary_state = OpenCodeSummaryState::Text;
+            })
+        };
+        for (title, message, status) in [
+            ("题目", "消息", SessionStatus::Processing),
+            ("新题目", "消息", SessionStatus::Processing),
+            ("新题目", "新消息", SessionStatus::Processing),
+            ("新题目", "新消息", SessionStatus::Idle),
+        ] {
+            let frame = publish(title, message, status.clone());
+            let event = read(&mut body).await;
+            let get = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    "/m/api/v1/sessions",
+                    Some("mam_device=r3"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let get: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+            let desktop = serde_json::json!(scan_bus::current_snapshot_read());
+            for value in [&event, &get, &desktop["data"]] {
+                let rows = &value["sessions"];
+                assert_eq!(rows[0]["runtimeStateKnown"], false);
+                assert_eq!(rows[1]["runtimeStateKnown"], true);
+                assert_eq!(rows[0]["summaryState"], "unknown");
+                assert_eq!(rows[1]["summaryState"], "text");
+                assert_eq!(rows[1]["title"], title);
+                assert_eq!(rows[1]["lastMessage"], message);
+                assert_eq!(rows[1]["status"], serde_json::json!(status));
+                assert_eq!(rows[1]["windowRevision"], frame.version);
+                assert_eq!(
+                    rows[1]["windowIdentity"],
+                    first.opencode_windows.active[1].identity
+                );
+            }
+        }
+        // watch 合并多个尚未消费的变更，重读时取最新帧。
+        publish("中间帧", "消息", SessionStatus::Processing);
+        let latest = publish("最后一帧", "消息", SessionStatus::Idle);
+        assert_eq!(read(&mut body).await["version"], latest.version);
+        let lost = scan_bus::publish_window_fixture_with(&[], |_, windows| {
+            let view = crate::monitor::opencode_observation::ObservationView {
+                unstable: true,
+                ..Default::default()
+            };
+            windows.active.clear();
+            crate::monitor::opencode_parser::retain_disconnected(
+                windows,
+                &Default::default(),
+                &view,
+                2002,
+                &latest,
+            );
+        });
+        let event = read(&mut body).await;
+        assert_eq!(event["version"], lost.version);
+        assert_eq!(event["totalCount"], 0);
+        assert_eq!(event["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(event["sessions"][1]["title"], "最后一帧");
+        assert_eq!(event["sessions"][1]["windowDisconnected"], true);
+        assert_eq!(event["sessions"][1]["summaryState"], "text");
+        assert_eq!(event["sessions"][1]["runtimeStateKnown"], false);
+        let replacement = scan_bus::publish_window_fixture(&[(32, "new", "ses_X")]);
+        let event = read(&mut body).await;
+        assert_eq!(event["version"], replacement.version);
+        assert_ne!(
+            event["sessions"][0]["windowIdentity"],
+            first.opencode_windows.active[1].identity
+        );
+        assert!(event["sessions"][0]["title"].is_null());
+        assert_eq!(event["sessions"][0]["summaryState"], "unknown");
+        let old = crate::remote::watcher::TransitionEvent {
+            session_id: "ses_X".into(),
+            agent_type: "opencode".into(),
+            from: "idle".into(),
+            to: "processing".into(),
+            project_name: "p".into(),
+            last_message: Some("迟到".into()),
+            flap_from_subagent_activity: false,
+            dsh_instance_id: None,
+            window_creation: Some(first.window_creations[&32]),
+            pid: Some(32),
+            snapshot_version: Some(first.version),
+            ts: 1,
+            scan_epoch: 1,
+            source_pid: 32,
+        };
+        // 漏掉一批边沿时，补当前冻结帧；它没有内容变化，故没有 watch 唤醒。
+        let refreshed = scan_bus::publish_window_fixture(&[(32, "new", "ses_X")]);
+        for _ in 0..70 {
+            state.watcher_tx.send(old.clone()).unwrap();
+        }
+        assert_eq!(read(&mut body).await["version"], refreshed.version);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), body.frame())
+                .await
+                .is_err()
+        );
+        scan_bus::reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_board_snapshot_fix1_late_same_version_edges_survive_window_full_frame() {
+        use crate::adapter::scan_bus;
+        use crate::session::{AgentType, SessionStatus};
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source =
+            Some(Box::new(scan_bus::current_board_snapshot));
+        persist_device(&state, "f1");
+        let publish = |title: &str, status: SessionStatus| {
+            scan_bus::publish_window_fixture_with(
+                &[(31, "a", "ses_a"), (34, "b2", "ses_a")],
+                |rows, windows| {
+                    rows[0].title = Some(title.to_owned());
+                    // 第二行模拟旧 B2，只携带本轮进程事实，不给原窗身份。
+                    windows.active.retain(|w| w.pid != 34);
+                    rows[1].status = status.clone();
+                    rows.push(inj_sess("other", AgentType::Claude, 33, status));
+                },
+            )
+        };
+        let first = publish("old", SessionStatus::Processing);
+        let mut body = router(state.clone())
+            .oneshot(req("GET", "/m/api/v1/events", Some("mam_device=f1"), None))
+            .await
+            .unwrap()
+            .into_body();
+        assert!(next_frame(&mut body).await.starts_with("event: snapshot"));
+        let current = publish("new", SessionStatus::Idle);
+        let update = next_frame(&mut body).await;
+        assert!(update.starts_with("event: snapshot") && update.contains("new"));
+        let frame: serde_json::Value =
+            serde_json::from_str(update.strip_prefix("event: snapshot\ndata: ").unwrap()).unwrap();
+        for value in [
+            &frame,
+            &serde_json::json!(scan_bus::current_snapshot_read())["data"],
+        ] {
+            assert_eq!(value["sessions"][0]["summaryState"], "unknown");
+            assert!(value["sessions"][1].get("summaryState").is_none());
+            assert!(value["sessions"][2].get("summaryState").is_none());
+        }
+        for (agent, sid, pid, creation) in [
+            ("claude", "other", 33, None),
+            ("opencode", "ses_a", 34, Some(current.window_creations[&34])),
+        ] {
+            for version in [first.version, current.version] {
+                state
+                    .watcher_tx
+                    .send(crate::remote::watcher::TransitionEvent {
+                        session_id: sid.into(),
+                        agent_type: agent.into(),
+                        from: "processing".into(),
+                        to: "idle".into(),
+                        project_name: "P".into(),
+                        last_message: None,
+                        flap_from_subagent_activity: false,
+                        dsh_instance_id: None,
+                        window_creation: creation,
+                        pid: Some(pid),
+                        snapshot_version: Some(version),
+                        ts: 1,
+                        scan_epoch: 1,
+                        source_pid: pid,
+                    })
+                    .unwrap();
+            }
+            let text = tokio::time::timeout(Duration::from_secs(1), next_frame(&mut body))
+                .await
+                .expect("同版边沿不能被补帧吞掉");
+            let event: serde_json::Value =
+                serde_json::from_str(text.strip_prefix("event: transition\ndata: ").unwrap())
+                    .unwrap();
+            assert_eq!(event["snapshotVersion"], current.version);
+            assert_eq!(event["sessionId"], sid);
+            if let Some(creation) = creation {
+                assert_eq!(event["windowCreationKey"], creation.to_string());
+            }
+        }
+        scan_bus::reset_for_test();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r3_board_snapshot_refuses_conflicting_source_and_keeps_b2() {
+        use crate::adapter::scan_bus;
+        let _guard = scan_bus::test_guard();
+        scan_bus::reset_for_test();
+        scan_bus::publish_window_fixture(&[(12, "a", "ses_X")]);
+        let mut frame = scan_bus::current_board_snapshot();
+        let original = frame.clone();
+        *frame.window_creations.get_mut(&12).unwrap() += 1;
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source =
+            Some(Box::new(move || frame.clone()));
+        persist_device(&state, "r3");
+        let app = router(state);
+        let bad = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/sessions",
+                Some("mam_device=r3"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 503);
+        let bad = app
+            .oneshot(req("GET", "/m/api/v1/events", Some("mam_device=r3"), None))
+            .await
+            .unwrap();
+        assert!(bad.into_body().frame().await.is_none());
+        let mut frame = original;
+        let mut b2 = frame.data.sessions[0].clone();
+        b2.pid = 13;
+        b2.title = Some("本机 B2".into());
+        frame.data.sessions.push(b2);
+        frame.data.total_count += 1;
+        frame.window_creations.insert(13, 991);
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().board_snapshot_source =
+            Some(Box::new(move || frame.clone()));
+        persist_device(&state, "r3");
+        let get = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/sessions",
+                Some("mam_device=r3"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let get: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(get["totalCount"], 2);
+        assert!(get["sessions"][0]["windowIdentity"].is_string());
+        assert_eq!(get["sessions"][0]["summaryState"], "unknown");
+        assert!(get["sessions"][1].get("summaryState").is_none());
+        assert_eq!(get["sessions"][1]["windowCreationKey"], "991");
+        assert!(get["sessions"][1].get("windowIdentity").is_none());
+        assert_eq!(get["sessions"][1]["title"], "本机 B2");
+        // 一个先被过滤的旧行会改变后续下标，原窗摘要必须跟随过滤后的冻结行。
+        let mut filtered = scan_bus::current_board_snapshot();
+        filtered.opencode_windows.active[0].summary_state =
+            crate::adapter::opencode::OpenCodeSummaryState::NoText;
+        let mut hidden = filtered.data.sessions[0].clone();
+        hidden.id = "hidden".into();
+        hidden.pid = 14;
+        filtered.data.sessions.insert(0, hidden);
+        filtered.data.total_count += 1;
+        filtered.window_creations.insert(14, 992);
+        let mut state = test_state();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.board_hidden_ids = Box::new(|| vec!["hidden".into()]);
+        inner.board_snapshot_source = Some(Box::new(move || filtered.clone()));
+        persist_device(&state, "r3");
+        let get = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/sessions",
+                Some("mam_device=r3"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let filtered: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(filtered["totalCount"], 1);
+        assert_eq!(filtered["sessions"][0]["pid"], 12);
+        assert_eq!(filtered["sessions"][0]["summaryState"], "noText");
+        scan_bus::reset_for_test();
+    }
+
     #[tokio::test]
     async fn gate_403_matrix_and_pin_pair_flow() {
         let mut state = test_state();
-        seed_board_snapshot_from_display(&mut state);
+        seed_board_snapshot(&mut state, board_payload(7), 37);
         let app = crate::remote::server::router(state);
         // 1) 无 cookie 访问 sessions → 403（请求无 Host 头：Host 早已不参与放行——
         //    零豁免后无论 Host 是什么、来源是不是回环都 403，不变量 G1）
@@ -4930,14 +5426,10 @@ pub(crate) mod tests {
             Some("no-store"),
             "sessions 响应必须带 Cache-Control: no-store"
         );
-        // Windows 合成看板按真实行重算计数；夹具默认源无行进合成时计数为 0。
-        #[cfg(windows)]
-        let expected_count = 0;
-        #[cfg(not(windows))]
-        let expected_count = 7;
-        assert!(body_string(r)
-            .await
-            .contains(&format!("\"totalCount\":{expected_count}")));
+        let payload: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(payload["totalCount"], 7);
+        assert_eq!(payload["sessions"][6]["id"], "s7");
+        assert_eq!(payload["version"], 37);
         // 5) PIN 重放再配对 → 仍 200（与旧一次性 token 语义相反：访问密码常驻，
         //    同指纹重绑命中旧行——不新增设备）
         let r = app
@@ -5748,13 +6240,10 @@ pub(crate) mod tests {
             board_snapshot_source: Some(Box::new(|| {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 crate::adapter::scan_bus::RemoteSessionSnapshot {
-                    data: crate::session::SessionsResponse {
-                        sessions: vec![],
-                        total_count: 42,
-                        waiting_count: 0,
-                    },
+                    opencode_windows: Default::default(),
+                    data: board_payload(42),
                     window_creations: Default::default(),
-                    version: 0,
+                    version: 1042,
                 }
             })),
             fresh_session_snapshot: Box::new(move |_| {
@@ -5873,12 +6362,10 @@ pub(crate) mod tests {
         let light_elapsed = start.elapsed();
         let r = scan.await.unwrap();
         assert_eq!(r.status(), 200);
-        // 本用例锁「扫描不阻塞 runtime」；计数口径按平台（Windows 由行重算）。
-        let body = body_string(r).await;
-        #[cfg(not(windows))]
-        assert!(body.contains("\"totalCount\":42"));
-        #[cfg(windows)]
-        assert!(body.contains("\"totalCount\""));
+        let payload: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(payload["totalCount"], 42);
+        assert_eq!(payload["sessions"][41]["id"], "s42");
+        assert_eq!(payload["version"], 1042);
         assert!(
             light_elapsed < std::time::Duration::from_millis(150),
             "阻塞扫描期间轻量任务被推迟了 {light_elapsed:?}——session_source 未走 spawn_blocking"
@@ -5914,6 +6401,7 @@ pub(crate) mod tests {
         let snapshot = Arc::get_mut(state).expect("播种前 RemoteState 不得共享");
         snapshot.board_snapshot_source = Some(Box::new(move || {
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: data.clone(),
                 window_creations: Default::default(),
                 version,
@@ -6086,15 +6574,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sse_events_streams_snapshot_then_transitions() {
         let mut state = test_state();
-        seed_board_snapshot(
-            &mut state,
-            crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
-            },
-            41,
-        );
+        seed_board_snapshot(&mut state, board_payload(7), 41);
         persist_device(&state, "ev");
         let app = router(state.clone());
         let r = app
@@ -6120,15 +6600,11 @@ pub(crate) mod tests {
             first.starts_with("event: snapshot\n"),
             "首帧必须是 snapshot 事件，实际 {first:?}"
         );
-        // Windows 合成看板按真实行重算计数：空夹具 = 0；其它平台沿用注入响应。
-        #[cfg(windows)]
-        let expected_count = 0;
-        #[cfg(not(windows))]
-        let expected_count = 7;
-        assert!(
-            first.contains(&format!("\"totalCount\":{expected_count}")),
-            "首帧会话内容必须来自夹具（计数按平台口径），实际 {first:?}"
-        );
+        let payload: serde_json::Value =
+            serde_json::from_str(first.strip_prefix("event: snapshot\ndata: ").unwrap()).unwrap();
+        assert_eq!(payload["totalCount"], 7);
+        assert_eq!(payload["sessions"][0]["id"], "s1");
+        assert_eq!(payload["sessions"][6]["id"], "s7");
         assert!(
             first.contains("\"version\":41"),
             "首帧版本必须精确来自夹具，实际 {first:?}"
@@ -6214,6 +6690,7 @@ pub(crate) mod tests {
                 .recv()
                 .expect("测试必须释放快照屏障");
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 0,
@@ -6454,6 +6931,7 @@ pub(crate) mod tests {
             started_tx.send(()).expect("通知夹具已进入");
             release_rx.lock().unwrap().recv().expect("释放夹具快照");
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 7,

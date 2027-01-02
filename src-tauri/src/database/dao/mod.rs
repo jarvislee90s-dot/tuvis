@@ -37,6 +37,7 @@ pub mod inject_relay_barrier;
 pub mod opencode_action_arbitration;
 pub mod opencode_action_timings;
 pub mod opencode_actions;
+pub(crate) mod opencode_bridge_retired;
 pub(crate) mod opencode_creates;
 pub mod opencode_outbox;
 pub mod opencode_pinned_windows;

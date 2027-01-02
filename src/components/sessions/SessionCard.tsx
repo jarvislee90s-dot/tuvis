@@ -17,6 +17,7 @@ import { useSessionJump } from "@/hooks/useSessionJump";
 import { AGENT_BADGE, getAgentLabel } from "@/lib/agentBadge";
 import { sessionTitleOrUndefined } from "@/lib/sessionTitle";
 import { RESUME_CAPABLE_TOOLS, sessionOpen } from "@/lib/api/session";
+import { displaySessionSummary, displaySessionTitle, hasKnownStatus } from "@/lib/sessionWindow";
 import type { Session } from "@/types/session";
 
 function formatRuntime(lastActivityAt: string, t: (key: string) => string): string {
@@ -54,13 +55,17 @@ export function truncateProjectName(name: string, budget = 15): string {
 
 export function SessionCard({
   session,
+  showWindowPid = false,
   pairingAmbiguous = false,
 }: {
   session: Session;
+  showWindowPid?: boolean;
   /** 同工具同项目双开：卡片信息（状态/最后消息）可能互换的提示角标（issue #48） */
   pairingAmbiguous?: boolean;
 }) {
   const { t } = useTranslation();
+  const displayTitle = displaySessionTitle(session, t);
+  const title = displayTitle || session.id?.slice(0, 8);
   const queryClient = useQueryClient();
   const badge = AGENT_BADGE[session.agentType];
   const Icon = badge.Icon;
@@ -89,7 +94,8 @@ export function SessionCard({
           ? await invoke<SessionMutationOutcome>("dismiss_session_card", {
               agentType: session.agentType,
               sessionId: session.id,
-              status: session.status,
+              status: hasKnownStatus(session) ? session.status : "unknown",
+              windowIdentity: session.windowIdentity,
               instanceId: session.dshInstanceId,
             })
           : await invoke<SessionMutationOutcome>("mark_session_read", {
@@ -158,7 +164,7 @@ export function SessionCard({
           // ——三行（标题/会话名/正文）之间的空行就是它垫出来的；改为 gap-2 统一 8px，
           // 行内 mb 全部移除，避免 margin 叠在 gap 上
           "group hover:bg-accent/50 @container relative flex cursor-pointer flex-col gap-2 border p-3 transition-colors",
-          session.status === "waiting" && "border-red-500/40",
+          hasKnownStatus(session) && session.status === "waiting" && "border-red-500/40",
           !session.jumpSupported && "cursor-default opacity-80"
         )}
         onClick={handleClick}
@@ -209,7 +215,15 @@ export function SessionCard({
           {/* 状态指示区：状态灯与未读合并为单一指示（未读时绿点加光环，不再渲染独立小绿点） */}
           <div className="flex shrink-0 items-center gap-1.5">
             <div className="relative" title={session.unread ? t("sessions.unread") : undefined}>
-              <StatusLight status={session.status} size="sm" />
+              {hasKnownStatus(session) ? (
+                <StatusLight status={session.status} size="sm" />
+              ) : (
+                <span className="text-muted-foreground text-xs">
+                  {t(
+                    session.windowDisconnected ? "sessions.disconnected" : "sessions.statusUnknown"
+                  )}
+                </span>
+              )}
               {session.unread && (
                 <span
                   className="pointer-events-none absolute -inset-1 rounded-full ring-2 ring-emerald-400/80"
@@ -218,6 +232,7 @@ export function SessionCard({
               )}
             </div>
             <button
+              disabled={session.windowDisconnected}
               onClick={handleClose}
               className="text-muted-foreground hover:bg-muted hover:text-foreground rounded p-0.5"
               title={session.unread ? t("sessions.markRead") : t("sessions.dismissCard")}
@@ -231,22 +246,27 @@ export function SessionCard({
         {/* 第二行：会话标题尾巴——独立整行展示，截断加省略号 + title 全文悬停。
             二轮实机反馈 ①（2026-10-27）：加粗（font-semibold）拉近（mb-2→mb-1）——
             会话名是卡片的主要可读内容，预览行距同步收紧（mb-2→mb-1.5），三行更紧凑 */}
-        {(session.title || session.id || "").trim() !== "" && (
+        {(displayTitle || session.id || "").trim() !== "" && (
           <div
             className="text-muted-foreground truncate font-mono text-xs font-semibold"
-            title={session.title || session.id.slice(0, 8)}
+            title={title}
           >
-            {session.title || session.id.slice(0, 8)}
+            {title}
           </div>
         )}
 
         {/* 中间：最后消息预览（二轮实机反馈 ①：mb-2→mb-1.5，其余不动） */}
         <p className="text-muted-foreground line-clamp-2 min-h-[2.5rem] text-xs">
-          {session.lastMessage || t("sessions.noMessage")}
+          {displaySessionSummary(session, t) || t("sessions.noMessage")}
         </p>
 
         {/* 底部：CPU + PID + 运行时长 */}
-        <div className="text-muted-foreground flex items-center gap-3 text-xs">
+        <div
+          className={cn(
+            "text-muted-foreground flex items-center gap-3 text-xs",
+            showWindowPid && "flex-wrap gap-y-1"
+          )}
+        >
           <span className="flex items-center gap-1">
             <Cpu className="h-3 w-3" />
             {session.cpuUsage.toFixed(1)}%
@@ -255,6 +275,11 @@ export function SessionCard({
             <Clock className="h-3 w-3" />
             {formatRuntime(session.lastActivityAt, t)}
           </span>
+          {showWindowPid && (
+            <span className="whitespace-nowrap tabular-nums">
+              {t("mobile.status.windowLabel", { pid: session.pid })}
+            </span>
+          )}
           {session.activeSubagentCount > 0 && (
             <span className="flex items-center gap-1">
               <Bot className="h-3 w-3" />
@@ -267,7 +292,7 @@ export function SessionCard({
           <button
             type="button"
             data-testid="session-open"
-            disabled={resumeReason !== null}
+            disabled={resumeReason !== null || session.windowDisconnected}
             title={resumeReason ?? t("resume.open")}
             aria-label={resumeReason ?? t("resume.open")}
             onClick={handleResumeOpen}

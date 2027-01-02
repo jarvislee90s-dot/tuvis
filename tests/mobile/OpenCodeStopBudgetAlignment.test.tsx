@@ -91,7 +91,8 @@ describe("停止入口仅对当前 running 视图开放", () => {
     await screen.findByTestId("native-load-error");
 
     expect(screen.getByTestId("native-messages-toggle")).toBeInTheDocument();
-    expect(screen.queryByTestId("native-stop")).not.toBeInTheDocument();
+    // P1-4：已兼容但刷新失败临时受阻时保留置灰的停止按钮并说明原因。
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
   });
 
   it("running 时回执在途的快速双击只发送一次停止 POST", async () => {
@@ -168,6 +169,12 @@ function nativeView(runtimeState: string): PublicNativeView {
       retract: { allowed: true, evidence: "contract: inbox delete", reasonCode: null },
       stop_session: { allowed: true, evidence: "contract: interrupt", reasonCode: null },
       set_agent: { allowed: true, evidence: "contract: agent", reasonCode: null },
+    },
+    operationDecisions: {
+      send: { compatibility: "supported", allowed: true, reasonCode: null },
+      retract: { compatibility: "supported", allowed: true, reasonCode: null },
+      stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
+      set_agent: { compatibility: "supported", allowed: true, reasonCode: null },
     },
     messages: [],
     pending: [],

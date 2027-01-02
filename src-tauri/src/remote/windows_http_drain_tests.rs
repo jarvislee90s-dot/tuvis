@@ -386,6 +386,7 @@ impl ProductionFixture {
         state.dsh_console_mount = Some(Arc::new(crate::remote::console_mount::ConsoleMount::new()));
         state.board_snapshot_source = Some(Box::new(move || {
             crate::adapter::scan_bus::RemoteSessionSnapshot {
+                opencode_windows: Default::default(),
                 data: crate::session::SessionsResponse {
                     sessions: Vec::new(),
                     total_count: 0,

@@ -24,6 +24,19 @@ const mk = (id: string, status: Session["status"], over: Partial<Session> = {}):
 });
 
 describe("computePetStatus", () => {
+  it("逐窗内容：桌宠原窗未知题头不露 SID，排序、事件和无窗题头保持原样", () => {
+    const original = mk("aaaaa1234", "waiting", { agentType: "opencode", windowIdentity: "a" });
+    const legacy = mk("bbbb12345", "waiting", { agentType: "opencode" });
+    const first = computePetStatus([legacy, original], null, 0);
+    expect(first.cards.map((c) => c.id)).toEqual(["opencode:a:aaaaa1234", legacy.id]);
+    expect(first.cards[0].title).toContain("Title unknown");
+    expect(first.cards[0].title).not.toContain("aaaaa123");
+    expect(first.cards[1].title).toContain("bbbb1234");
+    const next = computePetStatus([{ ...original, title: "Resolved" }], first.state, 1);
+    expect(next.cards[0].title).toContain("Resolved");
+    expect(next.events).toEqual({ newWaiting: [], newCompletion: [] });
+  });
+
   it("灯色映射：waiting红 / 运行三态黄 / idle·finished绿（spec D2）", () => {
     const first = computePetStatus(
       [mk("a", "waiting"), mk("b", "thinking"), mk("c", "idle")],
@@ -158,4 +171,21 @@ describe("computePetStatus", () => {
     );
     expect(second.cards.find((x) => x.id === "c")).toBeUndefined();
   });
+});
+
+it("OpenCode 桌宠按窗跟踪同 SID，未知或断开不触发完成", () => {
+  const a = mk("same", "processing", { agentType: "opencode", windowIdentity: "a" });
+  const b = { ...a, pid: 2, windowIdentity: "b" };
+  const first = computePetStatus([a, b], null, 0);
+  expect(first.cards).toHaveLength(2);
+  const next = computePetStatus(
+    [
+      { ...a, status: "idle" },
+      { ...b, status: "idle", runtimeStateKnown: false },
+    ],
+    first.state,
+    1
+  );
+  expect(next.events.newCompletion).toEqual([first.cards[0].id]);
+  expect(next.cards).toHaveLength(1);
 });

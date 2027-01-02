@@ -2678,6 +2678,9 @@ mod tests {
     ///
     /// **Rust 1.100 格式化**：费用时序中一条声明合并成一行，判据面变为 16129/362972；
     /// 归一化字符数、扫描分类和排除区不变。
+    ///
+    /// **Rust 1.101 Clippy（`unnecessary_lazy_evaluations`）**：`v2/cost_query.rs` 三处
+    /// `.then(|| ...)` 改为 `.then_some(...)`，判据面变为 16129/362981（+9 字符，行数/行为不变）。
     #[test]
     fn scan_face_size_is_pinned() {
         let (mut lines, mut chars) = (0usize, 0usize);
@@ -2688,7 +2691,7 @@ mod tests {
         }
         assert_eq!(
             (lines, chars),
-            (16129, 362972),
+            (16129, 362981),
             "判据面尺寸变了（实测 {lines} 行 / {chars} 字符）：本用例是**声明 = 实际**的钉子——\
              先弄清面为什么变（新增文件？改了排除区标记？动了生产代码？），再同步本常量、\
              本轮扫描面说明与相关的判据锁注释"

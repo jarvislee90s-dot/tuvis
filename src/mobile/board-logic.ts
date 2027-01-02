@@ -238,6 +238,15 @@ export function statusLabel(s: string): string {
 }
 // 注：横幅文案回归锁（测试断言六值穷尽），防格式化时漏加状态
 
+/** 已版本化的原窗必须有明确运行态。旧版无修订的卡片保留原有展示兼容。 */
+export function unknownWindow(s: Session): boolean {
+  return (
+    s.windowIdentity !== undefined &&
+    (s.windowDisconnected === true ||
+      !(s.runtimeStateKnown ?? (s.windowRevision === undefined && s.lastActivityAt !== "")))
+  );
+}
+
 export function formatTransition(ev: TransitionEvent): string {
   const tool = toolLabel(ev.agentType);
   const from = statusLabel(ev.from);

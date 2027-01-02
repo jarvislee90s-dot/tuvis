@@ -223,10 +223,9 @@ pub(crate) fn ensure_opencode_upload_objects_shape(conn: &Connection) -> rusqlit
     })
 }
 
-/// Windows 逐窗存储惰性迁移：失败只禁用逐窗能力，绝不回退旧 SID 表。
+/// Windows / macOS 逐窗存储惰性迁移：失败只禁用逐窗能力，绝不回退旧 SID 表。
 /// 两表在调用方事务中创建；入口必须在使用前调用并传播错误。
-/// 仅 Windows 逐窗路由 DAO 调用（其它平台不存在逐窗表）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ensure_windows_window_routes_shape(conn: &Connection) -> rusqlite::Result<()> {
     fn ensure(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS main.opencode_windows_window_routes (
@@ -1849,6 +1848,146 @@ fn ensure_opencode_native_objects_in_tx(tx: &Connection) -> rusqlite::Result<()>
             }
         }
     }
+    // T4（A04）、T6（A09）与 WP-6（7B B12）增量列迁移：仅对 OpenCode 专属表追加可空列，
+    // 幂等、不重置暂停态/修订号/占用，且绝不修改 WindowsSendBinding JSON 字节。
+    let additive_columns: [(&str, &str, &str); 13] = [
+        ("opencode_outbox", "frozen_target_json", "TEXT"),
+        ("opencode_outbox", "frozen_scope", "TEXT"),
+        ("opencode_outbox", "frozen_route_version", "INTEGER"),
+        ("opencode_outbox", "frozen_contract_sha256", "TEXT"),
+        ("opencode_outbox", "frozen_object_revision", "TEXT"),
+        ("opencode_outbox", "frozen_capability_revision", "TEXT"),
+        ("opencode_outbox", "previous_turn_id", "TEXT"),
+        ("opencode_outbox", "started_turn_id", "TEXT"),
+        ("opencode_outbox", "turn_terminal_evidence", "TEXT"),
+        ("opencode_outbox", "attribution_track", "TEXT"),
+        ("opencode_native_actions", "capability_revision", "TEXT"),
+        ("opencode_native_actions", "object_revision", "TEXT"),
+        ("opencode_native_actions", "attribution_track", "TEXT"),
+    ];
+    for (table, column, sql_type) in additive_columns {
+        if !column_status(tx, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE main.{table} ADD COLUMN {column} {sql_type}"
+            ))?;
+        }
+    }
+    // D24：旧行没有可信的上游归属或派发次序。只加可空伴随列，不推算或回填。
+    for (column, kind) in [
+        ("upstream_v1", "TEXT"),
+        ("dispatch_seq_v1", "INTEGER"),
+        ("dispatch_busy_v1", "INTEGER"),
+        ("device_gap_v1", "INTEGER"),
+    ] {
+        if !column_status(tx, "opencode_outbox", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE main.opencode_outbox ADD COLUMN {column} {kind}"
+            ))?;
+            // 仅首次加列时保留已有逐窗队列的升级基线。无逐窗证据、旧预留和
+            // 后续缺损的 NULL 不推算。原窗归属、契约、设备和回合门仍须逐项通过。
+            if column == "device_gap_v1" {
+                tx.execute(
+                    "UPDATE main.opencode_outbox SET device_gap_v1=0
+                     WHERE frozen_scope IS NOT NULL AND command_json IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM main.opencode_native_actions a
+                           WHERE a.action_id=opencode_outbox.action_id AND a.state='queued')",
+                    [],
+                )?;
+            }
+        }
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('opencode_outbox','main')
+             WHERE name=?1 AND upper(type)=?2 AND [notnull]=0 AND pk=0 AND hidden=0 AND dflt_value IS NULL)",
+            [column, kind], |r| r.get(0),
+        )?;
+        if !valid {
+            return Err(shape_invalid("invalid OpenCode dispatch evidence column"));
+        }
+    }
+    // 预留代次随动作成员列追加。拒绝同名错误类型或带默认值的列。
+    if column_status(tx, "opencode_native_actions", "reserve_gap_v1")? && !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('opencode_native_actions','main')
+         WHERE name='reserve_gap_v1' AND upper(type)='INTEGER' AND [notnull]=0 AND pk=0 AND hidden=0 AND dflt_value IS NULL)",
+        [], |r| r.get::<_,bool>(0),
+    )? {
+        return Err(shape_invalid("invalid OpenCode reserve gap column"));
+    }
+    // 旧库的停止目标随动作成员列追加。已有同名异常列须在专属故障域拒绝。
+    for name in [
+        "stop_target_v1",
+        "previous_dispatch_v1",
+        "reserve_writer_v1",
+    ] {
+        if column_status(tx,"opencode_native_actions",name)? && !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('opencode_native_actions','main')
+         WHERE name=?1 AND upper(type)='TEXT' AND [notnull]=0 AND pk=0 AND hidden=0 AND dflt_value IS NULL)",
+        [name],|r|r.get::<_,bool>(0),
+    )? {
+        return Err(shape_invalid("invalid OpenCode action dispatch column"));
+    }
+    }
+    // T5（A05–A08）增量表迁移：持久反例撤销注册表，幂等创建、不重置任何既有数据。
+    match main_object_kind(tx, "opencode_native_revocations")? {
+        Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "opencode_native_revocations object name occupied by non-table",
+            ));
+        }
+        None => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS main.opencode_native_revocations (
+                    scope_kind      TEXT NOT NULL CHECK (scope_kind IN ('operation', 'identity')),
+                    platform        TEXT NOT NULL,
+                    launch_form     TEXT NOT NULL,
+                    tui_sha256      TEXT NOT NULL,
+                    service_sha256  TEXT NOT NULL,
+                    contract_sha256 TEXT NOT NULL DEFAULT '',
+                    operation       TEXT NOT NULL DEFAULT '',
+                    reason_code     TEXT NOT NULL,
+                    created_at_ms   INTEGER NOT NULL,
+                    PRIMARY KEY (scope_kind, platform, launch_form, tui_sha256, service_sha256, contract_sha256, operation)
+                );",
+            )?;
+        }
+    }
+    match main_object_kind(tx, "opencode_bridge_registrations")? {
+        Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "opencode_bridge_registrations object name occupied by non-table",
+            ))
+        }
+        None => tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.opencode_bridge_registrations (
+            service_pid      INTEGER NOT NULL,
+            service_creation INTEGER NOT NULL,
+            confirmed        TEXT,
+            revision         TEXT NOT NULL,
+            PRIMARY KEY (service_pid, service_creation)
+        );",
+        )?,
+    }
+    // WP-3（B6）增量表迁移：OpenCode 桥跨重启持久退役代际表，幂等创建。
+    match main_object_kind(tx, "opencode_bridge_retired_incarnations")? {
+        Some(kind) if kind.eq_ignore_ascii_case("table") => {}
+        Some(_) => {
+            return Err(shape_invalid(
+                "opencode_bridge_retired_incarnations object name occupied by non-table",
+            ));
+        }
+        None => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS main.opencode_bridge_retired_incarnations (
+                    service_pid      INTEGER NOT NULL,
+                    service_creation INTEGER NOT NULL,
+                    incarnation      TEXT NOT NULL,
+                    retired_at_ms    INTEGER NOT NULL,
+                    PRIMARY KEY (service_pid, service_creation, incarnation)
+                );",
+            )?;
+        }
+    }
     // 图2 单次状态伴表：复合主键必须恰为 (device_id, request_id) 且两列 NOT NULL。
     // 同名对象不是普通表（表检查已挡 view/virtual）或键序不符 → OpenCode Shape，
     // 该域局部禁用；读口只能得到 unknown，绝不据此给重发许可。
@@ -1934,7 +2073,15 @@ fn ensure_opencode_native_objects_in_tx(tx: &Connection) -> rusqlite::Result<()>
         // 形状校验与运行时复用**同一实现**（列/类型/NOT NULL/主键唯一/BINARY/rowid）。
         ensure_opencode_rebind_evidence_shape(tx)?;
     }
-    let indexes: [(&str, &str, &[&str], bool, &str); 6] = [
+    let indexes: [(&str, &str, &[&str], bool, &str); 7] = [
+        (
+            "idx_opencode_outbox_dispatch_v1",
+            "opencode_outbox",
+            &["upstream_v1", "dispatch_seq_v1"],
+            false,
+            "CREATE INDEX IF NOT EXISTS main.idx_opencode_outbox_dispatch_v1
+             ON opencode_outbox(upstream_v1, dispatch_seq_v1);",
+        ),
         (
             "idx_opencode_outbox_session",
             "opencode_outbox",
@@ -3736,7 +3883,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
              via TEXT NOT NULL DEFAULT '',
              first_paired_at INTEGER NOT NULL DEFAULT 0,
              last_seen_at INTEGER NOT NULL DEFAULT 0,
-             revoked INTEGER NOT NULL DEFAULT 0
+             revoked INTEGER NOT NULL DEFAULT 0,
+             validity_gap INTEGER NOT NULL DEFAULT 0
          );",
     )
     .map_err(|e| format!("MIGRATE_REMOTE_DEVICES_FAIL: 建 remote_devices 失败: {}", e))?;
@@ -3759,6 +3907,15 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("MIGRATE_DEVICE_VIA_FAIL: 迁移设备 via 列失败: {}", e))?;
+    }
+
+    // 0 只表示升级以来未记录过有效期中断。配对不依赖任何工具的表。
+    if !column_exists(conn, "remote_devices", "validity_gap") {
+        conn.execute(
+            "ALTER TABLE remote_devices ADD COLUMN validity_gap INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_DEVICE_VALIDITY_FAIL: 迁移设备有效期中断计数失败: {e}"))?;
     }
 
     // ---- 用量账本（计划①）②：其余列逐列补齐 ----
@@ -4040,6 +4197,55 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.commit().map_err(migration_error)?;
     }
 
+    // 题组摘要独立于旧路形状。旧行保持 NULL，不能用当前页面补写历史证据。
+    if column_exists(conn, "opencode_native_actions", "action_id")
+        && !column_exists(conn, "opencode_native_actions", "answer_context_sha256")
+    {
+        let error =
+            |e| format!("MIGRATE_OPENCODE_ANSWER_CONTEXT_FAIL: 补齐答题上下文摘要失败：{e}");
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(error)?;
+        if !column_exists(&tx, "opencode_native_actions", "answer_context_sha256") {
+            tx.execute(
+                "ALTER TABLE opencode_native_actions ADD COLUMN answer_context_sha256 TEXT",
+                [],
+            )
+            .map_err(error)?;
+        }
+        tx.commit().map_err(error)?;
+    }
+
+    // 在答题列之后追加，保持新库与升级库的列顺序。旧行不回填。
+    let table = "opencode_native_actions";
+    let columns = [
+        ("window_scope_revision", "TEXT"),
+        ("window_scope_version", "INTEGER"),
+        ("stop_target_v1", "TEXT"),
+        ("previous_dispatch_v1", "TEXT"),
+        ("reserve_writer_v1", "TEXT"),
+        ("reserve_gap_v1", "INTEGER"),
+    ];
+    if column_exists(conn, table, "action_id")
+        && columns
+            .iter()
+            .any(|(name, _)| !column_exists(conn, table, name))
+    {
+        let error = |e| format!("MIGRATE_OPENCODE_WINDOW_SCOPE_FAIL: 补齐原窗成员修订失败：{e}");
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(error)?;
+        for (name, kind) in columns {
+            if !column_exists(&tx, table, name) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE main.{table} ADD COLUMN {name} {kind}"
+                ))
+                .map_err(error)?;
+            }
+        }
+        tx.commit().map_err(error)?;
+    }
+
     // #239：新增独占账本由 schema::init 幂等安装；既有同名对象不重建。
     // 在完整迁移后也只核验，不把专属域不兼容升级为共享数据库启动失败。
     if crate::database::schema::verify_windows_stop_attempt_schema(conn).is_err() {
@@ -4052,6 +4258,91 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_queue_recovery_b1c_upgrade_preserves_only_queue_baseline() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c).unwrap();
+        migrate(&c).unwrap();
+        c.execute_batch("ALTER TABLE remote_devices DROP COLUMN validity_gap;
+            ALTER TABLE opencode_native_actions DROP COLUMN reserve_gap_v1;
+            ALTER TABLE opencode_outbox DROP COLUMN device_gap_v1;
+            INSERT INTO remote_devices(id,last_seen_at) VALUES('owner',42);
+            INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at,windows_send_binding)
+            VALUES ('old','owner','s','svc',42,1,'d','send','hash','queued',1,2,'{  }'),
+                   ('reserved','owner','s','svc',42,1,'d','send','hash','not_sent',1,2,NULL);
+            INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count,frozen_scope)
+            VALUES('old','s','{  }','text',0,'window');").unwrap();
+        migrate(&c).unwrap();
+        assert!(c
+            .query_row(
+                "SELECT validity_gap=0 AND last_seen_at=42 FROM remote_devices",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert!(c.query_row("SELECT device_gap_v1=0 AND command_json='{  }' AND windows_send_binding='{  }' FROM opencode_outbox JOIN opencode_native_actions USING(action_id)",[],|r|r.get::<_,bool>(0)).unwrap());
+        c.execute_batch("UPDATE remote_devices SET validity_gap=2; UPDATE opencode_outbox SET device_gap_v1=NULL;").unwrap();
+        migrate(&c).unwrap();
+        assert!(c
+            .query_row("SELECT validity_gap=2 FROM remote_devices", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
+        assert!(c
+            .query_row(
+                "SELECT device_gap_v1 IS NULL FROM opencode_outbox",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert!(c.query_row("SELECT reserve_gap_v1 IS NULL FROM opencode_native_actions WHERE action_id='reserved'", [], |r|r.get::<_,bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn r3_queue_recovery_migration_and_shape_fault() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE opencode_outbox DROP COLUMN upstream_v1;
+             ALTER TABLE opencode_outbox DROP COLUMN dispatch_seq_v1;
+             ALTER TABLE opencode_outbox DROP COLUMN dispatch_busy_v1;
+             INSERT INTO opencode_outbox(action_id,session_id,command_json,text_summary,attachment_count)
+             VALUES('old','s','{  }','old',0);",
+        ).unwrap();
+        for _ in 0..2 {
+            migrate(&conn).unwrap();
+            let untouched: bool = conn
+                .query_row(
+                    "SELECT command_json='{  }' AND upstream_v1 IS NULL AND dispatch_seq_v1 IS NULL
+                   AND dispatch_busy_v1 IS NULL FROM opencode_outbox WHERE action_id='old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(untouched);
+        }
+        conn.execute_batch(
+            "DROP INDEX idx_opencode_outbox_dispatch_v1;
+            ALTER TABLE opencode_outbox DROP COLUMN dispatch_seq_v1;
+            ALTER TABLE opencode_outbox ADD COLUMN dispatch_seq_v1 TEXT;",
+        )
+        .unwrap();
+        assert!(is_opencode_shape_error(
+            &ensure_opencode_native_objects_in_tx(&conn).unwrap_err()
+        ));
+        migrate(&conn).unwrap();
+        assert!(column_status(&conn, "settings", "key").unwrap());
+    }
+
+    #[test]
+    fn r3_queue_recovery_intent_migration_invalid() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE opencode_native_actions DROP COLUMN previous_dispatch_v1; ALTER TABLE opencode_native_actions ADD COLUMN previous_dispatch_v1 INTEGER DEFAULT 0;").unwrap();
+        assert!(is_opencode_shape_error(
+            &ensure_opencode_native_objects_in_tx(&conn).unwrap_err()
+        ));
+    }
 
     #[test]
     fn fresh_inject_queue_schema_passes_full_column_allowlist() {
@@ -4192,12 +4483,82 @@ mod tests {
     }
 
     #[test]
+    fn r3_shared_session_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        let columns = || {
+            conn.prepare(
+                "SELECT name FROM pragma_table_xinfo('opencode_native_actions') ORDER BY cid",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let fresh = columns();
+        assert!(fresh.ends_with(&[
+            "window_scope_revision".to_string(),
+            "window_scope_version".to_string(),
+            "stop_target_v1".to_string(),
+            "previous_dispatch_v1".to_string(),
+            "reserve_writer_v1".to_string(),
+            "reserve_gap_v1".to_string()
+        ]));
+        conn.execute_batch("ALTER TABLE opencode_native_actions DROP COLUMN reserve_gap_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN reserve_writer_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN previous_dispatch_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN stop_target_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN window_scope_version;
+            ALTER TABLE opencode_native_actions DROP COLUMN window_scope_revision;
+            INSERT INTO opencode_native_actions(action_id,device_id,session_id,service_id,runtime_pid,runtime_started_at_ms,directory,operation,payload_sha256,state,created_at,updated_at,windows_send_binding)
+            VALUES ('old-scope','device','session','service',42,100,'dir','send','hash','queued',1,2,'{  }');").unwrap();
+        for _ in 0..2 {
+            migrate(&conn).unwrap();
+            assert_eq!(columns(), fresh);
+            let unchanged:bool=conn.query_row("SELECT window_scope_revision IS NULL AND window_scope_version IS NULL AND stop_target_v1 IS NULL AND previous_dispatch_v1 IS NULL AND reserve_writer_v1 IS NULL AND windows_send_binding='{  }' AND state='queued' FROM opencode_native_actions WHERE action_id='old-scope'",[],|r|r.get(0)).unwrap();
+            assert!(unchanged);
+        }
+    }
+
+    #[test]
+    fn opencode_native_answer_evidence_migration_preserves_old_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn).unwrap();
+        let read_columns = || {
+            conn.prepare("SELECT name,type,[notnull],dflt_value,pk,hidden FROM pragma_table_xinfo('opencode_native_actions') ORDER BY cid").unwrap()
+            .query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let fresh = read_columns();
+        assert!(fresh.contains(&("answer_context_sha256".into(), "TEXT".into(), 0, None, 0, 0)));
+        conn.execute_batch("ALTER TABLE opencode_native_actions DROP COLUMN reserve_gap_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN reserve_writer_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN previous_dispatch_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN stop_target_v1;
+            ALTER TABLE opencode_native_actions DROP COLUMN window_scope_version;
+            ALTER TABLE opencode_native_actions DROP COLUMN window_scope_revision;
+            ALTER TABLE opencode_native_actions DROP COLUMN answer_context_sha256;
+            INSERT INTO opencode_native_actions (action_id, device_id, session_id, service_id, runtime_pid, runtime_started_at_ms,
+              directory, operation, payload_sha256, state, created_at, updated_at)
+            VALUES ('old-answer','device','session','service',42,100,'dir','answer','original','unconfirmed',1,2);").unwrap();
+        for _ in 0..2 {
+            migrate(&conn).unwrap();
+            assert_eq!(read_columns(), fresh);
+            let unchanged:bool=conn.query_row("SELECT payload_sha256='original' AND state='unconfirmed' AND answer_context_sha256 IS NULL AND updated_at=2
+                FROM opencode_native_actions WHERE action_id='old-answer'",[],|r|r.get(0)).unwrap();
+            assert!(unchanged);
+        }
+    }
+
+    #[test]
     fn legacy_shape_warning_does_not_block_native_action_columns_or_backfill_history() {
         let c = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&c).unwrap();
         c.execute_batch(
             "DROP TABLE opencode_action_arbitration;
             ALTER TABLE opencode_native_actions DROP COLUMN permission_rule_json;
+            ALTER TABLE opencode_native_actions DROP COLUMN answer_context_sha256;
             ALTER TABLE opencode_native_actions DROP COLUMN dispatch_epoch;
             ALTER TABLE opencode_native_actions DROP COLUMN windows_send_binding;
             INSERT INTO opencode_native_actions
@@ -4213,6 +4574,7 @@ mod tests {
         ));
         for column in [
             "permission_rule_json",
+            "answer_context_sha256",
             "dispatch_epoch",
             "windows_send_binding",
         ] {
@@ -4222,6 +4584,7 @@ mod tests {
             migrate(&c).unwrap();
             for column in [
                 "permission_rule_json",
+                "answer_context_sha256",
                 "dispatch_epoch",
                 "windows_send_binding",
             ] {

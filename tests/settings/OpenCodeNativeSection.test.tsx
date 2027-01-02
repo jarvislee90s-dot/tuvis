@@ -511,3 +511,198 @@ it("unknown initial plugin state disables remote switch", async () => {
   expect(within(panel).getByTestId("opencode-remote-toggle")).toBeDisabled();
   expect(screen.getByTestId("opencode-native-status")).not.toHaveTextContent(t("statusOff"));
 });
+
+it("warns when a running OpenCode service is still connected with v1 bridge plugin", async () => {
+  remoteStatus.mockResolvedValue({
+    enabled: true,
+    observer: "current",
+    bridge: {
+      ...bridge("current", false),
+      bridge: {
+        attested: false,
+        peerPid: 4242,
+        livePeerCount: 1,
+        v1UpgradeRequired: true,
+      },
+    },
+    issues: [],
+  });
+  render(<OpenCodeNativeSection />);
+  await state("outdated");
+  expect(screen.getByTestId("opencode-native-status")).toHaveTextContent(
+    t("bridge.v1UpgradeRequired")
+  );
+  const panel = await details();
+  expect(within(panel).getByTestId("opencode-bridge-v1-upgrade")).toHaveTextContent(
+    t("bridge.v1UpgradeRequired")
+  );
+  fireEvent.click(within(panel).getByTestId("opencode-remote-advanced"));
+  expect(within(panel).getByTestId("opencode-bridge-peer-count")).toHaveTextContent("1");
+});
+
+it("shows live peer count when multiple v2 peers are connected", async () => {
+  remoteStatus.mockResolvedValue({
+    enabled: true,
+    observer: "current",
+    bridge: {
+      ...bridge("current", false),
+      bridge: {
+        attested: true,
+        peerPid: null,
+        livePeerCount: 2,
+        v1UpgradeRequired: false,
+      },
+    },
+    issues: [],
+  });
+  render(<OpenCodeNativeSection />);
+  await state("ready");
+  const panel = await advanced();
+  expect(within(panel).getByTestId("opencode-bridge-peer-count")).toHaveTextContent("2");
+  expect(within(panel).getByTestId("opencode-bridge-status")).toHaveTextContent("2");
+  expect(within(panel).getByTestId("opencode-bridge-status")).not.toHaveTextContent("PID ?");
+  expect(within(panel).queryByTestId("opencode-bridge-v1-upgrade")).toBeNull();
+});
+
+it("r3_diagnostics separates installed assets, unknown load and stopped listener", async () => {
+  remoteStatus.mockResolvedValue(view(true, "current", "current"));
+  render(<OpenCodeNativeSection />);
+  await state("pending");
+  const panel = await advanced();
+  expect(within(panel).getByTestId("opencode-bridge-listener")).toHaveTextContent(
+    t("bridge.stopped")
+  );
+  expect(within(panel).getByTestId("opencode-observer-load")).toHaveTextContent(
+    t("observer.unknownLoad")
+  );
+});
+
+it("r3_diagnostics listening without handshake remains pending", async () => {
+  remoteStatus.mockResolvedValue({
+    ...view(true, roots("matched"), "current"),
+    bridge: { ...bridge("current"), bridge: { attested: false, livePeerCount: 0 } },
+  });
+  render(<OpenCodeNativeSection />);
+  await state("pending");
+  const panel = await advanced();
+  expect(within(panel).getByTestId("opencode-bridge-listener")).toHaveTextContent(
+    t("bridge.listening")
+  );
+  expect(within(panel).getByTestId("opencode-bridge-status")).toHaveTextContent(
+    t("bridge.noHandshake")
+  );
+});
+
+it("r3_diagnostics a v2 handshake cannot replace the current consumer", async () => {
+  remoteStatus.mockResolvedValue({
+    ...view(true, roots("matched", ["C:/install"]), "current"),
+    bridge: { ...bridge("current", true), generationReady: false },
+  });
+  render(<OpenCodeNativeSection />);
+  await state("pending");
+  expect(screen.getByTestId("opencode-native-status")).toHaveTextContent(
+    t("bridge.consumerPending")
+  );
+  expect(within(await advanced()).getByTestId("opencode-bridge-consumer")).toHaveTextContent(
+    t("bridge.consumerPending")
+  );
+});
+
+it("r3_diagnostics current Mac loaded identity and same-listener consumer can reach ready", async () => {
+  const root = "/fixture/config/opencode";
+  const snapshot = (loadState: string) => ({
+    ...view(true, { ...roots(loadState, [root]), installRoot: root }, "current"),
+    bridge: { ...bridge("current", true), generationReady: true },
+  });
+  remoteStatus.mockResolvedValueOnce(snapshot("unobserved")).mockResolvedValue(snapshot("matched"));
+  render(<OpenCodeNativeSection />);
+  await state("pending");
+  const panel = await advanced();
+  fireEvent.click(within(panel).getByTestId("opencode-native-recheck"));
+  await state("ready");
+  expect(within(panel).getByTestId("opencode-observer-load")).toHaveTextContent(
+    t("observer.matched")
+  );
+  expect(within(panel).getByTestId("opencode-bridge-consumer")).toHaveTextContent(
+    t("bridge.consumerReady")
+  );
+  expect(setRemoteEnabled).not.toHaveBeenCalled();
+  expect(repairRemote).not.toHaveBeenCalled();
+  expect(uninstallRemote).not.toHaveBeenCalled();
+});
+
+it("r3_diagnostics_fix1 unset preference differs from off and a failed refresh", async () => {
+  remoteStatus
+    .mockResolvedValueOnce({ ...view(), preferenceSet: false })
+    .mockResolvedValueOnce({ ...view(), preferenceSet: true })
+    .mockRejectedValueOnce(Error("OC_PREFERENCE_READ_FAILED"));
+  render(<OpenCodeNativeSection />);
+  await state("off");
+  expect(screen.getByTestId("opencode-native-status")).toHaveTextContent(t("statusUnset"));
+  const recheck = within(await advanced()).getByTestId("opencode-native-recheck");
+  fireEvent.click(recheck);
+  await waitFor(() =>
+    expect(screen.getByTestId("opencode-native-status")).toHaveTextContent(t("statusOff"))
+  );
+  fireEvent.click(recheck);
+  await state("failed");
+  expect(screen.getByTestId("opencode-native-status")).toHaveTextContent(t("statusReadFailed"));
+  expect(setRemoteEnabled).not.toHaveBeenCalled();
+  expect(repairRemote).not.toHaveBeenCalled();
+});
+
+it("远程关闭、无窗仍可在桌面核对失效设备，取消零写，确认后不重复归档", async () => {
+  invoke
+    .mockResolvedValueOnce({ status: "unsent", revision: "one" })
+    .mockResolvedValueOnce({ status: "unknown", revision: "two" })
+    .mockResolvedValueOnce({ archived: true })
+    .mockResolvedValueOnce({ status: "none" });
+  render(<OpenCodeNativeSection />);
+  await state("off");
+  const panel = await details();
+  const click = async (id: string) =>
+    fireEvent.click(await within(panel).findByTestId("oc-archive-" + id));
+  await click("review");
+  await click("cancel");
+  expect(invoke.mock.calls).toEqual([["opencode_revoked_archive_review"]]);
+  await click("review");
+  await click("confirm");
+  await screen.findByTestId("oc-archive-none");
+  expect(invoke.mock.calls).toEqual([
+    ["opencode_revoked_archive_review"],
+    ["opencode_revoked_archive_review"],
+    ["opencode_revoked_archive_confirm", { revision: "two" }],
+    ["opencode_revoked_archive_review"],
+  ]);
+  expect(setRemoteEnabled).not.toHaveBeenCalled();
+});
+
+it("桌面 IPC 未返回时应超时回到只读核对，旧确认迟到不显示成功", async () => {
+  let resolve!: (value: unknown) => void;
+  invoke.mockResolvedValueOnce({ status: "unknown", revision: "old" }).mockImplementationOnce(
+    () =>
+      new Promise((done) => {
+        resolve = done;
+      })
+  );
+  render(<OpenCodeNativeSection />);
+  await state("off");
+  await details();
+  fireEvent.click(screen.getByTestId("oc-archive-review"));
+  const confirm = await screen.findByTestId("oc-archive-confirm");
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(confirm);
+    await act(() => vi.advanceTimersByTimeAsync(16000));
+    expect(screen.getByTestId("oc-archive-failed")).toBeVisible();
+    await act(async () => {
+      resolve({ archived: true });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("oc-archive-review")).toBeEnabled();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("oc-archive-confirm")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -6,7 +6,7 @@
 // - H09 parked O2/O3：停止回执槽在核对收敛 not_sent 后同步「已核对：未发出」短注。
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import OpenCodeNativePanel from "@/mobile/OpenCodeNativePanel";
+import OpenCodeNativePanel, { resetSendAnchorMemoryForTests } from "@/mobile/OpenCodeNativePanel";
 import {
   addActionAnchor,
   removeActionAnchor,
@@ -46,14 +46,18 @@ function installServer(routes: Routes, posts: string[]) {
         posts.push(url);
         const refusal = routes.confirmUnknown ?? {
           status: 200,
-          body: { state: "unknown_confirmed" },
+          body: { actionId: url.split("/").at(-2), state: "unknown_confirmed" },
         };
         return response(refusal.body, refusal.status);
       }
       if (init?.method === "POST" && url.endsWith("/verify")) {
         posts.push(url);
         return response(
-          routes.verify ?? { actionId: "x", state: "not_sent", reasonCode: "binding_unverified" }
+          routes.verify ?? {
+            actionId: url.split("/").at(-2),
+            state: "not_sent",
+            reasonCode: "binding_unverified",
+          }
         );
       }
       if (init?.method === "POST") {
@@ -72,6 +76,10 @@ function installServer(routes: Routes, posts: string[]) {
             capabilities: {
               send: { allowed: true, evidence: "prompt", reasonCode: null },
               stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
             },
             messages: [],
             pending: [],
@@ -100,6 +108,7 @@ function installServer(routes: Routes, posts: string[]) {
 }
 
 beforeEach(() => {
+  resetSendAnchorMemoryForTests();
   sessionStorage.clear();
   MockEventSource.reset();
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -338,16 +347,17 @@ describe("读面 409 本地化（O2）", () => {
 });
 
 describe("停止回执槽随核对同步（H09 parked O2/O3）", () => {
-  it("停止失败后核对收敛 not_sent：回执槽更新为「已核对：未发出」短注", async () => {
+  it("停止超时后核对收敛 not_sent：回执槽更新为「已核对：未发出」短注", async () => {
     const posts: string[] = [];
+    const verifies: string[] = [];
     vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
-    // 停止 → 409 OC_TRANSPORT_TIMEOUT（受控拒绝 → 停止槽「停止失败」+ 锚行未知）
+    // 停止 → 409 OC_TRANSPORT_TIMEOUT（写出结果未知，须保留原号核对）
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (init?.method === "POST" && url.endsWith("/opencode/actions")) {
-          posts.push(url);
+          posts.push(JSON.parse(String(init.body)).actionId);
           return response(
             {
               error: "OC_TRANSPORT_TIMEOUT",
@@ -358,7 +368,12 @@ describe("停止回执槽随核对同步（H09 parked O2/O3）", () => {
           );
         }
         if (init?.method === "POST" && url.endsWith("/verify")) {
-          return response({ actionId: "x", state: "not_sent", reasonCode: "binding_unverified" });
+          verifies.push(url.split("/").at(-2)!);
+          return response({
+            actionId: url.split("/").at(-2),
+            state: "not_sent",
+            reasonCode: "binding_unverified",
+          });
         }
         if (url.includes("/opencode/view"))
           return response({
@@ -369,6 +384,10 @@ describe("停止回执槽随核对同步（H09 parked O2/O3）", () => {
             capabilities: {
               send: { allowed: true, evidence: "prompt", reasonCode: null },
               stop_session: { allowed: true, evidence: "interrupt", reasonCode: null },
+            },
+            operationDecisions: {
+              send: { compatibility: "supported", allowed: true, reasonCode: null },
+              stop_session: { compatibility: "supported", allowed: true, reasonCode: null },
             },
             messages: [],
             pending: [],
@@ -391,10 +410,22 @@ describe("停止回执槽随核对同步（H09 parked O2/O3）", () => {
     render(<OpenCodeNativePanel sessionId={session} />);
     fireEvent.click(await screen.findByTestId("native-stop"));
     await screen.findByTestId("native-stop-result");
-    expect(screen.getByTestId("native-stop-result").textContent).toContain("停止失败");
+    expect(screen.getByTestId("native-stop-result")).toHaveTextContent(
+      i18n.t("mobile.openCodeNative.stop.unknown")
+    );
+    expect(screen.getByTestId("native-stop-result")).not.toHaveTextContent("停止失败");
+    expect(screen.getByTestId("native-stop")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("native-stop"));
+    expect(posts).toHaveLength(1);
+    expect(screen.getByTestId("native-action-verify")).toHaveAttribute("data-action-id", posts[0]);
+    expect(screen.getByTestId("native-action-abandon")).toBeEnabled();
     // 锚行核对收敛 not_sent → 停止槽同步「已核对：未发出」
     fireEvent.click(screen.getByTestId("native-action-verify"));
     await screen.findByText(i18n.t("mobile.openCodeNative.stop.verifiedNotSent"));
     expect(screen.getByTestId("native-stop-result").textContent).toContain("已核对：未发出");
+    expect(verifies).toEqual(posts);
+    expect(posts).toHaveLength(1);
+    expect(screen.getByTestId("native-stop")).toBeEnabled();
+    expect(screen.queryByTestId("native-action-anchor")).toBeNull();
   });
 });

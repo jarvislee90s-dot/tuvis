@@ -13,6 +13,36 @@ English · [中文](CHANGELOG.md)
 _Only versions translated so far are listed here; the full history lives in the
 [Chinese changelog](CHANGELOG.md)._
 
+## [0.7.3] - 2026-12-31
+
+### Added
+
+- **One card per OpenCode window.** Select the original terminal on desktop or mobile even when several windows share a session. The board, notifications and desktop pet use the same window state. Disconnected windows are marked, and closed windows leave the active list without switching to another window.
+- **Controls reflect individual capabilities.** On macOS and Windows, Tuvis checks the current window, launch method and API support separately for sending, attachments, mode changes, stopping, questions, approvals and queue actions. Creation, first messages and history restoration have separate checks. Settings shows observer, bridge and queue consumer status.
+- **Pending messages and action review.** Expand queue entries on mobile, see why they are waiting and withdraw or edit them when available. Recover text from this device’s pending list even after disconnection. Check the original restore request before opening another window.
+
+### Changed
+
+- **Local queuing while busy.** Send directly when OpenCode is idle with no backlog. Messages submitted while busy stay in Tuvis and are dispatched in order after the preceding turn is confirmed complete. Pause dispatch or stop the current turn and choose a pending message to send when idle. Delivered or uncertain messages are never automatically resent.
+- **Shared sessions.** In verified shared sessions launched normally on macOS, mobile warns that sending, switching modes, stopping and handling forms affect the windows for that session. If sharing cannot be verified, check the original window. Drafts, unsent attachments, local queues and file access stay scoped to the original window. A stale page cannot submit to a newly selected session.
+- **Mobile controls.** Fixed the preview for blank first messages on macOS. Question actions share one row and attachment guidance moved to remote settings. Tuvis drafts and items already received by OpenCode are listed separately. Legacy items without window identity require review and are never dispatched automatically.
+
+### Fixed
+
+- **OpenCode recovery and duplicate prevention.** Fixed stuck controls after reload, stale retractions after switching windows and dispatch after device authorization expired. Added ways to check results, end a wait and retry local cleanup. Improved turn completion detection for 2.6.6, stop receipts and retries when the agent list is temporarily busy.
+- **OpenCode connection reliability.** Fixed occasional false disconnections during creation and history restoration while the original connection was still available. The operation still uses only the verified original connection, without reconnecting or replaying requests.
+- **Mobile bookmark navigation.** Fixed a race that could skip an intermediate history page. Navigation loads successive pages and locates the target, allows retry after a read failure, and prevents stale results from scrolling to a previous bookmark or session.
+- **Codex Desktop.** Fixed reconciliation between session logs and queue state on macOS. Force Continue rechecks the latest desktop state. History files up to 1 GiB are streamed to reduce memory use. Mobile diagnostics show the correct platform title.
+- **Usage and billing compatibility.** Unknown sources are skipped when loading model settings and provider aliases. Billing rules written by newer versions are preserved so other sources can still load.
+
+### Upgrade notes
+
+- **OpenCode scope.** Controls cover individually verified ordinary `opencode` windows; the separately distributed `opencode-native` Rust preview has not been independently validated. Reading, sending and refreshing after Windows history restoration still await full on-device verification. Archived details remain read-only; open the verified live window instead.
+
+### Engineering
+
+- Unified OpenCode connection, window lifecycle and per-operation contract checks. Writes revalidate the original target and revisions. Added migrations for window, answer and device authorization records, regression coverage for multiple windows, turn dispatch and recovery, and updates to cross-platform builds, lint checks and test fixtures.
+
 ## [0.7.2] - 2026-12-20
 
 ### Fixed
